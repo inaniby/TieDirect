@@ -1,0 +1,19 @@
+# capabilities.def — capability name -> declaration list (design §6.1).
+# DATA FILE, not code: adding a capability only adds a row here.
+# Seeded rows are declaration-equivalent to Aster's ManifestCaps ticks
+# (notify / wifi-scan / tts / webview); the permission/action strings
+# themselves are Android platform facts.
+#
+# Format (one capability per line; `#` starts a comment):
+#   <name> = <item>[, <item> ...][; queries <q>[, <q> ...]]
+#   <name> = queries <q>[, <q> ...]   (no permissions, queries only)
+# where <item> is an Android permission name and <q> is either
+#   intent:<action>    (an <intent> query with an <action> child) or
+#   package:<name>     (a <package> query).
+# Example:
+#   notify = android.permission.POST_NOTIFICATIONS
+#   tts = queries intent:android.intent.action.TTS_SERVICE
+notify = android.permission.POST_NOTIFICATIONS
+wifi-scan = android.permission.ACCESS_FINE_LOCATION, android.permission.CHANGE_WIFI_STATE, android.permission.ACCESS_WIFI_STATE
+tts = queries intent:android.intent.action.TTS_SERVICE
+webview = android.permission.INTERNET

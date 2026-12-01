@@ -1,0 +1,12 @@
+1:1-1:2 Keyword KwVar "变量"
+1:4-1:4 Identifier Identifier "x"
+1:6-1:6 Assign Assign "="
+1:8-1:8 IntegerLiteral IntegerLiteral "1"
+2:1-2:2 Keyword KwVar "变量"
+2:4-2:4 Identifier Identifier "y"
+2:6-2:6 Assign Assign "="
+2:9-2:9 IntegerLiteral IntegerLiteral "2"
+3:1-3:1 EOF EOF ""
+DIAG TD-F-101 fullwidth_bad.t:1:9 不支持的源码字符 U+FF1B：全角标点只允许 ，/、/： 三处归一化，其余请用半角标点
+DIAG TD-F-101 fullwidth_bad.t:2:8 不支持的源码字符 U+FF08：全角标点只允许 ，/、/： 三处归一化，其余请用半角标点
+DIAG TD-F-101 fullwidth_bad.t:2:10 不支持的源码字符 U+FF09：全角标点只允许 ，/、/： 三处归一化，其余请用半角标点

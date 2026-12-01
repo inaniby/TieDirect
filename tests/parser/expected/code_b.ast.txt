@@ -1,0 +1,21 @@
+CompilationUnit
+  Class: 测试
+    Method: 调用原生()
+      Block
+        Block
+          Code: call # this . setTitle ( # 标题 )
+            Ref: #this<this>
+            Ref: #name<标题>
+          Code: assign # x = # getCount ( )
+            Ref: #name<x>
+            Ref: #name<getCount>
+          Code: return # getTitle ( )
+            Ref: #name<getTitle>
+        Var: v: 整数
+          CodeExpr: call nativeValue ( )
+        Code: call # this . setTitle ( # 标题 )
+          Ref: #this<this>
+          Ref: #name<标题>
+    Method: 原生(): 整数 [single-line]
+      Return
+        CodeExpr: call nativeCall ( )

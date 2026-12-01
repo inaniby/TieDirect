@@ -1,0 +1,1242 @@
+// Backend-aarch64 unit tests (L1/L2). Builds IR modules by hand against
+// the real src/ir/ir.h (the shape ir_builder produces), runs the backend,
+// and checks calling-convention layout, register allocation, instruction
+// selection, ELF structure, the entry wrapper and the DEX stub
+// in-process. The external checks (readelf/objdump/nm/link/qemu) live
+// in run_tests.py and consume the greeting.o written here.
+//
+// Usage: test_backend [output-dir]   (writes greeting.o there)
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "backend-aarch64/aarch64_backend.h"
+#include "backend-aarch64/calling_convention.h"
+#include "backend-aarch64/dwarf.h"
+#include "backend-aarch64/elf_writer.h"
+#include "backend-aarch64/isel.h"
+#include "backend-aarch64/jni_calls.h"
+#include "backend-aarch64/regalloc.h"
+#include "backend-dex/dex_backend.h"
+#include "ir/ir.h"
+
+namespace {
+
+using namespace tiedirect;
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const char* expr, int line) {
+  if (cond) {
+    ++g_pass;
+  } else {
+    ++g_fail;
+    std::cout << "FAIL line " << line << ": " << expr << "\n";
+  }
+}
+#define CHECK(c) check((c), #c, __LINE__)
+
+// ------------------------------------------------------------ IR helpers
+IrType ty(IrTypeKind kind) { return ir_type(kind); }
+IrType class_ty(const std::string& name) {
+  IrType t;
+  t.kind = IrTypeKind::Class;
+  t.qualified_name = name;
+  return t;
+}
+IrType array_ty(const IrType& elem) {
+  IrType t;
+  t.kind = IrTypeKind::Array;
+  t.element = std::make_shared<IrType>(elem);
+  return t;
+}
+
+SourceRange range(uint32_t file, uint32_t line, uint32_t col = 1) {
+  SourceRange r;
+  r.begin = SourceLoc{file, line, col};
+  r.end = r.begin;
+  return r;
+}
+
+IrSignature sig(IrType ret, std::vector<IrType> params, bool has_this = false,
+                IrType this_ty = IrType{}) {
+  IrSignature s;
+  s.return_type = ret;
+  s.params = params;
+  s.has_this = has_this;
+  s.this_type = this_ty;
+  return s;
+}
+
+IrValue temp(uint32_t id, IrType type) {
+  IrValue v;
+  v.kind = IrValue::Kind::Temp;
+  v.id = id;
+  v.type = type;
+  return v;
+}
+IrValue const_int(int64_t value, IrType type) {
+  IrValue v;
+  v.kind = IrValue::Kind::ConstInt;
+  v.int_value = value;
+  v.type = type;
+  return v;
+}
+IrValue param_value(uint32_t id, IrType type) {
+  IrValue v;
+  v.kind = IrValue::Kind::Param;
+  v.id = id;
+  v.type = type;
+  return v;
+}
+IrInstruction instr(IrOp op, SourceRange r = range(0, 12)) {
+  IrInstruction in;
+  in.op = op;
+  in.range = r;
+  return in;
+}
+
+IrInstruction with_result(IrInstruction in, uint32_t id, IrType type) {
+  in.result = temp(id, type);
+  return in;
+}
+
+IrBasicBlock block(uint32_t id, std::vector<IrInstruction> insts) {
+  IrBasicBlock b;
+  b.id = id;
+  b.instructions = insts;
+  b.range = range(0, 12);
+  return b;
+}
+
+// Entry block prologue as ir_builder emits it: StoreLocal(slot, Param)
+// for every parameter, in order (§3.4 #3).
+std::vector<IrInstruction> entry_stores(const IrFunction& fn) {
+  std::vector<IrInstruction> out;
+  for (const IrParam& p : fn.params) {
+    IrInstruction store = instr(IrOp::StoreLocal, fn.range);
+    store.slot = p.slot;
+    store.operands = {param_value(p.slot, p.type)};
+    out.push_back(store);
+  }
+  return out;
+}
+
+void append(std::vector<IrInstruction>& v,
+            std::vector<IrInstruction> more) {
+  for (IrInstruction& in : more) v.push_back(std::move(in));
+}
+
+// ------------------------------------------------------------ test modules
+const char* kWindow = "示例.应用.主窗口";
+const char* kActivityBase = "活动";  // builtin base, not in this module
+
+// Greeting program (design §8.1 shape): class 主窗口 : 活动 with a
+// 创建完毕 handler that prints "你好 TieDirect" via CallNative
+// td_string_from_utf8 + CallBuiltin td_print, plus arithmetic / field /
+// float / virtual-call / array / conversion functions for coverage.
+IrModule make_greeting_module() {
+  IrModule mod;
+  mod.module_name = "示例.应用";
+  mod.files = {"主窗口.t"};
+  mod.string_table = {"你好 TieDirect"};
+
+  const IrType window_ty = class_ty(kWindow);
+  const SourceRange loc = range(0, 12);
+
+  IrClass window;
+  window.qualified_name = kWindow;
+  window.base_name = kActivityBase;  // missing base: empty prefix (real case)
+  window.fields = {IrField{"次数", ty(IrTypeKind::I32), false},
+                   IrField{"静态计数", ty(IrTypeKind::I64), true}};
+  auto method = [&](const std::string& name, IrSignature signature,
+                    uint32_t slot, bool is_static = false) {
+    IrMethodInfo info;
+    info.name = name;
+    info.signature = signature;
+    info.signature.name = name;
+    info.signature.qualified_name = std::string(kWindow) + "." + name;
+    info.vtable_slot = slot;
+    info.is_static = is_static;
+    return info;
+  };
+  window.methods = {
+      method("创建完毕", sig(ty(IrTypeKind::Void), {}, true, window_ty), 0),
+      method("加法", sig(ty(IrTypeKind::I32), {ty(IrTypeKind::I32), ty(IrTypeKind::I32)}, true, window_ty), 1),
+      method("除法", sig(ty(IrTypeKind::I64), {ty(IrTypeKind::I64), ty(IrTypeKind::I64)}, true, window_ty), 2),
+      method("计数加一", sig(ty(IrTypeKind::Void), {}, true, window_ty), 3),
+      method("调用加法", sig(ty(IrTypeKind::I32), {window_ty, ty(IrTypeKind::I32), ty(IrTypeKind::I32)}, true, window_ty), 4),
+      method("模", sig(ty(IrTypeKind::I32), {ty(IrTypeKind::I32), ty(IrTypeKind::I32)}, true, window_ty), 5),
+  };
+  window.events = {IrEventInfo{"创建完毕", 1,
+                               std::string(kWindow) + ".创建完毕"}};
+  mod.classes = {window};
+
+  auto new_fn = [&](const std::string& name, IrSignature signature,
+                    std::vector<IrParam> params, bool is_handler) {
+    IrFunction fn;
+    fn.qualified_name = name;
+    fn.class_name = kWindow;
+    fn.signature = signature;
+    fn.params = params;
+    fn.range = loc;
+    fn.is_event_handler = is_handler;
+    return fn;
+  };
+  auto param = [](const std::string& name, IrType type, uint32_t slot) {
+    IrParam p;
+    p.name = name;
+    p.type = type;
+    p.slot = slot;
+    return p;
+  };
+
+  // 创建完毕 handler: td_print(td_string_from_utf8(0)).
+  {
+    IrFunction fn = new_fn(std::string(kWindow) + ".创建完毕",
+                           sig(ty(IrTypeKind::Void), {}, true, window_ty),
+                           {param("本对象", window_ty, 0)}, true);
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction str = with_result(instr(IrOp::CallNative, loc), 0,
+                                    ty(IrTypeKind::Text));
+    str.symbol = "td_string_from_utf8";
+    str.signature = sig(ty(IrTypeKind::Text), {ty(IrTypeKind::I32)});
+    str.has_signature = true;
+    str.operands = {const_int(0, ty(IrTypeKind::I32))};
+    insts.push_back(str);
+    IrInstruction call = instr(IrOp::CallBuiltin, loc);
+    call.symbol = "td_print";
+    call.signature = sig(ty(IrTypeKind::Void), {ty(IrTypeKind::Text)});
+    call.has_signature = true;
+    call.operands = {temp(0, ty(IrTypeKind::Text))};
+    insts.push_back(call);
+    insts.push_back(instr(IrOp::Return, loc));
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 加法 method: return a + b (vtable slot 1).
+  {
+    IrFunction fn = new_fn(
+        std::string(kWindow) + ".加法",
+        sig(ty(IrTypeKind::I32),
+            {ty(IrTypeKind::I32), ty(IrTypeKind::I32)}, true, window_ty),
+        {param("本对象", window_ty, 0), param("甲", ty(IrTypeKind::I32), 1),
+         param("乙", ty(IrTypeKind::I32), 2)},
+        false);
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction l0 = with_result(instr(IrOp::LoadLocal, loc), 0,
+                                   ty(IrTypeKind::I32));
+    l0.slot = 1;
+    IrInstruction l1 = with_result(instr(IrOp::LoadLocal, loc), 1,
+                                   ty(IrTypeKind::I32));
+    l1.slot = 2;
+    IrInstruction sum = with_result(instr(IrOp::Add, loc), 2,
+                                    ty(IrTypeKind::I32));
+    sum.operands = {temp(0, ty(IrTypeKind::I32)),
+                    temp(1, ty(IrTypeKind::I32))};
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(2, ty(IrTypeKind::I32))};
+    append(insts, {l0, l1, sum, ret});
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 除法 method: return a / b (i64, exercises the div-zero trap).
+  {
+    IrFunction fn = new_fn(
+        std::string(kWindow) + ".除法",
+        sig(ty(IrTypeKind::I64),
+            {ty(IrTypeKind::I64), ty(IrTypeKind::I64)}, true, window_ty),
+        {param("本对象", window_ty, 0), param("甲", ty(IrTypeKind::I64), 1),
+         param("乙", ty(IrTypeKind::I64), 2)},
+        false);
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction l0 = with_result(instr(IrOp::LoadLocal, loc), 0,
+                                   ty(IrTypeKind::I64));
+    l0.slot = 1;
+    IrInstruction l1 = with_result(instr(IrOp::LoadLocal, loc), 1,
+                                   ty(IrTypeKind::I64));
+    l1.slot = 2;
+    IrInstruction q = with_result(instr(IrOp::Div, loc), 2,
+                                  ty(IrTypeKind::I64));
+    q.operands = {temp(0, ty(IrTypeKind::I64)),
+                  temp(1, ty(IrTypeKind::I64))};
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(2, ty(IrTypeKind::I64))};
+    append(insts, {l0, l1, q, ret});
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 模 method: return a % b (i32, exercises sdiv + msub).
+  {
+    IrFunction fn = new_fn(
+        std::string(kWindow) + ".模",
+        sig(ty(IrTypeKind::I32),
+            {ty(IrTypeKind::I32), ty(IrTypeKind::I32)}, true, window_ty),
+        {param("本对象", window_ty, 0), param("甲", ty(IrTypeKind::I32), 1),
+         param("乙", ty(IrTypeKind::I32), 2)},
+        false);
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction l0 = with_result(instr(IrOp::LoadLocal, loc), 0,
+                                   ty(IrTypeKind::I32));
+    l0.slot = 1;
+    IrInstruction l1 = with_result(instr(IrOp::LoadLocal, loc), 1,
+                                   ty(IrTypeKind::I32));
+    l1.slot = 2;
+    IrInstruction m = with_result(instr(IrOp::Mod, loc), 2,
+                                  ty(IrTypeKind::I32));
+    m.operands = {temp(0, ty(IrTypeKind::I32)),
+                  temp(1, ty(IrTypeKind::I32))};
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(2, ty(IrTypeKind::I32))};
+    append(insts, {l0, l1, m, ret});
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 计数加一 method: 次数 = 次数 + 1 (field load/store).
+  {
+    IrFunction fn = new_fn(std::string(kWindow) + ".计数加一",
+                           sig(ty(IrTypeKind::Void), {}, true, window_ty),
+                           {param("本对象", window_ty, 0)}, false);
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction self = with_result(instr(IrOp::LoadLocal, loc), 0,
+                                     window_ty);
+    self.slot = 0;
+    IrInstruction load = with_result(instr(IrOp::LoadField, loc), 1,
+                                     ty(IrTypeKind::I32));
+    load.operands = {temp(0, window_ty)};
+    load.field_name = "次数";
+    load.class_name = kWindow;
+    IrInstruction one = with_result(instr(IrOp::ConstInt, loc), 2,
+                                    ty(IrTypeKind::I32));
+    one.operands = {const_int(1, ty(IrTypeKind::I32))};
+    IrInstruction sum = with_result(instr(IrOp::Add, loc), 3,
+                                    ty(IrTypeKind::I32));
+    sum.operands = {temp(1, ty(IrTypeKind::I32)),
+                    temp(2, ty(IrTypeKind::I32))};
+    IrInstruction store = instr(IrOp::StoreField, loc);
+    store.operands = {temp(0, window_ty), temp(3, ty(IrTypeKind::I32))};
+    store.field_name = "次数";
+    store.class_name = kWindow;
+    IrInstruction ret = instr(IrOp::Return, loc);
+    append(insts, {self, load, one, sum, store, ret});
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 调用加法: virtual call through vtable slot 1.
+  {
+    IrFunction fn = new_fn(
+        std::string(kWindow) + ".调用加法",
+        sig(ty(IrTypeKind::I32),
+            {window_ty, ty(IrTypeKind::I32), ty(IrTypeKind::I32)}, true,
+            window_ty),
+        {param("本对象", window_ty, 0), param("对方", window_ty, 1),
+         param("甲", ty(IrTypeKind::I32), 2),
+         param("乙", ty(IrTypeKind::I32), 3)},
+        false);
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction recv = with_result(instr(IrOp::LoadLocal, loc), 0,
+                                     window_ty);
+    recv.slot = 1;
+    IrInstruction a = with_result(instr(IrOp::LoadLocal, loc), 1,
+                                  ty(IrTypeKind::I32));
+    a.slot = 2;
+    IrInstruction b = with_result(instr(IrOp::LoadLocal, loc), 2,
+                                  ty(IrTypeKind::I32));
+    b.slot = 3;
+    IrInstruction call = with_result(instr(IrOp::CallVirtual, loc), 3,
+                                     ty(IrTypeKind::I32));
+    call.slot = 1;
+    call.symbol = "加法";
+    call.signature = sig(ty(IrTypeKind::I32),
+                         {ty(IrTypeKind::I32), ty(IrTypeKind::I32)}, true,
+                         window_ty);
+    call.has_signature = true;
+    call.operands = {temp(0, window_ty), temp(1, ty(IrTypeKind::I32)),
+                     temp(2, ty(IrTypeKind::I32))};
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(3, ty(IrTypeKind::I32))};
+    append(insts, {recv, a, b, call, ret});
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 浮点加: top-level f64 add (exercises the float temp pool).
+  {
+    IrFunction fn;
+    fn.qualified_name = "示例.应用.浮点加";
+    fn.signature = sig(ty(IrTypeKind::F64),
+                       {ty(IrTypeKind::F64), ty(IrTypeKind::F64)});
+    fn.params = {param("甲", ty(IrTypeKind::F64), 0),
+                 param("乙", ty(IrTypeKind::F64), 1)};
+    fn.range = loc;
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction l0 = with_result(instr(IrOp::LoadLocal, loc), 0,
+                                   ty(IrTypeKind::F64));
+    l0.slot = 0;
+    IrInstruction l1 = with_result(instr(IrOp::LoadLocal, loc), 1,
+                                   ty(IrTypeKind::F64));
+    l1.slot = 1;
+    IrInstruction sum = with_result(instr(IrOp::Add, loc), 2,
+                                    ty(IrTypeKind::F64));
+    sum.operands = {temp(0, ty(IrTypeKind::F64)),
+                    temp(1, ty(IrTypeKind::F64))};
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(2, ty(IrTypeKind::F64))};
+    append(insts, {l0, l1, sum, ret});
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 转换: i32 -> f64 (exercises Conv / scvtf).
+  {
+    IrFunction fn;
+    fn.qualified_name = "示例.应用.转换";
+    fn.signature = sig(ty(IrTypeKind::F64), {ty(IrTypeKind::I32)});
+    fn.params = {param("甲", ty(IrTypeKind::I32), 0)};
+    fn.range = loc;
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction l0 = with_result(instr(IrOp::LoadLocal, loc), 0,
+                                   ty(IrTypeKind::I32));
+    l0.slot = 0;
+    IrInstruction conv = with_result(instr(IrOp::Conv, loc), 1,
+                                     ty(IrTypeKind::F64));
+    conv.operands = {temp(0, ty(IrTypeKind::I32))};
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(1, ty(IrTypeKind::F64))};
+    append(insts, {l0, conv, ret});
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 数组首元: CheckBounds + LoadElem on an i32 array parameter.
+  {
+    IrFunction fn;
+    fn.qualified_name = "示例.应用.数组首元";
+    fn.signature = sig(ty(IrTypeKind::I32), {array_ty(ty(IrTypeKind::I32))});
+    fn.params = {param("数组", array_ty(ty(IrTypeKind::I32)), 0)};
+    fn.range = loc;
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction arr = with_result(instr(IrOp::LoadLocal, loc), 0,
+                                    array_ty(ty(IrTypeKind::I32)));
+    arr.slot = 0;
+    IrInstruction chk = instr(IrOp::CheckBounds, loc);
+    chk.operands = {const_int(0, ty(IrTypeKind::I32)),
+                    temp(0, array_ty(ty(IrTypeKind::I32)))};
+    IrInstruction ld = with_result(instr(IrOp::LoadElem, loc), 1,
+                                   ty(IrTypeKind::I32));
+    ld.operands = {temp(0, array_ty(ty(IrTypeKind::I32))),
+                   const_int(0, ty(IrTypeKind::I32))};
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(1, ty(IrTypeKind::I32))};
+    append(insts, {arr, chk, ld, ret});
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 新数组: NewArray + StoreElem + LoadElem.
+  {
+    IrFunction fn;
+    fn.qualified_name = "示例.应用.新数组";
+    fn.signature = sig(ty(IrTypeKind::I32), {});
+    fn.range = loc;
+    std::vector<IrInstruction> insts;
+    IrInstruction na = with_result(instr(IrOp::NewArray, loc), 0,
+                                   array_ty(ty(IrTypeKind::I32)));
+    na.operands = {const_int(3, ty(IrTypeKind::I32))};
+    IrInstruction se = instr(IrOp::StoreElem, loc);
+    se.operands = {temp(0, array_ty(ty(IrTypeKind::I32))),
+                   const_int(0, ty(IrTypeKind::I32)),
+                   const_int(42, ty(IrTypeKind::I32))};
+    IrInstruction ld = with_result(instr(IrOp::LoadElem, loc), 1,
+                                   ty(IrTypeKind::I32));
+    ld.operands = {temp(0, array_ty(ty(IrTypeKind::I32))),
+                   const_int(0, ty(IrTypeKind::I32))};
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(1, ty(IrTypeKind::I32))};
+    append(insts, {na, se, ld, ret});
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 是否窗口: IsInstance against 主窗口 (receiver typed as Object).
+  {
+    IrFunction fn;
+    fn.qualified_name = "示例.应用.是否窗口";
+    fn.signature = sig(ty(IrTypeKind::Bool), {ty(IrTypeKind::Object)});
+    fn.params = {param("对象", ty(IrTypeKind::Object), 0)};
+    fn.range = loc;
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction obj = with_result(instr(IrOp::LoadLocal, loc), 0,
+                                    ty(IrTypeKind::Object));
+    obj.slot = 0;
+    IrInstruction chk = with_result(instr(IrOp::IsInstance, loc), 1,
+                                    ty(IrTypeKind::Bool));
+    chk.operands = {temp(0, ty(IrTypeKind::Object))};
+    chk.class_name = kWindow;
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(1, ty(IrTypeKind::Bool))};
+    append(insts, {obj, chk, ret});
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // 读静态: LoadStatic of the class's static field.
+  {
+    IrFunction fn;
+    fn.qualified_name = "示例.应用.读静态";
+    fn.signature = sig(ty(IrTypeKind::I64), {});
+    fn.range = loc;
+    IrInstruction ld = with_result(instr(IrOp::LoadStatic, loc), 0,
+                                   ty(IrTypeKind::I64));
+    ld.symbol = std::string(kWindow) + ".静态计数";
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(0, ty(IrTypeKind::I64))};
+    fn.blocks = {block(0, {ld, ret})};
+    mod.functions.push_back(fn);
+  }
+
+  IrGlobal counter;
+  counter.qualified_name = "示例.应用.计数";
+  counter.type = ty(IrTypeKind::I64);
+  mod.globals.push_back(counter);
+  IrGlobal empty_slot;
+  empty_slot.qualified_name = "示例.应用.空位";
+  empty_slot.type = ty(IrTypeKind::I64);
+  mod.globals.push_back(empty_slot);
+  return mod;
+}
+
+// Function returning a 64-bit constant (encoder coverage).
+IrFunction make_const_fn() {
+  IrFunction fn;
+  fn.qualified_name = "示例.应用.大常量";
+  fn.signature = sig(ty(IrTypeKind::I64), {});
+  fn.range = range(0, 1);
+  IrInstruction c = with_result(instr(IrOp::ConstInt), 0,
+                                ty(IrTypeKind::I64));
+  c.operands = {const_int(0x123456789ABCDEF0LL, ty(IrTypeKind::I64))};
+  IrInstruction ret = instr(IrOp::Return);
+  ret.operands = {temp(0, ty(IrTypeKind::I64))};
+  fn.blocks = {block(0, {c, ret})};
+  return fn;
+}
+
+// Function with 10 simultaneously live integer temps (spill pressure).
+IrFunction make_spill_fn() {
+  IrFunction fn;
+  fn.qualified_name = "示例.应用.溢出";
+  fn.signature = sig(ty(IrTypeKind::I32), {});
+  fn.range = range(0, 1);
+  std::vector<IrInstruction> insts;
+  for (uint32_t i = 0; i < 10; ++i) {
+    IrInstruction c = with_result(instr(IrOp::ConstInt), i,
+                                  ty(IrTypeKind::I32));
+    c.operands = {const_int(static_cast<int64_t>(i + 1),
+                            ty(IrTypeKind::I32))};
+    insts.push_back(c);
+  }
+  uint32_t acc = 0;
+  for (uint32_t i = 1; i < 10; ++i) {
+    IrInstruction sum = with_result(instr(IrOp::Add), 9 + i,
+                                    ty(IrTypeKind::I32));
+    sum.operands = {temp(acc, ty(IrTypeKind::I32)),
+                    temp(i, ty(IrTypeKind::I32))};
+    insts.push_back(sum);
+    acc = 9 + i;
+  }
+  IrInstruction ret = instr(IrOp::Return);
+  ret.operands = {temp(acc, ty(IrTypeKind::I32))};
+  insts.push_back(ret);
+  fn.blocks = {block(0, insts)};
+  return fn;
+}
+
+// Function with a temporary live across a call (must be spilled).
+IrFunction make_cross_call_fn() {
+  IrFunction fn;
+  fn.qualified_name = "示例.应用.跨调用";
+  fn.signature = sig(ty(IrTypeKind::I32), {});
+  fn.range = range(0, 1);
+  IrInstruction c = with_result(instr(IrOp::ConstInt), 0,
+                                ty(IrTypeKind::I32));
+  c.operands = {const_int(41, ty(IrTypeKind::I32))};
+  IrInstruction call = with_result(instr(IrOp::Call), 1,
+                                   ty(IrTypeKind::I32));
+  call.symbol = "示例.应用.大常量";
+  call.signature = sig(ty(IrTypeKind::I32), {});
+  call.has_signature = true;
+  IrInstruction sum = with_result(instr(IrOp::Add), 2,
+                                  ty(IrTypeKind::I32));
+  sum.operands = {temp(0, ty(IrTypeKind::I32)),
+                  temp(1, ty(IrTypeKind::I32))};
+  IrInstruction ret = instr(IrOp::Return);
+  ret.operands = {temp(2, ty(IrTypeKind::I32))};
+  fn.blocks = {block(0, {c, call, sum, ret})};
+  return fn;
+}
+
+// ------------------------------------------------------------ ELF parsing
+uint16_t read_u16(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
+}
+uint32_t read_u32(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint32_t>(b[off]) | (static_cast<uint32_t>(b[off + 1]) << 8) |
+         (static_cast<uint32_t>(b[off + 2]) << 16) |
+         (static_cast<uint32_t>(b[off + 3]) << 24);
+}
+uint64_t read_u64(const std::vector<uint8_t>& b, size_t off) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(b[off + i]) << (8 * i);
+  return v;
+}
+
+struct ElfSectionInfo {
+  std::string name;
+  uint32_t type = 0;
+  uint64_t flags = 0;
+  uint64_t offset = 0;
+  uint64_t size = 0;
+  uint32_t link = 0;
+  uint32_t info = 0;
+  uint64_t align = 0;
+  uint64_t entsize = 0;
+};
+
+struct ElfFile {
+  std::vector<uint8_t> bytes;
+  std::vector<ElfSectionInfo> sections;
+  bool ok = false;
+
+  bool parse(const std::vector<uint8_t>& b) {
+    bytes = b;
+    if (bytes.size() < 64) return false;
+    if (!(bytes[0] == 0x7F && bytes[1] == 'E' && bytes[2] == 'L' &&
+          bytes[3] == 'F')) {
+      return false;
+    }
+    const uint64_t shoff = read_u64(bytes, 40);
+    const uint16_t shentsize = read_u16(bytes, 58);
+    const uint16_t shnum = read_u16(bytes, 60);
+    const uint16_t shstrndx = read_u16(bytes, 62);
+    if (shentsize != 64 || shnum == 0) return false;
+    for (uint16_t i = 0; i < shnum; ++i) {
+      const size_t off = static_cast<size_t>(shoff + i * 64);
+      if (off + 64 > bytes.size()) return false;
+      ElfSectionInfo s;
+      s.type = read_u32(bytes, off + 4);
+      s.flags = read_u64(bytes, off + 8);
+      s.offset = read_u64(bytes, off + 24);
+      s.size = read_u64(bytes, off + 32);
+      s.link = read_u32(bytes, off + 40);
+      s.info = read_u32(bytes, off + 44);
+      s.align = read_u64(bytes, off + 48);
+      s.entsize = read_u64(bytes, off + 56);
+      sections.push_back(s);
+    }
+    if (shstrndx >= sections.size()) return false;
+    const ElfSectionInfo& shstr = sections[shstrndx];
+    for (size_t i = 0; i < sections.size(); ++i) {
+      const size_t off = static_cast<size_t>(shoff + i * 64);
+      const uint32_t name_off = read_u32(bytes, off);
+      const size_t str_start = static_cast<size_t>(shstr.offset + name_off);
+      std::string name;
+      for (size_t p = str_start; p < bytes.size() && bytes[p] != 0; ++p) {
+        name += static_cast<char>(bytes[p]);
+      }
+      sections[i].name = name;
+    }
+    ok = true;
+    return true;
+  }
+
+  const ElfSectionInfo* find(const std::string& name) const {
+    for (const ElfSectionInfo& s : sections) {
+      if (s.name == name) return &s;
+    }
+    return nullptr;
+  }
+  std::vector<uint8_t> section_bytes(const ElfSectionInfo& s) const {
+    if (s.type == 8 /* SHT_NOBITS */) return {};
+    return std::vector<uint8_t>(bytes.begin() + s.offset,
+                                bytes.begin() + s.offset + s.size);
+  }
+};
+
+struct ElfSymbolInfo {
+  std::string name;
+  uint8_t bind = 0;
+  uint8_t type = 0;
+  uint16_t shndx = 0;
+  uint64_t value = 0;
+  uint64_t size = 0;
+};
+
+std::vector<ElfSymbolInfo> read_symbols(const ElfFile& elf) {
+  std::vector<ElfSymbolInfo> out;
+  const ElfSectionInfo* symtab = elf.find(".symtab");
+  if (symtab == nullptr) return out;
+  const ElfSectionInfo* strtab = nullptr;
+  if (symtab->link < elf.sections.size()) {
+    strtab = &elf.sections[symtab->link];
+  }
+  if (strtab == nullptr) return out;
+  const size_t count = static_cast<size_t>(symtab->size / 24);
+  for (size_t i = 0; i < count; ++i) {
+    const size_t off = static_cast<size_t>(symtab->offset + i * 24);
+    ElfSymbolInfo s;
+    const uint32_t name_off = read_u32(elf.bytes, off);
+    s.bind = elf.bytes[off + 4] >> 4;
+    s.type = elf.bytes[off + 4] & 0xF;
+    s.shndx = read_u16(elf.bytes, off + 6);
+    s.value = read_u64(elf.bytes, off + 8);
+    s.size = read_u64(elf.bytes, off + 16);
+    if (name_off != 0) {
+      const size_t p = static_cast<size_t>(strtab->offset + name_off);
+      for (size_t q = p; q < elf.bytes.size() && elf.bytes[q] != 0; ++q) {
+        s.name += static_cast<char>(elf.bytes[q]);
+      }
+    }
+    out.push_back(s);
+  }
+  return out;
+}
+
+struct ElfReloc {
+  uint64_t offset = 0;
+  uint32_t type = 0;
+  uint32_t sym = 0;
+  int64_t addend = 0;
+};
+
+std::vector<ElfReloc> read_relocs(const ElfFile& elf,
+                                  const std::string& rela_section) {
+  std::vector<ElfReloc> out;
+  const ElfSectionInfo* rela = elf.find(rela_section);
+  if (rela == nullptr) return out;
+  const size_t count = static_cast<size_t>(rela->size / 24);
+  for (size_t i = 0; i < count; ++i) {
+    const size_t off = static_cast<size_t>(rela->offset + i * 24);
+    ElfReloc r;
+    r.offset = read_u64(elf.bytes, off);
+    const uint64_t info = read_u64(elf.bytes, off + 8);
+    r.type = static_cast<uint32_t>(info & 0xFFFFFFFF);
+    r.sym = static_cast<uint32_t>(info >> 32);
+    r.addend = static_cast<int64_t>(read_u64(elf.bytes, off + 16));
+    out.push_back(r);
+  }
+  return out;
+}
+
+bool bytes_contain(const std::vector<uint8_t>& haystack,
+                   const std::string& needle) {
+  if (needle.empty() || haystack.size() < needle.size()) return false;
+  for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+    if (std::memcmp(haystack.data() + i, needle.data(), needle.size()) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void write_file(const std::string& path, const std::vector<uint8_t>& bytes) {
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (f == nullptr) return;
+  std::fwrite(bytes.data(), 1, bytes.size(), f);
+  std::fclose(f);
+}
+
+}  // namespace
+
+namespace {
+
+// ------------------------------------------------------------ test cases
+bool vec_contains(const std::vector<std::string>& v, const std::string& s) {
+  for (const std::string& item : v) {
+    if (item == s) return true;
+  }
+  return false;
+}
+
+void test_calling_convention() {
+  // 9 int params: the 9th spills to the stack.
+  IrSignature s9 = sig(ty(IrTypeKind::I32),
+                       {ty(IrTypeKind::I32), ty(IrTypeKind::I32),
+                        ty(IrTypeKind::I32), ty(IrTypeKind::I32),
+                        ty(IrTypeKind::I32), ty(IrTypeKind::I32),
+                        ty(IrTypeKind::I32), ty(IrTypeKind::I32),
+                        ty(IrTypeKind::I32)});
+  ArgLayout layout = layout_args(s9);
+  CHECK(layout.params.size() == 9);
+  CHECK(layout.params[0].reg == 0);
+  CHECK(layout.params[0].in_reg);
+  CHECK(layout.params[7].reg == 7);
+  CHECK(!layout.params[8].in_reg);
+  CHECK(layout.params[8].stack_offset == 0);
+
+  // this + mixed types: this x0, int x1, float d0, ptr x2.
+  IrSignature mixed = sig(ty(IrTypeKind::Void),
+                          {ty(IrTypeKind::I32), ty(IrTypeKind::F64),
+                           ty(IrTypeKind::Ptr)},
+                          true, class_ty(kWindow));
+  ArgLayout mixed_layout = layout_args(mixed);
+  CHECK(mixed_layout.params.size() == 4);
+  CHECK(mixed_layout.params[0].reg == 0);  // this
+  CHECK(!mixed_layout.params[0].is_float);
+  CHECK(mixed_layout.params[1].reg == 1);
+  CHECK(!mixed_layout.params[1].is_float);
+  CHECK(mixed_layout.params[2].reg == 0);
+  CHECK(mixed_layout.params[2].is_float);
+  CHECK(mixed_layout.params[3].reg == 2);
+
+  // 9 float params: the 9th goes to the stack.
+  IrSignature f9 = sig(ty(IrTypeKind::Void),
+                       {ty(IrTypeKind::F64), ty(IrTypeKind::F64),
+                        ty(IrTypeKind::F64), ty(IrTypeKind::F64),
+                        ty(IrTypeKind::F64), ty(IrTypeKind::F64),
+                        ty(IrTypeKind::F64), ty(IrTypeKind::F64),
+                        ty(IrTypeKind::F64)});
+  ArgLayout f_layout = layout_args(f9);
+  CHECK(f_layout.params.size() == 9);
+  CHECK(f_layout.params[7].reg == 7);
+  CHECK(f_layout.params[7].is_float);
+  CHECK(!f_layout.params[8].in_reg);
+  CHECK(f_layout.params[8].stack_offset == 0);
+
+  // Return types.
+  CHECK(layout_ret(ty(IrTypeKind::I32)).kind == RetLoc::Kind::IntReg);
+  CHECK(layout_ret(ty(IrTypeKind::I32)).reg == 0);
+  CHECK(layout_ret(ty(IrTypeKind::F64)).kind == RetLoc::Kind::FloatReg);
+  CHECK(layout_ret(ty(IrTypeKind::F64)).reg == 0);
+  CHECK(layout_ret(ty(IrTypeKind::Void)).kind == RetLoc::Kind::Void);
+}
+
+void test_frame_layout() {
+  FrameLayout empty = compute_frame_layout(0, 0, 0, true);
+  CHECK(empty.frame_size == 0);
+  CHECK(!empty.needs_frame);
+  FrameLayout with_locals = compute_frame_layout(3, 0, 0, false);
+  CHECK(with_locals.frame_size % 16 == 0);
+  // 3 slots x 8 = 24, aligned to 32. frame_size excludes the separate
+  // 16-byte FP/LR push (stp x29, x30, [sp, #-16]!).
+  CHECK(with_locals.frame_size == 32);
+  CHECK(with_locals.local_offset(0) == -8);
+  CHECK(with_locals.local_offset(1) == -16);
+  CHECK(with_locals.local_offset(2) == -24);
+  FrameLayout with_outgoing = compute_frame_layout(0, 0, 16, false);
+  // Outgoing args sit at the bottom of the frame: arg 0 at [sp, #0].
+  CHECK(with_outgoing.outgoing_offset(0) == 0);
+  FrameLayout with_spill = compute_frame_layout(1, 2, 0, false);
+  CHECK(with_spill.spill_offset(0) == -16);
+  CHECK(with_spill.spill_offset(1) == -24);
+}
+
+void test_regalloc() {
+  // Spill pressure: 10 live i32 temps, pool x9..x15 (7). Some must spill.
+  IrFunction fn = make_spill_fn();
+  RegAllocResult alloc = allocate_registers(fn);
+  CHECK(alloc.spill_slot_count > 0);
+  bool any_spill = false;
+  for (const TempLoc& loc : alloc.temp_locs) {
+    if (!loc.in_reg) any_spill = true;
+  }
+  CHECK(any_spill);
+
+  // Cross-call: the temp live across the Call must spill.
+  IrFunction cross = make_cross_call_fn();
+  RegAllocResult cross_alloc = allocate_registers(cross);
+  CHECK(cross_alloc.temp_locs.size() > 0);
+  CHECK(!cross_alloc.temp_locs[0].in_reg);
+
+  // Float pool: 3 live f64 temps all in v16..v23.
+  IrFunction ffn;
+  ffn.qualified_name = "示例.应用.浮点三";
+  ffn.signature = sig(ty(IrTypeKind::F64),
+                      {ty(IrTypeKind::F64), ty(IrTypeKind::F64),
+                       ty(IrTypeKind::F64)});
+  ffn.range = range(0, 1);
+  std::vector<IrInstruction> insts;
+  for (uint32_t i = 0; i < 3; ++i) {
+    IrInstruction l = with_result(instr(IrOp::LoadLocal), i,
+                                  ty(IrTypeKind::F64));
+    l.slot = i;
+    insts.push_back(l);
+  }
+  IrInstruction sum = with_result(instr(IrOp::Add), 3,
+                                  ty(IrTypeKind::F64));
+  sum.operands = {temp(0, ty(IrTypeKind::F64)),
+                  temp(1, ty(IrTypeKind::F64))};
+  IrInstruction sum2 = with_result(instr(IrOp::Add), 4,
+                                   ty(IrTypeKind::F64));
+  sum2.operands = {temp(3, ty(IrTypeKind::F64)),
+                   temp(2, ty(IrTypeKind::F64))};
+  IrInstruction ret = instr(IrOp::Return);
+  ret.operands = {temp(4, ty(IrTypeKind::F64))};
+  insts.push_back(sum);
+  insts.push_back(sum2);
+  insts.push_back(ret);
+  ffn.blocks = {block(0, insts)};
+  RegAllocResult f_alloc = allocate_registers(ffn);
+  CHECK(f_alloc.temp_locs.size() > 2);
+  for (uint32_t i = 0; i < 3; ++i) {
+    CHECK(f_alloc.temp_locs[i].in_reg);
+    CHECK(f_alloc.temp_locs[i].reg >= 16 && f_alloc.temp_locs[i].reg <= 23);
+  }
+}
+
+void test_encoders() {
+  CodeBuffer buf;
+  // Words verified against aarch64-linux-gnu-as (see DEVIATIONS.md).
+  buf.msub(0, 1, 2, 3, true);
+  buf.msub(0, 1, 2, 3, false);
+  buf.mvn(0, 1, true);
+  buf.mvn(0, 1, false);
+  buf.sxtw(0, 1, true);
+  buf.sxtb(0, 1, true);
+  buf.sxtb(0, 1, false);
+  buf.uxtb(0, 1, false);
+  buf.sxth(0, 1, true);
+  buf.sxth(0, 1, false);
+  buf.uxth(0, 1, false);
+  buf.and_reg(0, 1, 2, true);
+  buf.and_reg(0, 1, 2, false);
+  buf.orr_reg(0, 1, 2, true);
+  buf.orr_reg(0, 1, 2, false);
+  buf.eor_reg(0, 1, 2, true);
+  buf.eor_reg(0, 1, 2, false);
+  buf.scvtf(0, 1, true, true);
+  buf.scvtf(0, 1, false, false);
+  buf.ucvtf(0, 1, true, true);
+  buf.fcvtzs(0, 1, true, true);
+  buf.fcvtzs(0, 1, false, false);
+  buf.fcvtzu(0, 1, true, true);
+  buf.fcvt(0, 1, false);
+  buf.fcvt(0, 1, true);
+  buf.fneg(0, 1, true);
+  buf.fneg(0, 1, false);
+  buf.add_reg_lsl(0, 1, 2, 2, true);
+  buf.add_reg_lsl(0, 1, 2, 3, true);
+  // Moves to/from SP are ADD #0, not ORR (D-BE-7): ORR with register
+  // 31 reads XZR, so `mov x29, sp` via ORR silently zeroes FP.
+  buf.mov_reg(29, 31, true);   // mov x29, sp
+  buf.mov_reg(31, 29, true);   // mov sp, x29
+  buf.mov_reg(0, 31, false);   // mov w0, wsp
+  buf.mov_sp_from_fp();        // add sp, x29, #0
+  const std::vector<uint32_t> expected = {
+      0x9B028C20, 0x1B028C20, 0xAA2103E0, 0x2A2103E0, 0x93407C20, 0x93401C20,
+      0x13001C20, 0x53001C20, 0x93403C20, 0x13003C20, 0x53003C20, 0x8A020020,
+      0x0A020020, 0xAA020020, 0x2A020020, 0xCA020020, 0x4A020020, 0x9E620020,
+      0x1E220020, 0x9E630020, 0x9E780020, 0x1E380020, 0x9E790020, 0x1E624020,
+      0x1E22C020, 0x1E614020, 0x1E214020, 0x8B020820, 0x8B020C20,
+      0x910003FD, 0x910003BF, 0x110003E0, 0x910003BF,
+  };
+  CHECK(buf.words().size() == expected.size());
+  for (size_t i = 0; i < expected.size() && i < buf.words().size(); ++i) {
+    CHECK(buf.words()[i] == expected[i]);
+  }
+
+  // Register-offset load/store, 64-bit index -> LSL form. Note: an I32
+  // load is sign-extending (ldrsw x, [rn, rm]) so the full x register
+  // holds a valid i32 temp: 0xB8A27820, verified against as.
+  CodeBuffer buf2;
+  buf2.ldr_reg(0, 1, 2, ty(IrTypeKind::I32), true);
+  buf2.ldr_reg(0, 1, 2, ty(IrTypeKind::I64), true);
+  buf2.str_reg(0, 1, 2, ty(IrTypeKind::I32), true);
+  buf2.ldr_reg(0, 1, 2, ty(IrTypeKind::I8), false);
+  CHECK(buf2.words().size() == 4);
+  CHECK(buf2.words()[0] == 0xB8A27820);
+  CHECK(buf2.words()[1] == 0xF8627820);
+  CHECK(buf2.words()[2] == 0xB8227820);
+  CHECK(buf2.words()[3] == 0x38A25820);
+}
+
+void test_const_int_large() {
+  // Greeting module (for the entry wrapper) + the big-constant function.
+  IrModule mod = make_greeting_module();
+  IrFunction fn = make_const_fn();
+  mod.functions.push_back(fn);
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  const ElfSectionInfo* text = elf.find(".text." + mangle_name(fn.qualified_name));
+  CHECK(text != nullptr);
+  if (text != nullptr) {
+    // movz/movk sequence for 0x123456789ABCDEF0 (little-endian halves).
+    std::vector<uint8_t> code = elf.section_bytes(*text);
+    std::vector<uint32_t> words;
+    for (size_t i = 0; i + 4 <= code.size(); i += 4) {
+      words.push_back(read_u32(code, i));
+    }
+    // movz x9,#0xdef0 / movk #0x9abc lsl#16 / movk #0x5678 lsl#32 /
+    // movk #0x1234 lsl#48 (temp 0 -> x9).
+    bool saw_movz = false, saw_movk48 = false;
+    for (uint32_t w : words) {
+      if (w == 0xD29BDE09) saw_movz = true;
+      if (w == 0xF2E24689) saw_movk48 = true;
+    }
+    CHECK(saw_movz);
+    CHECK(saw_movk48);
+  }
+}
+
+void test_entry_found(const std::string& out_dir) {
+  IrModule mod = make_greeting_module();
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(vec_contains(obj.exported_symbols, "ANativeActivity_onCreate"));
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  // Entry function present as a global function symbol.
+  std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+  bool found_entry = false;
+  for (const ElfSymbolInfo& s : syms) {
+    if (s.name == "ANativeActivity_onCreate") {
+      found_entry = true;
+      CHECK(s.bind == 1);  // STB_GLOBAL
+      CHECK(s.type == 2);  // STT_FUNC
+      CHECK(s.shndx != 0);
+    }
+  }
+  CHECK(found_entry);
+  // Handler .text exists and calls td_string_from_utf8 + td_print.
+  const ElfSectionInfo* handler_text =
+      elf.find(".text." + mangle_name(std::string(kWindow) + ".创建完毕"));
+  CHECK(handler_text != nullptr);
+  if (handler_text != nullptr) {
+    const std::string rela_name =
+        ".rela" + handler_text->name;
+    std::vector<ElfReloc> relocs = read_relocs(elf, rela_name);
+    bool saw_string = false, saw_print = false;
+    for (const ElfReloc& r : relocs) {
+      if (r.type == 283 /* R_AARCH64_CALL26 */ && r.sym < syms.size()) {
+        if (syms[r.sym].name == "td_string_from_utf8") saw_string = true;
+        if (syms[r.sym].name == "td_print") saw_print = true;
+      }
+    }
+    CHECK(saw_string);
+    CHECK(saw_print);
+  }
+  // String table section: count == 1 and the entry points at .rodata.str.
+  // D-INT-24: the table holds ABS64 pointers, so it lives in
+  // .data.rel.ro (SHF_WRITE) — a .rodata copy would TEXTREL the .so.
+  const ElfSectionInfo* tdstrtab = elf.find(".data.rel.ro.tdstrtab");
+  CHECK(tdstrtab != nullptr);
+  if (tdstrtab != nullptr) {
+    CHECK((tdstrtab->flags & 0x1) != 0);  // SHF_WRITE
+    CHECK((tdstrtab->flags & 0x2) != 0);  // SHF_ALLOC
+    std::vector<uint8_t> bytes = elf.section_bytes(*tdstrtab);
+    CHECK(bytes.size() == 24);
+    if (bytes.size() >= 24) {
+      CHECK(read_u64(bytes, 0) == 1);      // count
+      CHECK(read_u64(bytes, 16) == 16);    // len("你好 TieDirect") = 16
+    }
+  }
+  // .rodata.str holds the greeting bytes + NUL (16 + 1 = 17).
+  const ElfSectionInfo* rodata = elf.find(".rodata.str");
+  CHECK(rodata != nullptr);
+  if (rodata != nullptr) {
+    std::vector<uint8_t> bytes = elf.section_bytes(*rodata);
+    CHECK(bytes.size() == 17);
+    CHECK(bytes_contain(bytes, "你好 TieDirect"));
+    CHECK(bytes.back() == 0);
+  }
+  // 6-slot vtable: 6 ABS64 relocs to the 6 methods, in slot order.
+  const ElfSectionInfo* vtab =
+      elf.find(".data.rel.ro." + mangle_name(kWindow) + ".vtable");
+  CHECK(vtab != nullptr);
+  if (vtab != nullptr) {
+    CHECK(vtab->size == 48);
+    std::vector<ElfReloc> relocs = read_relocs(elf, ".rela" + vtab->name);
+    CHECK(relocs.size() == 6);
+    const char* method_names[6] = {"创建完毕", "加法", "除法", "计数加一",
+                                   "调用加法", "模"};
+    for (size_t i = 0; i < 6 && i < relocs.size(); ++i) {
+      CHECK(relocs[i].type == 257);  // R_AARCH64_ABS64
+      if (relocs[i].sym < syms.size()) {
+        CHECK(syms[relocs[i].sym].name ==
+              mangle_name(std::string(kWindow) + "." + method_names[i]));
+      }
+    }
+  }
+  // Globals are .bss (real IrGlobal has no initializer).
+  CHECK(elf.find(".bss." + mangle_name("示例.应用.计数")) != nullptr);
+  CHECK(elf.find(".bss." + mangle_name("示例.应用.空位")) != nullptr);
+  // Static class field is a .bss global.
+  CHECK(elf.find(".bss." + mangle_name(std::string(kWindow) + ".静态计数")) !=
+        nullptr);
+  // Div function traps on zero through td_panic_div_zero.
+  const ElfSectionInfo* div_text =
+      elf.find(".text." + mangle_name(std::string(kWindow) + ".除法"));
+  CHECK(div_text != nullptr);
+  if (div_text != nullptr) {
+    std::vector<ElfReloc> relocs = read_relocs(elf, ".rela" + div_text->name);
+    bool saw_trap = false;
+    for (const ElfReloc& r : relocs) {
+      if (r.type == 283 && r.sym < syms.size() &&
+          syms[r.sym].name == "td_panic_div_zero") {
+        saw_trap = true;
+      }
+    }
+    CHECK(saw_trap);
+  }
+  // Write greeting.o for the external checks in run_tests.py.
+  if (!out_dir.empty()) {
+    write_file(out_dir + "/greeting.o", obj.bytes);
+  }
+}
+
+void test_entry_fallback_name() {
+  // No events table: the backend still finds the handler by name.
+  IrModule mod = make_greeting_module();
+  mod.classes[0].events.clear();
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(vec_contains(obj.exported_symbols, "ANativeActivity_onCreate"));
+}
+
+void test_entry_missing() {
+  IrModule mod = make_greeting_module();
+  mod.classes[0].events.clear();
+  mod.functions.erase(mod.functions.begin());  // drop 创建完毕
+  mod.classes[0].methods.erase(mod.classes[0].methods.begin());
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(diags.has_errors());
+  CHECK(!diags.first_error().code.empty());
+  CHECK(diags.first_error().code == "TD-N-301");
+  CHECK(obj.bytes.empty());
+}
+
+void test_elf_structure() {
+  IrModule mod = make_greeting_module();
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  const std::vector<uint8_t>& b = obj.bytes;
+  CHECK(read_u16(b, 16) == 1);    // ET_REL
+  CHECK(read_u16(b, 18) == 183);  // EM_AARCH64
+  CHECK(b[4] == 2);               // ELFCLASS64
+  CHECK(b[5] == 1);               // ELFDATA2LSB
+  // Sections present (no plain .text: every function gets its own
+  // .text.<mangled> section, design §4.3).
+  for (const char* name :
+       {".rodata.str", ".data.rel.ro.tdstrtab", ".symtab", ".strtab",
+        ".shstrtab", ".debug_line", ".debug_info", ".eh_frame", ".comment"}) {
+    CHECK(elf.find(name) != nullptr);
+  }
+  // .comment content.
+  const ElfSectionInfo* comment = elf.find(".comment");
+  CHECK(comment != nullptr);
+  if (comment != nullptr) {
+    std::vector<uint8_t> bytes = elf.section_bytes(*comment);
+    CHECK(bytes_contain(bytes, "TieDirect 0.1-stage1"));
+  }
+  // .debug_line carries the handler's source line (12): the line program
+  // advances from the initial line 1 by 11 (DW_LNS_advance_line 0x03
+  // with LEB128 operand 0x0b) and then copies the row.
+  const ElfSectionInfo* line = elf.find(".debug_line");
+  CHECK(line != nullptr);
+  if (line != nullptr) {
+    std::vector<uint8_t> bytes = elf.section_bytes(*line);
+    bool saw_advance = false;
+    for (size_t i = 0; i + 1 < bytes.size(); ++i) {
+      if (bytes[i] == 0x03 && bytes[i + 1] == 0x0b) saw_advance = true;
+    }
+    CHECK(saw_advance);
+  }
+  // Undefined symbols: td_alloc is referenced by the entry wrapper
+  // (instance allocation) and td_array_new by 新数组.
+  std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+  bool saw_td_alloc = false, saw_td_array = false;
+  for (const ElfSymbolInfo& s : syms) {
+    if (s.name == "td_alloc" && s.shndx == 0) saw_td_alloc = true;
+    if (s.name == "td_array_new" && s.shndx == 0) saw_td_array = true;
+  }
+  CHECK(saw_td_alloc);
+  CHECK(saw_td_array);
+}
+
+void test_dex_stub() {
+  IrModule mod = make_greeting_module();
+  Diagnostics diags;
+  DexBackend backend(mod, nullptr, diags);
+  DexFile dex = backend.emit_dex();
+  CHECK(dex.bytes.empty());
+  CHECK(diags.has_errors());
+  CHECK(!diags.first_error().code.empty());
+  CHECK(diags.first_error().code == "TD-N-401");
+}
+
+void test_jni() {
+  // Offsets verified against the OpenJDK jni.h function table.
+  CHECK(jni_function_offset("FindClass") == 48);
+  CHECK(jni_function_offset("GetMethodID") == 264);
+  CHECK(jni_function_offset("NewGlobalRef") == 168);
+  CHECK(jni_function_offset("ExceptionOccurred") == 120);
+  CHECK(jni_function_offset("NewObjectA") == 240);
+  CHECK(jni_function_offset("CallObjectMethodA") == 288);
+  CHECK(jni_function_offset("CallIntMethodA") == 408);
+  CHECK(jni_function_offset("CallVoidMethodA") == 504);
+  CHECK(jni_function_offset("CallStaticObjectMethodA") == 928);
+  CHECK(jni_function_offset("CallStaticIntMethodA") == 1048);
+  CHECK(jni_function_offset("CallStaticVoidMethodA") == 1144);
+  CHECK(jni_function_offset("NoSuchFunction") == 0);
+
+  // Emit a static void call and check the CallStaticVoidMethodA table
+  // slot (offset 1144, imm12 143) is loaded via an LDR unsigned-offset
+  // word: 0xF9400000 base with imm12 == 143.
+  CodeBuffer buf;
+  JniCallSite site;
+  site.method.class_binary_name = "java/lang/System";
+  site.method.method_name = "gc";
+  site.method.descriptor = "()V";
+  site.method.is_static = true;
+  site.method.return_type = ty(IrTypeKind::Void);
+  emit_jni_call(buf, site, 0, 1, {}, 0, 1, 2);
+  bool saw_offset = false;
+  for (uint32_t w : buf.words()) {
+    if ((w & 0xFFC00000) == 0xF9400000 && ((w >> 10) & 0xFFF) == 143) {
+      saw_offset = true;
+    }
+  }
+  CHECK(saw_offset);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const std::string out_dir = argc > 1 ? argv[1] : "";
+  test_calling_convention();
+  test_frame_layout();
+  test_regalloc();
+  test_encoders();
+  test_const_int_large();
+  test_entry_found(out_dir);
+  test_entry_fallback_name();
+  test_entry_missing();
+  test_elf_structure();
+  test_dex_stub();
+  test_jni();
+  std::cout << "backend-aarch64: " << g_pass << " passed, " << g_fail
+            << " failed\n";
+  return g_fail == 0 ? 0 : 1;
+}

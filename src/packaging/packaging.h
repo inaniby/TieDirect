@@ -1,0 +1,61 @@
+// APK assembly (design §6.5, §1.2.11): .so + Manifest -> ZIP -> sign
+// (v1+v2+v3) -> in-memory self-verify -> ApkFile. Stage 1 has no DEX
+// and never writes an empty classes.dex.
+//
+// Signing configuration is set via setters before build_apk():
+//   - debug key: auto-generated on first use, reused from
+//     <project_dir>/.tie/debug.keystore (mode 0600). Never auto-made
+//     for release builds.
+//   - release: set_keystore(path, alias, password_file or env
+//     TIECC_KEYSTORE_PASSWORD); missing keystore -> PKG-421.
+//   - key password is read from a file (<=0600, else PKG-491 warning)
+//     or the TIECC_KEYSTORE_PASSWORD environment variable, never from
+//     a plaintext CLI flag (the CLI owns that rule; this class only
+//     receives the resolved password).
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "common/diagnostics.h"
+#include "manifest/manifest_decl.h"
+#include "packaging/artifact.h"
+
+namespace tiedirect {
+
+struct SigningConfig {
+  bool release = false;       // false = debug key
+  std::string keystore_path;  // release only
+  std::string key_alias;      // release only
+  std::string password;       // resolved by the caller (see header)
+  std::string project_dir;    // debug keystore lives here under .tie/
+  int key_bits = 2048;
+};
+
+class Packaging {
+ public:
+  Packaging(const SharedLibrary& so, const ManifestDecl& decl,
+            const std::vector<uint8_t>& manifest_axml, Diagnostics& diags);
+
+  void set_signing_config(const SigningConfig& config) {
+    signing_ = config;
+  }
+  void set_abi(const std::string& abi) { abi_ = abi; }
+  void set_page_size(size_t page_size) { page_size_ = page_size; }
+
+  // Full pipeline. Returns an empty ApkFile (bytes empty) + diagnostic
+  // on any failure; nothing is written to disk by this class.
+  ApkFile build_apk();
+
+ private:
+  SharedLibrary so_;
+  ManifestDecl decl_;
+  std::vector<uint8_t> manifest_axml_;
+  Diagnostics& diags_;
+  SigningConfig signing_;
+  std::string abi_ = "arm64-v8a";
+  size_t page_size_ = 4096;
+};
+
+}  // namespace tiedirect

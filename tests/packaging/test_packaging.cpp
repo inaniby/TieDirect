@@ -1,0 +1,552 @@
+// Packaging route unit tests (C route): CRC-32, bignum, RSA/PKCS#7,
+// keystore, ZIP assembly, linking (cross-gcc subprocess), full APK
+// build + in-memory self-verify, tamper detection.
+// Usage: test_packaging [fixtures-dir]
+//   fixtures-dir defaults to tests/packaging/fixtures (next to this file).
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <sys/stat.h>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "binding/binding_table.h"
+#include "common/crypto.h"
+#include "manifest/manifest_decl.h"
+#include "manifest/manifest_gen.h"
+#include "packaging/apk_verify.h"
+#include "packaging/artifact.h"
+#include "packaging/bignum.h"
+#include "packaging/hash_util.h"
+#include "packaging/linker.h"
+#include "packaging/packaging.h"
+#include "packaging/signer.h"
+#include "packaging/zip_writer.h"
+
+namespace fs = std::filesystem;
+using namespace tiedirect;
+using namespace packaging_detail;
+
+static int g_checks = 0;
+static int g_failures = 0;
+static void Check(bool ok, const std::string& name) {
+  ++g_checks;
+  if (ok) {
+    printf("PASS %s\n", name.c_str());
+  } else {
+    ++g_failures;
+    printf("FAIL %s\n", name.c_str());
+  }
+  fflush(stdout);  // never lose the trail on a later crash
+}
+static bool HasCode(const Diagnostics& d, const std::string& code) {
+  for (const auto& item : d.items())
+    if (item.code == code) return true;
+  return false;
+}
+static bool ReadFileBytes(const std::string& path,
+                          std::vector<uint8_t>* out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  *out = std::vector<uint8_t>(std::istreambuf_iterator<char>(f),
+                              std::istreambuf_iterator<char>());
+  return true;
+}
+
+static bool SystemOk(const std::string& cmd) {
+  return std::system(cmd.c_str()) == 0;
+}
+
+// Compile a .c fixture to a relocatable AArch64 .o with the cross gcc.
+static bool CompileFixture(const std::string& c_path,
+                           const std::string& o_path) {
+  std::string cmd = "aarch64-linux-gnu-gcc -c -fPIC -O2 \"" + c_path +
+                    "\" -o \"" + o_path + "\" 2>/dev/null";
+  return SystemOk(cmd);
+}
+
+int main(int argc, char** argv) {
+  fs::path fixtures = argc > 1
+                          ? fs::path(argv[1])
+                          : fs::path(__FILE__).parent_path() / "fixtures";
+  fs::path tmp = fs::temp_directory_path() / "tiedirect-test-packaging";
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+  fs::current_path(tmp);  // linker seam must not find src/runtime/ here
+
+  // 1. CRC-32 known vector.
+  {
+    std::string s = "123456789";
+    Check(Crc32Ieee(reinterpret_cast<const uint8_t*>(s.data()), s.size()) ==
+              0xCBF43926u,
+          "crc32: 123456789 -> 0xCBF43926");
+    Check(Crc32Ieee(nullptr, 0) == 0, "crc32: empty -> 0");
+  }
+
+  // 2. BigUint arithmetic.
+  {
+    BigUint two(2), thousand(1000), mod_pow = two.ModPow(BigUint(10), thousand);
+    Check(mod_pow == BigUint(24), "bignum: 2^10 mod 1000 == 24");
+    BigUint inv;
+    Check(BigUint::ModInverse(BigUint(3), BigUint(11), &inv) && inv == BigUint(4),
+          "bignum: 3^-1 mod 11 == 4");
+    BigUint q, r;
+    BigUint(100).DivMod(BigUint(7), &q, &r);
+    Check(q == BigUint(14) && r == BigUint(2), "bignum: 100 / 7 == 14 r 2");
+    BigUint p = GeneratePrime(64);
+    Check(p.BitLength() == 64 && IsProbablePrime(p, 20),
+          "bignum: 64-bit probable prime");
+  }
+
+  // 3. RSA 1024-bit keygen + sign/verify + tamper.
+  RsaKeyPair key1024;
+  {
+    Diagnostics d;
+    Check(generate_rsa_key(1024, "tie-debug", "CN=TieDirect Debug, O=TieDirect",
+                           &key1024, d),
+          "rsa: generate 1024-bit key");
+    std::vector<uint8_t> digest(32, 0xAB);
+    std::vector<uint8_t> sig = rsa_sign_pkcs1_sha256(key1024, digest);
+    Check(!sig.empty() && sig.size() == 128,
+          "rsa: signature is 128 bytes for 1024-bit key");
+    Check(rsa_verify_pkcs1_sha256(key1024.n, key1024.e, digest, sig),
+          "rsa: verify passes");
+    std::vector<uint8_t> bad_sig = sig;
+    bad_sig[10] ^= 0xFF;
+    Check(!rsa_verify_pkcs1_sha256(key1024.n, key1024.e, digest, bad_sig),
+          "rsa: tampered signature fails");
+    std::vector<uint8_t> bad_digest = digest;
+    bad_digest[0] ^= 0x01;
+    Check(!rsa_verify_pkcs1_sha256(key1024.n, key1024.e, bad_digest, sig),
+          "rsa: wrong digest fails");
+  }
+
+  // 4. PKCS#7 build/parse round-trip.
+  {
+    Diagnostics d;
+    std::vector<uint8_t> content = {'h', 'e', 'l', 'l', 'o'};
+    std::vector<uint8_t> der = build_pkcs7_signed_data(content, key1024, d);
+    Check(!der.empty(), "pkcs7: build");
+    Pkcs7Parsed parsed;
+    Check(parse_pkcs7_signed_data(der, &parsed) && parsed.ok,
+          "pkcs7: parse");
+    Check(parsed.content == content, "pkcs7: content round-trips");
+    auto want_digest = sha256(content.data(), content.size());
+    Check(parsed.message_digest ==
+              std::vector<uint8_t>(want_digest.begin(), want_digest.end()),
+          "pkcs7: messageDigest == SHA-256(content)");
+    BigUint n, e;
+    Check(parse_cert_pubkey(parsed.cert_der, &n, &e) &&
+              n.Compare(key1024.n) == 0,
+          "pkcs7: cert public key matches");
+    auto attrs_digest = sha256(parsed.auth_attrs_set.data(),
+                               parsed.auth_attrs_set.size());
+    Check(rsa_verify_pkcs1_sha256(
+              n, e,
+              std::vector<uint8_t>(attrs_digest.begin(), attrs_digest.end()),
+              parsed.signature),
+          "pkcs7: signature verifies");
+  }
+
+  // 5. Keystore save/load round-trip.
+  {
+    Diagnostics d;
+    std::string ks_path = (tmp / "debug.keystore").string();
+    Check(save_keystore(ks_path, key1024, "pw123", d),
+          "keystore: save");
+    struct stat st {};
+    Check(stat(ks_path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600,
+          "keystore: mode 0600");
+    RsaKeyPair loaded;
+    Diagnostics d2;
+    Check(load_keystore(ks_path, "pw123", &loaded, d2) &&
+              loaded.n.Compare(key1024.n) == 0 &&
+              loaded.d.Compare(key1024.d) == 0,
+          "keystore: load round-trips key");
+    RsaKeyPair wrong;
+    Diagnostics d3;
+    Check(!load_keystore(ks_path, "wrong", &wrong, d3) &&
+              HasCode(d3, "PKG-423"),
+          "keystore: wrong password -> PKG-423");
+    Check(key_fingerprint_hex(key1024).size() == 64,
+          "keystore: fingerprint is 64 hex chars");
+  }
+
+  // 6. DEFLATE stored-block round-trip.
+  {
+    std::vector<uint8_t> empty;
+    std::vector<uint8_t> one = {0x42};
+    std::vector<uint8_t> big(70000);
+    for (size_t i = 0; i < big.size(); ++i)
+      big[i] = static_cast<uint8_t>(i * 7);
+    auto rt = [](const std::vector<uint8_t>& in) {
+      std::vector<uint8_t> enc = deflate_stored(in);
+      std::vector<uint8_t> out;
+      return inflate_stored_blocks(enc.data(), enc.size(), &out) &&
+             out == in;
+    };
+    Check(rt(empty) && rt(one) && rt(big),
+          "deflate: stored round-trip (0/1/70000 bytes)");
+    std::vector<uint8_t> bad = {0x03, 0x00};  // BTYPE=01 (fixed Huffman)
+    std::vector<uint8_t> out;
+    Check(!inflate_stored_blocks(bad.data(), bad.size(), &out),
+          "deflate: compressed block rejected");
+  }
+
+  // 7. ZIP assembly: order, fixed timestamp, .so alignment, parse-back.
+  {
+    Diagnostics d;
+    std::vector<uint8_t> so_data(5000, 0x7F);
+    std::vector<ZipEntrySpec> entries = {
+        {"META-INF/MANIFEST.MF", {'x'}, 8, 1},
+        {"lib/arm64-v8a/libapp.so", so_data, 0, 4096},
+        {"AndroidManifest.xml", {'<', 'm', '/' , '>'}, 8, 1},
+        {"res/drawable/icon.png", {'p', 'n', 'g'}, 8, 1},
+    };
+    std::vector<uint8_t> zip;
+    Check(assemble_zip(entries, &zip, d), "zip: assemble");
+    ZipCentralDirectory cd;
+    Diagnostics d2;
+    Check(parse_zip_central(zip, &cd, d2), "zip: parse back");
+    Check(cd.entries.size() == 4 &&
+              cd.entries[0].name == "AndroidManifest.xml" &&
+              cd.entries[1].name == "res/drawable/icon.png" &&
+              cd.entries[2].name == "lib/arm64-v8a/libapp.so" &&
+              cd.entries[3].name == "META-INF/MANIFEST.MF",
+          "zip: fixed §6.5 entry order");
+    // Fixed DOS timestamp in every local header.
+    bool fixed = true;
+    for (const auto& e : cd.entries) {
+      size_t lh = e.local_header_offset;
+      uint16_t t = static_cast<uint16_t>(zip[lh + 10] |
+                                         (zip[lh + 11] << 8));
+      uint16_t dt = static_cast<uint16_t>(zip[lh + 12] |
+                                          (zip[lh + 13] << 8));
+      if (t != 0x0000 || dt != 0x0021) fixed = false;
+    }
+    Check(fixed, "zip: fixed 1980-01-01 timestamps");
+    Check(cd.entries[2].data_offset % 4096 == 0,
+          "zip: .so data offset page-aligned");
+    // Duplicate names -> PKG-403.
+    Diagnostics d3;
+    std::vector<uint8_t> out2;
+    std::vector<ZipEntrySpec> dup = {{"a.txt", {'1'}, 8, 1},
+                                     {"a.txt", {'2'}, 8, 1}};
+    Check(!assemble_zip(dup, &out2, d3) && HasCode(d3, "PKG-403"),
+          "zip: duplicate name -> PKG-403");
+  }
+
+  // 8-10. Linking (needs the cross gcc driver).
+  std::vector<uint8_t> app_so;
+  {
+    std::string app_c = (fixtures / "app.c").string();
+    std::string rt_c = (fixtures / "td_runtime.c").string();
+    std::string app_o = (tmp / "app.o").string();
+    Check(CompileFixture(app_c, app_o), "link: compile app fixture");
+    std::vector<uint8_t> app_obj;
+    Check(ReadFileBytes(app_o, &app_obj), "link: read app .o");
+    Check(elf_machine(app_obj) == 183, "link: app .o is AArch64");
+    Check(elf_has_symbol(app_obj, "ANativeActivity_onCreate"),
+          "link: app .o has root symbol");
+    LinkerConfig cfg;
+    cfg.runtime_c_path = rt_c;
+    LinkOptions opts;
+    Diagnostics d;
+    app_so = link_objects({app_obj}, cfg, opts, d);
+    Check(!app_so.empty() && !d.has_errors(), "link: .o -> .so");
+    Check(elf_machine(app_so) == 183 &&
+              elf_has_symbol(app_so, "ANativeActivity_onCreate"),
+          "link: .so machine + root symbol");
+    // Missing runtime path -> PKG-433.
+    LinkerConfig bad_cfg;
+    Diagnostics d2;
+    Check(link_objects({app_obj}, bad_cfg, opts, d2).empty() &&
+              HasCode(d2, "PKG-433"),
+          "link: missing runtime -> PKG-433");
+    // Driver seam with env runtime.
+    setenv("TIEDIRECT_RUNTIME_C", rt_c.c_str(), 1);
+    Diagnostics d3;
+    std::vector<uint8_t> seam_so =
+        linkObjectsToSharedLibrary({app_obj}, opts, d3);
+    Check(!seam_so.empty() && !d3.has_errors(),
+          "link: driver seam links via env runtime");
+    // D-INT-24：seam 链 APK .so 必须走 NDK clang（bionic）。断言
+    // DT_NEEDED 只有 bionic 库名、无 libc.so.6，VERNEED 无 GLIBC_*。
+    {
+      std::vector<std::string> needed = elf_needed_libraries(seam_so);
+      bool has_libc = false, has_glibc_so = false;
+      for (const std::string& lib : needed) {
+        if (lib == "libc.so") has_libc = true;
+        if (lib == "libc.so.6") has_glibc_so = true;
+      }
+      Check(has_libc && !has_glibc_so,
+            "link: NDK .so DT_NEEDED is bionic (libc.so, no libc.so.6)");
+      bool has_glibc_ver = false;
+      for (const std::string& name : elf_verneed_names(seam_so)) {
+        if (name.rfind("GLIBC_", 0) == 0 || name == "libc.so.6")
+          has_glibc_ver = true;
+      }
+      Check(!has_glibc_ver, "link: NDK .so has no GLIBC_* verneed");
+    }
+    // D-INT-24：同一批检测器必须能认出宿主 gcc 链出的 glibc .so
+    //（本节上方的 app_so 即宿主 gcc 产物），否则检查是摆设。
+    {
+      std::vector<std::string> needed = elf_needed_libraries(app_so);
+      bool has_glibc_so = false;
+      for (const std::string& lib : needed)
+        if (lib == "libc.so.6") has_glibc_so = true;
+      Check(has_glibc_so,
+            "link: detectors flag host-gcc .so (DT_NEEDED libc.so.6)");
+      bool has_glibc_ver = false;
+      for (const std::string& name : elf_verneed_names(app_so))
+        if (name.rfind("GLIBC_", 0) == 0) has_glibc_ver = true;
+      Check(has_glibc_ver,
+            "link: detectors flag host-gcc .so (GLIBC_* verneed)");
+    }
+    // Seam without a runtime but with td_* undefined symbols -> PKG-433.
+    unsetenv("TIEDIRECT_RUNTIME_C");
+    Diagnostics d4;
+    // (Run from a cwd without src/runtime/td_runtime.c.)
+    Check(linkObjectsToSharedLibrary({app_obj}, opts, d4).empty() &&
+              HasCode(d4, "PKG-433"),
+          "link: seam without runtime -> PKG-433");
+  }
+
+  // 11. Full APK build + self-verify.
+  std::vector<uint8_t> apk_bytes;
+  {
+    Check(!app_so.empty(), "apk: .so available from link step");
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "测试";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "app";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml = generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty() && !db.has_errors(), "apk: manifest generates");
+    SharedLibrary so;
+    so.bytes = app_so;
+    Diagnostics dp;
+    Packaging packaging(so, decl, axml, dp);
+    SigningConfig signing;
+    signing.project_dir = tmp.string();
+    signing.key_bits = 1024;  // fast debug key for tests
+    packaging.set_signing_config(signing);
+    ApkFile apk = packaging.build_apk();
+    for (const auto& item : dp.items())
+      printf("  build diag %s: %s\n", item.code.c_str(),
+             item.message.c_str());
+    Check(!apk.bytes.empty() && !dp.has_errors(), "apk: build_apk succeeds");
+    Check(apk.sha256 == sha256_hex(apk.bytes.data(), apk.bytes.size()),
+          "apk: sha256 matches recomputation");
+    {
+      // Golden: the built APK's entry list (names in §6.5 order).
+      Diagnostics dg;
+      ZipCentralDirectory cdg;
+      Check(parse_zip_central(apk.bytes, &cdg, dg),
+            "apk: golden zip parses");
+      std::string listing;
+      for (const auto& e : cdg.entries) listing += e.name + "\n";
+      std::ifstream gf(fs::path(__FILE__).parent_path() / "expected" /
+                       "apk-entries.txt");
+      std::string want((std::istreambuf_iterator<char>(gf)),
+                       std::istreambuf_iterator<char>());
+      Check(!want.empty() && listing == want,
+            "apk: golden entry list matches");
+    }
+    Check(fs::exists(tmp / ".tie" / "debug.keystore"),
+          "apk: debug keystore auto-created and reused");
+    Diagnostics dv;
+    VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
+    Check(vr.ok && vr.items.size() == 5, "apk: self-verify V-S1..V-S5 pass");
+    apk_bytes = apk.bytes;
+    // Rebuild: the debug key is reused, so the APK must be identical.
+    Diagnostics dp2;
+    Packaging packaging2(so, decl, axml, dp2);
+    packaging2.set_signing_config(signing);
+    ApkFile apk2 = packaging2.build_apk();
+    Check(apk2.bytes == apk.bytes, "apk: rebuild with reused key is identical");
+  }
+
+  // 12. Tamper with the .so payload -> self-verify fails.
+  {
+    Check(!apk_bytes.empty(), "tamper: apk available");
+    if (apk_bytes.empty()) {
+      printf("packaging: %d/%d passed (aborted: no APK)\n",
+             g_checks - g_failures, g_checks);
+      return 1;
+    }
+    // Find the .so payload via the central directory and flip a byte.
+    Diagnostics d;
+    ZipCentralDirectory cd;
+    Check(parse_zip_central(apk_bytes, &cd, d), "tamper: parse apk zip");
+    const ZipCentralEntry* so_entry = nullptr;
+    for (const auto& e : cd.entries)
+      if (e.name == "lib/arm64-v8a/libapp.so") so_entry = &e;
+    Check(so_entry != nullptr, "tamper: .so entry found");
+    if (so_entry != nullptr) {
+      std::vector<uint8_t> bad = apk_bytes;
+      bad[so_entry->data_offset + 100] ^= 0xFF;
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(bad, dv);
+      Check(!vr.ok, "tamper: flipped .so byte fails self-verify");
+      bool v1_failed = false;
+      for (const auto& item : vr.items)
+        if (item.id == "V-S1" && !item.passed) v1_failed = true;
+      Check(v1_failed, "tamper: flipped .so byte fails V-S1");
+    }
+  }
+
+  // 13. Tamper with the v2 signing block -> V-S2 fails.
+  {
+    size_t block_size = 0;
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> pairs;
+    Check(find_apk_signing_block(apk_bytes, &block_size, &pairs),
+          "tamper: signing block found");
+    // Locate the v2 pair value inside the block and flip a byte in it.
+    size_t eocd = 0;
+    {
+      // Recompute the block start from the EOCD.
+      Diagnostics d;
+      ZipCentralDirectory cd;
+      parse_zip_central(apk_bytes, &cd, d);
+      eocd = cd.eocd_offset;
+    }
+    uint32_t cd_offset = static_cast<uint32_t>(apk_bytes[eocd + 16]) |
+                         (static_cast<uint32_t>(apk_bytes[eocd + 17]) << 8) |
+                         (static_cast<uint32_t>(apk_bytes[eocd + 18]) << 16) |
+                         (static_cast<uint32_t>(apk_bytes[eocd + 19]) << 24);
+    size_t block_start = cd_offset - block_size;
+    size_t v2_value_off = block_start + 8 + 8 + 4;  // size + pair len + id
+    std::vector<uint8_t> bad = apk_bytes;
+    bad[v2_value_off + 40] ^= 0xFF;
+    Diagnostics dv;
+    VerifyResult vr = verify_apk_bytes(bad, dv);
+    bool v2_failed = false;
+    for (const auto& item : vr.items)
+      if (item.id == "V-S2" && !item.passed) v2_failed = true;
+    Check(!vr.ok && v2_failed, "tamper: flipped v2 byte fails V-S2");
+  }
+
+  // 14. sign_apk determinism: same key + same input -> identical bytes.
+  {
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "测试";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "app";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml = generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty(), "sign: manifest generates for determinism test");
+    Diagnostics d;
+    std::vector<ZipEntrySpec> entries = {
+        {"AndroidManifest.xml", axml, 8, 1},
+        {"lib/arm64-v8a/libapp.so", app_so, 0, 4096},
+    };
+    std::vector<uint8_t> unsigned_zip;
+    Check(assemble_zip(entries, &unsigned_zip, d), "sign: assemble unsigned");
+    Diagnostics d2;
+    std::vector<uint8_t> signed1 = sign_apk(unsigned_zip, key1024, d2);
+    Diagnostics d3;
+    std::vector<uint8_t> signed2 = sign_apk(unsigned_zip, key1024, d3);
+    Check(!signed1.empty() && signed1 == signed2,
+          "sign: same key signs deterministically");
+    Diagnostics dv;
+    Check(verify_apk_bytes(signed1, dv).ok,
+          "sign: deterministically signed apk verifies");
+  }
+
+  // 15. v2/v3 block values: Lp(signers sequence) + SPKI public key
+  // (D-INT-17). Guards the layout Android requires: the old writer
+  // emitted just Lp(signer) with the certificate as the public key,
+  // which verify-apk wrongly accepted and Android rejects at install.
+  {
+    size_t block_size = 0;
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> pairs;
+    Check(find_apk_signing_block(apk_bytes, &block_size, &pairs),
+          "v23: signing block found");
+    auto rd32 = [](const std::vector<uint8_t>& b, size_t off) {
+      return static_cast<uint32_t>(b[off]) |
+             (static_cast<uint32_t>(b[off + 1]) << 8) |
+             (static_cast<uint32_t>(b[off + 2]) << 16) |
+             (static_cast<uint32_t>(b[off + 3]) << 24);
+    };
+    for (uint32_t want_id : {0x7109871au, 0xf05368c0u}) {
+      const std::vector<uint8_t>* value = nullptr;
+      for (const auto& p : pairs)
+        if (p.first == want_id) value = &p.second;
+      Check(value != nullptr, "v23: block value present");
+      if (value == nullptr) continue;
+      bool is_v3 = want_id == 0xf05368c0u;
+      // Outer Lp must cover exactly the whole value.
+      uint32_t seq_len = rd32(*value, 0);
+      Check(seq_len + 4 == value->size(), "v23: outer Lp covers value");
+      // Inside: exactly one Lp(signer) covering exactly the sequence.
+      uint32_t signer_len = rd32(*value, 4);
+      Check(signer_len + 4 == seq_len, "v23: one signer fills sequence");
+      size_t o = 8;  // signer content starts here
+      uint32_t sd_len = rd32(*value, o);
+      o += 4;
+      size_t sd_start = o;
+      o += sd_len;
+      if (is_v3) {
+        Check(rd32(*value, o) == 26, "v23: v3 minSdk 26");
+        o += 4;
+        Check(rd32(*value, o) == 0x7fffffffu, "v23: v3 maxSdk 0x7fffffff");
+        o += 4;
+      }
+      uint32_t sigs_len = rd32(*value, o);
+      // D-INT-18: the signature algorithm ID must be 0x0103 (PKCS#1 v1.5
+      // + SHA-256); 0x0101 is RSASSA-PSS, which made Android verify the
+      // PKCS#1 bytes as PSS and reject the APK.
+      uint32_t sig_alg = rd32(*value, o + 8);
+      Check(sig_alg == 0x0103, "v23: sig algorithm is PKCS#1-SHA256");
+      o += 4 + sigs_len;
+      uint32_t pub_len = rd32(*value, o);
+      o += 4;
+      Check(o + pub_len == 8 + signer_len, "v23: signer ends at pubkey");
+      std::vector<uint8_t> pub(value->begin() + static_cast<long>(o),
+                               value->begin() + static_cast<long>(o + pub_len));
+      // The public key must be the cert's SPKI, not the certificate.
+      uint32_t dg_len = rd32(*value, sd_start);
+      // D-INT-18: the digest record's algorithm ID is the signature
+      // algorithm ID, 0x0103 (PKCS#1 v1.5 + SHA-256), not 0x0101 (PSS).
+      // signed_data: [digests_len][rec_len][algo][Lp digest]... so the
+      // algo sits at sd_start + 8.
+      Check(rd32(*value, sd_start + 8) == 0x0103,
+            "v23: digest algorithm is PKCS#1-SHA256");
+      size_t doff = sd_start + 4;
+      uint32_t certs_len = rd32(*value, doff + dg_len);
+      size_t coff = doff + dg_len + 4;
+      (void)certs_len;
+      uint32_t cert_len = rd32(*value, coff);
+      std::vector<uint8_t> cert(
+          value->begin() + static_cast<long>(coff + 4),
+          value->begin() + static_cast<long>(coff + 4 + cert_len));
+      packaging_detail::BigUint n, e;
+      Check(parse_cert_pubkey(cert, &n, &e), "v23: cert pubkey parses");
+      std::vector<uint8_t> spki = build_spki_der(n, e);
+      Check(pub == spki, "v23: public key is the cert SPKI");
+    }
+  }
+
+  printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
+  return g_failures == 0 ? 0 : 1;
+}

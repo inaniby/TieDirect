@@ -1,0 +1,6 @@
+1:1-1:25 StringLiteral StringLiteral "\"你好\\n世界\\t\\\"引\\\" \\\\ \\u4F60\""
+2:1-3:12 LongStringLiteral LongStringLiteral "[[多行\n长文本 \\n 不转义]]"
+4:1-4:3 CharLiteral CharLiteral "'A'"
+4:5-4:8 CharLiteral CharLiteral "'\\n'"
+4:10-4:12 CharLiteral CharLiteral "'你'"
+5:1-5:1 EOF EOF ""

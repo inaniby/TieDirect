@@ -1,0 +1,107 @@
+// ManifestDecl — the canonical manifest declaration table (design
+// §1.2.10, §6.1). This is the ONE definition.
+//
+// INTEGRATION NOTE: src/sema/manifest_collect.h currently carries a
+// provisional copy of ManifestDecl/ManifestFragment with the comment
+// "when manifest_decl.h lands, this struct moves there (same field
+// names)". That header must be switched to `#include
+// "manifest/manifest_decl.h"` and its local copies deleted; until then
+// do NOT include both headers in one translation unit. The fields
+// `permissions`, `fragments`, `capabilities`, `uses_features` and the
+// three helper methods below are kept name-for-name compatible with
+// the sema provisional copy so the switch is mechanical.
+#pragma once
+
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "common/source_table.h"
+
+namespace tiedirect {
+
+// One `@附加清单("...", 节点="...")` fragment, parsed into a structured
+// node at sema time (design §6.2: NOT passed through as a raw string).
+struct ManifestFragment {
+  std::string node;     // 节点="..." value, e.g. "activity"
+  std::string content;  // the XML fragment text (single root element)
+  SourceRange range;
+  std::string file_path;
+};
+
+// One <queries> entry (design §6.1): intent queries carry `action`,
+// package queries carry `name`, provider queries carry `name` (authority).
+struct QueryDecl {
+  std::string kind;    // "intent" | "package" | "provider"
+  std::string name;    // package name / provider authority ("" for intent)
+  std::string action;  // intent action ("" for package/provider)
+};
+
+// One application component (design §6.1 layer 3).
+struct ManifestComponent {
+  std::string kind;  // "activity" | "service" | "receiver" | "provider"
+  std::string name;  // android:name, e.g. "android.app.NativeActivity"
+  std::vector<std::pair<std::string, std::string>> attributes;
+};
+
+// One structured raw node from @附加清单 (task shape: `raw_nodes`).
+struct ManifestNode {
+  std::string name;   // element name, e.g. "uses-permission"
+  std::string mount;  // "manifest" | "application" | "activity" | "queries"
+  std::vector<std::pair<std::string, std::string>> attributes;
+  std::vector<ManifestNode> children;
+};
+
+struct ManifestDecl {
+  // --- Layer 1: source declarations (sema collects these) ---
+  std::vector<std::string> permissions;  // deduped, source order
+  std::vector<ManifestFragment> fragments;
+  std::vector<std::string> capabilities;  // capability names, source order
+  std::vector<std::string> uses_features;  // reserved for §6.1 layer 2
+
+  // --- Layer 3 / merged results ---
+  std::vector<ManifestComponent> components;  // stage 1: main Activity only
+  std::vector<ManifestNode> raw_nodes;        // parsed @附加清单 nodes
+  std::vector<QueryDecl> queries;             // merged queries
+
+  // --- Project configuration ---
+  int min_sdk = 26;
+  int target_sdk = 35;
+  std::string package_name;
+  std::string label;              // empty = fall back to package last segment
+  std::string version_name = "1.0";
+  int version_code = 1;
+  // .so base name for android.app.lib_name (without `lib` prefix / `.so`
+  // suffix). Empty = fall back to the package name's last segment (S1
+  // rule, see DEVIATIONS.md D-C6; the driver should set this to the
+  // output name explicitly).
+  std::string so_name;
+
+  bool has_permission(const std::string& name) const {
+    for (const auto& p : permissions)
+      if (p == name) return true;
+    return false;
+  }
+  void add_permission(const std::string& name) {
+    if (!has_permission(name)) permissions.push_back(name);
+  }
+  bool has_capability(const std::string& name) const {
+    for (const auto& c : capabilities)
+      if (c == name) return true;
+    return false;
+  }
+  // Effective .so base name for android.app.lib_name.
+  std::string effective_so_name() const {
+    if (!so_name.empty()) return so_name;
+    size_t dot = package_name.rfind('.');
+    if (dot != std::string::npos && dot + 1 < package_name.size())
+      return package_name.substr(dot + 1);
+    return package_name.empty() ? std::string("app") : package_name;
+  }
+  std::string effective_label() const {
+    if (!label.empty()) return label;
+    return effective_so_name();
+  }
+};
+
+}  // namespace tiedirect

@@ -1,0 +1,166 @@
+# A2 路偏差登记（语义分析 + HIR + IR）
+
+> 与 `stage1/STAGE1-DESIGN.md`（权威）及上级任务指令的偏差。凡设计稿内部
+> 自相矛盾处，登记所选的解释。凡上级任务与设计稿不一致处，以上级任务为准。
+
+## 语言与构建
+
+- **D-01** 实现语言 C++17（设计 §0 写 C++20，上级任务定 C++17，以 C++17 为准）。
+- **D-02** 无 Arena：所有权用 `std::unique_ptr`。`Sema` / `HirBuilder` 构造
+  签名与设计草图不同（无 `Arena&`；`HirBuilder` 另取 `SymbolTable&`、
+  泛型请求表、`BindingTable&`）。`HirBuilder::build()` 返回
+  `std::unique_ptr<HirModule>`，`Sema::run()` 返回原地标注的同一棵 AST
+ （`AstCompilationUnit*`，出错为 `nullptr`）。
+- **D-03** `Diagnostics::first_error()` 返回指针（无错时 `nullptr`），
+  设计草图返回引用（空时悬空，故改指针）。
+
+## 临时头文件（待 B / W1 / D 路落地后删除并改指）
+
+- **D-04** 仓内尚无 `src/`（基底 `ae0389c` 只有 `README.md`、`docs/`、
+  `stage0-probes/`、`stage1/`），parser / common / binding / manifest
+  均不存在。A2 在 `src/sema/` 内自写了临时头文件，均标
+  TEMPORARY / PROVISIONAL：`ast.h`（AST + `SourceLoc`/`SourceRange` +
+  `Diagnostic`/`Diagnostics`）、`binding_table.h`（只读查询）、
+  `ManifestDecl`（暂住 `src/sema/manifest_collect.h`）。字段名与设计草图
+  一致，待相关路落地后删除并改指 `common/source_table.h`、
+  `common/diagnostics.h`、`parser/ast.h`、`src/binding/binding_table.h`、
+  `src/manifest/manifest_decl.h`。
+
+## 语义
+
+- **D-05** 数值转换：第 3 步接受任意数值→数值（含窄化），不只拓宽。
+- **D-06** 值输出：第 7 步接受任意非空值 → `文本`。
+- **D-07** `#sys<main_pkg>` 的主包：取首文件包名，无包名时取模块名。
+- **D-08** 自动订阅集合含 `活动`（视作窗口等价类），设计只列
+  窗口 / 组件容器 / 自定义组件。
+- **D-09** `@code` 的 `#mem` 绑定方法：`resolved_type` 由 JVM 描述符映射
+  得到（非占位）。
+- **D-10** 语言判定顺序：先逐层校验值合法性（未知 → TD-F-502，
+  `en` → TD-F-505），再做冲突检查（TD-F-509）。一期只有 `zh` 合法，
+  故 TD-F-509 在一期实际不可达（两个合法且不同的值不存在）。
+- **D-11** 诊断码冲突：附录 A.1 与 §2.4 正文 / B 草案对 TD-F-501–508
+  的分配不一致。采用正文 / B 草案（501=接口、502=闭包、503=英文关键字、
+  506=顶层语句、507=`@外部Java文件`、508=透传注解）；附录的 502（未知语言
+  值）、503（文件声明位置非法）因正文未另用该码而沿用。
+- **D-12** 字符字面量类型为 `整数`（i32）。
+- **D-13** 空数组字面量 `{}` → `对象` 的数组。
+- **D-14** 键值循环挂在 HIR Iter 上（`loop_is_key_value`），IR 再展开为
+  迭代器协议 `迭代器()` / `有下一个()` / `下一个()`；`下一个()` 返回的
+  对偶对象字段假定为 `键` / `值`（待 stdlib 迭代器协议定稿后核对）。
+  列表循环长度：数组用 `array_len`，类用虚方法 `长度()`。
+- **D-15** `__td_init` 在每个 `创建` 序列末尾调用（类有 init 函数时）。
+- **D-16** 事件触发的返回值在表达式位置被丢弃（NullLit 占位）；语句位置
+  触发正常。
+- **D-17** 缺失返回检查是浅层的：方法体内任意位置出现 `返回` 即通过
+  TD-F-308，非全路径分析。
+- **D-18** `@编译条件` 只支持 `真` / `假` / `已定义(X)` / `未定义(X)` 的
+  左结合 `且` / `或` 链，无括号。
+- **D-19** `创建` 作用于 `@禁止创建对象` 的类报 TD-F-302（设计无专用码）。
+- **D-20** getter / setter 方法名取 `取<属性名>` / `置<属性名>`（上级任务），
+  设计 §3.8#1 措辞为 `属性读 标题()` / `属性写 标题(值)`，以后者为准的
+  表述被任务指令覆盖。
+
+## IR
+
+- **D-21** 文件 id：§3.5 称 0 保留给合成节点，§3.6 示例却以
+  `; file 0 = 主窗口.t` 作真实文件。采 §3.6：文件 id 为 0..N-1 的真实文件；
+  合成节点继承其语法归属点的位置。`SourceLoc::file` 为无符号数，无 -1
+  标记；`verify_ir` 检查 7 为 `file_id < files.size()`。
+- **D-22** 显式 `订阅事件()` 在 IR 层降为 Nop：注册集中在 `__td_init`，
+  §4.7 的 `call_native` 清单无订阅符号。
+- **D-23** `td_event_fire` 的参数打包：无参传空指针；有参以
+  `new_array` + `store_elem` 打包为 `对象` 数组。运行时拆包布局为后端约定。
+- **D-24** `@code` 调用的 IR 签名是尽力而为：返回类型取片段声明的
+  `result_type`（未知时为空）；Tiecode 侧虚调用按方法名 + 参数个数匹配
+  虚表槽（片段内无完整签名）；`call_binding` 签名由实参类型拼出。
+- **D-25** `属于` 的 IR 形态：设计 §3.8#8 描述为 check_cast 的检查部分 +
+  cmp；IR 将其融合为一条 `is_instance` 指令（不陷阱、产 bool）。
+  `check_cast` 保留陷阱形态。
+- **D-26** 文本 `==` / `!=` 降为文本值上的 `eq` / `ne`；内容比较由后端实现
+  （§4.7 无 `td_string_equals`）。
+- **D-27** 文本 `+` 降为 `call_native td_string_concat`（§4.7）。
+- **D-28** 计数循环方向：步长为负数字面量时用 `gt` 比较；步长非常量时
+  用 `lt`（运行时符号不追踪）。
+- **D-29** `HirStmt` 新增 `loop_key_type` / `loop_value_type` 字段，
+  由 Desugar 从映射的泛型实参填入；缺失时 IR 回退为 `对象`。
+- **D-30** `HirEvent` 不带处理函数名；IR 层由处理函数方法中限定名以
+  `.<事件名>` 结尾者推导。
+- **D-31** `vtable_slot_for` 失败返回 -1（槽位 0 合法，不能表失败）；
+  虚调用目标缺失时 lowering 报 TD-I-102。
+- **D-32** `IrBuilder::build()` 按限定名排序类与函数（设计 §3.2 确定性
+  顺序）；`HirModule` 保持源码顺序。
+- **D-33** `verify_ir` 的支配分析只在可达块上进行；不可达块本身已是
+  TD-I-101 错误。
+- **D-34** `ir_type_from` 中元组 → `对象`、函数值 → `ptr`（一期二者不到 IR，
+  映射只防 stray 节点崩溃）。
+
+- **D-35** 泛型实例化具体名：对限定的泛型名做 mangling（含包名），如包
+  `示例` 中的 `集合<文本>` → `示例.集合__文本`（设计 §3.2 示例只写了
+  非限定名）。
+- **D-36** 名字解析：词法作用域步（局部变量、当前类成员）直接获胜
+  （遮挡，非歧义）；歧义 TD-F-301 只在类名解析步之间判定（同文件 →
+  同包 → 显式导入 → 全限定名），见设计 §2.7 Attribute 遍。
+- **D-37** `空` 字面量：只许赋给可空类型（设计 §3.2），转换步记 None
+  （无指令）；赋给非可空类型报 TD-F-302。
+- **D-38** 未决议的 `#名称` 报 TD-F-301（与普通名字解析同一文案，
+  设计 §2.5.1）；TD-F-402 覆盖 `#sys` / `#mem` / `#get` / `#set` /
+  `#expr` 的结构性失败与 Java 侧未找到。
+- **D-39** `resolve_overload`：参数形态失败（空位无默认值、实参过多）
+  报 TD-F-303，不再与“无匹配重载”共用 TD-F-301（`fill_defaults`
+  本就按 303 报，决议层先拒是缺口）。
+
+- **D-40** `Sema` 新增 `symbol_table_mut()`：HIR 需要可变符号表
+  （Desugar 解析泛型实例化），`symbol_table()` 只读口不够驱动层用。
+- **D-41** `文本.输出` 的内置决议覆盖两种接收者形态：文本值
+  （`s.输出(...)`）与静态形态（`文本.输出(...)`，其决议目标为
+  `ensure_builtins` 登记的内置方法符号）；后者原实现只走了静态调用，
+  未标 `is_builtin_call`，违反与 B/D 路的集成契约，已修复。
+  `文本.输出` 以外无其他内置方法（一期）。
+
+- **D-42** 事件原生调用（`td_event_register` / `td_event_fire`）的
+  handle 形参：运行时签名写 `i64`，IR 层传对象引用（后端降为句柄）。
+  `verify_ir` 在该位置接受任意引用类型，不按 i64 强求。
+- **D-43** HIR 调用约定：实例方法（含事件处理函数与 `__td_init`）的
+  `param_names[0]` 为 `本对象`（签名 params 列表不含隐式 this）；
+  IR 按此约定把槽位 0 作为 this，真实参数自槽位 1 起映射。
+
+## 接口改动（相对设计草图）
+
+- `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；
+  `Sema::run() -> AstCompilationUnit*`；`Sema::symbol_table()`（只读）、
+  `Sema::symbol_table_mut()`（HIR 用，见 D-40）、
+  `Sema::generic_instantiations()`、`Sema::manifest_decl()`、
+  `Sema::events()` / `event_blocks()` / `subscriptions()`。
+- `HirBuilder(AstCompilationUnit*, SymbolTable&, const vector<GenericInstantiation>&, const BindingTable&, Diagnostics&)`；
+  `HirBuilder::build() -> unique_ptr<HirModule>`。HIR 调用约定（D-43）：
+  实例方法的 `HirFunction::param_names[0]` 为 `本对象`。
+- `Desugar` 构造取 `SymbolTable&`（非常量）、`TypeInterner&`、
+  `BindingTable&`、`HirModule&`、`Diagnostics&`。
+- `IrBuilder(HirModule*, Diagnostics&)`；`IrBuilder::build() -> unique_ptr<IrModule>`。
+- `bool verify_ir(const IrModule&, Diagnostics&)`；自由函数
+  `std::string print_ir(const IrModule&)`、`
+  std::string print_hir(const HirModule&)`。
+- `IrModule::binding_refs` 为首次使用顺序的去重绑定 id 列表；
+  `IrFunction::locals` 不含参数（参数在 `params` 中，槽位 0..n-1）。
+
+## TD 诊断码实际使用
+
+- Sema：TD-F-301（未找到 / 重复 / 歧义 / 关键字作标识符）、TD-F-302
+  （类型不匹配）、TD-F-303（调用参数 / 注解错误）、TD-F-304（等待）、
+  TD-F-305（异步返回类型）、TD-F-306（异步 / 接口 / 闭包等“暂不支持”族）、
+  TD-F-307（编译条件非常量）、TD-F-308（返回）、TD-F-309（循环外
+  退出/跳过）、TD-F-310（常量赋值）、TD-F-311（事件块未订阅）、
+  TD-F-402（`#` 引用求解失败）、TD-F-403（`@code` 标签）、
+  TD-F-502（未知语言值）、TD-F-503（文件声明位置非法）、TD-F-505
+  （`en`）、TD-F-507（`@外部Java文件`）、TD-F-508（透传注解）、
+  TD-F-509（语言冲突，一期不可达，见 D-10）、TD-F-204（属性作调用）；
+  MFT-301 / MFT-302 / MFT-303 / MFT-304 /
+  MFT-321（Manifest）。TD-F-101–104、201、202 属词法 / 解析器，
+  Sema 不发。TD-F-203、TD-F-401 本轮实现未发出（203 `创建` 参数、
+  401 `#` 引用失败均由 302 / 402 覆盖）；TD-F-501、506 未在本轮触发
+  （501 接口、506 顶层语句）。
+- `@code` B 子集越界整块报 TD-F-504；`#` 引用缺失写回时 IR 拒绝
+  （TD-I-102）。
+- HIR：TD-I-102（脱糖 / lowering 失败）、TD-F-306（`await` 到达 HIR 时拒绝）。
+- IR：TD-I-101（verify 结构性失败）、TD-I-102（HIR→IR lowering 失败）、
+  TD-I-103（verify 类型不一致）。

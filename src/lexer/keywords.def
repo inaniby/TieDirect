@@ -1,0 +1,46 @@
+// 关键字注册表数据文件：拼写 → 规范种 → 语言（设计 §2.1 / §2.2）。
+// 每行一条，全表唯一确定；拼写列不得重复。
+// 列 1：源码拼写（UTF-8 字面量）；列 2：规范种（TokenKind）；
+// 列 3：语言（Zh / En）。一期只有 Zh 行。
+// 用法：keywords.cpp 以 TIE_KEYWORD 宏展开本文件生成静态只读表。
+// 注意：“整数 / 文本” 等基本类型名不进表（设计 §2.1：类型名
+// 是普通标识符，语义分析期由内置类型表解析；只有“逻辑型”例外）。
+// “导入”不在设计 §2.2 的 34 行表内，但 §2.3 #2 与 DECISIONS.md
+// 第 3 条定稿了导入语句形态，故补第 35 行（见 A1 偏差登记）。
+// “接口”不进表：接口是第 1 阶段不做项，见 TD-F-501。
+
+TIE_KEYWORD("包名", KwPackage, Zh)
+TIE_KEYWORD("类", KwClass, Zh)
+TIE_KEYWORD("继承", KwInherit, Zh)
+TIE_KEYWORD("变量", KwVar, Zh)
+TIE_KEYWORD("常量", KwConst, Zh)
+TIE_KEYWORD("为", KwWei, Zh)
+TIE_KEYWORD("本对象", KwThis, Zh)
+TIE_KEYWORD("父对象", KwSuper, Zh)
+TIE_KEYWORD("属于", KwBelongs, Zh)
+TIE_KEYWORD("创建", KwCreate, Zh)
+TIE_KEYWORD("返回", KwReturn, Zh)
+TIE_KEYWORD("结束", KwEnd, Zh)
+TIE_KEYWORD("属性", KwProperty, Zh)
+TIE_KEYWORD("事件", KwEvent, Zh)
+TIE_KEYWORD("定义事件", KwDefineEvent, Zh)
+TIE_KEYWORD("订阅事件", KwSubscribeEvent, Zh)
+TIE_KEYWORD("方法", KwMethod, Zh)
+TIE_KEYWORD("属性读", KwPropRead, Zh)
+TIE_KEYWORD("属性写", KwPropWrite, Zh)
+TIE_KEYWORD("假如", KwMatch, Zh)
+TIE_KEYWORD("是", KwCase, Zh)
+TIE_KEYWORD("如果", KwIf, Zh)
+TIE_KEYWORD("则", KwThen, Zh)
+TIE_KEYWORD("否则", KwElse, Zh)
+TIE_KEYWORD("且", KwAnd, Zh)
+TIE_KEYWORD("或", KwOr, Zh)
+TIE_KEYWORD("循环", KwLoop, Zh)
+TIE_KEYWORD("退出循环", KwBreak, Zh)
+TIE_KEYWORD("跳过循环", KwContinue, Zh)
+TIE_KEYWORD("等待", KwAwait, Zh)
+TIE_KEYWORD("真", KwTrue, Zh)
+TIE_KEYWORD("假", KwFalse, Zh)
+TIE_KEYWORD("空", KwEmpty, Zh)
+TIE_KEYWORD("逻辑型", KwBoolType, Zh)
+TIE_KEYWORD("导入", KwImport, Zh)

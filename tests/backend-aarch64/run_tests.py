@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Backend-aarch64 external tests.
+
+Builds the in-process test program (test_backend.cpp), runs it (it writes
+greeting.o), then cross-checks the object with the host aarch64 toolchain:
+  * readelf -h/-S/-s/-r structure checks,
+  * link greeting.o + td_runtime.c into a .so,
+  * run a qemu-aarch64 harness that calls ANativeActivity_onCreate and
+    checks stdout for the greeting,
+  * diff golden files (tests/backend-aarch64/expected/).
+
+Usage:
+  python3 tests/backend-aarch64/run_tests.py [--update-goldens]
+
+Exit code 0 when every check passes. Build warnings are errors
+(-Wall -Wextra -Werror on the host build; -Wall -Wextra -Werror on the
+cross build of td_runtime.c).
+"""
+import argparse
+import difflib
+import os
+import re
+import subprocess
+import sys
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+TEST_DIR = os.path.join(REPO, "tests", "backend-aarch64")
+EXPECTED_DIR = os.path.join(TEST_DIR, "expected")
+BUILD_DIR = os.path.join(TEST_DIR, ".build")
+
+# Undefined dynamic symbols a linked .so may still carry (libc only,
+# plus the weak CRT bookkeeping symbols gcc injects into shared objects).
+ALLOWED_UNDEFINED = {
+    "malloc", "free", "strlen", "strcmp", "memcpy", "memset", "abort",
+    "fputs", "fputc", "fflush", "fprintf", "fwrite", "stderr", "stdout",
+    "__stack_chk_fail", "__fprintf_chk",
+    "_ITM_deregisterTMCloneTable", "_ITM_registerTMCloneTable",
+    "__gmon_start__", "__cxa_finalize",
+}
+
+PASS = 0
+FAIL = 0
+
+
+def check(cond, label):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  PASS {label}")
+    else:
+        FAIL += 1
+        print(f"  FAIL {label}")
+    return cond
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--update-goldens", action="store_true",
+                        help="regenerate tests/backend-aarch64/expected/*")
+    args = parser.parse_args()
+
+    os.makedirs(BUILD_DIR, exist_ok=True)
+
+    print("== host build: test program ==")
+    test_bin = os.path.join(BUILD_DIR, "test_backend")
+    backend_dir = os.path.join(REPO, "src", "backend-aarch64")
+    common_dir = os.path.join(REPO, "src", "common")
+    r = run([
+        "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+        "-I", os.path.join(REPO, "src"),
+        os.path.join(TEST_DIR, "test_backend.cpp"),
+    ] + [os.path.join(backend_dir, f)
+         for f in sorted(os.listdir(backend_dir))
+         if f.endswith(".cpp")] + [
+        os.path.join(REPO, "src", "backend-dex", "dex_stub.cpp"),
+        # Integration: the real Diagnostics lives in common (the
+        # provisional sema/ast.h it replaced was header-only).
+        os.path.join(common_dir, "diagnostics.cpp"),
+        os.path.join(common_dir, "source_table.cpp"),
+        os.path.join(common_dir, "utf8.cpp"),
+        os.path.join(common_dir, "crypto.cpp"),
+        "-o", test_bin,
+    ])
+    check(r.returncode == 0, "test program builds with 0 warnings")
+    if r.returncode != 0:
+        print(r.stderr[:4000])
+        return 1
+
+    print("== in-process tests ==")
+    r = run([test_bin, BUILD_DIR])
+    print(r.stdout, end="")
+    if r.returncode != 0:
+        check(False, "in-process tests pass")
+        return 1
+    check("0 failed" in r.stdout, "in-process tests pass")
+
+    greeting_o = os.path.join(BUILD_DIR, "greeting.o")
+    check(os.path.exists(greeting_o), "greeting.o written")
+
+    print("== readelf structure checks ==")
+    r = run(["aarch64-linux-gnu-readelf", "-h", greeting_o])
+    check("REL (Relocatable file)" in r.stdout, "ELF header: ET_REL")
+    check("Machine:" in r.stdout and "AArch64" in r.stdout,
+          "ELF header: EM_AARCH64")
+
+    r = run(["aarch64-linux-gnu-readelf", "-sW", greeting_o])
+    syms = r.stdout
+    check("ANativeActivity_onCreate" in syms and "FUNC" in syms,
+          "ANativeActivity_onCreate exported as FUNC")
+    check("__td_string_table" in syms, "__td_string_table symbol present")
+    check("__td_string_table_count" in syms,
+          "__td_string_table_count symbol present")
+    check("td_print" in syms and "UND" in syms, "td_print undefined (runtime)")
+    check("td_alloc" in syms, "td_alloc referenced (entry wrapper)")
+    check("td_string_from_utf8" in syms,
+          "td_string_from_utf8 referenced (handler)")
+
+    r = run(["aarch64-linux-gnu-readelf", "-SW", greeting_o])
+    sections = r.stdout
+    check(".rodata.str" in sections, "section .rodata.str present")
+    check(".data.rel.ro.tdstrtab" in sections, "section .data.rel.ro.tdstrtab present")
+    check(".debug_line" in sections, "section .debug_line present")
+    check(".debug_info" in sections, "section .debug_info present")
+    check(".eh_frame" in sections, "section .eh_frame present")
+    check(".comment" in sections, "section .comment present")
+    check(".vtable" in sections, "vtable section present")
+
+    r = run(["aarch64-linux-gnu-readelf", "-rW", greeting_o])
+    relocs = r.stdout
+    check("R_AARCH64_CALL26" in relocs, "CALL26 relocs present")
+    check("R_AARCH64_ADR_PREL_PG_HI21" in relocs,
+          "ADR_PREL_PG_HI21 relocs present")
+    check("R_AARCH64_ADD_ABS_LO12_NC" in relocs,
+          "ADD_ABS_LO12_NC relocs present")
+    check("R_AARCH64_ABS64" in relocs, "ABS64 relocs present (vtable/table)")
+
+    print("== cross build: runtime + link .so ==")
+    runtime_o = os.path.join(BUILD_DIR, "td_runtime.o")
+    r = run(["aarch64-linux-gnu-gcc", "-O2", "-fPIC", "-Wall", "-Wextra",
+             "-Werror", "-c", os.path.join(REPO, "src", "runtime", "td_runtime.c"),
+             "-o", runtime_o])
+    check(r.returncode == 0, "td_runtime.c compiles with 0 warnings")
+    if r.returncode != 0:
+        print(r.stderr[:4000])
+
+    so_path = os.path.join(BUILD_DIR, "libgreeting.so")
+    r = run(["aarch64-linux-gnu-gcc", "-shared", greeting_o, runtime_o,
+             "-o", so_path])
+    check(r.returncode == 0, "greeting.o + td_runtime.o link into .so")
+    if r.returncode != 0:
+        print(r.stderr[:4000])
+        return 1
+
+    r = run(["aarch64-linux-gnu-readelf", "--dyn-syms", "-W", so_path])
+    undef = set()
+    for line in r.stdout.splitlines():
+        m = re.match(
+            r"\s*\d+:\s+[0-9a-f]+\s+\d+\s+\S+\s+\S+\s+\S+\s+UND\s+(\S+)",
+            line)
+        if m:
+            name = m.group(1)
+            name = name.split("@")[0]  # strip version suffix
+            undef.add(name)
+    extra = undef - ALLOWED_UNDEFINED
+    check(not extra,
+          f".so undefined symbols are libc-only (extra: {sorted(extra)})")
+
+    print("== qemu execution: ANativeActivity_onCreate ==")
+    harness_c = os.path.join(BUILD_DIR, "harness.c")
+    with open(harness_c, "w") as f:
+        f.write("extern void ANativeActivity_onCreate(void*, void*, long);\n"
+                "int main(void) {\n"
+                "  ANativeActivity_onCreate((void*)0, (void*)0, 0);\n"
+                "  return 0;\n"
+                "}\n")
+    harness = os.path.join(BUILD_DIR, "harness")
+    # Static link: qemu-aarch64 has no sysroot here, so the harness must
+    # not need /lib/ld-linux-aarch64.so.1 at run time.
+    r = run(["aarch64-linux-gnu-gcc", "-O2", "-static", harness_c,
+             greeting_o, runtime_o, "-o", harness])
+    check(r.returncode == 0, "qemu harness links (static, no .so path)")
+    if r.returncode == 0:
+        r = run(["qemu-aarch64", harness])
+        check(r.returncode == 0, "harness exits 0 under qemu-aarch64")
+        check("你好 TieDirect" in r.stdout,
+              "harness prints 你好 TieDirect to stdout")
+        if "你好 TieDirect" not in r.stdout:
+            print(f"  stdout was: {r.stdout!r} stderr: {r.stderr!r}")
+
+    print("== golden files ==")
+    goldens = {
+        "symbols.txt": ["aarch64-linux-gnu-readelf", "-sW", greeting_o],
+        "sections.txt": ["aarch64-linux-gnu-readelf", "-SW", greeting_o],
+        "relocs.txt": ["aarch64-linux-gnu-readelf", "-rW", greeting_o],
+        "disasm.txt": ["aarch64-linux-gnu-objdump", "-d", greeting_o],
+        "debugline.txt": ["aarch64-linux-gnu-readelf",
+                          "--debug-dump=decodedline", greeting_o],
+    }
+    for name, cmd in goldens.items():
+        r = run(cmd)
+        path = os.path.join(EXPECTED_DIR, name)
+        if args.update_goldens:
+            os.makedirs(EXPECTED_DIR, exist_ok=True)
+            with open(path, "w") as f:
+                f.write(r.stdout)
+            check(r.returncode == 0, f"golden {name} regenerated")
+            continue
+        if not os.path.exists(path):
+            check(False, f"golden {name} exists")
+            continue
+        with open(path) as f:
+            expected = f.read()
+        if r.stdout == expected:
+            check(True, f"golden {name} matches")
+        else:
+            check(False, f"golden {name} matches")
+            diff = list(difflib.unified_diff(
+                expected.splitlines(), r.stdout.splitlines(),
+                fromfile=f"expected/{name}", tofile=f"actual/{name}"))[:40]
+            print("\n".join(diff))
+
+    print(f"\nbackend-aarch64 external: {PASS} passed, {FAIL} failed")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

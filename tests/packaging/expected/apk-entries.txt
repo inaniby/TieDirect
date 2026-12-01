@@ -1,0 +1,5 @@
+AndroidManifest.xml
+lib/arm64-v8a/libapp.so
+META-INF/MANIFEST.MF
+META-INF/TIE-DEBUG.RSA
+META-INF/TIE-DEBUG.SF

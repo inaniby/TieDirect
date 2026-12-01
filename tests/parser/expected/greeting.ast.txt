@@ -1,0 +1,11 @@
+CompilationUnit
+  Package: 示例
+  Import: 结绳.安卓
+  Class: 问候 : 活动
+    Method: 创建()
+      Block
+        ExprStmt
+          Call
+            Field: .输出
+              Ident: 文本
+            String: "你好 TieDirect"

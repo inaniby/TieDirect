@@ -1,0 +1,248 @@
+// ir.h -- TieDirect IR (stage 1).
+// Three-address code, no SSA. Every value carries a static type, every
+// call carries a full signature, every instruction carries a SourceRange.
+// Conventions (STAGE1-DESIGN.md §3):
+//   * Temporary variables are single-assignment (%tN), and a definition
+//     must dominate all of its uses (checked by verify_ir).
+//   * Values only cross basic-block boundaries through local slots.
+//   * Deterministic ordering: classes / functions by qualified name.
+//   * kIrVersion = 1.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common/source_table.h"  // SourceRange
+#include "sema/types.h"  // Type / FunctionSignature (sema types)
+
+namespace tiedirect {
+
+inline constexpr int kIrVersion = 1;
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+enum class IrTypeKind {
+  Void,
+  Bool,
+  I8,
+  I16,
+  I32,
+  I64,
+  U8,
+  U16,
+  U32,
+  U64,
+  F32,
+  F64,
+  Text,
+  Object,
+  Class,   // a named class type; qualified_name set
+  Array,   // element type set
+  Task,    // element type set
+  Ptr      // raw pointer (opaque, e.g. event args pack)
+};
+
+struct IrType {
+  IrTypeKind kind = IrTypeKind::Void;
+  bool nullable = false;
+  std::string qualified_name;  // for Class
+  std::shared_ptr<IrType> element;  // Array / Task
+
+  bool operator==(const IrType& other) const;
+  bool operator!=(const IrType& other) const { return !(*this == other); }
+  std::string to_string() const;  // source spelling (e.g. "整数", "文本?")
+  std::string ir_name() const;    // short IR spelling ("i32", "text", ...)
+};
+
+IrType ir_type_from(const Type* t);
+
+// ---------------------------------------------------------------------------
+// Signatures
+// ---------------------------------------------------------------------------
+
+struct IrSignature {
+  IrType return_type;
+  std::vector<IrType> params;
+  bool has_this = false;
+  IrType this_type;  // valid when has_this
+  bool is_static = false;
+  std::string name;           // method name (unqualified)
+  std::string qualified_name; // "Class.method" (or "" for builtins)
+  std::string to_string() const;
+};
+
+IrSignature ir_signature_from(const FunctionSignature& sig);
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+struct IrValue {
+  enum class Kind {
+    None,       // no value (void result)
+    Temp,       // %tN (id = N)
+    ConstInt,   // int_value (also used for i64/u8/u16/u32/u64 constants)
+    ConstFloat, // float_value
+    ConstBool,  // bool_value
+    ConstNull,  // null literal (typed)
+    StringLit,  // string table id (id)
+    GlobalRef,  // a function/global symbol (name)
+    Param,      // incoming parameter (id = param index)
+    Slot        // local slot (id = slot number, name = source name)
+  };
+  Kind kind = Kind::None;
+  IrType type;
+  uint32_t id = 0;
+  int64_t int_value = 0;
+  double float_value = 0.0;
+  bool bool_value = false;
+  std::string name;
+
+  bool has_value() const { return kind != Kind::None; }
+  std::string to_string() const;
+};
+
+// ---------------------------------------------------------------------------
+// Instructions
+// ---------------------------------------------------------------------------
+
+enum class IrOp : uint16_t {
+  Nop,
+  ConstInt,      // result = immediate int_value
+  ConstString,   // result = string table id
+  Copy,          // result = operand[0]
+  Add, Sub, Mul, Div, Mod,
+  Neg, Not,
+  And, Or, Xor, Shl, Shr,
+  Eq, Ne, Lt, Le, Gt, Ge,
+  Conv,          // result = operand[0] converted to result.type
+  IsInstance,    // result bool = operand[0] is class_name (no trap)
+  LoadField,     // result = operand[0].field_name
+  StoreField,    // operand[0].field_name = operand[1]
+  LoadLocal,     // result = slot (id)
+  StoreLocal,    // slot (id) = operand[0]
+  LoadStatic,    // result = symbol (static field)
+  StoreStatic,   // symbol = operand[0]
+  LoadElem,      // result = operand[0][operand[1]]
+  StoreElem,     // operand[0][operand[1]] = operand[2]
+  ArrayLen,      // result = length of operand[0]
+  Alloc,         // result = new object of class_name
+  NewArray,      // result = new array of element type, operand[0] = length
+  Call,          // static call; symbol = qualified name
+  CallVirtual,   // slot = vtable slot; symbol = method name
+  CallBuiltin,   // symbol = builtin name (e.g. "td_print")
+  CallBinding,   // symbol = binding id ("bind<N>:<member>")
+  CallNative,    // symbol = runtime symbol (see §4.7, e.g. td_string_from_utf8)
+  Jump,          // operand[0] = target block id
+  Branch,        // operand[0] = cond, operand[1] = then bb, operand[2] = else bb
+  Return,        // operand[0] = value (or none for void)
+  Unreachable,   // no fall-through; marks a dead end
+  CheckNull,     // operand[0] must not be null (traps: td_panic_null)
+  CheckBounds,   // operand[0] index in range of operand[1] array
+  CheckCast,     // operand[0] must be class_name (traps: td_panic_cast)
+  Box, Unbox     // reserved (value boxing, not used in stage 1)
+};
+
+bool ir_op_is_terminator(IrOp op);
+const char* ir_op_name(IrOp op);
+
+struct IrInstruction {
+  IrOp op = IrOp::Nop;
+  IrValue result;                     // None for void / store / terminator
+  std::vector<IrValue> operands;
+  IrSignature signature;              // calls only (has_signature)
+  bool has_signature = false;
+  std::string symbol;                 // Call: qualified name; CallBuiltin:
+                                      // builtin name; CallBinding: binding
+                                      // id; CallNative: runtime symbol;
+                                      // Load/StoreStatic: field name
+  std::string field_name;             // Load/StoreField
+  std::string class_name;             // Alloc / CheckCast / IsInstance /
+                                      // Load/StoreField receiver class
+  uint32_t slot = 0;                  // CallVirtual: vtable slot;
+                                      // Load/StoreLocal: local slot
+  SourceRange range;
+};
+
+// ---------------------------------------------------------------------------
+// Functions / classes / module
+// ---------------------------------------------------------------------------
+
+struct IrParam {
+  std::string name;
+  IrType type;
+  uint32_t slot = 0;
+};
+
+struct IrLocal {
+  std::string name;
+  IrType type;
+  uint32_t slot = 0;
+};
+
+struct IrBasicBlock {
+  uint32_t id = 0;
+  std::vector<IrInstruction> instructions;
+  SourceRange range;
+};
+
+struct IrField {
+  std::string name;
+  IrType type;
+  bool is_static = false;
+};
+
+struct IrMethodInfo {
+  std::string name;
+  IrSignature signature;
+  uint32_t vtable_slot = 0;
+  bool is_static = false;
+};
+
+struct IrEventInfo {
+  std::string name;
+  int number = 0;
+  std::string handler_name;
+};
+
+struct IrClass {
+  std::string qualified_name;
+  std::string base_name;
+  std::vector<IrField> fields;
+  std::vector<IrMethodInfo> methods;
+  std::vector<IrEventInfo> events;
+};
+
+struct IrGlobal {
+  std::string qualified_name;
+  IrType type;
+};
+
+struct IrFunction {
+  std::string qualified_name;
+  std::string class_name;
+  IrSignature signature;
+  std::vector<IrParam> params;  // params[0] is `this` for instance methods
+  std::vector<IrLocal> locals;  // declared locals (params excluded)
+  std::vector<IrBasicBlock> blocks;  // blocks[0] is bb0 (entry)
+  SourceRange range;
+  bool is_event_handler = false;
+  bool is_init = false;
+};
+
+struct IrModule {
+  int version = kIrVersion;
+  std::string module_name;
+  std::vector<IrClass> classes;      // sorted by qualified_name
+  std::vector<IrFunction> functions; // sorted by qualified_name
+  std::vector<IrGlobal> globals;
+  std::vector<std::string> string_table;  // deduped by content
+  std::vector<std::string> binding_refs;  // binding ids used, first-use order
+  std::vector<std::string> files;         // file id -> path
+};
+
+}  // namespace tiedirect

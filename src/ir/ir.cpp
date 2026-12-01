@@ -1,0 +1,221 @@
+// ir.cpp -- IR value/type definitions and sema -> IR conversions.
+#include "ir.h"
+
+namespace tiedirect {
+
+bool IrType::operator==(const IrType& other) const {
+  if (kind != other.kind || nullable != other.nullable ||
+      qualified_name != other.qualified_name)
+    return false;
+  if (element == nullptr && other.element == nullptr) return true;
+  if (element == nullptr || other.element == nullptr) return false;
+  return *element == *other.element;
+}
+
+std::string IrType::to_string() const {
+  std::string base;
+  switch (kind) {
+    case IrTypeKind::Void: base = "空"; break;
+    case IrTypeKind::Bool: base = "逻辑型"; break;
+    case IrTypeKind::I8: base = "i8"; break;
+    case IrTypeKind::I16: base = "i16"; break;
+    case IrTypeKind::I32: base = "整数"; break;
+    case IrTypeKind::I64: base = "长整数"; break;
+    case IrTypeKind::U8: base = "字节"; break;
+    case IrTypeKind::U16: base = "u16"; break;
+    case IrTypeKind::U32: base = "u32"; break;
+    case IrTypeKind::U64: base = "u64"; break;
+    case IrTypeKind::F32: base = "单精度"; break;
+    case IrTypeKind::F64: base = "双精度"; break;
+    case IrTypeKind::Text: base = "文本"; break;
+    case IrTypeKind::Object: base = "对象"; break;
+    case IrTypeKind::Class: base = qualified_name; break;
+    case IrTypeKind::Array:
+      base = element != nullptr ? element->to_string() + "[]" : "对象[]";
+      break;
+    case IrTypeKind::Task:
+      base = element != nullptr ? "任务<" + element->to_string() + ">"
+                                : "任务";
+      break;
+    case IrTypeKind::Ptr: base = "ptr"; break;
+  }
+  if (nullable) base += "?";
+  return base;
+}
+
+std::string IrType::ir_name() const {
+  switch (kind) {
+    case IrTypeKind::Void: return "void";
+    case IrTypeKind::Bool: return "bool";
+    case IrTypeKind::I8: return "i8";
+    case IrTypeKind::I16: return "i16";
+    case IrTypeKind::I32: return "i32";
+    case IrTypeKind::I64: return "i64";
+    case IrTypeKind::U8: return "u8";
+    case IrTypeKind::U16: return "u16";
+    case IrTypeKind::U32: return "u32";
+    case IrTypeKind::U64: return "u64";
+    case IrTypeKind::F32: return "f32";
+    case IrTypeKind::F64: return "f64";
+    case IrTypeKind::Text: return "text";
+    case IrTypeKind::Object: return "object";
+    case IrTypeKind::Class: return qualified_name;
+    case IrTypeKind::Array:
+      return element != nullptr ? element->ir_name() + "[]" : "object[]";
+    case IrTypeKind::Task: return "task";
+    case IrTypeKind::Ptr: return "ptr";
+  }
+  return "void";
+}
+
+std::string IrSignature::to_string() const {
+  std::string out = "(";
+  if (has_this) {
+    out += "this: ";
+    out += this_type.to_string();
+    if (!params.empty()) out += ", ";
+  }
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (i != 0) out += ", ";
+    out += params[i].to_string();
+  }
+  out += ") -> ";
+  out += return_type.to_string();
+  return out;
+}
+
+std::string IrValue::to_string() const {
+  switch (kind) {
+    case Kind::None: return "_";
+    case Kind::Temp: return "%t" + std::to_string(id);
+    case Kind::ConstInt: return std::to_string(int_value);
+    case Kind::ConstFloat: return std::to_string(float_value);
+    case Kind::ConstBool: return bool_value ? "真" : "假";
+    case Kind::ConstNull: return "空";
+    case Kind::StringLit: return "\"#" + std::to_string(id) + "\"";
+    case Kind::GlobalRef: return "@" + name;
+    case Kind::Param: return "param" + std::to_string(id);
+    case Kind::Slot: return "slot" + std::to_string(id);
+  }
+  return "_";
+}
+
+bool ir_op_is_terminator(IrOp op) {
+  return op == IrOp::Jump || op == IrOp::Branch || op == IrOp::Return ||
+         op == IrOp::Unreachable;
+}
+
+const char* ir_op_name(IrOp op) {
+  switch (op) {
+    case IrOp::Nop: return "nop";
+    case IrOp::ConstInt: return "const_int";
+    case IrOp::ConstString: return "const_string";
+    case IrOp::Copy: return "copy";
+    case IrOp::Add: return "add";
+    case IrOp::Sub: return "sub";
+    case IrOp::Mul: return "mul";
+    case IrOp::Div: return "div";
+    case IrOp::Mod: return "mod";
+    case IrOp::Neg: return "neg";
+    case IrOp::Not: return "not";
+    case IrOp::And: return "and";
+    case IrOp::Or: return "or";
+    case IrOp::Xor: return "xor";
+    case IrOp::Shl: return "shl";
+    case IrOp::Shr: return "shr";
+    case IrOp::Eq: return "eq";
+    case IrOp::Ne: return "ne";
+    case IrOp::Lt: return "lt";
+    case IrOp::Le: return "le";
+    case IrOp::Gt: return "gt";
+    case IrOp::Ge: return "ge";
+    case IrOp::Conv: return "conv";
+    case IrOp::IsInstance: return "is_instance";
+    case IrOp::LoadField: return "load_field";
+    case IrOp::StoreField: return "store_field";
+    case IrOp::LoadLocal: return "load_local";
+    case IrOp::StoreLocal: return "store_local";
+    case IrOp::LoadStatic: return "load_static";
+    case IrOp::StoreStatic: return "store_static";
+    case IrOp::LoadElem: return "load_elem";
+    case IrOp::StoreElem: return "store_elem";
+    case IrOp::ArrayLen: return "array_len";
+    case IrOp::Alloc: return "alloc";
+    case IrOp::NewArray: return "new_array";
+    case IrOp::Call: return "call";
+    case IrOp::CallVirtual: return "call_virt";
+    case IrOp::CallBuiltin: return "call_builtin";
+    case IrOp::CallBinding: return "call_binding";
+    case IrOp::CallNative: return "call_native";
+    case IrOp::Jump: return "jump";
+    case IrOp::Branch: return "branch";
+    case IrOp::Return: return "return";
+    case IrOp::Unreachable: return "unreachable";
+    case IrOp::CheckNull: return "check_null";
+    case IrOp::CheckBounds: return "check_bounds";
+    case IrOp::CheckCast: return "check_cast";
+    case IrOp::Box: return "box";
+    case IrOp::Unbox: return "unbox";
+  }
+  return "nop";
+}
+
+IrType ir_type_from(const Type* t) {
+  IrType out;
+  if (t == nullptr) return out;  // void
+  out.nullable = t->nullable;
+  switch (t->kind) {
+    case TypeKind::Void: out.kind = IrTypeKind::Void; break;
+    case TypeKind::Bool: out.kind = IrTypeKind::Bool; break;
+    case TypeKind::Int8: out.kind = IrTypeKind::I8; break;
+    case TypeKind::Int16: out.kind = IrTypeKind::I16; break;
+    case TypeKind::Int32: out.kind = IrTypeKind::I32; break;
+    case TypeKind::Int64: out.kind = IrTypeKind::I64; break;
+    case TypeKind::UInt8: out.kind = IrTypeKind::U8; break;
+    case TypeKind::UInt16: out.kind = IrTypeKind::U16; break;
+    case TypeKind::UInt32: out.kind = IrTypeKind::U32; break;
+    case TypeKind::UInt64: out.kind = IrTypeKind::U64; break;
+    case TypeKind::Float32: out.kind = IrTypeKind::F32; break;
+    case TypeKind::Float64: out.kind = IrTypeKind::F64; break;
+    case TypeKind::Text: out.kind = IrTypeKind::Text; break;
+    case TypeKind::Object: out.kind = IrTypeKind::Object; break;
+    case TypeKind::Class:
+      out.kind = IrTypeKind::Class;
+      out.qualified_name = t->qualified_name;
+      break;
+    case TypeKind::Array:
+      out.kind = IrTypeKind::Array;
+      if (t->element != nullptr)
+        out.element = std::make_shared<IrType>(ir_type_from(t->element));
+      break;
+    case TypeKind::Task:
+      out.kind = IrTypeKind::Task;
+      if (t->element != nullptr)
+        out.element = std::make_shared<IrType>(ir_type_from(t->element));
+      break;
+    case TypeKind::Tuple:
+      // Tuples never reach IR (HIR consumes them); map to object so a
+      // stray tuple degrades to a type error in verify_ir, not a crash.
+      out.kind = IrTypeKind::Object;
+      break;
+    case TypeKind::Function:
+      // Function values do not exist in stage 1; use an opaque pointer.
+      out.kind = IrTypeKind::Ptr;
+      break;
+  }
+  return out;
+}
+
+IrSignature ir_signature_from(const FunctionSignature& sig) {
+  IrSignature out;
+  out.return_type = ir_type_from(sig.return_type);
+  for (const ParamSig& p : sig.params) out.params.push_back(ir_type_from(p.type));
+  out.has_this = sig.has_this;
+  if (sig.this_type != nullptr) out.this_type = ir_type_from(sig.this_type);
+  out.is_static = sig.is_static;
+  out.name = sig.name;
+  out.qualified_name = sig.qualified_name;
+  return out;
+}
+
+}  // namespace tiedirect

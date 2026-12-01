@@ -1,0 +1,38 @@
+CompilationUnit
+  Class: 测试
+    Method: 测试循环(列表: 整数[], 映射: 对象, 继续运行: 逻辑型)
+      Block
+        Loop: count var=i start=<expr> end=<expr>
+          Int: 0
+          Int: 10
+          Block
+            Break
+        Loop: count var=i end=<expr>
+          Int: 10
+          Block
+            Continue
+        Loop: count var=i start=<expr> end=<expr> step=<expr>
+          Int: 0
+          Int: 10
+          Int: 2
+          Block
+        Loop: iter item=项
+          Ident: 列表
+          Block
+            ExprStmt
+              Call
+                Field: .输出
+                  Ident: 文本
+                String: "x"
+        Loop: keyvalue key=键 value=值
+          Ident: 映射
+          Block
+            ExprStmt
+              Call
+                Field: .输出
+                  Ident: 文本
+                String: "y"
+        Loop: cond
+          Ident: 继续运行
+          Block
+            Break
