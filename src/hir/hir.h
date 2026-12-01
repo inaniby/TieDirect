@@ -1,0 +1,213 @@
+// hir.h -- HIR nodes: still tree-shaped, still typed, but with no
+// syntactic-sugar nodes left (design §1.2.5 / §1.5).
+//
+// Desugared away before HIR: property access (getter/setter calls),
+// event blocks (handler functions + registration + dispatch table),
+// `循环` four forms (count / iterate / condition), `创建`
+// (allocation + field-init sequence), @组件配置 (layout construction),
+// string/array literals (construction calls). What HIR still keeps:
+// if / match (match becomes a condition chain only at IR level),
+// loops in their three desugared kinds, and @code B calls as CodeCall.
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "parser/ast.h"
+#include "sema/symbol_table.h"
+#include "sema/types.h"
+
+namespace tiedirect {
+
+struct HirExpr {
+  enum class Kind {
+    IntLit, FloatLit, BoolLit, NullLit,
+    StringLit,   // interned in HirModule::string_table (id in string_id)
+    ArrayCtor,   // new array + element stores, lowered by IrBuilder
+    Local,       // local variable / parameter, by name
+    FieldRead,   // object.field (plain field only; properties are Calls)
+    Call,        // method call (incl. property getter/setter calls)
+    Create,      // lowered by Desugar into Seq{alloc + field inits}
+    Seq,         // statement sequence yielding a value (create lowering)
+    Cast,        // explicit conversion (IR: conv / check_cast)
+    Belongs,     // type test, yields bool (IR: check_cast + cmp)
+    Binary, Unary,
+    IndexRead,   // array element read (IR: load_elem); [] overloads are Calls
+    Tuple,       // tuple value (only as a call/assign argument)
+    CodeRefValue // a resolved #... reference point as a value
+  };
+  Kind kind = Kind::NullLit;
+  SourceRange range;
+  const Type* type = nullptr;
+
+  int64_t int_value = 0;
+  double float_value = 0.0;
+  bool bool_value = false;
+  std::string string_value;
+  int string_id = -1;
+
+  std::string name;  // Local name / field name / operator / method name
+  std::unique_ptr<HirExpr> object;  // receiver / lhs / operand
+  std::unique_ptr<HirExpr> rhs;     // binary rhs / index
+  std::vector<std::unique_ptr<HirExpr>> elements;  // tuple / array elements
+  std::vector<std::unique_ptr<HirExpr>> args;      // call arguments
+
+  // Call payload.
+  const Symbol* callee = nullptr;
+  FunctionSignature signature;  // full signature, carried (design §3.1 #3)
+  bool is_virtual = false;      // call_virt (instance method)
+  bool is_static_call = false;
+  bool is_builtin = false;      // CallBuiltin, e.g. td_print
+  std::string builtin_name;
+  bool is_binding = false;      // CallBinding (platform call via JNI)
+  std::string binding_id;
+
+  // Create / Cast / Belongs payload.
+  const Type* target_type = nullptr;
+  // Seq payload: statements executed for effect, then `value`.
+  std::vector<std::unique_ptr<struct HirStmt>> seq_stmts;
+  std::unique_ptr<HirExpr> value;
+
+  // CodeRefValue payload: which # reference this stands for.
+  const CodeRef* code_ref = nullptr;
+};
+
+struct HirStmt {
+  enum class Kind {
+    Block, VarDecl, Assign, ExprStmt, Return, If, Match, Loop, Break,
+    Continue, Subscribe, RegisterEvent, TriggerEvent, CodeCall,
+    StoreField,  // object.field = value (used by create lowering)
+    StoreElem,   // object[index] = value (array element store)
+    CallStmt     // a call executed for effect (init sequences)
+  };
+  Kind kind = Kind::Block;
+  SourceRange range;
+
+  std::vector<std::unique_ptr<HirStmt>> stmts;  // Block
+
+  // VarDecl.
+  std::string name;
+  const Type* declared_type = nullptr;
+  std::unique_ptr<HirExpr> init;
+  bool auto_created = false;
+
+  // Assign / ExprStmt / Return / CallStmt.
+  std::unique_ptr<HirExpr> expr;   // value (Assign rhs / ExprStmt / Return)
+  std::unique_ptr<HirExpr> target;  // Assign lhs / StoreField object
+  // StoreElem: index expression (target = array object).
+  std::unique_ptr<HirExpr> index;
+
+  // If.
+  std::unique_ptr<HirExpr> cond;
+  std::unique_ptr<HirStmt> then_block;
+  struct ElseIf {
+    std::unique_ptr<HirExpr> cond;
+    std::unique_ptr<HirStmt> block;
+  };
+  std::vector<ElseIf> else_ifs;
+  std::unique_ptr<HirStmt> else_block;
+
+  // Match (kept in HIR; IR lowers it to a cmp/cond_br chain, §3.8 #7).
+  std::unique_ptr<HirExpr> scrutinee;
+  struct Arm {
+    std::vector<std::unique_ptr<HirExpr>> patterns;
+    std::unique_ptr<HirStmt> block;
+  };
+  std::vector<Arm> arms;
+
+  // Loop: three desugared kinds (design §3.8 #4).
+  enum class LoopKind { Count, Iter, Cond };
+  LoopKind loop_kind = LoopKind::Cond;
+  std::string loop_var;                    // Count: counter name
+  std::unique_ptr<HirExpr> loop_start;     // Count: start (default 0)
+  std::unique_ptr<HirExpr> loop_end;       // Count: end (exclusive)
+  std::unique_ptr<HirExpr> loop_step;      // Count: step (default 1)
+  std::unique_ptr<HirExpr> loop_source;    // Iter: collection / iterator
+  std::string loop_item;                   // Iter: item name
+  std::string loop_key, loop_value;        // Iter over a map: key/value
+  const Type* loop_key_type = nullptr;     // map key type (generic arg 0)
+  const Type* loop_value_type = nullptr;   // map value type (generic arg 1)
+  bool loop_is_key_value = false;
+  std::unique_ptr<HirExpr> loop_cond;      // Cond: condition
+  std::unique_ptr<HirStmt> loop_body;
+
+  // RegisterEvent: target object expr + event number + handler name.
+  std::unique_ptr<HirExpr> event_target;
+  int event_number = 0;
+  std::string handler_name;
+
+  // TriggerEvent (#事件名(...) dispatch).
+  std::string event_name;
+  std::vector<std::unique_ptr<HirExpr>> event_args;
+
+  // CodeCall (@code B statement, desugared to one platform call).
+  struct CodeCallData {
+    CodeForm form = CodeForm::CallExpr;
+    std::string method_name;   // Java method name parsed from the fragment
+    std::string receiver_text; // raw receiver text ("#this", "#x", ...)
+    const Symbol* receiver_symbol = nullptr;  // resolved #this / #name
+    std::string binding_id;    // platform call target ("" = Tiecode side)
+    std::vector<std::unique_ptr<HirExpr>> args;
+    std::string assign_target;  // Assign form: lhs text ("" when none)
+    const Type* result_type = nullptr;
+  };
+  std::unique_ptr<CodeCallData> code_call;
+};
+
+struct HirField {
+  std::string name;
+  const Type* type = nullptr;
+  bool is_static = false;
+  std::unique_ptr<HirExpr> init;  // explicit initialiser, if any
+  SourceRange range;
+};
+
+struct HirEvent {
+  std::string name;
+  int number = 0;  // class-local, from 1
+  FunctionSignature signature;
+};
+
+struct HirFunction {
+  std::string qualified_name;  // e.g. "示例.应用.主窗口.创建完毕"
+  std::string class_name;      // "" for top-level functions (none in S1)
+  FunctionSignature signature;
+  // Parameter names, in slot order. HIR calling convention: for instance
+  // methods (signature.has_this) param_names[0] is `本对象`; the
+  // signature's params list excludes the implicit this.
+  std::vector<std::string> param_names;
+  std::vector<std::unique_ptr<HirStmt>> body;
+  bool is_event_handler = false;
+  bool is_init = false;  // class init function <Class>.__td_init
+  bool is_static = false;
+  SourceRange range;
+};
+
+struct HirClass {
+  std::string qualified_name;
+  std::string base_name;  // "" = root 对象
+  std::vector<HirField> fields;
+  std::vector<HirEvent> events;  // definition events, numbered from 1
+  std::vector<std::unique_ptr<HirFunction>> methods;
+  std::unique_ptr<HirFunction> init_function;  // null when empty
+  bool is_binding = false;
+  std::string binding_binary_name;
+  SourceRange range;
+};
+
+struct HirModule {
+  std::string module_name;
+  std::vector<std::unique_ptr<HirClass>> classes;
+  std::vector<std::string> string_table;  // deduped, first-use order
+  std::vector<std::string> files;         // file_id -> relative path
+  // Intern a string literal; returns its table id.
+  int intern_string(const std::string& s) {
+    for (size_t i = 0; i < string_table.size(); ++i)
+      if (string_table[i] == s) return static_cast<int>(i);
+    string_table.push_back(s);
+    return static_cast<int>(string_table.size()) - 1;
+  }
+};
+
+}  // namespace tiedirect

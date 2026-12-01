@@ -1,0 +1,392 @@
+// test_ir.cpp -- IR linearization + verify_ir tests (A2 route).
+// The greeting program runs the full Sema -> HIR -> IR pipeline and is
+// compared against a .tir golden file; verify_ir is exercised with one
+// hand-built valid module (must accept) and eleven mutations (must reject).
+// Set TIEDIRECT_UPDATE_GOLDENS=1 to rewrite tests/ir/expected/*.tir.
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "ast_builders.h"
+#include "hir/hir_builder.h"
+#include "ir/ir_builder.h"
+#include "ir/ir_printer.h"
+#include "ir/ir_verify.h"
+#include "sema/sema.h"
+
+using namespace tiedirect;
+using namespace tiedirect::test;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool ok, const std::string& name, const std::string& detail = "") {
+  if (ok) {
+    ++g_pass;
+    std::cout << "PASS " << name << "\n";
+  } else {
+    ++g_fail;
+    std::cout << "FAIL " << name << (detail.empty() ? "" : ": " + detail)
+              << "\n";
+  }
+}
+
+std::string expected_dir() {
+#ifdef TEST_EXPECTED_DIR
+  return TEST_EXPECTED_DIR;
+#else
+  return "expected";
+#endif
+}
+
+bool update_goldens() {
+  const char* v = std::getenv("TIEDIRECT_UPDATE_GOLDENS");
+  return v != nullptr && std::string(v) == "1";
+}
+
+bool check_golden(const std::string& name, const std::string& actual) {
+  std::string path = expected_dir() + "/" + name + ".tir";
+  if (update_goldens()) {
+    std::ofstream out(path);
+    out << actual;
+    std::cout << "GOLDEN " << name << " (written)\n";
+    ++g_pass;
+    return true;
+  }
+  std::ifstream in(path);
+  if (!in) {
+    check(false, "golden_" + name, "missing golden file: " + path);
+    return false;
+  }
+  std::stringstream ss;
+  ss << in.rdbuf();
+  bool ok = ss.str() == actual;
+  if (!ok) {
+    std::cout << "--- actual " << name << " ---\n" << actual
+              << "--- end ---\n";
+  }
+  check(ok, "golden_" + name);
+  return ok;
+}
+
+// --- IR value helpers -------------------------------------------------------
+
+IrType i32_type() {
+  IrType t;
+  t.kind = IrTypeKind::I32;
+  return t;
+}
+IrType text_type() {
+  IrType t;
+  t.kind = IrTypeKind::Text;
+  return t;
+}
+IrType void_type() { return IrType{}; }
+IrType class_type(const std::string& name) {
+  IrType t;
+  t.kind = IrTypeKind::Class;
+  t.qualified_name = name;
+  return t;
+}
+
+IrValue temp(uint32_t id, IrType type) {
+  IrValue v;
+  v.kind = IrValue::Kind::Temp;
+  v.id = id;
+  v.type = type;
+  return v;
+}
+IrValue const_int(int64_t n) {
+  IrValue v;
+  v.kind = IrValue::Kind::ConstInt;
+  v.type = i32_type();
+  v.int_value = n;
+  return v;
+}
+IrValue param(uint32_t id, IrType type) {
+  IrValue v;
+  v.kind = IrValue::Kind::Param;
+  v.id = id;
+  v.type = type;
+  return v;
+}
+
+IrInstruction instr(IrOp op, IrValue result = IrValue{},
+                    std::vector<IrValue> operands = {}) {
+  IrInstruction in;
+  in.op = op;
+  in.result = result;
+  in.operands = std::move(operands);
+  return in;
+}
+
+// --- a minimal valid module -------------------------------------------------
+
+IrModule make_valid_module() {
+  IrModule m;
+  m.module_name = "测试";
+  m.files.push_back("主.t");
+  IrClass cls;
+  cls.qualified_name = "示例.窗口";
+  IrField f;
+  f.name = "标题";
+  f.type = text_type();
+  cls.fields.push_back(f);
+  IrMethodInfo mi;
+  mi.name = "设置大小";
+  mi.signature.return_type = void_type();
+  mi.signature.params = {i32_type(), i32_type()};
+  mi.signature.name = "设置大小";
+  mi.signature.qualified_name = "示例.窗口.设置大小";
+  mi.vtable_slot = 0;
+  cls.methods.push_back(mi);
+  m.classes.push_back(cls);
+
+  IrFunction fn;
+  fn.qualified_name = "示例.窗口.设置大小";
+  fn.class_name = "示例.窗口";
+  fn.signature = mi.signature;
+  fn.signature.has_this = true;
+  fn.signature.this_type = class_type("示例.窗口");
+  IrParam this_p{"本对象", class_type("示例.窗口"), 0};
+  IrParam w{"宽", i32_type(), 1};
+  IrParam h{"高", i32_type(), 2};
+  fn.params = {this_p, w, h};
+  IrBasicBlock bb;
+  bb.id = 0;
+  bb.instructions.push_back(
+      instr(IrOp::StoreLocal, IrValue{},
+            {param(0, class_type("示例.窗口"))}));
+  bb.instructions.back().slot = 0;
+  bb.instructions.push_back(
+      instr(IrOp::StoreLocal, IrValue{}, {param(1, i32_type())}));
+  bb.instructions.back().slot = 1;
+  bb.instructions.push_back(
+      instr(IrOp::StoreLocal, IrValue{}, {param(2, i32_type())}));
+  bb.instructions.back().slot = 2;
+  bb.instructions.push_back(instr(IrOp::Return));
+  fn.blocks.push_back(bb);
+  m.functions.push_back(fn);
+  return m;
+}
+
+bool verifies(const IrModule& m, std::string* first_code = nullptr) {
+  Diagnostics diags;
+  bool ok = verify_ir(m, diags);
+  if (!ok && first_code != nullptr && !diags.first_error().code.empty())
+    *first_code = diags.first_error().code;
+  return ok;
+}
+
+// --- tests ------------------------------------------------------------------
+
+void test_greeting_pipeline() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  auto* ev = b.mk<DefineEventDecl>();
+  ev->name = "创建完毕";
+  c->members.push_back(ev);
+  auto* eb = b.mk<EventBlockDecl>();
+  eb->target = b.this_expr();
+  eb->event_name = "创建完毕";
+  std::vector<AstStmt*> ebody;
+  ebody.push_back(
+      b.expr_stmt(b.call(b.ident("文本"), "输出", {b.lit_str("你好")})));
+  eb->body = b.block(std::move(ebody));
+  c->members.push_back(eb);
+  cu->classes.push_back(c);
+
+  Diagnostics diags;
+  BindingTable bindings;
+  std::vector<SemaFile> files{{cu, "主.t"}};
+  Sema sema(files, b.arena, bindings, diags);
+  if (!sema.run()) {
+    check(false, "golden_greeting", diags.first_error().message);
+    return;
+  }
+  HirBuilder hb(files, sema.symbol_table_mut(),
+                sema.generic_instantiations(), bindings, diags, "测试");
+  std::unique_ptr<HirModule> hir = hb.build();
+  if (hir == nullptr) {
+    check(false, "golden_greeting", diags.first_error().message);
+    return;
+  }
+  IrBuilder ib(hir.get(), diags);
+  std::unique_ptr<IrModule> ir = ib.build();
+  if (ir == nullptr) {
+    check(false, "golden_greeting", diags.first_error().message);
+    return;
+  }
+  bool ok_verify = verifies(*ir);
+  if (!ok_verify) {
+    Diagnostics d2;
+    verify_ir(*ir, d2);
+    std::string detail;
+    for (const Diagnostic& d : d2.all()) detail += d.code + ": " + d.message + " | ";
+    check(false, "verify_greeting", detail);
+  } else {
+    check(true, "verify_greeting");
+  }
+  check_golden("greeting", print_ir(*ir));
+}
+
+void test_verify_accepts_valid() {
+  IrModule m = make_valid_module();
+  check(verifies(m), "verify_accepts_valid");
+}
+
+void test_verify_temp_used_before_def() {
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  bb.instructions.push_back(instr(IrOp::Add, temp(1, i32_type()),
+                                  {temp(0, i32_type()), const_int(1)}));
+  bb.instructions.push_back(instr(IrOp::Return));
+  check(!verifies(m), "verify_rejects_use_before_def");
+}
+
+void test_verify_temp_defined_twice() {
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  bb.instructions.push_back(instr(IrOp::Add, temp(0, i32_type()),
+                                  {const_int(1), const_int(2)}));
+  bb.instructions.push_back(instr(IrOp::Add, temp(0, i32_type()),
+                                  {const_int(3), const_int(4)}));
+  bb.instructions.push_back(instr(IrOp::Return));
+  check(!verifies(m), "verify_rejects_temp_defined_twice");
+}
+
+void test_verify_block_without_terminator() {
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  bb.instructions.push_back(instr(IrOp::Add, temp(0, i32_type()),
+                                  {const_int(1), const_int(2)}));
+  check(!verifies(m), "verify_rejects_no_terminator");
+}
+
+void test_verify_unreachable_block() {
+  IrModule m = make_valid_module();
+  IrBasicBlock bb1;
+  bb1.id = 1;
+  bb1.instructions.push_back(instr(IrOp::Return));
+  m.functions[0].blocks.push_back(bb1);
+  check(!verifies(m), "verify_rejects_unreachable_block");
+}
+
+void test_verify_call_virt_slot_out_of_range() {
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  IrInstruction call = instr(IrOp::CallVirtual, IrValue{},
+                             {param(0, class_type("示例.窗口"))});
+  call.symbol = "设置大小";
+  call.slot = 99;
+  IrSignature sig;
+  sig.return_type = void_type();
+  sig.params = {i32_type(), i32_type()};
+  sig.has_this = true;
+  sig.this_type = class_type("示例.窗口");
+  sig.name = "设置大小";
+  call.signature = sig;
+  call.has_signature = true;
+  bb.instructions.push_back(call);
+  bb.instructions.push_back(instr(IrOp::Return));
+  check(!verifies(m), "verify_rejects_call_virt_slot");
+}
+
+void test_verify_call_binding_unknown() {
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  IrInstruction call =
+      instr(IrOp::CallBinding, IrValue{}, {const_int(1)});
+  call.symbol = "bind999:不存在";
+  IrSignature sig;
+  sig.return_type = void_type();
+  sig.params = {i32_type()};
+  sig.name = "不存在";
+  call.signature = sig;
+  call.has_signature = true;
+  bb.instructions.push_back(call);
+  bb.instructions.push_back(instr(IrOp::Return));
+  check(!verifies(m), "verify_rejects_call_binding_unknown");
+}
+
+void test_verify_missing_field() {
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  IrInstruction ld = instr(IrOp::LoadField, temp(0, text_type()),
+                           {param(0, class_type("示例.窗口"))});
+  ld.field_name = "不存在";
+  ld.class_name = "示例.窗口";
+  bb.instructions.push_back(ld);
+  bb.instructions.push_back(instr(IrOp::Return));
+  check(!verifies(m), "verify_rejects_missing_field");
+}
+
+void test_verify_alloc_unknown_class() {
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  IrInstruction al =
+      instr(IrOp::Alloc, temp(0, class_type("不存在.类")));
+  al.class_name = "不存在.类";
+  bb.instructions.push_back(al);
+  bb.instructions.push_back(instr(IrOp::Return));
+  check(!verifies(m), "verify_rejects_alloc_unknown_class");
+}
+
+void test_verify_branch_nonbool() {
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  bb.instructions.push_back(instr(IrOp::Branch, IrValue{},
+                                  {const_int(1), const_int(0),
+                                   const_int(0)}));
+  check(!verifies(m), "verify_rejects_branch_nonbool");
+}
+
+void test_verify_return_type_mismatch() {
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  bb.instructions.push_back(instr(IrOp::Return, IrValue{}, {const_int(1)}));
+  check(!verifies(m), "verify_rejects_return_type_mismatch");
+}
+
+void test_verify_bad_file_id() {
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions[0].range.begin.file = 7;  // only file 0 exists
+  check(!verifies(m), "verify_rejects_bad_file_id");
+}
+
+}  // namespace
+
+int main() {
+  test_greeting_pipeline();
+  test_verify_accepts_valid();
+  test_verify_temp_used_before_def();
+  test_verify_temp_defined_twice();
+  test_verify_block_without_terminator();
+  test_verify_unreachable_block();
+  test_verify_call_virt_slot_out_of_range();
+  test_verify_call_binding_unknown();
+  test_verify_missing_field();
+  test_verify_alloc_unknown_class();
+  test_verify_branch_nonbool();
+  test_verify_return_type_mismatch();
+  test_verify_bad_file_id();
+  std::cout << "ir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
+  return g_fail == 0 ? 0 : 1;
+}

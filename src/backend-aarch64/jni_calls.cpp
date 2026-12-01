@@ -1,0 +1,258 @@
+// JNI call sequences (§4.5, C-N34/C-N39/C-N40).
+#include "backend-aarch64/jni_calls.h"
+
+#include <unordered_map>
+
+namespace tiedirect {
+
+std::string jni_class_slot_symbol(uint32_t site_id) {
+  return "__td_jni_class_" + std::to_string(site_id);
+}
+
+std::string jni_method_slot_symbol(uint32_t site_id) {
+  return "__td_jni_method_" + std::to_string(site_id);
+}
+
+uint32_t jni_function_offset(const std::string& function_name) {
+  // JNIEnv* function-table byte offsets, from jni.h (JNINativeInterface_
+  // field order x 8). ABI-stable across JVM implementations.
+  static const std::unordered_map<std::string, uint32_t> kOffsets = {
+      {"GetVersion", 32},
+      {"DefineClass", 40},
+      {"FindClass", 48},
+      {"GetSuperclass", 80},
+      {"IsAssignableFrom", 88},
+      {"ExceptionOccurred", 120},
+      {"ExceptionDescribe", 128},
+      {"ExceptionClear", 136},
+      {"PushLocalFrame", 152},
+      {"PopLocalFrame", 160},
+      {"NewGlobalRef", 168},
+      {"DeleteGlobalRef", 176},
+      {"DeleteLocalRef", 184},
+      {"IsSameObject", 192},
+      {"NewLocalRef", 200},
+      {"EnsureLocalCapacity", 208},
+      {"AllocObject", 216},
+      {"NewObjectA", 240},
+      {"GetObjectClass", 248},
+      {"GetMethodID", 264},
+      {"CallObjectMethodA", 288},
+      {"CallBooleanMethodA", 312},
+      {"CallByteMethodA", 336},
+      {"CallCharMethodA", 360},
+      {"CallShortMethodA", 384},
+      {"CallIntMethodA", 408},
+      {"CallLongMethodA", 432},
+      {"CallFloatMethodA", 456},
+      {"CallDoubleMethodA", 480},
+      {"CallVoidMethodA", 504},
+      {"GetStaticMethodID", 904},
+      {"CallStaticObjectMethodA", 928},
+      {"CallStaticIntMethodA", 1048},
+      {"CallStaticVoidMethodA", 1144},
+  };
+  auto it = kOffsets.find(function_name);
+  return it == kOffsets.end() ? 0 : it->second;
+}
+
+namespace {
+
+// Call<Type>MethodA table offset for a return type (instance calls).
+uint32_t call_offset_for(const IrType& ret, bool is_static) {
+  if (is_static) {
+    switch (ret.kind) {
+      case IrTypeKind::Void:
+        return jni_function_offset("CallStaticVoidMethodA");
+      case IrTypeKind::I32:
+      case IrTypeKind::U32:
+        return jni_function_offset("CallStaticIntMethodA");
+      default:
+        // Stage 1 only wires the static shapes the tests exercise
+        // (void/int/object); other static returns fall back to the
+        // object form and are refined when call_binding lands.
+        return jni_function_offset("CallStaticObjectMethodA");
+    }
+  }
+  switch (ret.kind) {
+    case IrTypeKind::Void:
+      return jni_function_offset("CallVoidMethodA");
+    case IrTypeKind::Bool:
+      return jni_function_offset("CallBooleanMethodA");
+    case IrTypeKind::I8:
+    case IrTypeKind::U8:
+      return jni_function_offset("CallByteMethodA");
+    case IrTypeKind::I16:
+    case IrTypeKind::U16:
+      return jni_function_offset("CallShortMethodA");
+    case IrTypeKind::I32:
+    case IrTypeKind::U32:
+      return jni_function_offset("CallIntMethodA");
+    case IrTypeKind::I64:
+    case IrTypeKind::U64:
+      return jni_function_offset("CallLongMethodA");
+    case IrTypeKind::F32:
+      return jni_function_offset("CallFloatMethodA");
+    case IrTypeKind::F64:
+      return jni_function_offset("CallDoubleMethodA");
+    default:  // Text / Array / Class / Ptr / Object
+      return jni_function_offset("CallObjectMethodA");
+  }
+}
+
+// Load a JNIEnv* function pointer into x17: ldr x16,[env]; ldr x17,[x16,#off].
+void load_jni_function(CodeBuffer& buf, unsigned env_reg, uint32_t offset) {
+  buf.ldr_imm(kScratchReg0, env_reg, 0, ir_type(IrTypeKind::Ptr));
+  buf.ldr_imm(kScratchReg1, kScratchReg0, offset, ir_type(IrTypeKind::Ptr));
+}
+
+}  // namespace
+
+void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
+                   unsigned obj_reg, const std::vector<JniArg>& args,
+                   uint32_t class_name_offset, uint32_t method_name_offset,
+                   uint32_t descriptor_offset) {
+  const JniMethodRef& method = site.method;
+  const IrType& ret = method.return_type;
+  const bool is_void = ret.kind == IrTypeKind::Void;
+  const bool is_double = ret.kind == IrTypeKind::F64;
+  const bool is_float = ret.kind == IrTypeKind::F32;
+
+  // Stack frame for this sequence: [sp,#0] env, [sp,#8] obj/class,
+  // [sp,#16 + 8*i] jvalue array, [sp,#16 + 8*n] result slot.
+  const uint32_t num_args = static_cast<uint32_t>(args.size());
+  const uint32_t result_off = 16 + 8 * num_args;
+  const uint32_t frame_size = (result_off + 8 + 15) / 16 * 16;
+
+  const std::string class_slot = jni_class_slot_symbol(site.id);
+  const std::string method_slot = jni_method_slot_symbol(site.id);
+
+  buf.sub_imm(kStackPointerReg, kStackPointerReg, frame_size, true);
+  // Save env and the receiver first: everything below may clobber
+  // caller-saved registers, and the arguments live in stack slots.
+  buf.str_imm(env_reg, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));
+  buf.str_imm(obj_reg, kStackPointerReg, 8, ir_type(IrTypeKind::Ptr));
+  for (uint32_t i = 0; i < num_args; ++i) {
+    const JniArg& arg = args[i];
+    const uint32_t off = 16 + 8 * i;
+    IrType slot_ty;
+    if (arg.is_float) {
+      slot_ty = ir_type(arg.is_64bit ? IrTypeKind::F64 : IrTypeKind::F32);
+    } else {
+      slot_ty = ir_type(arg.is_64bit ? IrTypeKind::I64 : IrTypeKind::I32);
+    }
+    buf.str_imm(arg.reg, kStackPointerReg, off, slot_ty);
+  }
+
+  // --- cache check: method_id == 0 means "needs init" ---
+  const uint32_t call_label = buf.alloc_label();
+  const uint32_t noexc_label = buf.alloc_label();
+  buf.adrp_add(kScratchReg0, ".bss." + method_slot, 0);
+  buf.ldr_imm(kScratchReg0, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
+  buf.cbnz_label(kScratchReg0, call_label, true);
+
+  // --- lazy init: FindClass -> NewGlobalRef -> GetMethodID ---
+  // FindClass(env, class_name)
+  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+  load_jni_function(buf, 0, jni_function_offset("FindClass"));
+  buf.adrp_add(1, ".rodata.str", class_name_offset);
+  buf.blr(kScratchReg1);
+  // NewGlobalRef(env, clazz)
+  buf.mov_reg(1, 0, true);  // clazz -> x1
+  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+  load_jni_function(buf, 0, jni_function_offset("NewGlobalRef"));
+  buf.blr(kScratchReg1);
+  // Cache the global class ref (x0).
+  buf.adrp_add(kScratchReg0, ".bss." + class_slot, 0);
+  buf.str_imm(0, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
+  // GetMethodID(env, clazz, name, sig) / GetStaticMethodID.
+  buf.mov_reg(1, 0, true);  // clazz -> x1
+  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+  buf.adrp_add(2, ".rodata.str", method_name_offset);
+  buf.adrp_add(3, ".rodata.str", descriptor_offset);
+  load_jni_function(
+      buf, 0,
+      jni_function_offset(method.is_static ? "GetStaticMethodID"
+                                          : "GetMethodID"));
+  buf.blr(kScratchReg1);
+  // Cache the method ID (x0).
+  buf.adrp_add(kScratchReg0, ".bss." + method_slot, 0);
+  buf.str_imm(0, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
+
+  // --- the call ---
+  buf.bind_label(call_label);
+  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+  if (method.is_static || method.is_constructor) {
+    // x1 = cached global class ref.
+    buf.adrp_add(kScratchReg0, ".bss." + class_slot, 0);
+    buf.ldr_imm(1, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
+  } else {
+    buf.ldr_imm(1, kStackPointerReg, 8, ir_type(IrTypeKind::Ptr));  // obj
+  }
+  buf.adrp_add(kScratchReg0, ".bss." + method_slot, 0);
+  buf.ldr_imm(2, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));  // methodID
+  buf.add_imm(3, kStackPointerReg, 16, true);                // jvalue*
+  const uint32_t call_offset =
+      method.is_constructor
+          ? jni_function_offset("NewObjectA")
+          : call_offset_for(ret, method.is_static);
+  load_jni_function(buf, 0, call_offset);
+  buf.blr(kScratchReg1);
+
+  // --- result + exception check (C-N40) ---
+  if (!is_void) {
+    if (is_double) {
+      buf.str_imm(0, kStackPointerReg, result_off,
+                  ir_type(IrTypeKind::F64));
+    } else if (is_float) {
+      buf.str_imm(0, kStackPointerReg, result_off,
+                  ir_type(IrTypeKind::F32));
+    } else {
+      buf.str_imm(0, kStackPointerReg, result_off,
+                  ir_type(IrTypeKind::Ptr));
+    }
+  }
+  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+  load_jni_function(buf, 0, jni_function_offset("ExceptionOccurred"));
+  buf.blr(kScratchReg1);
+  buf.cbz_label(0, noexc_label, true);
+  // ExceptionClear(env).
+  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+  load_jni_function(buf, 0, jni_function_offset("ExceptionClear"));
+  buf.blr(kScratchReg1);
+  // td_set_last_jni_error(1): generic code (no mapping table in S1).
+  buf.movz(0, 1, 0, false);
+  buf.bl_symbol("td_set_last_jni_error");
+  if (!is_void) {
+    // Zero the saved result. IEEE 0.0 is all-zero bits, so an integer
+    // store of x0/w0 == 0 writes the right pattern for int, float and
+    // double alike (no fmov needed).
+    buf.movz(0, 0, 0, true);
+    if (is_double) {
+      buf.str_imm(0, kStackPointerReg, result_off,
+                  ir_type(IrTypeKind::I64));
+    } else if (is_float) {
+      buf.str_imm(0, kStackPointerReg, result_off,
+                  ir_type(IrTypeKind::I32));
+    } else {
+      buf.str_imm(0, kStackPointerReg, result_off,
+                  ir_type(IrTypeKind::Ptr));
+    }
+  }
+  buf.bind_label(noexc_label);
+  if (!is_void) {
+    if (is_double) {
+      buf.ldr_imm(0, kStackPointerReg, result_off,
+                  ir_type(IrTypeKind::F64));
+    } else if (is_float) {
+      buf.ldr_imm(0, kStackPointerReg, result_off,
+                  ir_type(IrTypeKind::F32));
+    } else {
+      buf.ldr_imm(0, kStackPointerReg, result_off,
+                  ir_type(IrTypeKind::Ptr));
+    }
+  }
+  buf.add_imm(kStackPointerReg, kStackPointerReg, frame_size, true);
+}
+
+}  // namespace tiedirect

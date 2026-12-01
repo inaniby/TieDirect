@@ -1,0 +1,10 @@
+manifest package=com.example.test android:versionCode=1 android:versionName=1.0
+  uses-sdk android:minSdkVersion=26 android:targetSdkVersion=35
+  uses-permission android:name=android.permission.INTERNET
+  uses-permission android:name=android.permission.POST_NOTIFICATIONS
+  application android:hasCode=false android:label=测试 android:icon=@mipmap/ic_launcher android:theme=@android:style/Theme.NoTitleBar.Fullscreen
+    activity android:name=android.app.NativeActivity android:exported=true android:configChanges=4000 android:launchMode=1 android:screenOrientation=-1
+      meta-data android:name=android.app.lib_name android:value=test
+      intent-filter
+        action android:name=android.intent.action.MAIN
+        category android:name=android.intent.category.LAUNCHER

@@ -1,0 +1,45 @@
+CompilationUnit
+  Package: 示例
+  Import: 结绳.安卓
+  Class: 容器<T, U = 文本> : 集合<文本>
+    Annotation: @静态
+    Field: 数量: 整数 = <expr>
+      Int: 10
+    Const: 名字: 文本 = <expr>
+      String: "容器"
+    PropertyRead: 标题: 文本
+      Block
+        Return
+          Ident: 名字
+    PropertyWrite: 标题(值: 文本)
+      Block
+        ExprStmt
+          Binary: =
+            Ident: 名字
+            Ident: 值
+    DefineEvent: 点击(来源: 对象): 逻辑型
+    EventBlock: 按钮:点击
+      Ident: 按钮
+      Param: 来源: 对象
+      Block
+        ExprStmt
+          Call
+            Field: .输出
+              Ident: 文本
+            String: "点击"
+    Method: 取数量(): 整数 [single-line]
+      Return
+        Ident: 数量
+    Method: 外部方法(): 整数 = ...
+    Method: operator ==(其他: 容器): 逻辑型 [single-line]
+      Return
+        Bool: 真
+    Method: [](索引: 整数): 文本 [single-line]
+      Return
+        String: "x"
+    Method: 设置(宽: 整数 = <default>, 高: 整数)
+      Block
+        ExprStmt
+          Binary: =
+            Ident: 宽度
+            Ident: 宽

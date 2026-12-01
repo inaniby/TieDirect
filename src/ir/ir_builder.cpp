@@ -1,0 +1,1713 @@
+// ir_builder.cpp -- HIR -> IR linearization.
+#include "ir_builder.h"
+
+#include <algorithm>
+
+#include "sema/ast_util.h"
+
+namespace tiedirect {
+
+namespace {
+
+// Diagnostic code for HIR -> IR lowering failures.
+constexpr const char* kLowerCode = "TD-I-102";
+
+bool is_void(const IrType& t) { return t.kind == IrTypeKind::Void; }
+
+bool is_reference(const IrType& t) {
+  switch (t.kind) {
+    case IrTypeKind::Text:
+    case IrTypeKind::Object:
+    case IrTypeKind::Class:
+    case IrTypeKind::Array:
+    case IrTypeKind::Task:
+    case IrTypeKind::Ptr:
+      return true;
+    default:
+      return false;
+  }
+}
+
+IrType i32_type() {
+  IrType t;
+  t.kind = IrTypeKind::I32;
+  return t;
+}
+IrType bool_type() {
+  IrType t;
+  t.kind = IrTypeKind::Bool;
+  return t;
+}
+IrType ptr_type() {
+  IrType t;
+  t.kind = IrTypeKind::Ptr;
+  return t;
+}
+
+}  // namespace
+
+void IrBuilder::error(const SourceRange& range, const std::string& message) {
+  failed_ = true;
+  diags_.error(kLowerCode, message, range);
+}
+
+std::unique_ptr<IrModule> IrBuilder::build() {
+  module_ = std::make_unique<IrModule>();
+  module_->module_name = hir_->module_name;
+  module_->files = hir_->files;
+  module_->string_table = hir_->string_table;
+
+  build_class_table();
+
+  // Lower every method (plus each class's init function) into a function.
+  for (const auto& cls : hir_->classes) {
+    if (cls->init_function != nullptr)
+      lower_function(*cls->init_function);
+    for (const auto& fn : cls->methods) lower_function(*fn);
+  }
+  if (failed_) return nullptr;
+
+  std::sort(module_->classes.begin(), module_->classes.end(),
+            [](const IrClass& a, const IrClass& b) {
+              return a.qualified_name < b.qualified_name;
+            });
+  std::sort(module_->functions.begin(), module_->functions.end(),
+            [](const IrFunction& a, const IrFunction& b) {
+              return a.qualified_name < b.qualified_name;
+            });
+  module_->binding_refs = binding_refs_;
+  // Rebuild the class lookup (sorting moved the entries).
+  class_by_name_.clear();
+  for (const auto& c : module_->classes) class_by_name_[c.qualified_name] = &c;
+  return std::move(module_);
+}
+
+// ---------------------------------------------------------------------------
+// Class table (incl. vtable slots)
+// ---------------------------------------------------------------------------
+
+const IrClass* IrBuilder::find_class(const std::string& qualified_name) const {
+  auto it = class_by_name_.find(qualified_name);
+  return it == class_by_name_.end() ? nullptr : it->second;
+}
+
+void IrBuilder::build_class_table() {
+  for (const auto& cls : hir_->classes)
+    module_->classes.push_back(build_class(*cls));
+  for (const auto& c : module_->classes) class_by_name_[c.qualified_name] = &c;
+}
+
+IrClass IrBuilder::build_class(const HirClass& cls) {
+  IrClass out;
+  out.qualified_name = cls.qualified_name;
+  out.base_name = cls.base_name;
+  for (const HirField& f : cls.fields) {
+    IrField nf;
+    nf.name = f.name;
+    nf.type = ir_type_from(f.type);
+    nf.is_static = f.is_static;
+    out.fields.push_back(nf);
+  }
+  // Vtable: base-class methods first (in base order), then this class's
+  // own methods; an override keeps the base slot.
+  std::vector<IrMethodInfo> vtable;
+  if (!cls.base_name.empty()) {
+    // The base may be a class from another module (e.g. a builtin with no
+    // methods in this module); missing base means an empty vtable prefix.
+    auto base_it = std::find_if(
+        hir_->classes.begin(), hir_->classes.end(),
+        [&](const std::unique_ptr<HirClass>& c) {
+          return c->qualified_name == cls.base_name;
+        });
+    if (base_it != hir_->classes.end()) {
+      IrClass base = build_class(**base_it);
+      vtable = base.methods;
+    }
+  }
+  for (const auto& fn : cls.methods) {
+    IrMethodInfo info;
+    info.name = fn->signature.name;
+    info.signature = ir_signature_from(fn->signature);
+    info.is_static = fn->is_static;
+    if (info.is_static) {
+      info.vtable_slot = 0;
+      out.methods.push_back(info);
+      continue;
+    }
+    // Override? Same name + same parameter types.
+    uint32_t slot = static_cast<uint32_t>(vtable.size());
+    for (size_t i = 0; i < vtable.size(); ++i) {
+      const IrMethodInfo& cand = vtable[i];
+      if (cand.name != info.name) continue;
+      if (cand.signature.params.size() != info.signature.params.size())
+        continue;
+      bool same = true;
+      for (size_t j = 0; j < cand.signature.params.size(); ++j) {
+        if (cand.signature.params[j] != info.signature.params[j]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        slot = static_cast<uint32_t>(i);
+        break;
+      }
+    }
+    info.vtable_slot = slot;
+    if (slot == vtable.size()) vtable.push_back(info);
+    else vtable[slot] = info;
+    out.methods.push_back(info);
+  }
+  for (const HirEvent& e : cls.events) {
+    IrEventInfo info;
+    info.name = e.name;
+    info.number = e.number;
+    // The handler function is named "<Class>.<object>.<event>"; find it
+    // among the class's event-handler methods (HirEvent carries no
+    // handler name of its own).
+    for (const auto& fn : cls.methods) {
+      if (!fn->is_event_handler) continue;
+      const std::string& q = fn->qualified_name;
+      if (q.size() > e.name.size() + 1 &&
+          q.compare(q.size() - e.name.size(), e.name.size(), e.name) == 0 &&
+          q[q.size() - e.name.size() - 1] == '.') {
+        info.handler_name = q;
+        break;
+      }
+    }
+    out.events.push_back(info);
+  }
+  return out;
+}
+
+int IrBuilder::vtable_slot_for(const std::string& class_name,
+                               const std::string& method_name,
+                               const FunctionSignature& sig) {
+  // Returns -1 when the method is not in the class's vtable (caller
+  // reports TD-I-102); slot 0 is a valid slot, so it cannot mean failure.
+  const IrClass* cls = find_class(class_name);
+  if (cls == nullptr) return -1;
+  IrSignature want = ir_signature_from(sig);
+  for (const IrMethodInfo& m : cls->methods) {
+    if (m.is_static || m.name != method_name) continue;
+    if (m.signature.params.size() != want.params.size()) continue;
+    bool same = true;
+    for (size_t i = 0; i < m.signature.params.size(); ++i) {
+      if (m.signature.params[i] != want.params[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return static_cast<int>(m.vtable_slot);
+  }
+  return -1;
+}
+
+int IrBuilder::event_number_for(const std::string& class_name,
+                                const std::string& event_name) {
+  const IrClass* cls = find_class(class_name);
+  if (cls == nullptr) return -1;
+  for (const IrEventInfo& e : cls->events)
+    if (e.name == event_name) return e.number;
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Block / temp / slot helpers
+// ---------------------------------------------------------------------------
+
+uint32_t IrBuilder::new_block(FuncState& st, const SourceRange& range) {
+  IrBasicBlock bb;
+  bb.id = st.next_block++;
+  bb.range = range;
+  st.ir->blocks.push_back(bb);
+  return bb.id;
+}
+
+IrBasicBlock& IrBuilder::block(FuncState& st, uint32_t id) {
+  for (auto& b : st.ir->blocks)
+    if (b.id == id) return b;
+  // Should never happen: blocks are created via new_block only.
+  return st.ir->blocks.back();
+}
+
+void IrBuilder::emit(FuncState& st, IrInstruction instr) {
+  block(st, st.current_block).instructions.push_back(std::move(instr));
+}
+
+bool IrBuilder::current_closed(const FuncState& st) const {
+  const IrBasicBlock* bb = nullptr;
+  for (const auto& b : st.ir->blocks)
+    if (b.id == st.current_block) {
+      bb = &b;
+      break;
+    }
+  if (bb == nullptr || bb->instructions.empty()) return false;
+  return ir_op_is_terminator(bb->instructions.back().op);
+}
+
+void IrBuilder::jump_to(FuncState& st, uint32_t target,
+                        const SourceRange& range) {
+  IrInstruction j;
+  j.op = IrOp::Jump;
+  IrValue tgt;
+  tgt.kind = IrValue::Kind::ConstInt;
+  tgt.type = i32_type();
+  tgt.int_value = static_cast<int64_t>(target);
+  j.operands.push_back(tgt);
+  j.range = range;
+  emit(st, j);
+}
+
+void IrBuilder::fallthrough_to(FuncState& st, uint32_t target,
+                               const SourceRange& range) {
+  if (!current_closed(st)) jump_to(st, target, range);
+}
+
+IrValue IrBuilder::new_temp(FuncState& st, const IrType& type,
+                            const SourceRange& range) {
+  (void)range;
+  IrValue v;
+  v.kind = IrValue::Kind::Temp;
+  v.type = type;
+  v.id = st.temp_counter++;
+  return v;
+}
+
+IrValue IrBuilder::zero_value(const IrType& type, const SourceRange& range) {
+  (void)range;
+  IrValue v;
+  v.type = type;
+  switch (type.kind) {
+    case IrTypeKind::Bool:
+      v.kind = IrValue::Kind::ConstBool;
+      v.bool_value = false;
+      break;
+    case IrTypeKind::F32:
+    case IrTypeKind::F64:
+      v.kind = IrValue::Kind::ConstFloat;
+      v.float_value = 0.0;
+      break;
+    default:
+      if (is_reference(type)) {
+        v.kind = IrValue::Kind::ConstNull;
+      } else {
+        v.kind = IrValue::Kind::ConstInt;
+        v.int_value = 0;
+      }
+      break;
+  }
+  return v;
+}
+
+IrValue IrBuilder::const_int(int64_t v, const IrType& type,
+                             const SourceRange& range) {
+  (void)range;
+  IrValue out;
+  out.kind = IrValue::Kind::ConstInt;
+  out.type = type;
+  out.int_value = v;
+  return out;
+}
+
+IrValue IrBuilder::const_bool(bool v, const SourceRange& range) {
+  (void)range;
+  IrValue out;
+  out.kind = IrValue::Kind::ConstBool;
+  out.type = bool_type();
+  out.bool_value = v;
+  return out;
+}
+
+IrValue IrBuilder::load_local(FuncState& st, uint32_t slot, const IrType& type,
+                              const SourceRange& range) {
+  IrInstruction instr;
+  instr.op = IrOp::LoadLocal;
+  instr.result = new_temp(st, type, range);
+  instr.slot = slot;
+  instr.range = range;
+  IrValue out = instr.result;
+  emit(st, instr);
+  return out;
+}
+
+void IrBuilder::store_local(FuncState& st, uint32_t slot, IrValue value,
+                            const SourceRange& range) {
+  IrInstruction instr;
+  instr.op = IrOp::StoreLocal;
+  instr.slot = slot;
+  instr.operands.push_back(value);
+  instr.range = range;
+  emit(st, instr);
+}
+
+uint32_t IrBuilder::alloc_slot(FuncState& st, const std::string& name,
+                               const IrType& type) {
+  uint32_t slot = st.next_slot++;
+  st.slot_by_name[name] = slot;
+  IrLocal local;
+  local.name = name;
+  local.type = type;
+  local.slot = slot;
+  st.ir->locals.push_back(local);
+  return slot;
+}
+
+uint32_t IrBuilder::lookup_slot(FuncState& st, const std::string& name,
+                                const SourceRange& range) {
+  for (auto it = st.scopes.rbegin(); it != st.scopes.rend(); ++it) {
+    auto found = it->find(name);
+    if (found != it->end()) return found->second;
+  }
+  error(range, "内部错误：局部变量 '" + name + "' 无槽位（HIR 不一致）");
+  return 0;
+}
+
+IrValue IrBuilder::this_value(FuncState& st, const SourceRange& range) {
+  uint32_t slot = lookup_slot(st, "本对象", range);
+  if (failed_) return IrValue{};
+  IrType type;
+  type.kind = IrTypeKind::Class;
+  type.qualified_name = st.fn->class_name;
+  return load_local(st, slot, type, range);
+}
+
+uint32_t IrBuilder::intern_string(const std::string& text) {
+  for (size_t i = 0; i < module_->string_table.size(); ++i)
+    if (module_->string_table[i] == text) return static_cast<uint32_t>(i);
+  module_->string_table.push_back(text);
+  return static_cast<uint32_t>(module_->string_table.size() - 1);
+}
+
+IrValue IrBuilder::string_value(FuncState& st, uint32_t string_id,
+                                const SourceRange& range) {
+  // String literals are materialised by the runtime helper
+  // td_string_from_utf8(table_id) (§4.7).
+  IrInstruction call;
+  call.op = IrOp::CallNative;
+  call.symbol = "td_string_from_utf8";
+  IrType text;
+  text.kind = IrTypeKind::Text;
+  call.result = new_temp(st, text, range);
+  IrValue id;
+  id.kind = IrValue::Kind::ConstInt;
+  id.type = i32_type();
+  id.int_value = static_cast<int64_t>(string_id);
+  call.operands.push_back(id);
+  IrSignature sig;
+  sig.return_type = text;
+  sig.params.push_back(i32_type());
+  sig.name = "td_string_from_utf8";
+  call.signature = sig;
+  call.has_signature = true;
+  call.range = range;
+  IrValue out = call.result;
+  emit(st, call);
+  return out;
+}
+
+void IrBuilder::check_null(FuncState& st, const IrValue& value,
+                           const SourceRange& range) {
+  IrInstruction instr;
+  instr.op = IrOp::CheckNull;
+  instr.operands.push_back(value);
+  instr.range = range;
+  emit(st, instr);
+}
+
+// ---------------------------------------------------------------------------
+// Function lowering
+// ---------------------------------------------------------------------------
+
+void IrBuilder::lower_function(const HirFunction& fn) {
+  FuncState st;
+  st.fn = &fn;
+  IrFunction irfn;
+  irfn.qualified_name = fn.qualified_name;
+  irfn.class_name = fn.class_name;
+  irfn.signature = ir_signature_from(fn.signature);
+  irfn.range = fn.range;
+  irfn.is_event_handler = fn.is_event_handler;
+  irfn.is_init = fn.is_init;
+  // Slots: parameters first. HIR convention: for instance methods
+  // (signature.has_this) param_names[0] is `本对象` and the signature's
+  // params list excludes it, so the i-th real parameter is
+  // signature.params[i-1] at slot i.
+  if (fn.signature.has_this) {
+    IrParam this_p;
+    this_p.name = "本对象";
+    this_p.type = ir_type_from(fn.signature.this_type);
+    this_p.slot = 0;
+    irfn.params.push_back(this_p);
+    for (size_t i = 1; i < fn.param_names.size(); ++i) {
+      IrParam p;
+      p.name = fn.param_names[i];
+      p.type = (i - 1) < fn.signature.params.size()
+                   ? ir_type_from(fn.signature.params[i - 1].type)
+                   : IrType{};
+      p.slot = static_cast<uint32_t>(i);
+      irfn.params.push_back(p);
+    }
+  } else {
+    for (size_t i = 0; i < fn.param_names.size(); ++i) {
+      IrParam p;
+      p.name = fn.param_names[i];
+      p.type = i < fn.signature.params.size()
+                   ? ir_type_from(fn.signature.params[i].type)
+                   : IrType{};
+      p.slot = static_cast<uint32_t>(i);
+      irfn.params.push_back(p);
+    }
+  }
+  st.next_slot = static_cast<uint32_t>(fn.param_names.size());
+  st.ir = &irfn;
+  st.scopes.push_back({});
+  for (const IrParam& p : irfn.params) st.scopes.back()[p.name] = p.slot;
+
+  uint32_t entry = new_block(st, fn.range);
+  st.current_block = entry;
+  // Entry: copy incoming parameters into their slots (§3.4 #3).
+  for (const IrParam& p : irfn.params) {
+    IrValue in;
+    in.kind = IrValue::Kind::Param;
+    in.type = p.type;
+    in.id = p.slot;
+    in.name = p.name;
+    store_local(st, p.slot, in, fn.range);
+  }
+
+  lower_stmt_list(fn.body, st);
+
+  // Falling off the end: void methods get an implicit return; non-void
+  // methods were already reported by Sema (TD-F-308), so close with
+  // Unreachable to fail closed.
+  if (!current_closed(st)) {
+    if (is_void(irfn.signature.return_type)) {
+      IrInstruction ret;
+      ret.op = IrOp::Return;
+      ret.range = fn.range;
+      emit(st, ret);
+    } else {
+      IrInstruction un;
+      un.op = IrOp::Unreachable;
+      un.range = fn.range;
+      emit(st, un);
+    }
+  }
+  if (failed_) return;
+  module_->functions.push_back(std::move(irfn));
+}
+
+void IrBuilder::lower_stmt_list(
+    const std::vector<std::unique_ptr<HirStmt>>& stmts, FuncState& st) {
+  for (const auto& s : stmts) {
+    if (current_closed(st)) break;  // dead code after a terminator
+    lower_stmt(*s, st);
+    if (failed_) return;
+  }
+}
+
+void IrBuilder::lower_block(const HirStmt& block, FuncState& st) {
+  st.scopes.push_back({});
+  lower_stmt_list(block.stmts, st);
+  st.scopes.pop_back();
+}
+
+// ---------------------------------------------------------------------------
+// Statement lowering
+// ---------------------------------------------------------------------------
+
+void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
+  switch (stmt.kind) {
+    case HirStmt::Kind::Block:
+      lower_block(stmt, st);
+      return;
+    case HirStmt::Kind::VarDecl: {
+      if (stmt.declared_type == nullptr) {
+        error(stmt.range, "内部错误：变量声明无类型（HIR 不一致）");
+        return;
+      }
+      IrType type = ir_type_from(stmt.declared_type);
+      // Fresh slot per declaration (shadowing gets a new slot).
+      std::string slot_name = stmt.name + "#" +
+                              std::to_string(st.ir->locals.size());
+      uint32_t slot = alloc_slot(st, slot_name, type);
+      st.scopes.back()[stmt.name] = slot;
+      if (stmt.init != nullptr) {
+        IrValue value = lower_expr(*stmt.init, st);
+        if (failed_) return;
+        store_local(st, slot, value, stmt.range);
+      } else {
+        store_local(st, slot, zero_value(type, stmt.range), stmt.range);
+      }
+      return;
+    }
+    case HirStmt::Kind::Assign: {
+      IrValue value = lower_expr(*stmt.expr, st);
+      if (failed_) return;
+      if (stmt.target == nullptr) {
+        error(stmt.range, "内部错误：赋值无目标（HIR 不一致）");
+        return;
+      }
+      if (stmt.target->kind == HirExpr::Kind::Local) {
+        uint32_t slot = lookup_slot(st, stmt.target->name, stmt.range);
+        if (failed_) return;
+        store_local(st, slot, value, stmt.range);
+        return;
+      }
+      if (stmt.target->kind == HirExpr::Kind::FieldRead) {
+        IrValue object = lower_expr(*stmt.target->object, st);
+        if (failed_) return;
+        check_null(st, object, stmt.range);
+        IrInstruction instr;
+        instr.op = IrOp::StoreField;
+        instr.operands.push_back(object);
+        instr.operands.push_back(value);
+        instr.field_name = stmt.target->name;
+        instr.class_name = stmt.target->object->type->qualified_name;
+        instr.range = stmt.range;
+        emit(st, instr);
+        return;
+      }
+      error(stmt.range, "内部错误：不支持的赋值目标（HIR 不一致）");
+      return;
+    }
+    case HirStmt::Kind::ExprStmt:
+    case HirStmt::Kind::CallStmt: {
+      if (stmt.expr != nullptr) lower_expr(*stmt.expr, st);
+      return;
+    }
+    case HirStmt::Kind::Return: {
+      IrInstruction ret;
+      ret.op = IrOp::Return;
+      ret.range = stmt.range;
+      if (stmt.expr != nullptr) {
+        IrValue value = lower_expr(*stmt.expr, st);
+        if (failed_) return;
+        ret.operands.push_back(value);
+      }
+      emit(st, ret);
+      return;
+    }
+    case HirStmt::Kind::If: {
+      IrValue cond = lower_expr(*stmt.cond, st);
+      if (failed_) return;
+      uint32_t then_bb = new_block(st, stmt.range);
+      uint32_t else_bb = new_block(st, stmt.range);
+      uint32_t join_bb = new_block(st, stmt.range);
+      IrInstruction br;
+      br.op = IrOp::Branch;
+      br.operands.push_back(cond);
+      IrValue then_v;
+      then_v.kind = IrValue::Kind::ConstInt;
+      then_v.type = i32_type();
+      then_v.int_value = static_cast<int64_t>(then_bb);
+      IrValue else_v = then_v;
+      else_v.int_value = static_cast<int64_t>(else_bb);
+      br.operands.push_back(then_v);
+      br.operands.push_back(else_v);
+      br.range = stmt.range;
+      emit(st, br);
+      // Then branch.
+      st.current_block = then_bb;
+      if (stmt.then_block != nullptr) lower_block(*stmt.then_block, st);
+      fallthrough_to(st, join_bb, stmt.range);
+      // Else-ifs / else chain.
+      st.current_block = else_bb;
+      bool has_else = false;
+      for (const auto& ei : stmt.else_ifs) {
+        IrValue econd = lower_expr(*ei.cond, st);
+        if (failed_) return;
+        uint32_t e_then = new_block(st, stmt.range);
+        uint32_t e_next = new_block(st, stmt.range);
+        IrInstruction ebr;
+        ebr.op = IrOp::Branch;
+        ebr.operands.push_back(econd);
+        IrValue t = then_v;
+        t.int_value = static_cast<int64_t>(e_then);
+        IrValue n = then_v;
+        n.int_value = static_cast<int64_t>(e_next);
+        ebr.operands.push_back(t);
+        ebr.operands.push_back(n);
+        ebr.range = stmt.range;
+        emit(st, ebr);
+        st.current_block = e_then;
+        if (ei.block != nullptr) lower_block(*ei.block, st);
+        fallthrough_to(st, join_bb, stmt.range);
+        st.current_block = e_next;
+      }
+      if (stmt.else_block != nullptr) {
+        has_else = true;
+        lower_block(*stmt.else_block, st);
+      }
+      (void)has_else;
+      fallthrough_to(st, join_bb, stmt.range);
+      st.current_block = join_bb;
+      return;
+    }
+    case HirStmt::Kind::Match: {
+      IrValue scrut = lower_expr(*stmt.scrutinee, st);
+      if (failed_) return;
+      // The scrutinee is evaluated once and kept in a slot: temporaries
+      // may not cross blocks.
+      IrType scrut_type = scrut.type;
+      std::string scrut_name =
+          "__match#" + std::to_string(st.ir->locals.size());
+      uint32_t scrut_slot = alloc_slot(st, scrut_name, scrut_type);
+      store_local(st, scrut_slot, scrut, stmt.range);
+      uint32_t join_bb = new_block(st, stmt.range);
+      for (const auto& arm : stmt.arms) {
+        if (arm.patterns.empty()) {
+          // Else arm: the current (chain) block is its body.
+          if (arm.block != nullptr) lower_block(*arm.block, st);
+          fallthrough_to(st, join_bb, stmt.range);
+          st.current_block = join_bb;
+          return;  // an else arm is always last
+        }
+        uint32_t body_bb = new_block(st, stmt.range);
+        uint32_t chain_bb = st.current_block;
+        for (size_t i = 0; i < arm.patterns.size(); ++i) {
+          uint32_t next_bb = new_block(st, stmt.range);
+          st.current_block = chain_bb;
+          IrValue scrut_v = load_local(st, scrut_slot, scrut_type,
+                                       stmt.range);
+          IrValue pat = lower_expr(*arm.patterns[i], st);
+          if (failed_) return;
+          IrInstruction cmp;
+          cmp.op = IrOp::Eq;
+          cmp.result = new_temp(st, bool_type(), stmt.range);
+          cmp.operands.push_back(scrut_v);
+          cmp.operands.push_back(pat);
+          cmp.range = stmt.range;
+          IrValue cond = cmp.result;
+          emit(st, cmp);
+          IrInstruction br;
+          br.op = IrOp::Branch;
+          br.operands.push_back(cond);
+          IrValue t;
+          t.kind = IrValue::Kind::ConstInt;
+          t.type = i32_type();
+          t.int_value = static_cast<int64_t>(body_bb);
+          IrValue n = t;
+          n.int_value = static_cast<int64_t>(next_bb);
+          br.operands.push_back(t);
+          br.operands.push_back(n);
+          br.range = stmt.range;
+          emit(st, br);
+          chain_bb = next_bb;
+        }
+        st.current_block = body_bb;
+        if (arm.block != nullptr) lower_block(*arm.block, st);
+        fallthrough_to(st, join_bb, stmt.range);
+        st.current_block = chain_bb;
+      }
+      // No else arm: fall through from the last chain block.
+      fallthrough_to(st, join_bb, stmt.range);
+      st.current_block = join_bb;
+      return;
+    }
+    case HirStmt::Kind::Loop: {
+      uint32_t exit_bb = new_block(st, stmt.range);
+      uint32_t step_bb = 0;
+      uint32_t cond_bb = 0;
+      switch (stmt.loop_kind) {
+        case HirStmt::LoopKind::Count: {
+          IrValue start_v = lower_expr(*stmt.loop_start, st);
+          IrValue end_v = lower_expr(*stmt.loop_end, st);
+          IrValue step_v = lower_expr(*stmt.loop_step, st);
+          if (failed_) return;
+          IrType elem_type = ir_type_from(stmt.loop_start->type);
+          std::string base = "__loop#" + std::to_string(st.ir->locals.size());
+          uint32_t var_slot = alloc_slot(st, base + "_var", elem_type);
+          uint32_t end_slot = alloc_slot(st, base + "_end", elem_type);
+          uint32_t step_slot = alloc_slot(st, base + "_step", elem_type);
+          store_local(st, var_slot, start_v, stmt.range);
+          store_local(st, end_slot, end_v, stmt.range);
+          store_local(st, step_slot, step_v, stmt.range);
+          cond_bb = new_block(st, stmt.range);
+          uint32_t body_bb = new_block(st, stmt.range);
+          step_bb = new_block(st, stmt.range);
+          jump_to(st, cond_bb, stmt.range);
+          st.current_block = cond_bb;
+          IrValue var_v = load_local(st, var_slot, elem_type, stmt.range);
+          IrValue end_loaded = load_local(st, end_slot, elem_type,
+                                          stmt.range);
+          IrInstruction cmp;
+          // Negative literal step counts down (exclusive end).
+          bool down = stmt.loop_step->kind == HirExpr::Kind::IntLit &&
+                      stmt.loop_step->int_value < 0;
+          cmp.op = down ? IrOp::Gt : IrOp::Lt;
+          cmp.result = new_temp(st, bool_type(), stmt.range);
+          cmp.operands.push_back(var_v);
+          cmp.operands.push_back(end_loaded);
+          cmp.range = stmt.range;
+          IrValue cond = cmp.result;
+          emit(st, cmp);
+          IrInstruction br;
+          br.op = IrOp::Branch;
+          br.operands.push_back(cond);
+          IrValue t;
+          t.kind = IrValue::Kind::ConstInt;
+          t.type = i32_type();
+          t.int_value = static_cast<int64_t>(body_bb);
+          IrValue n = t;
+          n.int_value = static_cast<int64_t>(exit_bb);
+          br.operands.push_back(t);
+          br.operands.push_back(n);
+          br.range = stmt.range;
+          emit(st, br);
+          st.current_block = body_bb;
+          st.scopes.push_back({});
+          st.scopes.back()[stmt.loop_var] = var_slot;
+          st.loops.push_back({exit_bb, step_bb});
+          if (stmt.loop_body != nullptr) lower_block(*stmt.loop_body, st);
+          st.loops.pop_back();
+          st.scopes.pop_back();
+          fallthrough_to(st, step_bb, stmt.range);
+          st.current_block = step_bb;
+          IrValue cur = load_local(st, var_slot, elem_type, stmt.range);
+          IrValue step_loaded = load_local(st, step_slot, elem_type,
+                                           stmt.range);
+          IrInstruction add;
+          add.op = IrOp::Add;
+          add.result = new_temp(st, elem_type, stmt.range);
+          add.operands.push_back(cur);
+          add.operands.push_back(step_loaded);
+          add.range = stmt.range;
+          IrValue next = add.result;
+          emit(st, add);
+          store_local(st, var_slot, next, stmt.range);
+          jump_to(st, cond_bb, stmt.range);
+          break;
+        }
+        case HirStmt::LoopKind::Iter: {
+          IrValue src = lower_expr(*stmt.loop_source, st);
+          if (failed_) return;
+          IrType src_type = src.type;
+          std::string base = "__loop#" + std::to_string(st.ir->locals.size());
+          uint32_t src_slot = alloc_slot(st, base + "_src", src_type);
+          store_local(st, src_slot, src, stmt.range);
+          cond_bb = new_block(st, stmt.range);
+          uint32_t body_bb = new_block(st, stmt.range);
+          step_bb = new_block(st, stmt.range);
+          bool is_kv = stmt.loop_is_key_value;
+          uint32_t it_slot = 0;
+          uint32_t idx_slot = 0;
+          uint32_t len_slot = 0;
+          if (!is_kv) {
+            idx_slot = alloc_slot(st, base + "_idx", i32_type());
+            store_local(st, idx_slot, const_int(0, i32_type(), stmt.range),
+                        stmt.range);
+            if (src_type.kind == IrTypeKind::Array) {
+              IrValue src_v = load_local(st, src_slot, src_type, stmt.range);
+              IrInstruction alen;
+              alen.op = IrOp::ArrayLen;
+              alen.result = new_temp(st, i32_type(), stmt.range);
+              alen.operands.push_back(src_v);
+              alen.range = stmt.range;
+              IrValue len = alen.result;
+              emit(st, alen);
+              len_slot = alloc_slot(st, base + "_len", i32_type());
+              store_local(st, len_slot, len, stmt.range);
+            }
+          } else {
+            // Iterator protocol: 迭代器() / 有下一个() / 下一个().
+            IrValue src_v = load_local(st, src_slot, src_type, stmt.range);
+            check_null(st, src_v, stmt.range);
+            IrType it_type;
+            it_type.kind = IrTypeKind::Class;
+            it_type.qualified_name = src_type.qualified_name;
+            IrInstruction call;
+            call.op = IrOp::CallVirtual;
+            call.result = new_temp(st, it_type, stmt.range);
+            call.symbol = "迭代器";
+            int iter_slot = vtable_slot_for(
+                src_type.qualified_name, "迭代器", FunctionSignature{});
+            if (iter_slot < 0) {
+              error(stmt.range, "迭代协议方法 '迭代器' 不在类 '" +
+                                    src_type.qualified_name + "' 的虚表中");
+              return;
+            }
+            call.slot = static_cast<uint32_t>(iter_slot);
+            call.operands.push_back(src_v);
+            call.range = stmt.range;
+            IrValue it = call.result;
+            emit(st, call);
+            it_slot = alloc_slot(st, base + "_it", it_type);
+            store_local(st, it_slot, it, stmt.range);
+          }
+          jump_to(st, cond_bb, stmt.range);
+          st.current_block = cond_bb;
+          if (!is_kv) {
+            IrValue idx = load_local(st, idx_slot, i32_type(), stmt.range);
+            IrValue len;
+            if (src_type.kind == IrTypeKind::Array) {
+              len = load_local(st, len_slot, i32_type(), stmt.range);
+            } else {
+              // Class with 长度() method.
+              IrValue src_v = load_local(st, src_slot, src_type, stmt.range);
+              check_null(st, src_v, stmt.range);
+              IrInstruction call;
+              call.op = IrOp::CallVirtual;
+              call.result = new_temp(st, i32_type(), stmt.range);
+              call.symbol = "长度";
+              int len_slot2 = vtable_slot_for(
+                  src_type.qualified_name, "长度", FunctionSignature{});
+              if (len_slot2 < 0) {
+                error(stmt.range, "迭代协议方法 '长度' 不在类 '" +
+                                      src_type.qualified_name + "' 的虚表中");
+                return;
+              }
+              call.slot = static_cast<uint32_t>(len_slot2);
+              call.operands.push_back(src_v);
+              call.range = stmt.range;
+              len = call.result;
+              emit(st, call);
+            }
+            IrInstruction cmp;
+            cmp.op = IrOp::Lt;
+            cmp.result = new_temp(st, bool_type(), stmt.range);
+            cmp.operands.push_back(idx);
+            cmp.operands.push_back(len);
+            cmp.range = stmt.range;
+            IrValue cond = cmp.result;
+            emit(st, cmp);
+            IrInstruction br;
+            br.op = IrOp::Branch;
+            br.operands.push_back(cond);
+            IrValue t;
+            t.kind = IrValue::Kind::ConstInt;
+            t.type = i32_type();
+            t.int_value = static_cast<int64_t>(body_bb);
+            IrValue n = t;
+            n.int_value = static_cast<int64_t>(exit_bb);
+            br.operands.push_back(t);
+            br.operands.push_back(n);
+            br.range = stmt.range;
+            emit(st, br);
+          } else {
+            IrValue it_v = load_local(st, it_slot,
+                                      IrType{IrTypeKind::Class, false,
+                                             src_type.qualified_name, nullptr},
+                                      stmt.range);
+            check_null(st, it_v, stmt.range);
+            IrInstruction call;
+            call.op = IrOp::CallVirtual;
+            call.result = new_temp(st, bool_type(), stmt.range);
+            call.symbol = "有下一个";
+            int has_next_slot = vtable_slot_for(
+                src_type.qualified_name, "有下一个", FunctionSignature{});
+            if (has_next_slot < 0) {
+              error(stmt.range, "迭代协议方法 '有下一个' 不在类 '" +
+                                    src_type.qualified_name + "' 的虚表中");
+              return;
+            }
+            call.slot = static_cast<uint32_t>(has_next_slot);
+            call.operands.push_back(it_v);
+            call.range = stmt.range;
+            IrValue cond = call.result;
+            emit(st, call);
+            IrInstruction br;
+            br.op = IrOp::Branch;
+            br.operands.push_back(cond);
+            IrValue t;
+            t.kind = IrValue::Kind::ConstInt;
+            t.type = i32_type();
+            t.int_value = static_cast<int64_t>(body_bb);
+            IrValue n = t;
+            n.int_value = static_cast<int64_t>(exit_bb);
+            br.operands.push_back(t);
+            br.operands.push_back(n);
+            br.range = stmt.range;
+            emit(st, br);
+          }
+          st.current_block = body_bb;
+          st.scopes.push_back({});
+          st.loops.push_back({exit_bb, is_kv ? cond_bb : step_bb});
+          if (!is_kv) {
+            IrValue src_v = load_local(st, src_slot, src_type, stmt.range);
+            IrValue idx = load_local(st, idx_slot, i32_type(), stmt.range);
+            check_null(st, src_v, stmt.range);
+            IrInstruction chk;
+            chk.op = IrOp::CheckBounds;
+            chk.operands.push_back(idx);
+            chk.operands.push_back(src_v);
+            chk.range = stmt.range;
+            emit(st, chk);
+            IrInstruction ld;
+            ld.op = IrOp::LoadElem;
+            IrType elem = src_type.element != nullptr
+                              ? *src_type.element
+                              : IrType{};
+            ld.result = new_temp(st, elem, stmt.range);
+            ld.operands.push_back(src_v);
+            ld.operands.push_back(idx);
+            ld.range = stmt.range;
+            IrValue item = ld.result;
+            emit(st, ld);
+            std::string item_name =
+                "__item#" + std::to_string(st.ir->locals.size());
+            uint32_t item_slot = alloc_slot(st, item_name, elem);
+            store_local(st, item_slot, item, stmt.range);
+            st.scopes.back()[stmt.loop_item] = item_slot;
+          } else {
+            IrValue it_v = load_local(st, it_slot,
+                                      IrType{IrTypeKind::Class, false,
+                                             src_type.qualified_name, nullptr},
+                                      stmt.range);
+            check_null(st, it_v, stmt.range);
+            IrType pair_type;
+            pair_type.kind = IrTypeKind::Class;
+            pair_type.qualified_name = src_type.qualified_name;
+            IrInstruction call;
+            call.op = IrOp::CallVirtual;
+            call.result = new_temp(st, pair_type, stmt.range);
+            call.symbol = "下一个";
+            int next_it_slot = vtable_slot_for(
+                src_type.qualified_name, "下一个", FunctionSignature{});
+            if (next_it_slot < 0) {
+              error(stmt.range, "迭代协议方法 '下一个' 不在类 '" +
+                                    src_type.qualified_name + "' 的虚表中");
+              return;
+            }
+            call.slot = static_cast<uint32_t>(next_it_slot);
+            call.operands.push_back(it_v);
+            call.range = stmt.range;
+            IrValue pair = call.result;
+            emit(st, call);
+            check_null(st, pair, stmt.range);
+            IrType key_type = stmt.loop_key_type != nullptr
+                                ? ir_type_from(stmt.loop_key_type)
+                                : IrType{IrTypeKind::Object, false, "", nullptr};
+            IrType val_type = stmt.loop_value_type != nullptr
+                                  ? ir_type_from(stmt.loop_value_type)
+                                  : IrType{IrTypeKind::Object, false, "", nullptr};
+            IrInstruction lk;
+            lk.op = IrOp::LoadField;
+            lk.result = new_temp(st, key_type, stmt.range);
+            lk.operands.push_back(pair);
+            lk.field_name = "键";
+            lk.class_name = pair_type.qualified_name;
+            lk.range = stmt.range;
+            IrValue key = lk.result;
+            emit(st, lk);
+            IrInstruction lv;
+            lv.op = IrOp::LoadField;
+            lv.result = new_temp(st, val_type, stmt.range);
+            lv.operands.push_back(pair);
+            lv.field_name = "值";
+            lv.class_name = pair_type.qualified_name;
+            lv.range = stmt.range;
+            IrValue val = lv.result;
+            emit(st, lv);
+            std::string base2 = "__kv#" + std::to_string(st.ir->locals.size());
+            uint32_t key_slot = alloc_slot(st, base2 + "_k", key_type);
+            uint32_t val_slot = alloc_slot(st, base2 + "_v", val_type);
+            store_local(st, key_slot, key, stmt.range);
+            store_local(st, val_slot, val, stmt.range);
+            st.scopes.back()[stmt.loop_key] = key_slot;
+            st.scopes.back()[stmt.loop_value] = val_slot;
+          }
+          if (stmt.loop_body != nullptr) lower_block(*stmt.loop_body, st);
+          st.loops.pop_back();
+          st.scopes.pop_back();
+          if (!is_kv) {
+            fallthrough_to(st, step_bb, stmt.range);
+            st.current_block = step_bb;
+            IrType elem_type = i32_type();
+            IrValue cur = load_local(st, idx_slot, elem_type, stmt.range);
+            IrInstruction add;
+            add.op = IrOp::Add;
+            add.result = new_temp(st, elem_type, stmt.range);
+            add.operands.push_back(cur);
+            add.operands.push_back(const_int(1, elem_type, stmt.range));
+            add.range = stmt.range;
+            IrValue next = add.result;
+            emit(st, add);
+            store_local(st, idx_slot, next, stmt.range);
+            jump_to(st, cond_bb, stmt.range);
+          } else {
+            fallthrough_to(st, cond_bb, stmt.range);
+          }
+          break;
+        }
+        case HirStmt::LoopKind::Cond: {
+          cond_bb = new_block(st, stmt.range);
+          uint32_t body_bb = new_block(st, stmt.range);
+          step_bb = cond_bb;  // continue goes back to the condition
+          jump_to(st, cond_bb, stmt.range);
+          st.current_block = cond_bb;
+          IrValue cond = lower_expr(*stmt.loop_cond, st);
+          if (failed_) return;
+          IrInstruction br;
+          br.op = IrOp::Branch;
+          br.operands.push_back(cond);
+          IrValue t;
+          t.kind = IrValue::Kind::ConstInt;
+          t.type = i32_type();
+          t.int_value = static_cast<int64_t>(body_bb);
+          IrValue n = t;
+          n.int_value = static_cast<int64_t>(exit_bb);
+          br.operands.push_back(t);
+          br.operands.push_back(n);
+          br.range = stmt.range;
+          emit(st, br);
+          st.current_block = body_bb;
+          st.scopes.push_back({});
+          st.loops.push_back({exit_bb, step_bb});
+          if (stmt.loop_body != nullptr) lower_block(*stmt.loop_body, st);
+          st.loops.pop_back();
+          st.scopes.pop_back();
+          fallthrough_to(st, cond_bb, stmt.range);
+          break;
+        }
+      }
+      st.current_block = exit_bb;
+      return;
+    }
+    case HirStmt::Kind::Break: {
+      if (st.loops.empty()) {
+        error(stmt.range, "内部错误：循环外出现退出循环（Sema 应已报错）");
+        return;
+      }
+      jump_to(st, st.loops.back().first, stmt.range);
+      return;
+    }
+    case HirStmt::Kind::Continue: {
+      if (st.loops.empty()) {
+        error(stmt.range, "内部错误：循环外出现跳过循环（Sema 应已报错）");
+        return;
+      }
+      jump_to(st, st.loops.back().second, stmt.range);
+      return;
+    }
+    case HirStmt::Kind::Subscribe: {
+      // Subscription is centralised in the class init function
+      // (__td_init registers every event block); an explicit
+      // 订阅事件() call has nothing left to do at IR level.
+      IrInstruction nop;
+      nop.op = IrOp::Nop;
+      nop.range = stmt.range;
+      emit(st, nop);
+      return;
+    }
+    case HirStmt::Kind::RegisterEvent: {
+      IrValue target = lower_expr(*stmt.event_target, st);
+      if (failed_) return;
+      check_null(st, target, stmt.range);
+      // The class name is passed as a text value (td_string_from_utf8).
+      IrValue class_text =
+          string_value(st, intern_string(st.fn->class_name), stmt.range);
+      IrInstruction call;
+      call.op = IrOp::CallNative;
+      call.symbol = "td_event_register";
+      IrType i64;
+      i64.kind = IrTypeKind::I64;
+      IrType text;
+      text.kind = IrTypeKind::Text;
+      call.operands.push_back(target);
+      call.operands.push_back(class_text);
+      call.operands.push_back(
+          const_int(stmt.event_number, i32_type(), stmt.range));
+      IrValue fn_ptr;
+      fn_ptr.kind = IrValue::Kind::GlobalRef;
+      fn_ptr.type = ptr_type();
+      fn_ptr.name = stmt.handler_name;
+      call.operands.push_back(fn_ptr);
+      IrSignature sig;
+      sig.return_type = IrType{};
+      sig.params = {i64, text, i32_type(), ptr_type()};
+      sig.name = "td_event_register";
+      call.signature = sig;
+      call.has_signature = true;
+      call.range = stmt.range;
+      emit(st, call);
+      return;
+    }
+    case HirStmt::Kind::TriggerEvent: {
+      int number = event_number_for(st.fn->class_name, stmt.event_name);
+      if (number < 0) {
+        error(stmt.range, "内部错误：事件 '" + stmt.event_name +
+                              "' 在类中无编号（HIR 不一致）");
+        return;
+      }
+      IrValue handle = this_value(st, stmt.range);
+      if (failed_) return;
+      IrValue args_pack;
+      if (stmt.event_args.empty()) {
+        args_pack = IrValue{};
+        args_pack.kind = IrValue::Kind::ConstNull;
+        args_pack.type = ptr_type();
+      } else {
+        IrType obj;
+        obj.kind = IrTypeKind::Object;
+        IrInstruction na;
+        na.op = IrOp::NewArray;
+        na.result = new_temp(st, IrType{IrTypeKind::Array, false, "",
+                                        std::make_shared<IrType>(obj)},
+                             stmt.range);
+        na.operands.push_back(const_int(
+            static_cast<int64_t>(stmt.event_args.size()), i32_type(),
+            stmt.range));
+        na.range = stmt.range;
+        IrValue arr = na.result;
+        emit(st, na);
+        for (size_t i = 0; i < stmt.event_args.size(); ++i) {
+          IrValue arg = lower_expr(*stmt.event_args[i], st);
+          if (failed_) return;
+          IrInstruction se;
+          se.op = IrOp::StoreElem;
+          se.operands.push_back(arr);
+          se.operands.push_back(
+              const_int(static_cast<int64_t>(i), i32_type(), stmt.range));
+          se.operands.push_back(arg);
+          se.range = stmt.range;
+          emit(st, se);
+        }
+        args_pack = arr;
+      }
+      IrInstruction call;
+      call.op = IrOp::CallNative;
+      call.symbol = "td_event_fire";
+      IrType i64;
+      i64.kind = IrTypeKind::I64;
+      call.result = new_temp(st, i64, stmt.range);
+      call.operands.push_back(handle);
+      call.operands.push_back(const_int(number, i32_type(), stmt.range));
+      call.operands.push_back(args_pack);
+      IrSignature sig;
+      sig.return_type = i64;
+      sig.params = {i64, i32_type(), ptr_type()};
+      sig.name = "td_event_fire";
+      call.signature = sig;
+      call.has_signature = true;
+      call.range = stmt.range;
+      emit(st, call);
+      return;
+    }
+    case HirStmt::Kind::CodeCall:
+      lower_code_call(stmt, st);
+      return;
+    case HirStmt::Kind::StoreField: {
+      IrValue object = lower_expr(*stmt.target, st);
+      IrValue value = lower_expr(*stmt.expr, st);
+      if (failed_) return;
+      check_null(st, object, stmt.range);
+      IrInstruction instr;
+      instr.op = IrOp::StoreField;
+      instr.operands.push_back(object);
+      instr.operands.push_back(value);
+      instr.field_name = stmt.name;
+      instr.class_name = stmt.target->type->qualified_name;
+      instr.range = stmt.range;
+      emit(st, instr);
+      return;
+    }
+    case HirStmt::Kind::StoreElem: {
+      IrValue object = lower_expr(*stmt.target, st);
+      IrValue index = lower_expr(*stmt.index, st);
+      IrValue value = lower_expr(*stmt.expr, st);
+      if (failed_) return;
+      check_null(st, object, stmt.range);
+      IrInstruction chk;
+      chk.op = IrOp::CheckBounds;
+      chk.operands.push_back(index);
+      chk.operands.push_back(object);
+      chk.range = stmt.range;
+      emit(st, chk);
+      IrInstruction instr;
+      instr.op = IrOp::StoreElem;
+      instr.operands.push_back(object);
+      instr.operands.push_back(index);
+      instr.operands.push_back(value);
+      instr.range = stmt.range;
+      emit(st, instr);
+      return;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Expression lowering
+// ---------------------------------------------------------------------------
+
+IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
+  switch (e.kind) {
+    case HirExpr::Kind::IntLit:
+      return const_int(e.int_value, ir_type_from(e.type), e.range);
+    case HirExpr::Kind::FloatLit: {
+      IrValue v;
+      v.kind = IrValue::Kind::ConstFloat;
+      v.type = ir_type_from(e.type);
+      v.float_value = e.float_value;
+      return v;
+    }
+    case HirExpr::Kind::BoolLit:
+      return const_bool(e.bool_value, e.range);
+    case HirExpr::Kind::NullLit: {
+      IrValue v;
+      v.kind = IrValue::Kind::ConstNull;
+      v.type = ir_type_from(e.type);
+      return v;
+    }
+    case HirExpr::Kind::StringLit:
+      return string_value(st, e.string_id, e.range);
+    case HirExpr::Kind::ArrayCtor: {
+      IrType elem = e.type != nullptr && e.type->element != nullptr
+                        ? ir_type_from(e.type->element)
+                        : IrType{IrTypeKind::Object, false, "", nullptr};
+      IrInstruction na;
+      na.op = IrOp::NewArray;
+      na.result = new_temp(st, ir_type_from(e.type), e.range);
+      na.operands.push_back(
+          const_int(static_cast<int64_t>(e.elements.size()), i32_type(),
+                    e.range));
+      na.range = e.range;
+      IrValue arr = na.result;
+      emit(st, na);
+      for (size_t i = 0; i < e.elements.size(); ++i) {
+        IrValue val = lower_expr(*e.elements[i], st);
+        if (failed_) return IrValue{};
+        IrInstruction se;
+        se.op = IrOp::StoreElem;
+        se.operands.push_back(arr);
+        se.operands.push_back(
+            const_int(static_cast<int64_t>(i), i32_type(), e.range));
+        se.operands.push_back(val);
+        se.range = e.range;
+        emit(st, se);
+      }
+      return arr;
+    }
+    case HirExpr::Kind::Local: {
+      uint32_t slot = lookup_slot(st, e.name, e.range);
+      if (failed_) return IrValue{};
+      return load_local(st, slot, ir_type_from(e.type), e.range);
+    }
+    case HirExpr::Kind::FieldRead: {
+      IrValue object = lower_expr(*e.object, st);
+      if (failed_) return IrValue{};
+      check_null(st, object, e.range);
+      IrInstruction ld;
+      ld.op = IrOp::LoadField;
+      ld.result = new_temp(st, ir_type_from(e.type), e.range);
+      ld.operands.push_back(object);
+      ld.field_name = e.name;
+      ld.class_name = e.object->type->qualified_name;
+      ld.range = e.range;
+      IrValue out = ld.result;
+      emit(st, ld);
+      return out;
+    }
+    case HirExpr::Kind::Call:
+      return lower_call_expr(e, st);
+    case HirExpr::Kind::Create: {
+      IrInstruction alloc;
+      alloc.op = IrOp::Alloc;
+      alloc.result = new_temp(st, ir_type_from(e.type), e.range);
+      alloc.class_name = e.target_type->qualified_name;
+      alloc.range = e.range;
+      IrValue out = alloc.result;
+      emit(st, alloc);
+      return out;
+    }
+    case HirExpr::Kind::Seq: {
+      for (const auto& s : e.seq_stmts) {
+        lower_stmt(*s, st);
+        if (failed_) return IrValue{};
+      }
+      if (e.value == nullptr) {
+        error(e.range, "内部错误：Seq 表达式无值（HIR 不一致）");
+        return IrValue{};
+      }
+      return lower_expr(*e.value, st);
+    }
+    case HirExpr::Kind::Cast: {
+      IrValue value = lower_expr(*e.object, st);
+      if (failed_) return IrValue{};
+      IrType target = ir_type_from(e.target_type);
+      if (is_reference(target) && is_reference(value.type)) {
+        IrInstruction chk;
+        chk.op = IrOp::CheckCast;
+        chk.operands.push_back(value);
+        chk.class_name = target.qualified_name;
+        chk.range = e.range;
+        emit(st, chk);
+        value.type = target;
+        return value;
+      }
+      IrInstruction conv;
+      conv.op = IrOp::Conv;
+      conv.result = new_temp(st, target, e.range);
+      conv.operands.push_back(value);
+      conv.range = e.range;
+      IrValue out = conv.result;
+      emit(st, conv);
+      return out;
+    }
+    case HirExpr::Kind::Belongs: {
+      IrValue value = lower_expr(*e.object, st);
+      if (failed_) return IrValue{};
+      IrInstruction chk;
+      chk.op = IrOp::IsInstance;
+      chk.result = new_temp(st, bool_type(), e.range);
+      chk.operands.push_back(value);
+      chk.class_name = e.target_type->qualified_name;
+      chk.range = e.range;
+      IrValue out = chk.result;
+      emit(st, chk);
+      return out;
+    }
+    case HirExpr::Kind::Binary: {
+      // String concatenation goes through the runtime helper (§4.7).
+      if (e.name == "+" && e.object->type->kind == TypeKind::Text) {
+        IrValue lhs = lower_expr(*e.object, st);
+        IrValue rhs = lower_expr(*e.rhs, st);
+        if (failed_) return IrValue{};
+        IrInstruction call;
+        call.op = IrOp::CallNative;
+        call.symbol = "td_string_concat";
+        IrType text;
+        text.kind = IrTypeKind::Text;
+        call.result = new_temp(st, text, e.range);
+        call.operands.push_back(lhs);
+        call.operands.push_back(rhs);
+        IrSignature sig;
+        sig.return_type = text;
+        sig.params = {text, text};
+        sig.name = "td_string_concat";
+        call.signature = sig;
+        call.has_signature = true;
+        call.range = e.range;
+        IrValue out = call.result;
+        emit(st, call);
+        return out;
+      }
+      IrValue lhs = lower_expr(*e.object, st);
+      IrValue rhs = lower_expr(*e.rhs, st);
+      if (failed_) return IrValue{};
+      IrOp op = IrOp::Nop;
+      IrType result_type = ir_type_from(e.type);
+      if (e.name == "+") op = IrOp::Add;
+      else if (e.name == "-") op = IrOp::Sub;
+      else if (e.name == "*") op = IrOp::Mul;
+      else if (e.name == "/") op = IrOp::Div;
+      else if (e.name == "%") op = IrOp::Mod;
+      else if (e.name == "==") op = IrOp::Eq;
+      else if (e.name == "!=") op = IrOp::Ne;
+      else if (e.name == "<") op = IrOp::Lt;
+      else if (e.name == "<=") op = IrOp::Le;
+      else if (e.name == ">") op = IrOp::Gt;
+      else if (e.name == ">=") op = IrOp::Ge;
+      else if (e.name == "且") op = IrOp::And;
+      else if (e.name == "或") op = IrOp::Or;
+      else {
+        error(e.range, "内部错误：不支持的二元运算符 '" + e.name + "'");
+        return IrValue{};
+      }
+      IrInstruction instr;
+      instr.op = op;
+      instr.result = new_temp(st, result_type, e.range);
+      instr.operands.push_back(lhs);
+      instr.operands.push_back(rhs);
+      instr.range = e.range;
+      IrValue out = instr.result;
+      emit(st, instr);
+      return out;
+    }
+    case HirExpr::Kind::Unary: {
+      IrValue operand = lower_expr(*e.object, st);
+      if (failed_) return IrValue{};
+      if (e.name == "+") {
+        IrInstruction copy;
+        copy.op = IrOp::Copy;
+        copy.result = new_temp(st, ir_type_from(e.type), e.range);
+        copy.operands.push_back(operand);
+        copy.range = e.range;
+        IrValue out = copy.result;
+        emit(st, copy);
+        return out;
+      }
+      IrOp op = IrOp::Nop;
+      if (e.name == "-") op = IrOp::Neg;
+      else if (e.name == "非" || e.name == "!") op = IrOp::Not;
+      else {
+        error(e.range, "内部错误：不支持的一元运算符 '" + e.name + "'");
+        return IrValue{};
+      }
+      IrInstruction instr;
+      instr.op = op;
+      instr.result = new_temp(st, ir_type_from(e.type), e.range);
+      instr.operands.push_back(operand);
+      instr.range = e.range;
+      IrValue out = instr.result;
+      emit(st, instr);
+      return out;
+    }
+    case HirExpr::Kind::IndexRead: {
+      IrValue object = lower_expr(*e.object, st);
+      IrValue index = lower_expr(*e.rhs, st);
+      if (failed_) return IrValue{};
+      check_null(st, object, e.range);
+      IrInstruction chk;
+      chk.op = IrOp::CheckBounds;
+      chk.operands.push_back(index);
+      chk.operands.push_back(object);
+      chk.range = e.range;
+      emit(st, chk);
+      IrInstruction ld;
+      ld.op = IrOp::LoadElem;
+      ld.result = new_temp(st, ir_type_from(e.type), e.range);
+      ld.operands.push_back(object);
+      ld.operands.push_back(index);
+      ld.range = e.range;
+      IrValue out = ld.result;
+      emit(st, ld);
+      return out;
+    }
+    case HirExpr::Kind::Tuple:
+      error(e.range, "内部错误：元组到达 IR（应由 HIR 转换消耗）");
+      return IrValue{};
+    case HirExpr::Kind::CodeRefValue: {
+      if (e.code_ref == nullptr) {
+        error(e.range, "内部错误：# 引用无决议信息（HIR 不一致）");
+        return IrValue{};
+      }
+      const CodeRef& ref = *e.code_ref;
+      switch (ref.kind) {
+        case CodeRefKind::This:
+          return this_value(st, e.range);
+        case CodeRefKind::Name: {
+          const Symbol* sym = code_ref_symbol(ref);
+          if (sym == nullptr) {
+            error(e.range, "内部错误：# 引用未决议（Sema 应已报错）");
+            return IrValue{};
+          }
+          if (sym->kind == SymbolKind::LocalVar ||
+              sym->kind == SymbolKind::Param) {
+            uint32_t slot = lookup_slot(st, sym->name, e.range);
+            if (failed_) return IrValue{};
+            return load_local(st, slot, ir_type_from(e.type), e.range);
+          }
+          if (sym->kind == SymbolKind::Field) {
+            IrValue object = this_value(st, e.range);
+            if (failed_) return IrValue{};
+            check_null(st, object, e.range);
+            IrInstruction ld;
+            ld.op = IrOp::LoadField;
+            ld.result = new_temp(st, ir_type_from(e.type), e.range);
+            ld.operands.push_back(object);
+            ld.field_name = sym->name;
+            ld.class_name = st.fn->class_name;
+            ld.range = e.range;
+            IrValue out = ld.result;
+            emit(st, ld);
+            return out;
+          }
+          if (sym->kind == SymbolKind::Class ||
+              sym->kind == SymbolKind::BindingClass) {
+            // A class name used as a value: the qualified name as text.
+            return string_value(st, intern_string(sym->qualified_name),
+                                e.range);
+          }
+          error(e.range, "内部错误：该 # 引用不能作为值使用");
+          return IrValue{};
+        }
+        case CodeRefKind::Sys: {
+          // Folded constant text: "真"/"假", an integer, or a string.
+          const std::string& text = ref.const_value;
+          if (text == "真" || text == "假")
+            return const_bool(text == "真", e.range);
+          bool is_int = !text.empty();
+          size_t start = (!text.empty() && text[0] == '-') ? 1 : 0;
+          for (size_t i = start; i < text.size(); ++i)
+            if (text[i] < '0' || text[i] > '9') is_int = false;
+          if (is_int) {
+            int64_t value = 0;
+            try {
+              value = std::stoll(text);
+            } catch (...) {
+              error(e.range, "内部错误：#sys 整数常量超出范围");
+              return IrValue{};
+            }
+            return const_int(value, ir_type_from(e.type), e.range);
+          }
+          return string_value(st, intern_string(text), e.range);
+        }
+        case CodeRefKind::Member:
+        case CodeRefKind::Class:
+        case CodeRefKind::NativeClass:
+        case CodeRefKind::Expr:
+        case CodeRefKind::Get:
+        case CodeRefKind::Set:
+          error(e.range,
+                "内部错误：该 # 引用不能作为值使用（应由 @code 调用消耗）");
+          return IrValue{};
+      }
+    }
+  }
+  error(e.range, "内部错误：未知 HIR 表达式");
+  return IrValue{};
+}
+
+IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
+  IrInstruction call;
+  IrType return_type = ir_type_from(e.type);
+  bool is_void_ret = is_void(return_type);
+  if (!is_void_ret) call.result = new_temp(st, return_type, e.range);
+  call.signature = ir_signature_from(e.signature);
+  call.has_signature = true;
+  call.range = e.range;
+
+  if (e.is_builtin) {
+    call.op = IrOp::CallBuiltin;
+    call.symbol = e.builtin_name;
+  } else if (e.is_binding) {
+    call.op = IrOp::CallBinding;
+    call.symbol = e.binding_id;
+    if (!binding_ref_seen_.count(e.binding_id)) {
+      binding_ref_seen_.insert(e.binding_id);
+      binding_refs_.push_back(e.binding_id);
+    }
+  } else if (e.is_static_call || e.callee == nullptr ||
+             e.object == nullptr) {
+    // Static call (or a call with no receiver, e.g. a free function).
+    call.op = IrOp::Call;
+    call.symbol = e.callee != nullptr
+                      ? e.callee->qualified_name + "." + e.callee->name
+                      : e.name;
+  } else {
+    // Virtual call on a receiver.
+    IrValue receiver = lower_expr(*e.object, st);
+    if (failed_) return IrValue{};
+    check_null(st, receiver, e.range);
+    call.op = IrOp::CallVirtual;
+    call.symbol = e.name;
+    int slot = vtable_slot_for(e.object->type->qualified_name, e.name,
+                               e.signature);
+    if (slot < 0) {
+      error(e.range, "方法 '" + e.name + "' 不在类 '" +
+                         e.object->type->qualified_name + "' 的虚表中");
+      return IrValue{};
+    }
+    call.slot = static_cast<uint32_t>(slot);
+    call.operands.push_back(receiver);
+  }
+  for (const auto& arg : e.args) {
+    IrValue v = lower_expr(*arg, st);
+    if (failed_) return IrValue{};
+    call.operands.push_back(v);
+  }
+  IrValue out = call.result;
+  emit(st, call);
+  return out;
+}
+
+IrValue IrBuilder::lower_code_call(const HirStmt& stmt, FuncState& st) {
+  const HirStmt::CodeCallData* data = stmt.code_call.get();
+  if (data == nullptr) {
+    error(stmt.range, "内部错误：@code 调用无数据（HIR 不一致）");
+    return IrValue{};
+  }
+  // Lower arguments first (evaluation order: receiver, then args).
+  std::vector<IrValue> args;
+  for (const auto& arg : data->args) {
+    IrValue v = lower_expr(*arg, st);
+    if (failed_) return IrValue{};
+    args.push_back(v);
+  }
+  IrType return_type = ir_type_from(data->result_type);
+  bool is_void_ret = is_void(return_type);
+  IrInstruction call;
+  if (!is_void_ret) call.result = new_temp(st, return_type, stmt.range);
+  call.range = stmt.range;
+  if (!data->binding_id.empty()) {
+    // Java side: a binding call.
+    call.op = IrOp::CallBinding;
+    call.symbol = data->binding_id;
+    if (!binding_ref_seen_.count(data->binding_id)) {
+      binding_ref_seen_.insert(data->binding_id);
+      binding_refs_.push_back(data->binding_id);
+    }
+    IrSignature sig;
+    sig.return_type = return_type;
+    for (const IrValue& a : args) sig.params.push_back(a.type);
+    sig.name = data->method_name;
+    call.signature = sig;
+    call.has_signature = true;
+    call.operands = args;
+  } else if (data->receiver_symbol != nullptr &&
+             data->receiver_symbol->kind == SymbolKind::Class) {
+    // Tiecode-side static call: Class.method(...).
+    call.op = IrOp::Call;
+    call.symbol = data->receiver_symbol->qualified_name + "." +
+                  data->method_name;
+    IrSignature sig;
+    sig.return_type = return_type;
+    sig.is_static = true;
+    for (const IrValue& a : args) sig.params.push_back(a.type);
+    sig.name = data->method_name;
+    sig.qualified_name = call.symbol;
+    call.signature = sig;
+    call.has_signature = true;
+    call.operands = args;
+  } else {
+    // Tiecode-side virtual call on the receiver (this or a local).
+    IrValue receiver;
+    std::string receiver_class;
+    if (data->receiver_text == "本对象" ||
+        data->receiver_text == "this") {
+      receiver = this_value(st, stmt.range);
+      receiver_class = st.fn->class_name;
+    } else if (data->receiver_symbol != nullptr) {
+      uint32_t slot = lookup_slot(st, data->receiver_symbol->name,
+                                  stmt.range);
+      if (failed_) return IrValue{};
+      receiver_class = data->receiver_symbol->type != nullptr
+                           ? data->receiver_symbol->type->qualified_name
+                           : std::string("");
+      IrType rt = ir_type_from(data->receiver_symbol->type);
+      receiver = load_local(st, slot, rt, stmt.range);
+    } else {
+      error(stmt.range, "内部错误：@code 调用无接收者（HIR 不一致）");
+      return IrValue{};
+    }
+    if (failed_) return IrValue{};
+    check_null(st, receiver, stmt.range);
+    call.op = IrOp::CallVirtual;
+    call.symbol = data->method_name;
+    // Match by name + arity (the @code fragment has no full signature).
+    const IrClass* cls = find_class(receiver_class);
+    call.slot = 0;
+    if (cls != nullptr) {
+      for (const IrMethodInfo& m : cls->methods) {
+        if (m.is_static || m.name != data->method_name) continue;
+        if (m.signature.params.size() == args.size()) {
+          call.slot = m.vtable_slot;
+          break;
+        }
+      }
+    }
+    IrSignature sig;
+    sig.return_type = return_type;
+    sig.has_this = true;
+    sig.this_type = receiver.type;
+    for (const IrValue& a : args) sig.params.push_back(a.type);
+    sig.name = data->method_name;
+    call.signature = sig;
+    call.has_signature = true;
+    call.operands.push_back(receiver);
+    for (const IrValue& a : args) call.operands.push_back(a);
+  }
+  IrValue out = call.result;
+  emit(st, call);
+  if (!data->assign_target.empty() && !is_void_ret) {
+    // Assignment form: `x = #code(...)` -- store the result.
+    uint32_t slot = lookup_slot(st, data->assign_target, stmt.range);
+    if (failed_) return IrValue{};
+    store_local(st, slot, out, stmt.range);
+  }
+  return out;
+}
+
+}  // namespace tiedirect

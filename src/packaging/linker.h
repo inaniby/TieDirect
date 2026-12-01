@@ -1,0 +1,89 @@
+// .o -> .so/.exe linking (design §4.7, §6.5): stage 1 drives a
+// SUBPROCESS linker (see DEVIATIONS.md D-C5). APK .so uses the NDK
+// clang driver (aarch64-linux-android<minSdk>-clang, D-INT-24:
+// host gcc emits libc.so.6 + GLIBC_* symbols the device cannot
+// load); console executables and explicit link_objects() unit tests
+// still use the aarch64-linux-gnu-gcc cross driver. Inputs are
+// backend .o bytes written to temp files, linked, and deleted
+// afterwards. Root symbol: ANativeActivity_onCreate (shared
+// library) or main (executable).
+//
+// LinkOptions is the frozen declaration the driver (src/cli/driver.h)
+// carries an ODR-identical copy of under TIECC_HAVE_PIPELINE; at
+// integration driver.h's copy is deleted in favour of this header.
+// The fields below must stay byte-identical to driver.h's copy.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "common/diagnostics.h"
+
+namespace tiedirect {
+
+struct LinkOptions {
+  bool shared_library = true;
+  bool strip = false;
+  bool gc_sections = false;
+  std::vector<std::string> gc_keep;
+  std::string abi = "arm64-v8a";
+  // D-INT-24：APK .so 链接用的 minSdk，同时决定 NDK clang wrapper
+  // 的 API 级别（aarch64-linux-android<min_sdk>-clang）。控制台
+  // 可执行文件不走 NDK，此值只在 shared_library 时生效。
+  int min_sdk = 26;
+};
+
+// Driver seam (LNK-1 option (a)): runtime discovery — env
+// TIEDIRECT_RUNTIME_C, then src/runtime/td_runtime.c relative to the
+// current working directory, then (if no undefined td_* symbol needs
+// it) link without a runtime; when a td_* undefined symbol exists and
+// no runtime file is found, PKG-433.
+std::vector<uint8_t> linkObjectsToSharedLibrary(
+    const std::vector<std::vector<uint8_t>>& objects,
+    const LinkOptions& opts, Diagnostics& diags);
+
+struct LinkerConfig {
+  std::string runtime_c_path;  // empty = no runtime object linked
+  std::string gcc_prefix = "aarch64-linux-gnu-";
+  std::string temp_dir;        // empty = system temp dir
+  // D-INT-24：NDK 形态的链接驱动。cc 为空时用 gcc_prefix + "gcc"；
+  // strip_cmd 为空时用 gcc_prefix + "strip"。APK .so 必须走 NDK
+  // clang（bionic），宿主 gcc 链出的是 libc.so.6 + GLIBC_* 符号，
+  // 真机 dlopen 失败闪退；ndk_path 为空时自动发现。
+  std::string ndk_path;
+  std::string cc;
+  std::string strip_cmd;
+};
+
+// D-INT-24：发现 Android NDK，顺序：ANDROID_NDK_HOME → TIECC_NDK →
+// 本机默认候选 ~/workspace/aster-tiecode-plugin/tools/ndk。找不到
+// 返回空串（调用方必须硬失败，禁止静默回落到宿主 gcc）。
+std::string FindAndroidNdk();
+
+// Primary API: explicit runtime .c path. Missing runtime_c_path is an
+// error (PKG-433) — the caller declared the dependency. Set
+// runtime_c_path empty only to link objects that need no runtime.
+std::vector<uint8_t> link_objects(
+    const std::vector<std::vector<uint8_t>>& objects,
+    const LinkerConfig& config, const LinkOptions& opts,
+    Diagnostics& diags);
+
+// Minimal ELF64 inspection (AArch64 .o/.so): 0 = not an ELF file.
+uint16_t elf_machine(const std::vector<uint8_t>& bytes);
+bool elf_has_symbol(const std::vector<uint8_t>& bytes,
+                    const std::string& name);
+// Undefined (SHN_UNDEF) symbol names in an ELF object.
+std::vector<std::string> elf_undefined_symbols(
+    const std::vector<uint8_t>& bytes);
+// D-INT-24：.dynamic 段里的 DT_NEEDED 库名（按出现顺序，去重）。
+// 无 .dynamic 段时返回空。
+std::vector<std::string> elf_needed_libraries(
+    const std::vector<uint8_t>& bytes);
+// D-INT-24：.gnu.version_r（VERNEED）里登记的文件名与版本名
+// （如 "libc.so.6"、"GLIBC_2.17"）。无 VERNEED 段时返回空。
+// 供 verify-apk 拦宿主 glibc 产物：bionic 没有符号版本机制。
+std::vector<std::string> elf_verneed_names(
+    const std::vector<uint8_t>& bytes);
+
+}  // namespace tiedirect

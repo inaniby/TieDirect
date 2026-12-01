@@ -1,0 +1,279 @@
+
+/home/hatch/workspace/projects/TieDirect/tests/backend-aarch64/.build/greeting.o:     file format elf64-littleaarch64
+
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_88_9B_E5_BB_BA_E5_AE_8C_E6_AF_95:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_88_9B_E5_BB_BA_E5_AE_8C_E6_AF_95>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d10043ff 	sub	sp, sp, #0x10
+   c:	f81f83a0 	stur	x0, [x29, #-8]
+  10:	aa0003f0 	mov	x16, x0
+  14:	f81f83b0 	stur	x16, [x29, #-8]
+  18:	52800000 	mov	w0, #0x0                   	// #0
+  1c:	94000000 	bl	0 <td_string_from_utf8>
+  20:	aa0003e9 	mov	x9, x0
+  24:	aa0903e0 	mov	x0, x9
+  28:	94000000 	bl	0 <td_print>
+  2c:	910003bf 	mov	sp, x29
+  30:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  34:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_8A_A0_E6_B3_95:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_8A_A0_E6_B3_95>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d10083ff 	sub	sp, sp, #0x20
+   c:	f81f83a0 	stur	x0, [x29, #-8]
+  10:	b81f03a1 	stur	w1, [x29, #-16]
+  14:	b81e83a2 	stur	w2, [x29, #-24]
+  18:	aa0003f0 	mov	x16, x0
+  1c:	f81f83b0 	stur	x16, [x29, #-8]
+  20:	aa0103f0 	mov	x16, x1
+  24:	b81f03b0 	stur	w16, [x29, #-16]
+  28:	aa0203f0 	mov	x16, x2
+  2c:	b81e83b0 	stur	w16, [x29, #-24]
+  30:	b89f03a9 	ldursw	x9, [x29, #-16]
+  34:	b89e83aa 	ldursw	x10, [x29, #-24]
+  38:	0b0a012b 	add	w11, w9, w10
+  3c:	aa0b03e0 	mov	x0, x11
+  40:	910003bf 	mov	sp, x29
+  44:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  48:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_99_A4_E6_B3_95:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_99_A4_E6_B3_95>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d10083ff 	sub	sp, sp, #0x20
+   c:	f81f83a0 	stur	x0, [x29, #-8]
+  10:	f81f03a1 	stur	x1, [x29, #-16]
+  14:	f81e83a2 	stur	x2, [x29, #-24]
+  18:	aa0003f0 	mov	x16, x0
+  1c:	f81f83b0 	stur	x16, [x29, #-8]
+  20:	aa0103f0 	mov	x16, x1
+  24:	f81f03b0 	stur	x16, [x29, #-16]
+  28:	aa0203f0 	mov	x16, x2
+  2c:	f81e83b0 	stur	x16, [x29, #-24]
+  30:	f85f03a9 	ldur	x9, [x29, #-16]
+  34:	f85e83aa 	ldur	x10, [x29, #-24]
+  38:	b400006a 	cbz	x10, 44 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_99_A4_E6_B3_95+0x44>
+  3c:	9aca0d2b 	sdiv	x11, x9, x10
+  40:	14000004 	b	50 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_99_A4_E6_B3_95+0x50>
+  44:	52800000 	mov	w0, #0x0                   	// #0
+  48:	52800181 	mov	w1, #0xc                   	// #12
+  4c:	94000000 	bl	0 <td_panic_div_zero>
+  50:	aa0b03e0 	mov	x0, x11
+  54:	910003bf 	mov	sp, x29
+  58:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  5c:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E6_A8_A1:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E6_A8_A1>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d10083ff 	sub	sp, sp, #0x20
+   c:	f81f83a0 	stur	x0, [x29, #-8]
+  10:	b81f03a1 	stur	w1, [x29, #-16]
+  14:	b81e83a2 	stur	w2, [x29, #-24]
+  18:	aa0003f0 	mov	x16, x0
+  1c:	f81f83b0 	stur	x16, [x29, #-8]
+  20:	aa0103f0 	mov	x16, x1
+  24:	b81f03b0 	stur	w16, [x29, #-16]
+  28:	aa0203f0 	mov	x16, x2
+  2c:	b81e83b0 	stur	w16, [x29, #-24]
+  30:	b89f03a9 	ldursw	x9, [x29, #-16]
+  34:	b89e83aa 	ldursw	x10, [x29, #-24]
+  38:	3400008a 	cbz	w10, 48 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E6_A8_A1+0x48>
+  3c:	1aca0d2b 	sdiv	w11, w9, w10
+  40:	1b0aa56b 	msub	w11, w11, w10, w9
+  44:	14000004 	b	54 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E6_A8_A1+0x54>
+  48:	52800000 	mov	w0, #0x0                   	// #0
+  4c:	52800181 	mov	w1, #0xc                   	// #12
+  50:	94000000 	bl	0 <td_panic_div_zero>
+  54:	aa0b03e0 	mov	x0, x11
+  58:	910003bf 	mov	sp, x29
+  5c:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  60:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E8_AE_A1_E6_95_B0_E5_8A_A0_E4_B8_80:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E8_AE_A1_E6_95_B0_E5_8A_A0_E4_B8_80>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d10043ff 	sub	sp, sp, #0x10
+   c:	f81f83a0 	stur	x0, [x29, #-8]
+  10:	aa0003f0 	mov	x16, x0
+  14:	f81f83b0 	stur	x16, [x29, #-8]
+  18:	f85f83a9 	ldur	x9, [x29, #-8]
+  1c:	b980092a 	ldrsw	x10, [x9, #8]
+  20:	5280002b 	mov	w11, #0x1                   	// #1
+  24:	0b0b014c 	add	w12, w10, w11
+  28:	b900092c 	str	w12, [x9, #8]
+  2c:	910003bf 	mov	sp, x29
+  30:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  34:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E8_B0_83_E7_94_A8_E5_8A_A0_E6_B3_95:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E8_B0_83_E7_94_A8_E5_8A_A0_E6_B3_95>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d10083ff 	sub	sp, sp, #0x20
+   c:	f81f83a0 	stur	x0, [x29, #-8]
+  10:	f81f03a1 	stur	x1, [x29, #-16]
+  14:	b81e83a2 	stur	w2, [x29, #-24]
+  18:	b81e03a3 	stur	w3, [x29, #-32]
+  1c:	aa0003f0 	mov	x16, x0
+  20:	f81f83b0 	stur	x16, [x29, #-8]
+  24:	aa0103f0 	mov	x16, x1
+  28:	f81f03b0 	stur	x16, [x29, #-16]
+  2c:	aa0203f0 	mov	x16, x2
+  30:	b81e83b0 	stur	w16, [x29, #-24]
+  34:	aa0303f0 	mov	x16, x3
+  38:	b81e03b0 	stur	w16, [x29, #-32]
+  3c:	f85f03a9 	ldur	x9, [x29, #-16]
+  40:	b89e83aa 	ldursw	x10, [x29, #-24]
+  44:	b89e03ab 	ldursw	x11, [x29, #-32]
+  48:	f9400131 	ldr	x17, [x9]
+  4c:	f9400631 	ldr	x17, [x17, #8]
+  50:	aa0903e0 	mov	x0, x9
+  54:	aa0a03e1 	mov	x1, x10
+  58:	aa0b03e2 	mov	x2, x11
+  5c:	d63f0220 	blr	x17
+  60:	aa0003ec 	mov	x12, x0
+  64:	aa0c03e0 	mov	x0, x12
+  68:	910003bf 	mov	sp, x29
+  6c:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  70:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_B5_AE_E7_82_B9_E5_8A_A0:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_B5_AE_E7_82_B9_E5_8A_A0>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d10043ff 	sub	sp, sp, #0x10
+   c:	fc1f83a0 	stur	d0, [x29, #-8]
+  10:	fc1f03a1 	stur	d1, [x29, #-16]
+  14:	fc1f83a0 	stur	d0, [x29, #-8]
+  18:	1e606020 	.inst	0x1e606020 ; undefined
+  1c:	fc1f03a0 	stur	d0, [x29, #-16]
+  20:	fc5f83b0 	ldur	d16, [x29, #-8]
+  24:	fc5f03b1 	ldur	d17, [x29, #-16]
+  28:	1e712a12 	fadd	d18, d16, d17
+  2c:	1e606240 	.inst	0x1e606240 ; undefined
+  30:	910003bf 	mov	sp, x29
+  34:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  38:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_BD_AC_E6_8D_A2:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_BD_AC_E6_8D_A2>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d10043ff 	sub	sp, sp, #0x10
+   c:	b81f83a0 	stur	w0, [x29, #-8]
+  10:	aa0003f0 	mov	x16, x0
+  14:	b81f83b0 	stur	w16, [x29, #-8]
+  18:	b89f83a9 	ldursw	x9, [x29, #-8]
+  1c:	1e620130 	scvtf	d16, w9
+  20:	1e606200 	.inst	0x1e606200 ; undefined
+  24:	910003bf 	mov	sp, x29
+  28:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  2c:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_95_B0_E7_BB_84_E9_A6_96_E5_85_83:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_95_B0_E7_BB_84_E9_A6_96_E5_85_83>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d10043ff 	sub	sp, sp, #0x10
+   c:	f81f83a0 	stur	x0, [x29, #-8]
+  10:	aa0003f0 	mov	x16, x0
+  14:	f81f83b0 	stur	x16, [x29, #-8]
+  18:	f85f83a9 	ldur	x9, [x29, #-8]
+  1c:	f9400531 	ldr	x17, [x9, #8]
+  20:	52800010 	mov	w16, #0x0                   	// #0
+  24:	eb11021f 	cmp	x16, x17
+  28:	54000083 	b.cc	38 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_95_B0_E7_BB_84_E9_A6_96_E5_85_83+0x38>  // b.lo, b.ul, b.last
+  2c:	52800000 	mov	w0, #0x0                   	// #0
+  30:	52800181 	mov	w1, #0xc                   	// #12
+  34:	94000000 	bl	0 <td_panic_bounds>
+  38:	52800011 	mov	w17, #0x0                   	// #0
+  3c:	91004130 	add	x16, x9, #0x10
+  40:	8b110a10 	add	x16, x16, x17, lsl #2
+  44:	b980020a 	ldrsw	x10, [x16]
+  48:	aa0a03e0 	mov	x0, x10
+  4c:	910003bf 	mov	sp, x29
+  50:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  54:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_96_B0_E6_95_B0_E7_BB_84:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_96_B0_E6_95_B0_E7_BB_84>:
+   0:	d2800080 	mov	x0, #0x4                   	// #4
+   4:	52800061 	mov	w1, #0x3                   	// #3
+   8:	94000000 	bl	0 <td_array_new>
+   c:	aa0003e9 	mov	x9, x0
+  10:	52800011 	mov	w17, #0x0                   	// #0
+  14:	91004130 	add	x16, x9, #0x10
+  18:	8b110a10 	add	x16, x16, x17, lsl #2
+  1c:	52800551 	mov	w17, #0x2a                  	// #42
+  20:	b9000211 	str	w17, [x16]
+  24:	52800011 	mov	w17, #0x0                   	// #0
+  28:	91004130 	add	x16, x9, #0x10
+  2c:	8b110a10 	add	x16, x16, x17, lsl #2
+  30:	b980020a 	ldrsw	x10, [x16]
+  34:	aa0a03e0 	mov	x0, x10
+  38:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d10043ff 	sub	sp, sp, #0x10
+   c:	f81f83a0 	stur	x0, [x29, #-8]
+  10:	aa0003f0 	mov	x16, x0
+  14:	f81f83b0 	stur	x16, [x29, #-8]
+  18:	f85f83a9 	ldur	x9, [x29, #-8]
+  1c:	b4000129 	cbz	x9, 40 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3+0x40>
+  20:	f9400130 	ldr	x16, [x9]
+  24:	90000011 	adrp	x17, 0 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3>
+  28:	91000231 	add	x17, x17, #0x0
+  2c:	eb11021f 	cmp	x16, x17
+  30:	54000060 	b.eq	3c <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3+0x3c>  // b.none
+  34:	5280000a 	mov	w10, #0x0                   	// #0
+  38:	14000002 	b	40 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3+0x40>
+  3c:	5280002a 	mov	w10, #0x1                   	// #1
+  40:	aa0a03e0 	mov	x0, x10
+  44:	910003bf 	mov	sp, x29
+  48:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  4c:	d65f03c0 	ret
+
+Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_AF_BB_E9_9D_99_E6_80_81:
+
+0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_AF_BB_E9_9D_99_E6_80_81>:
+   0:	90000010 	adrp	x16, 0 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_AF_BB_E9_9D_99_E6_80_81>
+   4:	91000210 	add	x16, x16, #0x0
+   8:	f9400209 	ldr	x9, [x16]
+   c:	aa0903e0 	mov	x0, x9
+  10:	d65f03c0 	ret
+
+Disassembly of section .text.ANativeActivity_onCreate:
+
+0000000000000000 <ANativeActivity_onCreate>:
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d2800200 	mov	x0, #0x10                  	// #16
+   c:	94000000 	bl	0 <td_alloc>
+  10:	90000010 	adrp	x16, 0 <ANativeActivity_onCreate>
+  14:	91000210 	add	x16, x16, #0x0
+  18:	f9000010 	str	x16, [x0]
+  1c:	94000000 	bl	0 <ANativeActivity_onCreate>
+  20:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  24:	d65f03c0 	ret

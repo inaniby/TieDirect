@@ -1,0 +1,771 @@
+// test_sema.cpp -- Sema unit tests (A2 route, rewritten for the real
+// parser/ast.h in stage-1 integration).
+// Builds ASTs by hand with an Arena (the parser route is not this lane's),
+// runs Sema, and checks diagnostics / write-backs. Run via run_tests.py.
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "common/arena.h"
+#include "parser/ast.h"
+#include "sema/ast_util.h"
+#include "sema/code_b_resolve.h"
+#include "sema/language_mode.h"
+#include "sema/manifest_collect.h"
+#include "sema/sema.h"
+
+using namespace tiedirect;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool ok, const std::string& name, const std::string& detail = "") {
+  if (ok) {
+    ++g_pass;
+    std::cout << "PASS " << name << "\n";
+  } else {
+    ++g_fail;
+    std::cout << "FAIL " << name << (detail.empty() ? "" : ": " + detail)
+              << "\n";
+  }
+}
+
+bool has_code(const Diagnostics& diags, const std::string& code) {
+  for (const Diagnostic& d : diags.all())
+    if (d.code == code) return true;
+  return false;
+}
+
+std::string dump_diags(const Diagnostics& diags) {
+  std::string out;
+  for (const Diagnostic& d : diags.all()) {
+    if (!out.empty()) out += " | ";
+    out += d.code + ": " + d.message;
+  }
+  return out.empty() ? "(no diagnostics)" : out;
+}
+
+// --- AST builders (Arena-allocated, real parser/ast.h shapes) -------------
+
+struct Builder {
+  Arena arena;
+
+  template <typename T, typename... Args>
+  T* mk(Args&&... args) {
+    return arena.make<T>(std::forward<Args>(args)...);
+  }
+
+  IntLiteral* lit(int64_t v) {
+    auto* e = mk<IntLiteral>();
+    e->value = v;
+    return e;
+  }
+
+  StringLiteral* lit_str(const std::string& s) {
+    auto* e = mk<StringLiteral>();
+    e->value = s;
+    e->text = "\"" + s + "\"";
+    return e;
+  }
+
+  IdentifierExpr* ident(const std::string& name) {
+    auto* e = mk<IdentifierExpr>();
+    e->name = name;
+    return e;
+  }
+
+  // The parser turns 本对象 into IdentifierExpr("本对象") (parser.cpp).
+  IdentifierExpr* this_expr() { return ident("本对象"); }
+
+  FieldAccessExpr* field(AstExpr* obj, const std::string& name) {
+    auto* e = mk<FieldAccessExpr>();
+    e->object = obj;
+    e->field = name;
+    return e;
+  }
+
+  CallExpr* call(AstExpr* obj, const std::string& name,
+                 std::vector<AstExpr*> args = {}) {
+    // Parser call shapes (see Sema::check_call): a bare method call
+    // carries the method name as an Ident in `callee`; a receiver call
+    // carries a FieldAccess(receiver, method) in `callee`.
+    auto* e = mk<CallExpr>();
+    if (obj == nullptr) {
+      e->callee = ident(name);
+    } else {
+      e->callee = field(obj, name);
+    }
+    e->args = std::move(args);
+    return e;
+  }
+
+  TypeRef* tref(const std::string& name, bool nullable = false) {
+    auto* t = mk<TypeRef>();
+    t->name = name;
+    t->nullable = nullable;
+    return t;
+  }
+
+  VarDecl* var_decl(const std::string& name, TypeRef* type,
+                    AstExpr* init = nullptr) {
+    auto* s = mk<VarDecl>();
+    s->name = name;
+    s->type = type;
+    s->init = init;
+    return s;
+  }
+
+  ConstDecl* const_decl(const std::string& name, TypeRef* type,
+                        AstExpr* init = nullptr) {
+    auto* s = mk<ConstDecl>();
+    s->name = name;
+    s->type = type;
+    s->init = init;
+    return s;
+  }
+
+  BlockStmt* block(std::vector<AstStmt*> stmts) {
+    auto* s = mk<BlockStmt>();
+    s->stmts = std::move(stmts);
+    return s;
+  }
+
+  BlockStmt* block1(AstStmt* s) {
+    auto* b = mk<BlockStmt>();
+    b->stmts.push_back(s);
+    return b;
+  }
+
+  ReturnStmt* ret(AstExpr* e = nullptr) {
+    auto* s = mk<ReturnStmt>();
+    s->expr = e;
+    return s;
+  }
+
+  ExprStmt* expr_stmt(AstExpr* e) {
+    auto* s = mk<ExprStmt>();
+    s->expr = e;
+    return s;
+  }
+
+  MethodDecl* method(const std::string& name,
+                     std::vector<Param> params = {},
+                     TypeRef* ret_type = nullptr, AstStmt* body = nullptr) {
+    auto* m = mk<MethodDecl>();
+    m->name = name;
+    m->params = std::move(params);
+    m->return_type = ret_type;
+    m->body = body != nullptr ? body : block({});
+    return m;
+  }
+
+  Param param(const std::string& name, TypeRef* type,
+              AstExpr* def = nullptr) {
+    Param p;
+    p.name = name;
+    p.type = type;
+    p.default_expr = def;
+    return p;
+  }
+
+  ClassDecl* klass(const std::string& name) {
+    auto* c = mk<ClassDecl>();
+    c->name = name;
+    return c;
+  }
+
+  AstCompilationUnit* unit(const std::string& package_name) {
+    auto* u = mk<AstCompilationUnit>();
+    auto* p = mk<PackageDecl>();
+    p->name = package_name;
+    u->package = p;
+    return u;
+  }
+
+  Annotation* annotation(const std::string& name,
+                         std::vector<AnnotationArg> args = {}) {
+    auto* a = mk<Annotation>();
+    a->name = name;
+    a->args = std::move(args);
+    return a;
+  }
+
+  AnnotationArg string_arg(const std::string& value) {
+    AnnotationArg a;
+    a.value = lit_str(value);
+    return a;
+  }
+};
+
+// Param is by value (default_expr is a raw pointer), so parameter lists
+// can be built with an initializer list.
+template <typename... Ps>
+std::vector<Param> params_of(Ps&&... ps) {
+  std::vector<Param> v;
+  (v.push_back(std::move(ps)), ...);
+  return v;
+}
+
+MethodDecl* method_at(AstCompilationUnit* cu, size_t class_idx,
+                      size_t member_idx) {
+  return dynamic_cast<MethodDecl*>(
+      cu->classes[class_idx]->members[member_idx]);
+}
+
+// is_property_access lives on FieldAccessExpr, not on AstExpr.
+bool is_property_access_expr(const AstExpr* e) {
+  auto* fa = dynamic_cast<const FieldAccessExpr*>(e);
+  return fa != nullptr && fa->is_property_access;
+}
+
+BlockStmt* body_of(MethodDecl* m) {
+  return dynamic_cast<BlockStmt*>(m->body);
+}
+
+struct SemaResult {
+  bool ok = false;
+  Diagnostics diags;
+  std::unique_ptr<Sema> sema;  // kept alive: it owns the symbol table
+  AstCompilationUnit* unit = nullptr;
+};
+
+SemaResult run_sema(Builder& b, std::vector<SemaFile> files) {
+  SemaResult r;
+  r.unit = files.empty() ? nullptr : files[0].unit;
+  BindingTable bindings;
+  auto sema = std::make_unique<Sema>(files, b.arena, bindings, r.diags);
+  r.ok = sema->run();
+  r.sema = std::move(sema);
+  return r;
+}
+
+SemaResult run_sema1(Builder& b, AstCompilationUnit* cu,
+                     const std::string& path = "主.t") {
+  return run_sema(b, {{cu, path}});
+}
+
+// --- tests ------------------------------------------------------------------
+
+void test_name_local_shadows_field() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("窗口");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("标题", b.tref("文本"), b.lit_str("局部")));
+  body.push_back(b.ret(b.ident("标题")));
+  c->members.push_back(
+      b.method("取标题", {}, b.tref("文本"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  MethodDecl* m = method_at(r.unit, 0, 1);
+  auto* ret_stmt = dynamic_cast<ReturnStmt*>(body_of(m)->stmts[1]);
+  const AstExpr* ret = ret_stmt->expr;
+  check(r.ok && expr_symbol(ret) != nullptr &&
+            expr_symbol(ret)->kind == SymbolKind::LocalVar,
+        "name_local_shadows_field",
+        r.ok ? "resolved to non-local" : dump_diags(r.diags));
+}
+
+void test_name_same_package() {
+  Builder b;
+  AstCompilationUnit* cu1 = b.unit("示例");
+  cu1->classes.push_back(b.klass("工具"));
+  AstCompilationUnit* cu2 = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  auto* create = b.mk<CreateExpr>();
+  create->type = b.tref("工具");
+  body.push_back(b.var_decl("t", b.tref("工具"), create));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu2->classes.push_back(c);
+  SemaResult r = run_sema(b, {{cu1, "甲.t"}, {cu2, "乙.t"}});
+  check(r.ok, "name_same_package",
+        r.ok ? "" : r.diags.first_error().code);
+}
+
+void test_name_ambiguity_import_vs_package() {
+  Builder b;
+  AstCompilationUnit* cu1 = b.unit("示例");
+  cu1->classes.push_back(b.klass("窗口"));
+  AstCompilationUnit* cu2 = b.unit("结绳.安卓");
+  cu2->classes.push_back(b.klass("窗口"));
+  AstCompilationUnit* cu3 = b.unit("示例");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu3->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  auto* create = b.mk<CreateExpr>();
+  create->type = b.tref("窗口");
+  body.push_back(b.var_decl("w", b.tref("窗口"), create));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu3->classes.push_back(c);
+  SemaResult r =
+      run_sema(b, {{cu1, "甲.t"}, {cu2, "乙.t"}, {cu3, "丙.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "name_ambiguity_import_vs_package",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_conv_numeric() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("长整数"), b.lit(5)));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  MethodDecl* m = method_at(r.unit, 0, 0);
+  auto* vd = dynamic_cast<VarDecl*>(body_of(m)->stmts[0]);
+  const AstExpr* init = vd->init;
+  check(r.ok && init->conversion_step == 3, "conv_numeric_step3",
+        r.ok ? ("step=" + std::to_string(init->conversion_step))
+             : "sema failed");
+}
+
+void test_conv_failure() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("整数"), b.lit_str("文本")));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-302"), "conv_failure_text_to_int");
+}
+
+void test_conv_null_to_nullable() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  auto* null_lit = b.mk<NullLiteral>();
+  body.push_back(b.var_decl("x", b.tref("文本", true), null_lit));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "conv_null_to_nullable", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_overload_pick() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("窗口");
+  c->members.push_back(b.method(
+      "设置大小", params_of(b.param("宽", b.tref("整数")))));
+  c->members.push_back(b.method(
+      "设置大小", params_of(b.param("宽", b.tref("整数")),
+                            b.param("高", b.tref("整数")))));
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "设置大小", {b.lit(100), b.lit(200)})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  MethodDecl* m = method_at(r.unit, 0, 2);
+  auto* es = dynamic_cast<ExprStmt*>(body_of(m)->stmts[0]);
+  const AstExpr* call_expr = es->expr;
+  check(r.ok && expr_callee(call_expr) != nullptr &&
+            expr_callee(call_expr)->signature.params.size() == 2,
+        "overload_pick_two_args",
+        r.ok ? "wrong callee" : dump_diags(r.diags));
+}
+
+void test_overload_ambiguity() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("窗口");
+  c->members.push_back(b.method(
+      "取数", params_of(b.param("x", b.tref("整数"))), b.tref("整数"),
+      b.block1(b.ret(b.lit(1)))));
+  c->members.push_back(b.method(
+      "取数", params_of(b.param("x", b.tref("长整数"))), b.tref("整数"),
+      b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("b", b.tref("字节"), b.lit(1)));
+  body.push_back(b.expr_stmt(b.call(nullptr, "取数", {b.ident("b")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301"), "overload_ambiguity_byte");
+}
+
+void test_generics_request() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* g = b.klass("集合");
+  GenericParam gp;
+  gp.name = "T";
+  g->generic_params.push_back(gp);
+  cu->classes.push_back(g);
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  TypeRef* coll = b.tref("集合");
+  coll->generic_args.push_back(b.tref("文本"));
+  body.push_back(b.var_decl("c", coll));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  bool ok = r.ok && r.sema->generic_instantiations().size() == 1 &&
+            r.sema->generic_instantiations()[0].concrete_name ==
+                "示例.集合__文本";
+  check(ok, "generics_request_mangle",
+        r.ok ? ("requests=" +
+                std::to_string(r.sema->generic_instantiations().size()) +
+                (r.sema->generic_instantiations().empty()
+                     ? ""
+                     : " name=" +
+                           r.sema->generic_instantiations()[0].concrete_name))
+             : dump_diags(r.diags));
+}
+
+void test_generics_dedup() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* g = b.klass("集合");
+  GenericParam gp;
+  gp.name = "T";
+  g->generic_params.push_back(gp);
+  cu->classes.push_back(g);
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  TypeRef* coll = b.tref("集合");
+  coll->generic_args.push_back(b.tref("文本"));
+  body.push_back(b.var_decl("a", coll));
+  body.push_back(b.var_decl("b", coll));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok && r.sema->generic_instantiations().size() == 1,
+        "generics_dedup");
+}
+
+void test_property_field_first() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("窗口");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  auto* getter = b.mk<PropertyReadDecl>();
+  getter->name = "标题";
+  getter->return_type = b.tref("文本");
+  getter->body = b.block1(b.ret(b.lit_str("x")));
+  c->members.push_back(getter);
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("w", b.tref("窗口")));
+  body.push_back(b.ret(b.field(b.ident("w"), "标题")));
+  c->members.push_back(
+      b.method("读", {}, b.tref("文本"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  MethodDecl* m = method_at(r.unit, 0, 2);
+  auto* ret_stmt = dynamic_cast<ReturnStmt*>(body_of(m)->stmts[1]);
+  const AstExpr* ret = ret_stmt->expr;
+  check(r.ok && !is_property_access_expr(ret), "property_field_first",
+        r.ok ? "resolved as property" : "sema failed");
+}
+
+void test_property_getter_only() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("窗口");
+  auto* getter = b.mk<PropertyReadDecl>();
+  getter->name = "标题";
+  getter->return_type = b.tref("文本");
+  getter->body = b.block1(b.ret(b.lit_str("x")));
+  c->members.push_back(getter);
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("w", b.tref("窗口")));
+  body.push_back(b.ret(b.field(b.ident("w"), "标题")));
+  c->members.push_back(
+      b.method("读", {}, b.tref("文本"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  MethodDecl* m = method_at(r.unit, 0, 1);
+  auto* ret_stmt = dynamic_cast<ReturnStmt*>(body_of(m)->stmts[1]);
+  const AstExpr* ret = ret_stmt->expr;
+  check(r.ok && is_property_access_expr(ret), "property_getter_only",
+        r.ok ? "not resolved as property" : "sema failed");
+}
+
+void test_default_filling() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("窗口");
+  c->members.push_back(b.method(
+      "设置大小", params_of(b.param("宽", b.tref("整数")),
+                            b.param("高", b.tref("整数"), b.lit(300)))));
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(b.call(nullptr, "设置大小", {b.lit(100)})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  MethodDecl* m = method_at(r.unit, 0, 1);
+  auto* es = dynamic_cast<ExprStmt*>(body_of(m)->stmts[0]);
+  const auto* call_expr = dynamic_cast<const CallExpr*>(es->expr);
+  // Real AST: filled_args is one AstExpr* per formal parameter; the
+  // default-filled slot holds the cloned default literal (300).
+  bool ok = false;
+  if (r.ok && call_expr != nullptr && call_expr->filled_args.size() == 2) {
+    auto* filled = dynamic_cast<IntLiteral*>(call_expr->filled_args[1]);
+    ok = filled != nullptr && filled->value == 300;
+  }
+  check(ok, "default_filling", r.ok ? "not filled" : dump_diags(r.diags));
+}
+
+void test_default_hole_no_default() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("窗口");
+  c->members.push_back(b.method(
+      "设置大小", params_of(b.param("宽", b.tref("整数")),
+                            b.param("高", b.tref("整数")))));
+  std::vector<AstStmt*> body;
+  // nullptr arg = hole parameter (设置大小(100, ,)).
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "设置大小", {b.lit(100), nullptr})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-303"), "default_hole_no_default",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_text_output_static_stdlib() {
+  Builder b;
+  // stdlib side (stdlib/文本.t shape): package 结绳.安卓, class 文本 with
+  // a placeholder static 输出(内容: 文本).
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* text = b.klass("文本");
+  MethodDecl* out = b.method("输出", params_of(b.param("内容", b.tref("文本"))));
+  out->annotations.push_back(b.annotation("静态"));
+  out->is_placeholder = true;
+  text->members.push_back(out);
+  cu_lib->classes.push_back(text);
+  // User side: import 结绳.安卓, call 文本.输出("你好").
+  AstCompilationUnit* cu = b.unit("示例.问候");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(b.ident("文本"), "输出", {b.lit_str("你好")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema(b, {{cu_lib, "文本.t"}, {cu, "主.t"}});
+  MethodDecl* m = method_at(cu, 0, 0);
+  auto* es = dynamic_cast<ExprStmt*>(body_of(m)->stmts[0]);
+  const auto* call_expr = dynamic_cast<const CallExpr*>(es->expr);
+  // D-INT-16: the static form must resolve to CallBuiltin td_print even
+  // though the callee is the stdlib's declared (placeholder) method, not
+  // the builtin stub -- otherwise the greeting .so references an undefined
+  // `td_结绳.安卓.文本.输出.输出` (placeholder methods don't enter IR).
+  bool ok = r.ok && call_expr != nullptr && call_expr->is_builtin_call &&
+            call_expr->builtin_name == "td_print";
+  check(ok, "text_output_static_stdlib",
+        r.ok ? "not builtin" : dump_diags(r.diags));
+}
+
+void test_language_en() {
+  Diagnostics diags;
+  LanguageInputs in;
+  auto d = decide_language("// tiedirect:language=en\n", "主.t", in, diags);
+  check(!d.has_value() && has_code(diags, "TD-F-505"), "language_en_rejected");
+}
+
+void test_language_unknown() {
+  Diagnostics diags;
+  LanguageInputs in;
+  in.cli.language = "jp";
+  auto d = decide_language("", "主.t", in, diags);
+  check(!d.has_value() && has_code(diags, "TD-F-502"), "language_unknown_jp");
+}
+
+void test_language_cli_wins() {
+  Diagnostics diags;
+  LanguageInputs in;
+  in.cli.language = "zh";
+  auto d = decide_language("// tiedirect:language=zh\n", "主.t", in, diags);
+  check(d.has_value() && d->mode == LanguageMode::Zh && d->source == "cli",
+        "language_cli_wins");
+}
+
+void test_manifest_permission() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->annotations.push_back(b.annotation(
+      "附加权限", {b.string_arg("android.permission.CAMERA")}));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok && r.sema->manifest_decl().has_permission(
+                    "android.permission.CAMERA"),
+        "manifest_permission_collected");
+}
+
+void test_manifest_bad_permission() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->annotations.push_back(
+      b.annotation("附加权限", {b.string_arg("9bad..name")}));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "MFT-301"), "manifest_bad_permission");
+}
+
+void test_manifest_capability_needs_permission() {
+  Diagnostics diags;
+  ManifestDecl decl;
+  ManifestCollector collector(decl, diags);
+  SourceRange range;
+  collector.add_capability("通知", range, "");
+  bool ok = collector.validate();
+  check(!ok && has_code(diags, "MFT-321"),
+        "manifest_capability_needs_permission");
+  Diagnostics diags2;
+  ManifestDecl decl2;
+  ManifestCollector collector2(decl2, diags2);
+  decl2.add_permission("android.permission.POST_NOTIFICATIONS");
+  collector2.add_capability("通知", range, "");
+  check(collector2.validate(), "manifest_capability_with_permission");
+}
+
+void test_code_unresolved_ref() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  auto* code_stmt = b.mk<CodeStmt>();
+  code_stmt->form = CodeForm::CallExpr;
+  code_stmt->fragment.text = "#不存在.方法()";
+  CodeRef ref;
+  ref.kind = CodeRefKind::Name;
+  ref.text = "不存在";
+  code_stmt->fragment.refs.push_back(ref);
+  std::vector<AstStmt*> body;
+  body.push_back(code_stmt);
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301"), "code_unresolved_ref",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_event_unsubscribed() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("按钮");
+  auto* ev = b.mk<DefineEventDecl>();
+  ev->name = "点击";
+  c->members.push_back(ev);
+  auto* eb = b.mk<EventBlockDecl>();
+  eb->target = b.this_expr();
+  eb->event_name = "点击";
+  eb->body = b.block({});
+  c->members.push_back(eb);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-311"), "event_unsubscribed",
+        r.ok ? "no error" : r.diags.first_error().code);
+}
+
+void test_await_outside_async() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(b.method("取数", {}, b.tref("整数"),
+                                b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->call = b.call(b.this_expr(), "取数");
+  body.push_back(b.var_decl("x", b.tref("整数"), await_expr));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-304"), "await_outside_async");
+}
+
+void test_async_return_value() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block1(b.ret(b.lit(1))));
+  m->annotations.push_back(b.annotation("异步方法"));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-306"), "async_return_value",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_async_return_type_declared() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, b.tref("整数"),
+                           b.block1(b.ret(b.lit(1))));
+  m->annotations.push_back(b.annotation("异步方法"));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-305"), "async_return_type_declared",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+}  // namespace
+
+int main() {
+  test_name_local_shadows_field();
+  test_name_same_package();
+  test_name_ambiguity_import_vs_package();
+  test_conv_numeric();
+  test_conv_failure();
+  test_conv_null_to_nullable();
+  test_overload_pick();
+  test_overload_ambiguity();
+  test_generics_request();
+  test_generics_dedup();
+  test_property_field_first();
+  test_property_getter_only();
+  test_default_filling();
+  test_default_hole_no_default();
+  test_text_output_static_stdlib();
+  test_language_en();
+  test_language_unknown();
+  test_language_cli_wins();
+  test_manifest_permission();
+  test_manifest_bad_permission();
+  test_manifest_capability_needs_permission();
+  test_code_unresolved_ref();
+  test_event_unsubscribed();
+  test_await_outside_async();
+  test_async_return_value();
+  test_async_return_type_declared();
+  std::cout << "sema: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
+  return g_fail == 0 ? 0 : 1;
+}

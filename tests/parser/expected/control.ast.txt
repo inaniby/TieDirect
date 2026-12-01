@@ -1,0 +1,61 @@
+CompilationUnit
+  Class: 测试
+    Method: 测试控制(值: 整数)
+      Block
+        If
+          Cond:
+            Binary: >
+              Ident: 值
+              Int: 0
+          Then:
+            Block
+              ExprStmt
+                Call
+                  Field: .输出
+                    Ident: 文本
+                  String: "正"
+          ElseIf:
+            Binary: <
+              Ident: 值
+              Int: 0
+            Block
+              ExprStmt
+                Call
+                  Field: .输出
+                    Ident: 文本
+                  String: "负"
+          Else:
+            Block
+              ExprStmt
+                Call
+                  Field: .输出
+                    Ident: 文本
+                  String: "零"
+        Match
+          Scrutinee:
+            Ident: 值
+          Arm:
+            Int: 1
+            Int: 2
+            Block
+              ExprStmt
+                Call
+                  Field: .输出
+                    Ident: 文本
+                  String: "一二"
+          Arm:
+            Int: 3
+            Block
+              ExprStmt
+                Call
+                  Field: .输出
+                    Ident: 文本
+                  String: "三"
+          Else:
+            Block
+              ExprStmt
+                Call
+                  Field: .输出
+                    Ident: 文本
+                  String: "其他"
+        SubscribeEvent
