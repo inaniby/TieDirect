@@ -37,12 +37,14 @@ constexpr const char* kActivityResultSuper = "android/app/Activity";
 constexpr const char* kReceiverSuper = "android/content/BroadcastReceiver";
 constexpr const char* kIntentClass = "android/content/Intent";
 
-// 35c 格式（invoke-*）：3 个码元。
-//   unit0 = opcode | (A << 8) | (G << 12)，A = 参数寄存器数（0–5），
-//   G = 第 5 个参数寄存器；unit1 = 方法引用索引；
-//   unit2 = C | D<<4 | E<<8 | F<<12（第 1–4 个参数寄存器）。
+// 35c 格式（invoke-*）：3 个码元。对照 Dalvik 字节码规范：
+//   unit0 = opcode | (G << 8) | (A << 12)，A = 参数寄存器数（0–5，
+//   bits 12–15），G = 第 5 个参数寄存器（bits 8–11）；unit1 = 方法
+//   引用索引；unit2 = C | D<<4 | E<<8 | F<<12（第 1–4 个参数寄存器）。
+// D-INT-38：此处曾把 A 与 G 写反（A << 8 | G << 12），A 永远是 0，
+// 参数个数被写进了 G，真机报 invalid arg count (0) in invoke-*。
 uint16_t invoke_unit0(uint16_t opcode, int arg_count, int reg_g) {
-  return static_cast<uint16_t>(opcode | (arg_count << 8) | (reg_g << 12));
+  return static_cast<uint16_t>(opcode | (reg_g << 8) | (arg_count << 12));
 }
 uint16_t invoke_unit2(int c, int d, int e, int f) {
   return static_cast<uint16_t>(c | (d << 4) | (e << 8) | (f << 12));
@@ -460,8 +462,10 @@ CarrierMethod build_perm_method(const DexRefTables& t,
             static_cast<uint16_t>(super_idx), invoke_unit2(2, 3, 4, 5),
             field22c_unit0(kOpIgetWide, 0, 2),
             static_cast<uint16_t>(field_idx),
-            invoke_unit0(kOpInvokeStatic, 5, 4),
-            static_cast<uint16_t>(native_idx), invoke_unit2(0, 1, 3, 5),
+            // D-INT-38：F=v4（String[]）、G=v5（int[]），须与描述符
+            // "(JI[Ljava/lang/String;[I)V" 的顺序一致；此处曾写反。
+            invoke_unit0(kOpInvokeStatic, 5, 5),
+            static_cast<uint16_t>(native_idx), invoke_unit2(0, 1, 3, 4),
             kOpReturnVoid};
   return m;
 }
@@ -486,8 +490,10 @@ CarrierMethod build_activity_result_method(const DexRefTables& t,
             static_cast<uint16_t>(super_idx), invoke_unit2(2, 3, 4, 5),
             field22c_unit0(kOpIgetWide, 0, 2),
             static_cast<uint16_t>(field_idx),
-            invoke_unit0(kOpInvokeStatic, 5, 4),
-            static_cast<uint16_t>(native_idx), invoke_unit2(0, 1, 3, 5),
+            // D-INT-38：F=v4（int）、G=v5（Intent），须与描述符
+            // "(JIILandroid/content/Intent;)V" 的顺序一致；此处曾写反。
+            invoke_unit0(kOpInvokeStatic, 5, 5),
+            static_cast<uint16_t>(native_idx), invoke_unit2(0, 1, 3, 4),
             kOpReturnVoid};
   return m;
 }

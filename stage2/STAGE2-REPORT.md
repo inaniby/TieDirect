@@ -1187,6 +1187,99 @@
   既有的逐项解码用同款表、对当前发射形态边界一致，故只修项间填充，
   不顺手改名。
 
+## D-INT-38（真机第五次重验又失败：35c invoke 的 A 与 G 半字节写反，已修）
+
+- 编号：D-INT-38（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 15:00 logcat）：第五次重验 DEX 终于能加载
+  了（不再是 "Failure to verify dex file" / ClassNotFoundException），
+  但启动仍闪退，改成方法校验错：
+  `java.lang.VerifyError: Verifier rejected class
+  com.example.permissiondemo.TieDirectActivity: void
+  ...<init>(): [0xFFFFFFFF] invalid arg count (0) in invoke-direct`；
+  `onActivityResult` 与 `onRequestPermissionsResult` 同样是
+  invoke-super 的 `invalid arg count (0)`。
+- 根因（逐字节核对 1,516 字节旧 DEX）：发射器写 35c 格式 invoke
+  指令时把 A 与 G 两个半字节写反了——规范是 unit0 = opcode |
+  (G << 8) | (A << 12)，A（参数个数）在 bits 12–15，G（第 5 个参数
+  寄存器）在 bits 8–11；发射器写成 A << 8 | G << 12，A 永远是 0，
+  参数个数被写进了 G。实测：`<init>` 里调 super `<init>` 的
+  invoke-direct 三个字是 `0170 0001 0000`（应为 `1070 …`）；
+  invoke-super 是 `046f 0002 5432`（应为 `406f …`，寄存器字
+  0x5432 是对的，ins=4，this 在 v2）。ART 按方法原型要求参数个数
+  （`<init>` 要 1 个 this，onActivityResult /
+  onRequestPermissionsResult 各要 4 个），读到 A=0 就报
+  `invalid arg count (0)`。五个 code_item 里所有 invoke 都是同一错法。
+  错的注释与错的代码互相印证：`invoke_unit0` 的注释也写着
+  `opcode | (A << 8) | (G << 12)`，三份独立拼写的 opcode 表只覆盖
+  了 opcode 字节，没覆盖半字节布局——半字节布局是第四张表，之前
+  无人核对。
+- 顺带发现的第二处（同一批指令，同一错类）：两处 5 参数
+  invoke-static 的 F/G 寄存器也写反了——代码是
+  `invoke_unit0(kOpInvokeStatic, 5, 4)` + `invoke_unit2(0, 1, 3, 5)`，
+  即第 4 个参数取 v5、第 5 个取 v4；但注释写的是
+  `{v0,v1,v3,v4,v5}`，描述符 `(JI[Ljava/lang/String;[I)V` 与
+  native 侧 `td_on_permission_result(env, clazz, handle,
+  request_code, permissions /* String[] */, grant_results /* int[]
+  */)` 都要求 String[] 在前、int[] 在后（onActivityResult 同理：
+  `(JIILandroid/content/Intent;)V`，int 在前、Intent 在后）。只修
+  A/G 的话，ART 下一步会报参数类型不符，故一并改成 F=v4、G=v5。
+- 修复（发射器 `src/backend-dex/carrier_templates.cpp`）：
+  `invoke_unit0` 改成 `opcode | (reg_g << 8) | (arg_count << 12)`，
+  注释同步改成规范写法；两处 5 参数调用点改成
+  `invoke_unit0(kOpInvokeStatic, 5, 5)` +
+  `invoke_unit2(0, 1, 3, 4)`，寄存器顺序与描述符一致。
+- 发射器自验（`src/backend-dex/dex_emit.cpp`，新增 bad 48/49）：
+  opcode 表补 0x72（invoke-interface）与 0x74–0x78（invoke-*/range）；
+  逐指令断言 35c/3rc 的参数个数与寄存器范围（按描述符独立解析，
+  不与校验器共用——`proto_arg_regs` 只读
+  `DexRefTables::MethodRef::proto` 描述符串）。
+- 校验器（`src/backend-dex/dex_verify.cpp`，与发射器零共用，新增
+  校验项 118–121）：
+  - 118：35c 的 A 与原型要求的参数寄存器数不符（J/D 各占 2 个，
+    其余 1 个，非静态另加 1 个 this；A <= 5）。报错文案与 ART 一致：
+    `invalid arg count (N) in invoke-<kind>`。
+  - 119：35c 参数寄存器超出 registers_size。
+  - 120：3rc 个数不符（个数在 unit0 的 bits 8–15）。
+  - 121：3rc 首寄存器超出 registers_size。
+  - opcode 表补 0x72 与 0x74–0x78；invoke-super/static 的同名同
+    proto / 同类断言扩展到 range 形态（0x75/0x77）；move-result 紧跟
+    invoke 的判定覆盖 0x72 与 0x74–0x78。
+- 回归测试：
+  - `tests/dex/test_carrier_templates.cpp`：硬编码期望字全部改成
+    正确字节（0x0170→0x1070、0x046f→0x406f、0x4571→0x5571、
+    0x5310→0x4310、0x016e→0x106e、0x0371→0x3071）——这些期望字
+    本身就是旧错法的编码，测试与发射器错在同一处，D-INT-30 的教训
+    重演：期望字须对照规范逐项核对，不能只抄发射器输出。
+  - `tests/dex/test_dex_verify.cpp`：新增
+    `test_invoke_arg_count_trap`（逐形态断言 word0 精确字节；负向：
+    A=0 的 35c 旧字节（0x0170/0x046f 原样复现）、参数寄存器越界、
+    invoke-interface A=0、range count 错、range 首寄存器越界；正向：
+    invoke-interface 与 range 的等价改写通过；只重算
+    checksum/signature 对照通过）。
+  - 撤掉发射器修复复验：模板测试 5 处红（94/99），证明新测试能
+    抓住旧错法；校验测试整套因发射器自验拒绝出包（bad 48）而拿不
+    到夹具 DEX——旧错法在发射层即被拦住，校验层的负向对照以篡改
+    字节用例为准（与 D-INT-30 同款做法）。
+- 新 DEX（1,516 字节）invoke 字全对：`<init>` `1070`；
+  invoke-super `406f` + `5432`；invoke-static 5 参数 `5571` +
+  `4310`；invoke-virtual `106e`；invoke-static 3 参数 `3071` +
+  `0210`。
+- 全量复验：**TOTAL: 2143 passed, 0 failed, 0 skipped**（基线 2128
+  + dex 新增 15；native 566、binding 83、cli 73、dex 811→826、hir
+  10、ir 35、lexer 7、manifest 109、packaging 136、parser 8、
+  permission 4、runtime 255、sema 30、e2e 1）。问候 APK 42,529 字节
+  `24caadd4…` 不变。构建 0 警告。
+- 新演示 APK：`stage2/permission-demo.apk`，**45,820 字节**，
+  SHA-256
+  `f3c514366abd8ec131cdcbedb40d0ab98f12c6799c71d33c3b9217e731c9469e`
+  （旧包同为 45,820 字节 `a75aa906…` 作废——体积不变是因只改了
+  指令字）。两次独立构建逐字节一致。三重验证全过：tiecc
+  verify-apk PASS（9 项）；apksigner Verifies，v2 ✓、v3 ✓（v1
+  false 为自研签名既有形态）；aapt2：package、minSdk=26、
+  targetSdk=35、CAMERA、hasCode=true、主 Activity、exported=true、
+  configChanges=4000、launchMode=1、screenOrientation=-1，全部正确。
+- 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
@@ -1234,4 +1327,7 @@
   V1–V7 待用户用新包重验（W12）。
 - D-INT-37 已修（见上节；新演示 APK 45,820 字节
   `a75aa906…`，旧包 `10931352…` 作废；全量复验 2128/2128）。真机
+  V1–V7 待用户用新包重验（W12）。
+- D-INT-38 已修（见上节；新演示 APK 45,820 字节
+  `f3c51436…`，旧包 `a75aa906…` 作废；全量复验 2143/2143）。真机
   V1–V7 待用户用新包重验（W12）。

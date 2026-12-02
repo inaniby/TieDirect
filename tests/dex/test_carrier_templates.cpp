@@ -196,7 +196,7 @@ static void test_template_code_units() {
   if (init) {
     int super_init = t.method_index(nat_act_super, "<init>", "()V");
     CHECK(super_init >= 0);
-    std::vector<uint16_t> want = {0x0170, static_cast<uint16_t>(super_init),
+    std::vector<uint16_t> want = {0x1070, static_cast<uint16_t>(super_init),
                                   0x0000, 0x000e};
     CHECK(init->code == want);
   }
@@ -210,9 +210,9 @@ static void test_template_code_units() {
                                  "(JI[Ljava/lang/String;[I)V");
     CHECK(super_idx >= 0 && field_idx >= 0 && nat_idx >= 0);
     std::vector<uint16_t> want = {
-        0x046f, static_cast<uint16_t>(super_idx), 0x5432,  // invoke-super
+        0x406f, static_cast<uint16_t>(super_idx), 0x5432,  // invoke-super
         0x2053, static_cast<uint16_t>(field_idx),          // iget-wide v0, v2
-        0x4571, static_cast<uint16_t>(nat_idx), 0x5310,    // invoke-static
+        0x5571, static_cast<uint16_t>(nat_idx), 0x4310,    // invoke-static
         0x000e};                                            // return-void
     CHECK(perm->code == want);
     CHECK_MSG(perm->code.back() == 0x000e, "perm 末尾须为 return-void 0x000e");
@@ -227,9 +227,9 @@ static void test_template_code_units() {
                                  "(JIILandroid/content/Intent;)V");
     CHECK(super_idx >= 0 && field_idx >= 0 && nat_idx >= 0);
     std::vector<uint16_t> want = {
-        0x046f, static_cast<uint16_t>(super_idx), 0x5432,
+        0x406f, static_cast<uint16_t>(super_idx), 0x5432,
         0x2053, static_cast<uint16_t>(field_idx),
-        0x4571, static_cast<uint16_t>(nat_idx), 0x5310,
+        0x5571, static_cast<uint16_t>(nat_idx), 0x4310,
         0x000e};
     CHECK(result->code == want);
   }
@@ -238,7 +238,7 @@ static void test_template_code_units() {
   if (recv_init) {
     int super_init = t.method_index(recv_super, "<init>", "()V");
     CHECK(super_init >= 0);
-    std::vector<uint16_t> want = {0x0170, static_cast<uint16_t>(super_init),
+    std::vector<uint16_t> want = {0x1070, static_cast<uint16_t>(super_init),
                                   0x0000, 0x000e};
     CHECK(recv_init->code == want);
   }
@@ -253,14 +253,14 @@ static void test_template_code_units() {
     CHECK(field_idx >= 0 && action_idx >= 0 && nat_idx >= 0);
     std::vector<uint16_t> want = {
         0x3053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v3
-        0x016e, static_cast<uint16_t>(action_idx), 0x0005,  // invoke-virtual
+        0x106e, static_cast<uint16_t>(action_idx), 0x0005,  // invoke-virtual
         0x020c,                                      // move-result-object v2
-        0x0371, static_cast<uint16_t>(nat_idx), 0x0210,  // invoke-static
+        0x3071, static_cast<uint16_t>(nat_idx), 0x0210,  // invoke-static
         0x000e};                                      // return-void
     CHECK(on_recv->code == want);
     // onReceive 不调 super（BroadcastReceiver.onReceive 是抽象方法）。
     for (uint16_t unit : on_recv->code) {
-      CHECK_MSG(unit != 0x046f, "onReceive 不得含 invoke-super");
+      CHECK_MSG(unit != 0x406f, "onReceive 不得含 invoke-super");
     }
   }
 }

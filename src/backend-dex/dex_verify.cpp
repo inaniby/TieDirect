@@ -34,7 +34,31 @@ int verify_opcode_units(uint8_t opcode) {
     case 0x6f: return 3;  // invoke-super
     case 0x70: return 3;  // invoke-direct
     case 0x71: return 3;  // invoke-static
+    case 0x72: return 3;  // invoke-interface
+    case 0x74:           // invoke-virtual/range
+    case 0x75:           // invoke-super/range
+    case 0x76:           // invoke-direct/range
+    case 0x77:           // invoke-static/range
+    case 0x78: return 3;  // invoke-interface/range
     default: return -1;
+  }
+}
+
+// invoke 种类名（校验报错文案与 ART 一致：
+// "invalid arg count (0) in invoke-direct"）。
+const char* invoke_kind_name(uint8_t opcode) {
+  switch (opcode) {
+    case 0x6e: return "invoke-virtual";
+    case 0x6f: return "invoke-super";
+    case 0x70: return "invoke-direct";
+    case 0x71: return "invoke-static";
+    case 0x72: return "invoke-interface";
+    case 0x74: return "invoke-virtual/range";
+    case 0x75: return "invoke-super/range";
+    case 0x76: return "invoke-direct/range";
+    case 0x77: return "invoke-static/range";
+    case 0x78: return "invoke-interface/range";
+    default: return "invoke";
   }
 }
 
@@ -562,6 +586,18 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       return fail(54, "class_data virtual 方法列表非法");
     }
   }
+  // 被调方法原型要求的参数寄存器数（Dalvik 规范）：J/D 各占 2 个，
+  // 其余 1 个；非静态方法另加 1 个 this。35c 要求个数 <= 5。
+  auto invoke_arg_regs = [&](uint32_t proto_idx, bool is_static) -> int {
+    if (proto_idx >= proto_params.size()) return -1;
+    int n = is_static ? 0 : 1;
+    for (uint16_t p : proto_params[proto_idx]) {
+      std::string d = type_desc(p);
+      char c0 = d.empty() ? '?' : d[0];
+      n += (c0 == 'J' || c0 == 'D') ? 2 : 1;
+    }
+    return n;
+  };
   // -- code_item：结构与指令 --
   for (const CodeInfo& info : codes) {
     size_t base = info.off;
@@ -607,9 +643,33 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         }
         saw_return = true;
       }
-      if (op >= 0x6e && op <= 0x71) {
+      if (op >= 0x6e && op <= 0x72) {  // 35c：invoke-virtual/super/
+        // direct/static/interface。unit0 = opcode | G<<8 | A<<12，
+        // A = 参数个数（bits 12–15），G = 第 5 个参数寄存器（bits
+        // 8–11）；unit2 = C | D<<4 | E<<8 | F<<12（D-INT-38：发射器
+        // 曾把 A 与 G 写反，A 永远是 0，真机报 invalid arg count）。
         uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
         if (ref >= method_ids_size) return fail(65, "invoke 方法引用越界");
+        int want = invoke_arg_regs(method_proto[ref], op == 0x71);
+        if (want < 0) return fail(65, "invoke 方法引用越界");
+        int arg_count = (unit >> 12) & 0xF;
+        if (arg_count != want || arg_count > 5) {
+          return fail(118, std::string("invalid arg count (") +
+                               std::to_string(arg_count) + ") in " +
+                               invoke_kind_name(op) + " (D-INT-38)");
+        }
+        uint16_t unit2 = rd16(b, base + 16 + (pc + 2) * 2);
+        uint16_t regs35[5] = {
+            static_cast<uint16_t>(unit2 & 0xF),
+            static_cast<uint16_t>((unit2 >> 4) & 0xF),
+            static_cast<uint16_t>((unit2 >> 8) & 0xF),
+            static_cast<uint16_t>((unit2 >> 12) & 0xF),
+            static_cast<uint16_t>((unit >> 8) & 0xF)};
+        for (int i = 0; i < arg_count; ++i) {
+          if (regs35[i] >= registers) {
+            return fail(119, "invoke 参数寄存器超出 registers_size (D-INT-38)");
+          }
+        }
         if (op == 0x6f) {  // invoke-super：目标须与调用方同名同 proto
           if (method_name[ref] != info.caller_name ||
               method_proto[ref] != info.caller_proto) {
@@ -617,6 +677,38 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           }
         }
         if (op == 0x71) {  // invoke-static 转发须落在同一类
+          if (method_class[ref] != info.caller_class) {
+            return fail(67, "invoke-static 转发目标不在同一类");
+          }
+        }
+      }
+      if (op >= 0x74 && op <= 0x78) {  // 3rc：invoke-*/range。unit0 =
+        // opcode | AA<<8，AA = 参数个数（bits 8–15）；unit1 = 方法引用
+        // 索引；unit2 = 首寄存器 vBBBB（连续存放）。
+        uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
+        if (ref >= method_ids_size) return fail(65, "invoke 方法引用越界");
+        int want = invoke_arg_regs(method_proto[ref], op == 0x77);
+        if (want < 0) return fail(65, "invoke 方法引用越界");
+        int arg_count = (unit >> 8) & 0xFF;
+        if (arg_count != want) {
+          return fail(120, std::string("invalid arg count (") +
+                               std::to_string(arg_count) + ") in " +
+                               invoke_kind_name(op) + " (D-INT-38)");
+        }
+        uint16_t first_reg = rd16(b, base + 16 + (pc + 2) * 2);
+        if (arg_count > 0 &&
+            static_cast<uint32_t>(first_reg) +
+                    static_cast<uint32_t>(arg_count) >
+                registers) {
+          return fail(121, "invoke/range 首寄存器超出 registers_size (D-INT-38)");
+        }
+        if (op == 0x75) {  // invoke-super/range：目标须与调用方同名同 proto
+          if (method_name[ref] != info.caller_name ||
+              method_proto[ref] != info.caller_proto) {
+            return fail(66, "invoke-super 目标与调用方签名不符");
+          }
+        }
+        if (op == 0x77) {  // invoke-static/range 转发须落在同一类
           if (method_class[ref] != info.caller_class) {
             return fail(67, "invoke-static 转发目标不在同一类");
           }
@@ -630,7 +722,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
         if (ref >= string_ids_size) return fail(69, "const-string 引用越界");
       }
-      prev_invoke = (op >= 0x6e && op <= 0x71);
+      prev_invoke = (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78);
       pc += static_cast<size_t>(units);
     }
     if (!saw_return) return fail(70, "方法无 return 出口");

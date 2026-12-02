@@ -36,6 +36,12 @@ int emit_opcode_units(uint8_t opcode) {
     case 0x6f: return 3;  // invoke-super
     case 0x70: return 3;  // invoke-direct
     case 0x71: return 3;  // invoke-static
+    case 0x72: return 3;  // invoke-interface
+    case 0x74:           // invoke-virtual/range
+    case 0x75:           // invoke-super/range
+    case 0x76:           // invoke-direct/range
+    case 0x77:           // invoke-static/range
+    case 0x78: return 3;  // invoke-interface/range
     default: return -1;
   }
 }
@@ -44,6 +50,9 @@ bool emit_is_return(uint8_t opcode) {
 }
 bool emit_is_invoke(uint8_t opcode) {
   return opcode >= 0x6e && opcode <= 0x72;
+}
+bool emit_is_invoke_range(uint8_t opcode) {
+  return opcode >= 0x74 && opcode <= 0x78;
 }
 
 // 期望的 return opcode（按 proto 返回类型首字符）。
@@ -56,6 +65,45 @@ uint8_t expected_return_opcode(char ret_first) {
     case '[': return 0x11;
     default: return 0x0f;
   }
+}
+
+// 描述符 "(params)ret" 要求的参数寄存器数：J/D 各占 2 个，其余 1 个；
+// 非静态方法另加 1 个 this。解析失败返回 -1。
+int proto_arg_regs(const std::string& descriptor, bool is_static) {
+  size_t open = descriptor.find('(');
+  size_t close = descriptor.find(')', open);
+  if (open == std::string::npos || close == std::string::npos) return -1;
+  int n = is_static ? 0 : 1;
+  for (size_t i = open + 1; i < close;) {
+    char c = descriptor[i];
+    if (c == 'L') {
+      size_t semi = descriptor.find(';', i);
+      if (semi == std::string::npos || semi > close) return -1;
+      i = semi + 1;
+      n += 1;
+    } else if (c == '[') {
+      while (i < close && descriptor[i] == '[') ++i;
+      if (i >= close) return -1;
+      if (descriptor[i] == 'L') {
+        size_t semi = descriptor.find(';', i);
+        if (semi == std::string::npos || semi > close) return -1;
+        i = semi + 1;
+      } else {
+        ++i;
+      }
+      n += 1;
+    } else if (c == 'J' || c == 'D') {
+      ++i;
+      n += 2;
+    } else if (c == 'V' || c == 'Z' || c == 'B' || c == 'S' || c == 'C' ||
+               c == 'I' || c == 'F') {
+      ++i;
+      n += 1;
+    } else {
+      return -1;
+    }
+  }
+  return n;
 }
 
 constexpr uint32_t kHeaderSize = 112;
@@ -357,9 +405,45 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
           if (op != want_ret) return bad(33, "return opcode 与 proto 返回类型不一致");
           saw_return = true;
         }
-        if (emit_is_invoke(op)) {
+        if (emit_is_invoke(op) || emit_is_invoke_range(op)) {
           uint16_t ref = m.code[pc + 1];
           if (ref >= tables.methods.size()) return bad(34, "invoke 方法引用越界");
+          // 35c/3rc 参数个数须与被调方法原型一致（D-INT-38）。
+          const std::string& proto = tables.methods[ref].proto;
+          if (emit_is_invoke(op)) {  // 35c：A 在 bits 12–15，G 在 bits 8–11
+            int want = proto_arg_regs(proto, op == 0x71);
+            int arg_count = (m.code[pc] >> 12) & 0xF;
+            if (want < 0 || arg_count != want || arg_count > 5) {
+              return bad(48, "invoke(35c) 参数个数与 proto 不符 (D-INT-38)");
+            }
+            uint16_t unit2 = m.code[pc + 2];
+            uint16_t regs35[5] = {
+                static_cast<uint16_t>(unit2 & 0xF),
+                static_cast<uint16_t>((unit2 >> 4) & 0xF),
+                static_cast<uint16_t>((unit2 >> 8) & 0xF),
+                static_cast<uint16_t>((unit2 >> 12) & 0xF),
+                static_cast<uint16_t>((m.code[pc] >> 8) & 0xF)};
+            for (int i = 0; i < arg_count; ++i) {
+              if (regs35[i] >= m.registers_size) {
+                return bad(48,
+                           "invoke(35c) 参数寄存器超出 registers_size (D-INT-38)");
+              }
+            }
+          } else {  // 3rc：个数在 bits 8–15，首寄存器在 word2
+            int want = proto_arg_regs(proto, op == 0x77);
+            int arg_count = (m.code[pc] >> 8) & 0xFF;
+            if (want < 0 || arg_count != want) {
+              return bad(49, "invoke/range 参数个数与 proto 不符 (D-INT-38)");
+            }
+            uint16_t first_reg = m.code[pc + 2];
+            if (arg_count > 0 &&
+                static_cast<uint32_t>(first_reg) +
+                        static_cast<uint32_t>(arg_count) >
+                    m.registers_size) {
+              return bad(49,
+                         "invoke/range 首寄存器超出 registers_size (D-INT-38)");
+            }
+          }
         }
         if (op == 0x53) {  // iget-wide
           uint16_t ref = m.code[pc + 1];
@@ -376,7 +460,7 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
             return bad(37, "寄存器超出 registers_size");
           }
         }
-        prev_invoke = emit_is_invoke(op);
+        prev_invoke = emit_is_invoke(op) || emit_is_invoke_range(op);
         pc += static_cast<size_t>(units);
       }
       if (!saw_return) return bad(38, "方法无 return 出口");

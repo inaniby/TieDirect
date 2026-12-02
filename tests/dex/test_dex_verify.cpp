@@ -797,6 +797,107 @@ static void test_map_list_count_decremented() {
   CHECK_MSG(verify_fails(bad), "map_list 缺自身条目须被抓住");
 }
 
+static void test_invoke_arg_count_trap() {
+  // D-INT-38：35c 的 A（bits 12–15）是参数个数，G（bits 8–11）是
+  // 第 5 个参数寄存器；发射器曾把两者写反，A 永远是 0，真机报
+  // invalid arg count (0) in invoke-*。以下用篡改后的 DEX 负向对照。
+  std::vector<uint8_t> bytes = good_two_carrier_dex();
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  const dextest::TestMethod* init = nullptr;
+  const dextest::TestMethod* perm = nullptr;
+  const dextest::TestMethod* on_recv = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "<init>" &&
+        m.class_desc.find("TieDirectActivity") != std::string::npos) {
+      init = &m;
+    }
+    if (m.name == "onRequestPermissionsResult") perm = &m;
+    if (m.name == "onReceive") on_recv = &m;
+  }
+  CHECK(init != nullptr && perm != nullptr && on_recv != nullptr);
+  if (!init || !perm || !on_recv) return;
+  // 逐形态断言 word0 精确字节（D-INT-30 的教训：编码表须逐项核对）。
+  CHECK(init->code.size() >= 1 && init->code[0] == 0x1070);
+  CHECK(perm->code.size() >= 6 && perm->code[0] == 0x406f);
+  CHECK(perm->code[5] == 0x5571);
+  CHECK(perm->code[7] == 0x4310);
+  CHECK(on_recv->code.size() >= 3 && on_recv->code[2] == 0x106e);
+  auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  };
+  {
+    // 35c A 被写成 0（D-INT-38 的旧错法原样复现）：<init> 的
+    // invoke-direct 0x1070 → 0x0170。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, init->code_off + 16, 0x0170);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke-direct A=0 须被校验项 118 抓住");
+  }
+  {
+    // 同上：invoke-super 0x406f → 0x046f（A=4 被写成 0）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, perm->code_off + 16, 0x046f);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke-super A=0 须被校验项 118 抓住");
+  }
+  {
+    // 35c 参数寄存器越界：invoke-super 的 F 从 v5 改成 v6（registers=6）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, perm->code_off + 16 + 2 * 2, 0x6432);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke 参数寄存器越界须被校验项 119 抓住");
+  }
+  {
+    // invoke-interface 正向：invoke-virtual 0x106e → 0x1072，A=1 不变。
+    std::vector<uint8_t> ok = bytes;
+    put16(ok, on_recv->code_off + 16 + 2 * 2, 0x1072);
+    refix(ok);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(ok, diags), "invoke-interface A=1 须通过");
+  }
+  {
+    // invoke-interface 负向：A=0。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, on_recv->code_off + 16 + 2 * 2, 0x0072);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke-interface A=0 须被校验项 118 抓住");
+  }
+  {
+    // range 正向：invoke-super 0x406f → 0x0475（count=4），unit2 改
+    // 成首寄存器 v2（v2..v5 连续 4 个）。
+    std::vector<uint8_t> ok = bytes;
+    put16(ok, perm->code_off + 16, 0x0475);
+    put16(ok, perm->code_off + 16 + 2 * 2, 0x0002);
+    refix(ok);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(ok, diags), "invoke-super/range count=4 须通过");
+  }
+  {
+    // range 负向：count=3（应为 4）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, perm->code_off + 16, 0x0375);
+    put16(bad, perm->code_off + 16 + 2 * 2, 0x0002);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke-super/range count=3 须被校验项 120 抓住");
+  }
+  {
+    // range 负向：首寄存器 v4，4 个参数占到 v7，超出 registers=6。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, perm->code_off + 16, 0x0475);
+    put16(bad, perm->code_off + 16 + 2 * 2, 0x0004);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke/range 首寄存器越界须被校验项 121 抓住");
+  }
+  {
+    // 正向对照：只重算 checksum/signature，不改指令，仍须通过。
+    std::vector<uint8_t> same = bytes;
+    refix(same);
+    Diagnostics diags;
+    CHECK(verify_dex_bytes(same, diags));
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_bad_magic();
@@ -812,6 +913,7 @@ int main() {
   test_map_debug_info_type_code();
   test_annotations_directory_indices();
   test_map_list_count_decremented();
+  test_invoke_arg_count_trap();
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
