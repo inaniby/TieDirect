@@ -80,8 +80,8 @@ def main():
         return fail(f"APK 不是合法 ZIP：{e}")
     so = [n for n in names if n.startswith("lib/arm64-v8a/") and
           n.endswith(".so")]
-    if not so:
-        return fail(f"APK 缺 lib/arm64-v8a/*.so：{names}")
+    if so != ["lib/arm64-v8a/libgreeting.so"]:
+        return fail(f"问候 .so 名须为 libgreeting.so（D-INT-40：包名最后一段）：{so}")
     if "AndroidManifest.xml" not in names:
         return fail(f"APK 缺 AndroidManifest.xml：{names}")
     dex = [n for n in names if n.endswith(".dex")]

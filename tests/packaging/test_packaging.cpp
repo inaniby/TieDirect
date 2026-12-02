@@ -16,6 +16,7 @@
 #include "backend-dex/carrier_templates.h"
 #include "backend-dex/dex_emit.h"
 #include "binding/binding_table.h"
+#include "cli/options.h"  // deriveAsciiSoName unit cases (§23c, D-INT-40)
 #include "common/crypto.h"
 #include "manifest/axml.h"
 #include "manifest/manifest_decl.h"
@@ -409,7 +410,7 @@ int main(int argc, char** argv) {
           "apk: debug keystore auto-created and reused");
     Diagnostics dv;
     VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
-    Check(vr.ok && vr.items.size() == 7, "apk: self-verify V-S1..V-S7 pass");
+    Check(vr.ok && vr.items.size() == 8, "apk: self-verify V-S1..V-S8 pass");
     apk_bytes = apk.bytes;
     // Rebuild: the debug key is reused, so the APK must be identical.
     Diagnostics dp2;
@@ -703,8 +704,8 @@ int main(int argc, char** argv) {
       }
       Diagnostics dv2;
       VerifyResult vr = verify_apk_bytes(dex_apk.bytes, dv2);
-      Check(vr.ok && vr.items.size() == 7,
-            "dexapk: self-verify V-S1..V-S7 pass");
+      Check(vr.ok && vr.items.size() == 8,
+            "dexapk: self-verify V-S1..V-S8 pass");
       Diagnostics dp2;
       ApkFile dex_apk2 = build_with_dex(true, true, &dp2);
       Check(dex_apk2.bytes == dex_apk.bytes,
@@ -849,7 +850,7 @@ int main(int argc, char** argv) {
       Check(!has_block, "nosign: no APK Signing Block");
       Diagnostics dv;
       VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
-      bool skips = vr.ok && vr.items.size() == 7;
+      bool skips = vr.ok && vr.items.size() == 8;
       for (const auto& item : vr.items) {
         if (item.id == "V-S1" || item.id == "V-S2" || item.id == "V-S3")
           skips = skips && item.skipped;
@@ -1102,9 +1103,13 @@ int main(int argc, char** argv) {
   }
 
   // 22. ZIP UTF-8 flag for non-ASCII entry names (D-INT-39): the
-  // permission-demo .so is lib权限演示.so; without general-purpose
-  // bit 11 the installer decodes the name as CP437 and
-  // System.loadLibrary cannot find it.
+  // permission-demo .so was lib权限演示.so; the flag (bit 11) is
+  // required by the ZIP spec for non-ASCII names. D-INT-40
+  // correction: the CP437-misread mechanism once written here is
+  // falsified (device `ls` showed no lib/ dir at all — the installer
+  // skips non-ASCII .so entries entirely); the flag check stays as
+  // spec-correct defense, and the .so name itself must be ASCII
+  // (V-S8, §23).
   std::vector<uint8_t> cn_apk;
   {
     // 22a. assemble_zip sets bit 11 in the local header and the
@@ -1144,8 +1149,15 @@ int main(int argc, char** argv) {
     Check(lh_raw_ok, "utf8flag: local header flags are 0x0800 on disk");
   }
   {
-    // 22b. Full APK with a Chinese so_name: manifest lib_name is
-    // 权限演示, the .so entry is lib权限演示.so, self-verify passes.
+    // 22b. Fixture APK with a Chinese so_name, built BELOW the
+    // Packaging self-verify gate (assemble_zip + sign_apk directly):
+    // manifest lib_name is 权限演示, the .so entry is
+    // lib权限演示.so, flags set in both headers. D-INT-40: the
+    // self-verify must now FAIL on the new V-S8 (the installer skips
+    // non-ASCII .so entries entirely), while V-S4/V-S5 still pass
+    // (the flags are set). Packaging::build_apk would refuse this
+    // input outright (see §23b); the fixture exists so §22c can still
+    // tamper-test the flag checks.
     ManifestDecl decl;
     decl.package_name = "com.example.test";
     decl.label = "权限演示";
@@ -1163,26 +1175,43 @@ int main(int argc, char** argv) {
         generate_manifest_axml(decl, empty_bindings, db);
     Check(!axml.empty() && !db.has_errors(),
           "utf8flag: manifest generates");
-    SharedLibrary so;
-    so.bytes = seam_so;
-    Diagnostics dp;
-    Packaging packaging(so, decl, axml, dp);
-    SigningConfig signing;
-    signing.project_dir = tmp.string();
-    signing.key_bits = 1024;
-    packaging.set_signing_config(signing);
-    ApkFile apk = packaging.build_apk();
-    Check(!apk.bytes.empty() && !dp.has_errors(),
-          "utf8flag: apk builds");
-    if (!apk.bytes.empty()) {
-      cn_apk = apk.bytes;
+    std::vector<ZipEntrySpec> entries = {
+        {"AndroidManifest.xml", axml, 8, 1},
+        {"lib/arm64-v8a/lib权限演示.so", seam_so, 0, 4096},
+    };
+    std::vector<uint8_t> unsigned_zip;
+    Diagnostics dz;
+    Check(assemble_zip(entries, &unsigned_zip, dz),
+          "utf8flag: fixture assembles");
+    RsaKeyPair fixture_key;
+    Diagnostics dk;
+    Check(generate_rsa_key(1024, "tie-debug",
+                           "CN=TieDirect Debug, O=TieDirect", &fixture_key,
+                           dk),
+          "utf8flag: fixture key generates");
+    Diagnostics ds;
+    std::vector<uint8_t> signed_apk =
+        sign_apk(unsigned_zip, fixture_key, ds);
+    Check(!signed_apk.empty() && !ds.has_errors(),
+          "utf8flag: fixture signs");
+    if (!signed_apk.empty()) {
+      cn_apk = signed_apk;
       Diagnostics dv;
-      VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
-      Check(vr.ok && vr.items.size() == 7,
-            "utf8flag: self-verify passes");
+      VerifyResult vr = verify_apk_bytes(signed_apk, dv);
+      Check(vr.items.size() == 8, "utf8flag: self-verify has 8 items");
+      bool vs8_failed = false, vs4_ok = false, vs5_ok = false;
+      for (const auto& item : vr.items) {
+        if (item.id == "V-S8" && !item.passed) vs8_failed = true;
+        if (item.id == "V-S4" && item.passed) vs4_ok = true;
+        if (item.id == "V-S5" && item.passed) vs5_ok = true;
+      }
+      Check(!vr.ok && vs8_failed,
+            "utf8flag: Chinese .so name fails V-S8 (D-INT-40)");
+      Check(vs4_ok, "utf8flag: flags set, V-S4 still passes");
+      Check(vs5_ok, "utf8flag: flags set, V-S5 still passes");
       Diagnostics dg;
       ZipCentralDirectory cdg;
-      Check(parse_zip_central(apk.bytes, &cdg, dg),
+      Check(parse_zip_central(signed_apk, &cdg, dg),
             "utf8flag: apk parses");
       const ZipCentralEntry* so_entry = nullptr;
       for (const auto& e : cdg.entries)
@@ -1269,6 +1298,153 @@ int main(int argc, char** argv) {
               "utf8flag: central flag cleared fails V-S4");
       }
     }
+  }
+
+  // 23. ASCII .so base name (D-INT-40): a Chinese label must not leak
+  // into the .so entry name or lib_name — the Android 16 installer
+  // skips non-ASCII .so entries entirely (device `ls`: no lib/ dir).
+  {
+    // 23a. Full APK, package com.example.permissiondemo, label
+    // 权限演示, so_name permissiondemo (what deriveAsciiSoName
+    // returns for this package): builds, self-verify passes with
+    // 8 items, .so entry is lib/arm64-v8a/libpermissiondemo.so,
+    // AXML lib_name is permissiondemo, label stays 权限演示.
+    ManifestDecl decl;
+    decl.package_name = "com.example.permissiondemo";
+    decl.label = "权限演示";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "permissiondemo";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty() && !db.has_errors(),
+          "asciiso: manifest generates");
+    // AXML round-trip on the exact bytes that go into the APK:
+    // lib_name is permissiondemo, label stays 权限演示 (only the
+    // internal library name is ASCII).
+    {
+      AxmlElement root;
+      Diagnostics da;
+      Check(read_axml(axml, &root, da), "asciiso: AXML parses");
+      const AxmlElement* app = nullptr;
+      for (const auto& c : root.children)
+        if (c.name == "application") app = &c;
+      Check(app != nullptr, "asciiso: application node present");
+      if (app != nullptr) {
+        Check(app->attr_value(kAndroidNamespace, "label") == "权限演示",
+              "asciiso: label stays 权限演示");
+        std::string lib_name;
+        for (const auto& act : app->children) {
+          if (act.name != "activity") continue;
+          for (const auto& ch : act.children)
+            if (ch.name == "meta-data" &&
+                ch.attr_value(kAndroidNamespace, "name") ==
+                    "android.app.lib_name")
+              lib_name = ch.attr_value(kAndroidNamespace, "value");
+        }
+        Check(lib_name == "permissiondemo",
+              "asciiso: AXML lib_name is permissiondemo");
+      }
+    }
+    SharedLibrary so;
+    so.bytes = seam_so;
+    Diagnostics dp;
+    Packaging packaging(so, decl, axml, dp);
+    SigningConfig signing;
+    signing.project_dir = tmp.string();
+    signing.key_bits = 1024;
+    packaging.set_signing_config(signing);
+    ApkFile apk = packaging.build_apk();
+    Check(!apk.bytes.empty() && !dp.has_errors(),
+          "asciiso: apk builds");
+    if (!apk.bytes.empty()) {
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
+      Check(vr.ok && vr.items.size() == 8,
+            "asciiso: self-verify passes with 8 items");
+      bool vs8_ok = false;
+      std::string vs5_detail;
+      for (const auto& item : vr.items) {
+        if (item.id == "V-S8" && item.passed) vs8_ok = true;
+        if (item.id == "V-S5") vs5_detail = item.detail;
+      }
+      Check(vs8_ok, "asciiso: V-S8 passes");
+      Check(vs5_detail.find("lib_name=permissiondemo") !=
+                std::string::npos,
+            "asciiso: V-S5 reports lib_name=permissiondemo");
+      Diagnostics dg;
+      ZipCentralDirectory cdg;
+      Check(parse_zip_central(apk.bytes, &cdg, dg),
+            "asciiso: apk parses");
+      bool so_ok = false, so_cn_absent = true;
+      for (const auto& e : cdg.entries) {
+        if (e.name == "lib/arm64-v8a/libpermissiondemo.so") so_ok = true;
+        if (e.name == "lib/arm64-v8a/lib权限演示.so")
+          so_cn_absent = false;
+      }
+      Check(so_ok, "asciiso: .so entry is libpermissiondemo.so");
+      Check(so_cn_absent, "asciiso: no Chinese .so entry");
+    }
+  }
+  {
+    // 23b. Packaging refuses a Chinese so_name outright: build_apk
+    // returns empty and reports PKG-447 (V-S8).
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "权限演示";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "权限演示";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty() && !db.has_errors(),
+          "asciiso: refuse manifest generates");
+    SharedLibrary so;
+    so.bytes = seam_so;
+    Diagnostics dp;
+    Packaging packaging(so, decl, axml, dp);
+    SigningConfig signing;
+    signing.project_dir = tmp.string();
+    signing.key_bits = 1024;
+    packaging.set_signing_config(signing);
+    ApkFile apk = packaging.build_apk();
+    Check(apk.bytes.empty() && dp.has_errors() &&
+              HasCode(dp, "PKG-447"),
+          "asciiso: Chinese so_name refused with PKG-447");
+  }
+  {
+    // 23c. deriveAsciiSoName unit cases (cli/options.cpp, linked into
+    // this binary — see run_tests.py).
+    Check(deriveAsciiSoName("com.example.permissiondemo", "权限演示") ==
+              "permissiondemo",
+          "asciiso: package last segment wins");
+    Check(deriveAsciiSoName("com.example.greeting", "问候") == "greeting",
+          "asciiso: greeting stays greeting");
+    Check(deriveAsciiSoName("com.example.permission_demo", "mydemo") ==
+              "permission_demo",
+          "asciiso: underscore segment kept as-is");
+    Check(deriveAsciiSoName("", "权限演示") == "app",
+          "asciiso: empty package falls back to cleansed name");
+    Check(deriveAsciiSoName("", "MyApp") == "myapp",
+          "asciiso: ASCII fallback lowercased by segment rule");
+    Check(deriveAsciiSoName("com.example.权限演示", "fallback") == "app",
+          "asciiso: non-ASCII last segment cleansed");
+    Check(deriveAsciiSoName("com.example.9lives", "fallback") == "lives",
+          "asciiso: digit-leading segment stripped to letters");
   }
 
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);

@@ -1,7 +1,7 @@
 // cmd_verify_apk.cpp — tiecc verify-apk 薄 wrapper（W8，D-CLI-3）。
 //
-// 全部检查在 packaging/apk_verify.*（V-S1..V-S7）；本文件只读文件、
-// 调 verify_apk_file_result()、按设计 §6.5 的 9 项映射打印。打印格式
+// 全部检查在 packaging/apk_verify.*（V-S1..V-S8）；本文件只读文件、
+// 调 verify_apk_file_result()、按设计 §6.5 的 10 项映射打印。打印格式
 // 与内迁前逐字节一致（每项一行 ok / FAIL / skip + 明细；--verbose 时
 // 明细写进括号）；退出码规则不变（第 1 阶段 §7.8）。
 #include "cmd_verify_apk.h"
@@ -111,17 +111,17 @@ int runVerifyApk(const std::vector<std::string>& args) {
     std::cout << "verify-apk: FAIL\n";
     return result.not_a_zip ? 2 : 1;
   }
-  // 9 printed rows from the 7 V-S items (§6.5 mapping table).
-  const VerifyItem* by_id[8] = {};
+  // 10 printed rows from the 8 V-S items (§6.5 mapping table).
+  const VerifyItem* by_id[9] = {};
   for (const auto& item : result.items) {
     if (item.id.size() == 4 && item.id[0] == 'V' && item.id[1] == '-' &&
         item.id[2] == 'S') {
       int n = item.id[3] - '0';
-      if (n >= 1 && n <= 7) by_id[n] = &item;
+      if (n >= 1 && n <= 8) by_id[n] = &item;
     }
   }
   bool complete = true;
-  for (int n = 1; n <= 7; ++n)
+  for (int n = 1; n <= 8; ++n)
     if (by_id[n] == nullptr) complete = false;
   if (!complete) {
     // Defensive fallback (should not happen): print raw items.
@@ -162,6 +162,7 @@ int runVerifyApk(const std::vector<std::string>& args) {
   row("v3 签名", by_id[3]);
   row2(".so 对齐", by_id[4]);
   row(".so 动态依赖", by_id[6]);
+  row(".so 名字 ASCII", by_id[8]);
   row("Manifest", by_id[5]);
   row("dex 与 hasCode", by_id[7]);
   row2("DEX 载体类", by_id[7]);

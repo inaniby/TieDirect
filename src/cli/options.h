@@ -29,6 +29,15 @@ std::string derivePackageName(const std::string& project_name,
                               const std::string& prefix);
 bool isValidPackageName(const std::string& package);
 
+// .so 基名派生（D-INT-40）：android.app.lib_name 与 .so 文件名必须
+// 是 ASCII——Android 16 安装器会直接跳过非 ASCII 文件名的 .so 条目
+// （真机 ls：应用目录下根本没有 lib/，.so 从未解压；D-INT-39 的
+// CP437 误读解释已被证伪）。规则：包名最后一段；包名为空时用
+// derivePackageSegment 对 fallback（工程名/--output-name）做 ASCII
+// 清洗；最后一段本身含非 ASCII 时同样清洗。
+std::string deriveAsciiSoName(const std::string& package_name,
+                              const std::string& fallback);
+
 // --version 文案：tiecc 0.0.1-dev (IR v1, <git 短哈希>)。
 // IR 版本取 common/version.h 的 kIrVersion（与 ir/ir.h 同值）；哈希由构建期传入。
 std::string tieccVersionString();

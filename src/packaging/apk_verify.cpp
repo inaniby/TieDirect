@@ -1,4 +1,6 @@
-// In-memory APK self-verification V-S1..V-S7 (design §6.5).
+// In-memory APK self-verification V-S1..V-S8 (design §6.5).
+// V-S8 (.so names + lib_name must be ASCII) is new in stage 2
+// (D-INT-40).
 // V-S6 (.so dynamic deps) moved here from the CLI in stage 2 (W8,
 // D-CLI-3); V-S7 (DEX) is new in stage 2. The CLI (cmd_verify_apk)
 // is a thin wrapper that prints the 9 rows mapped from these 7 items.
@@ -946,6 +948,11 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
       // D-INT-39: a non-ASCII entry name must carry the UTF-8 flag
       // (bit 11) in BOTH the local header and the central directory.
       // The name bytes alone cannot tell the installer the encoding.
+      // D-INT-40 correction: the CP437-misread mechanism once written
+      // here is falsified (device `ls` showed no lib/ dir at all —
+      // the installer skips non-ASCII .so entries entirely, it does
+      // not install them under a mangled name). The flag is still
+      // required by the ZIP spec (APPNOTE §4.4.5) and stays checked.
       if (HasNonAsciiBytes(e.name)) {
         bool cd_utf8 = (e.flags & kZipFlagUtf8) != 0;
         bool lh_utf8 = (e.local_flags & kZipFlagUtf8) != 0;
@@ -958,8 +965,8 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
           }
           fail_detail = "条目 " + e.name + " 含非 ASCII 文件名但 " +
                         missing +
-                        " 未置 UTF-8 标志（bit 11），Android 安装时会"
-                        "按 CP437 解码文件名，落盘名对不上";
+                        " 未置 UTF-8 标志（bit 11，ZIP 规范要求非 ASCII "
+                        "文件名置该标志）";
           zip_ok = false;
           break;
         }
@@ -1127,15 +1134,20 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
                 } else if (HasNonAsciiBytes(manifest_lib_name) &&
                            ((so_entry->flags & kZipFlagUtf8) == 0 ||
                             (so_entry->local_flags & kZipFlagUtf8) == 0)) {
-                  // D-INT-39: the entry bytes match lib_name, but the
-                  // installer decodes the name per the flag. Without
-                  // bit 11 a non-ASCII name is read as CP437, the
-                  // installed .so lands under another name, and
-                  // System.loadLibrary(lib_name) cannot find it.
+                  // D-INT-39: the entry bytes match lib_name, but a
+                  // non-ASCII name needs bit 11 per the ZIP spec.
+                  // D-INT-40 correction: the CP437-misread mechanism
+                  // once written here is falsified — the installer
+                  // skips non-ASCII .so entries entirely (device `ls`
+                  // showed no lib/ dir at all), so a non-ASCII
+                  // lib_name can never load. V-S8 now fails any
+                  // non-ASCII lib_name outright; this branch stays as
+                  // defense-in-depth for foreign APKs.
                   detail = "lib_name 为 " + manifest_lib_name +
                            "（非 ASCII），但 .so 条目 " + so_path +
-                           " 未置 UTF-8 标志（bit 11），Android 安装时"
-                           "会按 CP437 解码文件名，loadLibrary 找不到库";
+                           " 未置 UTF-8 标志（bit 11，ZIP 规范要求）；"
+                           "且安装器会跳过非 ASCII 的 .so 条目，"
+                           "loadLibrary 找不到库";
                 } else {
                   pass = true;
                   detail = "package=" + manifest_package;
@@ -1402,8 +1414,55 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
          row9_detail, fail_detail, fail_code);
   }
 
+  // ---- V-S8: .so entry names and lib_name must be ASCII (D-INT-40) ----
+  // The Android 16 installer skips non-ASCII .so entries entirely:
+  // on the device the app directory contained only base.apk + oat,
+  // no lib/ dir at all, so a non-ASCII lib_name can never be found
+  // by System.loadLibrary. (D-INT-39's CP437-misread mechanism is
+  // falsified by that `ls` — the file is never installed, not
+  // installed under a mangled name.) The driver derives the .so base
+  // name from the package's last segment (deriveAsciiSoName), so a
+  // well-formed build never trips this; the check guards hand-built
+  // or foreign APKs.
+  {
+    bool pass = true;
+    std::string detail;
+    for (const auto& e : cd.entries) {
+      if (e.name.size() < 3 ||
+          e.name.compare(e.name.size() - 3, 3, ".so") != 0)
+        continue;
+      if (HasNonAsciiBytes(e.name)) {
+        pass = false;
+        detail = ".so 条目名含非 ASCII：" + e.name +
+                 "（Android 安装器会跳过该条目，.so 不落盘，"
+                 "loadLibrary 找不到库）";
+        break;
+      }
+    }
+    if (pass && !manifest_lib_name.empty() &&
+        HasNonAsciiBytes(manifest_lib_name)) {
+      pass = false;
+      detail = "android.app.lib_name 含非 ASCII：" + manifest_lib_name +
+               "（Android 安装器会跳过该名字的 .so 条目，"
+               "loadLibrary 找不到库）";
+    }
+    if (pass) {
+      detail = "全部 .so 条目名与 lib_name 均为 ASCII（lib_name=" +
+               manifest_lib_name + "）";
+    }
+    VerifyItem item;
+    item.id = "V-S8";
+    item.passed = pass;
+    item.first_passed = pass;
+    item.detail = detail;
+    item.fail_detail = detail;
+    item.fail_code = "PKG-447";
+    result.items.push_back(std::move(item));
+    if (!pass) result.ok = false;
+  }
+
   // Diagnostics: one error per failed item (first-error priority is
-  // the caller's job; the item order here is V-S1..V-S7).
+  // the caller's job; the item order here is V-S1..V-S8).
   result.ok = true;
   for (const auto& item : result.items) {
     if (!item.passed && !item.skipped) result.ok = false;

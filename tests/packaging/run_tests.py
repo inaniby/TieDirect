@@ -45,6 +45,10 @@ PACKAGING = [
 DEX = ["dex_emit.cpp", "dex_verify.cpp", "dex_debug.cpp",
        "carrier_templates.cpp"]
 IR = ["ir.cpp"]
+# D-INT-40 §23c: deriveAsciiSoName lives in cli/options.cpp (it only
+# needs the project-config helpers; capabilities.cpp is already in
+# MANIFEST, and TIECC_GIT_HASH has a fallback define in options.cpp).
+CLI = ["options.cpp"]
 
 
 def gen_capabilities_data() -> Path:
@@ -87,6 +91,7 @@ def main() -> int:
     sources += [str(SRC / "packaging" / f) for f in PACKAGING]
     sources += [str(SRC / "backend-dex" / f) for f in DEX]
     sources += [str(SRC / "ir" / f) for f in IR]
+    sources += [str(SRC / "cli" / f) for f in CLI]
     cmd = [
         "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
         f"-I{SRC}", f"-I{BUILD}", *sources, "-o", str(binary),

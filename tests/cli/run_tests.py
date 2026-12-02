@@ -395,43 +395,45 @@ def main():
         else:
             # 内迁前后打印格式对照（W8，D-CLI-3）：非 verbose 输出逐字
             # 节等于旧 CLI 的黄金输出（见 stage2/w8-NOTES.md），只差
-            # 两处有意的变更：(a) 新增第 9 行 DEX 载体类；(b)
+            # 三处有意的变更：(a) 新增第 9 行 DEX 载体类；(b)
             # no_signature 的 v1/v2/v3 由 FAIL 改为 skip（S2-N29），
-            # 总体由 FAIL 改为 PASS。
+            # 总体由 FAIL 改为 PASS；(c) D-INT-40 新增第 7 行
+            # .so 名字 ASCII（V-S8）。
             def rows(status):
-                # status: 9 个状态，顺序 zip/v1/v2/v3/.so 对齐/.so 动态
-                # 依赖/Manifest/dex 与 hasCode/DEX 载体类。
+                # status: 10 个状态，顺序 zip/v1/v2/v3/.so 对齐/.so 动态
+                # 依赖/.so 名字 ASCII/Manifest/dex 与 hasCode/DEX 载体类。
                 names = ["zip 结构", "v1 签名", "v2 签名", "v3 签名",
-                         ".so 对齐", ".so 动态依赖", "Manifest",
-                         "dex 与 hasCode", "DEX 载体类"]
+                         ".so 对齐", ".so 动态依赖", ".so 名字 ASCII",
+                         "Manifest", "dex 与 hasCode", "DEX 载体类"]
                 return "".join("[verify] %s：%s\n" % (n, s)
                                for n, s in zip(names, status))
 
-            ok9 = ["ok"] * 9
+            ok10 = ["ok"] * 10
             cases = [
                 ("verify-good", "good.apk", 0,
-                 rows(["ok"] * 8 + ["skip"]) + "verify-apk: PASS\n"),
+                 rows(["ok"] * 9 + ["skip"]) + "verify-apk: PASS\n"),
                 ("verify-tampered", "tampered.apk", 1,
-                 rows(["FAIL"] * 4 + ["ok"] * 4 + ["skip"])
+                 rows(["FAIL"] * 4 + ["ok"] * 5 + ["skip"])
                  + "verify-apk: FAIL\n"),
                 ("verify-no-signature", "no_signature.apk", 0,
                  rows(["ok", "skip", "skip", "skip", "ok", "ok", "ok",
-                       "ok", "skip"]) + "verify-apk: PASS\n"),
+                       "ok", "ok", "skip"]) + "verify-apk: PASS\n"),
                 ("verify-with-dex", "with_dex.apk", 1,
-                 rows(["ok"] * 7 + ["FAIL", "skip"])
+                 rows(["ok"] * 8 + ["FAIL", "skip"])
                  + "verify-apk: FAIL\n"),
                 ("verify-misaligned", "misaligned.apk", 1,
-                 rows(["ok"] * 4 + ["FAIL", "ok", "ok", "ok", "skip"])
+                 rows(["ok"] * 4 + ["FAIL", "ok", "ok", "ok", "ok",
+                       "skip"])
                  + "verify-apk: FAIL\n"),
                 ("verify-bad-libname", "bad_libname.apk", 1,
-                 rows(["ok"] * 6 + ["FAIL", "ok", "skip"])
+                 rows(["ok"] * 7 + ["FAIL", "ok", "skip"])
                  + "verify-apk: FAIL\n"),
                 ("verify-with-dex-good", "with_dex_good.apk", 0,
-                 rows(ok9) + "verify-apk: PASS\n"),
+                 rows(ok10) + "verify-apk: PASS\n"),
                 ("verify-with-dex-no-carrier", "with_dex_no_carrier.apk",
-                 1, rows(["ok"] * 8 + ["FAIL"]) + "verify-apk: FAIL\n"),
+                 1, rows(["ok"] * 9 + ["FAIL"]) + "verify-apk: FAIL\n"),
                 ("verify-with-dex-bad-opcode", "with_dex_bad_opcode.apk",
-                 1, rows(["ok"] * 7 + ["FAIL", "skip"])
+                 1, rows(["ok"] * 8 + ["FAIL", "skip"])
                  + "verify-apk: FAIL\n"),
             ]
             for name, apk, want_rc, want_out in cases:

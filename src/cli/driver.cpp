@@ -417,7 +417,10 @@ int Compilation::runPipeline(bool apk) {
   for (const CarrierClass& c : dex_backend.carriers().classes)
     manifest_decl.carrier_classes.push_back(c.binary_name);
   manifest_decl.label = cfg.label;
-  manifest_decl.so_name = out_name;
+  // D-INT-40：.so 基名不用工程名（中文工程名会让 .so 文件名与
+  // lib_name 含非 ASCII，Android 16 安装器直接跳过该条目、.so 从不
+  // 落盘），改用包名最后一段（ASCII 清洗兜底）；清单 label 仍是中文。
+  manifest_decl.so_name = deriveAsciiSoName(cfg.package, out_name);
   manifest_decl.version_name = cfg.version_name;
   manifest_decl.version_code = cfg.version_code;
   std::vector<uint8_t> manifest_axml =

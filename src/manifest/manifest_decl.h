@@ -77,9 +77,12 @@ struct ManifestDecl {
   std::string version_name = "1.0";
   int version_code = 1;
   // .so base name for android.app.lib_name (without `lib` prefix / `.so`
-  // suffix). Empty = fall back to the package name's last segment (S1
-  // rule, see DEVIATIONS.md D-C6; the driver should set this to the
-  // output name explicitly).
+  // suffix). The driver sets this explicitly via deriveAsciiSoName
+  // (D-INT-40): the package name's last segment, ASCII-cleaned; the
+  // raw project name must NOT be used (a Chinese name would make the
+  // .so entry non-ASCII and the Android 16 installer skips such
+  // entries entirely). Empty = fall back to the package name's last
+  // segment (S1 rule, see DEVIATIONS.md D-C6).
   std::string so_name;
 
   // Stage 2: true when a classes.dex is emitted (driver sets it from

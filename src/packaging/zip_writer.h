@@ -21,9 +21,12 @@ inline constexpr uint16_t kZipFixedDosTime = 0x0000;
 
 // General-purpose bit 11: entry names are UTF-8 (APPNOTE §4.4.5).
 // D-INT-39: every entry carries it (ASCII names decode identically
-// either way). Without it a non-ASCII name (e.g. lib权限演示.so) is
-// decoded as CP437 by the installer and the installed file lands
-// under a different name, so System.loadLibrary cannot find it.
+// either way). D-INT-40 correction: the CP437-misread mechanism once
+// written here is falsified — the Android 16 installer skips
+// non-ASCII .so entries entirely (device `ls`: no lib/ dir at all),
+// it does not install them under a mangled name. The flag is still
+// required by the ZIP spec for any non-ASCII entry name, and the
+// .so name itself must be ASCII (V-S8).
 inline constexpr uint16_t kZipFlagUtf8 = 0x0800;
 
 struct ZipEntrySpec {

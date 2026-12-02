@@ -196,6 +196,24 @@ std::string derivePackageName(const std::string& project_name,
   return full;
 }
 
+std::string deriveAsciiSoName(const std::string& package_name,
+                              const std::string& fallback) {
+  std::string seg;
+  size_t dot = package_name.rfind('.');
+  seg = (dot == std::string::npos) ? package_name
+                                   : package_name.substr(dot + 1);
+  if (seg.empty()) return derivePackageSegment(fallback);
+  // 包名最后一段本身已是 ASCII 安全名（字母开头、仅字母数字下划线）
+  // 时原样返回，保留大小写；否则按包名派生规则做 ASCII 清洗。
+  bool safe = std::isalpha(static_cast<unsigned char>(seg[0]));
+  for (size_t i = 0; safe && i < seg.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(seg[i]);
+    if (c >= 0x80 || (!std::isalnum(c) && c != '_')) safe = false;
+  }
+  if (safe) return seg;
+  return derivePackageSegment(seg);
+}
+
 bool isValidPackageName(const std::string& package) {
   // [a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+，至少两段（§6.3）。
   if (package.empty()) return false;

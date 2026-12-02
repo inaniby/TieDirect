@@ -1282,6 +1282,15 @@
 
 ## D-INT-39（真机第六次重验又失败：ZIP 条目缺 UTF-8 标志，中文 .so 名被按 CP437 解码，已修）
 
+- **订正（D-INT-40，真机 `ls` 证据）**：本节的 CP437 误读机制已被证伪——
+  用户 2026-12-02 15:50 在真机 root 下 `ls` 应用目录，输出只有
+  `base.apk oat`，根本没有 `lib/` 目录：安装器压根没解出 .so，不是解
+  出来名字写错了。真正机制见 D-INT-40：安装器直接跳过非 ASCII 文件名
+  的 .so 条目，.so 从未落盘。flag 修复本身保留（ZIP 规范正确做法，
+  对将来其它非 ASCII 条目名仍有意义），但它不是这次的解法；解法是
+  D-INT-40 的 ASCII 库名。第 22 节的 22b 夹具已随之改写（中文 so_name
+  的包不再自验通过，改由 V-S8 抓住；见 D-INT-40 回归测试）。代码里
+  V-S4/V-S5 与 `zip_writer.h` 注释的 CP437 表述已同步订正。
 - 编号：D-INT-39（提交前已核对，全仓无撞号）。
 - 现象（用户 2026-12-02 15:25 logcat）：第六次重验 DEX 已能加载、
   类已能实例化（不再是 dex 校验错 / VerifyError），但启动仍闪退，
@@ -1357,6 +1366,87 @@
   launchMode=1、screenOrientation=-1，全部正确。
 - 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
 
+## D-INT-40（真机第七次重验又失败：安装器跳过非 ASCII .so 条目，根本没解压，已修）
+
+- 编号：D-INT-40（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 15:41 logcat）：第七次重验报错与上轮一字不差，
+  仍是 `Unable to find native library 权限演示`；但新包已逐字节核过——
+  local header 与 central directory 的 flag 全是 0x0800、名字节正确、
+  .so 数据偏移 4096 已对齐、清单 lib_name 值确为 `权限演示`、无
+  extractNativeLibs（默认解压），所以 D-INT-39 的 CP437 解释已被证伪
+  或用户测的仍是旧包。
+- 决定性证据（用户 2026-12-02 15:50 真机 root 下 `ls`）：
+  `/data/app/~~AI1eQA2AKWGBdvrv_Il6kg==/com.example.permissiondemo-ha-oJAtIBaNpRirKcsiRGA==/`
+  输出只有 `base.apk oat`——根本没有 `lib/` 目录。安装器压根没解出
+  .so，不是解出来名字写错了。结论：Android 16 安装器在扫描原生库时
+  直接跳过了非 ASCII 文件名的 .so 条目，.so 从未落盘，
+  `System.loadLibrary("权限演示")` 无库可找。问候 APK（ASCII 名
+  libgreeting.so）能过，就是对照。
+- 修复（库名派生，`src/cli/options.*` + `src/cli/driver.cpp`）：
+  新增 `deriveAsciiSoName(package_name, fallback)`：.so 文件名与清单
+  `android.app.lib_name` 一律用 ASCII 安全名，规则为包名最后一段
+  （问候 `com.example.greeting` → `greeting`，与现有行为一致；权限
+  演示 `com.example.permissiondemo` → `permissiondemo`，即
+  `libpermissiondemo.so`、lib_name `permissiondemo`）；包名为空时用
+  `derivePackageSegment` 对 fallback（工程名/`--output-name`）做
+  ASCII 清洗；最后一段本身含非 ASCII 时同样清洗。driver 改为
+  `manifest_decl.so_name = deriveAsciiSoName(cfg.package, out_name)`；
+  清单的 `android:label` 仍保持中文 `权限演示`，只改内部库名。
+  D-INT-39 的 flag 修复保留（`kZipFlagUtf8`，所有条目仍置 0x0800）。
+- 校验器（`src/packaging/apk_verify.*`，与打包器零共用）：
+  - 新增 V-S8（PKG-447，空闲码已核对）：`lib/<abi>/` 下的 .so 条目名
+    必须是 ASCII，且清单 `android.app.lib_name` 必须是 ASCII（为空时
+    跳过后一项，由 V-S5 覆盖缺 lib_name）；任一违反即 FAIL。“lib_name
+    指向的 .so 须存在”仍由 V-S5 负责，不重复。
+  - `tiecc verify-apk` 打印表随之扩展：V-S1..V-S8、10 行，新增
+    `.so 名字 ASCII` 行（排在 `.so 动态依赖` 之后）；
+    `cmd_verify_apk.*` 的 by_id 表与完整性检查改为 1..8。
+  - D-INT-39 的机制说明已订正：V-S4/V-S5 与 `zip_writer.h` 注释里的
+    CP437 表述改为“安装器跳过非 ASCII .so 条目（真机 ls 证据）”，
+    flag 检查本身保留（ZIP 规范要求）。
+- 回归测试：
+  - 打包套件第 22 节改写：22b 夹具改走 `assemble_zip` + `sign_apk`
+    直接出包（绕开 Packaging 的自验门禁），中文 so_name 的包自验
+    须在 V-S8 上 FAIL，同时 V-S4/V-S5 仍通过（标志位已置）；22c
+    篡改字节用例不变（清标志位仍使 V-S4/V-S5 FAIL）。
+  - 打包套件新增第 23 节（D-INT-40，20 例）：23a 中文 label 全包，
+    so_name permissiondemo——出包 + 自验通过（8 项），.so 条目是
+    libpermissiondemo.so、无中文 .so 条目，AXML 回读 lib_name 是
+    permissiondemo、label 仍是 权限演示，V-S5 明细含
+    `lib_name=permissiondemo`；23b 中文 so_name 直接调
+    Packaging::build_apk 须被拒（空包 + PKG-447）；23c
+    deriveAsciiSoName 单元 7 例（包名最后一段优先、greeting 不变、
+    下划线段原样、空包名回落清洗、ASCII 回落小写化、非 ASCII 末段
+    清洗、数字开头段去数字）。
+  - 其余 3 处 `vr.items.size() == 7` 断言改为 8（apk/dexapk/nosign）。
+  - CLI 套件 verify-apk 黄金输出对照改为 10 行（新增 `.so 名字 ASCII`
+    行，9 个用例的状态表各补一项；bad_libname 的 lib_name 是 ASCII
+    的 "other"，V-S8 为 ok）——初版全量曾因此红 9 例（全是 CLI 的
+    verify-apk 黄金对照），补齐状态表后全绿。
+  - 权限端到端：verify-apk 由 9 行改为 10 行（用例改名
+    test-perm-verify-apk-10），新增 test-perm-so-name-ascii（.so 条
+    目确为 libpermissiondemo.so、lib_name=permissiondemo、无中文
+    .so 条目）；e2e 问候 .so 断言收紧为确为 libgreeting.so。
+  - 负向对照即 22b 夹具本身（旧形态字节进新校验器，V-S8 FAIL）与
+    23b（中文 so_name 被拒），新校验项抓住旧错法已由这两例证明。
+- 全量复验：**TOTAL: 2187 passed, 0 failed, 0 skipped**（基线 2160
+  +27：packaging 153→179（+26）、permission 4→5（+1）；native 566、
+  binding 83、cli 73、dex 826、hir 10、ir 35、lexer 7、manifest 109、
+  parser 8、runtime 255、sema 30、e2e 1）。构建 0 警告。
+- 新演示 APK：`stage2/permission-demo.apk`，**45,782 字节**，SHA-256
+  `0afbf6f7d856769e90fddae54e30bfe3b182c3271b7653305b19c288407ac85f`
+  （旧包 45,820 字节 `e432f013…` 作废——体积变小 38 字节是因 .so 条目
+  名与清单字符串长度变化及对齐填充变化）。两次独立构建逐字节一致。
+  Python zipfile 复核：6 个条目 flag 均为 0800，.so 条目是
+  `lib/arm64-v8a/libpermissiondemo.so`。三重验证全过：tiecc verify-apk
+  PASS（10 项，新增 `.so 名字 ASCII：ok（lib_name=permissiondemo）`）；
+  apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）；
+  aapt2：package、minSdk=26、targetSdk=35、CAMERA、hasCode=true、主
+  Activity、exported=true、configChanges=4000、launchMode=1、
+  screenOrientation=-1、lib_name=`permissiondemo`、label=`权限演示`，
+  全部正确。
+- 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
@@ -1410,4 +1500,7 @@
   V1–V7 待用户用新包重验（W12）。
 - D-INT-39 已修（见上节；新演示 APK 45,820 字节
   `e432f013…`，旧包 `f3c51436…` 作废；全量复验 2160/2160）。真机
+  V1–V7 待用户用新包重验（W12）。
+- D-INT-40 已修（见上节；新演示 APK 45,782 字节
+  `0afbf6f7…`，旧包 `e432f013…` 作废；全量复验 2187/2187）。真机
   V1–V7 待用户用新包重验（W12）。

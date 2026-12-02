@@ -7,7 +7,7 @@
 # 文件（与 tests/cli/run_tests.py 同款环境变量）。
 # 断言（设计 §8.2，4 例）：
 #   1. test-perm-build-apk：演示程序 build-apk 退出码 0，APK 存在且非空；
-#   2. test-perm-verify-apk-9：verify-apk 9 项全 ok，总体 PASS；
+#   2. test-perm-verify-apk-10：verify-apk 10 项全 ok，总体 PASS；
 #   3. test-perm-dex-present：APK 含 classes.dex（STORED + 数据 4 字节
 #      对齐），verify-apk 的 dex 与 hasCode 项 ok；
 #   4. test-perm-carrier-classes：自家 DEX 读者（解析 string 表）核对
@@ -127,13 +127,23 @@ def main():
         timeout=120, env=env, cwd=REPO)
     ok_rows = [ln for ln in p2.stdout.splitlines()
                if ln.startswith("[verify] ") and "：ok" in ln]
-    check("test-perm-verify-apk-9",
+    check("test-perm-verify-apk-10",
           p2.returncode == 0 and "verify-apk: PASS" in p2.stdout
-          and len(ok_rows) == 9,
+          and len(ok_rows) == 10,
           f"rc={p2.returncode} ok_rows={len(ok_rows)} out={p2.stdout!r}")
 
     z = zipfile.ZipFile(apk)
     names = z.namelist()
+    # D-INT-40: the .so name is derived from the package's last
+    # segment (ASCII), never from the Chinese project label; lib_name
+    # in the manifest agrees with it.
+    so_names = [n for n in names if n.startswith("lib/arm64-v8a/")
+                and n.endswith(".so")]
+    check("test-perm-so-name-ascii",
+          so_names == ["lib/arm64-v8a/libpermissiondemo.so"]
+          and "lib_name=permissiondemo" in p2.stdout
+          and "lib/arm64-v8a/lib权限演示.so" not in names,
+          f"so={so_names} names={names}")
     dex_info = z.getinfo("classes.dex") if "classes.dex" in names else None
     dex_off = None
     if dex_info is not None:

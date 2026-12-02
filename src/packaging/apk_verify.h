@@ -1,4 +1,4 @@
-// In-memory APK self-verification (design §6.5, V-S1..V-S7). Runs
+// In-memory APK self-verification (design §6.5, V-S1..V-S8). Runs
 // before the APK is written to disk; any failure is a diagnostic and
 // the build stops. Shared with `cmd_verify_apk` (verify an APK file
 // on disk) via verify_apk_file_result().
@@ -13,7 +13,8 @@
 // can print it without re-deriving anything. V-S4's zip row also
 // checks the UTF-8 flag on non-ASCII entry names (D-INT-39, local
 // header + central directory); V-S5 also checks that the lib_name
-// .so entry carries the flag when lib_name is non-ASCII.
+// .so entry carries the flag when lib_name is non-ASCII; V-S8
+// (D-INT-40) requires .so entry names and lib_name to be ASCII.
 #pragma once
 
 #include <cstdint>
@@ -25,7 +26,7 @@
 namespace tiedirect {
 
 struct VerifyItem {
-  std::string id;  // "V-S1" .. "V-S7"
+  std::string id;  // "V-S1" .. "V-S8"
   // Combined result: first row AND second row (a skipped second row
   // does not fail the item). The CLI prints the first row from
   // `first_passed`, not from `passed`: when only the second row
@@ -43,7 +44,8 @@ struct VerifyItem {
   // Diagnostic code for this item's failure. Empty = use the legacy
   // V-S1..V-S5 mapping (PKG-441..PKG-445); V-S1 sets PKG-449 for its
   // RSA stage, V-S7 sets a per-reason code (PKG-446/448, MFT-341/342,
-  // TD-D-102/103/115), V-S6 sets PKG-450 (W8, see NOTES).
+  // TD-D-102/103/115), V-S6 sets PKG-450 (W8, see NOTES), V-S8
+  // sets PKG-447 (D-INT-40).
   std::string fail_code;
   // Detail of the failing row (detail when the first row fails,
   // detail2 when only the second row fails). Used for the diagnostic.
@@ -55,7 +57,7 @@ struct VerifyResult {
   bool not_a_zip = false;  // input is not a ZIP at all (CLI exit code 2)
   std::string zip_error;   // detail for the single zip row when the
                            // central directory cannot be parsed
-  std::vector<VerifyItem> items;  // V-S1..V-S7, in order (empty when
+  std::vector<VerifyItem> items;  // V-S1..V-S8, in order (empty when
                                   // the central directory is unparseable)
 };
 
