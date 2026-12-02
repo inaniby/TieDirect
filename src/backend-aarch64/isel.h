@@ -111,6 +111,7 @@ class CodeBuffer {
   void cbz_label(unsigned rt, uint32_t label_id, bool is64);
   void cbnz_label(unsigned rt, uint32_t label_id, bool is64);
   void bl_symbol(const std::string& symbol);  // R_AARCH64_CALL26
+  void b_symbol(const std::string& symbol);  // B to a symbol (R_AARCH64_JUMP26)
   void blr(unsigned rn);
   void ret();
   void udf();

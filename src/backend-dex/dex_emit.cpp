@@ -1,0 +1,976 @@
+// DEX 文件布局发射（设计 §2.4）+ 写盘前自验（§2.5，TD-D-114）。
+#include "backend-dex/dex_emit.h"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <set>
+
+#include "backend-dex/dex_debug.h"
+#include "common/crypto.h"
+#include "common/leb128.h"
+#include "common/utf8.h"
+
+namespace tiedirect {
+namespace {
+
+// ---- Dalvik opcode 表（本文件独立拼写，对照 Dalvik 字节码规范） ----
+// D-INT-30 教训：发射器自验用的 opcode 表与校验器（dex_verify.*）
+// 的表、载体模板（carrier_templates.*）的表三份各自独立拼写，不得
+// 共用。返回形态（规范值，探针文档曾误写）：
+//   0x0e return-void / 0x0f return / 0x10 return-wide / 0x11 return-object
+// 指令长度以 16 位码元计；-1 表示本发射器不接受该 opcode。
+int emit_opcode_units(uint8_t opcode) {
+  switch (opcode) {
+    case 0x00: return 1;  // nop
+    case 0x0c: return 1;  // move-result-object
+    case 0x0e: return 1;  // return-void
+    case 0x0f: return 1;  // return
+    case 0x10: return 1;  // return-wide
+    case 0x11: return 1;  // return-object
+    case 0x12: return 1;  // const/4
+    case 0x17: return 2;  // const-wide/16
+    case 0x1a: return 2;  // const-string
+    case 0x53: return 2;  // iget-wide
+    case 0x6e: return 3;  // invoke-virtual
+    case 0x6f: return 3;  // invoke-super
+    case 0x70: return 3;  // invoke-direct
+    case 0x71: return 3;  // invoke-static
+    default: return -1;
+  }
+}
+bool emit_is_return(uint8_t opcode) {
+  return opcode >= 0x0e && opcode <= 0x11;
+}
+bool emit_is_invoke(uint8_t opcode) {
+  return opcode >= 0x6e && opcode <= 0x72;
+}
+
+// 期望的 return opcode（按 proto 返回类型首字符）。
+uint8_t expected_return_opcode(char ret_first) {
+  switch (ret_first) {
+    case 'V': return 0x0e;
+    case 'J':
+    case 'D': return 0x10;
+    case 'L':
+    case '[': return 0x11;
+    default: return 0x0f;
+  }
+}
+
+constexpr uint32_t kHeaderSize = 112;
+constexpr uint32_t kEndianTag = 0x12345678;
+constexpr uint32_t kNoIndex = 0xFFFFFFFF;
+constexpr uint32_t kMaxRefCount = 65536;
+
+// map_item 类型（DEX 规范）。
+constexpr uint16_t kMapHeader = 0x0000;
+constexpr uint16_t kMapStringId = 0x0001;
+constexpr uint16_t kMapTypeId = 0x0002;
+constexpr uint16_t kMapProtoId = 0x0003;
+constexpr uint16_t kMapFieldId = 0x0004;
+constexpr uint16_t kMapMethodId = 0x0005;
+constexpr uint16_t kMapClassDef = 0x0006;
+constexpr uint16_t kMapList = 0x1000;
+constexpr uint16_t kMapTypeList = 0x1001;
+constexpr uint16_t kMapClassData = 0x2000;
+constexpr uint16_t kMapCode = 0x2001;
+constexpr uint16_t kMapStringData = 0x2002;
+constexpr uint16_t kMapDebugInfo = 0x2006;
+
+uint32_t align4(uint32_t v) { return (v + 3) & ~3u; }
+
+// MUTF-8 编码（DEX 规范）：U+0000 → C0 80；BMP 内按 UTF-8 编；
+// > U+FFFF 编为代理对，各 3 字节。返回 utf16 码元数（-1 表示非法）。
+int encode_mutf8(const std::string& s, std::vector<uint8_t>& out) {
+  out.clear();
+  size_t pos = 0;
+  int utf16_size = 0;
+  auto put3 = [&out](uint32_t cp) {
+    out.push_back(static_cast<uint8_t>(0xE0 | (cp >> 12)));
+    out.push_back(static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<uint8_t>(0x80 | (cp & 0x3F)));
+  };
+  while (pos < s.size()) {
+    char32_t cp = 0;
+    size_t len = 0;
+    if (!decode_utf8(s, pos, cp, len)) return -1;
+    pos += len;
+    if (cp == 0) {
+      out.push_back(0xC0);
+      out.push_back(0x80);
+      utf16_size += 1;
+    } else if (cp < 0x80) {
+      out.push_back(static_cast<uint8_t>(cp));
+      utf16_size += 1;
+    } else if (cp < 0x800) {
+      out.push_back(static_cast<uint8_t>(0xC0 | (cp >> 6)));
+      out.push_back(static_cast<uint8_t>(0x80 | (cp & 0x3F)));
+      utf16_size += 1;
+    } else if (cp < 0x10000) {
+      put3(static_cast<uint32_t>(cp));
+      utf16_size += 1;
+    } else {
+      uint32_t v = static_cast<uint32_t>(cp) - 0x10000;
+      put3(0xD800 + (v >> 10));
+      put3(0xDC00 + (v & 0x3FF));
+      utf16_size += 2;
+    }
+  }
+  return utf16_size;
+}
+
+void put_u16_at(std::vector<uint8_t>& out, size_t off, uint16_t v) {
+  out[off] = static_cast<uint8_t>(v & 0xFF);
+  out[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+}
+void put_u32_at(std::vector<uint8_t>& out, size_t off, uint32_t v) {
+  out[off] = static_cast<uint8_t>(v & 0xFF);
+  out[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  out[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+  out[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+}
+
+uint16_t read_u16(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
+}
+uint32_t read_u32(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint32_t>(b[off]) | (static_cast<uint32_t>(b[off + 1]) << 8) |
+         (static_cast<uint32_t>(b[off + 2]) << 16) |
+         (static_cast<uint32_t>(b[off + 3]) << 24);
+}
+
+// 单个类型描述符合法性（TD-D-107）：V/Z/B/S/C/I/J/F/D、L...;、[...。
+bool valid_type_descriptor(const std::string& t) {
+  size_t i = 0;
+  int dims = 0;
+  while (i < t.size() && t[i] == '[') {
+    ++i;
+    ++dims;
+    if (dims > 255) return false;
+  }
+  if (i >= t.size()) return false;
+  char c = t[i];
+  if (c == 'L') {
+    if (t.size() < 3 || t.back() != ';') return false;
+    return t.find(';', i + 1) == t.size() - 1;
+  }
+  if (dims > 0) return c == 'Z' || c == 'B' || c == 'S' || c == 'C' ||
+                        c == 'I' || c == 'J' || c == 'F' || c == 'D' ||
+                        c == 'L';
+  return c == 'V' || c == 'Z' || c == 'B' || c == 'S' || c == 'C' ||
+         c == 'I' || c == 'J' || c == 'F' || c == 'D';
+}
+
+struct SelfCheckFailure {
+  int item = 0;
+  std::string detail;
+};
+
+// 发射器自验（写盘前）：逐项核对刚生成的字节。失败返回 false。
+bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
+                const DexRefTables& tables, SelfCheckFailure& fail) {
+  auto bad = [&fail](int item, const std::string& detail) {
+    fail.item = item;
+    fail.detail = detail;
+    return false;
+  };
+  if (bytes.size() < kHeaderSize) return bad(1, "文件小于 header");
+  if (std::memcmp(bytes.data(), "dex\n038\0", 8) != 0) {
+    return bad(2, "magic 不是 dex\\n038\\0");
+  }
+  uint32_t file_size = read_u32(bytes, 32);
+  if (file_size != bytes.size()) return bad(3, "file_size 与实际大小不一致");
+  if (read_u32(bytes, 36) != kHeaderSize) return bad(4, "header_size 不是 112");
+  if (read_u32(bytes, 40) != kEndianTag) return bad(5, "endian_tag 错误");
+  if (read_u32(bytes, 44) != 0 || read_u32(bytes, 48) != 0) {
+    return bad(6, "link_size/link_off 非零");
+  }
+  uint32_t map_off = read_u32(bytes, 52);
+  if (map_off == 0 || map_off >= bytes.size()) return bad(7, "map_off 非法");
+  // checksum 与 signature 与内容一致。
+  uint32_t stored_checksum = read_u32(bytes, 8);
+  if (stored_checksum != adler32(bytes.data() + 12, bytes.size() - 12)) {
+    return bad(8, "checksum 与内容不一致");
+  }
+  std::array<uint8_t, 20> sig = sha1(bytes.data() + 32, bytes.size() - 32);
+  if (std::memcmp(bytes.data() + 12, sig.data(), 20) != 0) {
+    return bad(9, "signature 与内容不一致");
+  }
+  // 各 id 表大小与表头一致。
+  auto check_size_off = [&](int item, uint32_t size_off, uint32_t off_off,
+                            uint32_t expect_size) {
+    if (read_u32(bytes, size_off) != expect_size) {
+      return bad(item, "表大小与模型不一致");
+    }
+    uint32_t off = read_u32(bytes, off_off);
+    if (expect_size == 0) {
+      if (off != 0) return bad(item, "空表偏移非零");
+    } else if (off == 0 || off >= bytes.size()) {
+      return bad(item, "表偏移非法");
+    }
+    return true;
+  };
+  if (!check_size_off(10, 56, 60, static_cast<uint32_t>(tables.strings.size()))) {
+    return false;
+  }
+  if (!check_size_off(11, 64, 68, static_cast<uint32_t>(tables.types.size()))) {
+    return false;
+  }
+  if (!check_size_off(12, 72, 76, static_cast<uint32_t>(tables.protos.size()))) {
+    return false;
+  }
+  if (!check_size_off(13, 80, 84, static_cast<uint32_t>(tables.fields.size()))) {
+    return false;
+  }
+  if (!check_size_off(14, 88, 92, static_cast<uint32_t>(tables.methods.size()))) {
+    return false;
+  }
+  if (!check_size_off(15, 96, 100, static_cast<uint32_t>(carriers.classes.size()))) {
+    return false;
+  }
+  uint32_t data_off = read_u32(bytes, 108);
+  uint32_t data_size = read_u32(bytes, 104);
+  if (data_off == 0 || data_off + data_size != bytes.size()) {
+    return bad(16, "data_off/data_size 与文件尾不一致");
+  }
+  // string_ids：每条指向的 string_data 与模型一致（utf16_size + 内容）。
+  uint32_t string_ids_off = read_u32(bytes, 60);
+  for (size_t i = 0; i < tables.strings.size(); ++i) {
+    uint32_t sdo = read_u32(bytes, string_ids_off + i * 4);
+    if (sdo == 0 || sdo >= bytes.size()) return bad(17, "string_data_off 非法");
+    uint64_t utf16_size = 0;
+    size_t n = 0;
+    if (!decode_uleb128(bytes.data() + sdo, bytes.size() - sdo, utf16_size, n)) {
+      return bad(18, "string_data 的 utf16_size 解码失败");
+    }
+    std::vector<uint8_t> mutf8;
+    int got = encode_mutf8(tables.strings[i], mutf8);
+    if (got < 0 || static_cast<uint64_t>(got) != utf16_size) {
+      return bad(19, "string_data 的 utf16_size 与模型不一致");
+    }
+    if (sdo + n + mutf8.size() >= bytes.size() ||
+        std::memcmp(bytes.data() + sdo + n, mutf8.data(), mutf8.size()) != 0 ||
+        bytes[sdo + n + mutf8.size()] != 0) {
+      return bad(20, "string_data 内容与模型不一致");
+    }
+  }
+  // type_ids / proto_ids / field_ids / method_ids 内容与模型一致。
+  uint32_t type_ids_off = read_u32(bytes, 68);
+  for (size_t i = 0; i < tables.types.size(); ++i) {
+    int sidx = tables.string_index(tables.types[i]);
+    if (read_u32(bytes, type_ids_off + i * 4) != static_cast<uint32_t>(sidx)) {
+      return bad(21, "type_ids 内容与模型不一致");
+    }
+  }
+  uint32_t proto_ids_off = read_u32(bytes, 76);
+  for (size_t i = 0; i < tables.protos.size(); ++i) {
+    const auto& p = tables.protos[i];
+    size_t base = proto_ids_off + i * 12;
+    if (read_u32(bytes, base) !=
+            static_cast<uint32_t>(tables.string_index(p.shorty)) ||
+        read_u32(bytes, base + 4) !=
+            static_cast<uint32_t>(tables.type_index(p.return_type))) {
+      return bad(22, "proto_ids 内容与模型不一致");
+    }
+  }
+  uint32_t field_ids_off = read_u32(bytes, 84);
+  for (size_t i = 0; i < tables.fields.size(); ++i) {
+    const auto& f = tables.fields[i];
+    size_t base = field_ids_off + i * 8;
+    if (read_u16(bytes, base) !=
+            static_cast<uint16_t>(tables.type_index(f.class_desc)) ||
+        read_u16(bytes, base + 2) !=
+            static_cast<uint16_t>(tables.type_index(f.type)) ||
+        read_u32(bytes, base + 4) !=
+            static_cast<uint32_t>(tables.string_index(f.name))) {
+      return bad(23, "field_ids 内容与模型不一致");
+    }
+  }
+  uint32_t method_ids_off = read_u32(bytes, 92);
+  for (size_t i = 0; i < tables.methods.size(); ++i) {
+    const auto& m = tables.methods[i];
+    size_t base = method_ids_off + i * 8;
+    if (read_u16(bytes, base) !=
+            static_cast<uint16_t>(tables.type_index(m.class_desc)) ||
+        read_u16(bytes, base + 2) != static_cast<uint16_t>(
+                                         tables.proto_index_for_descriptor(m.proto)) ||
+        read_u32(bytes, base + 4) !=
+            static_cast<uint32_t>(tables.string_index(m.name))) {
+      return bad(24, "method_ids 内容与模型不一致");
+    }
+  }
+  // class_defs：无同名重复、父类索引合法、class_data_off 非零、按
+  // class_idx 升序。
+  uint32_t class_defs_off = read_u32(bytes, 100);
+  std::set<std::string> seen_classes;
+  uint32_t prev_class_idx = 0;
+  for (size_t i = 0; i < carriers.classes.size(); ++i) {
+    size_t base = class_defs_off + i * 32;
+    uint32_t class_idx = read_u32(bytes, base);
+    if (class_idx >= tables.types.size()) return bad(25, "class_idx 越界");
+    if (i > 0 && class_idx < prev_class_idx) {
+      return bad(45, "class_defs 未按 class_idx 排序");
+    }
+    prev_class_idx = class_idx;
+    std::string desc = tables.types[class_idx];
+    if (!seen_classes.insert(desc).second) return bad(26, "class_defs 同名重复");
+    uint32_t super_idx = read_u32(bytes, base + 8);
+    if (super_idx != kNoIndex && super_idx >= tables.types.size()) {
+      return bad(27, "superclass_idx 越界");
+    }
+    if (read_u32(bytes, base + 24) == 0) return bad(28, "class_data_off 为零");
+  }
+  // code_item：逐方法走指令，核对 return opcode 与 proto 返回类型、
+  // move-result 紧跟 invoke、引用索引在范围内、寄存器数。
+  for (const CarrierClass& cls : carriers.classes) {
+    for (const CarrierMethod& m : cls.methods) {
+      if (m.code.empty()) continue;  // native 方法无 code
+      std::string ret;
+      // 描述符已在排表时校验；此处只取返回类型首字符。
+      size_t close = m.descriptor.find(')');
+      ret = m.descriptor.substr(close + 1);
+      uint8_t want_ret = expected_return_opcode(ret.empty() ? '?' : ret[0]);
+      size_t pc = 0;
+      bool prev_invoke = false;
+      bool saw_return = false;
+      while (pc < m.code.size()) {
+        uint8_t op = static_cast<uint8_t>(m.code[pc] & 0xFF);
+        int units = emit_opcode_units(op);
+        if (units < 0) return bad(29, "code 含未知 opcode");
+        if (pc + static_cast<size_t>(units) > m.code.size()) {
+          return bad(30, "指令超出 code 长度");
+        }
+        if (op == 0x0c && !prev_invoke) {
+          return bad(31, "move-result* 未紧跟 invoke-kind");
+        }
+        if (emit_is_return(op)) {
+          if (pc + static_cast<size_t>(units) != m.code.size()) {
+            return bad(32, "return 之后仍有指令（非唯一出口）");
+          }
+          if (op != want_ret) return bad(33, "return opcode 与 proto 返回类型不一致");
+          saw_return = true;
+        }
+        if (emit_is_invoke(op)) {
+          uint16_t ref = m.code[pc + 1];
+          if (ref >= tables.methods.size()) return bad(34, "invoke 方法引用越界");
+        }
+        if (op == 0x53) {  // iget-wide
+          uint16_t ref = m.code[pc + 1];
+          if (ref >= tables.fields.size()) return bad(35, "iget 字段引用越界");
+        }
+        if (op == 0x1a) {  // const-string
+          uint16_t ref = m.code[pc + 1];
+          if (ref >= tables.strings.size()) return bad(36, "const-string 引用越界");
+        }
+        // 寄存器操作数不得超出 registers_size（只核 11x/22c 的 A/B 槽）。
+        if (op == 0x0c || emit_is_return(op)) {
+          int reg = (m.code[pc] >> 8) & 0xF;
+          if (op != 0x0e && reg >= m.registers_size) {
+            return bad(37, "寄存器超出 registers_size");
+          }
+        }
+        prev_invoke = emit_is_invoke(op);
+        pc += static_cast<size_t>(units);
+      }
+      if (!saw_return) return bad(38, "方法无 return 出口");
+    }
+  }
+  // map_list：按偏移排序、类型唯一、覆盖 [0, file_size)。
+  {
+    size_t base = map_off;
+    if (map_off + 4 > bytes.size()) return bad(39, "map_list 截断");
+    uint32_t count = read_u32(bytes, base);
+    if (count == 0) return bad(40, "map_list 为空");
+    uint32_t prev_off = 0;
+    std::set<uint16_t> seen_types;
+    for (uint32_t i = 0; i < count; ++i) {
+      size_t e = base + 4 + i * 12;
+      if (e + 12 > bytes.size()) return bad(41, "map_list 条目截断");
+      uint16_t type = read_u16(bytes, e);
+      uint32_t size = read_u32(bytes, e + 4);
+      uint32_t off = read_u32(bytes, e + 8);
+      if (!seen_types.insert(type).second) return bad(42, "map_list 类型重复");
+      if (off < prev_off) return bad(43, "map_list 未按偏移排序");
+      if (off >= bytes.size() || (size > 0 && off + 1 > bytes.size())) {
+        return bad(44, "map_list 条目偏移非法");
+      }
+      prev_off = off;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
+                                    const BindingTable* bindings,
+                                    Diagnostics& diags, DexEmitStats* stats) {
+  (void)bindings;  // 第 3 段平台绑定引用计数用；第 2 段不消费。
+  auto fail_empty = [] { return std::vector<uint8_t>{}; };
+  if (carriers.classes.empty()) {
+    diags.error("TD-D-101", "DEX 发射输入非法：CarrierSet 为空", SourceRange{});
+    return fail_empty();
+  }
+  if (carriers.dex_version != 38) {
+    diags.error("TD-D-108", "DEX 版本不受目标设备支持：只发 038",
+                SourceRange{});
+    return fail_empty();
+  }
+  DexRefTables tables = build_ref_tables(carriers, diags);
+  if (diags.has_errors()) return fail_empty();
+  // class_defs 须按 class_idx 排序（DEX 规范）：把类按 type_index
+  // 排好序再布局；后续一律用 sorted（自验亦然）。
+  CarrierSet sorted = carriers;
+  std::sort(sorted.classes.begin(), sorted.classes.end(),
+            [&](const CarrierClass& a, const CarrierClass& b) {
+              return tables.type_index("L" + a.binary_name + ";") <
+                     tables.type_index("L" + b.binary_name + ";");
+            });
+  if (tables.methods.size() > kMaxRefCount) {
+    diags.error("TD-D-102",
+                "方法引用数超 65,536（来源：载体类模板；multidex 第 3 段）",
+                SourceRange{});
+    return fail_empty();
+  }
+  if (tables.fields.size() > kMaxRefCount) {
+    diags.error("TD-D-103",
+                "字段引用数超 65,536（来源：载体类模板；multidex 第 3 段）",
+                SourceRange{});
+    return fail_empty();
+  }
+  // 描述符合法性（TD-D-107）：字段类型与类描述符。
+  for (const CarrierClass& cls : sorted.classes) {
+    std::string desc = "L" + cls.binary_name + ";";
+    if (!valid_type_descriptor(desc) || !valid_type_descriptor("L" + cls.super_name + ";")) {
+      diags.error("TD-D-107", "类型描述符非法：类 " + cls.binary_name,
+                  SourceRange{});
+      return fail_empty();
+    }
+    for (const CarrierField& f : cls.fields) {
+      if (!valid_type_descriptor(f.type)) {
+        diags.error("TD-D-107",
+                    "类型描述符非法：字段 " + cls.binary_name + "." + f.name,
+                    SourceRange{});
+        return fail_empty();
+      }
+    }
+    for (const std::string& iface : cls.interfaces) {
+      if (!valid_type_descriptor("L" + iface + ";")) {
+        diags.error("TD-D-107", "类型描述符非法：接口 " + iface, SourceRange{});
+        return fail_empty();
+      }
+    }
+  }
+
+  // ---- string_data 与 type_list（大小固定，先算好） ----
+  std::vector<std::vector<uint8_t>> string_data_items;
+  for (const std::string& s : tables.strings) {
+    std::vector<uint8_t> mutf8;
+    int utf16_size = encode_mutf8(s, mutf8);
+    if (utf16_size < 0) {
+      diags.error("TD-D-106", "字符串非法（MUTF-8 编码失败）", SourceRange{});
+      return fail_empty();
+    }
+    std::vector<uint8_t> item;
+    append_uleb128(item, static_cast<uint64_t>(utf16_size));
+    item.insert(item.end(), mutf8.begin(), mutf8.end());
+    item.push_back(0);
+    string_data_items.push_back(item);
+  }
+  // type_list：proto 参数表 + 类接口表，按内容去重，先用顺序固定。
+  std::map<std::vector<uint16_t>, size_t> type_list_index;
+  std::vector<std::vector<uint16_t>> type_lists;
+  auto intern_type_list = [&](const std::vector<std::string>& types) {
+    std::vector<uint16_t> idxs;
+    for (const std::string& t : types) {
+      idxs.push_back(static_cast<uint16_t>(tables.type_index(t)));
+    }
+    auto it = type_list_index.find(idxs);
+    if (it != type_list_index.end()) return it->second;
+    size_t n = type_lists.size();
+    type_list_index[idxs] = n;
+    type_lists.push_back(idxs);
+    return n;
+  };
+  std::vector<int> proto_type_list;  // 每 proto 的 type_list 序号，-1 = 无
+  for (const auto& p : tables.protos) {
+    if (p.params.empty()) {
+      proto_type_list.push_back(-1);
+    } else {
+      proto_type_list.push_back(
+          static_cast<int>(intern_type_list(p.params)));
+    }
+  }
+  std::vector<int> class_interfaces_list;
+  for (const CarrierClass& cls : sorted.classes) {
+    if (cls.interfaces.empty()) {
+      class_interfaces_list.push_back(-1);
+    } else {
+      std::vector<std::string> descs;
+      for (const std::string& i : cls.interfaces) descs.push_back("L" + i + ";");
+      class_interfaces_list.push_back(
+          static_cast<int>(intern_type_list(descs)));
+    }
+  }
+
+  // ---- debug_info（大小固定） ----
+  std::vector<std::vector<uint8_t>> debug_infos;  // 每方法一条，native 为空
+  for (const CarrierClass& cls : sorted.classes) {
+    for (const CarrierMethod& m : cls.methods) {
+      if (m.code.empty() || m.debug_line == 0) {
+        debug_infos.push_back({});  // native 方法 / 无行号：无 debug_info
+        continue;
+      }
+      std::vector<DebugPosition> positions;
+      if (m.debug_line > 0) positions.push_back({0, static_cast<int32_t>(m.debug_line)});
+      uint32_t line_start = m.debug_line > 0 ? m.debug_line : 1;
+      std::vector<uint8_t> dbg = emit_debug_info(line_start, positions, diags);
+      if (diags.has_errors()) return fail_empty();
+      debug_infos.push_back(dbg);
+    }
+  }
+
+  // ---- 不动点迭代：class_data 含 code_off（uleb128），code 偏移又依赖
+  // class_data 长度；迭代至 class_data 字节稳定（第 0 段探针同法）。----
+  size_t method_flat = 0;
+  for (const CarrierClass& cls : sorted.classes) method_flat += cls.methods.size();
+  std::vector<uint32_t> code_offs(method_flat, 0);
+  std::vector<std::vector<uint8_t>> class_datas;
+  std::vector<uint32_t> code_item_offsets;
+  uint32_t map_off = 0;
+  uint32_t file_size = 0;
+  std::vector<uint32_t> string_data_offs(tables.strings.size(), 0);
+  std::vector<uint32_t> type_list_offs(type_lists.size(), 0);
+  std::vector<uint32_t> class_data_offs(sorted.classes.size(), 0);
+  std::vector<uint32_t> debug_info_offs(method_flat, 0);
+
+  auto build_class_data = [&](const std::vector<uint32_t>& offs) {
+    std::vector<std::vector<uint8_t>> out;
+    size_t flat = 0;
+    for (const CarrierClass& cls : sorted.classes) {
+      std::vector<uint8_t> cd;
+      // 分组：direct = <init> + static；virtual = 其余。
+      std::vector<const CarrierMethod*> direct, virt;
+      for (const CarrierMethod& m : cls.methods) {
+        if (m.name == "<init>" || (m.access_flags & 0x8) != 0) direct.push_back(&m);
+        else virt.push_back(&m);
+      }
+      auto method_idx_of = [&](const CarrierMethod* m) {
+        std::string desc = "L" + cls.binary_name + ";";
+        return static_cast<uint32_t>(
+            tables.method_index(desc, m->name, m->descriptor));
+      };
+      auto field_idx_of = [&](const CarrierField& f) {
+        std::string desc = "L" + cls.binary_name + ";";
+        return static_cast<uint32_t>(tables.field_index(desc, f.name, f.type));
+      };
+      append_uleb128(cd, 0);  // static_fields
+      append_uleb128(cd, cls.fields.size());
+      append_uleb128(cd, direct.size());
+      append_uleb128(cd, virt.size());
+      // instance fields：按 field_idx 升序，idx_diff 累进。
+      std::vector<const CarrierField*> fields_sorted;
+      for (const CarrierField& f : cls.fields) fields_sorted.push_back(&f);
+      std::sort(fields_sorted.begin(), fields_sorted.end(),
+                [&](const CarrierField* a, const CarrierField* b) {
+                  return field_idx_of(*a) < field_idx_of(*b);
+                });
+      uint32_t prev_field = 0;
+      for (const CarrierField* f : fields_sorted) {
+        uint32_t idx = field_idx_of(*f);
+        append_uleb128(cd, idx - prev_field);
+        append_uleb128(cd, f->access_flags);
+        prev_field = idx;
+      }
+      auto emit_methods = [&](std::vector<const CarrierMethod*> ms) {
+        std::sort(ms.begin(), ms.end(), [&](const CarrierMethod* a,
+                                            const CarrierMethod* b) {
+          return method_idx_of(a) < method_idx_of(b);
+        });
+        uint32_t prev = 0;
+        for (const CarrierMethod* m : ms) {
+          uint32_t idx = method_idx_of(m);
+          append_uleb128(cd, idx - prev);
+          append_uleb128(cd, m->access_flags);
+          // code_off：native 方法为 0；其余取迭代中的偏移。
+          uint32_t coff = 0;
+          if (!m->code.empty()) {
+            // flat 序号：按类与方法顺序与外层一致。
+            size_t fidx = 0;
+            for (size_t ci = 0; ci < sorted.classes.size(); ++ci) {
+              if (&sorted.classes[ci] == &cls) break;
+              fidx += sorted.classes[ci].methods.size();
+            }
+            // 在本类内定位方法序号。
+            size_t within = 0;
+            for (const CarrierMethod& mm : cls.methods) {
+              if (&mm == m) break;
+              ++within;
+            }
+            coff = offs[fidx + within];
+          }
+          append_uleb128(cd, coff);
+          prev = idx;
+        }
+      };
+      emit_methods(direct);
+      emit_methods(virt);
+      out.push_back(cd);
+      flat += cls.methods.size();
+    }
+    (void)flat;
+    return out;
+  };
+
+  for (int iter = 0; iter < 10; ++iter) {
+    class_datas = build_class_data(code_offs);
+    // 布局：header + id 表（各表偏移在组装时重算，此处只需推进 off）。
+    uint32_t off = kHeaderSize;
+    off += static_cast<uint32_t>(tables.strings.size() * 4);
+    off += static_cast<uint32_t>(tables.types.size() * 4);
+    off += static_cast<uint32_t>(tables.protos.size() * 12);
+    off += static_cast<uint32_t>(tables.fields.size() * 8);
+    off += static_cast<uint32_t>(tables.methods.size() * 8);
+    off += static_cast<uint32_t>(sorted.classes.size() * 32);
+    // data：string_data。
+    for (size_t i = 0; i < string_data_items.size(); ++i) {
+      string_data_offs[i] = off;
+      off += static_cast<uint32_t>(string_data_items[i].size());
+    }
+    // data：type_list。
+    for (size_t i = 0; i < type_lists.size(); ++i) {
+      type_list_offs[i] = off;
+      off += 4 + static_cast<uint32_t>(type_lists[i].size() * 2);
+    }
+    // data：class_data。
+    for (size_t i = 0; i < class_datas.size(); ++i) {
+      class_data_offs[i] = off;
+      off += static_cast<uint32_t>(class_datas[i].size());
+    }
+    // data：code_item（4 字节对齐）。
+    std::vector<uint32_t> new_code_offs(method_flat, 0);
+    {
+      size_t flat = 0;
+      for (const CarrierClass& cls : sorted.classes) {
+        for (const CarrierMethod& m : cls.methods) {
+          if (!m.code.empty()) {
+            off = align4(off);
+            new_code_offs[flat] = off;
+            off += 16 + static_cast<uint32_t>(m.code.size() * 2);
+          }
+          ++flat;
+        }
+      }
+    }
+    // data：debug_info。
+    {
+      size_t flat = 0;
+      for (const CarrierClass& cls : sorted.classes) {
+        for (const CarrierMethod& m : cls.methods) {
+          if (!m.code.empty() && !debug_infos[flat].empty()) {
+            debug_info_offs[flat] = off;
+            off += static_cast<uint32_t>(debug_infos[flat].size());
+          } else {
+            debug_info_offs[flat] = 0;
+          }
+          ++flat;
+        }
+      }
+    }
+    // map_list（4 字节对齐）。
+    off = align4(off);
+    map_off = off;
+    uint32_t map_count = 1;  // header
+    if (!tables.strings.empty()) ++map_count;
+    if (!tables.types.empty()) ++map_count;
+    if (!tables.protos.empty()) ++map_count;
+    if (!tables.fields.empty()) ++map_count;
+    if (!tables.methods.empty()) ++map_count;
+    if (!sorted.classes.empty()) ++map_count;
+    if (!type_lists.empty()) ++map_count;
+    if (!class_datas.empty()) ++map_count;
+    if (method_flat > 0) ++map_count;  // code：至少一个有 code 的方法
+    if (!string_data_items.empty()) ++map_count;
+    bool any_debug = false;
+    for (uint32_t d : debug_info_offs) {
+      if (d != 0) any_debug = true;
+    }
+    if (any_debug) ++map_count;
+    ++map_count;  // MAP_LIST 自身条目
+    off += 4 + map_count * 12;
+    file_size = off;
+    if (new_code_offs == code_offs) {
+      code_item_offsets = new_code_offs;
+      break;
+    }
+    code_offs = new_code_offs;
+    code_item_offsets = new_code_offs;
+    if (iter == 9) {
+      diags.error("TD-D-114", "DEX 自验失败（自验项 0：布局不动点未收敛）",
+                  SourceRange{});
+      return fail_empty();
+    }
+  }
+
+  // ---- 组装文件 ----
+  std::vector<uint8_t> bytes(file_size, 0);
+  // header（checksum/signature 稍后填）。
+  std::memcpy(bytes.data(), "dex\n038\0", 8);
+  put_u32_at(bytes, 32, file_size);
+  put_u32_at(bytes, 36, kHeaderSize);
+  put_u32_at(bytes, 40, kEndianTag);
+  put_u32_at(bytes, 44, 0);
+  put_u32_at(bytes, 48, 0);
+  put_u32_at(bytes, 52, map_off);
+  put_u32_at(bytes, 56, static_cast<uint32_t>(tables.strings.size()));
+  put_u32_at(bytes, 60, static_cast<uint32_t>(tables.strings.empty() ? 0 : kHeaderSize));
+  uint32_t off = kHeaderSize;
+  uint32_t string_ids_off = off;
+  off += static_cast<uint32_t>(tables.strings.size() * 4);
+  put_u32_at(bytes, 64, static_cast<uint32_t>(tables.types.size()));
+  put_u32_at(bytes, 68, static_cast<uint32_t>(tables.types.empty() ? 0 : off));
+  uint32_t type_ids_off = off;
+  off += static_cast<uint32_t>(tables.types.size() * 4);
+  put_u32_at(bytes, 72, static_cast<uint32_t>(tables.protos.size()));
+  put_u32_at(bytes, 76, static_cast<uint32_t>(tables.protos.empty() ? 0 : off));
+  uint32_t proto_ids_off = off;
+  off += static_cast<uint32_t>(tables.protos.size() * 12);
+  put_u32_at(bytes, 80, static_cast<uint32_t>(tables.fields.size()));
+  put_u32_at(bytes, 84, static_cast<uint32_t>(tables.fields.empty() ? 0 : off));
+  uint32_t field_ids_off = off;
+  off += static_cast<uint32_t>(tables.fields.size() * 8);
+  put_u32_at(bytes, 88, static_cast<uint32_t>(tables.methods.size()));
+  put_u32_at(bytes, 92, static_cast<uint32_t>(tables.methods.empty() ? 0 : off));
+  uint32_t method_ids_off = off;
+  off += static_cast<uint32_t>(tables.methods.size() * 8);
+  put_u32_at(bytes, 96, static_cast<uint32_t>(sorted.classes.size()));
+  put_u32_at(bytes, 100, static_cast<uint32_t>(sorted.classes.empty() ? 0 : off));
+  uint32_t class_defs_off = off;
+  off += static_cast<uint32_t>(sorted.classes.size() * 32);
+  put_u32_at(bytes, 104, file_size - off);
+  put_u32_at(bytes, 108, off);
+  // string_ids。
+  for (size_t i = 0; i < tables.strings.size(); ++i) {
+    put_u32_at(bytes, string_ids_off + i * 4, string_data_offs[i]);
+  }
+  // type_ids。
+  for (size_t i = 0; i < tables.types.size(); ++i) {
+    put_u32_at(bytes, type_ids_off + i * 4,
+               static_cast<uint32_t>(tables.string_index(tables.types[i])));
+  }
+  // proto_ids。
+  for (size_t i = 0; i < tables.protos.size(); ++i) {
+    const auto& p = tables.protos[i];
+    size_t base = proto_ids_off + i * 12;
+    put_u32_at(bytes, base, static_cast<uint32_t>(tables.string_index(p.shorty)));
+    put_u32_at(bytes, base + 4,
+               static_cast<uint32_t>(tables.type_index(p.return_type)));
+    put_u32_at(bytes, base + 8,
+               proto_type_list[i] < 0
+                   ? 0
+                   : type_list_offs[static_cast<size_t>(proto_type_list[i])]);
+  }
+  // field_ids。
+  for (size_t i = 0; i < tables.fields.size(); ++i) {
+    const auto& f = tables.fields[i];
+    size_t base = field_ids_off + i * 8;
+    put_u16_at(bytes, base,
+               static_cast<uint16_t>(tables.type_index(f.class_desc)));
+    put_u16_at(bytes, base + 2, static_cast<uint16_t>(tables.type_index(f.type)));
+    put_u32_at(bytes, base + 4,
+               static_cast<uint32_t>(tables.string_index(f.name)));
+  }
+  // method_ids。
+  for (size_t i = 0; i < tables.methods.size(); ++i) {
+    const auto& m = tables.methods[i];
+    size_t base = method_ids_off + i * 8;
+    put_u16_at(bytes, base,
+               static_cast<uint16_t>(tables.type_index(m.class_desc)));
+    put_u16_at(bytes, base + 2, static_cast<uint16_t>(
+                                    tables.proto_index_for_descriptor(m.proto)));
+    put_u32_at(bytes, base + 4,
+               static_cast<uint32_t>(tables.string_index(m.name)));
+  }
+  // class_defs。
+  for (size_t i = 0; i < sorted.classes.size(); ++i) {
+    const CarrierClass& cls = sorted.classes[i];
+    size_t base = class_defs_off + i * 32;
+    put_u32_at(bytes, base, static_cast<uint32_t>(
+                               tables.type_index("L" + cls.binary_name + ";")));
+    put_u32_at(bytes, base + 4, 0x1);  // ACC_PUBLIC
+    put_u32_at(bytes, base + 8, static_cast<uint32_t>(
+                                   tables.type_index("L" + cls.super_name + ";")));
+    put_u32_at(bytes, base + 12,
+               class_interfaces_list[i] < 0
+                   ? 0
+                   : type_list_offs[static_cast<size_t>(class_interfaces_list[i])]);
+    put_u32_at(bytes, base + 16, kNoIndex);  // source_file_idx
+    put_u32_at(bytes, base + 20, 0);         // annotations_off
+    put_u32_at(bytes, base + 24, class_data_offs[i]);
+    put_u32_at(bytes, base + 28, 0);  // static_values_off
+  }
+  // data：string_data。
+  for (size_t i = 0; i < string_data_items.size(); ++i) {
+    std::memcpy(bytes.data() + string_data_offs[i], string_data_items[i].data(),
+                string_data_items[i].size());
+  }
+  // data：type_list。
+  for (size_t i = 0; i < type_lists.size(); ++i) {
+    size_t base = type_list_offs[i];
+    put_u32_at(bytes, base, static_cast<uint32_t>(type_lists[i].size()));
+    for (size_t j = 0; j < type_lists[i].size(); ++j) {
+      put_u16_at(bytes, base + 4 + j * 2, type_lists[i][j]);
+    }
+  }
+  // data：class_data。
+  for (size_t i = 0; i < class_datas.size(); ++i) {
+    std::memcpy(bytes.data() + class_data_offs[i], class_datas[i].data(),
+                class_datas[i].size());
+  }
+  // data：code_item。
+  {
+    size_t flat = 0;
+    for (const CarrierClass& cls : sorted.classes) {
+      for (const CarrierMethod& m : cls.methods) {
+        if (!m.code.empty()) {
+          size_t base = code_item_offsets[flat];
+          put_u16_at(bytes, base, m.registers_size);
+          put_u16_at(bytes, base + 2, m.ins_size);
+          put_u16_at(bytes, base + 4, m.outs_size);
+          put_u16_at(bytes, base + 6, 0);  // tries_size
+          put_u32_at(bytes, base + 8, debug_info_offs[flat]);
+          put_u32_at(bytes, base + 12, static_cast<uint32_t>(m.code.size()));
+          for (size_t j = 0; j < m.code.size(); ++j) {
+            put_u16_at(bytes, base + 16 + j * 2, m.code[j]);
+          }
+        }
+        ++flat;
+      }
+    }
+  }
+  // data：debug_info。
+  {
+    size_t flat = 0;
+    for (const CarrierClass& cls : sorted.classes) {
+      for (const CarrierMethod& m : cls.methods) {
+        if (!m.code.empty() && debug_info_offs[flat] != 0) {
+          std::memcpy(bytes.data() + debug_info_offs[flat],
+                      debug_infos[flat].data(), debug_infos[flat].size());
+        }
+        ++flat;
+      }
+    }
+  }
+  // map_list。
+  {
+    struct MapEntry {
+      uint16_t type;
+      uint32_t size;
+      uint32_t off;
+    };
+    std::vector<MapEntry> entries;
+    entries.push_back({kMapHeader, 1, 0});
+    if (!tables.strings.empty()) {
+      entries.push_back({kMapStringId,
+                         static_cast<uint32_t>(tables.strings.size()),
+                         static_cast<uint32_t>(string_ids_off)});
+    }
+    if (!tables.types.empty()) {
+      entries.push_back({kMapTypeId, static_cast<uint32_t>(tables.types.size()),
+                         static_cast<uint32_t>(type_ids_off)});
+    }
+    if (!tables.protos.empty()) {
+      entries.push_back({kMapProtoId, static_cast<uint32_t>(tables.protos.size()),
+                         static_cast<uint32_t>(proto_ids_off)});
+    }
+    if (!tables.fields.empty()) {
+      entries.push_back({kMapFieldId, static_cast<uint32_t>(tables.fields.size()),
+                         static_cast<uint32_t>(field_ids_off)});
+    }
+    if (!tables.methods.empty()) {
+      entries.push_back({kMapMethodId,
+                         static_cast<uint32_t>(tables.methods.size()),
+                         static_cast<uint32_t>(method_ids_off)});
+    }
+    if (!sorted.classes.empty()) {
+      entries.push_back({kMapClassDef,
+                         static_cast<uint32_t>(sorted.classes.size()),
+                         static_cast<uint32_t>(class_defs_off)});
+    }
+    if (!type_lists.empty()) {
+      entries.push_back({kMapTypeList, static_cast<uint32_t>(type_lists.size()),
+                         type_list_offs[0]});
+    }
+    if (!class_datas.empty()) {
+      entries.push_back({kMapClassData,
+                         static_cast<uint32_t>(class_datas.size()),
+                         class_data_offs[0]});
+    }
+    // code：统计有 code 的方法数，偏移取首个 code_item。
+    uint32_t code_count = 0;
+    uint32_t first_code = 0;
+    for (size_t f = 0; f < method_flat; ++f) {
+      if (code_item_offsets[f] != 0) {
+        if (code_count == 0) first_code = code_item_offsets[f];
+        ++code_count;
+      }
+    }
+    if (code_count > 0) {
+      entries.push_back({kMapCode, code_count, first_code});
+    }
+    if (!string_data_items.empty()) {
+      entries.push_back({kMapStringData,
+                         static_cast<uint32_t>(string_data_items.size()),
+                         string_data_offs[0]});
+    }
+    uint32_t debug_count = 0;
+    uint32_t first_debug = 0;
+    for (size_t f = 0; f < method_flat; ++f) {
+      if (debug_info_offs[f] != 0) {
+        if (debug_count == 0) first_debug = debug_info_offs[f];
+        ++debug_count;
+      }
+    }
+    if (debug_count > 0) {
+      entries.push_back({kMapDebugInfo, debug_count, first_debug});
+    }
+    entries.push_back({kMapList, 1, map_off});
+    std::sort(entries.begin(), entries.end(),
+              [](const MapEntry& a, const MapEntry& b) { return a.off < b.off; });
+    put_u32_at(bytes, map_off, static_cast<uint32_t>(entries.size()));
+    for (size_t i = 0; i < entries.size(); ++i) {
+      size_t base = map_off + 4 + i * 12;
+      put_u16_at(bytes, base, entries[i].type);
+      put_u16_at(bytes, base + 2, 0);
+      put_u32_at(bytes, base + 4, entries[i].size);
+      put_u32_at(bytes, base + 8, entries[i].off);
+    }
+  }
+
+  // signature 先算（覆盖 bytes[32:]，含 checksum 字段为零的状态无关；
+  // 规范：signature 覆盖除 magic/checksum/本字段外其余内容，即 [32:]）。
+  std::array<uint8_t, 20> sig = sha1(bytes.data() + 32, bytes.size() - 32);
+  std::memcpy(bytes.data() + 12, sig.data(), 20);
+  // checksum 后算（覆盖 bytes[12:]，含 signature）。
+  put_u32_at(bytes, 8, adler32(bytes.data() + 12, bytes.size() - 12));
+
+  // 写盘前自验。
+  SelfCheckFailure fail;
+  if (!self_check(bytes, sorted, tables, fail)) {
+    diags.error("TD-D-114",
+                "DEX 自验失败（自验项 " + std::to_string(fail.item) + "：" +
+                    fail.detail + ")",
+                SourceRange{});
+    return fail_empty();
+  }
+  if (stats != nullptr) {
+    stats->method_ref_count = static_cast<uint32_t>(tables.methods.size());
+    stats->field_ref_count = static_cast<uint32_t>(tables.fields.size());
+    stats->dex_bytes = static_cast<uint32_t>(bytes.size());
+    stats->dex_version = sorted.dex_version;
+  }
+  return bytes;
+}
+
+}  // namespace tiedirect

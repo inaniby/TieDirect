@@ -76,6 +76,19 @@ struct JniArg {
 std::string jni_class_slot_symbol(uint32_t site_id);
 std::string jni_method_slot_symbol(uint32_t site_id);
 
+// Collect the JNI cache slot ids for the IR's CallBinding sites
+// (D-BE-12, §1.2.3(a)). A CallBinding's symbol is its binding id,
+// "bind<N>:<member>" (binding_table.h); its slot ids are
+// TD_JNI_CACHE_COUNT + N (class slot) and the same id's method slot —
+// the fixed framework table (ids below TD_JNI_CACHE_COUNT) is never
+// reused by call sites. Malformed symbols are skipped (isel reports
+// the CallBinding itself as TD-N-201). The result is sorted and
+// deduplicated. Note: isel still rejects CallBinding today, so these
+// ids only materialise as .bss slots once CallBinding lowering lands;
+// the fixed framework slots are emitted unconditionally by the
+// backend instead (see aarch64_backend.cpp).
+std::vector<uint32_t> collect_jni_cache_site_ids(const IrModule& ir);
+
 // JNIEnv* function-table byte offsets (jni.h, see header comment).
 uint32_t jni_function_offset(const std::string& function_name);
 

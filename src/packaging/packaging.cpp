@@ -54,7 +54,7 @@ ApkFile Packaging::build_apk() {
   input.main_so_present = true;
   input.main_so_machine = elf_machine(so_.bytes);
   input.expected_abi = abi_;
-  input.has_dex = false;
+  input.has_dex = !dex_bytes_.empty();  // C9: consistency with hasCode
   ManifestCheckResult checks = run_manifest_checks(input, diags_);
   if (!checks.ok) return empty;
 
@@ -64,6 +64,12 @@ ApkFile Packaging::build_apk() {
   entries.push_back(ZipEntrySpec{"AndroidManifest.xml", manifest_axml_, 8, 1});
   entries.push_back(ZipEntrySpec{"lib/" + abi_ + "/lib" + so_name + ".so",
                                  so_.bytes, 0, page_size_});
+  // Stage 2: classes.dex (STORED, 4-byte aligned; zip_writer aligns
+  // by name too). Empty dex_bytes_ means no entry at all.
+  if (!dex_bytes_.empty()) {
+    entries.push_back(
+        ZipEntrySpec{"classes.dex", dex_bytes_, 0, 4});
+  }
   std::vector<uint8_t> unsigned_zip;
   if (!assemble_zip(entries, &unsigned_zip, diags_)) return empty;
 

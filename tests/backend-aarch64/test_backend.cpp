@@ -21,6 +21,7 @@
 #include "backend-aarch64/regalloc.h"
 #include "backend-dex/dex_backend.h"
 #include "ir/ir.h"
+#include "runtime/td_jni_cache.h"
 
 namespace {
 
@@ -1175,15 +1176,19 @@ void test_elf_structure() {
   CHECK(saw_td_array);
 }
 
-void test_dex_stub() {
+void test_dex_backend() {
+  // Stage 2: the stub (TD-N-401) is gone. The greeting module needs no
+  // carrier classes (its only event is 创建完毕), so emit_dex() returns
+  // an empty DexFile with no error (design §2.1.2: greeting APK still
+  // has no DEX).
   IrModule mod = make_greeting_module();
   Diagnostics diags;
   DexBackend backend(mod, nullptr, diags);
   DexFile dex = backend.emit_dex();
   CHECK(dex.bytes.empty());
-  CHECK(diags.has_errors());
-  CHECK(!diags.first_error().code.empty());
-  CHECK(diags.first_error().code == "TD-N-401");
+  CHECK(!diags.has_errors());
+  CHECK(dex.method_ref_count == 0);
+  CHECK(dex.field_ref_count == 0);
 }
 
 void test_jni() {
@@ -1221,6 +1226,267 @@ void test_jni() {
   CHECK(saw_offset);
 }
 
+void test_stage2_native_wiring() {
+  // collect_jni_cache_site_ids: bind<N> sites map to the slot id
+  // TD_JNI_CACHE_COUNT + N, sorted and deduped; malformed symbols
+  // are skipped.
+  {
+    IrModule mod;
+    IrFunction fn;
+    fn.qualified_name = "示例.应用.f";
+    IrInstruction cb1 = instr(IrOp::CallBinding, range(0, 1));
+    cb1.symbol = "bind<3>:活动.请求权限";
+    IrInstruction cb2 = instr(IrOp::CallBinding, range(0, 1));
+    cb2.symbol = "bind<1>:活动.检查权限";
+    IrInstruction bad = instr(IrOp::CallBinding, range(0, 1));
+    bad.symbol = "bindX:活动.坏";
+    fn.blocks = {block(0, {cb1, cb2, bad})};
+    mod.functions.push_back(fn);
+    std::vector<uint32_t> ids = collect_jni_cache_site_ids(mod);
+    CHECK(ids.size() == 2);
+    if (ids.size() == 2) {
+      CHECK(ids[0] == TD_JNI_CACHE_COUNT + 1);
+      CHECK(ids[1] == TD_JNI_CACHE_COUNT + 3);
+    }
+  }
+
+  // D-BE-12 cache slots + wrapper wiring on the greeting module
+  // (no package, no __td_init function).
+  IrModule mod = make_greeting_module();
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+  // One .bss pair per fixed framework slot: NOBITS, 8 bytes, global
+  // OBJECT symbols.
+  for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
+    const std::string pair[2] = {jni_class_slot_symbol(
+                                     static_cast<uint32_t>(n)),
+                                 jni_method_slot_symbol(
+                                     static_cast<uint32_t>(n))};
+    for (const std::string& slot : pair) {
+      const ElfSectionInfo* sec = elf.find(".bss." + slot);
+      CHECK(sec != nullptr);
+      if (sec != nullptr) {
+        CHECK(sec->type == 8);  // SHT_NOBITS
+        CHECK(sec->size == 8);
+        CHECK((sec->flags & 0x1) != 0);  // SHF_WRITE
+        CHECK((sec->flags & 0x2) != 0);  // SHF_ALLOC
+        CHECK(sec->align == 8);
+      }
+      bool found = false;
+      for (const ElfSymbolInfo& s : syms) {
+        if (s.name == slot) {
+          found = true;
+          CHECK(s.bind == 1);  // STB_GLOBAL
+          CHECK(s.type == 1);  // STT_OBJECT
+          CHECK(s.size == 8);
+          CHECK(s.shndx != 0);
+        }
+      }
+      CHECK(found);
+    }
+  }
+  // Input-pump pointer table: 16 bytes, two ABS64 relocs to the
+  // runtime queue callbacks, in order.
+  const ElfSectionInfo* cbs = elf.find(".data.rel.ro.tdinputcbs");
+  CHECK(cbs != nullptr);
+  if (cbs != nullptr) {
+    CHECK(cbs->size == 16);
+    std::vector<ElfReloc> relocs = read_relocs(elf, ".rela" + cbs->name);
+    CHECK(relocs.size() == 2);
+    if (relocs.size() == 2) {
+      CHECK(relocs[0].type == 257);  // R_AARCH64_ABS64
+      CHECK(relocs[0].offset == 0);
+      CHECK(relocs[1].type == 257);
+      CHECK(relocs[1].offset == 8);
+      if (relocs[0].sym < syms.size()) {
+        CHECK(syms[relocs[0].sym].name == "td_on_input_queue_created");
+      }
+      if (relocs[1].sym < syms.size()) {
+        CHECK(syms[relocs[1].sym].name == "td_on_input_queue_destroyed");
+      }
+    }
+  }
+  // Wrapper: CALL26 to td_input_init and td_set_activity_handle, an
+  // adrp to the callback table, the 16-byte spill (sub/add sp,#16),
+  // and no __td_init call (this module has none).
+  const ElfSectionInfo* wrap = elf.find(".text.ANativeActivity_onCreate");
+  CHECK(wrap != nullptr);
+  if (wrap != nullptr) {
+    std::vector<ElfReloc> relocs =
+        read_relocs(elf, ".rela.text.ANativeActivity_onCreate");
+    bool saw_input_init = false, saw_set_handle = false, saw_init = false;
+    bool saw_cb_table = false;
+    size_t cbs_index = 0;
+    for (size_t i = 0; i < elf.sections.size(); ++i) {
+      if (elf.sections[i].name == ".data.rel.ro.tdinputcbs") cbs_index = i;
+    }
+    for (const ElfReloc& r : relocs) {
+      if (r.type == 283 && r.sym < syms.size()) {  // CALL26
+        if (syms[r.sym].name == "td_input_init") saw_input_init = true;
+        if (syms[r.sym].name == "td_set_activity_handle") {
+          saw_set_handle = true;
+        }
+        if (syms[r.sym].name ==
+            mangle_name(std::string(kWindow) + ".__td_init")) {
+          saw_init = true;
+        }
+      }
+      if (r.type == 275 &&  // ADR_PREL_PG_HI21, section symbol
+          r.sym < syms.size() &&
+          syms[r.sym].type == 3 /* STT_SECTION */ &&
+          syms[r.sym].shndx == cbs_index) {
+        saw_cb_table = true;
+      }
+    }
+    CHECK(saw_input_init);
+    CHECK(saw_set_handle);
+    CHECK(!saw_init);
+    CHECK(saw_cb_table);
+    std::vector<uint8_t> code = elf.section_bytes(*wrap);
+    std::vector<uint32_t> words;
+    for (size_t i = 0; i + 4 <= code.size(); i += 4) {
+      words.push_back(read_u32(code, i));
+    }
+    bool saw_sub16 = false, saw_add16 = false;
+    for (uint32_t w : words) {
+      if (w == 0xD10043FF) saw_sub16 = true;  // sub sp, sp, #16
+      if (w == 0x910043FF) saw_add16 = true;  // add sp, sp, #16
+    }
+    CHECK(saw_sub16);
+    CHECK(saw_add16);
+  }
+
+  // Wrapper with a __td_init function: the wrapper calls it.
+  {
+    IrModule mod2 = make_greeting_module();
+    IrFunction init_fn;
+    init_fn.qualified_name = std::string(kWindow) + ".__td_init";
+    init_fn.class_name = kWindow;
+    init_fn.signature =
+        sig(ty(IrTypeKind::Void), {}, true, class_ty(kWindow));
+    init_fn.range = range(0, 12);
+    IrParam self;
+    self.name = "本对象";
+    self.type = class_ty(kWindow);
+    self.slot = 0;
+    init_fn.params = {self};
+    std::vector<IrInstruction> insts = entry_stores(init_fn);
+    insts.push_back(instr(IrOp::Return, range(0, 12)));
+    init_fn.blocks = {block(0, insts)};
+    mod2.functions.push_back(init_fn);
+    Diagnostics d2;
+    AArch64Backend b2(mod2, nullptr, d2);
+    ObjectFile o2 = b2.emit_object();
+    CHECK(!d2.has_errors());
+    ElfFile e2;
+    CHECK(e2.parse(o2.bytes));
+    std::vector<ElfSymbolInfo> s2 = read_symbols(e2);
+    const ElfSectionInfo* wrap2 = e2.find(".text.ANativeActivity_onCreate");
+    CHECK(wrap2 != nullptr);
+    if (wrap2 != nullptr) {
+      std::vector<ElfReloc> relocs =
+          read_relocs(e2, ".rela.text.ANativeActivity_onCreate");
+      bool saw_init = false;
+      for (const ElfReloc& r : relocs) {
+        if (r.type == 283 && r.sym < s2.size() &&
+            s2[r.sym].name ==
+                mangle_name(std::string(kWindow) + ".__td_init")) {
+          saw_init = true;
+        }
+      }
+      CHECK(saw_init);
+    }
+  }
+
+  // Java_* forwarders with a package: three one-word B stubs, each
+  // with a single JUMP26 reloc to its td_on_* helper, all exported.
+  {
+    IrModule mod3 = make_greeting_module();
+    Diagnostics d3;
+    AArch64Backend b3(mod3, nullptr, d3);
+    b3.set_app_package("com.example.permissiondemo");
+    ObjectFile o3 = b3.emit_object();
+    CHECK(!d3.has_errors());
+    ElfFile e3;
+    CHECK(e3.parse(o3.bytes));
+    std::vector<ElfSymbolInfo> s3 = read_symbols(e3);
+    const char* kJava[3] = {
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnPermissionResult",
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnActivityResult",
+        "Java_com_example_permissiondemo_TieDirectReceiver_"
+        "nativeOnBroadcast"};
+    const char* kHelpers[3] = {"td_on_permission_result",
+                               "td_on_activity_result", "td_on_broadcast"};
+    for (int i = 0; i < 3; ++i) {
+      CHECK(vec_contains(o3.exported_symbols, kJava[i]));
+      const ElfSectionInfo* sec = e3.find(std::string(".text.") + kJava[i]);
+      CHECK(sec != nullptr);
+      if (sec != nullptr) {
+        CHECK(sec->size == 4);
+        std::vector<uint8_t> code = e3.section_bytes(*sec);
+        CHECK(code.size() == 4);
+        if (code.size() == 4) CHECK(read_u32(code, 0) == 0x14000000);
+        std::vector<ElfReloc> relocs =
+            read_relocs(e3, ".rela.text." + std::string(kJava[i]));
+        CHECK(relocs.size() == 1);
+        if (relocs.size() == 1) {
+          CHECK(relocs[0].type == 282);  // R_AARCH64_JUMP26
+          CHECK(relocs[0].offset == 0);
+          if (relocs[0].sym < s3.size()) {
+            CHECK(s3[relocs[0].sym].name == kHelpers[i]);
+          }
+        }
+      }
+      bool found = false;
+      for (const ElfSymbolInfo& s : s3) {
+        if (s.name == kJava[i]) {
+          found = true;
+          CHECK(s.bind == 1);  // STB_GLOBAL
+          CHECK(s.type == 2);  // STT_FUNC
+        }
+      }
+      CHECK(found);
+    }
+  }
+  // Package with an underscore: '_' escapes to '_1' in JNI names.
+  {
+    IrModule mod4 = make_greeting_module();
+    Diagnostics d4;
+    AArch64Backend b4(mod4, nullptr, d4);
+    b4.set_app_package("com.example.my_app");
+    ObjectFile o4 = b4.emit_object();
+    CHECK(!d4.has_errors());
+    CHECK(vec_contains(
+        o4.exported_symbols,
+        "Java_com_example_my_1app_TieDirectActivity_nativeOnPermissionResult"));
+  }
+  // No package: no Java_* anywhere.
+  {
+    IrModule mod5 = make_greeting_module();
+    Diagnostics d5;
+    AArch64Backend b5(mod5, nullptr, d5);
+    ObjectFile o5 = b5.emit_object();
+    CHECK(!d5.has_errors());
+    for (const std::string& s : o5.exported_symbols) {
+      CHECK(s.rfind("Java_", 0) != 0);
+    }
+    ElfFile e5;
+    CHECK(e5.parse(o5.bytes));
+    std::vector<ElfSymbolInfo> s5 = read_symbols(e5);
+    for (const ElfSymbolInfo& s : s5) {
+      CHECK(s.name.rfind("Java_", 0) != 0);
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1234,8 +1500,9 @@ int main(int argc, char** argv) {
   test_entry_fallback_name();
   test_entry_missing();
   test_elf_structure();
-  test_dex_stub();
+  test_dex_backend();
   test_jni();
+  test_stage2_native_wiring();
   std::cout << "backend-aarch64: " << g_pass << " passed, " << g_fail
             << " failed\n";
   return g_fail == 0 ? 0 : 1;

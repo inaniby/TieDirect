@@ -102,6 +102,24 @@ bool HasLibLog(const std::string& cc, const fs::path& dir) {
   return fs::exists(text);
 }
 
+// Stage 2 (D-INT-26): the runtime's input pump calls libandroid
+// (ALooper_*, AInputQueue_*, ANativeActivity_finish). Same probe as
+// HasLibLog; the .so link adds -landroid when the toolchain provides
+// it, so a missing libandroid fails the link instead of the load.
+bool HasLibAndroid(const std::string& cc, const fs::path& dir) {
+  fs::path out_path = dir / "libandroid.query";
+  fs::path err_path = dir / "libandroid.err";
+  std::vector<std::string> args = {cc, "-print-file-name=libandroid.so"};
+  if (RunCommand(args, err_path, out_path) != 0) return false;
+  std::string text = ReadTextFile(out_path);
+  size_t b = text.find_first_not_of(" \t\r\n");
+  size_t e = text.find_last_not_of(" \t\r\n");
+  if (b == std::string::npos) return false;
+  text = text.substr(b, e - b + 1);
+  if (text == "libandroid.so") return false;
+  return fs::exists(text);
+}
+
 // D-INT-24：NDK 发现。NDK clang wrapper 自带正确的 sysroot、目标
 // triple 与默认链接参数，是官方支持的 bionic 链接形态；宿主
 // aarch64-linux-gnu-gcc 链出 libc.so.6 + GLIBC_* 符号，真机无法
@@ -492,6 +510,11 @@ std::vector<uint8_t> link_objects(
     // .so without it — see DEVIATIONS.md D-C10. NDK clang 下探针
     // 命中 sysroot stub，-llog 自动带上。
     if (HasLibLog(cc, dir)) args.push_back("-llog");
+    // Stage 2 (D-INT-26): -landroid for the runtime input pump
+    // (ALooper_*/AInputQueue_*/ANativeActivity_finish), same probe.
+    if (opts.shared_library && HasLibAndroid(cc, dir)) {
+      args.push_back("-landroid");
+    }
     args.push_back("-o");
     args.push_back(out_path.string());
     fs::path err_path = dir / "ld.err";

@@ -37,7 +37,7 @@ struct ManifestCheckInput {
   bool main_so_present = false;  // C8: a .so with ANativeActivity_onCreate
   std::string expected_abi;      // C2: e.g. "arm64-v8a" ("" = skip)
   uint16_t main_so_machine = 0;  // C2: ELF e_machine (0 = unknown/skip)
-  bool has_dex = false;          // C9: stage 1 always false
+  bool has_dex = false;          // C9: true when a classes.dex is packaged
   // C1 audits the generated AXML when provided (post-merge audit); when
   // null it audits the merged permission/query set instead.
   const std::vector<uint8_t>* manifest_axml = nullptr;

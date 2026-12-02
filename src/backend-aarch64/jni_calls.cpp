@@ -1,7 +1,11 @@
 // JNI call sequences (§4.5, C-N34/C-N39/C-N40).
 #include "backend-aarch64/jni_calls.h"
 
+#include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
+
+#include "runtime/td_jni_cache.h"
 
 namespace tiedirect {
 
@@ -11,6 +15,36 @@ std::string jni_class_slot_symbol(uint32_t site_id) {
 
 std::string jni_method_slot_symbol(uint32_t site_id) {
   return "__td_jni_method_" + std::to_string(site_id);
+}
+
+std::vector<uint32_t> collect_jni_cache_site_ids(const IrModule& ir) {
+  std::unordered_set<uint32_t> ids;
+  for (const IrFunction& fn : ir.functions) {
+    for (const IrBasicBlock& block : fn.blocks) {
+      for (const IrInstruction& inst : block.instructions) {
+        if (inst.op != IrOp::CallBinding) continue;
+        // Symbol form: "bind<N>:<member>" (binding_table.h).
+        const std::string& sym = inst.symbol;
+        if (sym.compare(0, 5, "bind<") != 0) continue;
+        size_t pos = 5;
+        uint32_t n = 0;
+        bool any_digit = false;
+        while (pos < sym.size() && sym[pos] >= '0' && sym[pos] <= '9') {
+          n = n * 10 + static_cast<uint32_t>(sym[pos] - '0');
+          ++pos;
+          any_digit = true;
+        }
+        if (!any_digit || pos + 1 >= sym.size() || sym[pos] != '>' ||
+            sym[pos + 1] != ':') {
+          continue;
+        }
+        ids.insert(static_cast<uint32_t>(TD_JNI_CACHE_COUNT) + n);
+      }
+    }
+  }
+  std::vector<uint32_t> out(ids.begin(), ids.end());
+  std::sort(out.begin(), out.end());
+  return out;
 }
 
 uint32_t jni_function_offset(const std::string& function_name) {

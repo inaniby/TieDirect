@@ -602,6 +602,80 @@ int main(int argc, char** argv) {
           "dexalign: signed .so stays page-aligned");
   }
 
+  // 17. Packaging with DEX bytes (stage-2 integration): set_dex_bytes
+  // writes classes.dex (STORED, 4-byte aligned) and the C9 check
+  // (MFT-342) requires hasCode/DEX consistency both ways.
+  {
+    std::vector<uint8_t> dex(448, 0);  // size only; content irrelevant here
+    auto build_with_dex = [&](bool has_code, bool give_dex,
+                              Diagnostics* out_diags) {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      decl.has_code = has_code;
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      if (axml.empty() || db.has_errors()) return ApkFile{};
+      SharedLibrary so;
+      so.bytes = app_so;
+      Packaging packaging(so, decl, axml, *out_diags);
+      SigningConfig signing;
+      signing.project_dir = tmp.string();
+      signing.key_bits = 1024;  // fast debug key for tests
+      packaging.set_signing_config(signing);
+      if (give_dex) packaging.set_dex_bytes(dex);
+      return packaging.build_apk();
+    };
+    Diagnostics dp;
+    ApkFile dex_apk = build_with_dex(true, true, &dp);
+    Check(!dex_apk.bytes.empty() && !dp.has_errors(),
+          "dexapk: build with dex + hasCode=true succeeds");
+    if (!dex_apk.bytes.empty()) {
+      Diagnostics dv;
+      ZipCentralDirectory cd;
+      Check(parse_zip_central(dex_apk.bytes, &cd, dv),
+            "dexapk: apk parses");
+      const ZipCentralEntry* dex_entry = nullptr;
+      for (const auto& e : cd.entries)
+        if (e.name == "classes.dex") dex_entry = &e;
+      Check(dex_entry != nullptr, "dexapk: classes.dex present");
+      if (dex_entry != nullptr) {
+        Check(dex_entry->method == 0, "dexapk: classes.dex is STORED");
+        Check(dex_entry->data_offset % 4 == 0,
+              "dexapk: classes.dex is 4-aligned");
+        Check(dex_entry->uncompressed_size == dex.size(),
+              "dexapk: classes.dex size matches");
+      }
+      Diagnostics dv2;
+      VerifyResult vr = verify_apk_bytes(dex_apk.bytes, dv2);
+      Check(vr.ok && vr.items.size() == 5,
+            "dexapk: self-verify V-S1..V-S5 pass");
+      Diagnostics dp2;
+      ApkFile dex_apk2 = build_with_dex(true, true, &dp2);
+      Check(dex_apk2.bytes == dex_apk.bytes,
+            "dexapk: rebuild with dex is identical");
+    }
+    // C9 negative controls (MFT-342 both ways).
+    Diagnostics dp3;
+    ApkFile bad1 = build_with_dex(false, true, &dp3);
+    Check(bad1.bytes.empty() && HasCode(dp3, "MFT-342"),
+          "dexapk: dex + hasCode=false -> MFT-342");
+    Diagnostics dp4;
+    ApkFile bad2 = build_with_dex(true, false, &dp4);
+    Check(bad2.bytes.empty() && HasCode(dp4, "MFT-342"),
+          "dexapk: hasCode=true + no dex -> MFT-342");
+  }
+
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }

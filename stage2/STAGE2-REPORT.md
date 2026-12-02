@@ -1,8 +1,9 @@
 # 第 2 阶段报告（DEX 第 1 阶段 + 权限流）
 
-> 状态：设计已提交（`216206e`），实现进行到 W0（三次真机未过：D-INT-28 已修、
-> D-INT-29 诊断包拿到异常原文，D-INT-30 已修，新包待用户重验，W1 仍挂起）。
-> 分支：`stage2-dex-permissions`。工作树：W0 产物未提交（阶段末统一提交，沿用第 1 阶段做法）。
+> 状态：设计已提交（`216206e`），**W0 已过**（用户 2026-12-02 09:47 真机
+> logcat：`W0: PASS hello() = TieDirect`）；W1–W4 已实现，集成中（驱动接线
+> 已做，全量复验进行中）。
+> 分支：`stage2-dex-permissions`。W0 已提交（`5e34da4`，见下）。
 
 ## 设计与拍板
 
@@ -96,6 +97,12 @@
   `java.lang.VerifyError: Verifier rejected class com.tiedirect.probe.Probe:
   ... hello(): [0x2] return-void not expected`（完整原文见 D-INT-30）。
   诊断目的达成：根因已定，见 D-INT-30。
+- D-INT-30 修复版结果（用户 2026-12-02 09:47，NX789J / SDK 36）：**过**——
+  `W0: onCreate`、`W0: PathClassLoader ok`、`W0: loadClass ok`、
+  `W0: loaded class = com.tiedirect.probe.Probe`、
+  `W0: GetStaticMethodID ok`、`W0: PASS hello() = TieDirect`。
+  **W0 通过，W1 解锁。** 最小 DEX“可加载”由第 0 段的未证实项正式闭合
+  （设计附录 B-6；第 0 段报告本身是已合入的历史，不改）。
 - 任一 FAIL 行即 W0 未过，停下修假设，不开 W1。判定标准沿用第 0 段 `section-set/SECTION-SET.md` §4 的 V1–V5。
 
 ## D-INT-27（W0 挖出的第 1 阶段遗留缺陷，已修）
@@ -255,17 +262,167 @@
   发出的 opcode 字节（0x0e / 0x0f / 0x10 / 0x11）与 proto 的返回类型一致；
   校验器与发射器不得共用同一张 opcode 表（至少一方的表要以规范原文为
   唯一来源，另一方独立重写）。
-- W0 状态：**待用户重验**（同一判定：`W0: PASS hello() = TieDirect` 即过）。
+- W0 状态：**已过**（用户 2026-12-02 09:47，见上）。W0 已提交
+  （`5e34da4`，18 个文件：`stage2/w0/`、本报告、D-INT-27 的
+  `src/packaging/signer.cpp` + `tests/packaging/test_packaging.cpp`；
+  `.gitignore` 补 `stage2/w0/w0_pack` 构建产物排除）。
+
+## W1–W4：DEX 发射器 + 原生接线 + 事件分发器（集成中）
+
+两组并行实现（DEX 组 W1/W2、原生/运行时组 W3/W4），总协调员集成驱动接线。
+进度细节在 `stage2/w1-w2-NOTES.md` 与 `stage2/w3-w4-NOTES.md`。
+
+### W1：DEX 发射器（DEX 组）
+
+- `src/backend-dex/dex_emit.*`（布局发射 + 写盘前自验 TD-D-114，45 项）
+  + `dex_backend.*` 驱动（替换第 1 阶段桩 `dex_stub.cpp`，TD-N-401 退役）
+  + 引用计数器（方法/字段引用数，超 65,536 报 TD-D-102/103，只计数不分包）。
+  dex 038（P2-1 已定）；checksum Adler-32、signature SHA-1，复用
+  `src/common/crypto.h` 已有实现。
+- **D-INT-30 落实**：发射器自验、校验器、载体模板建码各持一份对照 Dalvik
+  规范独立拼写的 opcode 表，互不共用（0x0e return-void / 0x0f return /
+  0x10 return-wide / 0x11 return-object；第 0 段探针文档误写作 0x0e 的旧错
+  已在三处注释写明）。测试断言每种返回形态的精确 opcode 字节（void /
+  int / long / double / 对象各一方法），并有负向对照：只改 opcode 字节、
+  重算 checksum/signature 使文件“自洽”，校验器仍须抓住（校验项 64）。
+  实现中独立校验还真抓到过一次发射器 bug（class_defs 未按 class_idx 排序），已修。
+- 产物验证（三层）：发射器写盘前自验（TD-D-114）→ `DexBackend::emit_dex()`
+  内调独立校验（TD-D-115，97 项编号），不过即返回空 DexFile → 测试用独立
+  迷你读取器解析产物字节，断言每方法的精确码元与 proto 返回类型。
+- 双载体 DEX（包 `com.example.demo`，事件 `#申请权限完毕` + `#获得广播`）：
+  **1,492 字节，SHA-256 `14375daac9e61f21763be2eebe150a300aaa8169075879f39f931b3e5aa6be54`，
+  方法引用 13、字段引用 2**；单 Activity DEX 1,032 字节。问候程序（无载体事件）
+  仍产空 DexFile、无错误。
+- dex 套件新增 **218/218**（`tests/dex/`：载体模板 99 + 发射器 99 + 校验器 20）。
+
+### W2：载体模板 + 独立校验 + debug_info（DEX 组）
+
+- `src/backend-dex/carrier_templates.*`：两个类、八个方法（Activity 5 +
+  Receiver 3）、字段 `mNativeHandle: J`（两类各一，private、非 static）。
+  - `TieDirectActivity : android/app/NativeActivity`：`<init>()V`、
+    `onRequestPermissionsResult(I[Ljava/lang/String;[I)V`（invoke-super 目标
+    `NativeActivity`，沿继承链上溯到 `Activity`）、
+    `onActivityResult(IILandroid/content/Intent;)V`（super 目标直接写
+    `android/app/Activity`，设计明文）、
+    `nativeOnPermissionResult(JI[Ljava/lang/String;[I)V`、
+    `nativeOnActivityResult(JIILandroid/content/Intent;)V`（均为
+    public|static|native，`code_off` 0）。
+  - `TieDirectReceiver : android/content/BroadcastReceiver`：`<init>()V`、
+    `onReceive(Landroid/content/Context;Landroid/content/Intent;)V`（只取
+    `getAction()`，不取 extras、不调 super）、
+    `nativeOnBroadcast(JLjava/lang/String;)V`（public|static|native）。
+  - 转发函数 C 签名：`(JNIEnv*, jclass, jlong, jint, jobjectArray, jintArray)` /
+    `(JNIEnv*, jclass, jlong, jint, jint, jobject)` /
+    `(JNIEnv*, jclass, jlong, jstring)`；JNI 导出名
+    `Java_<包>_<类>_<方法>`（`jni_export_name()` 已实现，包名换工程实际包名）。
+  - 字段主路：wrapper 建主窗口实例后经 JNI `SetLongField` 写一次；
+    Receiver 实例由 `td_register_receiver` 建完立即写。备路全局句柄
+    `g_td_activity_handle` 由运行时组实现。
+- `src/backend-dex/dex_verify.*`（独立校验 TD-D-115，零共用代码——与发射器
+  不共用 opcode 表，也不共用排表以外的任何东西）、`dex_debug.*`
+  （debug_info 状态机 + 行号映射文件）。
+- `DexBackend` 构造签名未变；`BindingTable` 参数保留给第 3 段的父类核对
+  （TD-D-111）；载体父类名目前是写死的模板常量，平台 android.jar 的父类核对
+  未做（W9 做）。
+
+### W3：原生接线（原生/运行时组）
+
+- D-BE-12：`.bss` 缓存槽 + `td_jni_init_cache`（`src/runtime/td_jni_cache.h`
+  新建，8 槽契约；once 守卫，失败即 `td_panic`，重试无意义）。
+- wrapper 接线：输入泵初始化（`td_input_init`）与
+  `onInputQueueCreated/onInputQueueDestroyed` 回调赋值（P2-2 已定）；
+  `Java_*` 转发函数生成（`src/backend-aarch64/aarch64_backend.*`，
+  `.data.rel.ro.tdinputcbs` 指针表）。链接器 NDK 共享库链接加 `-landroid`
+  （照 `HasLibLog` 探针写法）。
+- `.so` 导出核对（带包名 `com.example.permissiondemo` 的真实后端 `.o`，
+  临时发射程序在 /tmp，未入库；因驱动尚未接包名，tiecc 目前打不出带包名的 `.o`——
+  集成后由驱动接线覆盖）：主机交叉链 `nm -D` 见 3 个 `Java_*`（T）与
+  `ANativeActivity_onCreate`；NDK 链同样 3 个，`ALooper_prepare` /
+  `ANativeActivity_finish` 强未定义到 libandroid；qemu 静态桩调
+  `ANativeActivity_onCreate(0,0,0)` 打印 `你好 TieDirect`、退出 0。无包名 `.o`
+  的 `Java_*` 数量为 0（断言在后端单测与外部检查里）。
+- 后端套件：单测 174→517、外部 33→43（新增 `test_stage2_native_wiring`，约 343 断言）。
+- 本轮修掉一个 bug：`collect_jni_cache_site_ids` 初版把符号形当成 `bind3:`
+  解析，漏了尖括号，`bind<3>:` 全被跳过（探针 `count=0`）；测试抓到后改成
+  `bind<` + 数字 + `>:`，修后探针 `count=2 9 11`。
+
+### W4：事件分发器做实（原生/运行时组）
+
+- `td_event_register` / `td_event_fire` 做实（`src/runtime/td_runtime.c`，
+  256 表；`td_event_fire(handle, event_no)` 跨基类/派生类同号事件只能末注册
+  胜出——见下裁决）。
+- 方法体内事件块报 TD-F-312（`src/sema/sema.cpp`，文案含“移到类体”）；
+  HIR 删静默丢弃分支，改置 `failed_=true`。
+- 新增运行时套件 `tests/runtime/`（173 项：假 JNI 表 + 强 libandroid 桩 +
+  16 个 `__td_jni_*` 定义）；sema 27→28。
+- 另发现第 1 段遗留：设计 §4.7 假设的 `__td_init_all` 不存在，wrapper 改为
+  有 `__td_init` 时直接调本类 `__td_init`；且第 1 段问候 wrapper 从不调
+  `__td_init`，事件注册此前从未对主窗口实例跑过（第 1 段的创建完毕是 wrapper
+  直接调处理函数，不走事件表）。
+
+### 集成（总协调员，驱动接线）
+
+- 包名唯一来源：**工程配置 `cfg.package`**。驱动在 `emit_object()` 前调
+  `backend.set_app_package(cfg.package)`，在 `emit_dex()` 前调
+  `DexBackend::set_package(cfg.package)`（新增 setter，构造签名未变；
+  未设时回落 `IrModule.module_name`）。`manifest_decl.package_name` 后文
+  赋同值；`IrModule.module_name` 是首文件包名，可能分叉，不用它。
+  （裁决 DEX 组留下的第 1 点；模板将来需要 `const-string` 时另加 literals
+  表，不擅自改 `CarrierSet` 形状——第 2 点。）
+- `--gc-sections` 下保留 `Java_*`：驱动把 `obj.exported_symbols` 里 `Java_`
+  前缀符号追加进 `link_opts.gc_keep`，否则 APK 链接丢转发器节。
+- DEX 进包：驱动在 APK 段调 `DexBackend::emit_dex()`，`DexFile.bytes` 经
+  `Packaging::set_dex_bytes()`（新增 setter）作 `classes.dex`（STORED、4 字节
+  对齐；zip_writer 本就按名对齐；空即不写）。`--verbose` 打印
+  `dex: methods=<n>/65536 fields=<n>/65536`（空为 `dex: none`）；行号映射写
+  `<工程>/.tie/line-map.txt`（不进 APK，`--verbose` 下打印路径）。
+- `ManifestDecl.has_code`（新增字段，默认 false）：驱动按 DEX 是否为空赋值，
+  `manifest_gen` 由写死 false 改为读它；`Packaging::build_apk` 的 `has_dex`
+  输入改为 `!dex_bytes_.empty()`。
+- **C9 提前启用**（设计 §6.4 的三项里 C9 先行，C4 留待 W7）：`manifest_check`
+  的 C9 由“有 DEX 即报错 MFT-342（第 1 阶段不应出现 DEX）”改为一致性检查——
+  has_dex 与 `decl.has_code` 不一致才报 MFT-342（两向文案与 CLI verify-apk
+  一致：“DEX 存在但 hasCode=false”/“hasCode=true 但包内无 classes.dex”）。
+  不改不行：DEX 进包后旧逻辑会把每个带 DEX 的构建都判错。C4 仍跳过（W7，
+  需 `ManifestDecl.carrier_classes`）。
+- 集成测试：`tests/packaging/test_packaging.cpp` 新增第 17 组（8 条断言）：
+  有 DEX + hasCode=true 构建成功、classes.dex 在包内且 STORED、4 对齐、大小
+  一致、自验 V-S1..V-S5 通过、重建逐字节一致；C9 两向负向对照（DEX +
+  hasCode=false → MFT-342；hasCode=true + 无 DEX → MFT-342）。
+- 集成裁决（W3/W4 歧义项，记在这里；设计文档的订正留待 W13 一并做）：
+  - (a) 缓存槽成对命名（`jni_calls.h` C-N39），设计单数 `__td_jni_cache_<n>`
+    装不下一对——按成对实现，设计文档待订正。
+  - (b) `td_event_fire(handle, event_no)` 跨基类/派生类同号事件冲突：第 2 段
+    接受末注册胜出，类名限域编号留待以后（第 2 段的演示是单窗口，无此冲突）。
+  - (c) S2-N27“void 事件返 0”：运行时注册表不带返回类型，无法区分，接受。
+  - (d) 事件参数是 `TdArray*` 包，不是设计 §1.4 的 `TdEventArgs` 结构——
+    接受为第 2 段形态，W5/W6 统一用 `TdArray*`。
+  - (e) `__td_init_all` 不存在（见 W4）；wrapper 调本类 `__td_init`。
+  - (f) 预分发过的输入事件不 `finishEvent`：第 2 段接受。
+  - (g) 载体类/`mNativeHandle` 用直接 JNI（经实例 `GetObjectClass`），不走
+    后端槽位：接受。
+  - (h) JNI varargs 槽：运行时用 `CallObjectMethod`=34、`CallBooleanMethod`=37，
+    后端 `jni_calls.h` 注释写的是 A 形态槽 36/39——两条路径各自自洽，两张表
+    不要混用；W5/W6 用后端发射器时走 A 形态。
+  - (i) `td_jni_init_cache` 的 once 守卫失败即 `td_panic`：接受。
+  - (j) 链接问候 `.o` 时 ld 报 `.eh_frame` 无 `.eh_frame_hdr` 表：第 1 段 `.o`
+    同样报，是既有行为，链接仍成功，忽略。
+- 全量复验（集成后，`python3 tests/run_all.py /tmp/tiedirect-s2/src/cli/tiecc`，
+  约 4 分 51 秒）：**TOTAL: 1269 passed, 0 failed, 0 skipped**（基线 514 → 1269，
+  目标 ≥556 已超；native 560、binding 53、cli 56、dex 218、hir 10、ir 14、
+  lexer 7、manifest 41、packaging 100、parser 8、runtime 173、sema 28、e2e 1；
+  增量：dex +218、runtime +173、native +353、packaging +10、sema +1）。
+  问候 APK（e2e）：36,177 字节，SHA-256
+  `610e55f618eeb8e8a9e0db59fda3ddf2d48c89be2ee43414101183c0ac4b40ad`，
+  5 个条目、只有 `.so`（无载体事件 → 无 DEX，行为与第 1 阶段一致），
+  verify-apk PASS（“dex 与 hasCode：ok”）。构建 0 警告。
 
 ## 待办（只列事实）
 
-- W0 真机确认：首版未过（2026-12-02 09:24，D-INT-28）；第二版未过
-  （2026-12-02 09:38，D-INT-29）；诊断版未过（2026-12-02 09:43，D-INT-30，
-  根因已定并修复，新包待用户重验）。
-  **W1 须等它通过才开工。**
-- W0 产物（`stage2/w0/`：DEX、探针 .so、打包工具、报告）与 D-INT-27 修复
-  （`src/packaging/signer.cpp`、`tests/packaging/test_packaging.cpp`）、D-INT-28
-  修复（`stage2/w0/harness.c`，只改 W0 探针）、D-INT-30 修复
-  （`stage2/w0/emit_min_dex_038.py`、`verify_min_dex_038.py`、
-  `check_section_set_038.py`，只改 W0 探针脚本）尚未提交，随第 2 阶段实现一起提交
-  （沿用第 1 阶段“阶段末统一提交”的做法）。
+- W0 已过（2026-12-02 09:47，用户真机 `W0: PASS hello() = TieDirect`），
+  已提交（`5e34da4`）。W1 解锁。
+- W1–W4 已实现，集成中：驱动接线已做，全量复验进行中；复验通过后提交
+  W1–W4，再派 W5/W6（权限流 + 广播接收器）。
+- W5 的前置：W2 的载体类表（已交）+ W4 的分发器（已交）+ 驱动接线（已做）。
+  W5 还须做的事（不在本次集成里）：清单主 Activity 名改为载体子类
+  （`TieDirectActivity`，P2-3 已定）与权限状态机接线。

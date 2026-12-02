@@ -68,6 +68,14 @@ class AArch64Backend {
   // driven by jni_calls when that instruction lands). May be null.
   AArch64Backend(const IrModule& ir, const BindingTable* bindings,
                  Diagnostics& diags);
+  // App package for the Java_* forwarder symbols (stage 2, §2.3):
+  // the APK package (e.g. "com.example.permissiondemo"), dotted.
+  // Empty (the default) means no forwarders are emitted — the
+  // backend cannot invent a package. The driver passes
+  // ManifestDecl.package_name; see stage2/w3-w4-NOTES.md.
+  void set_app_package(const std::string& package) {
+    app_package_ = package;
+  }
   // IR -> ELF .o. On any diagnostic error the returned ObjectFile is
   // empty (fail-closed; the caller must check diags.has_errors()).
   ObjectFile emit_object();
@@ -76,6 +84,7 @@ class AArch64Backend {
   const IrModule& ir_;
   const BindingTable* bindings_;
   Diagnostics& diags_;
+  std::string app_package_;
 };
 
 }  // namespace tiedirect

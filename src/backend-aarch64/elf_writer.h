@@ -28,6 +28,7 @@ inline constexpr uint32_t kRelocPrel64 = 260;
 inline constexpr uint32_t kRelocPrel32 = 261;
 inline constexpr uint32_t kRelocAdrPrelPgHi21 = 275;
 inline constexpr uint32_t kRelocAddAbsLo12Nc = 277;
+inline constexpr uint32_t kRelocJump26 = 282;  // B to a named symbol
 inline constexpr uint32_t kRelocCall26 = 283;
 
 // One RELA relocation entry applying to a section's bytes.

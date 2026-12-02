@@ -1,0 +1,352 @@
+// 发射器单测：DEX 布局、引用计数、确定性、五种返回形态的精确 opcode
+// （D-INT-30）、诊断码、debug_info、DexBackend 驱动、行号映射文件。
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "backend-dex/carrier_templates.h"
+#include "backend-dex/dex_backend.h"
+#include "backend-dex/dex_debug.h"
+#include "backend-dex/dex_emit.h"
+#include "backend-dex/dex_verify.h"
+#include "dex_test_reader.h"
+
+using namespace tiedirect;
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+#define CHECK(cond)                                                     \
+  do {                                                                  \
+    ++g_checks;                                                         \
+    if (!(cond)) {                                                      \
+      ++g_failures;                                                     \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+    }                                                                   \
+  } while (0)
+
+#define CHECK_MSG(cond, msg)                                            \
+  do {                                                                  \
+    ++g_checks;                                                         \
+    if (!(cond)) {                                                      \
+      ++g_failures;                                                     \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, msg);         \
+    }                                                                   \
+  } while (0)
+
+static IrModule make_ir(const std::vector<std::string>& events,
+                        const std::string& package = "com.example.demo") {
+  IrModule ir;
+  ir.module_name = package;
+  ir.files = {"活动.t"};
+  if (!events.empty()) {
+    IrClass cls;
+    cls.qualified_name = "活动";
+    int n = 1;
+    for (const std::string& e : events) {
+      IrEventInfo info;
+      info.name = e;
+      info.number = n++;
+      info.handler_name = "活动.窗口." + e;
+      cls.events.push_back(info);
+      IrFunction fn;
+      fn.qualified_name = info.handler_name;
+      fn.range = make_range(0, 42, 1);
+      ir.functions.push_back(fn);
+    }
+    ir.classes.push_back(cls);
+  }
+  return ir;
+}
+
+static CarrierSet both_carriers() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"申请权限完毕", "获得广播"});
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  if (diags.has_errors()) {
+    std::printf("both_carriers build failed: %s\n",
+                diags.first_error().code.c_str());
+  }
+  return set;
+}
+
+// 五种返回形态的合成 CarrierSet（D-INT-30 回归）：每种返回类型各一
+// 个静态方法，方法体末尾即该形态的 return 指令。
+static CarrierSet five_return_forms() {
+  CarrierSet set;
+  set.dex_version = 38;
+  auto add = [&](const std::string& binary, const std::string& name,
+                 const std::string& desc, std::vector<uint16_t> code,
+                 uint16_t regs) {
+    CarrierClass cls;
+    cls.binary_name = binary;
+    cls.super_name = "java/lang/Object";
+    CarrierMethod m;
+    m.name = name;
+    m.descriptor = desc;
+    m.access_flags = 0x1 | 0x8;  // PUBLIC|STATIC
+    m.code = code;
+    m.registers_size = regs;
+    m.ins_size = 0;
+    m.outs_size = 0;
+    m.debug_line = 0;  // 合成方法无行号：不发 debug_info
+    cls.methods.push_back(m);
+    set.classes.push_back(cls);
+  };
+  add("test/RetVoid", "retVoid", "()V", {0x000e}, 0);
+  add("test/RetInt", "retInt", "()I", {0x0012, 0x000f}, 1);
+  add("test/RetLong", "retLong", "()J", {0x0017, 0x0000, 0x0010}, 2);
+  add("test/RetDouble", "retDouble", "()D", {0x0017, 0x0000, 0x0010}, 2);
+  add("test/RetObject", "retObject", "()Ljava/lang/String;", {0x0012, 0x0011}, 1);
+  return set;
+}
+
+static void test_emit_both_carriers() {
+  CarrierSet set = both_carriers();
+  CHECK(set.classes.size() == 2);
+  Diagnostics diags;
+  DexEmitStats stats;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, &stats);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  CHECK(std::memcmp(bytes.data(), "dex\n038\0", 8) == 0);
+  // 引用计数：方法 13、字段 2（见 NOTES.md 的推导）。
+  CHECK(stats.method_ref_count == 13);
+  CHECK(stats.field_ref_count == 2);
+  CHECK(stats.dex_bytes == bytes.size());
+  CHECK(stats.dex_version == 38);
+  // 独立校验通过。
+  Diagnostics vdiags;
+  CHECK(verify_dex_bytes(bytes, vdiags));
+  // 确定性：两次发射逐字节相同。
+  Diagnostics diags2;
+  std::vector<uint8_t> bytes2 = emit_dex_bytes(set, nullptr, diags2, nullptr);
+  CHECK(!diags2.has_errors());
+  CHECK(bytes == bytes2);
+}
+
+static void test_five_return_forms_exact_opcodes() {
+  CarrierSet set = five_return_forms();
+  Diagnostics diags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  Diagnostics vdiags;
+  CHECK(verify_dex_bytes(bytes, vdiags));
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  CHECK(methods.size() == 5);
+  struct Want {
+    const char* name;
+    const char* ret;
+    uint16_t last_opcode;
+    std::vector<uint16_t> code;
+  };
+  const Want wants[] = {
+      {"retVoid", "V", 0x000e, {0x000e}},
+      {"retInt", "I", 0x000f, {0x0012, 0x000f}},
+      {"retLong", "J", 0x0010, {0x0017, 0x0000, 0x0010}},
+      {"retDouble", "D", 0x0010, {0x0017, 0x0000, 0x0010}},
+      {"retObject", "Ljava/lang/String;", 0x0011, {0x0012, 0x0011}},
+  };
+  for (const Want& w : wants) {
+    const dextest::TestMethod* found = nullptr;
+    for (const auto& m : methods) {
+      if (m.name == w.name) found = &m;
+    }
+    CHECK_MSG(found != nullptr, w.name);
+    if (!found) continue;
+    CHECK(found->ret_type == w.ret);
+    CHECK(found->code == w.code);
+    CHECK_MSG(!found->code.empty() && found->code.back() == w.last_opcode,
+              w.name);
+    // 关键断言：return-object 必须是 0x11，绝不是 0x0e（D-INT-30）。
+    if (std::string(w.name) == "retObject") {
+      CHECK(found->code.back() == 0x0011);
+      CHECK(found->code.back() != 0x000e);
+    }
+    if (std::string(w.name) == "retVoid") {
+      CHECK(found->code.back() == 0x000e);
+    }
+    // 合成方法无行号：debug_info_off 为 0。
+    CHECK(found->debug_off == 0);
+  }
+}
+
+static void test_carrier_debug_info_present() {
+  CarrierSet set = both_carriers();
+  Diagnostics diags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK(!diags.has_errors());
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  CHECK(!methods.empty());
+  for (const auto& m : methods) {
+    if (m.name.rfind("native", 0) == 0) {
+      // native 方法无 code、无 debug_info。
+      CHECK(m.code.empty());
+      CHECK(m.debug_off == 0);
+    } else {
+      CHECK(!m.code.empty());
+      CHECK_MSG(m.debug_off != 0, m.name.c_str());
+    }
+  }
+}
+
+static void test_emit_errors() {
+  {
+    Diagnostics diags;
+    CarrierSet empty;
+    std::vector<uint8_t> bytes = emit_dex_bytes(empty, nullptr, diags, nullptr);
+    CHECK(bytes.empty());
+    CHECK(diags.has_errors());
+    CHECK(diags.first_error().code == "TD-D-101");
+  }
+  {
+    Diagnostics diags;
+    CarrierSet set = both_carriers();
+    set.dex_version = 39;
+    std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+    CHECK(bytes.empty());
+    CHECK(diags.has_errors());
+    CHECK(diags.first_error().code == "TD-D-108");
+  }
+  {
+    // 参数含 void → TD-D-105。
+    Diagnostics diags;
+    CarrierSet set;
+    CarrierClass cls;
+    cls.binary_name = "test/Bad";
+    cls.super_name = "java/lang/Object";
+    CarrierMethod m;
+    m.name = "bad";
+    m.descriptor = "(V)V";
+    m.access_flags = 0x9;
+    m.code = {0x000e};
+    cls.methods.push_back(m);
+    set.classes.push_back(cls);
+    std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+    CHECK(bytes.empty());
+    CHECK(diags.has_errors());
+    CHECK(diags.first_error().code == "TD-D-105");
+  }
+  {
+    // 字段类型为空 → TD-D-107。
+    Diagnostics diags;
+    CarrierSet set;
+    CarrierClass cls;
+    cls.binary_name = "test/Bad";
+    cls.super_name = "java/lang/Object";
+    cls.fields = {{"f", "", 0x2}};
+    CarrierMethod m;
+    m.name = "<init>";
+    m.descriptor = "()V";
+    m.access_flags = 0x10001;
+    m.code = {0x0170, 0x0000, 0x0000, 0x000e};
+    m.registers_size = 1;
+    m.ins_size = 1;
+    m.outs_size = 1;
+    cls.methods.push_back(m);
+    set.classes.push_back(cls);
+    std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+    CHECK(bytes.empty());
+    CHECK(diags.has_errors());
+    CHECK(diags.first_error().code == "TD-D-107");
+  }
+}
+
+static void test_debug_info_encoder() {
+  {
+    Diagnostics diags;
+    std::vector<uint8_t> dbg =
+        emit_debug_info(42, {{0, 42}}, diags);
+    CHECK(!diags.has_errors());
+    // line_start=42 (uleb 0x2a)，params=0，SET_PROLOGUE_END 0x06，
+    // 特殊操作码 0x0e（addr+0，line+0），SET_EPILOGUE_BEGIN 0x07，
+    // END_SEQUENCE 0x00。
+    std::vector<uint8_t> want = {0x2a, 0x00, 0x06, 0x0e, 0x07, 0x00};
+    CHECK(dbg == want);
+  }
+  {
+    // 行号倒退 → TD-D-112。
+    Diagnostics diags;
+    std::vector<uint8_t> dbg = emit_debug_info(42, {{0, 42}, {1, 41}}, diags);
+    CHECK(dbg.empty());
+    CHECK(diags.has_errors());
+    CHECK(diags.first_error().code == "TD-D-112");
+  }
+  {
+    // 地址倒退 → TD-D-112。
+    Diagnostics diags;
+    std::vector<uint8_t> dbg = emit_debug_info(42, {{5, 42}, {2, 43}}, diags);
+    CHECK(dbg.empty());
+    CHECK(diags.has_errors());
+    CHECK(diags.first_error().code == "TD-D-112");
+  }
+}
+
+static void test_dex_backend_driver() {
+  {
+    // 需要载体类的工程：产出非空 DexFile，计数与发射器一致。
+    Diagnostics diags;
+    IrModule ir = make_ir({"申请权限完毕"});
+    DexBackend backend(ir, nullptr, diags);
+    DexFile dex = backend.emit_dex();
+    CHECK(!diags.has_errors());
+    CHECK(!dex.bytes.empty());
+    CHECK(dex.method_ref_count == 8);  // Activity 类：5 + 超类 3
+    CHECK(dex.field_ref_count == 1);
+    Diagnostics vdiags;
+    CHECK(verify_dex_bytes(dex.bytes, vdiags));
+  }
+  {
+    // 问候程序形态：无事件 → 空 DexFile，无错误。
+    Diagnostics diags;
+    IrModule ir = make_ir({});
+    DexBackend backend(ir, nullptr, diags);
+    DexFile dex = backend.emit_dex();
+    CHECK(!diags.has_errors());
+    CHECK(dex.bytes.empty());
+    CHECK(dex.method_ref_count == 0);
+    CHECK(dex.field_ref_count == 0);
+  }
+}
+
+static void test_write_line_map() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"申请权限完毕", "获得广播"});
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  std::vector<LineMapEntry> entries = carrier_line_map(ir, set);
+  std::string path = "/tmp/tiedirect-s2-dex-line-map.txt";
+  Diagnostics wdiags;
+  CHECK(write_line_map(path, entries, wdiags));
+  std::ifstream in(path);
+  CHECK(in.good());
+  std::string content((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+  CHECK(content.find("TieDirectActivity.onRequestPermissionsResult 42 -> "
+                     "活动.t:42") != std::string::npos);
+  CHECK(content.find("TieDirectReceiver.onReceive 42 -> 活动.t:42") !=
+        std::string::npos);
+  CHECK(content.find("-> template") != std::string::npos);
+  // 写到不存在的目录 → TD-D-113。
+  Diagnostics bdiags;
+  CHECK(!write_line_map("/nonexistent-dir-xyz/line-map.txt", entries, bdiags));
+  CHECK(bdiags.has_errors());
+  CHECK(bdiags.first_error().code == "TD-D-113");
+}
+
+int main() {
+  test_emit_both_carriers();
+  test_five_return_forms_exact_opcodes();
+  test_carrier_debug_info_present();
+  test_emit_errors();
+  test_debug_info_encoder();
+  test_dex_backend_driver();
+  test_write_line_map();
+  std::printf("dex_emit: %d/%d passed\n", g_checks - g_failures, g_checks);
+  std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
+              g_checks - g_failures, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

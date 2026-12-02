@@ -693,6 +693,38 @@ void test_event_unsubscribed() {
         r.ok ? "no error" : r.diags.first_error().code);
 }
 
+void test_event_block_in_method_body() {
+  // Stage 2 (S2-N25): an event block inside a method body is a
+  // compile-time error TD-F-312, with a "move it to the class body"
+  // hint — it used to be silently dropped by HIR.
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("按钮");
+  auto* ev = b.mk<DefineEventDecl>();
+  ev->name = "点击";
+  c->members.push_back(ev);
+  auto* eb = b.mk<EventBlockDecl>();
+  eb->target = b.this_expr();
+  eb->event_name = "点击";
+  eb->body = b.block({});
+  std::vector<AstStmt*> body;
+  body.push_back(eb);
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  bool has_hint = false;
+  for (const Diagnostic& d : r.diags.all()) {
+    if (d.code == "TD-F-312" &&
+        d.message.find("移到类体") != std::string::npos) {
+      has_hint = true;
+    }
+  }
+  check(!r.ok && has_code(r.diags, "TD-F-312") && has_hint,
+        "event_block_in_method_body",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
 void test_await_outside_async() {
   Builder b;
   AstCompilationUnit* cu = b.unit("示例");
@@ -763,6 +795,7 @@ int main() {
   test_manifest_capability_needs_permission();
   test_code_unresolved_ref();
   test_event_unsubscribed();
+  test_event_block_in_method_body();
   test_await_outside_async();
   test_async_return_value();
   test_async_return_type_declared();

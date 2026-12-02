@@ -686,7 +686,7 @@ std::vector<uint8_t> generate_manifest_axml(
   AxmlElement application;
   application.name = "application";
   application.attrs.push_back(
-      AxmlAttribute::Boolean(kAndroidNamespace, "hasCode", false));
+      AxmlAttribute::Boolean(kAndroidNamespace, "hasCode", decl.has_code));
   application.attrs.push_back(AxmlAttribute::String(
       kAndroidNamespace, "label", decl.effective_label()));
   application.attrs.push_back(AxmlAttribute::String(

@@ -243,13 +243,17 @@ ManifestCheckResult run_manifest_checks(const ManifestCheckInput& in,
     result.skipped.push_back("C5 (no bindings)");
   }
 
-  // C4 / C9: stage-2 checks, skipped by design in stage 1.
+  // C4: stage-2 check, still skipped until W7 (needs
+  // ManifestDecl.carrier_classes, design §6.4).
   result.skipped.push_back("C4 (stage 2: carrier class in DEX)");
-  if (!in.has_dex) {
-    result.skipped.push_back("C9 (stage 2: hasCode/DEX consistency)");
-  } else {
+  // C9 (stage 2, design §6.4): hasCode must be consistent with DEX
+  // existence (MFT-342). Stage 1 errored whenever a DEX existed
+  // ("第 1 阶段不应出现 DEX"); stage 2 checks consistency both ways.
+  bool has_code = in.decl != nullptr && in.decl->has_code;
+  if (in.has_dex != has_code) {
     ReportError(diags, "MFT-342",
-                "DEX 存在但 hasCode=false（第 1 阶段不应出现 DEX）");
+                in.has_dex ? "DEX 存在但 hasCode=false"
+                           : "hasCode=true 但包内无 classes.dex");
   }
 
   result.ok = (diags.error_count() == errors_before);

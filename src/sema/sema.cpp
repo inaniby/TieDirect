@@ -1374,15 +1374,15 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
     code_resolver_.resolve(*cs, cctx);
     return;
   }
-  if (auto* eb = dynamic_cast<EventBlockDecl*>(&s)) {
-    // Event block inside a method body (design §2.3): same checking as
-    // a class-member event block, against the enclosing class.
-    if (ctx.cls == nullptr) {
-      diags_.error("TD-F-301", "事件块须出现在类内", s.range,
-                   ctx.file_path);
-      return;
-    }
-    attribute_event_block_ctx(ctx, ctx.cls->qualified_name, *eb);
+  if (dynamic_cast<EventBlockDecl*>(&s) != nullptr) {
+    // Event block inside a method body (stage-2 §4 item 2, S2-N25):
+    // a compile-time error, not a silent drop. A method returns and
+    // unregisters, so an asynchronously delivered event could never
+    // reach a local subscription; the block belongs in the class
+    // body. The HIR silent-drop branch is deleted with this.
+    diags_.error("TD-F-312",
+                 "事件块只许出现在类体，请把事件块移到类体",
+                 s.range, ctx.file_path);
     return;
   }
 }

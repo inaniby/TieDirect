@@ -1,6 +1,7 @@
 // APK assembly (design §6.5, §1.2.11): .so + Manifest -> ZIP -> sign
-// (v1+v2+v3) -> in-memory self-verify -> ApkFile. Stage 1 has no DEX
-// and never writes an empty classes.dex.
+// (v1+v2+v3) -> in-memory self-verify -> ApkFile. Stage 2 writes
+// classes.dex only when set_dex_bytes() was given non-empty bytes
+// (and never writes an empty classes.dex).
 //
 // Signing configuration is set via setters before build_apk():
 //   - debug key: auto-generated on first use, reused from
@@ -16,6 +17,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/diagnostics.h"
@@ -43,6 +45,11 @@ class Packaging {
   }
   void set_abi(const std::string& abi) { abi_ = abi; }
   void set_page_size(size_t page_size) { page_size_ = page_size; }
+  // Stage 2: DEX bytes for classes.dex (STORED, 4-byte aligned).
+  // Empty (the default) means no classes.dex entry at all.
+  void set_dex_bytes(std::vector<uint8_t> dex_bytes) {
+    dex_bytes_ = std::move(dex_bytes);
+  }
 
   // Full pipeline. Returns an empty ApkFile (bytes empty) + diagnostic
   // on any failure; nothing is written to disk by this class.
@@ -56,6 +63,7 @@ class Packaging {
   SigningConfig signing_;
   std::string abi_ = "arm64-v8a";
   size_t page_size_ = 4096;
+  std::vector<uint8_t> dex_bytes_;  // empty = no classes.dex (stage 1)
 };
 
 }  // namespace tiedirect

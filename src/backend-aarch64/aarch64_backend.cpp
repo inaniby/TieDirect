@@ -12,7 +12,9 @@
 #include "backend-aarch64/dwarf.h"
 #include "backend-aarch64/elf_writer.h"
 #include "backend-aarch64/isel.h"
+#include "backend-aarch64/jni_calls.h"
 #include "backend-aarch64/regalloc.h"
+#include "runtime/td_jni_cache.h"
 
 namespace tiedirect {
 
@@ -51,6 +53,23 @@ bool is_call_op(IrOp op) {
   return op == IrOp::Call || op == IrOp::CallVirtual ||
          op == IrOp::CallBuiltin || op == IrOp::CallNative ||
          op == IrOp::CallBinding;
+}
+
+// JNI package escaping (§4.6): '.' and '/' become '_', '_' becomes
+// "_1". The carrier class/method names are ASCII, so they need no
+// escaping (Chinese method names never enter an export symbol).
+std::string jni_escape_package(const std::string& package) {
+  std::string out;
+  for (char c : package) {
+    if (c == '_') {
+      out += "_1";
+    } else if (c == '.' || c == '/') {
+      out += '_';
+    } else {
+      out += c;
+    }
+  }
+  return out;
 }
 
 }  // namespace
@@ -288,19 +307,67 @@ ObjectFile AArch64Backend::emit_object() {
                 handler->range);
     return out;
   }
+  // The class init function (__td_init: event registrations +
+  // @组件配置), if the owner class has one. The wrapper calls it
+  // after allocating the instance so events are registered before
+  // the 创建完毕 handler runs (stage 1 never called it: the wrapper
+  // allocated the instance directly, so no event was ever
+  // registered for the main window).
+  const IrFunction* init_fn = nullptr;
+  if (owner != nullptr) {
+    const std::string init_name = owner->qualified_name + ".__td_init";
+    for (const IrFunction& fn : ir_.functions) {
+      if (fn.qualified_name == init_name) {
+        init_fn = &fn;
+        break;
+      }
+    }
+  }
   EmittedFunction wrapper;
   wrapper.name = "ANativeActivity_onCreate";
   wrapper.symbol = "ANativeActivity_onCreate";
   wrapper.section_name = ".text.ANativeActivity_onCreate";
   wrapper.is_external = true;
   wrapper.has_frame = true;
-  wrapper.frame_size = 0;
+  // Stage 2: 16 bytes of spill below the frame for the instance
+  // pointer (kept across the __td_init / td_set_activity_handle
+  // calls), exactly the isel prologue shape (sub sp right after mov
+  // fp), so the .eh_frame CFA program stays exact.
+  wrapper.frame_size = handler->signature.has_this ? 16 : 0;
   wrapper.range = handler->range;
   {
     CodeBuffer& buf = wrapper.code;
     buf.set_next_label(0);
     buf.push_fp_lr();
     buf.mov_reg(kFramePointerReg, kStackPointerReg, true);
+    if (handler->signature.has_this) {
+      buf.sub_imm(kStackPointerReg, kStackPointerReg, 16, true);
+    }
+    // Stage 2 input-pump wiring (§5.2 step 1): activity->callbacks->
+    // onInputQueueCreated/Destroyed = td_on_input_queue_created/
+    // destroyed. ANativeActivityCallbacks layout (NDK
+    // native_activity.h): callbacks at activity+0,
+    // onInputQueueCreated at +88, onInputQueueDestroyed at +96. The
+    // addresses come from the .data.rel.ro.tdinputcbs pointer table
+    // (ABS64 relocs: PIC code cannot take a function address with
+    // adrp+add, there is no GOT load in the encoder). Guarded: the
+    // qemu harness calls the wrapper with activity == 0, and a null
+    // callbacks table must not fault.
+    {
+      const uint32_t skip_wiring = buf.alloc_label();
+      buf.cbz_label(0, skip_wiring, true);  // cbz x0, skip
+      buf.adrp_add(9, ".data.rel.ro.tdinputcbs", 0);
+      buf.ldr_imm(10, 9, 0, ir_type(IrTypeKind::Ptr));
+      buf.ldr_imm(11, 9, 8, ir_type(IrTypeKind::Ptr));
+      buf.ldr_imm(12, 0, 0, ir_type(IrTypeKind::Ptr));
+      buf.cbz_label(12, skip_wiring, true);  // cbz x12, skip
+      buf.str_imm(10, 12, 88, ir_type(IrTypeKind::Ptr));
+      buf.str_imm(11, 12, 96, ir_type(IrTypeKind::Ptr));
+      buf.bind_label(skip_wiring);
+    }
+    // td_input_init(activity): remember the activity for
+    // ANativeActivity_finish (x0 still holds activity).
+    buf.bl_symbol("td_input_init");
     if (handler->signature.has_this) {
       const ClassLayout* owner_layout = nullptr;
       auto it = layouts.find(owner->qualified_name);
@@ -319,6 +386,17 @@ ObjectFile AArch64Backend::emit_object() {
                                          ".vtable";
       buf.adrp_add(kScratchReg0, vtable_section, 0);
       buf.str_imm(kScratchReg0, 0, 0, ir_type(IrTypeKind::Ptr));
+      // Stage 2: run the class init (event registrations) and publish
+      // the instance handle before the 创建完毕 handler. x0 holds the
+      // instance; spill it across the calls (both clobber x0).
+      buf.str_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));
+      if (init_fn != nullptr) {
+        buf.bl_symbol(mangle_name(init_fn->qualified_name));
+        buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));
+      }
+      buf.bl_symbol("td_set_activity_handle");
+      buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));
+      buf.add_imm(kStackPointerReg, kStackPointerReg, 16, true);
     }
     buf.bl_symbol(mangle_name(handler->qualified_name));
     buf.pop_fp_lr();
@@ -330,6 +408,46 @@ ObjectFile AArch64Backend::emit_object() {
   }
   defined_symbols.insert(wrapper.symbol);
   emitted.push_back(std::move(wrapper));
+
+  // ---------------------------------------------------------- Java_* forwarders
+  // Stage 2 (§2.3): the DEX carrier classes' native methods, as
+  // one-instruction branches to the td_on_* runtime helpers (the
+  // JNI arguments already arrive in x0..x5, exactly the helpers'
+  // AAPCS64 argument order, so a tail branch is the whole body; all
+  // conversion lives in td_runtime.c). Only when the app package is
+  // known — without it no JNI name can be formed. The driver passes
+  // ManifestDecl.package_name (see stage2/w3-w4-NOTES.md).
+  if (!app_package_.empty()) {
+    const std::string jni_pkg = jni_escape_package(app_package_);
+    struct Forwarder {
+      const char* carrier;
+      const char* method;
+      const char* helper;
+    };
+    const Forwarder kForwarders[] = {
+        {"TieDirectActivity", "nativeOnPermissionResult",
+         "td_on_permission_result"},
+        {"TieDirectActivity", "nativeOnActivityResult",
+         "td_on_activity_result"},
+        {"TieDirectReceiver", "nativeOnBroadcast", "td_on_broadcast"},
+    };
+    for (const Forwarder& fwd : kForwarders) {
+      const std::string symbol = "Java_" + jni_pkg + "_" + fwd.carrier +
+                                 "_" + fwd.method;
+      EmittedFunction stub;
+      stub.name = symbol;
+      stub.symbol = symbol;
+      stub.section_name = ".text." + symbol;
+      stub.is_external = true;
+      stub.has_frame = false;
+      stub.frame_size = 0;
+      stub.range = handler->range;
+      stub.code.b_symbol(fwd.helper);
+      stub.code_size = static_cast<uint32_t>(stub.code.size_bytes());
+      defined_symbols.insert(stub.symbol);
+      emitted.push_back(std::move(stub));
+    }
+  }
 
   // ---------------------------------------------------------- ELF assembly
   std::vector<ElfSection> sections;
@@ -354,6 +472,26 @@ ObjectFile AArch64Backend::emit_object() {
         undefined_symbols.insert(reloc.symbol);
       }
     }
+  }
+
+  // Input-pump callback pointer table (stage-2 §5.2): the wrapper
+  // loads td_on_input_queue_created/destroyed from here (ABS64
+  // relocs, resolved at dynamic link time). The two runtime symbols
+  // are undefined here and resolved against td_runtime.o at link.
+  {
+    ElfSection cbs;
+    cbs.name = ".data.rel.ro.tdinputcbs";
+    cbs.type = kShtProgbits;
+    cbs.flags = kShfAlloc | kShfWrite;
+    cbs.align = 8;
+    cbs.data.resize(16, 0);
+    cbs.relocs.push_back(
+        Reloc{0, kRelocAbs64, "td_on_input_queue_created", "", 0});
+    cbs.relocs.push_back(
+        Reloc{8, kRelocAbs64, "td_on_input_queue_destroyed", "", 0});
+    sections.push_back(std::move(cbs));
+    undefined_symbols.insert("td_on_input_queue_created");
+    undefined_symbols.insert("td_on_input_queue_destroyed");
   }
 
   if (!rodata_str.empty()) {
@@ -470,6 +608,39 @@ ObjectFile AArch64Backend::emit_object() {
     defined_symbols.insert(mangle_name(emit.qualified_name));
   }
 
+  // JNI cache slots (D-BE-12, §1.2.3): one .bss pair (class slot +
+  // method slot, 8 bytes each, zero-initialised) per fixed framework
+  // item (ids 0..TD_JNI_CACHE_COUNT-1, filled eagerly by
+  // td_jni_init_cache at JNI_OnLoad) plus one pair per IR CallBinding
+  // site id (filled lazily by the JNI call sequence when CallBinding
+  // lowering lands). The runtime references these symbols extern.
+  {
+    std::vector<uint32_t> cache_slot_ids;
+    for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
+      cache_slot_ids.push_back(static_cast<uint32_t>(n));
+    }
+    for (uint32_t id : collect_jni_cache_site_ids(ir_)) {
+      cache_slot_ids.push_back(id);
+    }
+    for (uint32_t id : cache_slot_ids) {
+      const std::string pair[2] = {jni_class_slot_symbol(id),
+                                   jni_method_slot_symbol(id)};
+      for (const std::string& slot : pair) {
+        ElfSection bss;
+        bss.name = ".bss." + slot;
+        bss.type = kShtNobits;
+        bss.flags = kShfAlloc | kShfWrite;
+        bss.align = 8;
+        bss.is_nobits = true;
+        bss.nobits_size = 8;
+        sections.push_back(std::move(bss));
+        symbols.push_back(ElfSymbol{slot, kStbGlobal, kSttObject,
+                                    ".bss." + slot, 0, 8});
+        defined_symbols.insert(slot);
+      }
+    }
+  }
+
   // DWARF.
   DwarfInput dwarf_input;
   dwarf_input.module_name = ir_.module_name;
@@ -550,6 +721,11 @@ ObjectFile AArch64Backend::emit_object() {
   out.exported_symbols.push_back("ANativeActivity_onCreate");
   for (const IrFunction& fn : ir_.functions) {
     out.exported_symbols.push_back(mangle_name(fn.qualified_name));
+  }
+  for (const EmittedFunction& ef : emitted) {
+    if (ef.symbol.compare(0, 5, "Java_") == 0) {
+      out.exported_symbols.push_back(ef.symbol);
+    }
   }
   return out;
 }

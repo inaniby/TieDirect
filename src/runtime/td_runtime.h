@@ -90,12 +90,25 @@ TdString* td_string_concat(const TdString* a, const TdString* b);
 // size/length or allocation failure.
 TdArray* td_array_new(int64_t elem_size, int64_t len);
 
-// Event registration / firing (§4.7, §3.8 #2). Stage-1 stubs: they
-// accept the call and return 0; real dispatch lands with the event
-// model in stage 2.
+// Event registration / firing (§4.7, §3.8 #2). Stage-2 real dispatch
+// (S2-N26/S2-N27): a fixed 256-entry registry keyed by
+// (handle, class_name, event_no) -> fn_ptr. td_event_register upserts
+// by the full key (re-registering the same key replaces the handler);
+// td_event_fire looks up by (handle, event_no) and calls the most
+// recently registered match, unpacking the TdArray* args pack into the
+// handler's (handle, arg0, arg1, ...) registers (at most 7 event args;
+// handlers take integer/pointer/text/bool params — float params arrive
+// as raw bits in integer registers, see td_runtime.c).
+// Firing an event with no registration logs a warning and returns 0.
 void td_event_register(void* handle, const TdString* class_name,
                        int32_t event_no, void* fn_ptr);
 int64_t td_event_fire(void* handle, int32_t event_no, void* args);
+
+// Event args pack builder (for Java->native forwarders): build a
+// TdString object from UTF-8 bytes (copied; len < 0 means NUL
+// terminated). Returns NULL on allocation failure (panics like the
+// other string constructors).
+TdString* td_string_from_cstr(const char* s, int64_t len);
 
 // Panic traps (never return). The backend passes the call site's
 // (file_id, line) as hidden arguments (design C-N42); the runtime logs
@@ -110,6 +123,104 @@ void td_panic_alloc(int32_t file_id, int32_t line);
 // a Java exception clears it and stores a generic code here; 0 = none).
 int32_t td_last_jni_error(void);
 void td_set_last_jni_error(int32_t code);
+
+// JNI entry (stage-2, D-BE-12): saves the JavaVM*, fills the JNI
+// cache slots (td_jni_init_cache), returns JNI_VERSION_1_6
+// (0x00010006). On Android the real <jni.h> signature is used;
+// on the host the ABI-equivalent void* form keeps the runtime
+// compilable without an Android sysroot.
+#ifdef __ANDROID__
+#include <jni.h>
+jint JNI_OnLoad(JavaVM* vm, void* reserved);
+#else
+int32_t JNI_OnLoad(void* vm, void* reserved);
+#endif
+
+// JNIEnv* for the current thread (NULL when no VM was saved or the
+// thread cannot be attached). The pointer is cached thread-locally
+// (a global JNIEnv* would be wrong under multiple threads).
+void* td_jni_env(void);
+
+// Fill the backend-emitted .bss JNI cache slots
+// (__td_jni_class_<n> / __td_jni_method_<n>, n < TD_JNI_CACHE_COUNT):
+// FindClass -> NewGlobalRef for the class slot, GetMethodID for the
+// method slot. A failed lookup panics (fail-closed: a missing binding
+// must explode at startup, not at the call site). No-op when no
+// JNIEnv* is available (e.g. host runs without a JVM: slots stay 0).
+void td_jni_init_cache(void);
+
+// Read one filled cache slot (NULL when the slot is empty / out of
+// range). The W5/W6 permission/broadcast calls read their method IDs
+// through these instead of calling FindClass/GetMethodID per call.
+void* td_jni_cached_class(int32_t slot);
+void* td_jni_cached_method(int32_t slot);
+
+// Input pump (D-INT-26, stage-2 §5.2; Aster aui_on_input shape, design
+// only). The activity argument is ANativeActivity* (kept as void*
+// here so this header needs no Android types on the host).
+//   td_input_init: remember the activity (for ANativeActivity_finish)
+//     and install td_on_input_queue_created/destroyed as the activity's
+//     input-queue callbacks. NULL activity is a no-op.
+//   td_on_input_queue_created/destroyed: looper attach/detach.
+//   td_on_input: ALooper callback (fd, events, data); BACK key down
+//     finishes the activity once (g_td_finished guard); everything
+//     else is finished unconsumed. Returns 1.
+//   td_set_activity_handle / td_activity_handle: the main window
+//     instance handle; the setter also best-effort writes the carrier
+//     Activity's mNativeHandle field via JNI (skipped when no JNIEnv*
+//     or no activity is known — the global handle is the fallback,
+//     stage-2 §2.3).
+void td_input_init(void* activity);
+void td_on_input_queue_created(void* activity, void* queue);
+void td_on_input_queue_destroyed(void* activity, void* queue);
+int32_t td_on_input(int32_t fd, int32_t events, void* data);
+void td_set_activity_handle(void* handle);
+void* td_activity_handle(void);
+
+// Java->native forwarders (stage-2 §2.3). The backend emits the
+// Java_* symbols as one-instruction branches to these helpers; all
+// conversion lives here. The first argument is JNIEnv* (void*), the
+// second the carrier jclass, then the native method's arguments.
+//   td_on_permission_result(env, clazz, handle, request_code,
+//     permissions /* String[] */, grant_results /* int[] */)
+//   td_on_activity_result(env, clazz, handle, request_code,
+//     result_code, data /* Intent, may be NULL */)
+//   td_on_broadcast(env, clazz, handle, action /* String */)
+// Each looks its request/receiver up in the tables below; an unknown
+// request code (or no receiver) is logged and dropped, never a crash.
+void td_on_permission_result(void* env, void* clazz, int64_t handle,
+                             int32_t request_code, void* permissions,
+                             void* grant_results);
+void td_on_activity_result(void* env, void* clazz, int64_t handle,
+                           int32_t request_code, int32_t result_code,
+                           void* data);
+void td_on_broadcast(void* env, void* clazz, int64_t handle,
+                     void* action);
+
+// Pending-callback tables (stage-2 §3.2/§3.5). Kinds share one 16-slot
+// FIFO; a full table makes the registering call fail (the W5/W6
+// builtins report that, td_request_permission returns false).
+// Event numbers are supplied by the compiler at request time (the
+// runtime cannot derive them: event numbers are per-class declaration
+// order, known only to sema — see stage2/w3-w4-NOTES.md).
+#define TD_REQUEST_PERMISSION 0
+#define TD_REQUEST_ACTIVITY_RESULT 1
+#define TD_REQUEST_MAX 16
+// Register (or update, when code+kind already exist) a pending
+// callback. Returns 1 on success, 0 when the table is full.
+int td_request_register(int32_t kind, int32_t code, void* handle,
+                        int32_t event_no);
+// Look a pending callback up by (kind, code). Returns 1 and fills the
+// outputs on a hit, 0 on a miss.
+int td_request_lookup(int32_t kind, int32_t code, void** handle_out,
+                      int32_t* event_no_out);
+// Drop a pending callback (after its result arrived).
+void td_request_remove(int32_t kind, int32_t code);
+// The (single, S2-N20) broadcast receiver: register / look up the
+// (handle, event_no) that #获得广播 fires to. Returns 1 on success.
+int td_receiver_register(void* handle, int32_t event_no,
+                         const char* action);
+int td_receiver_lookup(void** handle_out, int32_t* event_no_out);
 
 #ifdef __cplusplus
 }

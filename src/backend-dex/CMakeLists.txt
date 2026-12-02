@@ -1,8 +1,13 @@
-# Direct DEX backend (STAGE1-DESIGN.md §1.2.8). Stage 1 is only the
-# stub (dex_stub.cpp): emit_dex() reports TD-N-401. The real emitter
-# lands in stage 2.
+# Direct DEX backend (STAGE1-DESIGN.md §1.2.8; stage 2 real implementation,
+# STAGE2-DESIGN.md §1.2.1): driver + emitter + independent verifier +
+# debug_info + carrier templates. The stage-1 stub (dex_stub.cpp,
+# TD-N-401) is replaced by dex_backend.cpp.
 add_library(tiedirect_backend_dex STATIC
-  dex_stub.cpp
+  dex_backend.cpp
+  dex_emit.cpp
+  dex_verify.cpp
+  dex_debug.cpp
+  carrier_templates.cpp
 )
 
 target_include_directories(tiedirect_backend_dex PUBLIC

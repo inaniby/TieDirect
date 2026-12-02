@@ -77,6 +77,10 @@ struct ManifestDecl {
   // output name explicitly).
   std::string so_name;
 
+  // Stage 2: true when a classes.dex is emitted (driver sets it from
+  // DexFile emptiness before manifest generation); false = no DEX.
+  bool has_code = false;
+
   bool has_permission(const std::string& name) const {
     for (const auto& p : permissions)
       if (p == name) return true;

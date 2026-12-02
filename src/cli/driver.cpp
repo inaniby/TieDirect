@@ -27,6 +27,8 @@
 
 #if defined(TIECC_HAVE_PIPELINE)
 #include "../backend-aarch64/aarch64_backend.h"
+#include "../backend-dex/dex_backend.h"  // stage 2: carrier DEX emission
+#include "../backend-dex/dex_debug.h"   // stage 2: line-map file
 #include "../binding/binding_table.h"
 #include "../binding/dt_validator.h"
 #include "../hir/hir_builder.h"
@@ -289,6 +291,11 @@ int Compilation::runPipeline(bool apk) {
   if (ir_module == nullptr || diags_.has_errors()) return 1;
   if (!verify_ir(*ir_module, diags_)) return 1;  // 不过即不交付后端
   AArch64Backend backend(*ir_module, &bindings, diags_);
+  // Stage 2 (W3): Java_* forwarder symbols need the APK package.
+  // Single source is the project config cfg.package — the same value
+  // assigned to manifest_decl.package_name below (IrModule.module_name
+  // is the first file's package and may fork from it; never use it).
+  backend.set_app_package(cfg.package);
   ObjectFile obj = backend.emit_object();
   if (diags_.has_errors()) return 1;
   std::vector<std::vector<uint8_t>> objects;
@@ -305,6 +312,12 @@ int Compilation::runPipeline(bool apk) {
   link_opts.strip = bo.strip == TriState::On;
   link_opts.gc_sections = bo.gc_sections == TriState::On;
   link_opts.gc_keep = bo.gc_keep;
+  // Stage 2 (W3): keep the Java_* forwarder sections under
+  // --gc-sections, or the APK link drops them (no Java caller keeps
+  // them alive from the linker's point of view).
+  for (const std::string& sym : obj.exported_symbols) {
+    if (sym.rfind("Java_", 0) == 0) link_opts.gc_keep.push_back(sym);
+  }
   link_opts.abi = bo.abi;
   // D-INT-24：minSdk 决定 NDK clang wrapper 的 API 级别。
   link_opts.min_sdk = manifest_decl.min_sdk;
@@ -335,6 +348,38 @@ int Compilation::runPipeline(bool apk) {
     return 0;
   }
 
+  // ---- DEX（第 2 段 W1/W2）：载体类 → classes.dex；无载体类时为空，
+  // 不产 DEX、不改 hasCode。包名唯一来源是工程配置 cfg.package。
+  DexBackend dex_backend(*ir_module, &bindings, diags_);
+  dex_backend.set_package(cfg.package);
+  DexFile dex = dex_backend.emit_dex();
+  if (diags_.has_errors()) return 1;
+  if (bo.verbose) {
+    if (dex.bytes.empty()) {
+      std::cout << "dex: none" << std::endl;
+    } else {
+      std::cout << "dex: methods=" << dex.method_ref_count << "/65536 fields="
+                << dex.field_ref_count << "/65536" << std::endl;
+    }
+  }
+  if (!dex.bytes.empty()) {
+    // 行号映射写 <工程>/.tie/line-map.txt，不进 APK（设计 §2.7）。
+    std::string tie_dir = bo.project_dir;
+    if (!tie_dir.empty() && tie_dir.back() != '/') tie_dir += '/';
+    tie_dir += ".tie";
+    std::error_code ec;
+    std::filesystem::create_directories(tie_dir, ec);
+    std::string line_map_path = tie_dir + "/line-map.txt";
+    if (!write_line_map(line_map_path,
+                        carrier_line_map(*ir_module, dex_backend.carriers()),
+                        diags_)) {
+      return 1;
+    }
+    if (bo.verbose) {
+      std::cout << "dex: line map " << line_map_path << std::endl;
+    }
+  }
+
   // ---- Manifest（能力进声明表第 2 层；MFT-1 已核实：ManifestDecl 含
   // capabilities 字段，D 草稿为准。包名/label/.so 名/版本由 driver 按
   // 工程配置填——manifest_decl.h 注明 so_name 须由 driver 显式设置） ----
@@ -342,6 +387,7 @@ int Compilation::runPipeline(bool apk) {
   manifest_decl.target_sdk = cfg.target_sdk;
   manifest_decl.capabilities = bo.capabilities;
   manifest_decl.package_name = cfg.package;
+  manifest_decl.has_code = !dex.bytes.empty();  // C9: 与 DEX 存在性一致
   manifest_decl.label = cfg.label;
   manifest_decl.so_name = out_name;
   manifest_decl.version_name = cfg.version_name;
@@ -370,6 +416,7 @@ int Compilation::runPipeline(bool apk) {
   packaging.set_signing_config(signing);
   packaging.set_abi(bo.abi);
   packaging.set_page_size(static_cast<size_t>(bo.page_size));
+  packaging.set_dex_bytes(dex.bytes);  // 空 = 不写 classes.dex
   ApkFile apk_file = packaging.build_apk();
   if (diags_.has_errors()) return 1;
   summary_.package_seconds = secondsSince(package_start);

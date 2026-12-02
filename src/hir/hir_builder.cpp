@@ -716,10 +716,10 @@ std::unique_ptr<HirStmt> HirBuilder::lower_stmt(const AstStmt* s,
     if (lowered == nullptr) failed_ = true;
     return lowered;
   }
-  // EventBlockDecl inside a method body: Sema checks it, but HIR has no
-  // class-level slot to hang the handler on (the handler belongs to the
-  // class, not the method); class-member event blocks are the supported
-  // form. Dropped here, matching the A2 provisional behaviour.
+  // EventBlockDecl inside a method body never reaches HIR: sema
+  // reports TD-F-312 (stage-2 §4 item 2, S2-N25). The old silent-drop
+  // branch is deleted; an EventBlockDecl here is a lowering failure.
+  failed_ = true;
   return nullptr;
 }
 
