@@ -984,6 +984,79 @@
   不变。构建 0 警告。
 - 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
 
+## D-INT-36（真机第三次重验又失败：debug_info 段在 map 里登记错了类型码，已修）
+
+- 编号：D-INT-36（提交前已核对，D-INT-32/33/34/35 均被占用，36 空闲）。
+- 现象（用户 2026-12-02 13:38 logcat）：第三次重验仍启动闪退，
+  `ClassNotFoundException: Didn't find class
+  "com.example.permissiondemo.TieDirectActivity"`；Suppressed 又变了：
+  `Failure to verify dex file '.../base.apk': Bad index for field
+  annotation: e060001 >= 2`。对齐报错与字符串报错都已消失；这是第三
+  个独立的 DEX 发射问题。
+- 根因（逐字节核对 1,524 字节旧 DEX）：map_list 里有一条
+  `TYPE_ANNOTATIONS_DIRECTORY (0x2006) size=5 off=1324`，但 1324 处
+  的字节是 **debug_info 项**，不是 annotations_directory：
+  code_item 的 debug_info_off 指向 1324、1332……共 5 项，每项 8 字
+  节，1324..1364。两个 class_def 的 annotations_off 都是 0——这个
+  DEX 里根本没有 annotations_directory，发射器把 debug_info 段在
+  map 里登记错了类型码（应为 0x2003 TYPE_DEBUG_INFO_ITEM，写成了
+  0x2006）。ART 信 map，把 debug_info 字节按 annotations_directory
+  解析：第一个 field_idx 读出来就是字节 `01 00 06 0e` 的小端 u32 =
+  0x0e060001，打印成 e060001，field_ids 只有 2 个 → 报错。与报错逐
+  字节吻合。另注：class_data 里的 method_idx/field_idx 是差量编码
+  （首项绝对值、后续是增量），核对时不要按绝对值读；code_item 之
+  间有 4 字节对齐填充，不是紧密排列。
+- 修复（发射器 `src/backend-dex/dex_emit.cpp`）：`kMapDebugInfo` 由
+  0x2006 改为 0x2003，新增 `kMapAnnotationsDirectory = 0x2006`；
+  class_def.annotations_off 向量化（第 2 段恒为 0），map 里只在某
+  class_def.annotations_off 非 0 时才登记 0x2006 条目（第 2 段恒不
+  登记）；核对 map 其余 12 条的类型码与段内容逐一相符（header、六
+  张 id 表、type_list、class_data、code、string_data、map_list 全对，
+  只有 debug_info 这一条错）。
+- 校验器（`src/backend-dex/dex_verify.cpp`，与发射器零共用）：新增
+  校验项 111（map 里的 debug_info 条目必须被某个
+  code_item.debug_info_off 引用）、112（map 里的
+  annotations_directory 条目必须被某个 class_def.annotations_off
+  引用）、113（class_def 写了 annotations_off 但 map 里无 0x2006
+  条目）、114（解析 annotations_directory 项，field_idx/method_idx
+  对照 field_ids/method_ids 数量断言合法，报错文案与 ART 一致，如
+  `Bad index for field annotation: e060001 >= 2`）。顺带订正同一张
+  错表里的另一处：G14 对齐判断把 annotations_directory 写成 0x2007
+  （不存在的码）改为 0x2006，debug_info 注释由 0x2006 改为 0x2003。
+- 回归测试：
+  - `tests/dex/test_dex_emit.cpp` 新增 `test_map_debug_info_type_code`：
+    双载体 DEX 断言 map 含 0x2003、无 0x2006，13 条类型码不多不少，
+    0x2003 条目偏移等于首个 debug_info_off，独立校验通过。
+  - `tests/dex/test_dex_verify.cpp` 新增 `test_map_debug_info_type_code`
+    与 `test_annotations_directory_indices`：正向好 DEX 通过；负向
+    把 0x2003 条目类型码改回 0x2006，须由 112 抓住；手工拼一个带真
+    实 annotations_directory 的 DEX（map 末尾追加 0x2006 条目、文件
+    尾追加目录字节、class_def[0].annotations_off 指向它、
+    file_size/data_size 修正、重算 checksum/signature）——合法
+    field_idx/method_idx 通过，field_idx 与 method_idx 越界各一例
+    须由 114 抓住，文案与 ART 一致。
+  - 有效性验证：临时把发射器常量改回 0x2006 重跑，新测试全红
+    （D-INT-36 断言 + 校验项 112 连既有断言也红），恢复后全绿。
+- 新演示 APK：`stage2/permission-demo.apk`，**45,828 字节**，SHA-256
+  `109313522e7dc1f12b5f7026ec841ac6a63ae9ad4b42f13e5c58b707dbc6a765`
+  （旧包同为 45,828 字节 `baf3c915…` 作废——体积不变是因 map 条目数
+  不变，只是类型码 0x2006→0x2003）；两次独立构建逐字节一致（构建
+  约 1.9 秒）；新 classes.dex 1,524 字节，map 13 条：debug_info 登
+  记为 0x2003（1324 处），无 0x2006 条目，全部 %4==0。
+- 三重验证（主机侧，最终二进制重验，全过）：
+  1. `tiecc verify-apk --verbose`：**PASS**，9 项全 ok。
+  2. Google `apksigner verify --verbose --min-sdk-version 26`：
+     **Verifies**，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）。
+  3. `aapt2 dump xmltree`：package、minSdk=26、targetSdk=35、
+     CAMERA、hasCode=true、主 Activity、exported=true、
+     configChanges=4000、launchMode=1、screenOrientation=-1，全部正确。
+- 全量复验：**TOTAL: 2044 passed, 0 failed, 0 skipped**（基线 1981
+  + dex 新增 63；native 566、binding 83、cli 73、dex 727、hir 10、
+  ir 35、lexer 7、manifest 109、packaging 136、parser 8、permission 4、
+  runtime 255、sema 30、e2e 1）。问候 APK 42,529 字节 `24caadd4…`
+  不变。构建 0 警告。
+- 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
@@ -1025,4 +1098,7 @@
   V1–V7 待用户用新包重验（W12）。
 - D-INT-35 已修（见上节；新演示 APK 45,828 字节
   `baf3c915…`，旧包 `c6f905e2…` 作废；全量复验 1981/1981）。真机
+  V1–V7 待用户用新包重验（W12）。
+- D-INT-36 已修（见上节；新演示 APK 45,828 字节
+  `10931352…`，旧包 `baf3c915…` 作废；全量复验 2044/2044）。真机
   V1–V7 待用户用新包重验（W12）。

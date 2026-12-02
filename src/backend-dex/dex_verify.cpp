@@ -452,12 +452,14 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     uint32_t class_data_off = 0;
   };
   std::vector<ClassInfo> classes;
+  std::vector<uint32_t> annotations_offs;  // D-INT-36：供 map 交叉核对。
   for (uint32_t i = 0; i < class_defs_size; ++i) {
     size_t base = class_defs_off + i * 32;
     uint32_t class_idx = rd32(b, base);
     uint32_t super_idx = rd32(b, base + 8);
     uint32_t interfaces_off = rd32(b, base + 12);
     uint32_t source_idx = rd32(b, base + 16);
+    uint32_t annotations_off = rd32(b, base + 20);
     uint32_t class_data_off = rd32(b, base + 24);
     if (class_idx >= type_ids_size) return fail(44, "class_idx 越界");
     if (!seen_class_idx.insert(class_idx).second) {
@@ -480,6 +482,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       return fail(49, "class_data_off 非法");
     }
     classes.push_back({class_idx, class_data_off});
+    annotations_offs.push_back(annotations_off);
     if (i > 0 && classes[i - 1].class_idx > class_idx) {
       return fail(50, "class_defs 未按 class_idx 排序");
     }
@@ -697,6 +700,12 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     if (!ended) return fail(85, "debug_info 缺少 DBG_END_SEQUENCE");
   }
   // -- map_list：按偏移排序、类型唯一、含自身条目、首项为 header --
+  // D-INT-36 交叉核对用：map 里登记的 debug_info / 注解目录条目
+  // （声明在块外，供块后的交叉核对用）。
+  bool has_debug_info_entry = false;
+  uint32_t debug_info_entry_off = 0;
+  bool has_ann_dir_entry = false;
+  uint32_t ann_dir_entry_off = 0;
   {
     if (map_off + 4 > b.size()) return fail(86, "map_list 截断");
     uint32_t count = rd32(b, map_off);
@@ -720,11 +729,13 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       if (off < prev_off) return fail(90, "map_list 未按偏移排序");
       // G14 九类才须 4 字节对齐：string/type/proto/field/method/
       // class_def（0x0001–0x0006）、type_list（0x1001）、code（0x2001）、
-      // annotations_directory（0x2007）。string_data（0x2002）、
-      // class_data（0x2000）、debug_info（0x2006）不在内（W0 实测）。
+      // annotations_directory（0x2006）。string_data（0x2002）、
+      // class_data（0x2000）、debug_info（0x2003）不在内（W0 实测）。
+      // 注意：0x2007 不存在；0x2006 是注解目录不是 debug_info——
+      // 发射器与校验器曾各持一份错表（D-INT-36），此处已按规范订正。
       bool needs_align =
           (type >= 0x0001 && type <= 0x0006) || type == 0x1001 ||
-          type == 0x2001 || type == 0x2007;
+          type == 0x2001 || type == 0x2006;
       if (needs_align && off % 4 != 0) {
         return fail(110, "map_list 条目偏移未 4 字节对齐");
       }
@@ -736,6 +747,14 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       if (type == 0x0000) {
         has_header = true;
         if (off != 0 || size != 1) return fail(93, "HEADER 条目错误");
+      }
+      if (type == 0x2003) {
+        has_debug_info_entry = true;
+        debug_info_entry_off = off;
+      }
+      if (type == 0x2006) {
+        has_ann_dir_entry = true;
+        ann_dir_entry_off = off;
       }
       // 定长节跨度：与下一节起点比较，不重叠即可（允许对齐填充）。
       // TYPE_LIST 是变长节（4 + 2n 字节），不按定长算。
@@ -756,6 +775,89 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     }
     if (!has_map_list) return fail(96, "map_list 缺少自身条目");
     if (!has_header) return fail(97, "map_list 缺少 HEADER 条目");
+  }
+  // -- D-INT-36：map 条目与引用方的交叉一致性（ART 就是这么查的） --
+  // debug_info 条目（0x2003）必须被某个 code_item.debug_info_off 引用；
+  // 注解目录条目（0x2006）必须被某个 class_def.annotations_off 引用；
+  // 反之 class_def 写了 annotations_off，map 里必须有 0x2006 条目。
+  // 0x2003 与 0x2006 绝不能互换：上一轮发射器把 debug_info 登记成
+  // 0x2006，ART 按注解目录解析 debug_info 字节，读出 field_idx
+  // 0x0e060001（field_ids 只有 2 个）而报 Bad index for field
+  // annotation，整包被拒。
+  {
+    std::set<uint32_t> debug_off_set(debug_offs.begin(), debug_offs.end());
+    if (has_debug_info_entry &&
+        debug_off_set.find(debug_info_entry_off) == debug_off_set.end()) {
+      return fail(111, "map 里的 debug_info 条目未被任何 "
+                       "code_item.debug_info_off 引用");
+    }
+    std::set<uint32_t> ann_off_set;
+    for (uint32_t a : annotations_offs) {
+      if (a != 0) ann_off_set.insert(a);
+    }
+    if (has_ann_dir_entry &&
+        ann_off_set.find(ann_dir_entry_off) == ann_off_set.end()) {
+      return fail(112, "map 里的 annotations_directory 条目未被任何 "
+                       "class_def.annotations_off 引用");
+    }
+    if (!ann_off_set.empty() && !has_ann_dir_entry) {
+      return fail(113, "class_def.annotations_off 非零但 map 里无 "
+                       "annotations_directory 条目");
+    }
+    // annotations_directory 项逐项解析：field_idx/method_idx 对照
+    // field_ids/method_ids 数量断言合法（ART 的同名检查）。
+    auto hex_u32 = [](uint32_t v) {
+      const char* digits = "0123456789abcdef";
+      std::string s;
+      if (v == 0) return std::string("0");
+      while (v > 0) {
+        s.push_back(digits[v & 0xF]);
+        v >>= 4;
+      }
+      std::reverse(s.begin(), s.end());
+      return s;
+    };
+    for (uint32_t dir_off : ann_off_set) {
+      size_t pos = dir_off;
+      auto need = [&](size_t n) { return pos + n <= b.size(); };
+      if (!need(16)) return fail(114, "annotations_directory 头截断");
+      uint32_t class_ann_off = rd32(b, pos);
+      uint32_t fields_size = rd32(b, pos + 4);
+      uint32_t methods_size = rd32(b, pos + 8);
+      uint32_t params_size = rd32(b, pos + 12);
+      (void)class_ann_off;
+      pos += 16;
+      for (uint32_t i = 0; i < fields_size; ++i) {
+        if (!need(8)) return fail(114, "annotations_directory 字段表截断");
+        uint32_t field_idx = rd32(b, pos);
+        if (field_idx >= field_ids_size) {
+          return fail(114, "Bad index for field annotation: " +
+                               hex_u32(field_idx) + " >= " +
+                               std::to_string(field_ids_size));
+        }
+        pos += 8;
+      }
+      for (uint32_t i = 0; i < methods_size; ++i) {
+        if (!need(8)) return fail(114, "annotations_directory 方法表截断");
+        uint32_t method_idx = rd32(b, pos);
+        if (method_idx >= method_ids_size) {
+          return fail(114, "Bad index for method annotation: " +
+                               hex_u32(method_idx) + " >= " +
+                               std::to_string(method_ids_size));
+        }
+        pos += 8;
+      }
+      for (uint32_t i = 0; i < params_size; ++i) {
+        if (!need(8)) return fail(114, "annotations_directory 参数表截断");
+        uint32_t method_idx = rd32(b, pos);
+        if (method_idx >= method_ids_size) {
+          return fail(114, "Bad index for parameter annotation: " +
+                               hex_u32(method_idx) + " >= " +
+                               std::to_string(method_ids_size));
+        }
+        pos += 8;
+      }
+    }
   }
   return true;
 }

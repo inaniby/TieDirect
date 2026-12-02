@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -416,6 +417,63 @@ static void test_string_data_tightly_packed() {
   CHECK(verify_dex_bytes(bytes, vdiags));
 }
 
+static void test_map_debug_info_type_code() {
+  // D-INT-36：debug_info 段在 map 里必须登记为 0x2003
+  // （TYPE_DEBUG_INFO_ITEM），绝不能登记成 0x2006
+  // （TYPE_ANNOTATIONS_DIRECTORY_ITEM）。上一轮发射器把 debug_info
+  // 登记成 0x2006，ART 按注解目录解析 debug_info 字节，读出
+  // field_idx 0x0e060001（field_ids 只有 2 个）而报
+  // "Bad index for field annotation: e060001 >= 2"，整包被拒。
+  // 本轮同时核对 map 其余 12 条的类型码与段内容逐一相符。
+  CarrierSet set = both_carriers();
+  Diagnostics diags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK_MSG(!diags.has_errors(), "双载体合成集发射失败");
+  if (diags.has_errors()) return;
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  uint32_t count = dextest::rd32(bytes, map_off);
+  std::set<uint16_t> types;
+  uint32_t debug_entry_off = 0;
+  bool has_debug = false;
+  for (uint32_t i = 0; i < count; ++i) {
+    size_t e = map_off + 4 + i * 12;
+    uint16_t type = dextest::rd16(bytes, e);
+    uint32_t off = dextest::rd32(bytes, e + 8);
+    CHECK_MSG(types.insert(type).second, "map 类型重复");
+    if (type == 0x2003) {
+      has_debug = true;
+      debug_entry_off = off;
+    }
+    CHECK_MSG(type != 0x2006,
+              "map 里不得出现 0x2006（本 DEX 无注解目录）");
+  }
+  CHECK_MSG(has_debug, "含 debug_info 的 DEX 须在 map 里登记 0x2003");
+  // 其余 12 条的类型码逐一核对：13 条不多不少。
+  static const uint16_t kExpected[] = {0x0000, 0x0001, 0x0002, 0x0003,
+                                       0x0004, 0x0005, 0x0006, 0x1000,
+                                       0x1001, 0x2000, 0x2001, 0x2002,
+                                       0x2003};
+  CHECK_MSG(count == sizeof(kExpected) / sizeof(kExpected[0]),
+            "map 条目数须为 13");
+  for (uint16_t t : kExpected) {
+    CHECK_MSG(types.count(t) == 1, "map 类型集与预期不符");
+  }
+  // 0x2003 条目的偏移须是首个 code_item 的 debug_info_off。
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  uint32_t first_debug = 0;
+  for (const auto& m : methods) {
+    if (m.debug_off != 0) {
+      first_debug = m.debug_off;
+      break;
+    }
+  }
+  CHECK(first_debug != 0);
+  CHECK_MSG(debug_entry_off == first_debug,
+            "0x2003 条目偏移须等于首个 debug_info_off");
+  Diagnostics vdiags;
+  CHECK(verify_dex_bytes(bytes, vdiags));
+}
+
 static void test_dex_backend_driver() {
   {
     // 需要载体类的工程：产出非空 DexFile，计数与发射器一致。
@@ -474,6 +532,7 @@ int main() {
   test_carrier_debug_info_present();
   test_section_alignment();
   test_string_data_tightly_packed();
+  test_map_debug_info_type_code();
   test_emit_errors();
   test_debug_info_encoder();
   test_dex_backend_driver();

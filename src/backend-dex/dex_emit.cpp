@@ -63,7 +63,11 @@ constexpr uint32_t kEndianTag = 0x12345678;
 constexpr uint32_t kNoIndex = 0xFFFFFFFF;
 constexpr uint32_t kMaxRefCount = 65536;
 
-// map_item 类型（DEX 规范）。
+// map_item 类型（DEX 规范，逐项核对过：0x2003 是 DEBUG_INFO_ITEM，
+// 0x2006 是 ANNOTATIONS_DIRECTORY_ITEM——第 2 段的 kMapDebugInfo 曾
+// 误写成 0x2006，把 debug_info 段登记成注解目录，真机报 Bad index
+// for field annotation（D-INT-36）。类型码表与 D-INT-30 的 opcode 表
+// 一样，不得与校验器共用，各持一份、各自对照规范拼写。
 constexpr uint16_t kMapHeader = 0x0000;
 constexpr uint16_t kMapStringId = 0x0001;
 constexpr uint16_t kMapTypeId = 0x0002;
@@ -76,7 +80,8 @@ constexpr uint16_t kMapTypeList = 0x1001;
 constexpr uint16_t kMapClassData = 0x2000;
 constexpr uint16_t kMapCode = 0x2001;
 constexpr uint16_t kMapStringData = 0x2002;
-constexpr uint16_t kMapDebugInfo = 0x2006;
+constexpr uint16_t kMapDebugInfo = 0x2003;
+constexpr uint16_t kMapAnnotationsDirectory = 0x2006;
 
 uint32_t align4(uint32_t v) { return (v + 3) & ~3u; }
 
@@ -548,6 +553,11 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
   std::vector<uint32_t> type_list_offs(type_lists.size(), 0);
   std::vector<uint32_t> class_data_offs(sorted.classes.size(), 0);
   std::vector<uint32_t> debug_info_offs(method_flat, 0);
+  // class_def.annotations_off：第 2 段发射器从不写注解（CarrierClass
+  // 无注解数据），各值恒为 0；map 里恒不登记 0x2006 条目（D-INT-36）。
+  // 向量化是为了让“某 class_def 有注解才登记”这个条件真实可算，
+  // 而不是写死在 map 组装处。
+  std::vector<uint32_t> class_annotations_offs(sorted.classes.size(), 0);
 
   auto build_class_data = [&](const std::vector<uint32_t>& offs) {
     std::vector<std::vector<uint8_t>> out;
@@ -707,6 +717,13 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
       if (d != 0) any_debug = true;
     }
     if (any_debug) ++map_count;
+    // annotations_directory：只有 class_def.annotations_off 非 0 时
+    // 才登记（D-INT-36）。第 2 段恒为 0，故恒不登记。
+    uint32_t annotations_count = 0;
+    for (uint32_t a : class_annotations_offs) {
+      if (a != 0) ++annotations_count;
+    }
+    if (annotations_count > 0) ++map_count;
     ++map_count;  // MAP_LIST 自身条目
     off += 4 + map_count * 12;
     file_size = off;
@@ -816,7 +833,7 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
                    ? 0
                    : type_list_offs[static_cast<size_t>(class_interfaces_list[i])]);
     put_u32_at(bytes, base + 16, kNoIndex);  // source_file_idx
-    put_u32_at(bytes, base + 20, 0);         // annotations_off
+    put_u32_at(bytes, base + 20, class_annotations_offs[i]);
     put_u32_at(bytes, base + 24, class_data_offs[i]);
     put_u32_at(bytes, base + 28, 0);  // static_values_off
   }
@@ -944,6 +961,20 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     }
     if (debug_count > 0) {
       entries.push_back({kMapDebugInfo, debug_count, first_debug});
+    }
+    // annotations_directory：只在有 class_def 写了 annotations_off
+    // 时登记（D-INT-36）；第 2 段恒无，恒不登记。
+    uint32_t annotations_count = 0;
+    uint32_t first_annotations = 0;
+    for (uint32_t a : class_annotations_offs) {
+      if (a != 0) {
+        if (annotations_count == 0) first_annotations = a;
+        ++annotations_count;
+      }
+    }
+    if (annotations_count > 0) {
+      entries.push_back(
+          {kMapAnnotationsDirectory, annotations_count, first_annotations});
     }
     entries.push_back({kMapList, 1, map_off});
     std::sort(entries.begin(), entries.end(),

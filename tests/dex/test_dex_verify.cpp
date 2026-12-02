@@ -316,6 +316,151 @@ static void test_string_data_contiguity() {
   }
 }
 
+static void test_map_debug_info_type_code() {
+  // D-INT-36：正向——好 DEX 的 debug_info 段在 map 里登记为 0x2003，
+  // 无 0x2006 条目，须通过；负向——把 0x2003 条目类型码改回 0x2006
+  // （上一轮发射器的错法），须由校验项 112（annotations_directory
+  // 条目未被 class_def.annotations_off 引用）抓住。
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bytes, diags), "好 DEX 须通过");
+    uint32_t map_off = dextest::rd32(bytes, 52);
+    uint32_t count = dextest::rd32(bytes, map_off);
+    bool has_2003 = false, has_2006 = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      uint16_t t = dextest::rd16(bytes, map_off + 4 + i * 12);
+      if (t == 0x2003) has_2003 = true;
+      if (t == 0x2006) has_2006 = true;
+    }
+    CHECK_MSG(has_2003, "好 DEX 的 map 里须有 0x2003 条目");
+    CHECK_MSG(!has_2006, "好 DEX 的 map 里须无 0x2006 条目");
+  }
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    uint32_t map_off = dextest::rd32(bytes, 52);
+    uint32_t count = dextest::rd32(bytes, map_off);
+    size_t entry = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      size_t e = map_off + 4 + i * 12;
+      if (dextest::rd16(bytes, e) == 0x2003) entry = e;
+    }
+    CHECK_MSG(entry != 0, "好 DEX 须有 0x2003 条目可改");
+    if (entry == 0) return;
+    std::vector<uint8_t> bad = bytes;
+    bad[entry] = 0x06;  // 0x2003 → 0x2006：D-INT-36 的错法
+    bad[entry + 1] = 0x20;
+    refix(bad);
+    Diagnostics diags;
+    CHECK_MSG(!verify_dex_bytes(bad, diags),
+              "0x2003 被改成 0x2006 须被抓住");
+    CHECK_MSG(diags.has_errors() &&
+                  diags.first_error().message.find("校验项 112") !=
+                      std::string::npos,
+              "须由校验项 112（annotations_directory 未被引用）抓住");
+  }
+}
+
+// 拼一个带真实 annotations_directory 的 DEX（发射器第 2 段不产生
+// 注解目录，只能手工拼）：在 map_list 末尾追加一条 0x2006 条目，
+// 在文件尾追加注解目录字节，class_def[0].annotations_off 指向它，
+// file_size/data_size 相应修正、重算 checksum/signature。
+static std::vector<uint8_t> craft_ann_dir_dex(uint32_t field_idx,
+                                              uint32_t method_idx) {
+  std::vector<uint8_t> bytes = good_carrier_dex();
+  uint32_t class_defs_off = dextest::rd32(bytes, 100);
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  uint32_t count = dextest::rd32(bytes, map_off);
+  // map_list 须在文件尾，否则无法原地追加条目。
+  CHECK(map_off + 4 + count * 12 == bytes.size());
+  if (map_off + 4 + count * 12 != bytes.size()) return {};
+  uint32_t old_size = static_cast<uint32_t>(bytes.size());
+  // 注解目录：头 16 字节 + 1 个字段项 + 1 个方法项。
+  std::vector<uint8_t> dir;
+  auto put32 = [&](uint32_t v) {
+    dir.push_back(static_cast<uint8_t>(v & 0xFF));
+    dir.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    dir.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    dir.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+  };
+  put32(0);           // class_annotations_off
+  put32(1);           // fields_size
+  put32(1);           // annotated_methods_size
+  put32(0);           // annotated_parameters_size
+  put32(field_idx);   // field_annotations[0].field_idx
+  put32(0);           // field_annotations[0].annotations_off
+  put32(method_idx);  // method_annotations[0].method_idx
+  put32(0);           // method_annotations[0].annotations_off
+  uint32_t dir_off = old_size + 12;  // 新 map 条目占 12 字节
+  bytes.resize(old_size + 12 + dir.size(), 0);
+  // 新 map 条目（排最后：偏移最大）。
+  size_t e = map_off + 4 + count * 12;
+  bytes[e] = 0x06;      // type 0x2006
+  bytes[e + 1] = 0x20;  // （小端 u16）
+  bytes[e + 2] = 0;     // unused
+  bytes[e + 3] = 0;
+  dextest::wr32(bytes, e + 4, 1);        // size
+  dextest::wr32(bytes, e + 8, dir_off);  // off
+  std::memcpy(bytes.data() + dir_off, dir.data(), dir.size());
+  dextest::wr32(bytes, map_off, count + 1);  // map 条目数
+  // class_def[0].annotations_off 指向注解目录。
+  dextest::wr32(bytes, class_defs_off + 20, dir_off);
+  dextest::wr32(bytes, 104,
+                dextest::rd32(bytes, 104) + 12 + dir.size());  // data_size
+  dextest::wr32(bytes, 32, old_size + 12 + dir.size());        // file_size
+  refix(bytes);
+  return bytes;
+}
+
+static void test_annotations_directory_indices() {
+  // D-INT-36：校验项 114——注解目录的 field_idx/method_idx 对照
+  // field_ids/method_ids 数量断言合法（ART 的同名检查，真机报错
+  // "Bad index for field annotation: e060001 >= 2" 就是它）。
+  std::vector<uint8_t> good = good_carrier_dex();
+  uint32_t field_ids_size = dextest::rd32(good, 80);
+  uint32_t method_ids_size = dextest::rd32(good, 88);
+  CHECK(field_ids_size >= 1 && method_ids_size >= 1);
+  {
+    // 正向：field_idx=0、method_idx=0 均合法，须通过。
+    std::vector<uint8_t> bytes = craft_ann_dir_dex(0, 0);
+    CHECK(!bytes.empty());
+    if (!bytes.empty()) {
+      Diagnostics diags;
+      CHECK_MSG(verify_dex_bytes(bytes, diags),
+                "合法注解目录的 DEX 须通过");
+    }
+  }
+  {
+    // 负向：field_idx 越界（== field_ids_size），须由 114 抓住，
+    // 报错文案与 ART 一致。
+    std::vector<uint8_t> bad = craft_ann_dir_dex(field_ids_size, 0);
+    CHECK(!bad.empty());
+    if (!bad.empty()) {
+      Diagnostics diags;
+      CHECK_MSG(!verify_dex_bytes(bad, diags), "field_idx 越界须被抓住");
+      CHECK_MSG(diags.has_errors() &&
+                    diags.first_error().message.find(
+                        "Bad index for field annotation") !=
+                        std::string::npos,
+                "须由校验项 114 报 Bad index for field annotation");
+    }
+  }
+  {
+    // 负向：method_idx 越界，同样须由 114 抓住。
+    std::vector<uint8_t> bad = craft_ann_dir_dex(0, method_ids_size);
+    CHECK(!bad.empty());
+    if (!bad.empty()) {
+      Diagnostics diags;
+      CHECK_MSG(!verify_dex_bytes(bad, diags), "method_idx 越界须被抓住");
+      CHECK_MSG(diags.has_errors() &&
+                    diags.first_error().message.find(
+                        "Bad index for method annotation") !=
+                        std::string::npos,
+                "须由校验项 114 报 Bad index for method annotation");
+    }
+  }
+}
+
 static void test_map_list_count_decremented() {
   std::vector<uint8_t> bytes = good_carrier_dex();
   uint32_t map_off = dextest::rd32(bytes, 52);
@@ -337,6 +482,8 @@ int main() {
   test_debug_info_corrupted();
   test_misaligned_sections();
   test_string_data_contiguity();
+  test_map_debug_info_type_code();
+  test_annotations_directory_indices();
   test_map_list_count_decremented();
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
