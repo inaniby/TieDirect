@@ -14,6 +14,7 @@ add_library(tiedirect_binding STATIC
   dt_parser.cpp
   dt_validator.cpp
   dependency.cpp
+  android_jar.cpp
 )
 
 target_include_directories(tiedirect_binding PUBLIC

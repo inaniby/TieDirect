@@ -2,8 +2,9 @@
 
 > 状态：设计已提交（`216206e`），**W0 已过**（用户 2026-12-02 09:47 真机
 > logcat：`W0: PASS hello() = TieDirect`）；W1–W4 已实现并集成，已提交
-> （`7c87bac`，全量 1269/1269）；W5/W6 已实现并集成，全量 1397/1397，
-> 待提交。分支：`stage2-dex-permissions`。W0 已提交（`5e34da4`）。
+> （`7c87bac`，全量 1269/1269）；W5/W6 已实现并集成，已提交（`f949762`，
+> 全量 1397/1397）；W7/W8/W9 已实现并集成，全量 1519/1519，待提交。
+> 分支：`stage2-dex-permissions`。W0 已提交（`5e34da4`）。
 
 ## 设计与拍板
 
@@ -543,16 +544,256 @@
   5 个条目、只有 `.so`（无载体事件 → 无 DEX，行为与第 1 阶段一致），
   verify-apk PASS。构建 0 警告。
 
+## W7：Manifest 泛化
+
+- 范围（设计 §9.1 W7）：组件合并扩展、AAR 清单合并扩展、能力表唯一化
+  （D-CLI-4）、自查启用（C4/C5；C9 已提前启用，未重做）、
+  MFT-341/342/343/344。
+- 实现（未提交，随本轮提交）：
+  - `src/manifest/manifest_decl.h`：新增 `carrier_classes`（DEX 二进制名，
+    斜杠形）、`aar_components_merged`、`icon`/`theme`；
+    `ManifestComponent` 新增 `has_intent_filter` 标志。
+  - `src/manifest/manifest_check.{h,cpp}`：`AarManifestInfo` 扩展组件 /
+    uses-feature / queries / application 属性；`ManifestCheckInput` 新增
+    `dex_classes` + `dex_classes_known`（C4）、`project_classes`（C5）；
+    新增 `merge_aar_manifests()`；C1 未知能力名 CLI-011 → CLI-301；C5
+    警告 MFT-392 → 报错 MFT-341；C4 启用。
+  - `src/manifest/manifest_gen.cpp`：未知能力名 CLI-011 → CLI-301；
+    MFT-343（intent-filter 缺 exported）、MFT-301（静态 receiver）；
+    发射 `uses_features`；icon/theme 取值；组件发射去重（MFT-344）。
+  - `src/manifest/capabilities.def` 未动（4 行已是唯一表）。
+- 自查语义（设计 §6.4）：
+  - **C4（MFT-341）**：`decl.carrier_classes` 每个类须在 `input.dex_classes`
+   （DEX `class_defs` 类表）中出现，缺失报错并点名 + 附 DEX 实际类表；
+    无 DEX 类表时记 skip，不静默放过、不误报；无载体类（问候形态）通过。
+  - **C5（MFT-341）**：三源检查——绑定表 / 本工程类表
+    （`input.project_classes`）/ `carrier_classes`；
+    `android.app.NativeActivity` 豁免保留（平台 android.jar 未接线前
+    框架类不在任何表里）；无绑定表时记 skip。
+  - **MFT-343**：@附加清单 activity/service/receiver 带 intent-filter 缺
+    `android:exported` 即报错；AAR 组件与合并组件同规则；
+    `exported="false"` 通过。
+  - **MFT-344**：AAR 组件与 app 声明冲突时 app 优先、警告；同名且声明
+    相同则静默去重（按附录 A.4“声明不一致”才警告的精确含义）；
+    生成时片段组件胜过合并组件同样警告。
+  - **MFT-301**：静态 `<receiver>` 片段即报错，文案提示用
+    `注册广播接收器()` 动态注册（AAR 合并进来的 receiver 不受此限）。
+  - AAR 清单合并扩展：二进制 AXML + 文本 XML 两路解析组件 /
+    uses-feature / queries / application 属性；合并去重、label/icon/theme
+    填充、`aar_components_merged` 置真。
+- 能力表唯一化（D-CLI-4 / S2-N28）：manifest 侧已完成（`ManifestGen` 与
+  C1 均走 `tiedirect::load_capabilities()`；`src/manifest/` 内除 `.def`
+  本身外无能力名硬编码）；CLI 侧硬编码位置交 W8（见 W8 节）。
+- 套件：manifest **109/109**（基线 50，新增 59 个检查，§11–§16 六组，
+  达设计 §8.2 最少新增 6 组要求）。全量在隔离 worktree 跑为 1455/1456，
+  唯一失败是 native 外部段 `golden disasm.txt` 的 objdump 首行绝对路径
+  差异（隔离路径造成的人工差异，非回归；原路径全量复核见集成节）。
+- 未决（W7）：AAR 组件 intent-filter 子元素内容（action/category）合并
+  未做，只保留 `has_intent_filter` 标志供 MFT-343；合并期 app 侧冲突检测
+  覆盖 `decl.components` + `decl.raw_nodes`，未解析的 fragments 字符串在
+  合并时不可见，冲突由生成时去重 + MFT-344 兜底；`glEsVersion` 非法值
+  回落为字符串属性不报错，是否收紧待定。
+
+## W8：打包 / CLI
+
+- 范围（设计 §9.1 W8）：verify-apk 内迁（V-S6/V-S7）、`--no-sign`
+  （D-CLI-12）、v1 RSA 验签（D-CLI-7 的一半）、CLI 薄 wrapper、
+  CLI-301/302。
+- 实现（未提交，随本轮提交）：
+  - `src/packaging/apk_verify.{h,cpp}`：V-S1..V-S7、skip 三态、
+    PKG-446/448/449/450；`packaging.{h,cpp}`（`SigningConfig.sign`）；
+    `signer.cpp`（v3 证书解析，见 D-INT-32）；`zip_writer.{h,cpp}`（zlib
+    感知解压）；CMakeLists（`find_package(ZLIB)` + 链 backend-dex）。
+  - `src/cli/cmd_verify_apk.{h,cpp}`：薄 wrapper（~1300 行 → ~200 行）；
+    `cmd_build.cpp`（CLI-301/302、警告行、hint 可见修复）；
+    `driver.cpp`（`sign` 接线）；`options.cpp/.h`（能力校验走
+    `load_capabilities()`，硬编码 4 名已除；`tests/cli/run_tests.py:225`
+    的期望已由 CLI-011 改为 CLI-301）。
+  - `tests/packaging/test_packaging.cpp`（§11/§17/§17b 改 NDK `.so` +
+    真 DEX、§18/§19/§20）；`tests/cli/make_fixtures.py`（UTF-16 AXML、
+    内嵌 PKCS#7、v3 maxSdk、SPKI 单层 Lp、新夹具三件）。
+- 内迁前后打印格式对照（cli 套件逐字节断言）：非 verbose 与旧版黄金输出
+  逐字节一致，只差两处有意变更：(a) 新增第 9 行 `[verify] DEX 载体类：
+  <ok/FAIL/skip>`；(b) `no_signature.apk` 的 v1/v2/v3 由 FAIL 改 skip、
+  总体 FAIL→PASS（rc 1→0，S2-N29）。verbose 除 (a)(b) 外一致；v1/v2/v3
+  的 ok 明细去掉已成假话的 `（RSA 验签跳过，待打包组，见 D-CLI-7）` 后缀；
+  其余明细逐字沿用旧版措辞。9 个夹具（good/tampered/no_signature/
+  with_dex/misaligned/bad_libname/with_dex_good/with_dex_no_carrier/
+  with_dex_bad_opcode）全部按预期行表现。
+- `--no-sign`（S2-N29）：跳过 v1+v2+v3 全部签名，不建调试密钥
+  （`ensureDebugKeystore` 与密钥段全跳），产物为未签名 ZIP；`build-apk`
+  成功后 stderr 打 `warning: unsigned APK cannot be installed (use
+  --no-sign only for inspection)`；verify-apk 的签名三项记 skip、其余照常、
+  总体 PASS。无签名 APK 装不上是预期行为。
+- CLI-301：`--capability bogus` → rc 2，`CLI-301: 未知能力名：bogus` +
+  提示行 `已知能力名：notify, wifi-scan, tts, webview`（能力表走唯一的
+  `load_capabilities()` / `find_capability()` /
+  `known_capability_names()`，无第二张表）。
+- CLI-302：`--no-sign` 与 `--keystore` / `--key-alias` 同用 → rc 2
+  （检查点在 release 检查之前）。`--cert` 不存在，alias 即选证书条目。
+- v1 RSA 验签范围：只做 v1 RSA + v2/v3 内容摘要对照。V-S1 走
+  `BigUint::ModPow` 验 PKCS#7（内嵌 .SF、authAttrs、证书公钥），失败按段
+  分码：摘要/缺文件 → PKG-441；PKCS#7 结构错、证书公钥解析失败、RSA 验签
+  失败、内容/messageDigest 不符 → **PKG-449**。v2/v3 签名验签未做（P2-7，
+  延后第 3 段）。新码 PKG-446（dex 未 4 对齐）、PKG-448（DEX native 方法
+  缺 JNI 导出）、PKG-449（v1 RSA 失败）、**PKG-450**（V-S6 失败，设计未给
+  码，见未决问题）、CLI-301/302，均为退出码 2，首错优先，只加不改。
+- 内迁中挖出的真问题（均已修）：D-INT-32（见下）、`VerifyItem.first_passed`
+  缺失致第一行状态被第二行带偏（zip 行、dex 行误印 FAIL）、`printCliError`
+  传 `false` 致 CLI-301 的提示行永不显示（§7.1 要求默认可见）、D-INT-33
+  （见下）、夹具三处与 tiecc 口径不符（openssl `cms -sign` 出 detached
+  PKCS#7 改 Python 自建内嵌版、v2/v3 public_key 双层 Lp、AXML 用 UTF-8
+  字符串池改 UTF-16）。
+- 套件：packaging **131/131**（新增 §18/§19/§20 共 20 个检查点）、cli
+  **66/66**。全量 1519/1519（与 W9 的第二次全量一致，含三组未提交工作）。
+- 未决（W8）：PKG-450 是否保留（设计未给 V-S6 分配码；446 已占、447 预留
+  第 3 段）；设计 §6.7“v2/v3 只做摘要对照”与第 1 阶段代码/设计（V-S2 验
+  RSA 签名）矛盾——W8 按“不新增、不拆除”处理。
+
+## D-INT-32（W8 内迁挖出：证书解析器只认 v1 证书，已修）
+
+- 现象：openssl v3 证书使 V-S1/V-S2/V-S3 全灭。
+- 根因：证书解析器不跳 TBSCertificate 开头的可选 `[0]` 版本号字段
+  （v3 证书有，v1 没有）；修为 `SkipTbsVersion()` 跳可选 `[0]`。
+- 影响面：仅打包自验的证书解析；签名本身不受影响（签发一直正常）。
+
+## D-INT-33（W8 内迁挖出：`JniExportName` 转义顺序错，已修）
+
+- 现象：PKG-448（DEX native 方法缺 JNI 导出）永真。
+- 根因：JNI 导出名转义顺序错，生成 `Java_com_1example_1…` 形错误名，
+  与 `.so` 里的真导出名对不上；修为正确转义顺序。
+- 教训：转义类单测须含 `_` 与数字下划线组合的对照例（已补）。
+
+## W9：绑定接线
+
+- 范围（设计 §9.1 W9）：DEP-1（`@外部依赖库` →
+  `BindingTable::load`）+ 平台 android.jar 发现与签名核对。
+- 实现（未提交，随本轮提交）：
+  - 新建 `src/binding/android_jar.{h,cpp}`：平台签名表（9 行）、
+    `FindAndroidJar`（发现顺序）、`VerifyPlatformSignatures`（精确描述符
+    核对）、`LoadBindingsWithPlatform`（DEP-1 汇合入口：`@外部依赖库` +
+    平台 jar 一次建表，平台类记 `packaged=false` 只读不打包，问候程序空
+    依赖行为不变）。
+  - `src/binding/CMakeLists.txt`、`tests/binding/run_tests.py`：加入新源文件；
+    `tests/binding/test_binding.cpp`：新增 §13（发现顺序 7 条）、§14
+    （真 jar 核对 11 条）、§15（DEP-1 汇合 7 条），§6 加擦除单测 5 条。
+- 9 条签名逐条核对（javap 与本轮实现两路独立核对，一致）：平台 8 条全部
+  命中（其中 4 条有重载，精确命中目标描述符）；第 9 条
+  `<包>.TieDirectReceiver.<init>` 按设计本就不在 android.jar 里（载体类由
+  编译器生成进 DEX，其 `<init>` 由 W1/W2 载体模板测试核对；签名表以
+  `in_platform_jar=false` 标出，核对函数跳过它）。
+- android.jar 有效 API 级别：对象
+  `~/workspace/aster-tiecode-plugin/tools/android.jar`，9,914,912 字节、
+  5,985 条目、5,981 个 `.class`、全部 major 52。证据一致指向 API 35 存根
+  （`VERSION_CODES` 顶到 `VANILLA_ICE_CREAM = 35`、无 `BAKLAVA` 常量、
+  `OnBackInvokedDispatcher` 存在即 ≥33），但 MANIFEST 未写 API 级别
+  （只有 `Manifest-Version` 与 `Created-By: soong_zip`），严格意义上仍未
+  pin；W10 仍须以 targetSdk 35 构建验证为准。**订正任务书前提**：
+  `NotificationChannelGroup` 实测存在（2,472 字节，`javap` 可见完整成员），
+  先前的“缺失”说法不成立。
+- 诊断码冲突（W13 须订正设计文档附录 A.3）：BND-131 在第 1 阶段已被定义并
+  实现（“重复类内容不同”，`binding_table.cpp` 与套件 §7 在用），按设计
+  §0.5“只加不改”不得复用。本轮改用全仓确认空闲的新码：**BND-133**（平台
+  jar 找不到）、**BND-134**（平台方法签名缺失，每缺一行报一个）。
+- 本轮挖出的两个 binding 内必需修复（都在 binding 内，附实测数）：
+  - 方法索引 O(n²)：`AddParsedClass` 每次插入都全量重建方法索引，
+    android.jar 整读 **222,430 ms**（66 类 15 ms、342 类 453 ms，二次缩放
+    确认）。改为增量登记（等价性已证明：键含类名前缀无跨类冲突、BND-117
+    保类内无冲突）→ **~1,500 ms**（套件内 943 ms；H12 基线参考值
+    1,456 ms）。
+  - BND-118 致 65 个类加载失败（含 `Intent`，9 条核对无从谈起）：38 条是
+    空类界 `::` 应擦成第一接口界而非 Object（JLS §4.4 最左界）；27 条是
+    方法签名引用类级类型变量。修：`SignatureEraser` 重构 +
+    `EraseSignatureWithOuter` + `ParseTypeVarBounds`，字段/方法 Signature
+    比对推迟到类 Signature 读出后。整 jar 现为 **5,981 类、0 错误**（修前
+    5,916 类、65 错误）。
+- 套件：binding **83/83**（基线 53，+30）。全量第二次 1519/1519 全绿
+  （第一次 1388/0 失败但 packaging 套件因 W8 中途编辑编译失败未跑；后 W8
+  修好，第二次全绿）。
+- 未决（W9）：设计文档订正（W13）：附录 A.3 的 BND-131→BND-133/BND-134；
+  D-W9-1（`--android-jar` / `TIECC_ANDROID_JAR` 已设置但文件不存在时立即
+  报 BND-133、不继续往下找）请 W13 确认后写入 §1.2.7；平台 jar 是否每次
+  构建都加载（(A)/(B)，总协调员定——见集成节）；DEP-1 另一半：
+  `@外部依赖库` 声明从 AST 到驱动的提取时序，需驱动层定；android.jar API
+  级别仍未 pin；性能基线锁定（W13）：android.jar 整读耗时取多次中位值后
+  单列一行（与“48 包 < 500 ms”不是同一量级）。
+
+## W7/W8/W9 集成（总协调员）
+
+- 基线：三组改动全在树上未提交时，原路径全量复验 **1519/1519**（与
+  W8/W9 各自的全量一致；问候 APK 42,529 字节 `24caadd4…` 不变）。
+- 接线（驱动 + 打包，本轮新增，见下）：
+  - (a) `ManifestDecl.carrier_classes` 来源：驱动在 `emit_dex()` 之后、
+    `generate_manifest_axml` 之前，从 `dex_backend.carriers().classes`
+    取 `binary_name` 填入（与 DEX 同源，不会分叉）。
+  - (b) C4 的 DEX 类表：驱动经 `Packaging::set_dex_classes()` 传载体二
+    进制名（第 2 段 DEX 只含载体类，此表即 `class_defs` 全集）；不另做
+    DEX 读者——`Packaging` 已持 `dex_bytes_`，但读实际字节取类名须新解析
+    器，而载体表与 DEX 同源，分叉不可能发生，传表即可。
+  - (c) C5 的绑定表与本工程类表：驱动经 `Packaging::set_bindings()` 传
+    早期建好的 `BindingTable`（借用，活到 `build_apk()` 返回）、经
+    `set_project_classes()` 传 IR 类表（`ir_module->classes` 的
+    `qualified_name`；C5 比对时作 `.`→`/` 归一化，点形斜杠形皆可）。
+    自此 C4/C5 在管线内真正跑起来（此前恒 skip）；问候与权限演示均无
+    @附加清单组件，不受影响。
+  - (d) AAR 合并驱动接线：未接——`parse_aar_manifest` /
+    `merge_aar_manifests` 管线内仍无人调用；接线须 DEP-1 的依赖提取（哪
+    些 AAR 要读），与 DEP-1 另一半同属待定，留待 W10/第 3 段。
+  - (e) 平台 jar 是否每次构建都加载：定 **(B) 仅在需要时加载**。注意
+    `LoadBindingsWithPlatform` 本身是无条件加载（找不到即 BND-133 硬失败），
+    所以条件放在调用方：驱动只在 `--android-jar` 显式给出时才调它，否则
+    走原 `BindingTable::load({})`。`--android-jar` 旗标新增（`BuildOptions.android_jar`、
+    `cmd_build.cpp` 解析 + help、`driver.cpp` 两处调用点
+    `runPipeline` / `run_diagnose` 共用同一 helper）。“需要 DEX 时加载”
+    的另一半触发器未接：管线内现无任何消费方需要平台表（C5 有
+    NativeActivity 豁免、TD-D-111 是第 3 段），待 TD-D-111 落地时再接。
+  - (f) `--verbose` 的 `aar_components_merged` 打印行已加在驱动（该标志
+    管线内永不置真，第 2 段不打印）。
+  - PKG-450 保留：设计未给 V-S6 分配码，W8 新占的 PKG-450 已实现并有
+    测试；按设计 §0.5“只加不改”合规，W13 记入附录 A。
+  - 设计 §6.7“v2/v3 只做摘要对照”与第 1 阶段代码/设计（V-S2 验 RSA 签名）
+    矛盾：维持 W8 的“不新增、不拆除”，W13 裁决。
+- 接线测试（本轮新增）：
+  - packaging §21（C4/C5 接线，5 断言）：载体在 DEX + 组件指向工程类
+    → 构建成功；载体不在 DEX 类表 → MFT-341；组件指向不存在的类 →
+    MFT-341；不调 setter 时 C4/C5 记 skip 且构建成功（skip 契约）。
+    packaging 131 → **136/136**。
+  - cli `--android-jar`（2 断言）：显式路径不存在 → rc 1 + BND-133；
+    真实 jar → 构建成功且问候 APK 逐字节不变。cli 66 → **68/68**。
+- 端到端复验（接线后，scratch 权限变体，`--verbose`）：
+  - 变体 A（只调 `请求权限` 不写处理块）：出 DEX，SHA-256
+    `a08137725943ae7b5edddeaa5e40622e34a41a2606452c1f7c259f9ca67924aa`——
+    与 D-INT-31 修复后接线前逐字节一致（接线未扰动 DEX 路径），
+    verify-apk PASS。
+  - 变体 B（只写 `#申请权限完毕` 处理块）：SHA-256
+    `67637a399f754a265cbd104df3416d2d626a58396e2714edd8ad68664e341866`——
+    同样逐字节一致，verify-apk PASS。
+  - 变体 A + 真实 android.jar：构建成功（3.74 秒，含 jar 加载）。
+  - 变体 A + 不存在的 jar：`BND-133: --android-jar 指定的平台
+    android.jar 不存在: /tmp/no-such.jar`（D-W9-1 的 fail-closed 行为端
+    到端通）。
+  - 注意：`/tmp/perm-a`、`/tmp/perm-b` 在 VM 重启时被清掉过一次，本轮已
+    按原内容重建；`/tmp` 易失，复验工程须现建。
+- 全量复验（接线后，`python3 tests/run_all.py
+  /tmp/tiedirect-s2/src/cli/tiecc`，约 5 分 31 秒）：**TOTAL: 1526 passed,
+  0 failed, 0 skipped**（1519 + packaging 5 + cli 2；native 566、binding
+  83、cli 68、dex 218、hir 10、ir 35、lexer 7、manifest 109、packaging
+  136、parser 8、runtime 255、sema 30、e2e 1）。问候 APK（e2e）：42,529
+  字节，SHA-256 `24caadd4a775d98d325609d530b058510d196262b00690fc7ae24cdf77b6d2a8`，
+  5 个条目、只有 `.so`（无载体事件 → 无 DEX，行为与第 1 阶段一致），
+  verify-apk PASS。构建 0 警告。
+
 ## 待办（只列事实）
 
 - W0 已过（2026-12-02 09:47，用户真机 `W0: PASS hello() = TieDirect`），
   已提交（`5e34da4`）。W1 解锁。
 - W1–W4 已实现并集成，已提交（`7c87bac`，52 个文件，全量 1269/1269）。
-- W5/W6 已实现（全量 1390/1390），集成时挖出 D-INT-31（只调内置不出
-  DEX）已修，全量复验 1397/1397；待提交。
-  下一步 W7/W8/W9（Manifest 泛化 / 打包 CLI / 绑定接线，可并行，皆依赖
-  W5；W9 须用 W5 交的 9 条 API 签名清单对 android.jar 核对）。
+- W5/W6 已实现并集成，已提交（`f949762`，22 个文件，全量 1397/1397）。
+- W7/W8/W9 已实现并集成（全量 1519/1519），接线（`carrier_classes` 来源、
+  C4/C5 输入、`--android-jar` 选项 B）已做，全量复验 1526/1526；待提交。
+  下一步 W10（权限演示 APK）。
 - W10 依赖 W1–W9：`examples/permission-demo` + `tiecc new
-  --permission-demo` + `build-apk` + `verify-apk` 9 项；另须核实
-  android.jar 的有效 API 级别与第 2 段所需的 9 个方法签名，写入阶段报告。
-  做到 W10 停下回报，不开 W12（真机验证 V1–V7 须用户在真机上执行）。
+  --permission-demo` + `build-apk` + `verify-apk` 9 项；android.jar 的有效
+  API 级别仍未 pin（证据指向 35，MANIFEST 无声明），W10 以 targetSdk 35
+  构建验证为准。做到 W10 停下回报，不开 W12（真机验证 V1–V7 须用户在
+  真机上执行）。

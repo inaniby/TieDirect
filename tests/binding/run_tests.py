@@ -30,6 +30,7 @@ BINDING = [
     "dt_parser.cpp",
     "dt_validator.cpp",
     "dependency.cpp",
+    "android_jar.cpp",
 ]
 
 

@@ -160,38 +160,96 @@ bool ParseMethodDescriptor(const std::string& text,
 // variables (`TName;` -> erasure of the variable's leftmost bound,
 // `Ljava/lang/Object;` when unbound/unknown), wildcards and bounds.
 // This is a shape check + erasure, not a full generic model.
-bool EraseSignature(const std::string& sig, std::string* erased,
-                    std::string* error) {
-  std::string out;
-  size_t i = 0;
-  auto fail = [&](const std::string& why) {
-    *error = why;
+//
+// W9 fixes (found by loading the real android.jar, 5,981 classes,
+// 65x BND-118 before the fix):
+// (1) Empty class bound (`::`): a type parameter with interface bounds
+//     only (`<T::Landroid/os/Parcelable;>`) erases to its FIRST
+//     interface bound, not Object (JLS §4.4 leftmost bound). The old
+//     code always used Object here and rejected 38 real classes.
+// (2) Class-level type variables: a method signature may use a type
+//     variable declared on the class (`(TE;)V` where E is the class's
+//     parameter). EraseSignatureWithOuter takes those outer bounds;
+//     the plain EraseSignature keeps the old behaviour (unknown ->
+//     Object) for shape checks. Callers that know the class bounds
+//     (class_file.cpp, deferred until the class Signature is read)
+//     must use the WithOuter form for the consistency comparison.
+namespace {
+
+// Shared erasure engine: parses a JVMS §4.7.9.1 Signature and renders
+// its erasure. `bounds_` starts as the outer (class-level) type
+// variable bounds; formal type parameters of the signature itself are
+// added as they are parsed (shadowing outer names, per JVMS scoping).
+class SignatureEraser {
+ public:
+  SignatureEraser(const std::string& sig,
+                  const std::map<std::string, std::string>& outer)
+      : sig_(sig), bounds_(outer) {}
+
+  bool Erase(std::string* erased) {
+    size_t i = 0;
+    if (i < sig_.size() && sig_[i] == '<') {
+      if (!ParseTypeParams(&i)) return false;
+    }
+    std::string out;
+    if (i < sig_.size() && sig_[i] == '(') {
+      out += '(';
+      ++i;
+      while (i < sig_.size() && sig_[i] != ')') {
+        if (!EraseOne(&i, &out)) return false;
+      }
+      if (i >= sig_.size()) return Fail("Signature 方法缺少 ')'");
+      out += ')';
+      ++i;
+      if (i >= sig_.size()) return Fail("Signature 缺少返回类型");
+      if (sig_[i] == '^') return Fail("Signature 返回类型缺失");
+      if (!EraseOne(&i, &out)) return false;
+      // Trailing throws `^...` are ignored for erasure comparison.
+      *erased = out;
+      return true;
+    }
+    if (!EraseOne(&i, &out)) return false;
+    if (i != sig_.size()) return Fail("Signature 有多余字符");
+    *erased = out;
+    return true;
+  }
+
+  // Parse a leading `<...>` formal type parameter block into `bounds`.
+  // A signature without a leading '<' leaves `bounds` empty and
+  // returns true. Returns false + error() on malformed input.
+  bool ParseLeadingTypeParams(
+      std::map<std::string, std::string>* bounds) {
+    bounds->clear();
+    if (sig_.empty() || sig_[0] != '<') return true;
+    size_t i = 0;
+    if (!ParseTypeParams(&i)) return false;
+    *bounds = bounds_;
+    return true;
+  }
+
+  const std::string& error() const { return error_; }
+
+ private:
+  bool Fail(const std::string& why) {
+    error_ = why;
     return false;
-  };
-  // Leading formal type parameters `<...>` (JVMS 4.7.9.1): record
-// each type variable's LEFTMOST bound — erasure of `TName;` is the
-// erasure of that bound, not always Object (e.g.
-// `<T:Landroid/view/View;>(I)TT;` erases to `(I)Landroid/view/View;`).
-// (Found by the binding tests against the real appcompat AAR.)
-std::map<std::string, std::string> type_var_bounds;
-  // Recursive erasure of one JavaTypeSignature starting at i.
-  // Implemented iteratively with an explicit helper lambda via std::function.
-  std::function<bool(size_t*, std::string*)> erase_one =
-      [&](size_t* p, std::string* dst) -> bool {
-    if (*p >= sig.size()) return fail("Signature 意外结束");
-    char ch = sig[*p];
+  }
+
+  // Recursive erasure of one JavaTypeSignature starting at *p.
+  bool EraseOne(size_t* p, std::string* dst) {
+    if (*p >= sig_.size()) return Fail("Signature 意外结束");
+    char ch = sig_[*p];
     if (ch == 'L' || ch == 'T') {
       size_t start = *p;
       ++(*p);
       if (ch == 'T') {
         // TypeVariableSignature: `TName;` (no type arguments).
         // Erasure is the variable's leftmost bound.
-        while (*p < sig.size() && sig[*p] != ';') ++(*p);
-        if (*p >= sig.size()) return fail("Signature 缺少 ';'");
-        std::string var_name = sig.substr(start + 1, *p - (start + 1));
-        auto it = type_var_bounds.find(var_name);
-        *dst += (it != type_var_bounds.end()) ? it->second
-                                               : "Ljava/lang/Object;";
+        while (*p < sig_.size() && sig_[*p] != ';') ++(*p);
+        if (*p >= sig_.size()) return Fail("Signature 缺少 ';'");
+        std::string var_name = sig_.substr(start + 1, *p - (start + 1));
+        auto it = bounds_.find(var_name);
+        *dst += (it != bounds_.end()) ? it->second : "Ljava/lang/Object;";
         ++(*p);
         return true;
       }
@@ -200,10 +258,10 @@ std::map<std::string, std::string> type_var_bounds;
       // with '.' in signatures and erase to '$' in descriptors
       // (e.g. `Outer<TK;TV;>.Inner;` -> `Outer$Inner;`).
       auto skip_args = [&]() -> bool {
-        if (*p >= sig.size() || sig[*p] != '<') return true;
+        if (*p >= sig_.size() || sig_[*p] != '<') return true;
         int depth = 0;
-        while (*p < sig.size()) {
-          char c = sig[*p];
+        while (*p < sig_.size()) {
+          char c = sig_[*p];
           if (c == '<') ++depth;
           if (c == '>') {
             if (--depth == 0) {
@@ -213,27 +271,27 @@ std::map<std::string, std::string> type_var_bounds;
           }
           ++(*p);
         }
-        return fail("Signature 尖括号不配对");
+        return Fail("Signature 尖括号不配对");
       };
       std::string name;
-      while (*p < sig.size() && sig[*p] != '<' && sig[*p] != ';' &&
-             sig[*p] != '.') {
-        name += sig[*p];
+      while (*p < sig_.size() && sig_[*p] != '<' && sig_[*p] != ';' &&
+             sig_[*p] != '.') {
+        name += sig_[*p];
         ++(*p);
       }
       if (!skip_args()) return false;
-      while (*p < sig.size() && sig[*p] == '.') {
+      while (*p < sig_.size() && sig_[*p] == '.') {
         ++(*p);  // consume '.'
         name += '$';
-        while (*p < sig.size() && sig[*p] != '<' && sig[*p] != ';' &&
-               sig[*p] != '.') {
-          name += sig[*p];
+        while (*p < sig_.size() && sig_[*p] != '<' && sig_[*p] != ';' &&
+               sig_[*p] != '.') {
+          name += sig_[*p];
           ++(*p);
         }
         if (!skip_args()) return false;
       }
-      if (*p >= sig.size() || sig[*p] != ';')
-        return fail("Signature 缺少 ';'");
+      if (*p >= sig_.size() || sig_[*p] != ';')
+        return Fail("Signature 缺少 ';'");
       ++(*p);
       *dst += "L" + name + ";";
       return true;
@@ -241,11 +299,11 @@ std::map<std::string, std::string> type_var_bounds;
     if (ch == '[') {
       *dst += '[';
       ++(*p);
-      return erase_one(p, dst);
+      return EraseOne(p, dst);
     }
     if (ch == '+' || ch == '-') {
       ++(*p);
-      return erase_one(p, dst);
+      return EraseOne(p, dst);
     }
     if (ch == '*') {
       ++(*p);
@@ -257,17 +315,16 @@ std::map<std::string, std::string> type_var_bounds;
       ++(*p);
       return true;
     }
-    return fail(std::string("Signature 含非法字符 '") + ch + "'");
-  };
-if (i < sig.size() && sig[i] == '<') {
-  ++i;  // consume '<'
+    return Fail(std::string("Signature 含非法字符 '") + ch + "'");
+  }
+
   // Raw span of one JavaTypeSignature starting at *p (no erasure).
-  std::function<bool(size_t*)> raw_span = [&](size_t* p) -> bool {
-    if (*p >= sig.size()) return fail("Signature 意外结束");
-    char ch = sig[*p];
+  bool RawSpan(size_t* p) {
+    if (*p >= sig_.size()) return Fail("Signature 意外结束");
+    char ch = sig_[*p];
     if (ch == '[' || ch == '+' || ch == '-') {
       ++(*p);
-      return raw_span(p);
+      return RawSpan(p);
     }
     if (ch == '*') {
       ++(*p);
@@ -276,14 +333,14 @@ if (i < sig.size() && sig[i] == '<') {
     if (ch == 'L' || ch == 'T') {
       ++(*p);
       int depth = 0;
-      while (*p < sig.size()) {
-        char c = sig[*p];
+      while (*p < sig_.size()) {
+        char c = sig_[*p];
         if (c == '<') ++depth;
         if (c == '>') --depth;
         if (c == ';' && depth == 0) break;
         ++(*p);
       }
-      if (*p >= sig.size()) return fail("Signature 缺少 ';'");
+      if (*p >= sig_.size()) return Fail("Signature 缺少 ';'");
       ++(*p);
       return true;
     }
@@ -291,57 +348,79 @@ if (i < sig.size() && sig[i] == '<') {
       ++(*p);
       return true;
     }
-    return fail(std::string("Signature 含非法字符 '") + ch + "'");
-  };
-  while (i < sig.size() && sig[i] != '>') {
-    // FormalTypeParameter: Identifier ':' ClassBound (':' InterfaceBound)*.
-    size_t name_start = i;
-    while (i < sig.size() && sig[i] != ':') ++i;
-    if (i >= sig.size()) return fail("Signature 形式类型参数缺少 ':'");
-    std::string name = sig.substr(name_start, i - name_start);
-    if (name.empty()) return fail("Signature 形式类型参数名为空");
-    ++i;  // consume ':'
-    // Class bound: one type signature (may be empty? no — always present
-    // in class files; a lone ':' means the bound is java/lang/Object).
-    std::string bound_erased = "Ljava/lang/Object;";
-    if (i < sig.size() && sig[i] != ':') {
-      std::string erased_bound;
-      if (!erase_one(&i, &erased_bound)) return false;
-      bound_erased = erased_bound;
-    }
-    type_var_bounds[name] = bound_erased;
-    // Skip additional interface bounds.
-    while (i < sig.size() && sig[i] == ':') {
-      ++i;
-      if (!raw_span(&i)) return false;
-    }
+    return Fail(std::string("Signature 含非法字符 '") + ch + "'");
   }
-  if (i >= sig.size()) return fail("Signature 尖括号不配对");
-  ++i;  // consume '>'
-}
-  // Method signature: '(' params ')' return ['^' throws ...].
-  if (i < sig.size() && sig[i] == '(') {
-    out += '(';
-    ++i;
-    while (i < sig.size() && sig[i] != ')') {
-      if (!erase_one(&i, &out)) return false;
+
+  // Parse '<' FormalTypeParameter* '>' at *p, recording each type
+  // variable's leftmost bound into bounds_. The leftmost bound is the
+  // class bound when present, else the first interface bound, else
+  // Object (JLS §4.4). A lone ':' (empty class bound, `::`) means the
+  // class bound is absent, so the first interface bound wins.
+  bool ParseTypeParams(size_t* p) {
+    ++(*p);  // consume '<'
+    while (*p < sig_.size() && sig_[*p] != '>') {
+      // FormalTypeParameter: Identifier ':' ClassBound (':' InterfaceBound)*.
+      size_t name_start = *p;
+      while (*p < sig_.size() && sig_[*p] != ':') ++(*p);
+      if (*p >= sig_.size()) return Fail("Signature 形式类型参数缺少 ':'");
+      std::string name = sig_.substr(name_start, *p - name_start);
+      if (name.empty()) return Fail("Signature 形式类型参数名为空");
+      ++(*p);  // consume ':'
+      std::string bound_erased;
+      bool have_bound = false;
+      if (*p < sig_.size() && sig_[*p] != ':') {
+        if (!EraseOne(p, &bound_erased)) return false;
+        have_bound = true;
+      }
+      while (*p < sig_.size() && sig_[*p] == ':') {
+        ++(*p);
+        if (!have_bound) {
+          if (!EraseOne(p, &bound_erased)) return false;
+          have_bound = true;
+        } else if (!RawSpan(p)) {
+          return false;
+        }
+      }
+      if (!have_bound) bound_erased = "Ljava/lang/Object;";
+      bounds_[name] = bound_erased;
     }
-    if (i >= sig.size()) return fail("Signature 方法缺少 ')'");
-    out += ')';
-    ++i;
-    if (i >= sig.size()) return fail("Signature 缺少返回类型");
-    if (sig[i] == '^') {  // throws without return is malformed; treat as error
-      return fail("Signature 返回类型缺失");
-    }
-    if (!erase_one(&i, &out)) return false;
-    // Trailing throws `^...` are ignored for erasure comparison.
-    *erased = out;
+    if (*p >= sig_.size()) return Fail("Signature 尖括号不配对");
+    ++(*p);  // consume '>'
     return true;
   }
-  // Class/field signature: single type.
-  if (!erase_one(&i, &out)) return false;
-  if (i != sig.size()) return fail("Signature 有多余字符");
-  *erased = out;
+
+  const std::string& sig_;
+  std::map<std::string, std::string> bounds_;
+  std::string error_;
+};
+
+}  // namespace
+
+bool EraseSignature(const std::string& sig, std::string* erased,
+                    std::string* error) {
+  return EraseSignatureWithOuter(sig, {}, erased, error);
+}
+
+bool EraseSignatureWithOuter(
+    const std::string& sig,
+    const std::map<std::string, std::string>& outer_bounds,
+    std::string* erased, std::string* error) {
+  SignatureEraser eraser(sig, outer_bounds);
+  if (!eraser.Erase(erased)) {
+    *error = eraser.error();
+    return false;
+  }
+  return true;
+}
+
+bool ParseTypeVarBounds(const std::string& sig,
+                        std::map<std::string, std::string>* bounds,
+                        std::string* error) {
+  SignatureEraser eraser(sig, {});
+  if (!eraser.ParseLeadingTypeParams(bounds)) {
+    *error = eraser.error();
+    return false;
+  }
   return true;
 }
 

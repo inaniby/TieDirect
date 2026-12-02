@@ -1,6 +1,7 @@
 // options.cpp — 参数/配置/包名派生/版本文案/诊断打印的实现。
 #include "options.h"
 
+#include "manifest/capabilities.h"  // load_capabilities (W8, D-CLI-4)
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -231,12 +232,26 @@ std::string tieccVersionString() {
 }
 
 bool isKnownCapability(const std::string& name) {
-  return name == "notify" || name == "wifi-scan" || name == "tts" ||
-         name == "webview";
+  // W8 (D-CLI-4, S2-N28): the single source of truth is
+  // capabilities.def, loaded through manifest::load_capabilities()
+  // (compile-time embedded, no runtime file). No hardcoded list here.
+  std::vector<CapabilityEntry> table;
+  Diagnostics diags;
+  if (!load_capabilities(&table, diags)) return false;
+  return find_capability(table, name) != nullptr;
 }
 
 std::string knownCapabilitiesList() {
-  return "notify, wifi-scan, tts, webview";
+  std::vector<CapabilityEntry> table;
+  Diagnostics diags;
+  if (!load_capabilities(&table, diags)) return "";
+  std::vector<std::string> names = known_capability_names(table);
+  std::string out;
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (i != 0) out += ", ";
+    out += names[i];
+  }
+  return out;
 }
 
 void printDiagnostic(const Diagnostic& d, bool verbose) {

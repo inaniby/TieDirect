@@ -3,6 +3,10 @@
 
 #include <algorithm>
 
+#ifdef TIECC_HAVE_ZLIB
+#include <zlib.h>
+#endif
+
 #include "packaging/diag_util.h"
 #include "packaging/hash_util.h"
 
@@ -103,6 +107,37 @@ bool inflate_stored_blocks(const uint8_t* data, size_t len,
       return true;
     }
   }
+}
+
+bool inflate_entry_data(const uint8_t* data, size_t len,
+                        size_t expected_size, std::vector<uint8_t>* out) {
+  out->clear();
+#ifdef TIECC_HAVE_ZLIB
+  out->resize(expected_size);
+  uint8_t dummy = 0;
+  z_stream zs{};
+  zs.next_in = const_cast<Bytef*>(data);
+  zs.avail_in = static_cast<uInt>(len);
+  zs.next_out = expected_size == 0 ? &dummy : out->data();
+  zs.avail_out = static_cast<uInt>(expected_size);
+  if (inflateInit2(&zs, -15) != Z_OK) return false;
+  int ret = inflate(&zs, Z_FINISH);
+  bool ok = (ret == Z_STREAM_END && zs.total_out == expected_size);
+  inflateEnd(&zs);
+  if (!ok) out->clear();
+  return ok;
+#else
+  (void)expected_size;
+  return inflate_stored_blocks(data, len, out);
+#endif
+}
+
+bool deflate_zlib_available() {
+#ifdef TIECC_HAVE_ZLIB
+  return true;
+#else
+  return false;
+#endif
 }
 
 bool assemble_zip(const std::vector<ZipEntrySpec>& entries,

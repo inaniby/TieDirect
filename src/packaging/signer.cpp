@@ -305,6 +305,21 @@ bool DerExpectSeq(DerReader* r, const uint8_t** content, size_t* len) {
   if (!r->ReadTlv(&tag, content, len)) return false;
   return tag == 0x30;
 }
+// TBSCertificate 的 version 是 [0] EXPLICIT INTEGER：v3 证书
+// （openssl/keytool 产物）有，tiecc 自签的 v1 证书没有。读序列号前
+// 有则跳过、无则原样读；否则 v3 证书的公钥解析必败（W8 修，见
+// D-INT-32：CLI 夹具用 openssl 证书时 V-S1/V-S2/V-S3 全败于此）。
+bool SkipTbsVersion(DerReader* r) {
+  size_t saved = r->pos;
+  uint8_t tag = 0;
+  const uint8_t* c = nullptr;
+  size_t len = 0;
+  if (!r->ReadTlv(&tag, &c, &len)) return false;
+  if (tag == 0xA0) return true;
+  r->pos = saved;
+  return true;
+}
+
 bool DerExpectInt(DerReader* r, Big* out) {
   uint8_t tag = 0;
   const uint8_t* c = nullptr;
@@ -491,6 +506,10 @@ std::vector<uint8_t> build_pkcs7_signed_data(
       return {};
     }
     DerReader fields{tbs_body, tbs_len, 0};
+    if (!SkipTbsVersion(&fields)) {
+      packaging_detail::ReportError(diags, "PKG-441", "证书解析失败");
+      return {};
+    }
     if (!DerExpectInt(&fields, &serial)) {
       packaging_detail::ReportError(diags, "PKG-441", "证书序列号解析失败");
       return {};
@@ -686,6 +705,7 @@ bool parse_cert_pubkey(const std::vector<uint8_t>& cert_der, Big* n, Big* e) {
   if (!DerExpectSeq(&tbs, &tbs_body, &tbs_len)) return false;
   DerReader f{tbs_body, tbs_len, 0};
   Big serial;
+  if (!SkipTbsVersion(&f)) return false;
   if (!DerExpectInt(&f, &serial)) return false;
   uint8_t tag = 0;
   const uint8_t* c = nullptr;

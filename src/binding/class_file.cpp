@@ -3,6 +3,8 @@
 #include "binding/class_file.h"
 
 #include <cstring>
+#include <map>
+#include <vector>
 
 #include "binding/hash_util.h"
 #include "common/crypto.h"
@@ -153,6 +155,20 @@ bool ParseClassFile(const std::vector<uint8_t>& bytes,
     binding_detail::ReportError(diags, code, msg + " [" + origin + "]", origin);
     return false;
   };
+  // Deferred Signature consistency checks (W9): a field/method
+  // Signature may use a type variable declared on the class, whose
+  // bounds only become known once the class Signature attribute (read
+  // last, after fields/methods) is parsed. The shape check runs inline;
+  // the erasure-vs-descriptor comparison runs after the class
+  // attributes, with the class bounds as outer bounds.
+  struct DeferredSigCheck {
+    std::string kind;  // "字段" / "方法"
+    std::string name;
+    std::string generic_signature;
+    std::string descriptor;
+    bool is_enum_ctor = false;
+  };
+  std::vector<DeferredSigCheck> deferred;
   Reader r{bytes.data(), bytes.size(), 0};
   uint32_t magic = 0;
   if (!r.U32(&magic)) return fail("BND-115", "class 文件截断（魔数缺失）");
@@ -442,10 +458,9 @@ bool ParseClassFile(const std::vector<uint8_t>& bytes,
               return fail("BND-118", "字段 Signature 形态非法 '" +
                                           f.generic_signature +
                                           "': " + eerr);
-            if (erased != f.descriptor)
-              return fail("BND-118", "字段 Signature 擦除后与描述符不一致: " +
-                                          f.generic_signature + " vs " +
-                                          f.descriptor);
+            deferred.push_back(DeferredSigCheck{"字段", f.name,
+                                                f.generic_signature,
+                                                f.descriptor, false});
           }
           return true;
         }))
@@ -499,10 +514,9 @@ bool ParseClassFile(const std::vector<uint8_t>& bytes,
             // annotation jar: InspectableProperty$ValueType).
             bool is_enum_ctor =
                 m.name == "<init>" && (out->access_flags & 0x4000) != 0;
-            if (!is_enum_ctor && erased != m.descriptor)
-              return fail("BND-118", "方法 Signature 擦除后与描述符不一致: " +
-                                          m.generic_signature + " vs " +
-                                          m.descriptor);
+            deferred.push_back(DeferredSigCheck{"方法", m.name,
+                                                m.generic_signature,
+                                                m.descriptor, is_enum_ctor});
           } else if (aname == "Exceptions") {
             if (blen < 2)
               return fail("BND-119", "Exceptions 属性长度非法");
@@ -570,6 +584,32 @@ bool ParseClassFile(const std::vector<uint8_t>& bytes,
         return true;
       }))
     return false;
+
+  // Deferred Signature consistency checks (W9): run after the class
+  // Signature is known, with the class type-variable bounds as outer
+  // bounds for erasure. A method/field signature that references a
+  // class-level type variable erases to that variable's bound here,
+  // not to Object.
+  {
+    std::map<std::string, std::string> class_bounds;
+    if (!out->generic_signature.empty()) {
+      std::string perr;
+      if (!ParseTypeVarBounds(out->generic_signature, &class_bounds, &perr))
+        return fail("BND-118", "类 Signature 形态非法 '" +
+                                   out->generic_signature + "': " + perr);
+    }
+    for (const auto& d : deferred) {
+      if (d.is_enum_ctor) continue;
+      std::string erased, eerr;
+      if (!EraseSignatureWithOuter(d.generic_signature, class_bounds,
+                                   &erased, &eerr))
+        return fail("BND-118", d.kind + " Signature 形态非法 '" +
+                                   d.generic_signature + "': " + eerr);
+      if (erased != d.descriptor)
+        return fail("BND-118", d.kind + " Signature 擦除后与描述符不一致: " +
+                                   d.generic_signature + " vs " + d.descriptor);
+    }
+  }
 
   if (r.pos != r.len)
     return fail("BND-115", "class 文件尾部有多余字节（" +

@@ -31,7 +31,9 @@ void printCliError(const std::string& code, const std::string& message,
   d.code = code;
   d.message = message;
   d.hint = hint;
-  printDiagnostic(d, false);
+  // Hint 须默认可见（§7.1；main.cpp 同款 true）。此前传 false，
+  // CLI-301 的“已知能力名”列表永远打不出来。
+  printDiagnostic(d, true);
 }
 
 void printCliWarning(const std::string& code, const std::string& message) {
@@ -146,6 +148,11 @@ int parseBuildArgs(const std::vector<std::string>& args, bool apk,
       int rc = needValue(a, v);
       if (rc != 0) return rc;
       bo.key_alias = v;
+    } else if (a == "--android-jar") {
+      std::string v;
+      int rc = needValue(a, v);
+      if (rc != 0) return rc;
+      bo.android_jar = v;
     } else if (a == "--keystore-password-file") {
       std::string v;
       int rc = needValue(a, v);
@@ -186,6 +193,7 @@ int parseBuildArgs(const std::vector<std::string>& args, bool apk,
            "--language", "--no-registry-sharing", "--strip", "--no-strip",
            "--gc-sections", "--no-gc-sections", "--gc-keep", "--capability",
            "--keystore", "--key-alias", "--keystore-password-file",
+           "--android-jar",
            "--page-size", "--min-sdk", "--target-sdk", "--sign", "--no-sign",
            "--help"});
       if (!sug.empty()) d.hint = "是否指 " + sug + "？";
@@ -232,7 +240,10 @@ int validateBuildArgs(const BuildOptions& bo, bool apk,
   }
   for (const auto& cap : bo.capabilities) {
     if (!isKnownCapability(cap)) {
-      printCliError("CLI-011", "未知能力名：" + cap,
+      // W8 (D-CLI-4, S2-N28): --capability walks the single table
+      // (capabilities.def via isKnownCapability); unknown names are
+      // CLI-301 with the usable list attached.
+      printCliError("CLI-301", "未知能力名：" + cap,
                     "已知能力名：" + knownCapabilitiesList());
       return 2;
     }
@@ -254,6 +265,17 @@ int validateBuildArgs(const BuildOptions& bo, bool apk,
   if (min_sdk > target_sdk) {
     printCliError("CLI-001", "min-sdk 大于 target-sdk",
                   "检查工程配置或 --min-sdk/--target-sdk");
+    return 2;
+  }
+  // W8 (S2-N29, CLI-302): --no-sign conflicts with an explicit signing
+  // identity (--keystore picks the keystore, --key-alias picks the
+  // certificate entry; there is no --cert flag). Checked before the
+  // release rule: the specific conflict wins over the generic one.
+  if (!bo.sign && (!bo.keystore.empty() || !bo.key_alias.empty())) {
+    printCliError("CLI-302",
+                  "--no-sign 与 --keystore/--key-alias 同用（冲突：又要"
+                  "外部密钥又不要签名）",
+                  "去掉 --no-sign，或去掉 --keystore 与 --key-alias");
     return 2;
   }
   if (bo.release && !bo.sign) {
@@ -367,7 +389,8 @@ void printBuildHelp(bool apk) {
         << "            [--keystore <路径> --key-alias <别名>]\n"
         << "            [--keystore-password-file <文件>] "
            "[--page-size 4096|16384]\n"
-        << "            [--min-sdk N] [--target-sdk N] [--sign|--no-sign]\n";
+        << "            [--min-sdk N] [--target-sdk N] [--sign|--no-sign]\n"
+        << "            [--android-jar <路径>]\n";
   }
   std::cout << "  缺省：build 用 --no-strip、--no-gc-sections；build-apk 用 "
                "--strip、--gc-sections\n"
@@ -431,8 +454,9 @@ int runBuild(const std::vector<std::string>& args, bool apk) {
   vlog(bo.verbose, "[build] 输出目录：" + out_dir);
 
   // debug build-apk：首次自动生成调试密钥，之后复用（§6.5；TIEKEY1
-  // 格式，与 Packaging::build_apk 的加载口径一致）。
-  if (apk && !bo.release) {
+  // 格式，与 Packaging::build_apk 的加载口径一致）。--no-sign 时不建
+  // 密钥（S2-N29：未签名构建不产生任何密钥材料）。
+  if (apk && !bo.release && bo.sign) {
     std::string ks_error;
     if (!ensureDebugKeystore(bo.project_dir, bo.verbose, ks_error)) {
       printCliError("PKG-423", ks_error, "检查磁盘写入权限后重试");
@@ -497,6 +521,13 @@ int runBuild(const std::vector<std::string>& args, bool apk) {
     return rc;
   }
   printSummary(compilation.summary(), apk, bo);
+  if (apk && !bo.sign) {
+    // S2-N29: the unsigned APK cannot be installed; that is expected
+    // behaviour, not a bug. Plain warning line (no diagnostic code).
+    std::cerr << "warning: unsigned APK cannot be installed (use --no-sign "
+                 "only for inspection)"
+              << std::endl;
+  }
   return 0;
 }
 

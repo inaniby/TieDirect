@@ -1,13 +1,18 @@
-// In-memory APK self-verification V-S1..V-S5 (design §6.5).
+// In-memory APK self-verification V-S1..V-S7 (design §6.5).
+// V-S6 (.so dynamic deps) moved here from the CLI in stage 2 (W8,
+// D-CLI-3); V-S7 (DEX) is new in stage 2. The CLI (cmd_verify_apk)
+// is a thin wrapper that prints the 9 rows mapped from these 7 items.
 #include "packaging/apk_verify.h"
 
 #include <cstdio>
 #include <cstring>
 
+#include "backend-dex/dex_verify.h"
 #include "common/crypto.h"
 #include "manifest/axml.h"
 #include "packaging/diag_util.h"
 #include "packaging/hash_util.h"
+#include "packaging/linker.h"
 #include "packaging/signer.h"
 #include "packaging/zip_writer.h"
 
@@ -20,15 +25,29 @@ std::vector<uint8_t> Sha256Of(const std::vector<uint8_t>& data) {
   return std::vector<uint8_t>(d.begin(), d.end());
 }
 
+// Read a ZIP entry's uncompressed bytes. `skipped` is set true when
+// the entry is DEFLATED and this build has no zlib, so the bytes
+// could not be inflated at all (old CLI wording: "DEFLATED 条目未解压，
+// 本次构建未编入 zlib"). Callers treat a skipped entry as "not
+// checked", never as a failure.
 bool ZipEntryRawData(const std::vector<uint8_t>& zip,
-                     const ZipCentralEntry& e, std::vector<uint8_t>* out) {
+                     const ZipCentralEntry& e, std::vector<uint8_t>* out,
+                     bool* skipped = nullptr) {
+  if (skipped != nullptr) *skipped = false;
   if (e.data_offset + e.compressed_size > zip.size()) return false;
   const uint8_t* p = zip.data() + e.data_offset;
   if (e.method == 0) {
     out->assign(p, p + e.compressed_size);
+    return out->size() == e.uncompressed_size;
+  }
+  if (e.method == 8) {
+    if (!inflate_entry_data(p, e.compressed_size, e.uncompressed_size,
+                            out)) {
+      if (skipped != nullptr) *skipped = !deflate_zlib_available();
+      return false;
+    }
     return true;
   }
-  if (e.method == 8) return inflate_stored_blocks(p, e.compressed_size, out);
   return false;
 }
 
@@ -37,6 +56,23 @@ const ZipCentralEntry* FindEntry(const ZipCentralDirectory& cd,
   for (const auto& e : cd.entries)
     if (e.name == name) return &e;
   return nullptr;
+}
+
+// EOCD scan (same rule as the old CLI's parseZip): the file is not a
+// ZIP at all when it is too small or has no EOCD record in the tail.
+bool HasEocd(const std::vector<uint8_t>& bytes) {
+  if (bytes.size() < 22) return false;
+  size_t scan_start =
+      bytes.size() > (65557 + 22) ? bytes.size() - (65557 + 22) : 0;
+  for (size_t i = bytes.size() - 22;; --i) {
+    uint32_t sig = static_cast<uint32_t>(bytes[i]) |
+                   (static_cast<uint32_t>(bytes[i + 1]) << 8) |
+                   (static_cast<uint32_t>(bytes[i + 2]) << 16) |
+                   (static_cast<uint32_t>(bytes[i + 3]) << 24);
+    if (sig == 0x06054b50) return true;
+    if (i == scan_start) break;
+  }
+  return false;
 }
 
 // --- length-prefixed field reader (APK Signing Block) ---
@@ -234,29 +270,345 @@ bool ParseSigner(const uint8_t* data, size_t len, bool is_v3,
   return true;
 }
 
+// --- Minimal DEX metadata reader (V-S7) ---
+// Reads only header tables + class_data method lists: class binary
+// names, native methods (class + name), method/field reference
+// counts. It decodes NO instructions and holds NO opcode table
+// (D-INT-30: nothing here can share the emitter's wrong-table fate).
+// All reads are bounds-checked; any overrun returns ok=false.
+struct DexInfo {
+  bool ok = false;
+  std::vector<std::string> class_names;  // binary names, "a/b/C"
+  // (binary class name, method name) for ACC_NATIVE methods.
+  std::vector<std::pair<std::string, std::string>> native_methods;
+  uint32_t method_ref_count = 0;
+  uint32_t field_ref_count = 0;
+};
+
+uint16_t DexU16(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
+}
+uint32_t DexU32(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint32_t>(b[off]) |
+         (static_cast<uint32_t>(b[off + 1]) << 8) |
+         (static_cast<uint32_t>(b[off + 2]) << 16) |
+         (static_cast<uint32_t>(b[off + 3]) << 24);
+}
+
+// MUTF-8 -> UTF-8 (DEX string_data_item payload, after the uleb128
+// length). NUL is encoded as 0xC0 0x80; surrogate pairs decode to one
+// code point. Invalid sequences fail the whole read.
+bool DexMutf8ToUtf8(const uint8_t* p, size_t n, std::string* out) {
+  out->clear();
+  size_t i = 0;
+  while (i < n) {
+    uint8_t c = p[i];
+    if (c == 0) return false;  // NUL must be 0xC0 0x80 in MUTF-8
+    if (c < 0x80) {
+      out->push_back(static_cast<char>(c));
+      ++i;
+      continue;
+    }
+    uint32_t cp = 0;
+    size_t extra = 0;
+    if ((c & 0xE0) == 0xC0) {
+      cp = c & 0x1F;
+      extra = 1;
+    } else if ((c & 0xF0) == 0xE0) {
+      cp = c & 0x0F;
+      extra = 2;
+    } else {
+      return false;
+    }
+    if (i + extra >= n) return false;
+    for (size_t k = 1; k <= extra; ++k) {
+      uint8_t cc = p[i + k];
+      if ((cc & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (cc & 0x3F);
+    }
+    i += extra + 1;
+    if (cp >= 0xD800 && cp <= 0xDBFF) {
+      // High surrogate (CESU-8): the next 3-byte unit must be a low
+      // surrogate; together they form one code point.
+      if (i + 2 >= n || p[i] != 0xED) return false;
+      uint32_t lo = ((static_cast<uint32_t>(p[i]) & 0x0F) << 12) |
+                    ((static_cast<uint32_t>(p[i + 1]) & 0x3F) << 6) |
+                    (static_cast<uint32_t>(p[i + 2]) & 0x3F);
+      if ((p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80)
+        return false;
+      if (lo < 0xDC00 || lo > 0xDFFF) return false;
+      cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+      i += 3;
+    }
+    if (cp < 0x80) {
+      out->push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+      out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+      out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
+      out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+      out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
+      out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+      out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+  }
+  return true;
+}
+
+bool DexReadUleb128(const std::vector<uint8_t>& b, size_t* pos,
+                    uint32_t* out) {
+  uint32_t result = 0;
+  int shift = 0;
+  while (*pos < b.size()) {
+    uint8_t byte = b[(*pos)++];
+    if (shift >= 32) return false;
+    result |= static_cast<uint32_t>(byte & 0x7F) << shift;
+    if ((byte & 0x80) == 0) {
+      *out = result;
+      return true;
+    }
+    shift += 7;
+  }
+  return false;
+}
+
+DexInfo ReadDexInfo(const std::vector<uint8_t>& dex) {
+  DexInfo info;
+  if (dex.size() < 112 || memcmp(dex.data(), "dex\n", 4) != 0) return info;
+  auto u32at = [&dex](size_t off, uint32_t* v) {
+    if (off + 4 > dex.size()) return false;
+    *v = DexU32(dex, off);
+    return true;
+  };
+  uint32_t string_ids_size = 0, string_ids_off = 0, type_ids_size = 0,
+           type_ids_off = 0, field_ids_size = 0, method_ids_size = 0,
+           method_ids_off = 0, class_defs_size = 0, class_defs_off = 0;
+  if (!u32at(56, &string_ids_size) || !u32at(60, &string_ids_off) ||
+      !u32at(64, &type_ids_size) || !u32at(68, &type_ids_off) ||
+      !u32at(80, &field_ids_size) || !u32at(88, &method_ids_size) ||
+      !u32at(92, &method_ids_off) || !u32at(96, &class_defs_size) ||
+      !u32at(100, &class_defs_off))
+    return info;
+  info.method_ref_count = method_ids_size;
+  info.field_ref_count = field_ids_size;
+  if (string_ids_off + static_cast<size_t>(string_ids_size) * 4 >
+          dex.size() ||
+      type_ids_off + static_cast<size_t>(type_ids_size) * 4 > dex.size() ||
+      method_ids_off + static_cast<size_t>(method_ids_size) * 8 >
+          dex.size() ||
+      class_defs_off + static_cast<size_t>(class_defs_size) * 32 >
+          dex.size())
+    return info;
+  // string_ids -> decoded strings.
+  std::vector<std::string> strings(string_ids_size);
+  for (uint32_t i = 0; i < string_ids_size; ++i) {
+    uint32_t data_off = DexU32(dex, string_ids_off + i * 4);
+    if (data_off >= dex.size()) return info;
+    size_t pos = data_off;
+    uint32_t utf16_len = 0;
+    if (!DexReadUleb128(dex, &pos, &utf16_len)) return info;
+    size_t end = pos;
+    while (end < dex.size() && dex[end] != 0) ++end;
+    if (end >= dex.size()) return info;
+    if (!DexMutf8ToUtf8(dex.data() + pos, end - pos, &strings[i]))
+      return info;
+  }
+  std::vector<std::string> types(type_ids_size);
+  for (uint32_t i = 0; i < type_ids_size; ++i) {
+    uint32_t sidx = DexU32(dex, type_ids_off + i * 4);
+    if (sidx >= strings.size()) return info;
+    types[i] = strings[sidx];
+  }
+  struct MethodId {
+    uint32_t class_idx;
+    uint32_t name_idx;
+  };
+  std::vector<MethodId> methods(method_ids_size);
+  for (uint32_t i = 0; i < method_ids_size; ++i) {
+    size_t off = method_ids_off + i * 8;
+    uint32_t class_idx = DexU16(dex, off);
+    uint32_t name_idx = DexU32(dex, off + 4);
+    if (class_idx >= types.size() || name_idx >= strings.size())
+      return info;
+    methods[i] = MethodId{class_idx, name_idx};
+  }
+  auto descriptor_to_binary = [](const std::string& desc,
+                                 std::string* out) {
+    if (desc.size() < 3 || desc.front() != 'L' || desc.back() != ';')
+      return false;
+    *out = desc.substr(1, desc.size() - 2);
+    return true;
+  };
+  for (uint32_t i = 0; i < class_defs_size; ++i) {
+    size_t off = class_defs_off + i * 32;
+    uint32_t class_idx = DexU32(dex, off);
+    uint32_t class_data_off = DexU32(dex, off + 24);
+    if (class_idx >= types.size()) return info;
+    std::string binary;
+    if (!descriptor_to_binary(types[class_idx], &binary)) return info;
+    info.class_names.push_back(binary);
+    if (class_data_off == 0) continue;
+    if (class_data_off >= dex.size()) return info;
+    size_t pos = class_data_off;
+    uint32_t static_fields = 0, instance_fields = 0, direct_methods = 0,
+             virtual_methods = 0;
+    if (!DexReadUleb128(dex, &pos, &static_fields) ||
+        !DexReadUleb128(dex, &pos, &instance_fields) ||
+        !DexReadUleb128(dex, &pos, &direct_methods) ||
+        !DexReadUleb128(dex, &pos, &virtual_methods))
+      return info;
+    auto skip_fields = [&]() {
+      uint32_t idx = 0;
+      for (uint32_t k = 0; k < static_fields + instance_fields; ++k) {
+        uint32_t diff = 0, access = 0;
+        if (!DexReadUleb128(dex, &pos, &diff) ||
+            !DexReadUleb128(dex, &pos, &access))
+          return false;
+        idx += diff;
+        (void)idx;
+      }
+      return true;
+    };
+    if (!skip_fields()) return info;
+    auto read_methods = [&](uint32_t count) {
+      uint32_t idx = 0;
+      for (uint32_t k = 0; k < count; ++k) {
+        uint32_t diff = 0, access = 0, code_off = 0;
+        if (!DexReadUleb128(dex, &pos, &diff) ||
+            !DexReadUleb128(dex, &pos, &access) ||
+            !DexReadUleb128(dex, &pos, &code_off))
+          return false;
+        idx += diff;
+        if (idx >= methods.size()) return false;
+        if ((access & 0x0100) != 0) {  // ACC_NATIVE
+          info.native_methods.emplace_back(
+              binary, strings[methods[idx].name_idx]);
+        }
+      }
+      return true;
+    };
+    if (!read_methods(direct_methods)) return info;
+    if (!read_methods(virtual_methods)) return info;
+  }
+  info.ok = true;
+  return info;
+}
+
+// JNI export name for a DEX binary class/method name (design §4.6):
+// '_' -> "_1" and '/' or '.' -> '_', in ONE pass over the original
+// name. Converting '/' first and then escaping turns the separator
+// underscores into "_1" as well (D-INT-33: the V-S7 PKG-448 check
+// then looks for Java_com_1example_1... and never matches the real
+// export). Same single-pass rule as carrier_templates::jni_export_name.
+std::string JniExportName(const std::string& binary_class,
+                          const std::string& method) {
+  std::string out = "Java_";
+  auto append_mangled = [&out](const std::string& s) {
+    for (char c : s) {
+      if (c == '_') {
+        out += "_1";
+      } else if (c == '/' || c == '.') {
+        out += '_';
+      } else {
+        out += c;
+      }
+    }
+  };
+  append_mangled(binary_class);
+  out += '_';
+  append_mangled(method);
+  return out;
+}
+
 }  // namespace
 
 VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
                               Diagnostics& diags) {
   VerifyResult result;
-  auto add = [&](const std::string& id, bool passed,
-                 const std::string& detail) {
-    result.items.push_back(VerifyItem{id, passed, detail});
-    if (!passed) result.ok = false;
-  };
   result.ok = true;
+  auto add = [&](const std::string& id, bool passed, bool skipped,
+                 const std::string& detail) {
+    VerifyItem item;
+    item.id = id;
+    item.passed = passed;
+    item.first_passed = passed;
+    item.skipped = skipped;
+    item.detail = detail;
+    item.fail_detail = detail;
+    result.items.push_back(std::move(item));
+    if (!passed && !skipped) result.ok = false;
+  };
+  auto add2 = [&](const std::string& id, bool first_pass, bool skipped,
+                  const std::string& detail, bool second_passed,
+                  bool second_skipped, const std::string& detail2,
+                  const std::string& fail_detail,
+                  const std::string& fail_code) {
+    VerifyItem item;
+    item.id = id;
+    item.first_passed = first_pass;
+    item.passed = first_pass && (second_passed || second_skipped);
+    item.skipped = skipped;
+    item.detail = detail;
+    item.second_passed = second_passed;
+    item.second_skipped = second_skipped;
+    item.detail2 = detail2;
+    item.fail_detail = fail_detail;
+    item.fail_code = fail_code;
+    result.items.push_back(std::move(item));
+    if (!item.passed && !skipped) result.ok = false;
+  };
 
-  // Shared: parse the central directory once.
+  // Not a ZIP at all: a single zip row, like the old CLI (exit code 2
+  // is decided by the caller from result.not_a_zip).
+  if (apk.size() < 22 || !HasEocd(apk)) {
+    result.not_a_zip = true;
+    result.zip_error = apk.size() < 22 ? "文件过小，不是 ZIP"
+                                       : "找不到 EOCD，不是 ZIP 文件";
+    add("V-S4", false, false, result.zip_error);
+    ReportError(diags, "PKG-444", "V-S4 自验失败: " + result.zip_error);
+    result.ok = false;
+    return result;
+  }
   ZipCentralDirectory cd;
   Diagnostics local_diags;
-  bool cd_ok = parse_zip_central(apk, &cd, local_diags);
+  if (!parse_zip_central(apk, &cd, local_diags)) {
+    result.zip_error = local_diags.has_errors()
+                           ? local_diags.first_error().message
+                           : "ZIP 中央目录解析失败";
+    add("V-S4", false, false, result.zip_error);
+    ReportError(diags, "PKG-444", "V-S4 自验失败: " + result.zip_error);
+    result.ok = false;
+    return result;
+  }
 
-  // ---- V-S1: v1 JAR signatures ----
+  // ---- Shared inputs ----
+  // Signing material present? An APK with neither v1 files nor a
+  // signing block is unsigned (S2-N29): V-S1..V-S3 skip, not FAIL.
+  bool has_v1_files = false;
+  for (const auto& e : cd.entries) {
+    if (StartsWith(e.name, "META-INF/") &&
+        (EndsWith(e.name, ".SF") || EndsWith(e.name, ".RSA")))
+      has_v1_files = true;
+  }
+  size_t signing_block_size = 0;
+  std::vector<std::pair<uint32_t, std::vector<uint8_t>>> signing_pairs;
+  bool has_signing_block =
+      find_apk_signing_block(apk, &signing_block_size, &signing_pairs);
+  bool unsigned_apk = !has_v1_files && !has_signing_block;
+
+  // ---- V-S1: v1 JAR signatures (+ RSA verify, S2-N31) ----
   {
     bool pass = false;
+    bool skipped = false;
     std::string detail;
-    if (!cd_ok) {
-      detail = "ZIP 中央目录解析失败";
+    std::string fail_code = "PKG-441";
+    if (unsigned_apk) {
+      skipped = true;
+      detail = "未签名";
     } else {
       const ZipCentralEntry* mf = FindEntry(cd, "META-INF/MANIFEST.MF");
       const ZipCentralEntry* sf = nullptr;
@@ -267,15 +619,23 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
         if (StartsWith(e.name, "META-INF/") && EndsWith(e.name, ".RSA"))
           rsa = &e;
       }
-      if (mf == nullptr || sf == nullptr || rsa == nullptr) {
-        detail = "缺少 v1 签名文件（MANIFEST.MF/.SF/.RSA）";
+      if (mf == nullptr) {
+        detail = "缺 META-INF/MANIFEST.MF";
+      } else if (sf == nullptr) {
+        detail = "缺 META-INF/*.SF";
+      } else if (rsa == nullptr) {
+        detail = "缺 META-INF/*.RSA（签名块缺失）";
       } else {
         std::vector<uint8_t> mf_bytes, sf_bytes, rsa_bytes;
-        bool read_ok = ZipEntryRawData(apk, *mf, &mf_bytes) &&
-                       ZipEntryRawData(apk, *sf, &sf_bytes) &&
-                       ZipEntryRawData(apk, *rsa, &rsa_bytes);
-        if (!read_ok) {
-          detail = "v1 签名文件读取失败";
+        bool mf_read = ZipEntryRawData(apk, *mf, &mf_bytes);
+        bool sf_read = mf_read && ZipEntryRawData(apk, *sf, &sf_bytes);
+        bool rsa_read = sf_read && ZipEntryRawData(apk, *rsa, &rsa_bytes);
+        if (!mf_read) {
+          detail = "MANIFEST.MF 解压失败";
+        } else if (!sf_read) {
+          detail = sf->name + " 解压失败";
+        } else if (!rsa_read) {
+          detail = rsa->name + " 解压失败";
         } else {
           std::vector<std::pair<
               std::string,
@@ -299,56 +659,93 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
                 sf_digest = FindAttr(sec.second, "SHA-256-Digest-Manifest");
             }
             std::string expect_b64 = to_base64(Sha256Of(mf_bytes));
-            if (sf_digest == nullptr || *sf_digest != expect_b64) {
-              detail = ".SF 的 SHA-256-Digest-Manifest 与 MANIFEST.MF 不符";
+            if (sf_digest == nullptr) {
+              detail = sf->name + " 缺 SHA-256-Digest-Manifest";
+            } else if (*sf_digest != expect_b64) {
+              detail = sf->name + " 的 MANIFEST.MF 摘要不一致";
             } else {
               // Every non-META-INF entry's digest must match the MF.
+              // Digest presence is checked before the bytes are read
+              // (old CLI order): a missing digest wins over a read
+              // failure.
               bool all_match = true;
               std::string bad;
+              bool bad_read = false;
+              bool bad_missing = false;
               for (const auto& e : cd.entries) {
                 if (StartsWith(e.name, "META-INF/")) continue;
-                std::vector<uint8_t> raw;
-                if (!ZipEntryRawData(apk, e, &raw)) {
-                  all_match = false;
-                  bad = e.name;
-                  break;
-                }
-                std::string want = to_base64(Sha256Of(raw));
                 bool found = false;
+                std::string want;
                 for (const auto& sec : sections) {
                   if (sec.first != e.name) continue;
                   const std::string* d =
                       FindAttr(sec.second, "SHA-256-Digest");
-                  if (d != nullptr && *d == want) found = true;
+                  if (d != nullptr) {
+                    found = true;
+                    want = *d;
+                  }
                 }
                 if (!found) {
+                  all_match = false;
+                  bad = e.name;
+                  bad_missing = true;
+                  break;
+                }
+                std::vector<uint8_t> raw;
+                bool entry_skip = false;
+                if (!ZipEntryRawData(apk, e, &raw, &entry_skip)) {
+                  if (entry_skip) continue;  // DEFLATED, no zlib: skip
+                  all_match = false;
+                  bad = e.name;
+                  bad_read = true;
+                  break;
+                }
+                if (to_base64(Sha256Of(raw)) != want) {
                   all_match = false;
                   bad = e.name;
                   break;
                 }
               }
               if (!all_match) {
-                detail = "MANIFEST.MF 摘要与条目不符: " + bad;
+                detail = bad_missing
+                             ? "MANIFEST.MF 缺条目 " + bad + " 的摘要"
+                             : (bad_read
+                                    ? "条目 " + bad + " 解压失败"
+                                    : "条目 " + bad +
+                                          " 的 SHA-256 摘要与 MANIFEST.MF "
+                                          "不一致");
+              } else if (rsa_bytes.empty() || rsa_bytes[0] != 0x30) {
+                // .RSA is not a DER SEQUENCE at all: a certificate
+                // problem, not a digest problem (PKG-449, §6.7).
+                detail = "v1 证书解析失败（非 RSA 公钥或 DER 结构错）";
+                fail_code = "PKG-449";
               } else {
                 // PKCS#7: content == SF, messageDigest == SHA256(SF),
                 // RSA signature verifies with the embedded cert.
                 Pkcs7Parsed pkcs7;
                 if (!parse_pkcs7_signed_data(rsa_bytes, &pkcs7)) {
-                  detail = ".RSA 的 PKCS#7 解析失败";
+                  // PKCS#7 结构错，或内容未内嵌（detached，openssl cms
+                  // 默认出此形态；tiecc 只认内嵌形态）。
+                  detail = "v1 .RSA 解析失败（PKCS#7 结构错或内容未内嵌）";
+                  fail_code = "PKG-449";
                 } else if (pkcs7.content != sf_bytes) {
                   detail = ".RSA 封装内容与 .SF 不符";
+                  fail_code = "PKG-449";
                 } else if (pkcs7.message_digest != Sha256Of(sf_bytes)) {
                   detail = ".RSA 的 messageDigest 与 .SF 不符";
+                  fail_code = "PKG-449";
                 } else {
                   packaging_detail::BigUint n, e;
                   if (!parse_cert_pubkey(pkcs7.cert_der, &n, &e)) {
-                    detail = ".RSA 证书公钥解析失败";
+                    detail = "v1 证书解析失败（非 RSA 公钥或 DER 结构错）";
+                    fail_code = "PKG-449";
                   } else {
                     std::vector<uint8_t> attrs_digest =
                         Sha256Of(pkcs7.auth_attrs_set);
                     if (!rsa_verify_pkcs1_sha256(n, e, attrs_digest,
                                                  pkcs7.signature)) {
-                      detail = ".RSA 签名验证失败";
+                      detail = "v1 RSA 验签失败（签名与证书公钥不符）";
+                      fail_code = "PKG-449";
                     } else {
                       pass = true;
                     }
@@ -360,24 +757,40 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
         }
       }
     }
-    add("V-S1", pass, pass ? "v1 JAR 签名验证通过" : detail);
+    if (pass) {
+      detail = "全部条目摘要与 MANIFEST.MF 一致，.SF 摘要一致，.RSA "
+               "结构正常，RSA 签名验证通过";
+    }
+    VerifyItem item;
+    item.id = "V-S1";
+    item.passed = pass;
+    item.first_passed = pass;
+    item.skipped = skipped;
+    item.detail = detail;
+    item.fail_detail = detail;
+    item.fail_code = fail_code;
+    result.items.push_back(std::move(item));
+    if (!pass && !skipped) result.ok = false;
   }
 
   // ---- V-S2: v2 block ----
   std::vector<uint8_t> v2_digest;
+  std::vector<uint8_t> recomputed;  // content digest (v3对照用)
   {
     bool pass = false;
+    bool skipped = false;
     std::string detail;
-    size_t block_size = 0;
-    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> pairs;
-    if (!find_apk_signing_block(apk, &block_size, &pairs)) {
-      detail = "未找到 APK Signing Block";
+    if (unsigned_apk) {
+      skipped = true;
+      detail = "未签名";
+    } else if (!has_signing_block) {
+      detail = "缺 APK Signing Block";
     } else {
       const std::vector<uint8_t>* v2 = nullptr;
-      for (const auto& p : pairs)
+      for (const auto& p : signing_pairs)
         if (p.first == 0x7109871a) v2 = &p.second;
       if (v2 == nullptr) {
-        detail = "缺少 v2 签名块（0x7109871a）";
+        detail = "APK Signing Block 里无 v2 块（id 0x7109871a）";
       } else {
         SignerParsed signer;
         // Block value = Lp(sequence of signers) (D-INT-17); then one
@@ -391,14 +804,15 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
         LpReader sr{seq, seq_len, 0};
         if (!seq_ok || !sr.ReadLp(&sdata, &sdata_len) ||
             !ParseSigner(sdata, sdata_len, false, &signer)) {
-          detail = "v2 签名者结构解析失败";
+          detail = "v2 块结构解析失败";
         } else {
           std::vector<uint8_t> expect =
-              apk_content_digest_sha256(apk, block_size);
+              apk_content_digest_sha256(apk, signing_block_size);
+          recomputed = expect;
           if (expect.empty()) {
             detail = "v2 内容摘要计算失败";
           } else if (signer.digest != expect) {
-            detail = "v2 内容摘要不符";
+            detail = "content digest 与 v2 块内摘要不一致";
           } else {
             packaging_detail::BigUint n, e;
             if (!parse_cert_pubkey(signer.cert_der, &n, &e)) {
@@ -410,32 +824,46 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
             } else {
               pass = true;
               v2_digest = signer.digest;
+              detail = "content digest 一致（SHA-256）；签名者证书指纹前 "
+                       "16 位：" +
+                       sha256_hex(signer.cert_der.data(),
+                                  signer.cert_der.size())
+                           .substr(0, 16);
             }
           }
         }
       }
     }
-    add("V-S2", pass, pass ? "v2 签名验证通过" : detail);
+    VerifyItem item;
+    item.id = "V-S2";
+    item.passed = pass;
+    item.first_passed = pass;
+    item.skipped = skipped;
+    item.detail = detail;
+    item.fail_detail = detail;
+    item.fail_code = "PKG-442";
+    result.items.push_back(std::move(item));
+    if (!pass && !skipped) result.ok = false;
   }
 
   // ---- V-S3: v3 block ----
   {
     bool pass = false;
+    bool skipped = false;
     std::string detail;
-    size_t block_size = 0;
-    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> pairs;
-    if (!find_apk_signing_block(apk, &block_size, &pairs)) {
-      detail = "未找到 APK Signing Block";
+    if (unsigned_apk) {
+      skipped = true;
+      detail = "未签名";
+    } else if (!has_signing_block) {
+      detail = "缺 APK Signing Block";
     } else {
       const std::vector<uint8_t>* v3 = nullptr;
-      for (const auto& p : pairs)
+      for (const auto& p : signing_pairs)
         if (p.first == 0xf05368c0) v3 = &p.second;
       if (v3 == nullptr) {
-        detail = "缺少 v3 签名块（0xf05368c0）";
+        detail = "APK Signing Block 里无 v3 块（id 0xf05368c0）";
       } else {
         SignerParsed signer;
-        // Block value = Lp(sequence of signers) (D-INT-17); then one
-        // Lp(signer) inside the sequence.
         LpReader vr{v3->data(), v3->size(), 0};
         const uint8_t* seq = nullptr;
         size_t seq_len = 0;
@@ -445,11 +873,15 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
         LpReader sr{seq, seq_len, 0};
         if (!seq_ok || !sr.ReadLp(&sdata, &sdata_len) ||
             !ParseSigner(sdata, sdata_len, true, &signer)) {
-          detail = "v3 签名者结构解析失败";
+          detail = "v3 块结构解析失败";
         } else if (signer.min_sdk != 26 || signer.max_sdk != 0x7fffffff) {
           detail = "v3 min/max SDK 不符（须为 26 / 0x7fffffff）";
         } else if (!v2_digest.empty() && signer.digest != v2_digest) {
-          detail = "v3 内容摘要与 v2 不符";
+          detail = "v3 摘要与 v2 摘要不一致";
+        } else if (!recomputed.empty() && signer.digest != recomputed) {
+          // 只对照 v2 存储摘要不够：内容被改后 v2/v3 存储摘要仍彼此
+          // 一致，须同时对照重算值，否则篡改包的 v3 会误报 ok。
+          detail = "v3 摘要与内容重算摘要不一致";
         } else {
           packaging_detail::BigUint n, e;
           if (!parse_cert_pubkey(signer.cert_der, &n, &e)) {
@@ -460,147 +892,243 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
             detail = "v3 签名验证失败";
           } else {
             pass = true;
+            detail = "摘要与 v2 一致且与内容重算一致";
           }
         }
       }
     }
-    add("V-S3", pass, pass ? "v3 签名验证通过" : detail);
+    VerifyItem item;
+    item.id = "V-S3";
+    item.passed = pass;
+    item.first_passed = pass;
+    item.skipped = skipped;
+    item.detail = detail;
+    item.fail_detail = detail;
+    item.fail_code = "PKG-443";
+    result.items.push_back(std::move(item));
+    if (!pass && !skipped) result.ok = false;
   }
 
-  // ---- V-S4: ZIP structure + .so alignment ----
+  // ---- V-S4: ZIP structure + .so alignment (two printed rows) ----
   {
-    bool pass = false;
-    std::string detail;
-    if (!cd_ok) {
-      detail = "ZIP 中央目录解析失败";
-    } else {
-      bool ok = true;
-      for (size_t i = 0; i < cd.entries.size() && ok; ++i) {
-        for (size_t j = i + 1; j < cd.entries.size(); ++j) {
-          if (cd.entries[i].name == cd.entries[j].name) {
-            detail = "ZIP 条目重名: " + cd.entries[i].name;
-            ok = false;
-            break;
-          }
+    bool zip_ok = true;
+    std::string zip_detail;
+    size_t checked = 0, skipped = 0;
+    std::string fail_detail;
+    for (size_t i = 0; i < cd.entries.size() && zip_ok; ++i) {
+      for (size_t j = i + 1; j < cd.entries.size(); ++j) {
+        if (cd.entries[i].name == cd.entries[j].name) {
+          fail_detail = "条目重名：" + cd.entries[i].name;
+          zip_ok = false;
+          break;
         }
       }
-      for (const auto& e : cd.entries) {
-        if (!ok) break;
-        if (e.method != 0 && e.method != 8) {
-          detail = "ZIP 条目压缩方法不支持: " + e.name;
-          ok = false;
-          break;
-        }
-        std::vector<uint8_t> raw;
-        if (!ZipEntryRawData(apk, e, &raw)) {
-          detail = "ZIP 条目解包失败: " + e.name;
-          ok = false;
-          break;
-        }
-        if (Crc32Ieee(raw) != e.crc32) {
-          detail = "ZIP 条目 CRC 不符: " + e.name;
-          ok = false;
-          break;
-        }
-        if (StartsWith(e.name, "lib/") && EndsWith(e.name, ".so")) {
-          if (e.method != 0) {
-            detail = ".so 条目须为 STORED: " + e.name;
-            ok = false;
-            break;
-          }
-          if (e.data_offset % 4096 != 0) {
-            detail = ".so 未按 4096 页对齐: " + e.name;
-            ok = false;
-            break;
-          }
-        }
-      }
-      if (ok) pass = true;
     }
-    add("V-S4", pass, pass ? "ZIP 结构与 .so 对齐通过" : detail);
-  }
-
-  // ---- V-S5: Manifest 语义 ----
-  {
-    bool pass = false;
-    std::string detail;
-    if (!cd_ok) {
-      detail = "ZIP 中央目录解析失败";
-    } else {
-      const ZipCentralEntry* mf = FindEntry(cd, "AndroidManifest.xml");
-      if (mf == nullptr) {
-        detail = "缺少 AndroidManifest.xml";
+    for (const auto& e : cd.entries) {
+      if (!zip_ok) break;
+      if (e.method != 0 && e.method != 8) {
+        // Old CLI wording: unsupported methods were skipped, not
+        // failed (their CRC cannot be checked without a decoder).
+        ++skipped;
+        continue;
+      }
+      std::vector<uint8_t> raw;
+      bool entry_skip = false;
+      if (!ZipEntryRawData(apk, e, &raw, &entry_skip)) {
+        if (entry_skip) {
+          ++skipped;
+          continue;
+        }
+        fail_detail = "条目 " + e.name + " 解压失败";
+        zip_ok = false;
+        break;
+      }
+      if (Crc32Ieee(raw) != e.crc32) {
+        fail_detail = "条目 " + e.name + " CRC 不一致";
+        zip_ok = false;
+        break;
+      }
+      ++checked;
+    }
+    if (zip_ok) {
+      if (skipped > 0) {
+        zip_detail = std::to_string(cd.entries.size()) + " 个条目，CRC 已验 " +
+                     std::to_string(checked) + " 个，跳过 " +
+                     std::to_string(skipped) +
+                     " 个（DEFLATED 条目未解压，本次构建未编入 zlib）";
       } else {
-        std::vector<uint8_t> axml_bytes;
-        if (!ZipEntryRawData(apk, *mf, &axml_bytes)) {
-          detail = "AndroidManifest.xml 读取失败";
+        zip_detail = std::to_string(cd.entries.size()) +
+                     " 个条目，CRC 全过，无重名";
+      }
+    } else {
+      zip_detail = fail_detail;
+    }
+    bool so_ok = true;
+    std::string so_detail;
+    size_t so_count = 0;
+    std::string so_list;
+    for (const auto& e : cd.entries) {
+      if (e.name.size() < 3 ||
+          e.name.compare(e.name.size() - 3, 3, ".so") != 0)
+        continue;
+      ++so_count;
+      if (!so_list.empty()) so_list += "、";
+      so_list += e.name;
+      if (e.method != 0) {
+        so_ok = false;
+        so_detail = ".so 条目须为 STORED：" + e.name;
+        break;
+      }
+      if (e.data_offset % 4096 != 0) {
+        so_ok = false;
+        so_detail = ".so 数据偏移未按 4096 对齐：" + e.name + "（偏移 " +
+                    std::to_string(e.data_offset) + "）";
+        break;
+      }
+    }
+    if (so_ok) {
+      if (so_count == 0) {
+        so_ok = false;
+        so_detail = "包内无 .so";
+      } else {
+        so_detail = std::to_string(so_count) +
+                    " 个 .so，数据偏移均按 4096 对齐（" + so_list + "）";
+      }
+    }
+    add2("V-S4", zip_ok, false, zip_detail, so_ok, false, so_detail,
+         zip_ok ? so_detail : zip_detail, "PKG-444");
+  }
+
+  // ---- V-S5: Manifest semantics ----
+  // Parsed once here; package / hasCode / main activity / lib_name are
+  // reused by V-S7 below.
+  std::string manifest_package;
+  bool manifest_has_code = true;
+  std::string main_activity_name;
+  std::string manifest_lib_name;
+  {
+    bool pass = false;
+    std::string detail;
+    const ZipCentralEntry* mf = FindEntry(cd, "AndroidManifest.xml");
+    if (mf == nullptr) {
+      detail = "缺 AndroidManifest.xml";
+    } else {
+      std::vector<uint8_t> axml_bytes;
+      bool axml_skip = false;
+      if (!ZipEntryRawData(apk, *mf, &axml_bytes, &axml_skip)) {
+        detail = "AndroidManifest.xml 解压失败";
+      } else {
+        AxmlElement root;
+        Diagnostics axml_diags;
+        if (!read_axml(axml_bytes, &root, axml_diags)) {
+          detail = "AXML 解析失败：" +
+                   (axml_diags.has_errors()
+                        ? axml_diags.first_error().message
+                        : "结构不对");
+        } else if (root.name != "manifest") {
+          detail = "AndroidManifest.xml 根节点不是 manifest";
         } else {
-          AxmlElement root;
-          Diagnostics axml_diags;
-          if (!read_axml(axml_bytes, &root, axml_diags)) {
-            detail = "AndroidManifest.xml 解析失败";
-          } else if (root.name != "manifest") {
-            detail = "AndroidManifest.xml 根节点不是 manifest";
+          manifest_package = root.attr_value("", "package");
+          if (manifest_package.empty()) {
+            detail = "package 为空";
           } else {
-            std::string package = root.attr_value("", "package");
-            if (package.empty()) {
-              detail = "manifest 缺少 package 属性";
+            const AxmlElement* app = nullptr;
+            for (const auto& c : root.children)
+              if (c.name == "application") app = &c;
+            if (app == nullptr) {
+              detail = "manifest 缺少 application 节点";
             } else {
-              // Find the main activity + lib_name meta-data. The main
-              // activity is android.app.NativeActivity when the APK
-              // has no DEX, and the compiler-generated carrier
-              // subclass <package>.TieDirectActivity when it does
-              // (W5, P2-3); both shapes carry the MAIN/LAUNCHER
-              // intent-filter and the lib_name meta-data. Any other
-              // activity name is not the main activity.
-              const AxmlElement* app = nullptr;
-              for (const auto& c : root.children)
-                if (c.name == "application") app = &c;
-              std::string lib_name;
+              // hasCode (absent = Android default true) + the
+              // MAIN/LAUNCHER activity's name (any shape; V-S5's
+              // shape check is separate) + lib_name.
+              const AxmlAttribute* hc =
+                  app->find_attr(kAndroidNamespace, "hasCode");
+              if (hc != nullptr) manifest_has_code = hc->int_value != 0;
               bool has_main = false;
-              if (app != nullptr) {
-                for (const auto& act : app->children) {
-                  if (act.name != "activity") continue;
-                  std::string act_name = act.attr_value(
-                      kAndroidNamespace, "name");
-                  if (act_name != "android.app.NativeActivity" &&
-                      act_name != package + ".TieDirectActivity")
-                    continue;
-                  for (const auto& child : act.children) {
-                    if (child.name == "intent-filter") {
-                      bool main_action = false, launcher = false;
-                      for (const auto& f : child.children) {
-                        if (f.name == "action" &&
-                            f.attr_value(kAndroidNamespace, "name") ==
-                                "android.intent.action.MAIN")
-                          main_action = true;
-                        if (f.name == "category" &&
-                            f.attr_value(kAndroidNamespace, "name") ==
-                                "android.intent.category.LAUNCHER")
-                          launcher = true;
-                      }
-                      if (main_action && launcher) has_main = true;
+              for (const auto& act : app->children) {
+                if (act.name != "activity") continue;
+                std::string act_name =
+                    act.attr_value(kAndroidNamespace, "name");
+                bool main_action = false, launcher = false;
+                for (const auto& child : act.children) {
+                  if (child.name == "intent-filter") {
+                    for (const auto& f : child.children) {
+                      if (f.name == "action" &&
+                          f.attr_value(kAndroidNamespace, "name") ==
+                              "android.intent.action.MAIN")
+                        main_action = true;
+                      if (f.name == "category" &&
+                          f.attr_value(kAndroidNamespace, "name") ==
+                              "android.intent.category.LAUNCHER")
+                        launcher = true;
                     }
-                    if (child.name == "meta-data" &&
-                        child.attr_value(kAndroidNamespace, "name") ==
-                            "android.app.lib_name")
-                      lib_name = child.attr_value(kAndroidNamespace,
-                                                  "value");
                   }
+                  if (child.name == "meta-data" &&
+                      child.attr_value(kAndroidNamespace, "name") ==
+                          "android.app.lib_name")
+                    manifest_lib_name = child.attr_value(kAndroidNamespace,
+                                                         "value");
+                }
+                if (main_action && launcher) {
+                  main_activity_name = act_name;
+                  // The main activity is android.app.NativeActivity
+                  // when the APK has no DEX, and the compiler-generated
+                  // carrier subclass <package>.TieDirectActivity when
+                  // it does (W5, P2-3). Any other activity name is not
+                  // the main activity.
+                  if (act_name == "android.app.NativeActivity" ||
+                      act_name == manifest_package + ".TieDirectActivity")
+                    has_main = true;
                 }
               }
-              if (app == nullptr) {
-                detail = "manifest 缺少 application 节点";
-              } else if (!has_main) {
-                detail = "缺少 MAIN/LAUNCHER 的主 Activity";
-              } else if (lib_name.empty()) {
-                detail = "主 Activity 缺少 android.app.lib_name";
+              if (!has_main) {
+                detail = "主 Activity 缺失（无 MAIN + LAUNCHER 的 activity）";
+              } else if (manifest_lib_name.empty()) {
+                detail = "缺 android.app.lib_name";
               } else {
-                std::string so_path = "lib/arm64-v8a/lib" + lib_name + ".so";
+                std::string so_path =
+                    "lib/arm64-v8a/lib" + manifest_lib_name + ".so";
                 if (FindEntry(cd, so_path) == nullptr) {
-                  detail = "lib_name 指向的 .so 不在 APK 内: " + so_path;
+                  detail = "android.app.lib_name 指向的 .so 不在包内：" +
+                           so_path;
                 } else {
                   pass = true;
+                  detail = "package=" + manifest_package;
+                  const AxmlElement* uses_sdk = nullptr;
+                  std::vector<std::string> permissions;
+                  for (const auto& c : root.children) {
+                    if (c.name == "uses-sdk") uses_sdk = &c;
+                    if (c.name == "uses-permission") {
+                      std::string p = c.attr_value(kAndroidNamespace,
+                                                   "name");
+                      if (!p.empty()) permissions.push_back(p);
+                    }
+                  }
+                  if (uses_sdk != nullptr) {
+                    const AxmlAttribute* min_attr =
+                        uses_sdk->find_attr(kAndroidNamespace,
+                                            "minSdkVersion");
+                    if (min_attr != nullptr) {
+                      detail += "，minSdk=" +
+                                std::to_string(min_attr->int_value);
+                    }
+                    const AxmlAttribute* tgt_attr =
+                        uses_sdk->find_attr(kAndroidNamespace,
+                                            "targetSdkVersion");
+                    if (tgt_attr != nullptr) {
+                      detail += "，targetSdk=" +
+                                std::to_string(tgt_attr->int_value);
+                    }
+                  }
+                  detail += "，主 Activity 存在，lib_name=" +
+                            manifest_lib_name;
+                  if (!permissions.empty()) {
+                    detail += "，权限：";
+                    for (size_t i = 0; i < permissions.size(); ++i) {
+                      if (i != 0) detail += "、";
+                      detail += permissions[i];
+                    }
+                  }
                 }
               }
             }
@@ -608,29 +1136,266 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
         }
       }
     }
-    add("V-S5", pass, pass ? "Manifest 语义通过" : detail);
+    VerifyItem item;
+    item.id = "V-S5";
+    item.passed = pass;
+    item.first_passed = pass;
+    item.detail = detail;
+    item.fail_detail = detail;
+    item.fail_code = "PKG-445";
+    result.items.push_back(std::move(item));
+    if (!pass) result.ok = false;
   }
 
+  // ---- V-S6: .so dynamic dependencies (moved down from the CLI,
+  // D-INT-24) ----
+  {
+    bool pass = true;
+    std::string detail;
+    std::string checked;
+    for (const auto& entry : cd.entries) {
+      if (entry.name.size() < 3 ||
+          entry.name.compare(entry.name.size() - 3, 3, ".so") != 0)
+        continue;
+      std::vector<uint8_t> so_bytes;
+      bool so_skip = false;
+      if (!ZipEntryRawData(apk, entry, &so_bytes, &so_skip)) continue;
+      if (elf_machine(so_bytes) != 183) continue;
+      for (const std::string& lib : elf_needed_libraries(so_bytes)) {
+        if (lib == "libc.so.6") {
+          detail = ".so " + entry.name +
+                   " 依赖宿主 glibc（DT_NEEDED libc.so.6），真机 bionic "
+                   "无法加载，须用 NDK clang 重链";
+          pass = false;
+          break;
+        }
+      }
+      if (!pass) break;
+      for (const std::string& name : elf_verneed_names(so_bytes)) {
+        if (name == "libc.so.6" || StartsWith(name, "GLIBC_")) {
+          detail = ".so " + entry.name + " 含宿主 glibc 版本引用（" + name +
+                   "），真机 bionic 没有符号版本机制，须用 NDK clang 重链";
+          pass = false;
+          break;
+        }
+      }
+      if (!pass) break;
+      if (!checked.empty()) checked += "、";
+      checked += entry.name;
+    }
+    if (pass) {
+      detail = checked.empty()
+                   ? "无动态依赖需要检查"
+                   : "无 libc.so.6 / GLIBC_* 引用（" + checked + "）";
+    }
+    VerifyItem item;
+    item.id = "V-S6";
+    item.passed = pass;
+    item.first_passed = pass;
+    item.detail = detail;
+    item.fail_detail = detail;
+    item.fail_code = "PKG-450";  // W8: design assigned no code to V-S6
+    result.items.push_back(std::move(item));
+    if (!pass) result.ok = false;
+  }
+
+  // ---- V-S7: DEX (two printed rows: dex 与 hasCode / DEX 载体类) ----
+  {
+    const ZipCentralEntry* dex_entry = FindEntry(cd, "classes.dex");
+    bool row8_pass = true;
+    std::string row8_detail;
+    std::string row8_code;
+    bool row9_pass = true;
+    bool row9_skip = false;
+    std::string row9_detail;
+    std::string row9_code;
+    if (dex_entry == nullptr) {
+      if (!manifest_has_code) {
+        row8_detail = "hasCode=false，包内无 classes.dex";
+      } else {
+        row8_pass = false;
+        row8_detail = "hasCode=true 但包内无 classes.dex";
+        row8_code = "MFT-342";
+      }
+      row9_skip = true;
+      row9_detail = "包内无 classes.dex，无载体类检查";
+    } else {
+      std::vector<uint8_t> dex_bytes;
+      bool dex_skip = false;
+      bool dex_read = ZipEntryRawData(apk, *dex_entry, &dex_bytes, &dex_skip);
+      DexInfo dex_info;
+      if (!dex_read) {
+        row8_pass = false;
+        row8_detail = "classes.dex 解压失败";
+        row8_code = "PKG-444";
+        row9_skip = true;
+        row9_detail = "classes.dex 读不到，载体类未核对";
+      } else if (!manifest_has_code) {
+        // hasCode is checked before alignment: the pre-migration CLI
+        // reported the hasCode mismatch for a dex that was both
+        // misaligned and hasCode=false (with_dex.apk golden).
+        row8_pass = false;
+        row8_detail = "hasCode=false 但包内有 classes.dex";
+        row8_code = "MFT-342";
+        row9_skip = true;
+        row9_detail = "hasCode=false，载体类未核对";
+      } else if (dex_entry->data_offset % 4 != 0) {
+        // PKG-446: classes.dex must be 4-byte aligned (§6.8).
+        row8_pass = false;
+        row8_detail = "classes.dex 数据偏移未按 4 字节对齐（偏移 " +
+                      std::to_string(dex_entry->data_offset) + "）";
+        row8_code = "PKG-446";
+        row9_skip = true;
+        row9_detail = "classes.dex 未对齐，载体类未核对";
+      } else {
+        Diagnostics dex_diags;
+        if (!verify_dex_bytes(dex_bytes, dex_diags)) {
+          row8_pass = false;
+          row8_detail =
+              "DEX 结构自验失败：" +
+              (dex_diags.has_errors()
+                   ? dex_diags.first_error().message
+                   : "结构不对");
+          row8_code = dex_diags.has_errors()
+                          ? dex_diags.first_error().code
+                          : "TD-D-115";
+          row9_skip = true;
+          row9_detail = "DEX 结构自验失败，载体类未核对";
+        } else {
+          dex_info = ReadDexInfo(dex_bytes);
+          if (!dex_info.ok) {
+            row8_pass = false;
+            row8_detail = "DEX 结构自验失败：元数据读不到";
+            row8_code = "TD-D-115";
+            row9_skip = true;
+            row9_detail = "DEX 结构自验失败，载体类未核对";
+          } else if (dex_info.method_ref_count > 65535 ||
+                     dex_info.field_ref_count > 65535) {
+            row8_pass = false;
+            row8_detail = "DEX 引用计数超限：方法 " +
+                          std::to_string(dex_info.method_ref_count) +
+                          "/65536，字段 " +
+                          std::to_string(dex_info.field_ref_count) +
+                          "/65536";
+            row8_code = dex_info.method_ref_count > 65535 ? "TD-D-102"
+                                                          : "TD-D-103";
+            row9_skip = true;
+            row9_detail = "DEX 引用计数超限，载体类未核对";
+          } else {
+            row8_detail = "hasCode=true，包内有 classes.dex；DEX 结构自验"
+                          "通过；方法 " +
+                          std::to_string(dex_info.method_ref_count) +
+                          "/65536，字段 " +
+                          std::to_string(dex_info.field_ref_count) +
+                          "/65536";
+            // Carrier row: the carrier Activity class must be in the
+            // DEX when the manifest's main activity names it.
+            std::string want_carrier;
+            if (main_activity_name ==
+                manifest_package + ".TieDirectActivity") {
+              want_carrier = manifest_package + ".TieDirectActivity";
+              std::string want_binary = want_carrier;
+              for (char& c : want_binary)
+                if (c == '.') c = '/';
+              bool found = false;
+              for (const auto& cls : dex_info.class_names)
+                if (cls == want_binary) found = true;
+              if (!found) {
+                row9_pass = false;
+                row9_detail = "DEX 载体类缺失：" + want_binary;
+                row9_code = "MFT-341";
+              }
+            }
+            if (row9_pass) {
+              // List the carrier classes actually present.
+              std::string carriers;
+              for (const auto& cls : dex_info.class_names) {
+                if (EndsWith(cls, "/TieDirectActivity") ||
+                    EndsWith(cls, "/TieDirectReceiver")) {
+                  if (!carriers.empty()) carriers += "、";
+                  carriers += cls;
+                }
+              }
+              row9_detail =
+                  carriers.empty()
+                      ? "DEX 内无载体类（主 Activity 为 " +
+                            main_activity_name + "）"
+                      : "载体类：" + carriers;
+            }
+            if (row9_pass) {
+              // PKG-448: every native method the DEX references must
+              // have its JNI export in the APK's main .so.
+              std::string so_path = "lib/arm64-v8a/lib" +
+                                    manifest_lib_name + ".so";
+              const ZipCentralEntry* so_entry = FindEntry(cd, so_path);
+              if (so_entry != nullptr && !manifest_lib_name.empty()) {
+                std::vector<uint8_t> so_bytes;
+                bool so_skip = false;
+                if (ZipEntryRawData(apk, *so_entry, &so_bytes, &so_skip)) {
+                  for (const auto& nm : dex_info.native_methods) {
+                    std::string sym =
+                        JniExportName(nm.first, nm.second);
+                    if (!elf_has_symbol(so_bytes, sym)) {
+                      row9_pass = false;
+                      row9_detail =
+                          "DEX 引用的 native 方法在 .so 中缺失：" + sym;
+                      row9_code = "PKG-448";
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    std::string fail_code = !row8_pass ? row8_code : row9_code;
+    std::string fail_detail =
+        !row8_pass ? row8_detail : (row9_pass ? row8_detail : row9_detail);
+    add2("V-S7", row8_pass, false, row8_detail, row9_pass, row9_skip,
+         row9_detail, fail_detail, fail_code);
+  }
+
+  // Diagnostics: one error per failed item (first-error priority is
+  // the caller's job; the item order here is V-S1..V-S7).
   result.ok = true;
   for (const auto& item : result.items) {
-    if (!item.passed) result.ok = false;
+    if (!item.passed && !item.skipped) result.ok = false;
   }
   if (!result.ok) {
     for (const auto& item : result.items) {
-      if (!item.passed) {
-        std::string code = "PKG-44" + item.id.substr(3, 1);
-        ReportError(diags, code, item.id + " 自验失败: " + item.detail);
+      if (item.passed || item.skipped) continue;
+      std::string code = item.fail_code;
+      if (code.empty()) {
+        // Legacy V-S1..V-S5 mapping (PKG-441..PKG-445).
+        code = "PKG-44" + item.id.substr(3, 1);
       }
+      ReportError(diags, code, item.id + " 自验失败: " + item.fail_detail);
     }
   }
   return result;
 }
 
 bool verify_apk_file(const std::string& path, Diagnostics& diags) {
+  return verify_apk_file_result(path, diags).ok;
+}
+
+VerifyResult verify_apk_file_result(const std::string& path,
+                                    Diagnostics& diags) {
   FILE* f = fopen(path.c_str(), "rb");
   if (f == nullptr) {
     ReportError(diags, "PKG-444", "APK 文件不存在或不可读: " + path);
-    return false;
+    VerifyResult result;
+    result.not_a_zip = true;
+    result.zip_error = "APK 文件不存在或不可读";
+    VerifyItem item;
+    item.id = "V-S4";
+    item.first_passed = false;
+    item.detail = result.zip_error;
+    item.fail_detail = result.zip_error;
+    result.items.push_back(std::move(item));
+    return result;
   }
   std::vector<uint8_t> bytes;
   uint8_t buf[65536];
@@ -638,7 +1403,7 @@ bool verify_apk_file(const std::string& path, Diagnostics& diags) {
   while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
     bytes.insert(bytes.end(), buf, buf + n);
   fclose(f);
-  return verify_apk_bytes(bytes, diags).ok;
+  return verify_apk_bytes(bytes, diags);
 }
 
 }  // namespace tiedirect

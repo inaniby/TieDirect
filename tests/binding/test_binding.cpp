@@ -4,13 +4,17 @@
 // Usage: test_binding [fixture-dir]
 //   fixture-dir defaults to the Tiecode public repo dependency dir.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
+#include "binding/android_jar.h"
 #include "binding/binding_table.h"
 #include "binding/class_file.h"
 #include "binding/dependency.h"
@@ -342,6 +346,39 @@ int main(int argc, char** argv) {
                   "()Landroidx/arch/core/internal/SafeIterableMap$"
                   "IteratorWithAdditions;",
           "descriptor: inner-class suffix erases to $");
+    // W9: empty class bound (`::`) erases to the first interface bound
+    // (JLS §4.4 leftmost bound); class-level type variables erase via
+    // outer bounds. Both cases failed as BND-118 on the real
+    // android.jar before the fix (38 + 27 classes).
+    {
+      std::string erased2, err2;
+      Check(EraseSignature(
+                "<T::Landroid/os/Parcelable;>(Ljava/lang/String;)TT;",
+                &erased2, &err2) &&
+                erased2 == "(Ljava/lang/String;)Landroid/os/Parcelable;",
+            "descriptor: empty class bound erases to first interface "
+            "bound");
+      std::map<std::string, std::string> outer;
+      outer["E"] = "Ljava/lang/Throwable;";
+      Check(EraseSignatureWithOuter("(TE;)V", outer, &erased2, &err2) &&
+                erased2 == "(Ljava/lang/Throwable;)V",
+            "descriptor: class-level type var erases to its bound");
+      std::map<std::string, std::string> bounds;
+      Check(ParseTypeVarBounds(
+                "<E:Ljava/lang/Throwable;>Ljava/lang/Object;", &bounds,
+                &err2) &&
+                bounds.size() == 1 &&
+                bounds["E"] == "Ljava/lang/Throwable;",
+            "descriptor: class type params parsed");
+      Check(ParseTypeVarBounds(
+                "<T::Landroid/os/Parcelable;>Ljava/lang/Object;", &bounds,
+                &err2) &&
+                bounds["T"] == "Landroid/os/Parcelable;",
+            "descriptor: class type param with empty class bound");
+      Check(ParseTypeVarBounds("Ljava/lang/Object;", &bounds, &err2) &&
+                bounds.empty(),
+            "descriptor: non-generic class signature has no type params");
+    }
   }
 
   // 7. Duplicate class: identical bytes dedup; different bytes -> BND-131.
@@ -586,6 +623,255 @@ int main(int argc, char** argv) {
               HasCode(d4, "BND-142"),
           "dep: missing path -> BND-142");
     fs::remove_all(tmp);
+  }
+
+  // 13. Platform android.jar discovery (design §1.2.7, W9).
+  // Order: --android-jar > TIECC_ANDROID_JAR > $ANDROID_HOME/platforms/
+  // android-<minSdk>/android.jar > fallback. The first two are
+  // authoritative (missing file -> BND-133, no fallthrough); the last
+  // two are ambient (missing file -> move on).
+  {
+    fs::path tmp = fs::temp_directory_path() / "tiedirect-test-w9-disc";
+    fs::create_directories(tmp);
+    std::string explicit_jar = (tmp / "explicit.jar").string();
+    std::string env_jar = (tmp / "env.jar").string();
+    std::string home_jar =
+        (tmp / "ahome" / "platforms" / "android-26" / "android.jar").string();
+    std::string fallback_jar = (tmp / "fallback.jar").string();
+    fs::create_directories(fs::path(home_jar).parent_path());
+    for (const auto& p : {explicit_jar, env_jar, home_jar, fallback_jar}) {
+      std::ofstream f(p, std::ios::binary);
+      f << "x";
+    }
+    const char* old_env = std::getenv("TIECC_ANDROID_JAR");
+    std::string saved_env = old_env == nullptr ? "" : old_env;
+    bool had_env = old_env != nullptr;
+    const char* old_home = std::getenv("ANDROID_HOME");
+    std::string saved_home = old_home == nullptr ? "" : old_home;
+    bool had_home = old_home != nullptr;
+    auto restore_env = [&]() {
+      if (had_env)
+        ::setenv("TIECC_ANDROID_JAR", saved_env.c_str(), 1);
+      else
+        ::unsetenv("TIECC_ANDROID_JAR");
+      if (had_home)
+        ::setenv("ANDROID_HOME", saved_home.c_str(), 1);
+      else
+        ::unsetenv("ANDROID_HOME");
+    };
+    // (a) explicit wins over env.
+    ::setenv("TIECC_ANDROID_JAR", env_jar.c_str(), 1);
+    ::setenv("ANDROID_HOME", (tmp / "ahome").string().c_str(), 1);
+    {
+      Diagnostics d;
+      AndroidJarOptions o;
+      o.explicit_path = explicit_jar;
+      o.fallback_path = fallback_jar;
+      Check(FindAndroidJar(o, d) == explicit_jar && !d.has_errors(),
+            "android-jar: explicit --android-jar wins over env");
+    }
+    // (b) explicit missing -> BND-133, no fallthrough to a good env jar.
+    {
+      Diagnostics d;
+      AndroidJarOptions o;
+      o.explicit_path = (tmp / "no-such.jar").string();
+      o.fallback_path = fallback_jar;
+      Check(FindAndroidJar(o, d).empty() && HasCode(d, "BND-133"),
+            "android-jar: missing explicit path -> BND-133, no fallthrough");
+    }
+    // (c) env wins over ANDROID_HOME + fallback.
+    {
+      Diagnostics d;
+      AndroidJarOptions o;
+      o.fallback_path = fallback_jar;
+      Check(FindAndroidJar(o, d) == env_jar && !d.has_errors(),
+            "android-jar: TIECC_ANDROID_JAR wins over ANDROID_HOME");
+    }
+    // (d) env set but missing -> BND-133, no fallthrough to a good
+    // ANDROID_HOME jar.
+    ::setenv("TIECC_ANDROID_JAR", (tmp / "no-such-env.jar").string().c_str(),
+             1);
+    {
+      Diagnostics d;
+      AndroidJarOptions o;
+      o.fallback_path = fallback_jar;
+      Check(FindAndroidJar(o, d).empty() && HasCode(d, "BND-133"),
+            "android-jar: missing TIECC_ANDROID_JAR -> BND-133, no "
+            "fallthrough");
+    }
+    // (e) ANDROID_HOME/platforms/android-26/android.jar.
+    ::unsetenv("TIECC_ANDROID_JAR");
+    {
+      Diagnostics d;
+      AndroidJarOptions o;
+      o.min_sdk = 26;
+      o.fallback_path = (tmp / "no-such-fallback.jar").string();
+      Check(FindAndroidJar(o, d) == home_jar && !d.has_errors(),
+            "android-jar: ANDROID_HOME android-26 found");
+    }
+    // (f) fallback last resort.
+    ::setenv("ANDROID_HOME", (tmp / "no-such-home").string().c_str(), 1);
+    {
+      Diagnostics d;
+      AndroidJarOptions o;
+      o.fallback_path = fallback_jar;
+      Check(FindAndroidJar(o, d) == fallback_jar && !d.has_errors(),
+            "android-jar: fallback path found");
+    }
+    // (g) nothing anywhere -> BND-133.
+    {
+      Diagnostics d;
+      AndroidJarOptions o;
+      o.fallback_path = (tmp / "no-such-fallback.jar").string();
+      Check(FindAndroidJar(o, d).empty() && HasCode(d, "BND-133"),
+            "android-jar: nothing found -> BND-133");
+    }
+    restore_env();
+    fs::remove_all(tmp);
+  }
+
+  // 14. Platform signatures vs the real android.jar (design §3.3).
+  // Default jar path: argv[2] if given, else the design fallback
+  // $HOME/workspace/aster-tiecode-plugin/tools/android.jar.
+  std::string android_jar =
+      argc > 2 ? argv[2]
+               : (std::string(std::getenv("HOME") == nullptr
+                                  ? ""
+                                  : std::getenv("HOME")) +
+                  "/workspace/aster-tiecode-plugin/tools/android.jar");
+  {
+    size_t sig_count = 0;
+    const PlatformSignature* sigs = platform_signatures(&sig_count);
+    Check(sig_count == 9, "platform: signature table has 9 rows");
+    size_t in_jar = 0;
+    for (size_t i = 0; i < sig_count; ++i)
+      if (sigs[i].in_platform_jar) ++in_jar;
+    Check(in_jar == 8, "platform: 8 rows live in android.jar");
+    Check(std::string(sigs[8].class_name) == "<app>/TieDirectReceiver" &&
+              std::string(sigs[8].method_name) == "<init>" &&
+              std::string(sigs[8].descriptor) == "()V" &&
+              !sigs[8].in_platform_jar,
+          "platform: row 9 is the carrier TieDirectReceiver.<init>()V");
+    Check(fs::is_regular_file(android_jar),
+          "platform: android.jar exists at " + android_jar);
+  }
+  if (fs::is_regular_file(android_jar)) {
+    auto t0 = std::chrono::steady_clock::now();
+    Diagnostics d;
+    BindingTable t = BindingTable::load({android_jar}, d);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count();
+    printf("platform: android.jar full load took %lld ms\n",
+           static_cast<long long>(ms));
+    Check(!d.has_errors(), "platform: android.jar loads clean");
+    Check(t.size() == 5981, "platform: android.jar has 5981 classes");
+    bool all_major_52 = true;
+    for (const auto& c : t.classes()) {
+      if (c.sources.empty() || c.sources[0].major != 52) {
+        all_major_52 = false;
+        break;
+      }
+    }
+    Check(all_major_52,
+          "platform: every android.jar class is major 52 (filter never "
+          "trips on this jar)");
+    Check(t.find_class("android/app/Activity") != nullptr &&
+              t.find_class("android/content/Context") != nullptr &&
+              t.find_class("android/content/Intent") != nullptr &&
+              t.find_class("android/net/Uri") != nullptr &&
+              t.find_class("android/content/IntentFilter") != nullptr &&
+              t.find_class("android/app/NativeActivity") != nullptr,
+          "platform: 6 framework classes present");
+    {
+      Diagnostics dv;
+      PlatformSignatureCheck res;
+      Check(VerifyPlatformSignatures(t, dv, &res) && !dv.has_errors() &&
+                res.checked == 8 && res.matched == 8 && res.missing.empty(),
+            "platform: all 8 platform signatures match android.jar");
+    }
+    // Negative: empty table -> one BND-134 per platform row.
+    {
+      Diagnostics dv;
+      BindingTable empty;
+      PlatformSignatureCheck res;
+      Check(!VerifyPlatformSignatures(empty, dv, &res) &&
+                res.matched == 0 && res.missing.size() == 8,
+            "platform: empty table misses all 8 signatures");
+      size_t n134 = 0;
+      for (const auto& item : dv.items())
+        if (item.code == "BND-134") ++n134;
+      Check(n134 == 8, "platform: empty table reports 8x BND-134");
+    }
+  }
+
+  // 15. DEP-1 convergence (design §4 item 7 / S2-N32): user deps +
+  // platform jar in ONE BindingTable. Greeting (no deps) unchanged.
+  {
+    // (a) no deps -> platform only, no errors, greeting behaviour kept.
+    Diagnostics d;
+    AndroidJarOptions o;
+    o.explicit_path = android_jar;
+    BindingTable t = LoadBindingsWithPlatform({}, o, BindingOptions{}, d);
+    Check(!d.has_errors() && t.find_method("android/app/Activity",
+                                           "requestPermissions",
+                                           "([Ljava/lang/String;I)V") !=
+                                 nullptr,
+          "dep1: empty deps load platform signatures (greeting unchanged)");
+    const ClassRecord* act = t.find_class("android/app/Activity");
+    Check(act != nullptr && !act->sources.empty() &&
+              !act->sources[0].packaged,
+          "dep1: platform classes recorded packaged=false (compile-only)");
+    // (b) a user dep jar + platform jar converge in one table.
+    fs::path tmp = fs::temp_directory_path() / "tiedirect-test-w9-dep1";
+    fs::create_directories(tmp);
+    std::string dep_jar = (tmp / "dep.jar").string();
+    WriteFileBytes(dep_jar, MakeZip({{"test/Foo.class",
+                                     MakeMinimalClass(52, "Foo.java")}}));
+    DependencyDecl decl;
+    decl.raw_path = dep_jar;
+    decl.resolved_path = dep_jar;
+    decl.packaged = true;
+    Diagnostics d2;
+    BindingTable t2 =
+        LoadBindingsWithPlatform({decl}, o, BindingOptions{}, d2);
+    const ClassRecord* foo = t2.find_class("test/Foo");
+    Check(!d2.has_errors() && foo != nullptr &&
+              t2.find_class("android/app/Activity") != nullptr,
+          "dep1: user dep + platform jar converge in one table");
+    Check(foo != nullptr && !foo->sources.empty() &&
+              foo->sources[0].packaged,
+          "dep1: user dep class keeps packaged=true");
+    // (c) major filter applies on the dep load path too.
+    std::string bad_jar = (tmp / "bad.jar").string();
+    WriteFileBytes(bad_jar, MakeZip({{"test/Bar.class",
+                                     MakeMinimalClass(53, "Bar.java")}}));
+    DependencyDecl bad_decl;
+    bad_decl.raw_path = bad_jar;
+    bad_decl.resolved_path = bad_jar;
+    bad_decl.packaged = true;
+    Diagnostics d3;
+    BindingTable t3 =
+        LoadBindingsWithPlatform({bad_decl}, o, BindingOptions{}, d3);
+    (void)t3;
+    Check(d3.has_errors() && HasCode(d3, "BND-121"),
+          "dep1: dep class major 53 -> BND-121 on the load path");
+    // (d) platform jar missing -> BND-133, no silent fallback.
+    Diagnostics d4;
+    AndroidJarOptions missing_o;
+    missing_o.explicit_path = (tmp / "no-such-android.jar").string();
+    BindingTable t4 =
+        LoadBindingsWithPlatform({}, missing_o, BindingOptions{}, d4);
+    (void)t4;
+    Check(d4.has_errors() && HasCode(d4, "BND-133"),
+          "dep1: missing platform jar -> BND-133, no hand-written "
+          "fallback");
+    fs::remove_all(tmp);
+    // (e) plain load({}) still returns an empty table without errors.
+    Diagnostics d5;
+    BindingTable t5 = BindingTable::load({}, d5);
+    Check(!d5.has_errors() && t5.size() == 0,
+          "dep1: BindingTable::load({}) unchanged (empty, no errors)");
   }
 
   printf("binding: %d/%d passed\n", g_checks - g_failures, g_checks);

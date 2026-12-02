@@ -29,6 +29,7 @@
 #include "../backend-aarch64/aarch64_backend.h"
 #include "../backend-dex/dex_backend.h"  // stage 2: carrier DEX emission
 #include "../backend-dex/dex_debug.h"   // stage 2: line-map file
+#include "../binding/android_jar.h"  // stage 2: platform jar (W9)
 #include "../binding/binding_table.h"
 #include "../binding/dt_validator.h"
 #include "../hir/hir_builder.h"
@@ -176,6 +177,26 @@ std::string Compilation::findStdlibDir(const std::string& argv0) {
   return "";
 }
 
+#if defined(TIECC_HAVE_PIPELINE)
+// Stage 2 (W9 integration, DEP-1): the platform android.jar loads only
+// when explicitly requested (--android-jar) or user deps are declared
+// (deps extraction still open; empty in stage 2) — option (B), so the
+// greeting program never needs the jar. LoadBindingsWithPlatform itself
+// always loads the jar (hard-fails BND-133 when missing), so the
+// condition lives here, in the caller.
+static BindingTable loadBindingsForPipeline(const BuildOptions& bo,
+                                            const ProjectConfig& cfg,
+                                            Diagnostics& diags) {
+  if (!bo.android_jar.empty()) {
+    AndroidJarOptions jar_opts;
+    jar_opts.explicit_path = bo.android_jar;
+    jar_opts.min_sdk = static_cast<uint16_t>(cfg.min_sdk);
+    return LoadBindingsWithPlatform({}, jar_opts, BindingOptions{}, diags);
+  }
+  return BindingTable::load({}, diags);
+}
+#endif
+
 int Compilation::run_diagnose(const std::vector<std::string>& files) {
 #if !defined(TIECC_HAVE_PIPELINE)
   (void)files;
@@ -184,7 +205,8 @@ int Compilation::run_diagnose(const std::vector<std::string>& files) {
 #else
   // 依赖提取（DEP-1）：@外部依赖库 的包清单须由 Sema 侧提供；问候程序无
   // 依赖，首版传空表。绑定表建好后供 Sema 查询。
-  BindingTable bindings = BindingTable::load({}, diags_);
+  BindingTable bindings =
+      loadBindingsForPipeline(options_.build, options_.config, diags_);
   if (diags_.has_errors()) return 1;
   // 集成期模型：全部文件共享一个 Sema（跨文件符号：主窗口: 活动
   // 跨 TU 解析；设计 §1.2.4 的多文件构造器，见偏差登记 D-INT-1）。
@@ -236,7 +258,7 @@ int Compilation::runPipeline(bool apk) {
   const ProjectConfig& cfg = options_.config;
 
   // ---- 绑定表（DEP-1：依赖包清单待 Sema 侧提供；问候程序无依赖） ----
-  BindingTable bindings = BindingTable::load({}, diags_);
+  BindingTable bindings = loadBindingsForPipeline(bo, cfg, diags_);
   if (diags_.has_errors()) return 1;
 
   // ---- 前端：全部 .t 文件先词法→解析，再共享一个 Sema（D-INT-1） ----
@@ -388,6 +410,12 @@ int Compilation::runPipeline(bool apk) {
   manifest_decl.capabilities = bo.capabilities;
   manifest_decl.package_name = cfg.package;
   manifest_decl.has_code = !dex.bytes.empty();  // C9: 与 DEX 存在性一致
+  // Stage 2 (W7 integration): carrier classes for manifest self-check
+  // C4 (each must appear in DEX class_defs) and C5 (components may
+  // point at carrier classes). Binary names come from the same
+  // CarrierSet the DEX was built from, so the two cannot diverge.
+  for (const CarrierClass& c : dex_backend.carriers().classes)
+    manifest_decl.carrier_classes.push_back(c.binary_name);
   manifest_decl.label = cfg.label;
   manifest_decl.so_name = out_name;
   manifest_decl.version_name = cfg.version_name;
@@ -396,6 +424,12 @@ int Compilation::runPipeline(bool apk) {
       generate_manifest_axml(manifest_decl, bindings, diags_);
   if (diags_.has_errors()) return 1;
   summary_.manifest_bytes = manifest_axml.size();
+  // Stage 2 (W7 integration): AAR-merge verbose line. The flag is only
+  // set when merge_aar_manifests ran (pipeline wiring deferred with
+  // DEP-1), so this never prints in stage 2.
+  if (bo.verbose && manifest_decl.aar_components_merged) {
+    std::cout << "manifest: merged AAR components" << std::endl;
+  }
 
   // ---- 打包：自查 C1–C9 → ZIP → 签名 v1+v2+v3 → 内存内自验 V-S1–V-S5 ----
   // （均在 Packaging::build_apk 内；不过即不写盘）
@@ -409,6 +443,7 @@ int Compilation::runPipeline(bool apk) {
   //（cmd_build 在构造 Compilation 前解析：密码文件 > 环境变量）。
   SigningConfig signing;
   signing.release = bo.release;
+  signing.sign = bo.sign;  // --no-sign: skip v1+v2+v3 (S2-N29)
   signing.keystore_path = bo.keystore;
   signing.key_alias = bo.key_alias;
   signing.password = bo.keystore_password;
@@ -417,6 +452,19 @@ int Compilation::runPipeline(bool apk) {
   packaging.set_abi(bo.abi);
   packaging.set_page_size(static_cast<size_t>(bo.page_size));
   packaging.set_dex_bytes(dex.bytes);  // 空 = 不写 classes.dex
+  // Stage 2 (W7 integration): C4/C5 inputs. dex_classes are the carrier
+  // binary names (in stage 2 the DEX holds only carrier classes);
+  // project_classes are the app's own IR class names; bindings is
+  // borrowed (alive through build_apk()).
+  std::vector<std::string> dex_classes;
+  for (const CarrierClass& c : dex_backend.carriers().classes)
+    dex_classes.push_back(c.binary_name);
+  packaging.set_dex_classes(std::move(dex_classes));
+  std::vector<std::string> project_classes;
+  for (const IrClass& c : ir_module->classes)
+    project_classes.push_back(c.qualified_name);
+  packaging.set_project_classes(std::move(project_classes));
+  packaging.set_bindings(&bindings);
   ApkFile apk_file = packaging.build_apk();
   if (diags_.has_errors()) return 1;
   summary_.package_seconds = secondsSince(package_start);

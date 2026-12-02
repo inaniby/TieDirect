@@ -33,10 +33,9 @@ bool isValidPackageName(const std::string& package);
 // IR 版本取 common/version.h 的 kIrVersion（与 ir/ir.h 同值）；哈希由构建期传入。
 std::string tieccVersionString();
 
-// 能力名校验：第 1 阶段已 seeded 的四项（STAGE1-DESIGN.md §6.1）。
-// 能力表本体是 src/manifest/capabilities.def（manifest 组所有）；
-// 此处只校验名字，未知能力名报 CLI-011。capabilities.def 落盘后，
-// 校验应改读该表（见偏差登记 D-CLI-4）。
+// 能力名校验：唯一表是 src/manifest/capabilities.def（manifest 组所有）；
+// 此处只校验名字，未知能力名报 CLI-301（W8，D-CLI-4/S2-N28；旧码 CLI-011
+// 只用于源码/清单侧的未知能力名，见 manifest_check/manifest_gen）。
 bool isKnownCapability(const std::string& name);
 std::string knownCapabilitiesList();  // 逗号分隔的已知能力名
 

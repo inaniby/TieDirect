@@ -186,6 +186,9 @@ class BindingTable {
 
   // Insert one parsed class (used by Load and by tests). Handles the
   // duplicate-class rule; returns false + diagnostic on conflict.
+  // The (class, method, descriptor) index is updated incrementally for
+  // the new class only (W9: a full rebuild per insert was O(n^2) and
+  // made the 5,981-class android.jar take 222 s to load).
   bool AddParsedClass(const ParsedClass& parsed, SourceRef source,
                       const BindingOptions& opts, Diagnostics& diags);
 
@@ -194,7 +197,6 @@ class BindingTable {
   std::unordered_map<std::string, size_t> by_binary_name_;
   std::unordered_map<std::string, std::pair<size_t, size_t>> by_method_key_;
 
-  void RebuildMethodIndex();
   static std::string MethodKey(const std::string& cls, const std::string& name,
                                const std::string& desc);
 };

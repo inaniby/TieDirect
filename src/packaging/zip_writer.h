@@ -42,6 +42,20 @@ std::vector<uint8_t> deflate_stored(const std::vector<uint8_t>& data);
 bool inflate_stored_blocks(const uint8_t* data, size_t len,
                            std::vector<uint8_t>* out);
 
+// Decode any raw DEFLATE stream (method 8 payload). With zlib linked
+// (TIECC_HAVE_ZLIB, see src/packaging/CMakeLists.txt) this inflates
+// real compressed streams too, so verify-apk keeps the old CLI's
+// ability to check APKs that were not built by tiecc; without zlib
+// it falls back to inflate_stored_blocks. `expected_size` is the
+// entry's uncompressed size from the central directory.
+bool inflate_entry_data(const uint8_t* data, size_t len,
+                        size_t expected_size, std::vector<uint8_t>* out);
+
+// True when this build linked zlib (inflate_entry_data handles real
+// compressed DEFLATE). Callers use it to tell "cannot inflate" apart
+// from "corrupt entry" and report the former as skipped, not FAIL.
+bool deflate_zlib_available();
+
 struct ZipCentralEntry {
   std::string name;
   uint16_t method = 0;

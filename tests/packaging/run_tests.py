@@ -39,6 +39,12 @@ PACKAGING = [
     "apk_verify.cpp",
     "packaging.cpp",
 ]
+# V-S7 needs the DEX emitter + independent verifier (W8). The emitter
+# reads carrier templates, which reference IrModule (build_carriers),
+# so ir.cpp comes along; leb128 is header-only.
+DEX = ["dex_emit.cpp", "dex_verify.cpp", "dex_debug.cpp",
+       "carrier_templates.cpp"]
+IR = ["ir.cpp"]
 
 
 def gen_capabilities_data() -> Path:
@@ -53,6 +59,20 @@ def gen_capabilities_data() -> Path:
     return out
 
 
+def have_zlib() -> bool:
+    # Probe: zlib headers + -lz link. Without zlib the build still
+    # works (stored-block DEFLATE fallback); compressed entries are
+    # then skipped, not failed (W8).
+    probe = BUILD / "zlib_probe.cpp"
+    probe.write_text('#include <zlib.h>\n'
+                     'int main() { return (int)inflateInit(0); }\n',
+                     encoding="utf-8")
+    r = subprocess.run(["g++", "-std=c++17", str(probe), "-lz", "-o",
+                        str(BUILD / "zlib_probe")],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+
+
 def main() -> int:
     if shutil.which("aarch64-linux-gnu-gcc") is None:
         print("packaging tests: aarch64-linux-gnu-gcc not found on PATH")
@@ -65,10 +85,16 @@ def main() -> int:
     sources += [str(SRC / "binding" / f) for f in BINDING]
     sources += [str(SRC / "manifest" / f) for f in MANIFEST]
     sources += [str(SRC / "packaging" / f) for f in PACKAGING]
+    sources += [str(SRC / "backend-dex" / f) for f in DEX]
+    sources += [str(SRC / "ir" / f) for f in IR]
     cmd = [
         "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
         f"-I{SRC}", f"-I{BUILD}", *sources, "-o", str(binary),
     ]
+    if have_zlib():
+        # Mirror the tiecc build (packaging/CMakeLists.txt): zlib when
+        # present, so DEFLATED entries are really checked.
+        cmd += ["-DTIECC_HAVE_ZLIB", "-lz"]
     print(" ".join(cmd))
     r = subprocess.run(cmd)
     if r.returncode != 0:
