@@ -1447,6 +1447,120 @@
   全部正确。
 - 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
 
+## D-INT-41（真机第八次重验：启动已通但 CAMERA 弹窗没出现，已修）
+
+- 编号：D-INT-41（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 16:19 报 + 上传 logcat
+  `02_12-16-17-33_327_0_ngay.log`，119 行）：新包 `0afbf6f7…` 全新
+  安装目录；`nativeloader: Load .../lib/arm64/libpermissiondemo.so
+  ... : ok`，TieDirectActivity 正常 launch/start/resume，全 log 无
+  FATAL、无 VerifyError、无 ClassNotFound——V1、V2 过。但启动后
+  CAMERA 系统弹窗没出现（V3 失败），用户另报黑屏；整份 log 零条
+  TieDirect 标签行、零条“权限结果”行；Activity 在启动约 4 秒后
+  pause/stop（用户见黑屏无弹窗后离开应用）。
+- 黑屏是本阶段预期状态（无绘制 API，与第 1 阶段问候程序的 V3 退化
+  “控制台形态 + APK 空壳”一致），不是本次任务的修复对象。
+- 诊断（按顺序，四步全查完）：
+  1. 演示工程 `examples/permission-demo/src/main.t`：创建完毕里确实
+     调了 `注册广播接收器("com.example.permissiondemo.PING")` 与
+     `请求权限("android.permission.CAMERA")`；sema 把后者决议为
+     CallBuiltin `td_request_permission`（事件号 = 申请权限完毕的
+     事件号、请求码按调用点确定性分配），IR 层另传接收者句柄 + 隐藏
+     参数（`src/ir/ir_builder.cpp` 1574–1620 行附近）。
+  2. 运行时入口分发：出包 .so 反汇编证实——
+     `ANativeActivity_onCreate`（0x4fa0）依次 `bl td_input_init` →
+     `td_alloc` → `__td_init` → `td_set_activity_handle` → 创建完毕
+     处理函数；`__td_init`（0x4b70）三次 `td_event_register`
+     （事件 1 创建完毕、2 申请权限完毕、4 获得广播）；创建完毕处理
+     函数（0x4c60）`bl td_register_receiver`（事件号 4）与
+     `bl td_request_permission`（事件号 2、请求码 1）。分发链本身
+     没断。
+  3. `td_request_permission` 的 JNI 路径：实现本身完整（查已授予 →
+     同步发事件；否则登记 pending → 建 String[] →
+     `Activity.requestPermissions`），但入口处 `td_jni_env()` 返回
+     NULL 即静默 return 0（无任何 log）。`g_td_java_vm` 全仓只在
+     `JNI_OnLoad` 里赋值（`src/runtime/td_runtime.c` 667/676 行）；
+     而 NativeActivity 是经 `android_dlopen_ext`（类加载器名字空间）
+     加载 .so，不走 `System.loadLibrary`，VM 从不调 `JNI_OnLoad`。
+     旁证：用户 logcat 里 `nativeloader: Load ... using class loader
+     ns clns-9 (caller=<unknown>): ok`——正是 android_dlopen_ext 的
+     加载路径（调用方未知，非 Java 层 loadLibrary）。于是
+     `td_jni_env()` 恒为 NULL，`td_request_permission` 与
+     `td_register_receiver` 双双静默 return 0；`td_set_activity_handle`
+     也在 env==NULL 处提前返回，mNativeHandle 没写上（有全局句柄
+     兜底）；`td_jni_init_cache()` 从未跑过，8 个缓存槽全是 0。以上
+     五处静默失败与“零条 TieDirect 行”严丝合缝。
+  4. 载体模板请求侧：结果回调（onRequestPermissionsResult → native
+     转发器）早已接线，但发起请求的那一侧没有任何别的调用方——唯一
+     的发起路径就是第 2 步的创建完毕处理函数 →
+     `td_request_permission`，断点就在第 3 步的 NULL env。
+  - 根因一句话：设计全线假设 `JNI_OnLoad` 会跑（STAGE2-DESIGN.md
+    §1.2.2、§3.3、§4 与第 1 阶段 §4.5：“JavaVM* 由 JNI_OnLoad
+    保存”），但 NativeActivity 加载 .so 不触发 `JNI_OnLoad`，
+    `g_td_java_vm` 恒为 NULL，所有 JNI 内置静默失败。
+  - 顺带闭合第 1 阶段悬案：`td_print`（文本.输出）在 Android 下走
+    `__android_log_print`（标签 TieDirect），不是 stdout——问候程序
+    的“你好 TieDirect”没被用户确认过是验证口径问题（从未有人在真
+    机上跑 `logcat -s TieDirect` 核对），不是代码问题；演示程序的
+    处理函数经反汇编证实会跑，修好 VM 后 V4/V5 的“权限结果 …”行
+    会出现在 logcat 里。
+- 修复（`src/runtime/td_runtime.c` + `td_runtime.h`）：
+  - `td_input_init`：取 `act->vm`（NDK 结构，vm 在 +8 偏移）存进
+    `g_td_java_vm`，随即调 `td_jni_init_cache()`（幂等，有
+    `g_td_jni_cache_ready` 守卫）。跑在主线程、在 `__td_init` 与创建
+    完毕处理函数之前，所以处理函数的每次 JNI 调用都有 live env。
+    `act->vm == NULL` 时跳过（宿主测试的 fake activity 无 vm，保持
+    no-op）。`JNI_OnLoad` 保留为第二路径（同一 VM；缓存初始化幂等）。
+  - `td_jni_init_cache` 的 `static int ready` 改为文件级
+    `g_td_jni_cache_ready`（行为不变），供测试复位用。
+  - 新增测试钩子 `td_test_reset_jni()`（沿用 `td_test_reset_receiver`
+    的先例）：清 VM、清线程 env、清 ready 位、清 16 个缓存槽，模拟
+    JNI_OnLoad 从未跑过的全新进程。
+  - 过时注释订正：`g_td_java_vm` 与缓存槽注释里的“由 JNI_OnLoad 保
+    存/填充”改为“JNI_OnLoad 或 td_input_init（D-INT-41）”。设计文档
+    STAGE2-DESIGN.md §1.2.2/§3.3/§4 的同一前提已证伪，留待设计稿下
+    次修订时改（本轮只改报告与代码注释）。
+- 回归测试：
+  - 运行时套件新增 `test_input_init_vm`（24 例）：fake JNI +
+    `td_test_reset_jni()`，全程不调 `JNI_OnLoad`——先以 vm=NULL 的
+    activity 调 `td_input_init`，断言 `td_jni_env()==NULL` 且
+    `td_request_permission(CAMERA, 事件 5, 请求码 43)==0`、无 void
+    调用（复现真机静默失败）；再把 `vm` 置为 fake JavaVM 重调，断
+    言 env 非空、FindClass/GetMethodID 各 +8、两个缓存槽非空；
+    `td_request_permission` 返回 1 且 fake 录到一次
+    `requestPermissions` 调用（对象 = Activity、方法 = 缓存槽、
+    String[] 含 CAMERA、请求码 43、数组长 1、新串为
+    `android.permission.CAMERA`）、pending 表有该条目；二次
+    `td_input_init` 幂等（FindClass 计数不变）；
+    `td_set_activity_handle` 的 mNativeHandle 写入也恢复
+    （SetLongField 计数 +1、对象/字段/值全对）；末尾清掉 code 43
+    的 pending 条目。
+  - 负向对照：临时撤掉 `td_input_init` 里的 VM 捕获重跑，新增测试
+    16 处红（279→263），恢复后全绿。
+  - 后端套件 wrapper 断言加一项（D-INT-41）：
+    `ANativeActivity_onCreate` 的 CALL26 重定位里须有创建完毕处理
+    函数（`mangle_name(kWindow + ".创建完毕")`），即分发到创建完毕
+    有发射期断言。
+- 全量复验：**TOTAL: 2212 passed, 0 failed, 0 skipped**（基线 2187
+  +25：runtime 255→279（+24）、native 566→567（+1，后端 wrapper
+  断言）；binding 83、cli 73、dex 826、hir 10、ir 35、lexer 7、
+  manifest 109、packaging 179、parser 8、permission 5、sema 30、e2e
+  1）。构建 0 警告。
+- 新演示 APK：`stage2/permission-demo.apk`，**46,454 字节**，SHA-256
+  `94978029d7dca380b3f20a9b5ff37900842ca7bd43d8b52a6fb5806c8ec7d0db`
+  （旧包 45,782 字节 `0afbf6f7…` 作废——体积变大 672 字节是因 .so
+  里多了 VM 捕获 + 缓存初始化 + 测试复位函数）。两次独立构建逐字节
+  一致。出包 .so 反汇编复核：新 `td_input_init` 里
+  `ldr x8, [x0, #0x8]`（取 vm）→ 非空判断 → 存入 `g_td_java_vm` →
+  `bl td_jni_init_cache`，与修复一致。三重验证全过：tiecc
+  verify-apk PASS（10 项）；apksigner rc=0，v2 ✓、v3 ✓（v1 false
+  为自研签名既有形态）；aapt2：package、minSdk=26、targetSdk=35、
+  CAMERA、hasCode=true、主 Activity、exported=true、
+  configChanges=4000、launchMode=1、screenOrientation=-1、lib_name=
+  `permissiondemo`、label=`权限演示`，全部正确。
+- 真机待用户重验 V3（W12，见下节）；主机全绿不代替真机。V1/V2 已在
+  第八次重验过（见本节现象段的用户 logcat 证据）。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
@@ -1504,3 +1618,8 @@
 - D-INT-40 已修（见上节；新演示 APK 45,782 字节
   `0afbf6f7…`，旧包 `e432f013…` 作废；全量复验 2187/2187）。真机
   V1–V7 待用户用新包重验（W12）。
+- D-INT-41 已修（见上节；新演示 APK 46,454 字节
+  `94978029…`，旧包 `0afbf6f7…` 作废；全量复验 2212/2212）。用户
+  2026-12-02 16:18 贴第八次重验 logcat：V1、V2 过（.so 已解出并加
+  载，D-INT-40 修复真机证实有效），V3 失败（CAMERA 弹窗没出现，
+  根因见 D-INT-41）。真机 V3–V7 待用户用新包重验（W12）。

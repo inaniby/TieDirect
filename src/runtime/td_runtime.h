@@ -257,6 +257,11 @@ int32_t td_register_receiver(void* handle, const TdString* action,
 // from the system (there is no unregister API in stage 2).
 void td_test_reset_receiver(void);
 
+// Test-only state reset: forget the JavaVM/JNIEnv* and the JNI cache
+// slots (simulates a fresh process in which JNI_OnLoad never ran, i.e.
+// the NativeActivity load path, D-INT-41). Never called by app code.
+void td_test_reset_jni(void);
+
 #ifdef __cplusplus
 }
 #endif

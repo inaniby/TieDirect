@@ -1314,6 +1314,7 @@ void test_stage2_native_wiring() {
   }
   // Wrapper: CALL26 to td_input_init and td_set_activity_handle, an
   // adrp to the callback table, the 16-byte spill (sub/add sp,#16),
+  // a CALL26 to the 创建完毕 handler (D-INT-41: the entry dispatch),
   // and no __td_init call (this module has none).
   const ElfSectionInfo* wrap = elf.find(".text.ANativeActivity_onCreate");
   CHECK(wrap != nullptr);
@@ -1321,6 +1322,7 @@ void test_stage2_native_wiring() {
     std::vector<ElfReloc> relocs =
         read_relocs(elf, ".rela.text.ANativeActivity_onCreate");
     bool saw_input_init = false, saw_set_handle = false, saw_init = false;
+    bool saw_handler = false;
     bool saw_cb_table = false;
     size_t cbs_index = 0;
     for (size_t i = 0; i < elf.sections.size(); ++i) {
@@ -1336,6 +1338,10 @@ void test_stage2_native_wiring() {
             mangle_name(std::string(kWindow) + ".__td_init")) {
           saw_init = true;
         }
+        if (syms[r.sym].name ==
+            mangle_name(std::string(kWindow) + ".创建完毕")) {
+          saw_handler = true;
+        }
       }
       if (r.type == 275 &&  // ADR_PREL_PG_HI21, section symbol
           r.sym < syms.size() &&
@@ -1347,6 +1353,7 @@ void test_stage2_native_wiring() {
     CHECK(saw_input_init);
     CHECK(saw_set_handle);
     CHECK(!saw_init);
+    CHECK(saw_handler);
     CHECK(saw_cb_table);
     std::vector<uint8_t> code = elf.section_bytes(*wrap);
     std::vector<uint32_t> words;

@@ -1156,6 +1156,85 @@ static void test_permission_builtins(void) {
                "android.intent.action.BOOT_COMPLETED") == 0);
 }
 
+// td_input_init takes the JavaVM from the activity (D-INT-41).
+// The device loads the .so via NativeActivity (android_dlopen_ext),
+// so JNI_OnLoad never runs: before the fix, td_jni_env() stayed NULL
+// and every JNI builtin silently no-op'd (no permission dialog, no
+// TieDirect log line at all). The test drives the device sequence
+// with the fake JNI and no JNI_OnLoad call anywhere in the path;
+// reverting the fix makes the post-init CHECKs fail.
+static void test_input_init_vm(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  g_exception_pending = 0;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = NULL;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString perm = make_td_string("android.permission.CAMERA");
+
+  // Activity known, VM unknown (the pre-fix device state): the
+  // permission request silently fails, no JNI call is issued.
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() == NULL);
+  g_call_void_count = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 43) == 0);
+  CHECK(g_call_void_count == 0);
+
+  // The activity carries the VM: init fills the JNI cache and the
+  // request goes out with the permission and the request code.
+  int find_before = g_find_class_count;
+  int method_before = g_get_method_count;
+  g_fake_activity.vm = g_vm_table;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(g_find_class_count == find_before + 8);
+  CHECK(g_get_method_count == method_before + 8);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
+  g_call_int_ret = -1;  // not granted -> dialog path
+  g_call_void_count = 0;
+  g_new_object_array_count = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 43) == 1);
+  CHECK(g_call_void_count == 1);
+  CHECK(g_call_void_obj == FAKE_ACTIVITY_OBJ);
+  CHECK(g_call_void_method ==
+        td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS));
+  CHECK(g_call_void_arg0 == FAKE_PERM_ARRAY);
+  CHECK(g_call_void_arg1 == 43);
+  CHECK(g_new_object_array_count == 1);
+  CHECK(g_new_object_array_len == 1);
+  CHECK(strcmp(g_new_string_utf_arg, "android.permission.CAMERA") == 0);
+  void* lookup_handle = NULL;
+  int32_t lookup_event = -1;
+  CHECK(td_request_lookup(TD_REQUEST_PERMISSION, 43, &lookup_handle,
+                          &lookup_event) == 1);
+  CHECK(lookup_handle == h1 && lookup_event == 5);
+
+  // Second init is idempotent (no second cache fill).
+  int find_after = g_find_class_count;
+  td_input_init(&g_fake_activity);
+  CHECK(g_find_class_count == find_after);
+
+  // The mNativeHandle write path also comes alive (it early-returned
+  // on NULL env before the fix).
+  g_set_long_field_count = 0;
+  g_set_long_field_obj = NULL;
+  g_set_long_field_id = NULL;
+  g_set_long_field_value = 0;
+  td_set_activity_handle(h1);
+  CHECK(g_set_long_field_count == 1);
+  CHECK(g_set_long_field_obj == FAKE_ACTIVITY_OBJ);
+  CHECK(g_set_long_field_id == FAKE_FIELD_ID);
+  CHECK(g_set_long_field_value == (int64_t)(intptr_t)h1);
+
+  // Clean up the pending entry so later tests start fresh.
+  td_request_remove(TD_REQUEST_PERMISSION, 43);
+}
+
 // Request table: update-in-place, lookup, remove, full -> 0.
 static void test_request_table(void) {
   static char h_obj;
@@ -1181,6 +1260,7 @@ int main(void) {
   test_input_pump();
   test_forwarders();
   test_permission_builtins();
+  test_input_init_vm();
   test_request_table();
   printf("runtime: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

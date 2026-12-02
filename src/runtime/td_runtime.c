@@ -125,8 +125,11 @@ enum {
 
 static _Thread_local int32_t g_last_jni_error = 0;
 
-// JavaVM* saved by JNI_OnLoad; the JNIEnv* cache is thread-local
-// (design §4.5: a global JNIEnv* would be wrong under threads).
+// JavaVM* saved by JNI_OnLoad or taken from ANativeActivity->vm in
+// td_input_init (D-INT-41: NativeActivity loads the .so with
+// android_dlopen_ext, never via System.loadLibrary, so the VM never
+// calls JNI_OnLoad); the JNIEnv* cache is thread-local (design §4.5:
+// a global JNIEnv* would be wrong under threads).
 static void* g_td_java_vm = NULL;
 static _Thread_local void* g_td_env = NULL;
 
@@ -412,7 +415,8 @@ void td_set_last_jni_error(int32_t code) { g_last_jni_error = code; }
 // JNI layer (stage 2, D-BE-12 / §4.5).
 //
 // The backend emits one .bss slot pair per fixed framework cache item
-// (td_jni_cache.h); the runtime fills them here at JNI_OnLoad.
+// (td_jni_cache.h); the runtime fills them here at JNI_OnLoad or from
+// td_input_init (D-INT-41).
 // Callers read them back through td_jni_cached_class/method.
 // ---------------------------------------------------------------------------
 
@@ -702,9 +706,12 @@ void* td_jni_env(void) {
   return NULL;
 }
 
+// File scope (not function-static) so td_test_reset_jni can forget a
+// filled cache and simulate a fresh process (D-INT-41).
+static int g_td_jni_cache_ready = 0;
+
 void td_jni_init_cache(void) {
-  static int ready = 0;
-  if (ready) return;
+  if (g_td_jni_cache_ready) return;
   void* env = td_jni_env();
   if (env == NULL) return;  // No JVM (host runs): slots stay zero.
   for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
@@ -723,7 +730,7 @@ void td_jni_init_cache(void) {
     }
     *kTdJniMethodSlots[n] = mid;
   }
-  ready = 1;
+  g_td_jni_cache_ready = 1;
 }
 
 void* td_jni_cached_class(int32_t slot) {
@@ -787,6 +794,22 @@ void td_input_init(void* activity) {
   if (activity == NULL) return;
   ANativeActivity* act = (ANativeActivity*)activity;
   g_td_activity = act;
+  // D-INT-41: take the JavaVM from the activity struct and fill the
+  // JNI cache now. NativeActivity loads the .so with
+  // android_dlopen_ext (class-loader namespace), never via
+  // System.loadLibrary, so the VM never calls JNI_OnLoad and
+  // g_td_java_vm stayed NULL: every JNI builtin then failed silently
+  // (td_jni_env() == NULL -> early return, no log), which is why the
+  // permission dialog never appeared and logcat showed zero
+  // TieDirect lines. This runs on the main thread, before __td_init
+  // and the 创建完毕 handler, so every JNI call the handler makes has
+  // a live env. Idempotent: the cache fill is guarded by
+  // g_td_jni_cache_ready, and a later JNI_OnLoad (if the .so is ever
+  // loaded via System.loadLibrary) saves the same VM again.
+  if (act->vm != NULL) {
+    g_td_java_vm = act->vm;
+    td_jni_init_cache();
+  }
   if (act->callbacks == NULL) return;
   // The backend wrapper assigns the same pair in emitted code; this
   // re-assignment is idempotent and keeps the runtime correct when
@@ -1414,4 +1437,18 @@ void td_test_reset_receiver(void) {
     g_td_receiver_action = NULL;
   }
   g_td_receiver_obj = NULL;
+}
+
+// Test-only: forget the JavaVM/JNIEnv* and the JNI cache (simulates a
+// fresh process in which JNI_OnLoad never ran, i.e. the NativeActivity
+// load path, D-INT-41). Follows td_test_reset_receiver. Never called
+// by app code.
+void td_test_reset_jni(void) {
+  g_td_java_vm = NULL;
+  g_td_env = NULL;
+  g_td_jni_cache_ready = 0;
+  for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
+    *kTdJniClassSlots[n] = NULL;
+    *kTdJniMethodSlots[n] = NULL;
+  }
 }
