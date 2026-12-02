@@ -156,12 +156,12 @@ struct CarrierSet {
 |---|---|
 | `td_event_register` / `td_event_fire` 做实 | 注册表：`(handle, class_name, event_no) → fn_ptr`（定长数组 256 项，满即 `td_panic`——注册表满是编译器 bug，不是运行时错误）；`td_event_fire` 按键查表、调处理块函数（签名 `(handle, args_ptr)`，见 S2-N26），返回值按 S2-N27 打包回 `i64`；查不到注册项即 logcat 警告 + 返回 0（不崩溃——事件未订阅时静默丢弃，与第 1 阶段“事件块未订阅报 TD-F-311”的编译期检查互补） |
 | 输入泵（D-INT-26，见 §5） | 新增 `td_input_init(ANativeActivity*)`、`td_on_input_queue_created/destroyed`、`td_on_input(fd, events, data)`；BACK 键 → `ANativeActivity_finish`（带防重复标志 `g_td_finished`） |
-| 权限 JNI 调用 | 新增 `td_request_permission` / `td_check_permission` / `td_should_show_rationale` / `td_register_receiver`（§3.3）；全部经 `td_jni_env()` 取 `JNIEnv*`（`JavaVM*` 由 `JNI_OnLoad` 保存，沿用第 1 阶段），每次 JNI 调用后检查异常 → `td_last_jni_error`（第 1 阶段 §4.5 的机制） |
-| JNI 缓存初始化（D-BE-12） | 新增 `td_jni_init_cache()`：填充 `.bss` 缓存槽（jclass/jmethodID，见 §1.2.3）；由 `JNI_OnLoad` 调一次（只调一次，静态守卫位防重入，与 `__td_init_all` 同形态） |
+| 权限 JNI 调用 | 新增 `td_request_permission` / `td_check_permission` / `td_should_show_rationale` / `td_register_receiver`（§3.3）；全部经 `td_jni_env()` 取 `JNIEnv*`（`JavaVM*` 由 `td_input_init` 从 `ANativeActivity->vm` 取——W13 订正（D-INT-41）：NativeActivity 经 `android_dlopen_ext` 加载 .so，VM 从不调 `JNI_OnLoad`，第 1 阶段“`JNI_OnLoad` 保存 `JavaVM*`”的前提已被真机证伪），每次 JNI 调用后检查异常 → `td_last_jni_error`（第 1 阶段 §4.5 的机制） |
+| JNI 缓存初始化（D-BE-12） | 新增 `td_jni_init_cache()`：填充 `.bss` 缓存槽（jclass/jmethodID，见 §1.2.3）；由 `td_input_init` 调一次（W13 订正（D-INT-41）：原定由 `JNI_OnLoad` 调——`JNI_OnLoad` 从不跑，改由 `td_input_init` 在 `__td_init` 与创建完毕之前调；只调一次，静态守卫位防重入，与 `__td_init_all` 同形态） |
 
 #### 1.2.3 `src/backend-aarch64/`——原生后端（两处改动）
 
-1. **D-BE-12：JNI 缓存槽 `.bss` 发射**。后端为每个“（类，方法/字段）”缓存项发一个 `.bss` 槽：`__td_jni_cache_<n>`（8 字节指针槽，零初始化）。缓存项的登记表由后端在发射期从两处收集：(a) IR 里的 `call_binding` 节点（第 1 阶段已发 JNI 调用的位置）；(b) 第 2 段新增的运行时权限/广播调用点（由 `td_runtime.c` 的调用表提供登记清单——运行时侧的缓存项由运行时自己登记，后端只发槽，见 §1.2.2 的 `td_jni_init_cache`）。槽的填充时机：`JNI_OnLoad` → `td_jni_init_cache()`（首次填充，`FindClass` 结果转 `NewGlobalRef` 后存槽；`GetMethodID`/`GetFieldID` 结果直接存槽）。填充失败（类/方法找不到）即 `td_panic`（ fail-closed：缺失的绑定在启动期就炸，不等到调用点）。槽的读取：调用点直接读槽（`ldr xN, [__td_jni_cache_<n>]`），不每次 `FindClass`。
+1. **D-BE-12：JNI 缓存槽 `.bss` 发射**。后端为每个“（类，方法/字段）”缓存项发一个 `.bss` 槽：`__td_jni_cache_<n>`（8 字节指针槽，零初始化）。缓存项的登记表由后端在发射期从两处收集：(a) IR 里的 `call_binding` 节点（第 1 阶段已发 JNI 调用的位置）；(b) 第 2 段新增的运行时权限/广播调用点（由 `td_runtime.c` 的调用表提供登记清单——运行时侧的缓存项由运行时自己登记，后端只发槽，见 §1.2.2 的 `td_jni_init_cache`）。槽的填充时机：`td_input_init` → `td_jni_init_cache()`（W13 订正（D-INT-41）：原写 `JNI_OnLoad` → `td_jni_init_cache()`——`JNI_OnLoad` 从不跑；首次填充，`FindClass` 结果转 `NewGlobalRef` 后存槽；`GetMethodID`/`GetFieldID` 结果直接存槽）。填充失败（类/方法找不到）即 `td_panic`（ fail-closed：缺失的绑定在启动期就炸，不等到调用点）。槽的读取：调用点直接读槽（`ldr xN, [__td_jni_cache_<n>]`），不每次 `FindClass`。
 2. **wrapper 接线（`ANativeActivity_onCreate` 生成代码）**：第 1 阶段的 wrapper 只做三件事（建主窗口实例、调 `创建完毕`、返回）。第 2 段加两件：(a) 设 `activity->callbacks->onInputQueueCreated/onInputQueueDestroyed` 指向运行时函数（§5.2）；(b) 调 `td_input_init(activity)`（D-INT-26 已定进第 2 段，P2-2；(a)(b) 都发）。另：主窗口实例句柄建成后立即写入运行时全局句柄（`g_td_activity_handle`，供载体类回调的后备路径，见 §2.3）与载体 Activity 的 `mNativeHandle` 字段（经 JNI `SetLongField`，见 §2.3）。
 
 #### 1.2.4 `src/manifest/`——Manifest 泛化（第 2 段落地）
@@ -192,7 +192,7 @@ struct CarrierSet {
 #### 1.2.7 `src/binding/`——绑定（DEP-1 接线 + 平台绑定源）
 
 - **DEP-1 接线**：`driver` 把 `@外部依赖库` 解析出的包清单（路径、`不打包`、`排除`）传给 `BindingTable::load()`（第 1 阶段传空表）；问候程序无依赖，行为不变。
-- **平台绑定源（android.jar）**：编译器读平台 jar 作 framework 类的绑定源（第 2 段只需要 6 个类的方法签名，见 §3.3 的清单）。发现顺序：`--android-jar <路径>` > 环境变量 `TIECC_ANDROID_JAR` > `$ANDROID_HOME/platforms/android-<minSdk>/android.jar` > `$HOME/workspace/aster-tiecode-plugin/tools/android.jar`（本机已验证存在：9,914,912 字节、5,985 条目、含 `android/app/Activity` 与 `android/app/NativeActivity`，`Activity.class` major 52；有效 API 级别待 W10 核实并写入阶段报告——该 jar 未在 MANIFEST 里写 API 级别，`OnBackInvokedDispatcher` 存在说明 API ≥ 33）。找不到即报错 BND-131（新增，见附录 A），绝不静默回落手写表（手写表无法逐项对 class 文件校验，违背总纲 §4.2 的校验原则）。
+- **平台绑定源（android.jar）**：编译器读平台 jar 作 framework 类的绑定源（第 2 段只需要 6 个类的方法签名，见 §3.3 的清单）。发现顺序：`--android-jar <路径>` > 环境变量 `TIECC_ANDROID_JAR` > `$ANDROID_HOME/platforms/android-<minSdk>/android.jar` > `$HOME/workspace/aster-tiecode-plugin/tools/android.jar`（本机已验证存在：9,914,912 字节、5,985 条目、含 `android/app/Activity` 与 `android/app/NativeActivity`，`Activity.class` major 52；有效 API 级别待 W10 核实并写入阶段报告——该 jar 未在 MANIFEST 里写 API 级别，`OnBackInvokedDispatcher` 存在说明 API ≥ 33）。找不到即报错 BND-133（W13 订正：附录 A.3 原写 BND-131——BND-131 在第 1 阶段已被定义（“重复类内容不同”），按 §0.5“只加不改”不得复用；平台 jar 找不到改用 BND-133，平台方法签名缺失用 BND-134，见附录 A.3），绝不静默回落手写表（手写表无法逐项对 class 文件校验，违背总纲 §4.2 的校验原则）。D-W9-1（W13 确认写入）：`--android-jar` / `TIECC_ANDROID_JAR` 已设但文件不存在时，立即报 BND-133，不继续往下找（显式指定的路径不存在是配置错误，不是“未找到”——继续找会掩盖拼写错误）。性能基线（W9 实测，单列）：android.jar 整读约 1.5 秒（方法索引 O(n²) 修复前 222,430 ms；修复后 ~1,500 ms，套件内 943 ms，H12 基线参考值 1,456 ms；与“48 包 < 500 ms”不是同一量级，见报告 W9 节）。
 - **过滤**：平台 jar 的 class major 同样走 major ≤ 52 的过滤表（第 0 段 P0-2 的阈值）；平台 jar 只读、不打包（其类永不进 DEX——DEX 里只有载体类与应用类，framework 类只以类型/方法引用的形态出现）。
 
 #### 1.2.8 `src/sema/` 与 `src/hir/`——两处小改动
@@ -230,7 +230,7 @@ IR 事件表 + ManifestDecl ──┤
         ManifestGen  apk_verify.*  signer (--no-sign)
          (hasCode)   (V-S6/V-S7)   (v1 RSA: bignum)
 
-td_runtime.c ◄── JNI_OnLoad (JavaVM* + td_jni_init_cache)
+td_runtime.c ◄── td_input_init (JavaVM* 取自 ANativeActivity->vm + td_jni_init_cache；W13 订正：JNI_OnLoad 从不跑）
      │  ▲
      │  └── td_event_fire ←── Java_* 转发函数（.so 导出）
      │
@@ -326,7 +326,7 @@ WebViewClient / WebChromeClient、TTS 监听器（`OnInitListener` / `UtteranceP
   1. **主路**：载体类的 `mNativeHandle` 字段。主窗口实例建成后（wrapper 内，`ANativeActivity_onCreate`），原生侧经 JNI `SetLongField` 把句柄写进载体实例的字段（载体实例即 Activity 本身：`activity->clazz` 就是 `TieDirectActivity` 实例；Receiver 实例由 `td_register_receiver` 建，建完立即写字段）。字段只写一次，重复写即 logcat 警告（防重复初始化）。
   2. **备路**：运行时全局句柄 `g_td_activity_handle`（wrapper 建实例后即写）。转发函数读字段得 0 时回退到全局句柄；两者都为 0 即 logcat 记 `FATAL` 级一行并丢弃本次回调（fail-closed：不带野句柄进分发器）。
   3. **时序保证**：回调只可能发生在原生侧主动发起的请求之后（权限申请、广播注册都由原生侧发起），而发起点都在句柄写完之后；故字段为空的回调在正常流程里到不了，不存在竞态。备路只是防御性编程，不是时序依赖。
-- **注册方式**：维持静态注册（S2-N4；第 1 阶段 §4.6 定一期静态注册，第 2 段不切；`RegisterNatives` 的取舍见 §11 P2-4，已定维持静态）。`JNI_OnLoad` 不变（保存 `JavaVM*`、调 `__td_init_all`、返回 `JNI_VERSION_1_6`），另加调 `td_jni_init_cache()`（D-BE-12，见 §1.2.2）。
+- **注册方式**：显式 `RegisterNatives`（W13 订正，D-INT-45：设计原定“维持静态注册”（S2-N4、§11 P2-4），真机证实静态注册在 NativeActivity 加载路径下是死路——.so 经 `android_dlopen_ext` 加载，ART 按名解析搜不到 `Java_*` 符号，且 `JNI_OnLoad` 从不跑（D-INT-41）。改为 `td_input_init` 里 `td_jni_init_cache()` 之后调 `td_register_carrier_natives()`：对 DEX 里 3 个 static native 方法（access_flags 0x109）先 `GetStaticMethodID` 探查（D-INT-46 订正：`GetMethodID` 只解析实例方法，探静态方法全 miss）再 `RegisterNatives`，直传 C 函数指针；静态导出符号保留（无害）。`JNI_OnLoad` 保留为第二路径（只做缓存初始化备用），不做注册；`JavaVM*` 由 `td_input_init` 从 `ANativeActivity->vm` 取（D-INT-41）。
 - **转发函数的实现位置**：三个 `Java_*` 函数由原生后端按第 1 阶段 §4.6 的导出形态发进 `.so`（函数体由后端生成，不是手写 C——函数体做四件事：数组/字符串转换 → 查请求表（权限）或直接取参（广播）→ `td_event_fire` → 返回；转换细节见 §3.3）。链接根已含 `Java_*`（第 1 阶段 §4.8），不用改链接驱动。链接后自验核对 DEX 引用的全部 native 方法在 `.so` 动态符号表中存在，缺失即报 PKG-448（新增码，见附录 A）。
 
 ### 2.4 发射器形态（`dex_emit.*`）
@@ -360,7 +360,7 @@ WebViewClient / WebChromeClient、TTS 监听器（`OnInitListener` / `UtteranceP
 | 权限状态机（§3.2） | 原生 `.so`（`td_runtime.c`） | 状态是应用状态；DEX 只传原始回调参数 |
 | 输入泵（§5） | 原生 `.so`（`td_runtime.c` + wrapper） | NativeActivity 回调的原生侧 |
 | JNI 缓存槽（D-BE-12） | 原生 `.so` 的 `.bss` | 方法 ID 缓存是原生侧的 |
-| `JNI_OnLoad` | 原生 `.so` | 保存 `JavaVM*` + 初始化缓存 |
+| `JNI_OnLoad`（第二路径） | 原生 `.so` | 仅作缓存初始化备用；`JavaVM*` 由 `td_input_init` 从 `ANativeActivity->vm` 取（W13 订正，D-INT-41：NativeActivity 经 `android_dlopen_ext` 加载 .so，VM 从不调 `JNI_OnLoad`） |
 
 ### 2.7 行号映射与调试信息取舍
 
@@ -456,7 +456,9 @@ WebViewClient / WebChromeClient、TTS 监听器（`OnInitListener` / `UtteranceP
 | 建过滤器 | `android/content/IntentFilter` | `<init>` | `(Ljava/lang/String;)V` |
 | 建接收器 | `TieDirectReceiver`（载体类） | `<init>` | `()V` |
 
-- **调用约定**：全部经 `td_jni_env()` 取 `JNIEnv*`（`JavaVM*` 由 `JNI_OnLoad` 保存）；`FindClass` / `GetMethodID` 结果走 D-BE-12 缓存槽（首次填充在 `td_jni_init_cache()`，失败即 `td_panic`）；每次调用后 `ExceptionCheck` → 有异常则 `ExceptionClear` + `td_set_last_jni_error()` + 返回失败值（第 1 阶段 §4.5 的机制）；字符串往返用 `GetStringUTFChars` / `NewStringUTF`（内部 UTF-8，第 1 阶段 §11 第 35 条提案 (a) 的先行形态）。
+> W13 订正（D-INT-46）：上表“注册接收器”一行是 2-arg 形态，它仍是平台真实方法；但第 2 段运行时优先调 3-arg `(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;I)Landroid/content/Intent;`（flag `RECEIVER_EXPORTED` = 2），API 34 以下回退 2-arg——2-arg 在 Android 14+ 上对非系统广播抛 `SecurityException`。见 §3.5。
+
+- **调用约定**：全部经 `td_jni_env()` 取 `JNIEnv*`（`JavaVM*` 由 `td_input_init` 从 `ANativeActivity->vm` 取——W13 订正（D-INT-41）：`JNI_OnLoad` 从不跑）；`FindClass` / `GetMethodID` 结果走 D-BE-12 缓存槽（首次填充在 `td_jni_init_cache()`，失败即 `td_panic`）；每次调用后 `ExceptionCheck` → 有异常则 `ExceptionClear` + `td_set_last_jni_error()` + 返回失败值（第 1 阶段 §4.5 的机制）；字符串往返用 `GetStringUTFChars` / `NewStringUTF`（内部 UTF-8，第 1 阶段 §11 第 35 条提案 (a) 的先行形态）。
 - **转发函数的转换**：`nativeOnPermissionResult` 把 `String[]` + `int[]` 转为（权限名 UTF-8 串、已授予布尔），按请求码查表得 `(handle, event_no)`，拼 `TdEventArgs`（权限结果结构体）调 `td_event_fire`；`nativeOnActivityResult` 把 `Intent` 取 `getData()` → `Uri.toString()`（null → 空串转 `空`），拼结构体调 `td_event_fire`；`nativeOnBroadcast` 把 `jstring` 转 UTF-8 串，拼结构体调 `td_event_fire`。转换失败（数组长度异常、字符串取不到）即按“拒绝/空”处理并记 logcat，不抛异常回 Java（Java 侧的转发方法声明为 `void`，无返回值可报）。
 
 ### 3.4 状态查询与诊断
@@ -472,8 +474,8 @@ WebViewClient / WebChromeClient、TTS 监听器（`OnInitListener` / `UtteranceP
 
 ### 3.5 广播接收器（动态注册，S2-N20）
 
-- **注册**：`注册广播接收器(动作)` → `td_register_receiver`：建 `TieDirectReceiver` 实例（`NewObject`，写 `mNativeHandle` 字段）→ 建 `IntentFilter(动作)` → `registerReceiver(receiver, filter)` → 实例转 `NewGlobalRef` 存 `.bss` 槽（防 GC 回收；第 2 段只支持一个接收器实例——重复注册同一动作即返回假并记 logcat；多动作接收器是第 3 段的事）。
-- **注销**：第 2 段不提供注销 API（接收器随 Activity 销毁而失效；`unregisterReceiver` 是第 3 段的 API）。
+- **注册**：`注册广播接收器(动作)` → `td_register_receiver`：建 `TieDirectReceiver` 实例（`NewObject`，写 `mNativeHandle` 字段）→ 建 `IntentFilter(动作)` → 优先 3-arg `registerReceiver(receiver, filter, RECEIVER_EXPORTED)`，API 34 以下回退 2-arg（W13 订正，D-INT-46：2-arg 在 Android 14+ 上对非系统广播抛 `SecurityException`）→ 实例转 `NewGlobalRef` 存 `.bss` 槽（防 GC 回收；第 2 段只支持一个接收器实例——重复注册同一动作即返回假并记 logcat；多动作接收器是第 3 段的事）。
+- **注销**：用户 API 仍不提供注销（`unregisterReceiver` 的用户 API 是第 3 段的事）；但运行时内部在 Activity 销毁时自动注销（W13 订正，D-INT-47：原写“接收器随 Activity 销毁而失效”是错的——不调 `unregisterReceiver` 会报 `IntentReceiverLeaked`；`td_input_init` 接 `callbacks->onDestroy` → `td_unregister_receiver`，注销成功打 `broadcast receiver unregistered <动作>`，随后删全局引用、清表项；注销只发生在 onDestroy，应用运行时接收器一直在）。
 - **事件**：`#获得广播(动作)`（S2-N19：只带动作；extras 忽略并记 debug 级 logcat）。
 - **静态 `<receiver>` 声明**：第 2 段不支持（`@附加清单` 写 `receiver` 节点仍走白名单校验，但无动态注册对应的静态语义——静态 receiver 需要 `exported` 与 intent-filter 的完整形态，随第 3 段的组件模型一起做；第 2 段遇静态 receiver 声明报 MFT-301“第 3 阶段交付”，不静默接受）。
 
@@ -720,7 +722,7 @@ permission: request android.permission.CAMERA code=17 (编译期确定的请求�
 | packaging | `test-packaging-*` | 8 | V-S6/V-S7（含 2 例新夹具）、`--no-sign`（签名项 skip + 警告行）、v1 RSA 验签（ModPow 正向 + 篡改 `.SF` 即 FAIL 的阴性对照）、DEX STORED + 4 字节对齐 |
 | cli | `test-cli-*` | 4 | verify-apk 9 项打印格式（内迁前后逐字节一致）、`--android-jar` 发现顺序、CLI-301/302 |
 | lexer / parser | `test-lexer-*` / `test-parser-*` | 1 + 4 | 关账第 1 阶段遗留（§4 第 9 项） |
-| binding | `test-binding-*` | 3 | DEP-1 接线（`@外部依赖库` 非空表建表）、平台 android.jar 发现（找不到报 BND-131）、平台方法签名核对（§3.3 的 9 个签名逐项） |
+| binding | `test-binding-*` | 3 | DEP-1 接线（`@外部依赖库` 非空表建表）、平台 android.jar 发现（找不到报 BND-133，W13 订正）、平台方法签名核对（§3.3 的 9 个签名逐项） |
 | **合计新增** | | **≥ 50** | 全量目标 **≥ 556**（第 1 阶段 506 + 新增 50；只多不少） |
 
 套件命名、期望输出形态（文本逐字节比对、二进制 SHA-256 比对、诊断“码 + 文件:行:列”比对）、回归基线规则，全部沿用第 1 阶段 §8.2。
@@ -842,7 +844,7 @@ permission: request android.permission.CAMERA code=17 (编译期确定的请求�
 | S2-N1 | 载体类的包名 | 进应用包（包名取工程配置），类名固定 `TieDirectActivity` / `TieDirectReceiver`（§2.2.1） |
 | S2-N2 | 载体 Activity 的形态 | 编译器生成 `android.app.NativeActivity` 的子类，只覆写 `onRequestPermissionsResult` 与 `onActivityResult`、只做转发（§2.2.1、§2.2.2） |
 | S2-N3 | 载体类 native 方法的形态 | `static native` 方法；句柄经 `mNativeHandle` 字段传，全局句柄 `g_td_activity_handle` 作后备（§2.3） |
-| S2-N4 | native 方法注册方式 | 维持静态注册（第 1 阶段 §4.6），第 2 段不切 `RegisterNatives`（§2.3；已定，见 §11 P2-4） |
+| S2-N4 | native 方法注册方式 | 维持静态注册（第 1 阶段 §4.6），第 2 段不切 `RegisterNatives`（§2.3；已定，见 §11 P2-4）——**W13 订正（D-INT-45）**：真机推翻，改显式 `RegisterNatives`（见 §2.3 注册方式） |
 | S2-N5 | DEX 发射器的实现来源 | C++17 全新实现，不复用第 0 段 Python 探针代码；探针的布局顺序、最小 section 集、自验清单、独立校验形态照搬为规约（§2.4） |
 | S2-N6 | dex 版本基线 | 改发 dex 038（已定，§11 P2-1；§2.9） |
 | S2-N7 | 载体覆写方法是否调 super | 调：先 `invoke-super`，再 `invoke-static` 转发（§2.2.2） |
@@ -885,8 +887,8 @@ permission: request android.permission.CAMERA code=17 (编译期确定的请求�
 | S2-N29 | `--no-sign` 语义 | 跳过 v1+v2+v3 全部签名；`verify-apk` 的签名三项记 `skip(未签名)`；`build-apk` 打警告行；无签名 APK 装不上是预期行为（§6.6） |
 | S2-N30 | `verify-apk` 内迁 | 内部扩展为 V-S1..V-S7（V-S6 = `.so` 动态依赖下移，V-S7 = DEX）；CLI 变薄 wrapper，9 项 1:1 映射（映射表 §7.5；§6.5） |
 | S2-N31 | RSA 验签的范围 | v1 RSA 验签进第 2 段（接 `BigUint::ModPow`，失败报 PKG-449）；v2/v3 签名验签延后第 3 段（已定，§11 P2-7；§6.7） |
-| S2-N32 | DEP-1 接线 + 平台绑定源 | `driver` 把 `@外部依赖库` 清单传给 `BindingTable::load()`；平台绑定源为 android.jar（发现顺序 `--android-jar` > `TIECC_ANDROID_JAR` > `$ANDROID_HOME/platforms/android-<minSdk>/android.jar` > `~/workspace/aster-tiecode-plugin/tools/android.jar`；找不到报 BND-131，绝不静默回落手写表；§1.2.7） |
-| S2-N33 | D-BE-12 进第 2 段 | `.bss` 缓存槽 + `td_jni_init_cache()`（由 `JNI_OnLoad` 调一次）；填充失败即 `td_panic`（§1.2.2、§1.2.3） |
+| S2-N32 | DEP-1 接线 + 平台绑定源 | `driver` 把 `@外部依赖库` 清单传给 `BindingTable::load()`；平台绑定源为 android.jar（发现顺序 `--android-jar` > `TIECC_ANDROID_JAR` > `$ANDROID_HOME/platforms/android-<minSdk>/android.jar` > `~/workspace/aster-tiecode-plugin/tools/android.jar`；找不到报 BND-133（W13 订正：原写 BND-131，第 1 阶段已定义，不得复用），绝不静默回落手写表；§1.2.7） |
+| S2-N33 | D-BE-12 进第 2 段 | `.bss` 缓存槽 + `td_jni_init_cache()`（由 `td_input_init` 调一次——W13 订正（D-INT-41）：原写由 `JNI_OnLoad` 调，`JNI_OnLoad` 从不跑）；填充失败即 `td_panic`（§1.2.2、§1.2.3） |
 | S2-N34 | D-INT-3 往后放 | 第 2 段仍只接受 zh，导入文件语言继承无观测效应；英文落地时再接线（§4 第 3 项） |
 | S2-N35 | lexer/parser 黄金关账 | 补 lexer 黄金 1 例、parser 黄金 4 例，达第 1 阶段 §8.2 目标（8/12；§4 第 9 项） |
 | S2-N36 | D-OPEN-1 裁决 | 规则文本为准；修正第 1 阶段设计 §7.2 的示例（1 行）+ 加 1 例包名派生单测（§4 第 10 项） |
@@ -908,7 +910,7 @@ permission: request android.permission.CAMERA code=17 (编译期确定的请求�
 | P2-1 | dex 版本基线：038 还是 039 | 第 0 阶段未核实 dex 039 在 Android 8.x 是否被 ART 接受；用户真机 SDK 36 不受影响。选项：(a) 维持 dex 039，要求目标设备 Android 9+（minSdk 实为 28，与 Q4 的 minSdk 26 冲突，须改 Q4 与工程配置）；(b) 改发 dex 038，覆盖 minSdk 26 的 Android 8.x 设备；(c) 按目标设备分开发（第 2 段不做）。提案：**(b) 038**（§2.9 的三条理由）。 | 只影响 DEX 后端（`CarrierSet.dex_version` 一处常量）与 §2.9 的闭合写法；IR、模板、载体类都不受影响；若选 (a)，工程配置 `minSdk` 默认值 26 → 28、问候与权限演示工程同步改、`verify-apk` 的 minSdk 检查口径同步改 | 第 1 阶段 §11 第 7 条（原样带入） | 选 (b) 038 |
 | P2-2 | D-INT-26（V4 返回键）是否进第 2 段 | 用户 2026-12-02 01:44 定第 1 阶段尾“先放着”。提案：**进第 2 段**（§5.3 的四条理由：工作量小、事件模型轮次、V4 是唯一未过的 V 项、“先放着”是暂缓不是否决）。备选：继续往后放（第 3 段与触摸一起做；第 2 段 V6 记“未过（已往后放）”，不阻塞提交，见 §5.4）。 | wrapper 接线代码的有无（§1.2.3）；`td_runtime.c` 的输入泵三函数；§8.3 的 V6 是否可测；若选备选，第 2 段验收表里的 V6 恒为未过 | 第 1 阶段报告 D-INT-26；用户 2026-12-02 01:44 的暂缓决定 | 进第 2 段 |
 | P2-3 | 载体 Activity 子类化 NativeActivity | 权限/返回数据回调只能由 Activity 子类接住（§2.2.1 的论证）；总纲 §6.2 称“DEX 只带载体类，不替 Activity”。提案：**同意子类化**——子类仍属载体类（模板生成、无应用逻辑），应用代码仍在 `.so`，F2=A 不变；总纲该句补澄清（附录 B-2）。备选：不同意（则权限回调无处可接，第 2 段须改走轮询形态——须另立设计，本设计不定该路径，见 §9.3 R2）。 | Manifest 主 Activity 名（`android.app.NativeActivity` → 生成的子类名）；`verify-apk` 的主 Activity 检查口径；若选备选，§2.2、§3.2、§8.3 全部重写 | 总纲 §6.2；§2.2.1 的论证 | 同意子类化 |
-| P2-4 | native 方法注册：静态注册维持还是切 `RegisterNatives` | 第 1 阶段 §4.6 定一期静态注册（按名导出，`nm -D` 可核对），第 2 阶段载体类数量膨胀时再评估。提案：**维持静态注册**（第 2 段只有 3 个 native 方法，无膨胀问题；注册表须与载体模板同步维护的代价现在付不起）。备选：切动态注册（`JNI_OnLoad` 里按表注册，导出符号可收敛）。 | 注册表的生成位置（DEX 后端生成还是链接驱动生成）；`.so` 动态符号表形态；若选备选，§2.3 与链接根清单须同步改 | 第 1 阶段 §11 第 39 条（原样带入） | 维持静态注册 |
+| P2-4 | native 方法注册：静态注册维持还是切 `RegisterNatives` | 第 1 阶段 §4.6 定一期静态注册（按名导出，`nm -D` 可核对），第 2 阶段载体类数量膨胀时再评估。提案：**维持静态注册**（第 2 段只有 3 个 native 方法，无膨胀问题；注册表须与载体模板同步维护的代价现在付不起）。备选：切动态注册（`JNI_OnLoad` 里按表注册，导出符号可收敛）。 | 注册表的生成位置（DEX 后端生成还是链接驱动生成）；`.so` 动态符号表形态；若选备选，§2.3 与链接根清单须同步改 | 第 1 阶段 §11 第 39 条（原样带入） | 维持静态注册——**W13 订正（D-INT-45）**：真机推翻，改显式 `RegisterNatives`（`td_input_init` 里 `td_register_carrier_natives()`，§2.3）；静态导出符号保留 |
 | P2-5 | 事件订阅自动插入的完整清单 | 总纲 §6.1 称“沿用 tiec 的规则”，但未列出哪些基础类自动订阅、哪些不自动。提案：按第 1 阶段 §11 第 20 条的提案先行——第 2 阶段只对**窗口、组件容器、自定义组件**三类自动插入 `订阅事件()`，其余（服务、广播接收器等）须显式写 `订阅事件()`，否则事件块不生效且报 `TD-F-311`。清单须以 `.t` 形态核实后才能定稿（第 1 阶段的同一备注）。 | 语义分析期的订阅表生成；`#申请权限完毕` 等三个新事件落在“窗口自动订阅”里，用户侧不用写订阅语句 | 第 1 阶段 §11 第 20 条（原样带入） | 按第 1 阶段提案先行（窗口、组件容器、自定义组件三类自动订阅） |
 | P2-6 | `@附加清单` 的 `节点` 省略时默认挂接点 | 第 1 阶段设计暂定默认 `application`（§6.2），以 tiec 公开文档为准，须核实。提案：**默认 `application` 不变**；跨包引用冲突的文案模板为 `跨包引用冲突：<名> 在 <包A> 与 <包B> 均存在，请用全限定名`（第 1 阶段的同一提案）。 | 诊断文案；Manifest 片段语义；第 2 段的组件声明（service/receiver/provider）都走该默认挂接点 | 第 1 阶段 §11 第 28 条（原样带入） | 默认 application 不变 |
 | P2-7 | v2/v3 签名验签是否进第 2 段 | 第 2 段只做 v1 RSA 验签（S2-N31）+ v2/v3 内容摘要对照（第 1 阶段已验证的形态）。提案：**延后到第 3 段**（v2/v3 签名验签要解析签名块、验签 `signed_data`，是独立的工作量；第 2 段的验收不依赖它——安装器本身会验签，真机 V1 就是验签的门禁）。备选：第 2 段一起做（W8 膨胀约一个工作单元）。 | `packaging/apk_verify.*` 的 V-S2/V-S3 实现范围；PKG-447 预留码的启用时间 | D-CLI-7 的余部 | 延后到第 3 段 |
@@ -946,11 +948,14 @@ permission: request android.permission.CAMERA code=17 (编译期确定的请求�
 |---|---|---|
 | TD-F-312 | 方法体内事件块（事件块只许出现在类体；文案含“移到类体”的修复提示） | §4 第 2 项 |
 
-### A.3 绑定（`BND-xxx`，新增 1 个）
+### A.3 绑定（`BND-xxx`，新增 2 个；W13 订正）
 
 | 码 | 含义 | 来源 |
 |---|---|---|
-| BND-131 | 平台 android.jar 找不到（发现顺序见 §1.2.7；绝不静默回落手写表） | §1.2.7 |
+| BND-133 | 平台 android.jar 找不到（发现顺序见 §1.2.7；`--android-jar` / `TIECC_ANDROID_JAR` 已设但文件不存在时立即报本码，不继续往下找；绝不静默回落手写表） | §1.2.7 |
+| BND-134 | 平台方法签名缺失（android.jar 里找不到 §3.3 清单里的方法签名；每缺一行报一个） | §3.3 |
+
+> 订正：本节原写 BND-131（“平台 android.jar 找不到”）——BND-131 在第 1 阶段已被定义（“重复类内容不同”），按 §0.5“只加不改”不得复用；W9 已改用全仓确认空闲的 BND-133/BND-134，见报告 W9 节。
 
 ### A.4 Manifest（`MFT-xxx`，启用 2 个 + 新增 2 个）
 
@@ -986,11 +991,15 @@ permission: request android.permission.CAMERA code=17 (编译期确定的请求�
 | # | 差异项 | 总纲原文 | 本设计的做法 | 同步动作 |
 |---|---|---|---|---|
 | B-1 | dex 版本基线 | 总纲 §5.1 定基线 `dex\n039\0`，Q4 定 minSdk 26 | 已定改发 dex 038（S2-N6，§11 P2-1）；038 覆盖 API 26–36，039 排除 API 26–27 | 总纲 §5.1 补版本选择（拍板后定 038/039） |
-| B-2 | “DEX 只带载体类，不替 Activity” | 总纲 §6.2 称选项 A 分工下 DEX 只带载体类、不替 Activity | 裁决（S2-S2）：编译器生成的 `NativeActivity` 子类仍属载体类（模板生成、无应用逻辑），应用 Activity 的角色仍由 NativeActivity 派生类承担，不违 F2=A | 总纲 §6.2 补一笔澄清 |
+| B-2 | “DEX 只带载体类，不替 Activity” | 总纲 §6.2 称选项 A 分工下 DEX 只带载体类、不替 Activity | 裁决（S2-S2）：编译器生成的 `NativeActivity` 子类仍属载体类（模板生成、无应用逻辑），应用 Activity 的角色仍由 NativeActivity 派生类承担，不违 F2=A | 总纲 §6.2 补一笔澄清（W13 核实：真机已证实——V1–V7 全过，载体子类形态在真机上有效；同步仍待用户点头后写入总纲） |
 | B-3 | 生命周期映射表的挂接点 | 总纲 §6.1 称权限/返回数据等走 DEX 载体类，未写清 Activity 子类形态 | 挂接点明细：`onRequestPermissionsResult → #申请权限完毕`、`onActivityResult → #获得返回数据`、`BroadcastReceiver.onReceive → #获得广播`，前两者由载体 Activity 子类接住（§3.1） | 总纲 §6.1 的映射表补两行 |
 | B-4 | 引用计数器的落地时间 | 总纲 §5.7 称“一期策略：先做单 DEX + 引用计数器” | 计数器在第 2 段落地（TD-D-102/103，§2.4）；`--verbose` 打印计数值供第 3 段分包对照基线（§2.8） | 总纲 §5.7 补“计数器第 2 段落地” |
 | B-5 | 权限流的两种形态 | 总纲 §7.5 称“权限流两种形态并存：第 2 阶段交付事件形态，第 4 阶段在同一载体上加任务形态” | 本设计只交付事件形态（§3）；任务形态（`等待 请求权限(...)`）仍是第 4 阶段，不提前 | 总纲 §7.5 不变；本设计确认分工 |
 | B-6 | 最小 DEX“可加载”的闭合 | 总纲 §5.1 以 448 字节最小 DEX 为基线；第 0 段标注“可加载未证实” | W0 开工门禁闭合（§9.1 W0）：最小 DEX 装包上真机跑通再开 W1 | 总纲 §5.1 补“可加载由第 2 段 W0 闭合” |
+| B-7 | native 方法注册方式（静态 → RegisterNatives） | 总纲未定注册方式；第 1 阶段 §4.6 定一期静态注册，本设计 S2-N4/§11 P2-4 原定维持静态 | D-INT-45 真机证伪：.so 经 `android_dlopen_ext` 加载，ART 按名解析搜不到 `Java_*` 符号，且 `JNI_OnLoad` 从不跑；改显式 `RegisterNatives`（`td_input_init` 里 `td_register_carrier_natives()`）。探查须用 `GetStaticMethodID`（D-INT-46：三个 native 方法全是 static，`GetMethodID` 只解析实例方法） | 设计 §2.3、S2-N4、§11 P2-4 已修订（W13）；总纲不改（总纲未定该项） |
+| B-8 | JNI_OnLoad 保存 JavaVM* 的前提 | 第 1 阶段设计称 `JavaVM*` 由 `JNI_OnLoad` 保存；本设计 §1.2.2/§1.2.3/§2.3/§2.6/§3.3 沿用 | D-INT-41 真机证伪：NativeActivity 经 `android_dlopen_ext` 加载 .so，VM 从不调 `JNI_OnLoad`；`JavaVM*` 改由 `td_input_init` 从 `ANativeActivity->vm` 取，缓存初始化改由 `td_input_init` 调 | 设计 §1.2.2/§1.2.3/§2.3/§2.6/§3.3 已修订（W13）；第 1 阶段设计的前提待第 3 段复核 |
+| B-9 | registerReceiver 2-arg 形态 | 本设计 §3.5/S2-N20 定 2-arg `registerReceiver(receiver, filter)` | D-INT-46 真机证伪：2-arg 在 Android 14+ 上对非系统广播抛 `SecurityException`；改优先 3-arg + `RECEIVER_EXPORTED`，API 34 以下回退 2-arg | 设计 §3.5 已修订（W13） |
+| B-10 | 接收器注销（“随 Activity 销毁而失效”） | 本设计 §3.5 称第 2 段不提供注销 API，接收器随 Activity 销毁而失效 | D-INT-47 真机证伪：不调 `unregisterReceiver` 即报 `IntentReceiverLeaked`；运行时内部在 Activity 销毁时自动注销（`td_input_init` 接 `callbacks->onDestroy` → `td_unregister_receiver`）；用户 API 的注销仍是第 3 段的事 | 设计 §3.5 已修订（W13） |
 
 ---
 

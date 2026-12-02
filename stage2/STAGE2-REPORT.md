@@ -1931,16 +1931,14 @@
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
   `com.example.permissiondemo`）后按 §8.3 逐项核：
   - **V1、V2 已过**（第八次重验）；**V3 过**（第十二次重验：CAMERA 弹窗
-    出现）；**V4 过**（第十五次重验：撤销→弹窗→点允许→`权限结果
-    android.permission.CAMERA 真 假`、无崩溃，Java 回调真走通）；
-    **V5 前半过**（第十六次重验：点“拒绝”→`权限结果
-    android.permission.CAMERA 假 假`，无崩溃）；**V6 过**（第十六次重验：
-    返回键→`finished= true`、`quitSafely`，无 FATAL、无崩溃弹窗——但带
-    一条 `IntentReceiverLeaked` ERROR，根因见 D-INT-47）；V5 后半
-    （第二次拒绝→`假 真`）与 V7 待用新包（54,510 字节 `53295861…`，
-    D-INT-47 修复版）重验；V6 也须用新包复验（销毁路径动了，确认
-    leak 已无）；V7 须应用在前台时发广播（第十六次是应用已退出后才
-    发的，接收器已不在）。
+    出现；第二十次重验在最终包上复现）；**V4 过**（第十五次重验：撤销→弹窗→点允许→`权限结果
+    android.permission.CAMERA 真 假`、无崩溃，Java 回调真走通；第二十次重验在最终包上复现）；
+    **V5 全过**（第十六次重验：点“拒绝”→`权限结果 android.permission.CAMERA 假 假`；
+    第十七次重验：第二次拒绝→`假 真`）；**V6 过**（第十六次重验：返回键→`finished= true`、
+    `quitSafely`，无 FATAL、无崩溃弹窗——但带一条 `IntentReceiverLeaked` ERROR，根因见 D-INT-47；
+    第十九次重验在最终包上复验：退出时 `broadcast receiver unregistered …PING`，无 leak）；
+    **V7 过**（第十八次重验：一键命令启动+等 3 秒+发广播→`广播 com.example.permissiondemo.PING`；
+    第十九次重验在最终包上复验通过）。**V1–V7 全过，最终结论见下节“W12 最终结论”。**
   - **重验前必须先撤销授权**，否则 V3 测不到（系统已授予直接回
     结果、不弹系统弹窗——第十三次的教训）：
     `adb shell pm revoke com.example.permissiondemo android.permission.CAMERA`
@@ -1967,6 +1965,20 @@
 - **V1–V7 全过才算第 2 阶段通过**；任一失败即第 2 阶段未通过，不以
   “主机全绿”代替。`#获得返回数据` 的真机触发待第 3 段（Intent API），
   不在本表里。
+
+## W12 最终结论：V1–V7 全过，第 2 阶段通过（2026-12-02 18:43）
+
+- 最终演示 APK：`stage2/permission-demo.apk`，**54,510 字节**，SHA-256 `53295861595b7dd9329e1ad46763daedb50c110a9ed581587bec1a0a74a1cae9`（D-INT-47 修复版，提交 `cf58ce9`）。全量套件 **2401/2401**，构建 0 警告。
+- 逐项结论（真机 NX789J / SDK 36，用户执行）：
+  - V1 安装：`adb install` 返回 `Success`，包名一致（多轮均过）。
+  - V2 启动：点图标 3 秒内出现主 Activity，无 ANR（多轮均过）。
+  - V3 弹窗：CAMERA 系统弹窗出现（第十二次重验首次出现；第二十次重验在最终包上复现——撤销→冷启→弹窗）。
+  - V4 允许：撤销→弹窗→点允许→`权限结果 android.permission.CAMERA 真 假`、无崩溃（第十五次重验真走通 Java 回调；第二十次重验在最终包上复现，约 6.7 秒后回结果）。
+  - V5 拒绝：`假 假`（第十六次重验）→`假 真`（第十七次重验，永久拒绝）。如实记录：前半 `假 假`是在上一包 `a126c5ef…` 上过的，后半 `假 真`在最终包上出现过（第十九、二十次重验 log 里均有）；两包之间权限路径一个字节未动（D-INT-47 只改销毁路径）。
+  - V6 返回键：返回键→`finished= true`、`quitSafely`，无 FATAL、无崩溃弹窗（第十六次重验过，但带 `IntentReceiverLeaked` ERROR；第十九次重验在最终包上复验：退出时 `broadcast receiver unregistered com.example.permissiondemo.PING`，全 log 无 `IntentReceiverLeaked`）。
+  - V7 广播：一键命令启动+等 3 秒+发广播→`broadcast received …PING` → `event 4 dispatched` → `广播 com.example.permissiondemo.PING`（第十八次重验过；第十九次重验在最终包上复验通过）。
+- **第 2 阶段通过**：V1–V7 全过，任一失败即未通过的标准已满足；主机全绿（2401/2401）不代替真机，真机结论以本节为准。`#获得返回数据` 的真机触发待第 3 段，不在本表。
+- 订正记录：第十三次重验的 V4“过”是假过（已授予快径），见 D-INT-46 节与“待用户真机做的事”一节；本节结论以第十五次（真链路）与第二十次（最终包复现）为准。
 
 ## 待办（只列事实）
 
@@ -2062,3 +2074,10 @@
   34 以下回退 2-arg”；另 D-INT-45 报告已写明 native 方法 access
   为 0x109（static），探查却仍用 `GetMethodID`——以后读 DEX
   access_flags 时须把 static/instance 分清再写探查。
+- W13 已做（2026-12-02）：设计文档订正全部落地——附录 A.3 BND-131→BND-133/BND-134、D-W9-1
+  写入 §1.2.7、android.jar 整读耗时基线单列（约 1.5 秒）、附录 B-2 真机核实、§1.2.2/§1.2.3/
+  §2.3/§2.6/§3.3 的 JNI_OnLoad 前提订正（D-INT-41）、§2.3/S2-N4/P2-4 与 DECISIONS.md P2-4
+  的静态注册推翻（D-INT-45）、§3.5 的 3-arg 注册与销毁时自动注销（D-INT-46/47）、附录 B
+  新增 B-7–B-10；待办里“设计稿 §2.3/S2-N4 待修订”与“§3.5/S2-N20 待修订”两项已闭合。
+- 第 2 阶段通过（W12 最终结论见上节；V1–V7 全过，最终包 54,510 字节 `53295861…`，
+  全量 2401/2401）。下一步：合入 main（用户 2026-12-02 18:44 点确认，见末尾合入记录一节）。
