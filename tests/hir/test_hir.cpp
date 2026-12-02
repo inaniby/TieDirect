@@ -152,9 +152,15 @@ BindingTable make_exception_bindings() {
   str_ret.kind = JvmTypeRef::Kind::Object;
   str_ret.binary_name = "java/lang/String";
   get_message.return_type = str_ret;
+  // Default constructor (stage-3 W4: `new IOException()` resolves
+  // <init> and the IR emits the CallBinding after Alloc).
+  ParsedMethod init;
+  init.name = "<init>";
+  init.descriptor = "()V";
+  init.access_flags = 0x0001;
   add("java/lang/Throwable", "java/lang/Object", {get_message});
   add("java/lang/Exception", "java/lang/Throwable");
-  add("java/io/IOException", "java/lang/Exception");
+  add("java/io/IOException", "java/lang/Exception", {init});
   add("java/lang/NullPointerException", "java/lang/Exception");
   add("com/example/Foo", "java/lang/Object");
   t.add_exception_mappings({{"java/io/IOException", 2}});
@@ -900,6 +906,156 @@ void test_java_lifecycle_class_member_hir() {
         r.ok ? r.dump : r.diags.first_error().message);
 }
 
+// --- @code 合成方法抽取（第 3 段 W4）----------------------------------------
+
+// #引用点构造（kind + 原文）。
+JavaRefExpr* java_ref_kind(Builder& b, CodeRefKind kind,
+                           const std::string& text) {
+  auto* e = b.mk<JavaRefExpr>();
+  e->ref.kind = kind;
+  e->ref.text = text;
+  return e;
+}
+
+// 含包围局部 n（整数 = 3）的方法体 + @code 块（BlockStmt，Java 语句）。
+AstCompilationUnit* code_extract_unit(Builder& b,
+                                      std::vector<AstStmt*> code_stmts,
+                                      bool with_local = true) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  if (with_local) body.push_back(b.var_decl("n", b.tref("整数"), b.lit(3)));
+  body.push_back(b.block(std::move(code_stmts)));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  return cu;
+}
+
+void test_code_extract_local_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // #n 与普通标识符 n 解析到同一包围局部 -> 一个参数（去重）。
+  AstCompilationUnit* cu = code_extract_unit(b, {
+      java_expr_stmt(b, java_ref_name(b, "n")),
+      java_expr_stmt(b, b.ident("n"))});
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = r.ok &&
+            contains(r.dump, "code holder 示例.主窗口$Code") &&
+            contains(r.dump, "func 示例.主窗口$Code.$code$0(n: 整数)") &&
+            contains(r.dump, "code 示例.主窗口$Code.$code$0(n)");
+  check(ok, "code_extract_local_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
+void test_code_extract_receiver_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // #标题 解析到字段 -> 接收者参数（体内经本对象读字段）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({b.block({java_expr_stmt(b, java_ref_name(b, "标题"))})})));
+  cu->classes.push_back(c);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = r.ok &&
+            contains(r.dump,
+                     "func 示例.主窗口$Code.$code$0(本对象: 示例.主窗口)") &&
+            contains(r.dump, "code 示例.主窗口$Code.$code$0(本对象)") &&
+            contains(r.dump, "本对象.标题");
+  check(ok, "code_extract_receiver_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
+void test_code_extract_cls_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // #cls<java/lang/Object> -> $cls$0 参数（java.lang.Class；#cls
+  // 文本按绑定表二进制名查）。
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_expr_stmt(
+          b, java_ref_kind(b, CodeRefKind::Class, "java/lang/Object"))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = r.ok &&
+            contains(r.dump, "$cls$0: java.lang.Class") &&
+            contains(r.dump, "code 示例.主窗口$Code.$code$0(");
+  check(ok, "code_extract_cls_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
+void test_code_extract_two_blocks_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 同一方法内两个 @code 块 -> $code$0 与 $code$1（源码顺序编号）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({b.block({java_expr_stmt(b, b.lit(1))}),
+               b.block({java_expr_stmt(b, b.lit(2))})})));
+  cu->classes.push_back(c);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = r.ok && contains(r.dump, "$code$0") &&
+            contains(r.dump, "$code$1");
+  check(ok, "code_extract_two_blocks_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
+void test_code_extract_rebind_no_extract_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 包围局部重绑定（n = 5）-> 不抽取（参数按值拷贝，写回会丢失），
+  // 内联降低（无 code holder）。
+  AstCompilationUnit* cu = code_extract_unit(b, {
+      java_expr_stmt(
+          b, java_binary(b, BinaryOp::Assign, b.ident("n"), b.lit(5)))});
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = r.ok && !contains(r.dump, "code holder");
+  check(ok, "code_extract_rebind_no_extract_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
+void test_code_extract_valued_return_inline_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 非 void 方法内带值 return 的 @code 块 -> 不抽取（return 归包围方法）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  JavaReturnStmt* ret_stmt = b.mk<JavaReturnStmt>();
+  ret_stmt->expr = b.lit(42);
+  // 方法体：@code 块（带值 return）+ 结绳 return（sema 的返回值
+  // 检查认结绳 return；@code 的 return 归包围方法、内联降低）。
+  c->members.push_back(b.method(
+      "取值", {}, b.tref("整数"),
+      b.block({b.block({ret_stmt}), b.ret(b.lit(0))})));
+  cu->classes.push_back(c);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = r.ok && !contains(r.dump, "code holder") &&
+            contains(r.dump, "返回 42");
+  check(ok, "code_extract_valued_return_inline_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
+void test_code_extract_set_rejected_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // #set 不能作合成方法参数（写不是值）-> TD-F-402（W4 边界）。
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_expr_stmt(b, java_ref_kind(b, CodeRefKind::Set, "标题"))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = !r.ok && r.diags.first_error().code == "TD-F-402";
+  check(ok, "code_extract_set_rejected_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
 }  // namespace
 
 int main() {
@@ -923,6 +1079,13 @@ int main() {
   test_java_anon_this_hir();
   test_java_lifecycle_oncreate_hir();
   test_java_lifecycle_class_member_hir();
+  test_code_extract_local_hir();
+  test_code_extract_receiver_hir();
+  test_code_extract_cls_hir();
+  test_code_extract_two_blocks_hir();
+  test_code_extract_rebind_no_extract_hir();
+  test_code_extract_valued_return_inline_hir();
+  test_code_extract_set_rejected_hir();
   std::cout << "hir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

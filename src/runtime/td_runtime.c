@@ -1927,6 +1927,51 @@ static void* td_carrier_receiver_class(void* env, void* activity_class,
   return recv_class;
 }
 
+// Load an app (DEX) class by dotted binary name via the Activity class
+// loader (stage-3 W4; see td_runtime.h). Same dance as
+// td_carrier_receiver_class, minus the receiver-name suffix swap:
+// activity -> GetObjectClass -> getClassLoader -> loadClass(name).
+// Returns a LOCAL ref; NULL on failure (exception described + cleared,
+// last JNI error set — td_jni_failed).
+void* td_jni_load_app_class(const char* dotted_name) {
+  if (dotted_name == NULL || dotted_name[0] == '\0') return NULL;
+  void* env = td_jni_env();
+  if (env == NULL) return NULL;
+  if (g_td_activity == NULL) {
+    td_log(1, "load app class: no activity");
+    return NULL;
+  }
+  void* activity_class = g_td_activity->clazz;
+  void* class_class = td_jni_get_object_class(env, activity_class);
+  if (td_jni_failed(env, class_class, "GetObjectClass (java/lang/Class)"))
+    return NULL;
+  void* get_loader = td_jni_get_method_id(env, class_class, "getClassLoader",
+                                          "()Ljava/lang/ClassLoader;");
+  if (td_jni_failed(env, get_loader, "GetMethodID Class.getClassLoader"))
+    return NULL;
+  void* loader = td_jni_call_object_method(env, activity_class, get_loader);
+  if (td_jni_failed(env, loader, "Class.getClassLoader call")) return NULL;
+  void* loader_class = td_jni_get_object_class(env, loader);
+  if (td_jni_failed(env, loader_class,
+                    "GetObjectClass (java/lang/ClassLoader)"))
+    return NULL;
+  void* load_class = td_jni_get_method_id(env, loader_class, "loadClass",
+                                          "(Ljava/lang/String;)Ljava/lang/Class;");
+  if (td_jni_failed(env, load_class, "GetMethodID ClassLoader.loadClass"))
+    return NULL;
+  void* name_jstr = td_jni_new_string_utf(env, dotted_name);
+  if (td_jni_failed(env, name_jstr, "NewStringUTF (app class name)"))
+    return NULL;
+  void* cls = td_jni_call_object_method1(env, loader, load_class, name_jstr);
+  td_jni_delete_local_ref(env, name_jstr);
+  if (cls == NULL) {
+    td_jni_failed(env, NULL, "ClassLoader.loadClass");
+    return NULL;
+  }
+  if (td_jni_check_exception(env)) return NULL;
+  return cls;
+}
+
 // android.content.Context receiver flags (API 34+; D-INT-46).
 // RECEIVER_EXPORTED (2): the receiver accepts broadcasts from other
 // apps and the system. RECEIVER_NOT_EXPORTED (4): only the app's own

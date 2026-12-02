@@ -347,6 +347,12 @@ JavaExprStmt* java_expr_stmt(Builder& b, AstExpr* e) {
   return s;
 }
 
+JavaReturnStmt* java_return(Builder& b, AstExpr* e) {
+  auto* s = b.mk<JavaReturnStmt>();
+  s->expr = e;
+  return s;
+}
+
 // Run sema on one method whose body holds the given Java statements.
 SemaResult run_java(Builder& b, std::vector<AstStmt*> stmts,
                     BindingTable& bindings) {
@@ -2142,6 +2148,120 @@ void test_java_lifecycle_super_wrong_arity() {
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
+// ---- 第 3 段 W4：合成方法返回类型（TD-F-515）与生命周期局部引用 ----
+
+void test_java_synth_return_mismatch() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {b.block({java_return(b, b.lit(1)), java_return(b, b.lit_str("甲"))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-515"),
+        "java_synth_return_mismatch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_synth_return_same_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {b.block({java_return(b, b.lit(1)), java_return(b, b.lit(2))})},
+      bindings);
+  check(r.ok, "java_synth_return_same_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_synth_return_lone_if_mismatch() {
+  // 孤立的 JavaIfStmt 作 @code 块（单条语句，非 BlockStmt）：两分支
+  // return 类型不一致仍报 TD-F-515（check_stmt 守卫路径）。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  auto* cond_lit = b.mk<BoolLiteral>();
+  cond_lit->value = true;
+  auto* jis = b.mk<JavaIfStmt>();
+  jis->cond = cond_lit;
+  jis->then_block = b.block({java_return(b, b.lit(1))});
+  jis->else_block = b.block({java_return(b, b.lit_str("甲"))});
+  SemaResult r = run_java(b, {jis}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-515"),
+        "java_synth_return_lone_if_mismatch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_synth_return_null_ok() {
+  // `return null;` 不约束返回类型，与文本 return 共存不报错。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  auto* null_lit = b.mk<NullLiteral>();
+  SemaResult r = run_java(
+      b,
+      {b.block(
+          {java_return(b, null_lit), java_return(b, b.lit_str("甲"))})},
+      bindings);
+  check(r.ok, "java_synth_return_null_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_ref_name_local_ok() {
+  // #名称 解析到包围方法的局部变量（W4：合成方法参数来源），不再
+  // 报 TD-F-301；写回符号为该局部变量。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaRefExpr* ref = java_ref_name(b, "n");
+  SemaResult r = run_java(
+      b,
+      {b.var_decl("n", b.tref("整数"), b.lit(3)),
+       java_expr_stmt(b, ref)},
+      bindings);
+  check(r.ok && code_ref_symbol(ref->ref) != nullptr &&
+            code_ref_symbol(ref->ref)->kind == SymbolKind::LocalVar,
+        "java_ref_name_local_ok",
+        r.ok ? "resolved to non-local" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_local_ref() {
+  // 生命周期体内引用包围方法的局部变量 → TD-F-511（无槽位，fail-closed）。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onResume", params_of(),
+      b.block({java_expr_stmt(b, b.ident("n"))}));
+  SemaResult r = run_lifecycle_body(
+      b,
+      {b.var_decl("n", b.tref("整数"), b.lit(3)), lm},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_local_ref",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_param_ok() {
+  // 生命周期体内引用自身参数 → 通过（自身参数有槽位）。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))),
+      b.block({java_expr_stmt(b, b.ident("b"))}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(r.ok, "java_lifecycle_param_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_valued_return() {
+  // 生命周期体内带值 return → TD-F-511（生命周期方法须为 void）。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onResume", params_of(),
+      b.block({java_return(b, b.lit(1))}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_valued_return",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
 int main() {
   test_name_local_shadows_field();
   test_name_same_package();
@@ -2235,6 +2355,14 @@ int main() {
   test_java_lifecycle_non_activity();
   test_java_lifecycle_super_outside();
   test_java_lifecycle_super_wrong_arity();
+  test_java_synth_return_mismatch();
+  test_java_synth_return_same_ok();
+  test_java_synth_return_lone_if_mismatch();
+  test_java_synth_return_null_ok();
+  test_java_ref_name_local_ok();
+  test_java_lifecycle_local_ref();
+  test_java_lifecycle_param_ok();
+  test_java_lifecycle_valued_return();
   std::cout << "sema: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

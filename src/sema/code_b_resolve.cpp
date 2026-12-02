@@ -162,6 +162,30 @@ bool CodeBResolver::resolve_this(CodeRef& ref, const CodeBContext& ctx) {
 }
 
 bool CodeBResolver::resolve_name(CodeRef& ref, const CodeBContext& ctx) {
+  // A 形态（第 3 段 W4）：Java 遮挡规则——词法作用域优先于成员。
+  // #名称 可解析到包围方法的局部变量/参数（合成方法的参数来源）。
+  // B 形态沿用成员优先的既有顺序（scope 为空）。
+  if (ctx.java_context && ctx.scope != nullptr) {
+    if (const Symbol* local = ctx.scope->find_local(ref.text)) {
+      // 生命周期体内（W4，TD-F-511）：包围方法的局部变量/参数无
+      // 槽位，不可引用（只许自身参数/局部变量与字段 #引用）。匿名
+      // 类/lambda 体内引用走捕获，不触发。
+      if (ctx.lifecycle_scope != nullptr && !ctx.in_anon_body) {
+        const Scope* def = ctx.scope->find_local_scope(ref.text);
+        if (def != nullptr && !def->within(ctx.lifecycle_scope)) {
+          diags_.error("TD-F-511",
+                       "生命周期方法体内不得引用包围方法的局部变量或"
+                       "参数“" +
+                           ref.text + "”（只许用字段 #引用与自身参数）",
+                       ref.range, ctx.file_path);
+          return false;
+        }
+      }
+      set_code_ref_symbol(ref, local);
+      set_code_ref_type(ref, local->type);
+      return true;
+    }
+  }
   // Name resolution order (§2.7.2): lexical scope is not available here
   // (the @code text has no scope of its own); resolve against the
   // enclosing class members first, then the file/package/import steps via

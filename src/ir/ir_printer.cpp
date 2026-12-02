@@ -94,6 +94,7 @@ void print_instruction(std::string& out, const IrInstruction& instr,
     case IrOp::CallBinding:
     case IrOp::CallNative:
     case IrOp::CallSuper:
+    case IrOp::CallCode:  // stage-3 W4
       out += " " + instr.symbol;
       if (!instr.operands.empty()) out += " " + operands_str(instr, fn);
       break;
@@ -202,6 +203,25 @@ std::string print_ir(const IrModule& module) {
           print_instruction(out, instr, fn);
       }
     }
+  }
+  // $code holder classes (stage-3 W4): static synthetic methods only.
+  for (const IrCodeHolder& holder : module.code_holders) {
+    out += "code holder " + holder.qualified_name + " {\n";
+    for (const IrFunction& fn : holder.methods) {
+      out += "func " + fn.qualified_name + "(";
+      for (size_t i = 0; i < fn.params.size(); ++i) {
+        if (i != 0) out += ", ";
+        out += fn.params[i].name + ": " + fn.params[i].type.ir_name();
+      }
+      out += ") -> " + fn.signature.return_type.ir_name();
+      out += " " + at(fn.range) + "\n";
+      for (const IrBasicBlock& bb : fn.blocks) {
+        out += "bb" + std::to_string(bb.id) + ": " + at(bb.range) + "\n";
+        for (const IrInstruction& instr : bb.instructions)
+          print_instruction(out, instr, fn);
+      }
+    }
+    out += "}\n";
   }
   return out;
 }

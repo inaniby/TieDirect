@@ -11,6 +11,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -143,6 +144,16 @@ class Sema {
   bool is_keyword_name(const std::string& name) const;
 
   // Statement / expression checking. `Ctx` carries the enclosing state.
+  // @code 合成方法返回类型收集（第 3 段 W4，TD-F-515）：当前 @code 块
+  // 内各 return 的表达式类型（null 字面量不记，不约束类型；`return;`
+  // 记 void）。由 check_block / JavaReturnStmt 分支在栈上创建，挂在
+  // Ctx::java_synth_returns 上；块结束时 finish 时核对一致性。
+  struct JavaSynthReturns {
+    // 非 null 的 return 表达式类型 + 该 return 的位置（诊断用）。
+    std::vector<std::pair<const Type*, SourceRange>> returns;
+    bool saw_null_return = false;  // 出现过 `return null;`
+    bool saw_bare_return = false;  // 出现过 `return;`
+  };
   // Statement / expression checking. `Ctx` carries the enclosing state.
   struct Ctx {
     const AstCompilationUnit* unit = nullptr;
@@ -166,6 +177,27 @@ class Sema {
     JavaCaptureTracker* java_captures = nullptr;  // 调用方创建；空 = 不跟踪
     int java_anon_depth = 0;  // 当前匿名类/lambda 嵌套层数（最深 2 层）
     bool in_lifecycle_body = false;  // super 调用只许在生命周期体内
+    // @code 合成方法返回类型收集（第 3 段 W4，TD-F-515）：当前 @code
+    // 块的收集器；空 = 不在 @code 块内（或在生命周期/匿名类体内，
+    // 另行收集，不污染外层）。
+    JavaSynthReturns* java_synth_returns = nullptr;
+    // 生命周期体绑参数的作用域（第 3 段 W4：生命周期体引用包围方法
+    // 局部变量/参数时报 TD-F-511 的判定边界；空 = 不在生命周期体内）。
+    const Scope* java_lifecycle_scope = nullptr;
+  };
+
+  // @code 块 return 收集器的作用域守卫（栈上）：构造时入栈（若未在
+  // 收集且不在生命周期/匿名类体内），析构时出栈并核对 TD-F-515。
+  // check_block 与 check_stmt 的 Java 分支共用。
+  struct SynthReturnsGuard {
+    Sema* sema;
+    Ctx* ctx;
+    std::unique_ptr<JavaSynthReturns> owned;
+    JavaSynthReturns* saved = nullptr;
+    SynthReturnsGuard(Sema& s, Ctx& c);
+    ~SynthReturnsGuard();
+    SynthReturnsGuard(const SynthReturnsGuard&) = delete;
+    SynthReturnsGuard& operator=(const SynthReturnsGuard&) = delete;
   };
 
   // -- Attribute pass ---------------------------------------------------------
@@ -215,6 +247,11 @@ class Sema {
   // 生命周期覆写检查（TD-F-511）：归属（主 Activity 类）、签名（参数/
   // 返回/可见性，不得缩小）、重复覆写；通过后检查方法体。
   void check_java_lifecycle(JavaLifecycleMethod& m, Ctx& ctx);
+  // @code 合成方法返回类型核对（第 3 段 W4，TD-F-515）：收集器内多
+  // return 分支类型不一致时报 TD-F-515（位置取第二个不同类型的
+  // return）。null / `return;` 已在收集时归一，不参与比较。
+  void finish_java_synth_returns(JavaSynthReturns& col,
+                                 const std::string& file_path);
   // `super.<方法>(...)`（TD-F-511）：只许在生命周期体内、只许调 13
   // 个生命周期方法；返回 void 类型。
   const Type* check_java_super_call(CallExpr& call,

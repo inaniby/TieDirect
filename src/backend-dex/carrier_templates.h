@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "backend-dex/dex_debug.h"
+#include "backend-dex/dex_try.h"
+#include "backend-dex/ir_to_dalvik.h"
 #include "common/diagnostics.h"
 #include "ir/ir.h"
 #include "manifest/manifest_decl.h"
@@ -27,19 +29,7 @@
 namespace tiedirect {
 
 // 载体类模型：DEX 发射器的输入（不是 IR；应用类不进 DEX，F2=A）。
-// try-catch 的 DEX 形态（第 3 段 W2）：一条 try 记录覆盖一段指令，
-// 处理块按源码顺序；type_desc 为空表示 catch-all（finally），只许
-// 为每条 try 的最后一个处理块。
-struct DexTryHandler {
-  std::string type_desc;  // JVM 描述符，如 "Ljava/lang/IOException;"；"" = catch-all
-  uint16_t handler_addr = 0;  // 处理块入口（码元地址，相对方法体首条指令）
-};
-
-struct DexTryItem {
-  uint16_t start_addr = 0;   // try 覆盖的首条指令（码元地址）
-  uint16_t insn_count = 0;   // 覆盖的指令数（码元数）
-  std::vector<DexTryHandler> handlers;  // 捕获类型按源码顺序；catch-all 在末尾
-};
+// try/catch 记录见 dex_try.h（第 3 段 W4 拆出，免循环引用）。
 
 struct CarrierMethod {
   std::string name;            // 如 "onRequestPermissionsResult"
@@ -55,6 +45,14 @@ struct CarrierMethod {
   // try 记录（第 3 段 W2）：按 start_addr 升序；范围可包含（嵌套）、
   // 不可部分重叠。空表示无异常处理（第 2 段形态）。
   std::vector<DexTryItem> tries;
+  // IR→Dalvik 编译器（第 3 段 W4）产物：方法体内尚未回填的引用
+  // （方法/字段/类型/字符串的表索引占位）与行号映射点。空表示该方法
+  // 由模板手写（引用索引已内联），编译器产物则在 build_carriers 的
+  // fill 阶段经 patch_compiled_refs 回填。
+  std::vector<DexRefFixup> ref_fixups;
+  // 行号映射点（地址，行号），按地址升序；空时沿用 debug_line 的
+  // 单点形态（地址 0）。debug_info 发射器优先用此表。
+  std::vector<std::pair<uint32_t, uint32_t>> debug_positions;
 };
 
 struct CarrierField {

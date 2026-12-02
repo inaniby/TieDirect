@@ -414,6 +414,12 @@ BShapeResult try_b_shape(const std::vector<Token>& line, Arena& arena,
     std::vector<Token> lhs(line.begin(), line.begin() + assign_at);
     std::vector<Token> rhs(line.begin() + assign_at + 1, line.end());
     if (lhs.empty() || rhs.empty()) return BShapeResult::kNotB;
+    // 第 3 段 W4：B 赋值要求 RHS 为单个调用（脱糖 parse_call_fragment
+    // 须见括号）；RHS 无调用时是 A 形态 Java 赋值（如 #计数 = -1、
+    // #x = #y），交 Java 解析。旧判定“LHS 有 # 即 B”会把这类赋值
+    // 误判为 B，脱糖 TD-I-102（RHS 非调用）。
+    if (find_top_level(rhs, TokenKind::LParen) < 0)
+      return BShapeResult::kNotB;
     bool lhs_ok = false;
     bool rhs_ok = false;
     for (const Token& token : lhs) {
@@ -447,6 +453,23 @@ BShapeResult try_b_shape(const std::vector<Token>& line, Arena& arena,
   }
   if (!call_tail_ok(line, static_cast<size_t>(lparen))) {
     return BShapeResult::kNotB;
+  }
+  // 第 3 段 W4：接收者为普通 Java 标识符/表达式（如 r.run()，r 是
+  // Java 局部）时是 A 形态 Java 调用（B 的脱糖/IR 不认普通局部作
+  // 接收者）；只许 #引用接收者（#this/#名称）或裸调用（foo()）为 B。
+  // 接收者 = 首个顶层 '.' 之前的部分；无 '.' 即裸调用。
+  {
+    int dot = find_top_level(line, TokenKind::Dot);
+    if (dot >= 0 && dot < lparen) {
+      bool recv_has_hash = false;
+      for (int i = 0; i < dot; ++i) {
+        if (line[static_cast<size_t>(i)].kind == TokenKind::Hash) {
+          recv_has_hash = true;
+          break;
+        }
+      }
+      if (!recv_has_hash) return BShapeResult::kNotB;
+    }
   }
   CodeStmt* stmt = arena.make<CodeStmt>();
   stmt->range = line_range;

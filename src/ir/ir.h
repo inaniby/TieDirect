@@ -123,8 +123,8 @@ enum class IrOp : uint16_t {
   IsInstance,    // result bool = operand[0] is class_name (no trap)
   LoadField,     // result = operand[0].field_name
   StoreField,    // operand[0].field_name = operand[1]
-  LoadLocal,     // result = slot (id)
-  StoreLocal,    // slot (id) = operand[0]
+  LoadLocal,     // result = slot (inst.slot) 的值
+  StoreLocal,    // slot (inst.slot) = operand[0]
   LoadStatic,    // result = symbol (static field)
   StoreStatic,   // symbol = operand[0]
   LoadElem,      // result = operand[0][operand[1]]
@@ -157,10 +157,29 @@ enum class IrOp : uint16_t {
   SynthNew,      // result = new instance of a synthetic inner class;
                  // class_name = synthetic class (dotted), operands =
                  // [super ctor args..., captured values...] (stage-3 W3)
+  CallCode,      // @code 合成方法调用（第 3 段 W4）：原生侧一次 JNI 调
+                 // 用到持有类的 $code$<N> 静态方法。symbol =
+                 // "code<站号>:$code$<M>"（站号为模块内顺序号，供
+                 // .bss 缓存槽）；class_name = 持有类二进制名（斜杠）；
+                 // signature = 合成方法签名（参数含接收者）；operands
+                 // = 实参（与签名参数一一对应）。DEX 侧不出现（$code
+                 // 方法体另行发射，见 IrCodeHolder）。
+  LoadClass,     // result = 类对象（java.lang.Class）；class_name =
+                 // 目标类二进制名（斜杠）。原生侧经 Activity 类加载
+                 // 器取（td_jni_load_app_class）；DEX 侧发 const-class。
 };
 
 bool ir_op_is_terminator(IrOp op);
 const char* ir_op_name(IrOp op);
+
+// JVM type descriptor for an IR type ("" when the type has no DEX form:
+// Task/Ptr). Stage-3 W4: shared by the IR builder (interning the $code
+// method descriptor) and the native isel (rebuilding it for the JNI
+// call); mirrors backend-dex/synth_classes.cpp's file-local copy.
+std::string ir_type_descriptor(const IrType& t);
+// JVM method descriptor for a signature ("(params)ret", "" when any
+// type has no DEX form).
+std::string ir_signature_descriptor(const IrSignature& sig);
 
 struct IrInstruction {
   IrOp op = IrOp::Nop;
@@ -171,10 +190,13 @@ struct IrInstruction {
   std::string symbol;                 // Call: qualified name; CallBuiltin:
                                       // builtin name; CallBinding: binding
                                       // id; CallNative: runtime symbol;
+                                      // CallCode: "code<站号>:$code$<M>";
                                       // Load/StoreStatic: field name
   std::string field_name;             // Load/StoreField
   std::string class_name;             // Alloc / CheckCast / IsInstance /
-                                      // Load/StoreField receiver class
+                                      // Load/StoreField receiver class /
+                                      // LoadClass target / CallCode holder
+                                      // (binary, slashes)
   uint32_t slot = 0;                  // CallVirtual: vtable slot;
                                       // Load/StoreLocal: local slot
   SourceRange range;
@@ -293,7 +315,21 @@ struct IrSyntheticClass {
   // Leading operand count of SynthNew that are super-ctor args (the
   // rest are captured values, in captured_fields order); lambda = 0.
   uint32_t super_ctor_arg_count = 0;
+  // Types of the super-ctor args (one per arg; stage-3 W4: the
+  // <init> descriptor is built from these). Empty when no args.
+  std::vector<IrType> super_ctor_arg_types;
   std::vector<IrFunction> methods;  // the functional method(s)
+  SourceRange range;
+};
+
+// @code 合成方法持有类（第 3 段 W4）：每个含 @code 的结绳类对应一个
+// 持有类 `<包>/<类>$Code`（DEX 类）；持有类内合成方法按 @code 块编号
+// 命名 `$code$<N>`（N 为该类内 @code 块的确定性序号，按源码位置排序）。
+// 方法为 static，体由 DEX 编译器直接发射（原生后端不编译持有类——
+// 它们含 Java 操作，只走 DEX 路径）。
+struct IrCodeHolder {
+  std::string qualified_name;  // dotted, e.g. "示例.主窗口$Code"
+  std::vector<IrFunction> methods;  // $code$<N>，static，源码顺序
   SourceRange range;
 };
 
@@ -311,6 +347,8 @@ struct IrModule {
   // order — not sorted, so the DEX backend emits them deterministically
   // in the same order.
   std::vector<IrSyntheticClass> synthetic_classes;
+  // @code 合成方法持有类（第 3 段 W4），HIR 降低（源码）顺序。
+  std::vector<IrCodeHolder> code_holders;
 };
 
 }  // namespace tiedirect

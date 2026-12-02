@@ -101,6 +101,22 @@ struct Scope {
     }
     return nullptr;
   }
+  // The scope that defines `name` (innermost), or nullptr.
+  const Scope* find_local_scope(const std::string& name) const {
+    for (const Scope* s = this; s != nullptr; s = s->parent) {
+      if (s->vars.find(name) != s->vars.end()) return s;
+    }
+    return nullptr;
+  }
+  // True when this scope is `boundary` or a descendant of it (walking
+  // up from here reaches `boundary`); a null boundary means "anywhere".
+  bool within(const Scope* boundary) const {
+    if (boundary == nullptr) return true;
+    for (const Scope* s = this; s != nullptr; s = s->parent) {
+      if (s == boundary) return true;
+    }
+    return false;
+  }
 };
 
 class SymbolTable {

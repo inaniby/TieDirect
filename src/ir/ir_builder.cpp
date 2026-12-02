@@ -88,6 +88,21 @@ std::unique_ptr<IrModule> IrBuilder::build() {
     }
     module_->synthetic_classes.push_back(std::move(ir_sc));
   }
+  // @code 合成方法持有类（第 3 段 W4）：每持有类的方法降入自己的
+  // methods 表（不进 module_->functions——原生后端不编译持有类，
+  // 它们含 Java 操作，只走 DEX 路径）。
+  for (const auto& holder : hir_->code_holders) {
+    IrCodeHolder ir_holder;
+    ir_holder.qualified_name = holder->name;
+    ir_holder.range = holder->range;
+    for (const auto& fn : holder->methods) {
+      IrFunction irfn;
+      lower_function(*fn, &irfn);
+      if (failed_) return nullptr;
+      ir_holder.methods.push_back(std::move(irfn));
+    }
+    module_->code_holders.push_back(std::move(ir_holder));
+  }
   if (failed_) return nullptr;
 
   // Bound Java classes named by `new` (stage-3 W2): add external stubs
@@ -402,8 +417,21 @@ IrValue IrBuilder::this_value(FuncState& st, const SourceRange& range) {
   uint32_t slot = lookup_slot(st, "本对象", range);
   if (failed_) return IrValue{};
   IrType type;
+  // 槽位类型为准（第 3 段 W4）：$code 合成方法的接收者参数是包围类
+  // 类型，而函数所属类是持有类；用 fn->class_name 会与槽位类型不符
+  // （校验器 load_local 检查要求结果类型 == 槽位类型）。普通方法
+  // 两者相同，无变化；槽位非参数时（被 Java 局部遮挡，极罕见）退回
+  // 旧行为。
   type.kind = IrTypeKind::Class;
   type.qualified_name = st.fn->class_name;
+  if (st.ir != nullptr) {
+    for (const IrParam& p : st.ir->params) {
+      if (p.slot == slot) {
+        type = p.type;
+        break;
+      }
+    }
+  }
   return load_local(st, slot, type, range);
 }
 
@@ -416,6 +444,17 @@ uint32_t IrBuilder::intern_string(const std::string& text) {
 
 IrValue IrBuilder::string_value(FuncState& st, uint32_t string_id,
                                 const SourceRange& range) {
+  if (st.is_dex) {
+    // 第 3 段 W4：DEX 方法内的字符串字面量是 java.lang.String，
+    // 降为 IrValue StringLit（DEX 编译器发 const-string）；不是
+    // 结绳 Text，不走 CallNative td_string_from_utf8。
+    IrValue v;
+    v.kind = IrValue::Kind::StringLit;
+    v.id = string_id;
+    v.type.kind = IrTypeKind::Class;
+    v.type.qualified_name = "java.lang.String";
+    return v;
+  }
   // String literals are materialised by the runtime helper
   // td_string_from_utf8(table_id) (§4.7).
   IrInstruction call;
@@ -468,6 +507,8 @@ IrSyntheticClass IrBuilder::build_synthetic_class(
     out.captured_fields.push_back(nf);
   }
   out.super_ctor_arg_count = sc.super_ctor_arg_count;
+  for (const Type* t : sc.super_ctor_arg_types)
+    out.super_ctor_arg_types.push_back(ir_type_from(t));
   out.range = sc.range;
   return out;
 }
@@ -475,6 +516,9 @@ IrSyntheticClass IrBuilder::build_synthetic_class(
 void IrBuilder::lower_function(const HirFunction& fn, IrFunction* out) {
   FuncState st;
   st.fn = &fn;
+  // 第 3 段 W4：DEX 方法 = 合成类/$code 持有类方法（out 非空）或
+  // 生命周期覆写（is_lifecycle_override）；其余为原生结绳方法。
+  st.is_dex = (out != nullptr) || fn.is_lifecycle_override;
   IrFunction irfn;
   irfn.qualified_name = fn.qualified_name;
   irfn.class_name = fn.class_name;
@@ -1114,7 +1158,16 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
         case HirStmt::LoopKind::Cond: {
           cond_bb = new_block(st, stmt.range);
           uint32_t body_bb = new_block(st, stmt.range);
-          step_bb = cond_bb;  // continue goes back to the condition
+          // Classic-for updates (stage-3 W4): a real step block;
+          // Continue jumps there (finallys run inline first, then
+          // updates, then the condition -- Java order). No step
+          // statement: the step block is the condition block, as before.
+          bool has_step = stmt.loop_step_stmt != nullptr;
+          if (has_step) {
+            step_bb = new_block(st, stmt.range);
+          } else {
+            step_bb = cond_bb;  // continue goes back to the condition
+          }
           jump_to(st, cond_bb, stmt.range);
           st.current_block = cond_bb;
           IrValue cond = lower_expr(*stmt.loop_cond, st);
@@ -1138,7 +1191,12 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
           if (stmt.loop_body != nullptr) lower_block(*stmt.loop_body, st);
           st.loops.pop_back();
           st.scopes.pop_back();
-          fallthrough_to(st, cond_bb, stmt.range);
+          fallthrough_to(st, step_bb, stmt.range);
+          if (has_step) {
+            st.current_block = step_bb;
+            lower_block(*stmt.loop_step_stmt, st);
+            fallthrough_to(st, cond_bb, stmt.range);
+          }
           break;
         }
       }
@@ -1307,6 +1365,9 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
     case HirStmt::Kind::CodeCall:
       lower_code_call(stmt, st);
       return;
+    case HirStmt::Kind::CodeMethodCall:
+      lower_code_method_call(stmt, st);
+      return;
     case HirStmt::Kind::StoreField: {
       IrValue object = lower_expr(*stmt.target, st);
       IrValue value = lower_expr(*stmt.expr, st);
@@ -1378,9 +1439,17 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       IrInstruction na;
       na.op = IrOp::NewArray;
       na.result = new_temp(st, ir_type_from(e.type), e.range);
-      na.operands.push_back(
-          const_int(static_cast<int64_t>(e.elements.size()), i32_type(),
-                    e.range));
+      // `new T[n]`（第 3 段 W4）：长度为运行时值；字面量形态长度即
+      // 元素数量。
+      if (e.length != nullptr) {
+        IrValue len = lower_expr(*e.length, st);
+        if (failed_) return IrValue{};
+        na.operands.push_back(len);
+      } else {
+        na.operands.push_back(
+            const_int(static_cast<int64_t>(e.elements.size()), i32_type(),
+                      e.range));
+      }
       na.range = e.range;
       IrValue arr = na.result;
       emit(st, na);
@@ -1440,6 +1509,37 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
         external_classes_.insert(alloc.class_name);
       IrValue out = alloc.result;
       emit(st, alloc);
+      // <init> 调用（第 3 段 W4）：HIR 已决议构造器（is_binding +
+      // binding_id，Desugar 按实参类型匹配）。无参/带参皆调
+      // invoke-direct <init>（DEX 侧按 binding id + 签名描述符定重
+      // 载；原生侧走 JNI）。结绳类 new 无 binding（无构造器决议，
+      // 沿用旧行为：只 Alloc，实参求值后丢弃）。
+      std::vector<IrValue> ctor_args;
+      for (const auto& arg : e.args) {
+        IrValue v = lower_expr(*arg, st);
+        if (failed_) return IrValue{};
+        ctor_args.push_back(v);
+      }
+      if (e.is_binding && !e.binding_id.empty()) {
+        IrInstruction init;
+        init.op = IrOp::CallBinding;
+        init.symbol = e.binding_id;
+        if (!binding_ref_seen_.count(e.binding_id)) {
+          binding_ref_seen_.insert(e.binding_id);
+          binding_refs_.push_back(e.binding_id);
+        }
+        IrSignature sig;
+        sig.return_type = IrType{};  // void
+        sig.params.push_back(out.type);  // receiver (this)
+        for (const IrValue& a : ctor_args) sig.params.push_back(a.type);
+        sig.name = "<init>";
+        init.signature = sig;
+        init.has_signature = true;
+        init.range = e.range;
+        init.operands.push_back(out);
+        for (const IrValue& a : ctor_args) init.operands.push_back(a);
+        emit(st, init);
+      }
       return out;
     }
     case HirExpr::Kind::SyntheticNew: {
@@ -1630,7 +1730,10 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       switch (ref.kind) {
         case CodeRefKind::This:
           return this_value(st, e.range);
-        case CodeRefKind::Name: {
+        case CodeRefKind::Name:
+        case CodeRefKind::Expr: {
+          // #expr 裸标识符与 #名称 同处理（决议符号为准；复杂 #expr
+          // 无符号，sema/抽取期应已报 TD-F-402，此处 fail-closed）。
           const Symbol* sym = code_ref_symbol(ref);
           if (sym == nullptr) {
             error(e.range, "内部错误：# 引用未决议（Sema 应已报错）");
@@ -1687,11 +1790,93 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
           }
           return string_value(st, intern_string(text), e.range);
         }
-        case CodeRefKind::Member:
         case CodeRefKind::Class:
-        case CodeRefKind::NativeClass:
-        case CodeRefKind::Expr:
-        case CodeRefKind::Get:
+        case CodeRefKind::NativeClass: {
+          // 类对象（第 3 段 W4）：LoadClass。结果类型为
+          // java.lang.Class（不是目标类——#cls 参数的类型即类对象）。
+          const Type* target = code_ref_type(ref);
+          std::string binary;
+          if (target != nullptr) {
+            binary = target->qualified_name;
+          } else {
+            binary = ref.text;
+          }
+          std::replace(binary.begin(), binary.end(), '.', '/');
+          IrInstruction lc;
+          lc.op = IrOp::LoadClass;
+          IrType cls_type;
+          cls_type.kind = IrTypeKind::Class;
+          cls_type.qualified_name = "java.lang.Class";
+          lc.result = new_temp(st, cls_type, e.range);
+          lc.class_name = binary;
+          lc.range = e.range;
+          // 原生 isel 降 LoadClass 为 td_jni_load_app_class 时需点式
+          // 类名在 .rodata.str 中：此处 intern（isel 按内容查偏移）。
+          std::string dotted = binary;
+          std::replace(dotted.begin(), dotted.end(), '/', '.');
+          intern_string(dotted);
+          IrValue out = lc.result;
+          emit(st, lc);
+          return out;
+        }
+        case CodeRefKind::Member: {
+          // #mem<包围类字段>（第 3 段 W4）：调用点求值——读包围对象字段。
+          const Symbol* sym = code_ref_symbol(ref);
+          if (sym == nullptr || sym->kind != SymbolKind::Field) {
+            error(e.range,
+                  "内部错误：#mem 引用未决议到字段（Sema 应已报错）");
+            return IrValue{};
+          }
+          IrValue object = this_value(st, e.range);
+          if (failed_) return IrValue{};
+          check_null(st, object, e.range);
+          IrInstruction ld;
+          ld.op = IrOp::LoadField;
+          ld.result = new_temp(st, ir_type_from(e.type), e.range);
+          ld.operands.push_back(object);
+          ld.field_name = sym->name;
+          ld.class_name = sym->owner_class != nullptr
+                              ? sym->owner_class->qualified_name
+                              : st.fn->class_name;
+          ld.range = e.range;
+          IrValue out = ld.result;
+          emit(st, ld);
+          return out;
+        }
+        case CodeRefKind::Get: {
+          // #get<包围类属性>（第 3 段 W4）：调用点求值——调包围对象
+          // 的存取器（取<属性>，虚调用）。
+          const Symbol* sym = code_ref_symbol(ref);
+          if (sym == nullptr || sym->kind != SymbolKind::Method) {
+            error(e.range,
+                  "内部错误：#get 引用未决议到存取器（Sema 应已报错）");
+            return IrValue{};
+          }
+          IrValue receiver = this_value(st, e.range);
+          if (failed_) return IrValue{};
+          check_null(st, receiver, e.range);
+          int slot = vtable_slot_for(st.fn->class_name, sym->name,
+                                     sym->signature);
+          if (slot < 0) {
+            error(e.range, "存取器 '" + sym->name + "' 不在类 '" +
+                               st.fn->class_name + "' 的虚表中");
+            return IrValue{};
+          }
+          IrInstruction call;
+          call.op = IrOp::CallVirtual;
+          call.symbol = sym->name;
+          call.slot = static_cast<uint32_t>(slot);
+          call.signature = ir_signature_from(sym->signature);
+          call.has_signature = true;
+          call.range = e.range;
+          if (!is_void(call.signature.return_type))
+            call.result =
+                new_temp(st, call.signature.return_type, e.range);
+          call.operands.push_back(receiver);
+          IrValue out = call.result;
+          emit(st, call);
+          return out;
+        }
         case CodeRefKind::Set:
         case CodeRefKind::Error:
           // #错误 应由 HIR 段的 Desugar 折叠为常量/调用，不应到达 IR。
@@ -1787,11 +1972,25 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
       binding_refs_.push_back(e.builtin_name);
     }
   } else if (e.is_binding) {
+    // Stage-3 W4: a binding call keeps its receiver as operands[0]
+    // (the native/DEX backends need it for the JNI / invoke call) and
+    // the receiver type is prepended to the signature params (ir_verify
+    // requires operands == params for CallBinding, unlike CallVirtual
+    // which adds 1 for the receiver). Static binding calls have no
+    // receiver (e.object == nullptr) and keep the plain form.
     call.op = IrOp::CallBinding;
     call.symbol = e.binding_id;
     if (!binding_ref_seen_.count(e.binding_id)) {
       binding_ref_seen_.insert(e.binding_id);
       binding_refs_.push_back(e.binding_id);
+    }
+    if (e.object != nullptr) {
+      IrValue receiver = lower_expr(*e.object, st);
+      if (failed_) return IrValue{};
+      check_null(st, receiver, e.range);
+      call.operands.push_back(receiver);
+      call.signature.params.insert(call.signature.params.begin(),
+                                   receiver.type);
     }
   } else if (e.is_static_call || e.callee == nullptr ||
              e.object == nullptr) {
@@ -1853,13 +2052,58 @@ IrValue IrBuilder::lower_code_call(const HirStmt& stmt, FuncState& st) {
       binding_ref_seen_.insert(data->binding_id);
       binding_refs_.push_back(data->binding_id);
     }
+    // Stage-3 W4: an instance binding call keeps its receiver as
+    // operands[0] (the native/DEX backends need it for the JNI /
+    // invoke call) and the receiver type is prepended to the signature
+    // params (ir_verify requires operands == params for CallBinding).
+    // Static calls (class receiver) have no receiver operand. (The
+    // receiver is a #ref — a plain load — so lowering it after the
+    // args is side-effect free here; Java's receiver-first order only
+    // matters for effectful receivers, which B-form cannot express.)
     IrSignature sig;
     sig.return_type = return_type;
+    IrValue receiver;
+    bool has_receiver = false;
+    if (data->receiver_text == "#this" || data->receiver_text == "this" ||
+        data->receiver_text == "本对象") {
+      receiver = this_value(st, stmt.range);
+      if (failed_) return IrValue{};
+      has_receiver = true;
+    } else if (data->receiver_symbol != nullptr) {
+      const Symbol* rs = data->receiver_symbol;
+      if (rs->kind == SymbolKind::LocalVar ||
+          rs->kind == SymbolKind::Param) {
+        uint32_t slot = lookup_slot(st, rs->name, stmt.range);
+        if (failed_) return IrValue{};
+        receiver = load_local(st, slot, ir_type_from(rs->type), stmt.range);
+        has_receiver = true;
+      } else if (rs->kind == SymbolKind::Field) {
+        IrValue object = this_value(st, stmt.range);
+        if (failed_) return IrValue{};
+        check_null(st, object, stmt.range);
+        IrInstruction ld;
+        ld.op = IrOp::LoadField;
+        ld.result = new_temp(st, ir_type_from(rs->type), stmt.range);
+        ld.operands.push_back(object);
+        ld.field_name = rs->name;
+        ld.class_name = st.fn->class_name;
+        ld.range = stmt.range;
+        receiver = ld.result;
+        emit(st, ld);
+        has_receiver = true;
+      }
+      // Class/BindingClass receiver = static call: no receiver operand.
+    }
+    if (has_receiver) {
+      check_null(st, receiver, stmt.range);
+      sig.params.push_back(receiver.type);
+      call.operands.push_back(receiver);
+    }
     for (const IrValue& a : args) sig.params.push_back(a.type);
     sig.name = data->method_name;
     call.signature = sig;
     call.has_signature = true;
-    call.operands = args;
+    for (const IrValue& a : args) call.operands.push_back(a);
   } else if (data->receiver_symbol != nullptr &&
              data->receiver_symbol->kind == SymbolKind::Class) {
     // Tiecode-side static call: Class.method(...).
@@ -1932,6 +2176,49 @@ IrValue IrBuilder::lower_code_call(const HirStmt& stmt, FuncState& st) {
     store_local(st, slot, out, stmt.range);
   }
   return out;
+}
+
+void IrBuilder::lower_code_method_call(const HirStmt& stmt, FuncState& st) {
+  const HirStmt::CodeMethodCallData* data = stmt.code_method_call.get();
+  if (data == nullptr) {
+    error(stmt.range, "内部错误：@code 合成方法调用无数据（HIR 不一致）");
+    return;
+  }
+  // Lower arguments in order (evaluation order = parameter order).
+  std::vector<IrValue> args;
+  for (const auto& arg : data->args) {
+    IrValue v = lower_expr(*arg, st);
+    if (failed_) return;
+    args.push_back(v);
+  }
+  IrSignature sig = ir_signature_from(data->signature);
+  IrInstruction call;
+  call.op = IrOp::CallCode;
+  // symbol = "code<站号>:$code$<M>"（站号模块内顺序，供 .bss 缓存槽）。
+  call.symbol = "code<" + std::to_string(next_code_site_++) + ">:" +
+                data->method_name;
+  // class_name = 持有类二进制名（斜杠分隔）。
+  std::string binary = data->holder_name;
+  std::replace(binary.begin(), binary.end(), '.', '/');
+  call.class_name = binary;
+  call.signature = sig;
+  call.has_signature = true;
+  call.range = stmt.range;
+  // 原生 isel 降 CallCode 为 JNI 调用时需三串（点式持有类名、方法名、
+  // 描述符）在 .rodata.str 中：此处 intern（isel 按内容在 string_table
+  // 中查 id 再取偏移）。描述符无 DEX 形态（Task/Ptr 参数）时不 intern
+  // ——那种 @code 块在 HIR 已因 TD-D-107 被拒，不会到此。
+  intern_string(data->holder_name);
+  intern_string(data->method_name);
+  std::string descriptor = ir_signature_descriptor(sig);
+  if (!descriptor.empty()) intern_string(descriptor);
+  // 语句位：返回值丢弃（B 形态 `return code...` / `x = code...` 仍
+  // 走 CodeCall，不走此处）。非 void 返回仍须占结果位（校验器要求
+  // 非空调用有结果值；结果 temp 无人用，即丢弃）。
+  if (!is_void(sig.return_type))
+    call.result = new_temp(st, sig.return_type, stmt.range);
+  call.operands = args;
+  emit(st, call);
 }
 
 // ---------------------------------------------------------------------------

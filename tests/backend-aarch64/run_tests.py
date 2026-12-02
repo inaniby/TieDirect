@@ -97,6 +97,11 @@ def main():
         os.path.join(REPO, "src", "backend-dex", "dex_debug.cpp"),
         os.path.join(REPO, "src", "backend-dex", "carrier_templates.cpp"),
         os.path.join(REPO, "src", "backend-dex", "synth_classes.cpp"),
+        # Stage-3 W4: synth_classes.cpp calls compile_ir_to_dalvik.
+        os.path.join(REPO, "src", "backend-dex", "ir_to_dalvik.cpp"),
+        # Stage-3 W4: synth_classes.cpp / isel.cpp call the shared
+        # ir_type_descriptor / ir_signature_descriptor (ir.cpp).
+        os.path.join(REPO, "src", "ir", "ir.cpp"),
         # Stage-3 W3: synth_classes.cpp calls BindingTable::find_class
         # (TD-D-121); the binding sources are self-contained (no sema).
         os.path.join(REPO, "src", "binding", "binding_table.cpp"),

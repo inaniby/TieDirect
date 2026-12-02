@@ -98,8 +98,10 @@ static CarrierSet five_return_forms() {
   };
   add("test/RetVoid", "retVoid", "()V", {0x000e}, 0);
   add("test/RetInt", "retInt", "()I", {0x0012, 0x000f}, 1);
-  add("test/RetLong", "retLong", "()J", {0x0017, 0x0000, 0x0010}, 2);
-  add("test/RetDouble", "retDouble", "()D", {0x0017, 0x0000, 0x0010}, 2);
+  // 第 3 段 W4：0x16 才是 const-wide/16（2 码元）；旧值 0x17 是
+  // const-wide/32（3 码元），旧测试按 2 码元写 0x17 在规范下是错的。
+  add("test/RetLong", "retLong", "()J", {0x0016, 0x0000, 0x0010}, 2);
+  add("test/RetDouble", "retDouble", "()D", {0x0016, 0x0000, 0x0010}, 2);
   add("test/RetObject", "retObject", "()Ljava/lang/String;", {0x0012, 0x0011}, 1);
   return set;
 }
@@ -147,8 +149,8 @@ static void test_five_return_forms_exact_opcodes() {
   const Want wants[] = {
       {"retVoid", "V", 0x000e, {0x000e}},
       {"retInt", "I", 0x000f, {0x0012, 0x000f}},
-      {"retLong", "J", 0x0010, {0x0017, 0x0000, 0x0010}},
-      {"retDouble", "D", 0x0010, {0x0017, 0x0000, 0x0010}},
+      {"retLong", "J", 0x0010, {0x0016, 0x0000, 0x0010}},
+      {"retDouble", "D", 0x0010, {0x0016, 0x0000, 0x0010}},
       {"retObject", "Ljava/lang/String;", 0x0011, {0x0012, 0x0011}},
   };
   for (const Want& w : wants) {
@@ -1045,10 +1047,12 @@ static void test_emit_synthetic_classes() {
     CHECK(init->code[7] == 0x000e);         // return-void
   }
   CHECK(run->descriptor == "()V");
-  CHECK(run->code == std::vector<uint16_t>{0x000e});  // stub
+  CHECK(run->code == std::vector<uint16_t>{0x000e});  // 空体编译为 return-void
   CHECK(on_create->descriptor == "(Landroid/os/Bundle;)V");
-  CHECK(on_create->registers == 2);
-  CHECK(on_create->code == std::vector<uint16_t>{0x000e});  // stub
+  // 第 3 段 W4：编译体寄存器布局 = scratch v0-v2 + ins（this + 1 参）
+  // = 5；W3 桩体只计 ins（2）。
+  CHECK(on_create->registers == 5);
+  CHECK(on_create->code == std::vector<uint16_t>{0x000e});  // 空体编译为 return-void
   // Determinism: emit twice, byte-identical.
   std::vector<uint8_t> bytes2 = synth_dex();
   CHECK(bytes == bytes2);

@@ -192,6 +192,15 @@ void td_jni_init_cache(void);
 void* td_jni_cached_class(int32_t slot);
 void* td_jni_cached_method(int32_t slot);
 
+// Load an app (DEX) class by dotted binary name via the Activity class
+// loader (stage-3 W4). FindClass cannot see app DEX classes (C-2 /
+// D-INT-28), so the Activity's class loader is used — the same dance
+// as td_carrier_receiver_class, minus the receiver-name suffix swap.
+// Returns a LOCAL ref (valid in the current JNI frame; the caller
+// NewGlobalRefs it when caching). NULL on failure: the exception is
+// described + cleared and the last JNI error is set (td_jni_failed).
+void* td_jni_load_app_class(const char* dotted_name);
+
 // Input pump (D-INT-26, stage-2 §5.2; Aster aui_on_input shape, design
 // only). The activity argument is ANativeActivity* (kept as void*
 // here so this header needs no Android types on the host).

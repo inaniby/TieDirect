@@ -524,3 +524,284 @@
 - 捕获字段类型无 DEX 形态（Task/Ptr）→ TD-D-107；校验器子类型只认直
   接接口/父类与普通类基链，接口超接口与 Java 超链多步不认。
 - 字段初始器等非方法上下文无跟踪器，捕获检查在彼处跳过（边界）。
+
+## W4：@code 合成方法与两后端接线（sema → HIR → IR → 原生 JNI / DEX Dalvik）
+
+### 交付
+
+- 全量套件 **2759/2759**（W3 基线 2709，+50）：sema 115（+8）、
+  hir 32（+7）、dex 999（+35：carrier 150、emit 707、verify 107、
+  ir_to_dalvik 35 新）；其余与 W3 一致：native 567、binding 105、
+  cli 73、ir 68、lexer 7、manifest 109、packaging 179、parser 9、
+  permission 5、runtime 490、e2e 1。
+- 链路：sema（多 return 类型一致 TD-F-515、生命周期体禁引包围局部
+  TD-F-511、字段初始器补捕获跟踪器、Java 局部遮挡成员）→ HIR
+  （`HirCodeHolder` / `CodeMethodCall`，@code 块抽为 `$code$<N>` 静
+  态方法，classic-for `continue` 改走 step_bb）→ IR（`IrOp::CallCode`
+  / `IrOp::LoadClass`、`IrCodeHolder`、CallBinding 补接收者、
+  `new T(args)` 发 CallBinding `<init>`、校验器接绑定表走 Java 超链）
+  → 原生（isel `emit_code_call` 经 Activity 类加载器调静态合成方法，
+  `td_jni_load_app_class`）/ DEX（`ir_to_dalvik.*` 把 IR 体编译为
+  Dalvik 码，功能方法/生命周期覆写/$code 方法均真码，桩体删除）。
+- 端到端：`examples/code-a-demo/`（try-catch-finally + 匿名类
+  Runnable + 生命周期覆写 onCreate 三形态同一程序），构建出 APK
+  （57,545 字节，SHA-256
+  7945c3af24672693a37f91acf2083c20fc7e0b2f0aa8439f414ae43136244267，
+  verify-apk 通过；DEX 含 `$Code` 持有类 `$code$0/$code$1`、匿名
+  Runnable `run`、onCreate 覆写、setTitle），e2e 脚本并进第二断言。
+  主机全绿只是 provisional；真机验证（W12）由用户执行，预期 logcat
+  输出“计数 11”。
+
+### 新诊断码定稿（全仓核对空闲，C-18）
+
+- **TD-F-515**：@code 块多 return 分支类型不一致。核对：TD-F-501–
+  514 已占用（513 不可达 catch、514 catch/throw 类型错误，sema.cpp
+  有代码），515/516 全仓无代码使用；W2 报告曾暂定 514 为多 return，
+  系笔误，现正为 515。`return;` 计 void，`return null;` 不约束类型。
+- 其余皆复用既有码：TD-F-511（生命周期体引用包围结绳局部/参数、
+  生命周期体内 valued return）、TD-F-510（捕获后赋值）、TD-F-402
+  （#mem/#expr 复杂/#get 异类/#set 作 $code 参数）、TD-F-403（@code
+  后带标记，W1 已定）、TD-D-107（合成字段/签名无 DEX 描述符；
+  Task/Ptr 捕获仍此口径）、TD-D-109（合成类父类构造实参数量与类型
+  不一致；“父类无此 <init>”在载体层因 fixup 自证已不可达，存在性由
+  HIR 的 `<init>` 决议把关）、TD-D-121（持有类与用户类重名）、
+  TD-D-114/115（发射器自验/校验器失败）、TD-I-101/102/103、
+  TD-N-201（原生侧 B 形态 CallBinding 仍拒）。
+
+### W2/W3 遗留处置（9 条，逐条）
+
+1. **合成方法体代码生成**：已修。新增 `src/backend-dex/ir_to_dalvik.*`
+   （IR→Dalvik 编译器，约 1900 行，opcode 拼写独立于发射/校验两表，
+   D-INT-30）；功能方法、生命周期覆写、$code 持有类方法均经它编译，
+   W3 桩体（`stub_return_code` / `stub_min_registers`）已删。
+   `<init>` 仍由模板手写（fill_synthetic_methods）。
+2. **IR `CallBinding` 丢 receiver**：已修。`lower_call_expr` 的
+   is_binding 分支与 `lower_code_call` 的绑定分支均把接收者作
+   operands[0]、接收者类型前置进签名 params（校验器要求 operands ==
+   params）；金标见 `call_binding bind2:<init>` /
+   `bind3:setOnClickListener`。
+3. **`new T(args)` 的 `<init>` 调用**：已修。HIR 侧
+   `resolve_java_method` + `resolve_java_class` 决议 `<init>`（仅当
+   类有 `<init>` 记录时；无则保持旧 Alloc 形态；有但无匹配 → TD-I-102）；
+   IR 侧 Create 发 CallBinding `<init>`（接收者 + 实参）；父类构造实
+   参做实：HIR/IR 新增 `super_ctor_arg_types`，`<init>` 描述符含之，
+   fill 发 invoke-direct（≤5 实参 35c，否则 /range）；`new T[n]` 数组
+   创建经 HIR `length` 字段做实（多维非空 → TD-I-102）。
+4. **捕获 effectively-final 跨方法缺口**：已定（fail-closed）。
+   生命周期体引用包围结绳方法局部/参数 → TD-F-511（生命周期在
+   Activity 上稍后运行，无法捕获结绳局部；只许字段 #引用点与自身
+   参数）。事件块的生命周期静默丢失是 W3 bug，HIR `lower_class` 已
+   修（亦扫描 EventBlockDecl 体）。
+5. **Task/Ptr 捕获无 DEX 形态**：明确报错口径，无代码改动。
+   TD-D-107 仍为该口径（`ir_type_descriptor` 对 Task/Ptr 返回空 →
+   “合成字段类型无 DEX 描述符”）；全仓核对 TD-D-107 各使用点，含义
+   一致。
+6. **非方法上下文（字段初始器）无捕获跟踪器**：已修。
+   `attribute_field_init` 现建 `JavaCaptureTracker` 并调
+   `java_capture_finish`（与方法体同口径）。
+7. **classic-for `continue` 不穿越 Try**：已修。HIR Loop 增
+   `loop_step_stmt`（classic-for 的更新语句进此槽，不再追加进体）；
+   IR Cond 循环有 step 时建真实 `step_bb`（continue 目标），体落入
+   step，step 再跳条件；`rewrite_continues_in_hir` 已删（它跳过 Try
+   节点，致 `continue` 在 try 内跑 finally 却跳过更新；前置更新则
+   顺序错）。现顺序：finallys → 更新 → 条件（Java 序）。
+8. **`this` 作调用接收者/实参按包围类核对**：部分做实。IR `this_value`
+   改按槽位声明类型取接收者（$code 方法的接收者参数是包围类类型，
+   校验器 load_local 要求结果类型 == 槽位类型）；sema 侧 `this` 在
+   匿名体内的映射（到合成实例）仍遗留，仅当 `java_synthetic_class`
+   为空时适用旧口径。
+9. **接口超接口与 Java 超链多步须绑定表**：已修。`verify_ir` 增可选
+   `BindingTable*` 参数，驱动层传 `&bindings`；`is_subtype_of` 有
+   绑定表时走 Java 超链与接口传递闭包（visited 集防环）；无绑定表时
+   保持旧直接匹配（IR 测试传 nullptr）。
+
+### 设计偏差（逐条）
+
+1. **校验器放宽 invoke-static 跨类（项 67）**：ART 允许跨类静态调
+   用，发射器无此检查；W4 的 @code 静态 Java 调用须跨类。`dex_verify`
+   两处（35c 0x71、/range 0x77）删同类检查；invoke-super 同名同
+   proto（项 66）保留。
+2. **合成方法参数命名/去重/顺序**：设计未定细节。参数按源名命名
+   （标识符/#name/#this），#cls/#ncls 为 `$cls$<N>`；按同一性去重
+   （局部/字段/访问器按 Symbol*，接收者按 "this"，#cls 按二进制名）；
+   顺序为首次出现顺序（源码序遍历）。
+3. **#mem/#expr（复杂）/#get（异类）/#set 作 $code 参数 → TD-F-402**：
+   S3-N4 全文更宽；这些形态须 IR/解析器工作，超出 W4，抽取时报
+   TD-F-402。#mem 仅限包围类结绳字段（调用点 FieldRead），#get 仅
+   限无类部或类部 == 包围类的结绳访问器。
+4. **语句位 @code 返回值丢弃；非 void 方法内的 valued return 不抽取**：
+   A 形态 @code 在语句位，返回值由调用方丢弃；valued return 在非 void
+   方法内时不抽取（内联降法，return 透传到包围方法；要取 $code 返回
+   值用 B 形态）。
+5. **包围局部/参数的赋值/自增/自减不抽取**：参数按值拷贝，写回会丢；
+   含此类写操作的 @code 块内联降法（原 W4 前行为）。
+6. **生命周期体引用包围结绳局部 → TD-F-511**（fail-closed，见遗留 4）。
+7. **未覆盖的 throw 补隐式 catch-all 重抛 try**：DEX 编译器对不在
+   任何 try 区内的 Throw 补一条覆盖正常代码区的 catch-all try +
+   处理块（move-exception + throw），满足发射器自验项 59 / 校验器
+   项 128，同时保留 §3.5 的 JNI 异常通道。
+8. **内联 finally 在 try 区内的局限**：finally 抛出的异常会被路由到
+   catch 处理器（Java 会直接外传）；W2 内联 finally 设计所致，已知
+   局限。
+9. **原生侧 B 形态 CallBinding 仍 TD-N-201**：原生 JNI 降法只做
+   CallCode；CallBinding 的原生降法不在 W4 范围。权限演示无 @code，
+   故不受影响。
+10. **CheckNull/CheckBounds 在 DEX 编译器内跳过**：Dalvik 在解引用
+    时自抛 NullPointerException / ArrayIndexOutOfBoundsException，
+    异常类型相同。
+11. **`ir_type_descriptor` / `ir_signature_descriptor` 提升为共享 IR
+    辅助**（ir.h/ir.cpp）；synth_classes.cpp 内相同的本地拷贝已删。
+12. **0x16/0x17 const-wide 表勘误**：0x16 = const-wide/16（2 码元），
+    0x17 = const-wide/32（3 码元）；W3 桩体与两 opcode 表均曾把 0x17
+    误标为 const-wide/16（2 码元），已正；两处 five-forms 夹具改用
+    0x16。
+13. **W2 报告笔误正**：多 return 不是 TD-F-514（514 是 catch/throw
+    类型错误），是 TD-F-515（见新诊断码）。
+14. **B 形态 Assign 分类修（解析器）**：RHS 须含顶层 `(`（调用）才
+    是 B 形态，否则为 A 形态 Java 赋值（`#计数 = -1`、
+    `x = #错误<码>` 现解析为 Java 赋值；golden
+    `code_a_try.ast.txt` 已更新）。
+15. **B 形态调用接收者为普通 Java 局部时为 A 形态**：`r.run()`（r 是
+    Java 局部）曾误判为 B 形态调用，IR 报“无接收者”；现 Call 分支要
+    求接收者含 # 或为裸调用（`foo()` 仍为 B，golden 为证）。
+16. **B 形态 #引用点比对去空格**：`join_token_text` 在 token 间插空
+    格（`# this` / `# 标题`），脱糖比对前去掉 `#` 后紧跟的空格（字符
+    串字面量实参不动）；接收者与实参均修。
+17. **B 形态绑定查找走父类链**：`#this.setTitle(...)`（setTitle 在
+    父类 Activity 上）曾因只查包围类本身而决议失败。现
+    `find_binding_method_on_chain` 走结绳 base_class 链，遇内置
+    `活动` 桥接 `android/app/Activity`，再走绑定超类链
+    （ClassRecord.super_name）。
+18. **DEX 绑定调用按类序号决议**：binding_id 的 N 是类序号
+    （bind<N>:成员）；DEX 编译器先按序号取类，接收者类型法对结绳类
+    接收者失效（接收者是结绳类，方法在 Java 父类上）。
+19. **DEX 绑定调用重载决议**：按名取首个同名方法会错（
+    `NumberFormatException("bad")` 的 `<init>` 取成 `()V`，自验 48
+    报错）。现按元数过滤 + 类型相容打分（精确 > String→CharSequence/
+    Object、子类→父类、数值加宽），无匹配回退首个。
+20. **DEX 方法内字符串字面量是 java.lang.String**：IR 曾一律降为
+    CallNative `td_string_from_utf8`（结绳 Text）。现 FuncState 增
+    `is_dex`（合成类/$code 方法/生命周期覆写），DEX 方法内字符串降
+    为 IrValue StringLit（DEX 编译器发 const-string）；原生方法不变。
+21. **原生后端跳过生命周期覆写**：生命周期覆写是 DEX 方法（含
+    super 调用），原生后端不编译（isel 拒 CallSuper，TD-N-201），
+    亦不导出其符号；DEX 后端从 ir.functions 读
+    is_lifecycle_override 编译。
+22. **CallCode 符号形态统一为 `code<N>:$code$<M>`**：IR 侧曾漏尖括
+    号（`code0:`），isel 与 `collect_jni_cache_site_ids` 按注释
+    `code<0>:` 解析；现 IR 侧补尖括号，4 个 IR 金标已更新（含字符串
+    表新增的三条 intern 记录）。
+23. **DEX 编译器 LoadLocal/StoreLocal 查槽号**：曾查
+    `inst.result.id`（目标临时值），应查 `inst.slot`（IR 侧
+    load_local/store_local 设 slot）；ir.h 注释已正。
+24. **DEX 编译器字段/静态/实例化 fixup 偏移**：`off = pc()` 曾在
+    legalize4 之前取；legalize4 发 move 推进 pc，致字段引用 fixup
+    写到指令位（自验 29，未知 opcode 0x03）。现 emit_field_access /
+    emit_static_access / new-instance / new-array / IsInstance /
+    const-class 六处均在 legalize4 之后取 off（CheckCast 与
+    emit_invoke_call 本就顺序正确）。
+25. **fill_synthetic_methods 防卫 count/types 不一致**：测试手写 IR
+    曾设 `super_ctor_arg_count = 1` 但 `super_ctor_arg_types` 为空，
+    按 count 下标空向量段错误（139）。现不一致报 TD-D-109；“父类无
+    此 <init>”在载体层因 fixup 自证已不可达（存在性由 HIR 把关），
+    故该测试改测不匹配情形。
+
+### 实现决策（补充设计未定处）
+
+- **抽取点 HIR 层**（`HirBuilder::lower_stmt`）：结绳方法内的 A 形态
+  @code 块（全 Java 语句的 BlockStmt 或单个 Java 语句）抽为持有类
+  `<包>/<类>$Code` 的静态方法 `$code$<N>`（N 按源码位置排序），原语
+  句变 CallCode；B 形态 CodeStmt 走既有 CodeCall → CallBinding 路
+  径不变；值位 CodeExpr 不变；生命周期体与匿名类体不抽取（已是 DEX
+  方法），`in_java_code` 标志防重抽；仅含生命周期方法的块不抽取。
+- **参数收集（HIR 时，sema 写回为准）**：源码序遍历 + Java 局部作用
+  域栈；参数 = 全部 #引用点出现 + 解析到包围方法局部/参数的裸标识
+  符 + 用到 `this`/字段访问时的接收者参数；#sys 折常量、#错误为体
+  内 catch 变量，均不作参数；#name 到字段不作独立参数（$code 体内
+  FieldRead 接收者字段）；#name 到类折为 StringLit（类全名）；不下
+  降进匿名/lambda 体（读 sema 写回的捕获，包围结绳局部作 $code 参数）；
+  包围局部重绑定（has_enclosing_rebind）时不抽取。
+- **返回值**：首个非 null 记录的 return 表达式类型；无 return 为
+  void；仅 `return null;` 为 Object 类型。
+- **新 IR 操作**：`IrOp::CallCode`（符号 `code<站号>:$code$<M>`，站号
+  模块内顺序；原生 isel 加基数 10000（`kJniCodeSiteBase`）得 .bss 槽，
+  与 CallBinding 的 `TD_JNI_CACHE_COUNT + N` 区分）；
+  `IrOp::LoadClass`（类名 = 二进制名；原生走
+  `td_jni_load_app_class`，DEX 发 const-class 0x1c）。IR 构建 CallCode
+  时 intern 三个字符串（持有类点分名、方法名、描述符），isel 按内容
+  扫描字符串表取偏移。
+- **原生侧 CallCode**：`emit_code_call`（isel.cpp）：实参先物化到临时
+  栈区（`td_jni_env` 是调用，会 clobber  caller-saved 寄存器），再取
+  env、经 Activity 类加载器取持有类（`td_jni_load_app_class`，
+  C-2）、NewGlobalRef 缓存、GetStaticMethodID（C-6）、
+  CallStatic<Type>MethodA、异常检查（§3.5 通道）；类加载 NULL 时跳
+  过调用、结果置零（C-N40 哲学）。`td_jni_load_app_class`（runtime）：
+  env 经 `td_jni_env()`，activity 经 `g_td_activity->clazz` →
+  GetObjectClass → getClassLoader → loadClass（点分名），返回局部引
+  用（CallCode 的初始化自做 NewGlobalRef；LoadClass 直接用局部引
+  用），失败时 describe-then-clear（`td_jni_failed`）并置 last error。
+  JNI 偏移表补齐静态调用全返回类型（CallStaticBooleanMethodA 952、
+  Byte 976、Char 1000、Short 1024、Long 1072、Float 1096、Double
+  1120；I16/U16 走 Short，非 Char，与实例分支一致；已对 JDK jni.h
+  核对）。
+- **DEX 编译器寄存器布局**：v0–v2 scratch，v3+ 值寄存器（临时/局部
+  顺序分配，wide 对齐偶数），invoke 区（最大调用实参数），ins 寄存
+  器在末尾（参数，this 居首）；35c（≤5 实参且至多 3 个需 scratch
+  合法化）否则 /range（连续 invoke 区，wide 占两格）；单一 return
+  收尾；try 区按布局连续段分区；debug_info 用 `debug_positions`
+  （多点形态，单调过滤防倒退行号，见 dex_emit）。
+- **DEX opcode 表**：发射器与校验器两表独立拼写（D-INT-30），均补齐
+  编译器所发全部 opcode（move/const/const-wide/const-string/
+  const-class/check-cast/instance-of/array-length/new-array/cmp/if/
+  aget/aput/iget/iput/sget/sput/invoke/neg/not/转换/算术 23x）。
+  0x17 是 const-wide/32（编译器用 0x16 作 const-wide/16）。
+- **测试基建**：DEX 套件新增 `ir_to_dalvik.cpp` 进 BACKEND_DEX 源表
+  与 `test_ir_to_dalvik`（35 断言：手写 IR 直接编译、分支、未覆盖
+  throw 补隐式 catch-all、端到端合成 run、跨类 invoke-static 项 67
+  松弛）；packaging 与 backend-aarch64 套件补 `ir_to_dalvik.cpp`
+  （synth_classes 调 `compile_ir_to_dalvik`，否则链接失败）；
+  e2e 脚本并进 code-a-demo 第二断言（android.jar 按驱动同序定位：
+  TIECC_ANDROID_JAR → ANDROID_HOME → 内置回退）。
+
+### 套件（新增断言数）
+
+- sema 115/115（+8；多 return 类型一致 TD-F-515、生命周期体禁引
+  包围局部 TD-F-511、字段初始器捕获跟踪器、Java 局部遮挡成员等）。
+- hir 32/32（+7；@code 抽取 7 测试：持有类/方法编号/参数顺序/
+  #cls 参数/valued return 不抽取/重绑定不抽取/事件块生命周期；4 个
+  Java 金标更新为抽取形态）。
+- ir 68/68（数不变；4 个 Java 金标更新：原生函数现为 `call_code
+  code<0>:$code$0`，$code 体进 code holder 节；`new IOException()`
+  发 `call_binding bind2:<init>`；lambda 金标 receiver 进
+  operands[0]）。
+- dex 999/999（+35）：carrier 150/150（功能方法/生命周期覆写现为真
+  编译码，registers_size 改为编译值 run=4/onCreate=5；
+  `test_synthetic_init_super_args_td_d_109` 改测 count/types 不匹配；
+  <init> 仍模板手写）；emit 707/707（opcode 表补齐；onCreate 寄存器
+  期望 2→5）；verify 107/107；ir_to_dalvik 35/35 新（见实现决策）。
+- 其余套件数不变：native 567、binding 105、cli 73、lexer 7、
+  manifest 109、packaging 179、parser 9、permission 5、runtime 490、
+  e2e 1（脚本内含问候 + code-a-demo 两断言）。
+
+### 已知遗留（W5 接管 / 本轮发现的缺口，不修）
+
+- **裸 Java 静态调用 sema 未解析**：`Integer.parseInt("abc")` 报
+  TD-F-301（`check_java_expr` 的 IdentifierExpr 分支不走
+  `resolve_java_type_name`；脱糖静态检测亦须 Class Symbol）。演示
+  避开静态调用（try 用 `throw new`，整数转文本用结绳 if/else）。
+  W5 或后续议题。
+- **结绳方法体内裸字段名不降为 FieldRead**：`计数 = 计数 + 1`（裸
+  字段名）在普通方法体内降为 Local，IR 报“无槽位”（TD-I-102）；须
+  写 `本对象.计数`。既有缺口（@code 体内已有 W4 的裸字段 FieldRead
+  处理），不在 W4 范围；演示已改显式 `本对象.计数`。
+- **W3 偏差 7 剩余部分**：sema 侧 `this` 在匿名体内映射到合成实例
+  （`this` 作调用接收者/实参时）仍按包围类核对；IR 侧 `this_value`
+  槽位类型修已做。
+- **内联 finally 在 try 区内的局限**（见偏差 8）：finally 抛出的异
+  常路由到 catch 处理器，Java 会直接外传。
+- **DEX 绑定调用重载决议的近似**：按元数 + 类型相容打分；多重载同
+  元数且类型均相容时取首个（未做完整 Java 重载决议，见设计 §3.4）。
+- **B 形态实参求值顺序**：`lower_code_call` 先降实参后降接收者
+  （B 形态接收者/实参皆无副作用的 #引用点/字面量，故无实际影响；
+  Java 的接收者优先顺序仅对有效应接收者有意义，B 形态表达不了）。
+

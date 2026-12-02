@@ -9,6 +9,7 @@ add_library(tiedirect_backend_dex STATIC
   dex_debug.cpp
   carrier_templates.cpp
   synth_classes.cpp
+  ir_to_dalvik.cpp
 )
 
 target_include_directories(tiedirect_backend_dex PUBLIC

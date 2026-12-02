@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <unordered_set>
 #include <utility>
 
 #include "common/lifecycle_table.h"
@@ -547,12 +548,31 @@ bool Desugar::parse_call_fragment(const std::string& text,
   return true;
 }
 
+std::unique_ptr<HirExpr> Desugar::desugar_code_ref(const CodeRef& ref,
+                                                   const LowerCtx& ctx) {
+  return lower_code_ref(ref, ctx);
+}
+
 std::unique_ptr<HirExpr> Desugar::lower_code_ref(const CodeRef& ref,
                                                  const LowerCtx& ctx) {
   auto out = std::make_unique<HirExpr>();
   out->range = ref.range;
   out->type = code_ref_type(ref);
   out->code_ref = &ref;
+  // @code 合成方法参数（第 3 段 W4）：抽取期已把该引用点编为参数，
+  // 体内读参数（同时覆盖匿名类捕获在创建点求值的路径——捕获值经此
+  // 折为参数读）。#cls/#ncls 参数的类型是 java.lang.Class（类对象），
+  // 不是目标类本身。
+  auto param_it = ctx.code_param_for_ref.find(&ref);
+  if (param_it != ctx.code_param_for_ref.end()) {
+    out->kind = HirExpr::Kind::Local;
+    out->name = param_it->second;
+    if (ref.kind == CodeRefKind::Class ||
+        ref.kind == CodeRefKind::NativeClass) {
+      out->type = interner_.class_type("java.lang.Class");
+    }
+    return out;
+  }
   if (ref.kind == CodeRefKind::Sys) {
     // #sys<...> folded to a constant.
     if (code_ref_type(ref) == interner_.int32_type()) {
@@ -666,6 +686,28 @@ std::unique_ptr<HirStmt> Desugar::desugar_code(const CodeStmt& code,
                  ctx.file_path);
     return nullptr;
   }
+  // 第 3 段 W4：join_token_text 在 token 间插空格，#引用点文本成
+  // `# this` / `# 标题`，而 ref 的 key 无空格（`#this` / `#标题`）；
+  // 比对前须去掉 `#` 后紧跟的空格。只处理 #引用文本（字符串字面量
+  // 实参不动，避免改字面量内容）。
+  auto dehash_space = [](const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '#' && i + 1 < s.size() &&
+          (s[i + 1] == ' ' || s[i + 1] == '\t')) {
+        out.push_back('#');
+        ++i;
+        while (i + 1 < s.size() &&
+               (s[i + 1] == ' ' || s[i + 1] == '\t'))
+          ++i;
+        continue;
+      }
+      out.push_back(s[i]);
+    }
+    return out;
+  };
+  receiver = dehash_space(receiver);
+  assign_target = dehash_space(assign_target);
   auto data = std::make_unique<HirStmt::CodeCallData>();
   data->form = code.form;
   data->method_name = method;
@@ -680,9 +722,11 @@ std::unique_ptr<HirStmt> Desugar::desugar_code(const CodeStmt& code,
     }
   }
   // Arguments: each arg text is either a #ref or a literal.
-  for (const std::string& a : arg_texts) {
+  for (const std::string& a_raw : arg_texts) {
+    std::string a = a_raw;
     if (a.empty()) continue;
     if (a.front() == '#') {
+      a = dehash_space(a);
       bool matched = false;
       for (const CodeRef& ref : code.fragment.refs) {
         std::string key = "#" + ref.text;
@@ -725,24 +769,19 @@ std::unique_ptr<HirStmt> Desugar::desugar_code(const CodeStmt& code,
       data->args.push_back(std::move(lit));
     }
   }
-  // Binding lookup for the call itself: receiver class -> binding record.
+  // Binding lookup for the call itself: walk the superclass chain from
+  // the receiver class (a Tiecode class may inherit the method from a
+  // Java superclass, e.g. 代码演示 extends Activity, setTitle on Activity).
   if (data->binding_id.empty() && data->receiver_symbol != nullptr) {
     const Symbol* recv_cls = data->receiver_symbol;
     if (recv_cls->kind == SymbolKind::Class) {
-      if (const ClassRecord* rec =
-              bindings_.find_class(recv_cls->qualified_name)) {
-        if (bindings_.find_method(*rec, method) != nullptr)
-          data->binding_id = bindings_.binding_id(*rec, method);
-      }
+      data->binding_id = find_binding_method_on_chain(recv_cls, method);
     }
   }
   if (data->binding_id.empty() && ctx.cls != nullptr) {
-    // #this receiver: the enclosing class may be a binding class.
-    if (const ClassRecord* rec =
-            bindings_.find_class(ctx.cls->qualified_name)) {
-      if (bindings_.find_method(*rec, method) != nullptr)
-        data->binding_id = bindings_.binding_id(*rec, method);
-    }
+    // #this receiver: the enclosing class may inherit the method from a
+    // Java superclass.
+    data->binding_id = find_binding_method_on_chain(ctx.cls, method);
   }
   auto stmt = std::make_unique<HirStmt>();
   stmt->kind = HirStmt::Kind::CodeCall;
@@ -832,6 +871,53 @@ const ClassRecord* Desugar::resolve_java_class(const std::string& name) {
   if (count == 0) return nullptr;
   if (count > 1 && !found_java_lang) return nullptr;  // ambiguous
   return found;
+}
+
+std::string Desugar::find_binding_method_on_chain(const Symbol* cls_sym,
+                                                  const std::string& method) {
+  // Walk the Tiecode base_class chain; at each step resolve the class in
+  // the binding table (resolve_java_class handles dotted/binary names).
+  // Once a binding class is reached, walk its super chain via
+  // ClassRecord.super_name (binary name). Guard against cycles.
+  // Bridge: the Tiecode builtin 活动 (qualified_name 活动 or
+  // 结绳.安卓.活动) is the stand-in for android.app.Activity — it is
+  // not in the binding table, so the chain walk cannot reach Activity
+  // through it; when the walk meets 活动, continue from
+  // android/app/Activity instead (the carrier Activity subclass's Java
+  // superclass, hardcoded in carrier_templates.cpp).
+  auto lookup_binding_chain = [&](const ClassRecord* start) {
+    std::unordered_set<std::string> seen;
+    const ClassRecord* brec = start;
+    while (brec != nullptr) {
+      if (!seen.insert(brec->binary_name).second) return std::string("");
+      if (bindings_.find_method(*brec, method) != nullptr)
+        return bindings_.binding_id(*brec, method);
+      if (brec->super_name.empty()) break;
+      brec = bindings_.find_class(brec->super_name);
+    }
+    return std::string("");
+  };
+  std::unordered_set<std::string> seen;
+  const Symbol* cur = cls_sym;
+  while (cur != nullptr) {
+    if (const ClassRecord* rec = resolve_java_class(cur->qualified_name)) {
+      if (std::string id = lookup_binding_chain(rec); !id.empty())
+        return id;
+      return "";  // reached a binding class; its chain is exhausted
+    }
+    if (cur->qualified_name == "活动" ||
+        cur->qualified_name == "结绳.安卓.活动") {
+      if (const ClassRecord* act =
+              bindings_.find_class("android/app/Activity")) {
+        if (std::string id = lookup_binding_chain(act); !id.empty())
+          return id;
+      }
+      return "";
+    }
+    if (!seen.insert(cur->qualified_name).second) return "";
+    cur = cur->base_class;
+  }
+  return "";
 }
 
 const Type* Desugar::descriptor_type(const std::string& desc) {
@@ -962,63 +1048,6 @@ const MethodInfo* Desugar::resolve_java_method(
     found = m;
   }
   return found;
-}
-
-// Rewrite `continue` statements inside a classic for body: a continue
-// must run the update expressions first (Java semantics), but the IR's
-// Cond loop jumps straight to the condition on continue. The rewrite
-// runs on the LOWERED HIR tree: each Continue (that belongs to this
-// for, i.e. not inside a nested Loop and not inside a Try) becomes
-// Block{ <freshly lowered updates...>, Continue }. Updates are lowered
-// fresh per site (lower_stmt is pure over the AST). Continues inside a
-// Try are left as-is: a continue there must run the finally before the
-// updates, which needs W4 control-flow desugar -- such continues skip
-// the updates (recorded in the W2 report).
-static std::unique_ptr<HirStmt> rewrite_continues_in_hir(
-    std::unique_ptr<HirStmt> stmt, const LowerCtx& ctx,
-    const Desugar::LowerStmtFn& lower_stmt,
-    const std::vector<AstStmt*>& updates) {
-  if (stmt == nullptr) return nullptr;
-  switch (stmt->kind) {
-    case HirStmt::Kind::Continue: {
-      auto block = std::make_unique<HirStmt>();
-      block->kind = HirStmt::Kind::Block;
-      block->range = stmt->range;
-      for (const AstStmt* upd : updates) {
-        if (upd == nullptr) continue;
-        auto l = lower_stmt(upd, ctx);
-        if (l != nullptr) block->stmts.push_back(std::move(l));
-      }
-      block->stmts.push_back(std::move(stmt));
-      return block;
-    }
-    case HirStmt::Kind::Block: {
-      for (auto& sub : stmt->stmts)
-        sub = rewrite_continues_in_hir(std::move(sub), ctx, lower_stmt,
-                                       updates);
-      return stmt;
-    }
-    case HirStmt::Kind::If: {
-      if (stmt->then_block != nullptr)
-        stmt->then_block = rewrite_continues_in_hir(
-            std::move(stmt->then_block), ctx, lower_stmt, updates);
-      for (auto& ei : stmt->else_ifs)
-        if (ei.block != nullptr)
-          ei.block = rewrite_continues_in_hir(std::move(ei.block), ctx,
-                                              lower_stmt, updates);
-      if (stmt->else_block != nullptr)
-        stmt->else_block = rewrite_continues_in_hir(
-            std::move(stmt->else_block), ctx, lower_stmt, updates);
-      return stmt;
-    }
-    case HirStmt::Kind::Loop:
-    case HirStmt::Kind::Try:
-      // Inner loops own their continues; try blocks keep theirs
-      // (finally ordering, see above).
-      return stmt;
-    default:
-      return stmt;
-  }
 }
 
 std::unique_ptr<HirStmt> Desugar::desugar_java_stmt(
@@ -1223,9 +1252,6 @@ std::unique_ptr<HirStmt> Desugar::desugar_java_stmt(
     if (jfs->body != nullptr) {
       auto lowered_body = lower_stmt(jfs->body, ctx);
       if (lowered_body != nullptr) {
-        lowered_body = rewrite_continues_in_hir(std::move(lowered_body),
-                                                ctx, lower_stmt,
-                                                jfs->updates);
         if (lowered_body->kind == HirStmt::Kind::Block) {
           for (auto& st : lowered_body->stmts)
             body_block->stmts.push_back(std::move(st));
@@ -1234,12 +1260,22 @@ std::unique_ptr<HirStmt> Desugar::desugar_java_stmt(
         }
       }
     }
-    for (const AstStmt* upd : jfs->updates) {
-      if (upd == nullptr) continue;
-      auto l = lower_stmt(upd, ctx);
-      if (l != nullptr) body_block->stmts.push_back(std::move(l));
-    }
     loop->loop_body = std::move(body_block);
+    // Classic-for updates live in loop_step_stmt (W4): the IR lowers
+    // them once into a step block; Continue jumps there (finallys run
+    // inline first, then updates, then the condition -- Java order).
+    // The W2 text rewrite (which skipped Try blocks) is gone.
+    if (!jfs->updates.empty()) {
+      auto step_block = std::make_unique<HirStmt>();
+      step_block->kind = HirStmt::Kind::Block;
+      step_block->range = s->range;
+      for (const AstStmt* upd : jfs->updates) {
+        if (upd == nullptr) continue;
+        auto l = lower_stmt(upd, ctx);
+        if (l != nullptr) step_block->stmts.push_back(std::move(l));
+      }
+      loop->loop_step_stmt = std::move(step_block);
+    }
     block->stmts.push_back(std::move(loop));
     return block;
   }
@@ -1568,6 +1604,9 @@ LowerCtx body_ctx_with_captures(
   LowerCtx body_ctx = ctx;
   body_ctx.return_type = return_type;
   body_ctx.java_synthetic_class = synthetic_class;
+  // 匿名类/lambda 体是 DEX 方法体（W4）：体内 Java 语句内联降低，
+  // 不再抽取为合成方法。
+  body_ctx.in_java_code = true;
   for (const JavaCapture& cap : captures) {
     LowerCtx::JavaCapturedField cf{cap.field_name,
                                    static_cast<const Type*>(cap.type)};
@@ -1658,6 +1697,11 @@ std::unique_ptr<HirExpr> Desugar::lower_java_anon(
   // 打头的 SyntheticNew 实参是父类构造实参（个数 = new 表达式的实
   // 参数量）；其余为捕获值。DEX 侧据此拆分（W3 只接受无参父类构造）。
   synth->super_ctor_arg_count = static_cast<uint32_t>(nw.args.size());
+  // 第 3 段 W4：记父类构造实参类型（<init> 描述符据此构建）。
+  for (const AstExpr* arg : nw.args) {
+    const Type* t = expr_type(arg);
+    synth->super_ctor_arg_types.push_back(t != nullptr ? t : nullptr);
+  }
   if (base_rec->is_interface) {
     synth->super_name = "java.lang.Object";
     synth->interfaces.push_back(dotted_name(nw.anon_base_binary));
@@ -1812,6 +1856,9 @@ std::unique_ptr<HirFunction> Desugar::desugar_lifecycle_override(
   fn->range = lm.range;
   LowerCtx body_ctx = ctx;
   body_ctx.return_type = interner_.void_type();
+  // 生命周期体是 DEX 方法体（W4）：体内 Java 语句内联降低，不再抽
+  // 取为合成方法。
+  body_ctx.in_java_code = true;
   if (!lower_block_into(lm.body, fn.get(), body_ctx, lower_stmt))
     return nullptr;
   return fn;
@@ -1840,6 +1887,23 @@ std::unique_ptr<HirExpr> Desugar::desugar_java_expr(
                        : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
       out->object = std::move(recv);
       return out;
+    }
+    // 类名作值（第 3 段 W4）：#名称 解析到类时，值为限定名文本
+    // （常量，不进参数）；旧路径的 Local(限定名) 标记在合成方法体
+    // 内无槽位（TD-I-102），此处直接折为字符串常量。
+    if (jr->ref.kind == CodeRefKind::Name) {
+      const Symbol* sym = code_ref_symbol(jr->ref);
+      if (sym != nullptr &&
+          (sym->kind == SymbolKind::Class ||
+           sym->kind == SymbolKind::BindingClass)) {
+        auto out = std::make_unique<HirExpr>();
+        out->kind = HirExpr::Kind::StringLit;
+        out->string_value = sym->qualified_name;
+        out->string_id = module_.intern_string(sym->qualified_name);
+        out->range = e->range;
+        out->type = interner_.text_type();
+        return out;
+      }
     }
     return lower_code_ref(jr->ref, ctx);
   }
@@ -1947,8 +2011,41 @@ std::unique_ptr<HirExpr> Desugar::desugar_java_expr(
         }
         return out;
       }
+      // `new T[n]`（第 3 段 W4）：单维长度 -> 带 length 的 ArrayCtor
+      // （IR 发 NewArray，长度为运行时值）。`new T[n][]`（后维空）
+      // 同为一维 NewArray（元素为 null 数组）；两维以上非空尺寸
+      // （new T[n][m]）须嵌套创建，暂报 TD-I-102。
+      if (nw->array_sizes.size() == 1 && nw->array_sizes[0] != nullptr) {
+        auto len = lower_expr(nw->array_sizes[0], ctx);
+        if (len == nullptr) return nullptr;
+        auto out = std::make_unique<HirExpr>();
+        out->kind = HirExpr::Kind::ArrayCtor;
+        out->range = e->range;
+        out->type = expr_type(e);
+        out->length = std::move(len);
+        return out;
+      }
+      if (!nw->array_sizes.empty() && nw->array_sizes[0] != nullptr) {
+        bool only_first = true;
+        for (size_t i = 1; i < nw->array_sizes.size(); ++i) {
+          if (nw->array_sizes[i] != nullptr) {
+            only_first = false;
+            break;
+          }
+        }
+        if (only_first) {
+          auto len = lower_expr(nw->array_sizes[0], ctx);
+          if (len == nullptr) return nullptr;
+          auto out = std::make_unique<HirExpr>();
+          out->kind = HirExpr::Kind::ArrayCtor;
+          out->range = e->range;
+          out->type = expr_type(e);
+          out->length = std::move(len);
+          return out;
+        }
+      }
       diags_.error("TD-I-102",
-                   "new T[n] 数组创建是 W4（须分配指定长度的数组）",
+                   "new T[n] 数组创建：多维非空尺寸暂不支持（须嵌套创建）",
                    e->range, ctx.file_path);
       return nullptr;
     }
@@ -1974,6 +2071,29 @@ std::unique_ptr<HirExpr> Desugar::desugar_java_expr(
       auto a = lower_expr(arg, ctx);
       if (a == nullptr) return nullptr;
       out->args.push_back(std::move(a));
+    }
+    // <init> 决议（第 3 段 W4）：按实参类型匹配构造器（精确描述符
+    // 优先，唯一候选按名+元数兜底——见 resolve_java_method）；记
+    // binding_id 供 IR 发 Alloc 后的 CallBinding（invoke-direct）。
+    // 结绳类 new 无绑定记录（无构造器决议，沿用旧行为：只 Alloc）。
+    // 类有 <init> 记录但无一匹配实参时报 TD-I-102（sema 只按元数
+    // 核对，未核类型）；类无 <init> 记录（绑定表不完整，测试表常见）
+    // 时沿用旧行为（只 Alloc，不报错）。
+    if (const ClassRecord* rec = resolve_java_class(nw->type->name)) {
+      auto ctors = bindings_.find_methods_by_name(rec->binary_name, "<init>");
+      if (!ctors.empty()) {
+        const MethodInfo* ctor =
+            resolve_java_method(*rec, "<init>", nw->args);
+        if (ctor == nullptr) {
+          diags_.error("TD-I-102",
+                       "new 的构造器无法唯一决议（实参类型无匹配的 <init>）： " +
+                           nw->type->name,
+                       e->range, ctx.file_path);
+          return nullptr;
+        }
+        out->is_binding = true;
+        out->binding_id = bindings_.binding_id(*rec, "<init>");
+      }
     }
     return out;
   }

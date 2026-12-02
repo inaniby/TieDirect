@@ -21,6 +21,11 @@ namespace {
 int verify_opcode_units(uint8_t opcode) {
   switch (opcode) {
     case 0x00: return 1;  // nop
+    case 0x01: return 1;  // move (12x; 第 3 段 W4)
+    case 0x04: return 1;  // move-wide (12x; 第 3 段 W4)
+    case 0x07: return 1;  // move-object (12x; 第 3 段 W4)
+    case 0x0a: return 1;  // move-result (11x; 第 3 段 W4)
+    case 0x0b: return 1;  // move-result-wide (11x; 第 3 段 W4)
     case 0x0c: return 1;  // move-result-object
     case 0x0d: return 1;  // move-exception（第 3 段 W2）
     case 0x0e: return 1;  // return-void
@@ -28,14 +33,66 @@ int verify_opcode_units(uint8_t opcode) {
     case 0x10: return 1;  // return-wide
     case 0x11: return 1;  // return-object
     case 0x12: return 1;  // const/4
-    case 0x17: return 2;  // const-wide/16
+    case 0x13: return 2;  // const/16 (21s; 第 3 段 W4)
+    case 0x14: return 3;  // const (31i; 第 3 段 W4)
+    case 0x15: return 2;  // const/high16 (21h; 第 3 段 W4)
+    case 0x16: return 2;  // const-wide/16 (21s; 第 3 段 W4：0x16
+                          // 才是 const-wide/16，0x17 是 const-wide/32)
+    case 0x17: return 3;  // const-wide/32 (31i; 旧表误标为
+                          // const-wide/16，W3 桩体亦随之错写 0x17，W4
+                          // 一并修正为 0x16)
+    case 0x18: return 5;  // const-wide (51l; 第 3 段 W4)
+    case 0x19: return 2;  // const-wide/high16 (21h; 第 3 段 W4)
     case 0x1a: return 2;  // const-string
+    case 0x1b: return 3;  // const-string/jumbo (31c; 第 3 段 W4)
+    case 0x1c: return 2;  // const-class (21c; 第 3 段 W4)
+    case 0x1f: return 2;  // check-cast (21c; 第 3 段 W4)
+    case 0x20: return 2;  // instance-of (22c; 第 3 段 W4)
+    case 0x21: return 1;  // array-length (12x; 第 3 段 W4)
     case 0x22: return 2;  // new-instance（第 3 段 W2）
+    case 0x23: return 2;  // new-array (22c; 第 3 段 W4)
     case 0x27: return 1;  // throw（第 3 段 W2）
     case 0x28: return 1;  // goto（第 3 段 W2）
     case 0x29: return 2;  // goto/16（第 3 段 W2）
     case 0x2a: return 3;  // goto/32（第 3 段 W2）
+    case 0x2d:           // cmpl-float (23x; 第 3 段 W4)
+    case 0x2e:           // cmpg-float
+    case 0x2f:           // cmpl-double
+    case 0x30:           // cmpg-double
+    case 0x31: return 2;  // cmp-long
+    case 0x32:           // if-eq (22t; 第 3 段 W4)
+    case 0x33:           // if-ne
+    case 0x34:           // if-lt
+    case 0x35:           // if-ge
+    case 0x36:           // if-gt
+    case 0x37: return 2;  // if-le
+    case 0x38:           // if-eqz (21t; 第 3 段 W4)
+    case 0x39:           // if-nez
+    case 0x3a:           // if-ltz
+    case 0x3b:           // if-gez
+    case 0x3c:           // if-gtz
+    case 0x3d: return 2;  // if-lez
+    case 0x44:           // aget (23x; 第 3 段 W4)
+    case 0x45:           // aget-wide
+    case 0x46:           // aget-object
+    case 0x47:           // aget-boolean
+    case 0x48:           // aget-byte
+    case 0x49:           // aget-char
+    case 0x4a: return 2;  // aget-short
+    case 0x4b:           // aput (23x; 第 3 段 W4)
+    case 0x4c:           // aput-wide
+    case 0x4d:           // aput-object
+    case 0x4e:           // aput-boolean
+    case 0x4f:           // aput-byte
+    case 0x50:           // aput-char
+    case 0x51: return 2;  // aput-short
+    case 0x52: return 2;  // iget (22c; 第 3 段 W4)
     case 0x53: return 2;  // iget-wide
+    case 0x54: return 2;  // iget-object (22c; 第 3 段 W4)
+    case 0x55: return 2;  // iget-boolean (22c; 第 3 段 W4)
+    case 0x56: return 2;  // iget-byte (22c; 第 3 段 W4)
+    case 0x57: return 2;  // iget-char (22c; 第 3 段 W4)
+    case 0x58: return 2;  // iget-short (22c; 第 3 段 W4)
     case 0x59:           // iput（第 3 段 W3：合成 <init> 存捕获字段）
     case 0x5a:           // iput-wide
     case 0x5b:           // iput-object
@@ -43,6 +100,20 @@ int verify_opcode_units(uint8_t opcode) {
     case 0x5d:           // iput-byte
     case 0x5e:           // iput-char
     case 0x5f: return 2;  // iput-short（22c；AOSP Dalvik 表 52..5f 行）
+    case 0x60:           // sget (21c; 第 3 段 W4)
+    case 0x61:           // sget-wide
+    case 0x62:           // sget-object
+    case 0x63:           // sget-boolean
+    case 0x64:           // sget-byte
+    case 0x65:           // sget-char
+    case 0x66: return 2;  // sget-short
+    case 0x67:           // sput (21c; 第 3 段 W4)
+    case 0x68:           // sput-wide
+    case 0x69:           // sput-object
+    case 0x6a:           // sput-boolean
+    case 0x6b:           // sput-byte
+    case 0x6c:           // sput-char
+    case 0x6d: return 2;  // sput-short
     case 0x6e: return 3;  // invoke-virtual
     case 0x6f: return 3;  // invoke-super
     case 0x70: return 3;  // invoke-direct
@@ -53,6 +124,59 @@ int verify_opcode_units(uint8_t opcode) {
     case 0x76:           // invoke-direct/range
     case 0x77:           // invoke-static/range
     case 0x78: return 3;  // invoke-interface/range
+    case 0x7b:           // neg-int (12x; 第 3 段 W4)
+    case 0x7c:           // not-int
+    case 0x7d:           // neg-long
+    case 0x7e:           // not-long
+    case 0x7f:           // neg-float
+    case 0x80: return 1;  // neg-double
+    case 0x81:           // int-to-long (12x; 第 3 段 W4)
+    case 0x82:           // int-to-float
+    case 0x83:           // int-to-double
+    case 0x84:           // long-to-int
+    case 0x85:           // long-to-float
+    case 0x86:           // long-to-double
+    case 0x87:           // float-to-int
+    case 0x88:           // float-to-long
+    case 0x89:           // float-to-double
+    case 0x8a:           // double-to-int
+    case 0x8b:           // double-to-long
+    case 0x8c:           // double-to-float
+    case 0x8d:           // int-to-byte
+    case 0x8e:           // int-to-char
+    case 0x8f: return 1;  // int-to-short
+    case 0x90:           // add-int (23x; 第 3 段 W4)
+    case 0x91:           // sub-int
+    case 0x92:           // mul-int
+    case 0x93:           // div-int
+    case 0x94:           // rem-int
+    case 0x95:           // and-int
+    case 0x96:           // or-int
+    case 0x97:           // xor-int
+    case 0x98:           // shl-int
+    case 0x99:           // shr-int
+    case 0x9a:           // ushr-int
+    case 0x9b:           // add-long
+    case 0x9c:           // sub-long
+    case 0x9d:           // mul-long
+    case 0x9e:           // div-long
+    case 0x9f:           // rem-long
+    case 0xa0:           // and-long
+    case 0xa1:           // or-long
+    case 0xa2:           // xor-long
+    case 0xa3:           // shl-long
+    case 0xa4:           // shr-long
+    case 0xa5:           // ushr-long
+    case 0xa6:           // add-float
+    case 0xa7:           // sub-float
+    case 0xa8:           // mul-float
+    case 0xa9:           // div-float
+    case 0xaa:           // rem-float
+    case 0xab:           // add-double
+    case 0xac:           // sub-double
+    case 0xad:           // mul-double
+    case 0xae:           // div-double
+    case 0xaf: return 2;  // rem-double
     default: return -1;
   }
 }
@@ -454,7 +578,6 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       }
     }
   }
-  std::vector<std::string> method_class(method_ids_size);
   std::vector<std::string> method_name(method_ids_size);
   std::vector<uint32_t> method_proto(method_ids_size);
   for (uint32_t i = 0; i < method_ids_size; ++i) {
@@ -466,7 +589,6 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         name >= string_ids_size) {
       return fail(41, "method_ids 索引越界");
     }
-    method_class[i] = type_desc(cls);
     method_name[i] = strings[name];
     method_proto[i] = proto;
     if (i > 0) {
@@ -532,7 +654,6 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     uint16_t outs = 0;
     uint32_t debug_off = 0;
     uint32_t insns_size = 0;
-    std::string caller_class;
     std::string caller_name;
     uint32_t caller_proto = 0;
     std::string caller_ret;
@@ -583,7 +704,6 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           codes.push_back(CodeInfo{});
           CodeInfo& info = codes.back();
           info.off = static_cast<uint32_t>(code_off);
-          info.caller_class = method_class[prev];
           info.caller_name = method_name[prev];
           info.caller_proto = method_proto[prev];
           info.caller_ret = proto_ret[method_proto[prev]];
@@ -776,10 +896,9 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
             return fail(66, "invoke-super 目标与调用方签名不符");
           }
         }
-        if (op == 0x71) {  // invoke-static 转发须落在同一类
-          if (method_class[ref] != info.caller_class) {
-            return fail(67, "invoke-static 转发目标不在同一类");
-          }
+        if (op == 0x71) {  // invoke-static：目标可在任意类（第 3 段
+          // W4 放宽：ART 允许跨类静态调用；原“须在同一类”比 ART
+          // 更严，且发射器无此检查。$code 方法调静态 Java 方法即跨类。
         }
       }
       if (op >= 0x74 && op <= 0x78) {  // 3rc：invoke-*/range。unit0 =
@@ -808,10 +927,8 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
             return fail(66, "invoke-super 目标与调用方签名不符");
           }
         }
-        if (op == 0x77) {  // invoke-static/range 转发须落在同一类
-          if (method_class[ref] != info.caller_class) {
-            return fail(67, "invoke-static 转发目标不在同一类");
-          }
+        if (op == 0x77) {  // invoke-static/range：目标可在任意类
+          // （第 3 段 W4 放宽，同 35c 的 item 67）。
         }
       }
       if (op == 0x53) {  // iget-wide

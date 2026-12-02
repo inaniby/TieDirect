@@ -311,7 +311,7 @@ int Compilation::runPipeline(bool apk) {
   IrBuilder ir_builder(hir_module.get(), diags_);
   std::unique_ptr<IrModule> ir_module = ir_builder.build();
   if (ir_module == nullptr || diags_.has_errors()) return 1;
-  if (!verify_ir(*ir_module, diags_)) return 1;  // 不过即不交付后端
+  if (!verify_ir(*ir_module, diags_, &bindings)) return 1;  // 不过即不交付后端
   AArch64Backend backend(*ir_module, &bindings, diags_);
   // Stage 2 (W3): Java_* forwarder symbols need the APK package.
   // Single source is the project config cfg.package — the same value

@@ -27,11 +27,112 @@ REPO = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(
     os.path.dirname(HERE))
 TIECC = sys.argv[1] if len(sys.argv) > 1 else "tiecc"
 GREETING = os.path.join(REPO, "examples", "greeting")
+CODE_A_DEMO = os.path.join(REPO, "examples", "code-a-demo")
 
 
 def fail(msg):
     print(f"E2E FAIL：{msg}")
     return 1
+
+
+def find_android_jar():
+    # 与驱动 FindAndroidJar 同序：TIECC_ANDROID_JAR → $ANDROID_HOME →
+    # 内置回退 $HOME/workspace/aster-tiecode-plugin/tools/android.jar。
+    env = os.environ.get("TIECC_ANDROID_JAR", "")
+    if env and os.path.isfile(env):
+        return env
+    home = os.environ.get("ANDROID_HOME", "")
+    if home:
+        cand = os.path.join(home, "platforms", "android-35", "android.jar")
+        if os.path.isfile(cand):
+            return cand
+    fallback = os.path.join(os.environ.get("HOME", ""),
+                            "workspace", "aster-tiecode-plugin", "tools",
+                            "android.jar")
+    if os.path.isfile(fallback):
+        return fallback
+    return ""
+
+
+def dex_strings(dex_bytes):
+    # 最小 DEX 字符串表读取（仅核对 $code 方法名等标识，不作完整校验）。
+    import struct
+    if len(dex_bytes) < 0x70 or dex_bytes[:4] != b"dex\n":
+        return []
+    n, off = struct.unpack_from("<II", dex_bytes, 0x38)
+    out = []
+    for i in range(n):
+        so = struct.unpack_from("<I", dex_bytes, off + i * 4)[0]
+        j = so
+        ln = 0
+        shift = 0
+        while j < len(dex_bytes):
+            b = dex_bytes[j]
+            j += 1
+            ln |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        out.append(dex_bytes[j:j + ln].decode("utf-8", "replace"))
+    return out
+
+
+def check_code_a_demo(work):
+    # 第 3 段 W4：@code A 端到端（try-catch/匿名类/生命周期覆写）。
+    # 断言：build-apk 退出 0；APK 存在且 verify-apk 通过；含 classes.dex
+    # 与 .so；DEX 含 $code$0/$code$1（合成方法）与 onCreate/setTitle。
+    print("=== @code A 演示工程 ===")
+    jar = find_android_jar()
+    if not jar:
+        print("E2E BLOCKED：找不到平台 android.jar（TIECC_ANDROID_JAR / "
+              "ANDROID_HOME / 内置回退均无），code-a-demo 未执行。")
+        return 2
+    out_dir = os.path.join(work, "code-a-out")
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", CODE_A_DEMO, "--out", out_dir,
+         "--android-jar", jar],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300)
+    print("--- code-a-demo build-apk stdout ---")
+    print(p.stdout, end="")
+    print("--- code-a-demo build-apk stderr ---")
+    print(p.stderr, end="")
+    if p.returncode != 0:
+        return fail(f"code-a-demo build-apk 退出码 {p.returncode}")
+    apk = os.path.join(out_dir, "代码演示.apk")
+    if not os.path.isfile(apk):
+        return fail(f"code-a-demo APK 不存在：{apk}")
+    size = os.path.getsize(apk)
+    sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+    print(f"code-a-demo APK：{apk}（{size} 字节，SHA-256 {sha}）")
+    p = subprocess.run([TIECC, "verify-apk", apk],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    print("--- code-a-demo verify-apk ---")
+    print(p.stdout, end="")
+    if p.returncode != 0:
+        return fail(f"code-a-demo verify-apk 退出码 {p.returncode}")
+    try:
+        z = zipfile.ZipFile(apk)
+        names = z.namelist()
+        dex_bytes = z.read("classes.dex")
+    except Exception as e:
+        return fail(f"code-a-demo APK 读失败：{e}")
+    if "classes.dex" not in names:
+        return fail(f"code-a-demo APK 缺 classes.dex：{names}")
+    so = [n for n in names if n.startswith("lib/arm64-v8a/") and
+          n.endswith(".so")]
+    if not so:
+        return fail(f"code-a-demo APK 缺 .so：{names}")
+    if "AndroidManifest.xml" not in names:
+        return fail(f"code-a-demo APK 缺 AndroidManifest.xml：{names}")
+    strs = dex_strings(dex_bytes)
+    for want in ("$code$0", "$code$1", "onCreate", "setTitle", "run"):
+        if want not in strs:
+            return fail(f"code-a-demo DEX 缺标识 {want}")
+    print(f"code-a-demo DEX：{len(strs)} 个字符串，含 $code$0/$code$1、"
+          f"onCreate、setTitle、run；.so：{so}")
+    return 0
 
 
 def main():
@@ -89,6 +190,10 @@ def main():
         return fail(f"第 1 阶段 APK 不应含 .dex：{dex}")
     print(f"APK 条目：{len(names)} 个，.so：{so}")
     print(f"E2E PASS：问候 APK 构建并自验通过（{size} 字节，SHA-256 {sha}）")
+    rc = check_code_a_demo(work)
+    if rc != 0:
+        return rc
+    print("E2E PASS：问候 + @code A 演示均构建并自验通过")
     return 0
 
 

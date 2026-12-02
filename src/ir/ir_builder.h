@@ -27,6 +27,10 @@ class IrBuilder {
   struct FuncState {
     const HirFunction* fn = nullptr;
     IrFunction* ir = nullptr;
+    // 第 3 段 W4：DEX 方法（合成类方法 / $code 持有类方法 /
+    // 生命周期覆写）内的字符串字面量是 java.lang.String（DEX
+    // const-string），不是结绳 Text（CallNative td_string_from_utf8）。
+    bool is_dex = false;
     uint32_t temp_counter = 0;
     uint32_t next_slot = 0;
     uint32_t next_block = 0;
@@ -69,6 +73,11 @@ class IrBuilder {
   // (adding to module_->classes mid-lowering would invalidate the
   // class_by_name_ pointers).
   std::set<std::string> external_classes_;
+  // @code 合成方法调用站号（第 3 段 W4）：CallCode 的 symbol 编
+  // "code<N>:$code$<M>"，N 为模块内顺序号（0 起）；原生 isel 侧加
+  // 基址 kJniCodeSiteBase（10000）得 .bss 缓存槽，与 bind<N> 的槽
+  // （TD_JNI_CACHE_COUNT + N）不重合。
+  uint32_t next_code_site_ = 0;
 
   void error(const SourceRange& range, const std::string& message);
 
@@ -95,6 +104,9 @@ class IrBuilder {
   IrValue lower_expr(const HirExpr& e, FuncState& st);
   IrValue lower_call_expr(const HirExpr& e, FuncState& st);
   IrValue lower_code_call(const HirStmt& stmt, FuncState& st);
+  // @code 合成方法调用（第 3 段 W4）：CodeMethodCall -> CallCode
+  // （JNI 调用；站号取 next_code_site_ 顺序号）。
+  void lower_code_method_call(const HirStmt& stmt, FuncState& st);
   // Try-catch-finally lowering (stage-3 W2): records IrTryRegions on
   // the function and inlines the finally block at each exit (normal
   // fall-through, catch-body exit, return/break/continue via the try

@@ -54,6 +54,16 @@ struct LowerCtx {
   std::map<std::string, JavaCapturedField> java_captured_names;
   std::map<const CodeRef*, JavaCapturedField> java_captured_refs;
   std::string java_synthetic_class;
+  // @code 合成方法体内（第 3 段 W4）：在合成方法体 / 生命周期体 /
+  // 匿名类体内降低 Java 语句时为真，Java 语句照常内联降低，不再抽
+  // 取为新的合成方法（抽取只在结绳方法体内发生一次）。
+  bool in_java_code = false;
+  // @code 合成方法参数映射（第 3 段 W4）：@code 块内引用点（按
+  // CodeRef 指针）-> 合成方法参数名（包围局部用源名，#cls 用
+  // "$cls$<N>"）。只在合成方法体内有效（in_java_code 为真时）；
+  // lower_code_ref 查此表，把引用点改写为对参数的读（同时覆盖匿名
+  // 类捕获在创建点求值的路径）。
+  std::map<const CodeRef*, std::string> code_param_for_ref;
 };
 
 class Desugar {
@@ -155,6 +165,13 @@ class Desugar {
       const AstExpr* e, const LowerCtx& ctx,
       const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt);
 
+  // @code 引用点在给定上下文求值（第 3 段 W4：合成方法调用点实参）。
+  // 直接走 lower_code_ref（不查 is_java_capture——调用点在包围上下
+  // 文，不在匿名体内）；返回的 HirExpr::code_ref 指向传入的 CodeRef
+  // （AST arena 持有，IR 段可读）。
+  std::unique_ptr<HirExpr> desugar_code_ref(const CodeRef& ref,
+                                            const LowerCtx& ctx);
+
  private:
   // Parse a B-subset call fragment into receiver / method / arg texts.
   // Fragment shapes: "recv.method(a, b)", "recv.method()", "method()".
@@ -173,6 +190,13 @@ class Desugar {
   const Type* java_type_from_ref(const TypeRef* ref);
   // Java 类型名 -> 绑定记录的二进制名；nullptr = 未在绑定表登记。
   const ClassRecord* resolve_java_class(const std::string& name);
+  // 第 3 段 W4：沿父类链找绑定方法（@code B 形态 #this 调用）。从一
+  // 个结绳类符号出发，先走结绳 base_class 链，到达绑定类后走绑定
+  // 超类链（ClassRecord.super_name）；首个含该名方法的类返回其
+  // binding_id，否则为空。结绳类本身不在绑定表里（如 代码演示 继承
+  // android.app.Activity，setTitle 在 Activity 上）。
+  std::string find_binding_method_on_chain(const Symbol* cls_sym,
+                                           const std::string& method);
   // JVM 描述符（字段类型 / 方法返回类型）-> Tiecode 类型。
   const Type* descriptor_type(const std::string& desc);
   // 方法描述符 -> FunctionSignature（参数 + 返回类型）。

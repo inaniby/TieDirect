@@ -632,9 +632,15 @@ BindingTable make_exception_bindings() {
   str_ret.kind = JvmTypeRef::Kind::Object;
   str_ret.binary_name = "java/lang/String";
   get_message.return_type = str_ret;
+  // Default constructor (stage-3 W4: `new IOException()` resolves
+  // <init> and the IR emits the CallBinding after Alloc).
+  ParsedMethod init;
+  init.name = "<init>";
+  init.descriptor = "()V";
+  init.access_flags = 0x0001;
   add("java/lang/Throwable", "java/lang/Object", {get_message});
   add("java/lang/Exception", "java/lang/Throwable");
-  add("java/io/IOException", "java/lang/Exception");
+  add("java/io/IOException", "java/lang/Exception", {init});
   add("java/lang/NullPointerException", "java/lang/Exception");
   add("com/example/Foo", "java/lang/Object");
   t.add_exception_mappings({{"java/io/IOException", 2}});

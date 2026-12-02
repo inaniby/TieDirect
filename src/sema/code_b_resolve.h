@@ -36,6 +36,17 @@ struct CodeBContext {
   std::string catch_exception_binary;
   std::string catch_var_name;
   bool catch_is_multi = false;
+  // Java 上下文（第 3 段 W4，A 形态 JavaRefExpr 用；B 形态 CodeStmt
+  // 留空）：当前词法作用域（#名称 可解析到包围方法的局部变量/参数，
+  // Java 遮挡规则：局部优先于成员）与生命周期体作用域（非空 = 在
+  // 生命周期体内，包围局部不可引用，报 TD-F-511）。in_anon_body：
+  // 在匿名类/lambda 体内（引用走捕获，不触发生命周期限制）。
+  // java_context：真 = A 形态（Java 遮挡规则 + 局部查找）；假 =
+  // B 形态（沿用成员优先的既有顺序）。
+  const Scope* scope = nullptr;
+  const Scope* lifecycle_scope = nullptr;
+  bool in_anon_body = false;
+  bool java_context = false;
 };
 
 class CodeBResolver {

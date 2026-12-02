@@ -137,6 +137,62 @@ void Sema::set_debug_build(bool debug_build) {
   defines_["正式版"] = !debug_build;
 }
 
+namespace {
+// 该语句是否为 @code Java 子集的语句（第 3 段 W4：@code 块判定用）。
+// CodeStmt（B 形态）不是 Java 语句，不进合成方法。
+bool is_java_stmt(const AstStmt& s) {
+  return dynamic_cast<const JavaTryStmt*>(&s) != nullptr ||
+         dynamic_cast<const JavaThrowStmt*>(&s) != nullptr ||
+         dynamic_cast<const JavaVarDecl*>(&s) != nullptr ||
+         dynamic_cast<const JavaExprStmt*>(&s) != nullptr ||
+         dynamic_cast<const JavaReturnStmt*>(&s) != nullptr ||
+         dynamic_cast<const JavaIfStmt*>(&s) != nullptr ||
+         dynamic_cast<const JavaForStmt*>(&s) != nullptr ||
+         dynamic_cast<const JavaWhileStmt*>(&s) != nullptr ||
+         dynamic_cast<const JavaDoWhileStmt*>(&s) != nullptr ||
+         dynamic_cast<const JavaBreakStmt*>(&s) != nullptr ||
+         dynamic_cast<const JavaContinueStmt*>(&s) != nullptr ||
+         dynamic_cast<const JavaLifecycleMethod*>(&s) != nullptr;
+}
+}  // namespace
+
+void Sema::finish_java_synth_returns(JavaSynthReturns& col,
+                                     const std::string& file_path) {
+  // 多 return 分支类型须一致（TD-F-515）：取首个非 null 类型为基准，
+  // 后续不同类型即报错（位置取该 return）。`return;` 记 void，参与
+  // 比较；`return null;` 不记，不约束类型。
+  const Type* base = nullptr;
+  for (const auto& [t, r] : col.returns) {
+    if (base == nullptr) {
+      base = t;
+      continue;
+    }
+    if (t == base || t->to_string() == base->to_string()) continue;
+    diags_.error("TD-F-515",
+                 "@code 块多 return 分支类型不一致（“" + base->to_string() +
+                     "”与“" + t->to_string() + "”）",
+                 r, file_path);
+    return;
+  }
+}
+
+Sema::SynthReturnsGuard::SynthReturnsGuard(Sema& s, Ctx& c)
+    : sema(&s), ctx(&c) {
+  if (c.java_synth_returns == nullptr && !c.in_lifecycle_body &&
+      c.java_anon_depth == 0) {
+    saved = c.java_synth_returns;
+    owned = std::make_unique<JavaSynthReturns>();
+    c.java_synth_returns = owned.get();
+  }
+}
+
+Sema::SynthReturnsGuard::~SynthReturnsGuard() {
+  if (owned != nullptr) {
+    ctx->java_synth_returns = saved;
+    sema->finish_java_synth_returns(*owned, ctx->file_path);
+  }
+}
+
 bool Sema::run() {
   // Main package for #sys<main_pkg>: first file's package, else "".
   if (!files_.empty() && files_[0].unit != nullptr &&
@@ -911,7 +967,15 @@ void Sema::attribute_field_init(SemaFile& file, ClassDecl& cls,
   ctx.file_path = file.file_path;
   Scope scope;
   ctx.scope = &scope;
+  // @code 匿名类/lambda 捕获跟踪（第 3 段 W4，遗留 6）：字段初始器
+  // 内出现匿名类/lambda 时，#引用捕获须有跟踪器，否则 HIR 段静默丢
+  // 捕获（合成类无捕获字段，体引用无槽位）。与方法体同口径挂跟踪器
+  // 并评 effectively-final（字段初始器无包围局部，捕获只来自 #引用）。
+  JavaCaptureTracker captures;
+  ctx.java_captures = &captures;
   const Type* init_type = check_expr(init, ctx);
+  java_capture_finish(ctx);
+  ctx.java_captures = nullptr;
   if (init_type == nullptr) return;
   if (declared_ref == nullptr) {
     // Field type inference from the initialiser (design §2.3 #25).
@@ -1239,6 +1303,20 @@ void Sema::check_block(BlockStmt& block, Ctx& ctx) {
   child.parent = ctx.scope;
   Scope* saved = ctx.scope;
   ctx.scope = &child;
+  // @code 块（第 3 段 W4）：全为 Java 语句的块即一个 @code 块，其
+  // return 归属同一合成方法；守卫在块内入栈收集器、出块时核对多
+  // return 分支类型（TD-F-515）。嵌套的 Java 块（if/try 体）复用
+  // 外层收集器（守卫见已有收集器即不入栈）；生命周期/匿名类体不
+  // 进此分支（各自另行收集）。
+  bool is_code_block = !block.stmts.empty();
+  for (AstStmt* s : block.stmts) {
+    if (s == nullptr || !is_java_stmt(*s)) {
+      is_code_block = false;
+      break;
+    }
+  }
+  std::unique_ptr<SynthReturnsGuard> guard;
+  if (is_code_block) guard = std::make_unique<SynthReturnsGuard>(*this, ctx);
   for (AstStmt* s : block.stmts)
     if (s != nullptr) check_stmt(*s, ctx);
   ctx.scope = saved;
@@ -1466,6 +1544,7 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
   // Java 语句在解析期已由 code_a 产出对应节点；sema 在此做结构与
   // 类型检查（W2：try/throw/局部变量；W3：匿名类/lambda/生命周期）。
   if (auto* jt = dynamic_cast<JavaTryStmt*>(&s)) {
+    SynthReturnsGuard guard(*this, ctx);
     check_java_try(*jt, ctx);
     return;
   }
@@ -1484,10 +1563,38 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
   if (auto* jrs = dynamic_cast<JavaReturnStmt*>(&s)) {
     // @code 块的返回类型是合成方法的返回类型（W4），与外层结绳方法
     // 的返回类型无关，故不做 TD-F-308 检查；只检查返回表达式。
-    if (jrs->expr != nullptr) check_java_expr(jrs->expr, ctx);
+    // 孤立的 return（单条 @code 块）由守卫入栈收集器；块内 return
+    // 复用外层收集器。生命周期体内带值 return 报 TD-F-511。
+    SynthReturnsGuard guard(*this, ctx);
+    if (ctx.in_lifecycle_body && jrs->expr != nullptr) {
+      diags_.error("TD-F-511",
+                   "生命周期方法返回类型须为 void，体内不得带值返回",
+                   s.range, ctx.file_path);
+      return;
+    }
+    if (jrs->expr == nullptr) {
+      // `return;` 记 void，参与 TD-F-515 比较。
+      if (ctx.java_synth_returns != nullptr) {
+        ctx.java_synth_returns->saw_bare_return = true;
+        ctx.java_synth_returns->returns.push_back(
+            {interner_.void_type(), s.range});
+      }
+      return;
+    }
+    const Type* t = check_java_expr(jrs->expr, ctx);
+    if (t == nullptr) return;
+    if (ctx.java_synth_returns != nullptr) {
+      // null 字面量不约束返回类型（可赋给任意引用类型）。
+      if (dynamic_cast<const NullLiteral*>(jrs->expr) != nullptr) {
+        ctx.java_synth_returns->saw_null_return = true;
+      } else {
+        ctx.java_synth_returns->returns.push_back({t, s.range});
+      }
+    }
     return;
   }
   if (auto* jis = dynamic_cast<JavaIfStmt*>(&s)) {
+    SynthReturnsGuard guard(*this, ctx);
     auto check_bool = [&](AstExpr* cond, const char* what) {
       if (cond == nullptr) return;
       const Type* t = check_java_expr(cond, ctx);
@@ -1509,6 +1616,7 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
     return;
   }
   if (auto* jfs = dynamic_cast<JavaForStmt*>(&s)) {
+    SynthReturnsGuard guard(*this, ctx);
     Scope loop_scope;
     loop_scope.parent = ctx.scope;
     Scope* saved = ctx.scope;
@@ -1540,6 +1648,7 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
     return;
   }
   if (auto* jws = dynamic_cast<JavaWhileStmt*>(&s)) {
+    SynthReturnsGuard guard(*this, ctx);
     if (jws->cond != nullptr) {
       const Type* t = check_java_expr(jws->cond, ctx);
       if (t != nullptr) {
@@ -1556,6 +1665,7 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
     return;
   }
   if (auto* jdws = dynamic_cast<JavaDoWhileStmt*>(&s)) {
+    SynthReturnsGuard guard(*this, ctx);
     ctx.loop_depth += 1;
     if (jdws->body != nullptr) check_stmt(*jdws->body, ctx);
     ctx.loop_depth -= 1;
@@ -1695,6 +1805,12 @@ CodeBContext Sema::code_ctx_for(Ctx& ctx) {
   cctx.catch_exception_binary = ctx.java_catch_exception;
   cctx.catch_var_name = ctx.java_catch_var;
   cctx.catch_is_multi = ctx.java_catch_multi;
+  // A 形态 Java 上下文（第 3 段 W4）：#名称 可解析到包围方法的局部
+  // 变量/参数（Java 遮挡规则）；生命周期体内包围局部不可引用。
+  cctx.java_context = true;
+  cctx.scope = ctx.scope;
+  cctx.lifecycle_scope = ctx.java_lifecycle_scope;
+  cctx.in_anon_body = ctx.java_anon_depth > 0;
   return cctx;
 }
 
@@ -2503,8 +2619,16 @@ void Sema::check_java_lifecycle(JavaLifecycleMethod& m, Ctx& ctx) {
   JavaCaptureTracker captures;
   JavaCaptureTracker* saved_captures = ctx.java_captures;
   ctx.java_captures = &captures;
+  // 生命周期体 return 不归属外层 @code 块（W4）：收集器另行隔离；
+  // java_lifecycle_scope 供 TD-F-511 的包围局部引用判定用。
+  const Scope* saved_lifecycle_scope = ctx.java_lifecycle_scope;
+  ctx.java_lifecycle_scope = &body_scope;
+  JavaSynthReturns* saved_returns = ctx.java_synth_returns;
+  ctx.java_synth_returns = nullptr;
   if (m.body != nullptr) check_stmt(*m.body, ctx);
   java_capture_finish(ctx);
+  ctx.java_synth_returns = saved_returns;
+  ctx.java_lifecycle_scope = saved_lifecycle_scope;
   ctx.java_captures = saved_captures;
   ctx.in_lifecycle_body = saved_in_lifecycle;
   ctx.return_type = saved_return;
@@ -2698,7 +2822,11 @@ void Sema::check_java_anon(JavaNewExpr& nw, Ctx& ctx,
     tr->stack.push_back(&nw);
   }
   ++ctx.java_anon_depth;
+  // 匿名类体 return 归属匿名方法，不污染外层 @code 块的收集器（W4）。
+  JavaSynthReturns* saved_returns = ctx.java_synth_returns;
+  ctx.java_synth_returns = nullptr;
   if (method->body != nullptr) check_stmt(*method->body, ctx);
+  ctx.java_synth_returns = saved_returns;
   --ctx.java_anon_depth;
   if (tr != nullptr) java_capture_pop_anon(&nw, ctx);
   ctx.scope = saved_scope;
@@ -2787,8 +2915,12 @@ const Type* Sema::check_java_lambda(JavaLambdaExpr& lam, Ctx& ctx,
     tr->stack.push_back(&lam);
   }
   ++ctx.java_anon_depth;
+  // lambda 体 return 归属 lambda 方法，不污染外层 @code 块的收集器（W4）。
+  JavaSynthReturns* saved_returns = ctx.java_synth_returns;
+  ctx.java_synth_returns = nullptr;
   if (lam.body_expr != nullptr) check_java_expr(lam.body_expr, ctx);
   if (lam.body_block != nullptr) check_stmt(*lam.body_block, ctx);
+  ctx.java_synth_returns = saved_returns;
   --ctx.java_anon_depth;
   if (tr != nullptr) java_capture_pop_anon(&lam, ctx);
   ctx.scope = saved_scope;
@@ -2909,6 +3041,25 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
     }
     if (ctx.scope != nullptr) {
       if (const Symbol* local = ctx.scope->find_local(id->name)) {
+        // 生命周期体（第 3 段 W4，TD-F-511）：生命周期方法在载体
+        // Activity 上另行执行，包围方法的局部变量/参数无槽位，不可
+        // 引用（只许用字段 #引用与自身参数/局部变量）。匿名类/lambda
+        // 体内引用走捕获（java_anon_depth > 0 时不触发）。
+        if (ctx.in_lifecycle_body && ctx.java_anon_depth == 0 &&
+            ctx.java_lifecycle_scope != nullptr) {
+          const Scope* def =
+              ctx.scope->find_local_scope(id->name);
+          if (def != nullptr &&
+              !def->within(ctx.java_lifecycle_scope)) {
+            diags_.error("TD-F-511",
+                         "生命周期方法体内不得引用包围方法的局部变量或"
+                         "参数“" +
+                             id->name +
+                             "”（只许用字段 #引用与自身参数）",
+                         e->range, ctx.file_path);
+            return nullptr;
+          }
+        }
         set_expr_symbol(e, local);
         set_expr_type(e, local->type);
         // 捕获跟踪（W3）：@code 局部在匿名体内的引用记为捕获（节点标

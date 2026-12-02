@@ -75,9 +75,14 @@ bool types_compatible(const IrValue& value, const IrType& target) {
 }
 
 struct Checker {
-  Checker(const IrModule& m, Diagnostics& d) : module(m), diags(d) {}
+  Checker(const IrModule& m, Diagnostics& d, const BindingTable* b = nullptr)
+      : module(m), diags(d), bindings(b) {}
   const IrModule& module;
   Diagnostics& diags;
+  // Optional binding table (stage-3 W4): lets is_subtype_of walk Java
+  // super chains and interfaces transitively (W3 deviation 8). Null
+  // (tests) = the old direct-match behaviour.
+  const BindingTable* bindings = nullptr;
   bool ok = true;
 
   std::map<std::string, const IrClass*> classes;
@@ -117,9 +122,12 @@ struct Checker {
   // Subtype check for value flow (stage-3 W3): a synthetic-class value
   // is a valid instance of every interface it implements and of its
   // super class; a regular-class value is valid for its base chain.
-  // (Interface superinterfaces / Java super chains beyond one step
-  // need the binding table, which the verifier does not have — direct
-  // matches only; deeper Java subtyping is W4's.)
+  // Stage-3 W4 (W3 deviation 8): when a binding table is present, a
+  // Java class value is also a valid instance of every ancestor in its
+  // super chain and of every interface (transitively, via the binding
+  // table's ClassRecords); a chain that breaks early (a parent missing
+  // from the table) proves nothing. Without a binding table the old
+  // direct-match behaviour applies.
   bool is_subtype_of(const IrType& value, const IrType& target) const {
     if (value == target) return true;
     if (value.kind != IrTypeKind::Class ||
@@ -131,6 +139,31 @@ struct Checker {
       for (const std::string& iface : sc.interfaces)
         if (iface == target.qualified_name) return true;
       return sc.super_name == target.qualified_name;
+    }
+    if (bindings != nullptr) {
+      // IrType qualified names are dotted; binding records are binary
+      // (slash-separated).
+      std::string value_binary = value.qualified_name;
+      std::replace(value_binary.begin(), value_binary.end(), '.', '/');
+      std::string target_binary = target.qualified_name;
+      std::replace(target_binary.begin(), target_binary.end(), '.', '/');
+      if (value_binary == target_binary) return true;
+      std::set<std::string> visited;
+      std::vector<std::string> work{value_binary};
+      while (!work.empty()) {
+        std::string cur = work.back();
+        work.pop_back();
+        if (!visited.insert(cur).second) continue;
+        const ClassRecord* rec = bindings->find_class(cur);
+        if (rec == nullptr) continue;
+        if (rec->super_name == target_binary) return true;
+        for (const std::string& iface : rec->interfaces)
+          if (iface == target_binary) return true;
+        if (!rec->super_name.empty()) work.push_back(rec->super_name);
+        for (const std::string& iface : rec->interfaces)
+          work.push_back(iface);
+      }
+      return false;
     }
     const IrClass* cls = find_class(value.qualified_name);
     while (cls != nullptr && !cls->base_name.empty()) {
@@ -195,6 +228,12 @@ struct Checker {
     for (const IrFunction& fn : module.functions) check_function(fn);
     for (const IrSyntheticClass& sc : module.synthetic_classes)
       for (const IrFunction& fn : sc.methods) check_function(fn);
+    // $code holder methods (stage-3 W4): the bodies are ordinary
+    // functions (static, receiver = enclosing class); their class_name
+    // is the holder, which is not in `classes` — only the method bodies
+    // are checked (no super/field lookups on the holder itself).
+    for (const IrCodeHolder& holder : module.code_holders)
+      for (const IrFunction& fn : holder.methods) check_function(fn);
   }
 
   void check_function(const IrFunction& fn) {
@@ -701,8 +740,19 @@ struct Checker {
       case IrOp::CallBinding:
       case IrOp::CallNative:
       case IrOp::CallSuper:
+      case IrOp::CallCode:  // stage-3 W4: same call shape as CallBinding
+                            // (operands == params, receiver included)
         check_call(fn, instr);
         break;
+      case IrOp::LoadClass: {  // stage-3 W4: #cls<…> class object
+        if (instr.class_name.empty())
+          error(instr.range, kVerifyCode, "load_class 无目标类名");
+        if (instr.result.has_value() &&
+            instr.result.type.qualified_name != "java.lang.Class")
+          error(instr.range, kTypeCode,
+                "load_class 结果须为 java.lang.Class");
+        break;
+      }
       case IrOp::SynthNew: {
         auto it = synthetic_classes.find(instr.class_name);
         if (it == synthetic_classes.end()) {
@@ -900,8 +950,9 @@ struct Checker {
 
 }  // namespace
 
-bool verify_ir(const IrModule& module, Diagnostics& diags) {
-  Checker checker{module, diags};
+bool verify_ir(const IrModule& module, Diagnostics& diags,
+               const BindingTable* bindings) {
+  Checker checker{module, diags, bindings};
   checker.check_module();
   return checker.ok;
 }

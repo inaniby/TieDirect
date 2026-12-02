@@ -61,6 +61,11 @@ struct JniMethodRef {
 struct JniCallSite {
   uint32_t id = 0;
   JniMethodRef method;
+  // Stage-3 W4: the class is an app (DEX) class ($code holder), not a
+  // framework class: lazy init calls td_jni_load_app_class (Activity
+  // class loader, C-2) instead of FindClass, and a NULL load skips the
+  // call and returns the type's zero value.
+  bool use_app_class_loader = false;
 };
 
 // One argument, already materialized into a register by the caller.
@@ -75,6 +80,12 @@ struct JniArg {
 // .bss cache slot symbol names for a call site.
 std::string jni_class_slot_symbol(uint32_t site_id);
 std::string jni_method_slot_symbol(uint32_t site_id);
+
+// CallCode ($code synthetic method) cache-slot base (stage-3 W4):
+// a CallCode's symbol is "code<N>:$code$<M>" and its slot id is
+// kJniCodeSiteBase + N — distinct from CallBinding's
+// TD_JNI_CACHE_COUNT + N, so the two never share a .bss slot.
+constexpr uint32_t kJniCodeSiteBase = 10000;
 
 // Collect the JNI cache slot ids for the IR's CallBinding sites
 // (D-BE-12, §1.2.3(a)). A CallBinding's symbol is its binding id,

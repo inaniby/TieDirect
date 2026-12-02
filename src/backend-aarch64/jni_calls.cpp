@@ -19,29 +19,56 @@ std::string jni_method_slot_symbol(uint32_t site_id) {
 
 std::vector<uint32_t> collect_jni_cache_site_ids(const IrModule& ir) {
   std::unordered_set<uint32_t> ids;
-  for (const IrFunction& fn : ir.functions) {
+  // A call site's symbol carries its site number: CallBinding
+  // "bind<N>:<member>" -> TD_JNI_CACHE_COUNT + N; CallCode (stage-3
+  // W4) "code<N>:$code$<M>" -> kJniCodeSiteBase + N. CallCode sites
+  // only occur in native functions, but scan every method list so a
+  // future extraction change cannot silently drop a slot.
+  auto scan = [&ids](const IrFunction& fn) {
     for (const IrBasicBlock& block : fn.blocks) {
       for (const IrInstruction& inst : block.instructions) {
-        if (inst.op != IrOp::CallBinding) continue;
-        // Symbol form: "bind<N>:<member>" (binding_table.h).
         const std::string& sym = inst.symbol;
-        if (sym.compare(0, 5, "bind<") != 0) continue;
-        size_t pos = 5;
-        uint32_t n = 0;
-        bool any_digit = false;
-        while (pos < sym.size() && sym[pos] >= '0' && sym[pos] <= '9') {
-          n = n * 10 + static_cast<uint32_t>(sym[pos] - '0');
-          ++pos;
-          any_digit = true;
+        if (inst.op == IrOp::CallBinding) {
+          // Symbol form: "bind<N>:<member>" (binding_table.h).
+          if (sym.compare(0, 5, "bind<") != 0) continue;
+          size_t pos = 5;
+          uint32_t n = 0;
+          bool any_digit = false;
+          while (pos < sym.size() && sym[pos] >= '0' && sym[pos] <= '9') {
+            n = n * 10 + static_cast<uint32_t>(sym[pos] - '0');
+            ++pos;
+            any_digit = true;
+          }
+          if (!any_digit || pos + 1 >= sym.size() || sym[pos] != '>' ||
+              sym[pos + 1] != ':') {
+            continue;
+          }
+          ids.insert(static_cast<uint32_t>(TD_JNI_CACHE_COUNT) + n);
+        } else if (inst.op == IrOp::CallCode) {
+          // Symbol form: "code<N>:$code$<M>" (ir_builder.cpp).
+          if (sym.compare(0, 5, "code<") != 0) continue;
+          size_t pos = 5;
+          uint32_t n = 0;
+          bool any_digit = false;
+          while (pos < sym.size() && sym[pos] >= '0' && sym[pos] <= '9') {
+            n = n * 10 + static_cast<uint32_t>(sym[pos] - '0');
+            ++pos;
+            any_digit = true;
+          }
+          if (!any_digit || pos + 1 >= sym.size() || sym[pos] != '>' ||
+              sym[pos + 1] != ':') {
+            continue;
+          }
+          ids.insert(kJniCodeSiteBase + n);
         }
-        if (!any_digit || pos + 1 >= sym.size() || sym[pos] != '>' ||
-            sym[pos + 1] != ':') {
-          continue;
-        }
-        ids.insert(static_cast<uint32_t>(TD_JNI_CACHE_COUNT) + n);
       }
     }
-  }
+  };
+  for (const IrFunction& fn : ir.functions) scan(fn);
+  for (const IrSyntheticClass& sc : ir.synthetic_classes)
+    for (const IrFunction& fn : sc.methods) scan(fn);
+  for (const IrCodeHolder& holder : ir.code_holders)
+    for (const IrFunction& fn : holder.methods) scan(fn);
   std::vector<uint32_t> out(ids.begin(), ids.end());
   std::sort(out.begin(), out.end());
   return out;
@@ -83,7 +110,14 @@ uint32_t jni_function_offset(const std::string& function_name) {
       {"CallVoidMethodA", 504},
       {"GetStaticMethodID", 904},
       {"CallStaticObjectMethodA", 928},
+      {"CallStaticBooleanMethodA", 952},
+      {"CallStaticByteMethodA", 976},
+      {"CallStaticCharMethodA", 1000},
+      {"CallStaticShortMethodA", 1024},
       {"CallStaticIntMethodA", 1048},
+      {"CallStaticLongMethodA", 1072},
+      {"CallStaticFloatMethodA", 1096},
+      {"CallStaticDoubleMethodA", 1120},
       {"CallStaticVoidMethodA", 1144},
   };
   auto it = kOffsets.find(function_name);
@@ -93,18 +127,33 @@ uint32_t jni_function_offset(const std::string& function_name) {
 namespace {
 
 // Call<Type>MethodA table offset for a return type (instance calls).
+// Stage-3 W4: the static branch now covers every return type (the
+// stage-1 fallback sent bool/byte/short/long/float/double static
+// returns through the object form, which reads the wrong register).
 uint32_t call_offset_for(const IrType& ret, bool is_static) {
   if (is_static) {
     switch (ret.kind) {
       case IrTypeKind::Void:
         return jni_function_offset("CallStaticVoidMethodA");
+      case IrTypeKind::Bool:
+        return jni_function_offset("CallStaticBooleanMethodA");
+      case IrTypeKind::I8:
+      case IrTypeKind::U8:
+        return jni_function_offset("CallStaticByteMethodA");
+      case IrTypeKind::I16:
+      case IrTypeKind::U16:
+        return jni_function_offset("CallStaticShortMethodA");
       case IrTypeKind::I32:
       case IrTypeKind::U32:
         return jni_function_offset("CallStaticIntMethodA");
-      default:
-        // Stage 1 only wires the static shapes the tests exercise
-        // (void/int/object); other static returns fall back to the
-        // object form and are refined when call_binding lands.
+      case IrTypeKind::I64:
+      case IrTypeKind::U64:
+        return jni_function_offset("CallStaticLongMethodA");
+      case IrTypeKind::F32:
+        return jni_function_offset("CallStaticFloatMethodA");
+      case IrTypeKind::F64:
+        return jni_function_offset("CallStaticDoubleMethodA");
+      default:  // Text / Array / Class / Ptr / Object
         return jni_function_offset("CallStaticObjectMethodA");
     }
   }
@@ -181,16 +230,30 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   // --- cache check: method_id == 0 means "needs init" ---
   const uint32_t call_label = buf.alloc_label();
   const uint32_t noexc_label = buf.alloc_label();
+  // Stage-3 W4: when the app-class load returns NULL, skip the init +
+  // call and return the type's zero value (the helper already
+  // described + cleared the exception and set the last error).
+  const uint32_t load_fail_label = buf.alloc_label();
   buf.adrp_add(kScratchReg0, ".bss." + method_slot, 0);
   buf.ldr_imm(kScratchReg0, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
   buf.cbnz_label(kScratchReg0, call_label, true);
 
   // --- lazy init: FindClass -> NewGlobalRef -> GetMethodID ---
-  // FindClass(env, class_name)
-  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
-  load_jni_function(buf, 0, jni_function_offset("FindClass"));
-  buf.adrp_add(1, ".rodata.str", class_name_offset);
-  buf.blr(kScratchReg1);
+  // App-class variant (stage-3 W4): td_jni_load_app_class (Activity
+  // class loader, C-2) -> NewGlobalRef -> GetStaticMethodID. The class
+  // name string is the DOTTED holder name (loadClass takes the binary
+  // name, not the slash form).
+  if (site.use_app_class_loader) {
+    buf.adrp_add(0, ".rodata.str", class_name_offset);
+    buf.bl_symbol("td_jni_load_app_class");
+    buf.cbz_label(0, load_fail_label, true);
+  } else {
+    // FindClass(env, class_name)
+    buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+    load_jni_function(buf, 0, jni_function_offset("FindClass"));
+    buf.adrp_add(1, ".rodata.str", class_name_offset);
+    buf.blr(kScratchReg1);
+  }
   // NewGlobalRef(env, clazz)
   buf.mov_reg(1, 0, true);  // clazz -> x1
   buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
@@ -257,6 +320,10 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   // td_set_last_jni_error(1): generic code (no mapping table in S1).
   buf.movz(0, 1, 0, false);
   buf.bl_symbol("td_set_last_jni_error");
+  // Stage-3 W4: an app-class load failure jumps here directly (the
+  // helper already set the last error); both paths zero the result
+  // and fall through to noexc_label, which loads it.
+  buf.bind_label(load_fail_label);
   if (!is_void) {
     // Zero the saved result. IEEE 0.0 is all-zero bits, so an integer
     // store of x0/w0 == 0 writes the right pattern for int, float and

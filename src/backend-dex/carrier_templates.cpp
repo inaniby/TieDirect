@@ -261,6 +261,28 @@ int DexRefTables::field_index(const std::string& class_desc,
   return -1;
 }
 
+// 回填编译器产物（功能方法、生命周期覆写、$code 方法）的引用索
+// 引（第 3 段 W4）。<init> 方法跳过：其 ref_fixups 里的父类 <init>
+// 引用仅供 build_ref_tables 收集（体由 fill_synthetic_methods 手
+// 写，不经 patch_compiled_refs；code_offset 无用）。
+bool patch_carrier_refs(CarrierSet& skeleton, const DexRefTables& tables,
+                        Diagnostics& diags) {
+  for (CarrierClass& cls : skeleton.classes) {
+    for (CarrierMethod& m : cls.methods) {
+      if (m.name == "<init>" || m.ref_fixups.empty()) continue;
+      CompiledMethod compiled;
+      compiled.code = m.code;
+      compiled.ref_fixups = m.ref_fixups;
+      SourceRange range;
+      range.begin.line = m.debug_line;
+      range.end.line = m.debug_line;
+      if (!patch_compiled_refs(compiled, tables, diags, range)) return false;
+      m.code = compiled.code;
+    }
+  }
+  return true;
+}
+
 DexRefTables build_ref_tables(const CarrierSet& carriers, Diagnostics& diags) {
   DexRefTables tables;
   std::set<std::string> string_set;
@@ -340,11 +362,31 @@ DexRefTables build_ref_tables(const CarrierSet& carriers, Diagnostics& diags) {
       for (const DexTryItem& t : m.tries)
         for (const DexTryHandler& h : t.handlers)
           if (!h.type_desc.empty()) add_type(h.type_desc);
+      // IR→Dalvik 编译器（第 3 段 W4）的引用占位：方法体内尚未回
+      // 填的引用须进表，否则 patch_compiled_refs 找不到索引。
+      for (const DexRefFixup& f : m.ref_fixups) {
+        switch (f.kind) {
+          case DexRefFixup::Kind::Method:
+            add_method(f.class_desc, f.name, f.proto);
+            break;
+          case DexRefFixup::Kind::Field:
+            add_field(f.class_desc, f.name, f.proto);
+            break;
+          case DexRefFixup::Kind::Type: add_type(f.value); break;
+          case DexRefFixup::Kind::String: add_string(f.value); break;
+        }
+      }
     }
     // 隐含引用（模板代码用，见头文件注释）。
     for (const CarrierMethod& m : cls.methods) {
       if (m.name == "<init>") {
-        add_method(super_desc, "<init>", "()V");
+        // 合成类 <init> 的父类构造描述符由 attach 记在 ref_fixups
+        // 里（带参时非 "()V"）；已从 fixup 收集，跳过默认 "()V"。
+        bool has_super_fixup = false;
+        for (const DexRefFixup& f : m.ref_fixups)
+          if (f.kind == DexRefFixup::Kind::Method && f.name == "<init>")
+            has_super_fixup = true;
+        if (!has_super_fixup) add_method(super_desc, "<init>", "()V");
       } else if (m.name == "onRequestPermissionsResult") {
         add_method(super_desc, m.name, m.descriptor);
       } else if (m.name == "onActivityResult") {
@@ -647,6 +689,9 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
 
   DexRefTables tables = build_ref_tables(skeleton, diags);
   if (diags.has_errors()) return CarrierSet{};
+  // 第 3 段 W4：回填编译器产物（功能方法、生命周期覆写、$code 方法）
+  // 的引用索引（<init> 体由 fill_synthetic_methods 手写，跳过）。
+  if (!patch_carrier_refs(skeleton, tables, diags)) return CarrierSet{};
   auto check_idx = [&diags](int idx, const std::string& what) {
     if (idx < 0) {
       diags.error("TD-D-109", "载体类模板生成失败：找不到引用 " + what,

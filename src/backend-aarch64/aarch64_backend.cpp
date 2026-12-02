@@ -209,6 +209,11 @@ ObjectFile AArch64Backend::emit_object() {
   std::vector<EmittedFunction> emitted;
   std::unordered_set<std::string> defined_symbols;
   for (const IrFunction& fn : ir_.functions) {
+    // 第 3 段 W4：生命周期覆写是 DEX 方法（载体 Activity 子类的
+    // 方法体，含 super 调用 / 合成类实例化），原生侧不编译（isel
+    // 拒 CallSuper/SynthNew，TD-N-201）；DEX 后端从 ir.functions
+    // 读 is_lifecycle_override 编译。
+    if (fn.is_lifecycle_override) continue;
     // Leaf + outgoing stack args for the frame.
     bool is_leaf = true;
     uint32_t max_outgoing = 0;
@@ -720,6 +725,8 @@ ObjectFile AArch64Backend::emit_object() {
   out.bytes = write_elf_object(sections, symbols);
   out.exported_symbols.push_back("ANativeActivity_onCreate");
   for (const IrFunction& fn : ir_.functions) {
+    // 第 3 段 W4：生命周期覆写原生侧不编译，故不导出（符号不存在）。
+    if (fn.is_lifecycle_override) continue;
     out.exported_symbols.push_back(mangle_name(fn.qualified_name));
   }
   for (const EmittedFunction& ef : emitted) {

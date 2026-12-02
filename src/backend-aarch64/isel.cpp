@@ -1,6 +1,8 @@
 // Instruction selection: IR -> AArch64 machine code (§4.2, C-N36).
 #include "backend-aarch64/isel.h"
 
+#include "backend-aarch64/jni_calls.h"  // emit_jni_call (stage-3 W4)
+
 #include <algorithm>
 #include <cstring>
 #include <utility>
@@ -1200,6 +1202,178 @@ class FunctionEmitter {
     move_call_result(inst);
   }
 
+  // -- $code synthetic method call (stage-3 W4) ---------------------------
+  // Find a string's .rodata.str offset by content (the IR builder
+  // interns the $code class/method/descriptor strings; the isel looks
+  // them up by content because CallCode carries names, not ids).
+  bool string_offset_by_content(const std::string& content,
+                                uint32_t& offset) const {
+    if (ctx_.module == nullptr || ctx_.string_offsets == nullptr)
+      return false;
+    for (uint32_t i = 0; i < ctx_.module->string_table.size(); ++i) {
+      if (ctx_.module->string_table[i] != content) continue;
+      auto it = ctx_.string_offsets->find(i);
+      if (it == ctx_.string_offsets->end()) return false;
+      offset = it->second;
+      return true;
+    }
+    return false;
+  }
+
+  // Lower a CallCode (a $code synthetic-method call) to one JNI call:
+  // td_jni_load_app_class (Activity class loader, C-2) -> cached
+  // global class ref -> GetStaticMethodID -> CallStatic<Type>MethodA
+  // (emit_jni_call's app-class variant). The arguments must survive
+  // the td_jni_env call (a call clobbers caller-saved registers, and
+  // the source temps may sit in them): each argument is materialized
+  // into a scratch and stored to a temporary stack area first, then
+  // td_jni_env is called, then the arguments are loaded back into the
+  // JNI argument registers. The area is freed after emit_jni_call
+  // (whose own frame is balanced inside).
+  void emit_code_call(const IrInstruction& inst) {
+    // Symbol form: "code<N>:$code$<M>".
+    if (inst.symbol.compare(0, 5, "code<") != 0) {
+      report(kErrUnsupported, "合成方法调用符号形态非法: " + inst.symbol,
+             inst.range);
+      buf().udf();
+      return;
+    }
+    size_t pos = 5;
+    uint32_t site_id = 0;
+    bool any_digit = false;
+    while (pos < inst.symbol.size() && inst.symbol[pos] >= '0' &&
+           inst.symbol[pos] <= '9') {
+      site_id = site_id * 10 + static_cast<uint32_t>(inst.symbol[pos] - '0');
+      ++pos;
+      any_digit = true;
+    }
+    if (!any_digit || pos + 1 >= inst.symbol.size() ||
+        inst.symbol[pos] != '>' || inst.symbol[pos + 1] != ':') {
+      report(kErrUnsupported, "合成方法调用符号形态非法: " + inst.symbol,
+             inst.range);
+      buf().udf();
+      return;
+    }
+    const std::string method_name = inst.symbol.substr(pos + 2);
+    if (!inst.has_signature) {
+      report(kErrUnsupported, "合成方法调用缺少完整签名", inst.range);
+      buf().udf();
+      return;
+    }
+    const std::string descriptor = ir_signature_descriptor(inst.signature);
+    if (descriptor.empty()) {
+      report(kErrUnsupported, "合成方法签名无 DEX 描述符（Task/Ptr 参数）",
+             inst.range);
+      buf().udf();
+      return;
+    }
+    // Dotted holder name (loadClass takes the binary name, dots).
+    std::string dotted = inst.class_name;
+    std::replace(dotted.begin(), dotted.end(), '/', '.');
+    uint32_t class_off = 0, method_off = 0, desc_off = 0;
+    if (!string_offset_by_content(dotted, class_off) ||
+        !string_offset_by_content(method_name, method_off) ||
+        !string_offset_by_content(descriptor, desc_off)) {
+      report(kErrUnsupported, "合成方法字符串未入字符串表（IR 不一致）",
+             inst.range);
+      buf().udf();
+      return;
+    }
+    // Argument registers for emit_jni_call (caller-saved, excluding
+    // x0 (env) and x16/x17 (the emitter's scratch)).
+    static const unsigned kIntArgRegs[] = {9, 10, 11, 12, 13, 14, 15,
+                                           1, 2, 3, 4, 5, 6, 7, 8};
+    static const unsigned kFloatArgRegs[] = {16, 17, 18, 19, 20, 21, 22, 23,
+                                             0,  1,  2,  3,  4,  5,  6,  7,
+                                             24, 25, 26, 27, 28, 29, 30, 31};
+    const size_t num_args = inst.operands.size();
+    size_t num_int = 0, num_float = 0;
+    for (const IrValue& v : inst.operands) {
+      if (is_float_type(v.type)) ++num_float; else ++num_int;
+    }
+    if (num_int > sizeof(kIntArgRegs) / sizeof(kIntArgRegs[0]) ||
+        num_float > sizeof(kFloatArgRegs) / sizeof(kFloatArgRegs[0])) {
+      report(kErrUnsupported,
+             "合成方法实参过多（原生 JNI 调用上限 15 整数 / 24 浮点）",
+             inst.range);
+      buf().udf();
+      return;
+    }
+    const uint32_t temp_size =
+        static_cast<uint32_t>((num_args * 8 + 15) / 16 * 16);
+    if (temp_size > 0)
+      buf().sub_imm(kStackPointerReg, kStackPointerReg, temp_size, true);
+    for (size_t i = 0; i < num_args; ++i) {
+      const IrValue& v = inst.operands[i];
+      const uint32_t off = static_cast<uint32_t>(i * 8);
+      if (is_float_type(v.type)) {
+        const unsigned src = operand_freg(v, 0);
+        buf().str_imm(src, kStackPointerReg, off, v.type);
+      } else {
+        const unsigned src = operand_reg(v, kScratchReg0);
+        buf().str_imm(src, kStackPointerReg, off, v.type);
+      }
+    }
+    // env = td_jni_env() (x0).
+    buf().bl_symbol("td_jni_env");
+    std::vector<JniArg> args;
+    args.reserve(num_args);
+    size_t int_idx = 0, float_idx = 0;
+    for (size_t i = 0; i < num_args; ++i) {
+      const IrValue& v = inst.operands[i];
+      const uint32_t off = static_cast<uint32_t>(i * 8);
+      JniArg arg;
+      if (is_float_type(v.type)) {
+        arg.reg = kFloatArgRegs[float_idx++];
+        arg.is_float = true;
+        arg.is_64bit = v.type.kind == IrTypeKind::F64;
+        buf().ldr_imm(arg.reg, kStackPointerReg, off, v.type);
+      } else {
+        arg.reg = kIntArgRegs[int_idx++];
+        arg.is_float = false;
+        arg.is_64bit = type_size_bytes(v.type) > 4 ||
+                       is_reference_type(v.type);
+        buf().ldr_imm(arg.reg, kStackPointerReg, off, v.type);
+      }
+      args.push_back(arg);
+    }
+    JniCallSite site;
+    site.id = kJniCodeSiteBase + site_id;
+    site.method.class_binary_name = inst.class_name;
+    site.method.method_name = method_name;
+    site.method.descriptor = descriptor;
+    site.method.is_static = true;
+    site.method.return_type = inst.signature.return_type;
+    site.use_app_class_loader = true;
+    emit_jni_call(buf(), site, 0, 0, args, class_off, method_off, desc_off);
+    if (temp_size > 0)
+      buf().add_imm(kStackPointerReg, kStackPointerReg, temp_size, true);
+    move_call_result(inst);
+  }
+
+  // Lower a LoadClass (#cls<…> class object) to a runtime call:
+  // td_jni_load_app_class(dotted_name) returns a local ref, valid in
+  // the current JNI frame (the Class object is consumed immediately
+  // as a CallCode argument). A NULL load (class missing) leaves a
+  // NULL result; the helper already described + cleared the
+  // exception and set the last error.
+  void emit_load_class(const IrInstruction& inst) {
+    std::string dotted = inst.class_name;
+    std::replace(dotted.begin(), dotted.end(), '/', '.');
+    uint32_t name_off = 0;
+    if (!string_offset_by_content(dotted, name_off)) {
+      report(kErrUnsupported, "类名字符串未入字符串表（IR 不一致）",
+             inst.range);
+      buf().udf();
+      return;
+    }
+    buf().adrp_add(0, ".rodata.str", name_off);
+    buf().bl_symbol("td_jni_load_app_class");
+    const unsigned dest = result_dest(inst, false);
+    if (dest != 0) buf().mov_reg(dest, 0, true);
+    finish_result(inst, dest, false);
+  }
+
   // -- one instruction ------------------------------------------------------
   void emit_instruction(const IrInstruction& inst) {
     switch (inst.op) {
@@ -1414,6 +1588,12 @@ class FunctionEmitter {
                "绑定调用（CallBinding）第 2 阶段交付：JNI 桥接未实现",
                inst.range);
         buf().udf();
+        return;
+      case IrOp::CallCode:  // stage-3 W4: $code 合成方法 -> JNI 调用
+        emit_code_call(inst);
+        return;
+      case IrOp::LoadClass:  // stage-3 W4: #cls<…> -> 类加载器取类对象
+        emit_load_class(inst);
         return;
       case IrOp::CallSuper:
       case IrOp::SynthNew:

@@ -367,6 +367,24 @@ struct Printer {
         line(text + " ; " + at(s.range));
         return;
       }
+      case HirStmt::Kind::CodeMethodCall: {
+        std::string text = "code ";
+        if (s.code_method_call != nullptr) {
+          text += s.code_method_call->holder_name + "." +
+                  s.code_method_call->method_name + "(";
+          for (size_t i = 0; i < s.code_method_call->args.size(); ++i) {
+            if (i != 0) text += ", ";
+            std::string saved = out;
+            out.clear();
+            print_expr(*s.code_method_call->args[i]);
+            text += out;
+            out = saved;
+          }
+          text += ")";
+        }
+        line(text + " ; " + at(s.range));
+        return;
+      }
       case HirStmt::Kind::StoreField: {
         std::string saved = out;
         out.clear();
@@ -512,6 +530,35 @@ std::string print_hir(const HirModule& module) {
       }
       sig += ") -> ";
       sig += type_str(fn->signature.return_type);
+      sig += " ; " + at(fn->range);
+      p.line(sig);
+      p.indent += 1;
+      for (const auto& st : fn->body) p.print_stmt(*st);
+      p.indent -= 1;
+    }
+    p.indent -= 1;
+    p.line("}");
+  }
+  // @code 合成方法持有类（第 3 段 W4）：每持有类一个 "code holder" 节，
+  // 方法为 static 的 $code$<N>。
+  for (const auto& holder_ptr : module.code_holders) {
+    const HirCodeHolder& holder = *holder_ptr;
+    p.line("code holder " + holder.name + " {");
+    p.indent += 1;
+    for (const auto& fn : holder.methods) {
+      std::string sig = "func " + fn->qualified_name + "(";
+      for (size_t i = 0; i < fn->param_names.size(); ++i) {
+        if (i != 0) sig += ", ";
+        sig += fn->param_names[i];
+        if (i < fn->signature.params.size() &&
+            fn->signature.params[i].type != nullptr) {
+          sig += ": ";
+          sig += type_str(fn->signature.params[i].type);
+        }
+      }
+      sig += ") -> ";
+      sig += type_str(fn->signature.return_type);
+      if (fn->is_static) sig += " [静态]";
       sig += " ; " + at(fn->range);
       p.line(sig);
       p.indent += 1;

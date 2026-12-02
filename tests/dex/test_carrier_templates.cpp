@@ -446,10 +446,12 @@ static void test_synthetic_class_builds_carrier() {
   if (run != nullptr) {
     CHECK(run->descriptor == "()V");
     CHECK(run->access_flags == 0x1);  // PUBLIC
-    CHECK(run->registers_size == 1);
+    // 第 3 段 W4：run 体由 IR→Dalvik 编译（非 W3 桩体）；
+    // 寄存器布局 = scratch v0–v2 + ins（this）= 4（W3 桩体为 1）。
+    CHECK(run->registers_size == 4);
     CHECK(run->ins_size == 1);
     CHECK(run->debug_line == 10);
-    CHECK(run->code == std::vector<uint16_t>{0x000e});  // stub: return-void
+    CHECK(run->code == std::vector<uint16_t>{0x000e});  // 空体：return-void
   }
   // Lifecycle override on the Activity.
   const CarrierClass* act =
@@ -461,7 +463,9 @@ static void test_synthetic_class_builds_carrier() {
   if (on_create != nullptr) {
     CHECK(on_create->descriptor == "(Landroid/os/Bundle;)V");
     CHECK(on_create->access_flags == 0x4);  // PROTECTED (parent table)
-    CHECK(on_create->registers_size == 2);
+    // 第 3 段 W4：onCreate 体由 IR→Dalvik 编译（非 W3 桩体）；
+    // 寄存器布局 = scratch v0–v2 + ins（this + Bundle）= 5（W3 桩体为 2）。
+    CHECK(on_create->registers_size == 5);
     CHECK(on_create->ins_size == 2);
     CHECK(on_create->debug_line == 20);
     CHECK(on_create->code == std::vector<uint16_t>{0x000e});
@@ -522,7 +526,13 @@ static void test_synthetic_class_conflict_skeleton_td_d_121() {
 static void test_synthetic_init_super_args_td_d_109() {
   Diagnostics diags;
   IrModule ir = make_synth_ir();
-  ir.synthetic_classes[0].super_ctor_arg_count = 1;  // W4 territory
+  // 第 3 段 W4：带参父类构造已做实（W3 的“一律 TD-D-109”已解除），
+  // super <init> 引用由 attach 的 fixup 进表，method_index 自证，
+  // 故“父类无此 <init>”在载体层不再报 TD-D-109（存在性由 HIR 的
+  // <init> 决议把关）。载体层活的 TD-D-109 是 count 与 types 不一
+  // 致（IR 不一致，fill 不得按 count 下标空 types 向量——曾段错误）。
+  ir.synthetic_classes[0].super_ctor_arg_count = 1;
+  ir.synthetic_classes[0].super_ctor_arg_types = {};
   CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
   CHECK(diags.has_errors());
   CHECK(diags.first_error().code == "TD-D-109");

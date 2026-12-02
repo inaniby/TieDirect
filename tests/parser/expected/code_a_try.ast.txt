@@ -7,10 +7,14 @@ CompilationUnit
             Code: call foo ( )
           Catch: Exception e
             Block
-              Code: assign x = # 错误 < 码 >
-                Ref: #error<码>
-              Code: assign y = # 错误 < 信息 >
-                Ref: #error<信息>
+              JavaExprStmt
+                Binary: =
+                  Ident: x
+                  JavaRef: #error<码>
+              JavaExprStmt
+                Binary: =
+                  Ident: y
+                  JavaRef: #error<信息>
           Finally:
             Block
               Code: call bar ( )

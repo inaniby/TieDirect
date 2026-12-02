@@ -128,8 +128,8 @@ static std::vector<uint8_t> good_five_forms_dex() {
   };
   add("test/RetVoid", "retVoid", "()V", {0x000e}, 0);
   add("test/RetInt", "retInt", "()I", {0x0012, 0x000f}, 1);
-  add("test/RetLong", "retLong", "()J", {0x0017, 0x0000, 0x0010}, 2);
-  add("test/RetDouble", "retDouble", "()D", {0x0017, 0x0000, 0x0010}, 2);
+  add("test/RetLong", "retLong", "()J", {0x0016, 0x0000, 0x0010}, 2);
+  add("test/RetDouble", "retDouble", "()D", {0x0016, 0x0000, 0x0010}, 2);
   add("test/RetObject", "retObject", "()Ljava/lang/String;", {0x0012, 0x0011}, 1);
   return emit_dex_bytes(set, nullptr, diags, nullptr);
 }

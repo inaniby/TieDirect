@@ -19,13 +19,15 @@ BUILD = HERE / "build"
 
 COMMON = ["diagnostics.cpp", "source_table.cpp", "crypto.cpp", "utf8.cpp"]
 BACKEND_DEX = ["dex_backend.cpp", "dex_emit.cpp", "dex_verify.cpp",
-               "dex_debug.cpp", "carrier_templates.cpp", "synth_classes.cpp"]
+               "dex_debug.cpp", "carrier_templates.cpp", "synth_classes.cpp",
+               "ir_to_dalvik.cpp"]
 BINDING = ["binding_table.cpp", "class_file.cpp", "descriptor.cpp",
            "r_table.cpp", "zip_reader.cpp", "hash_util.cpp",
            "dt_parser.cpp", "dt_validator.cpp", "dependency.cpp"]
 IR = ["ir.cpp"]
 
-TESTS = ["test_carrier_templates", "test_dex_emit", "test_dex_verify"]
+TESTS = ["test_carrier_templates", "test_dex_emit", "test_dex_verify",
+         "test_ir_to_dalvik"]
 
 
 def build_one(name: str) -> Path:

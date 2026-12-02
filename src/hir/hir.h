@@ -56,6 +56,9 @@ struct HirExpr {
   std::unique_ptr<HirExpr> rhs;     // binary rhs / index
   std::vector<std::unique_ptr<HirExpr>> elements;  // tuple / array elements
   std::vector<std::unique_ptr<HirExpr>> args;      // call arguments
+  // ArrayCtor payload: `new T[n]` 的长度表达式（null = 字面量形态，
+  // 长度即 elements 数量；第 3 段 W4）。
+  std::unique_ptr<HirExpr> length;
 
   // Call payload.
   const Symbol* callee = nullptr;
@@ -91,7 +94,9 @@ struct HirStmt {
     StoreElem,   // object[index] = value (array element store)
     CallStmt,    // a call executed for effect (init sequences)
     Try,         // try-catch-finally (stage-3 W2, @code Java subset)
-    Throw        // throw <exception expr> (stage-3 W2; uses `expr`)
+    Throw,       // throw <exception expr> (stage-3 W2; uses `expr`)
+    CodeMethodCall  // @code 块降成的合成方法调用（第 3 段 W4）：原生侧
+    // 一次 JNI 调用到持有类的 $code$<N> 静态方法（语句位，返回值丢弃）。
   };
   Kind kind = Kind::Block;
   SourceRange range;
@@ -142,6 +147,12 @@ struct HirStmt {
   const Type* loop_value_type = nullptr;   // map value type (generic arg 1)
   bool loop_is_key_value = false;
   std::unique_ptr<HirExpr> loop_cond;      // Cond: condition
+  // Classic-for updates as a statement (stage-3 W4): lowered once,
+  // run in the IR step block. Continue jumps there (correct across
+  // Try: finallys run inline first, then updates, then the condition
+  // -- Java order). Replaces the W2 text rewrite (which skipped Try
+  // blocks and ran updates before finallys). Null for other loops.
+  std::unique_ptr<HirStmt> loop_step_stmt;
   std::unique_ptr<HirStmt> loop_body;
 
   // RegisterEvent: target object expr + event number + handler name.
@@ -179,6 +190,19 @@ struct HirStmt {
   std::unique_ptr<HirStmt> try_block;
   std::vector<TryCatch> catches;
   std::unique_ptr<HirStmt> finally_block;
+
+  // CodeMethodCall (@code 合成方法调用，第 3 段 W4)：持有类限定名
+  // （点分隔，如 "示例.主窗口$Code"）、合成方法名（"$code$<N>"）、
+  // 完整签名（参数 = #引用点/包围局部，按首次出现顺序；返回类型 =
+  // @code 块返回类型）与调用点实参（与签名参数一一对应）。IR 降为
+  // CallCode（原生侧 JNI 调用）；DEX 侧不消费（方法体另行发射）。
+  struct CodeMethodCallData {
+    std::string holder_name;
+    std::string method_name;
+    FunctionSignature signature;
+    std::vector<std::unique_ptr<HirExpr>> args;
+  };
+  std::unique_ptr<CodeMethodCallData> code_method_call;
 };
 
 struct HirField {
@@ -232,7 +256,20 @@ struct HirSyntheticClass {
   // captured_fields 一致）；lambda 为 0。DEX 侧据此拆分（W3：父类
   // 构造只接受无参形态，带参由 W4 接手）。
   uint32_t super_ctor_arg_count = 0;
+  // 父类构造实参的类型（与 super_ctor_arg_count 一一对应；第 3 段
+  // W4：<init> 描述符据此构建）。无参时为空。
+  std::vector<const Type*> super_ctor_arg_types;
   std::vector<std::unique_ptr<HirFunction>> methods;
+  SourceRange range;
+};
+
+// @code 合成方法持有类（第 3 段 W4）：每个含 @code 的结绳类对应一个
+// 持有类 `<包>/<类>$Code`（DEX 类，载体类形态）；持有类内合成方法按
+// @code 块编号命名 `$code$<N>`（N 为该类内 @code 块的确定性序号，按
+// 源码位置排序）。持有类不含应用逻辑，只含合成方法（static）。
+struct HirCodeHolder {
+  std::string name;  // 持有类限定名（点分隔，如 "示例.主窗口$Code"）
+  std::vector<std::unique_ptr<HirFunction>> methods;  // $code$<N>，static
   SourceRange range;
 };
 
@@ -253,6 +290,9 @@ struct HirModule {
   std::vector<std::unique_ptr<HirClass>> classes;
   // 合成内部类（第 3 段 W3）：按 HIR 降低顺序（即源码顺序）排列。
   std::vector<std::unique_ptr<HirSyntheticClass>> synthetic_classes;
+  // @code 合成方法持有类（第 3 段 W4）：按 HIR 降低顺序（即源码顺序）
+  // 排列；每类至多一个持有类，方法按 @code 块源码位置排序。
+  std::vector<std::unique_ptr<HirCodeHolder>> code_holders;
   std::vector<std::string> string_table;  // deduped, first-use order
   std::vector<std::string> files;         // file_id -> relative path
   // Intern a string literal; returns its table id.
