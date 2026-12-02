@@ -285,6 +285,73 @@ static void test_debug_info_encoder() {
   }
 }
 
+static void test_section_alignment() {
+  // D-INT-32 回归：所有段偏移一律 4 字节对齐。ART 校验 dex 时要求
+  // map_list 登记的每个段偏移 %4==0；演示 DEX 曾因 TYPE_LIST 落在
+  // 1053（%4=1）、CLASS_DATA 落在 1113（%4=1）被整包拒，启动闪退。
+  auto check_aligned = [&](const std::vector<uint8_t>& bytes) {
+    // map_list：每条 off %4==0。
+    uint32_t map_off = dextest::rd32(bytes, 52);
+    CHECK(map_off % 4 == 0);
+    uint32_t count = dextest::rd32(bytes, map_off);
+    CHECK(count > 0);
+    for (uint32_t i = 0; i < count; ++i) {
+      size_t e = map_off + 4 + i * 12;
+      uint32_t off = dextest::rd32(bytes, e + 8);
+      CHECK_MSG(off % 4 == 0, "map_list 条目偏移未对齐");
+    }
+    // 每个 code_item / debug_info 偏移亦然。
+    for (const auto& m : dextest::parse_methods(bytes)) {
+      CHECK(m.code_off % 4 == 0);
+      CHECK(m.debug_off % 4 == 0);
+    }
+    // 每个 string_data 偏移亦然。
+    uint32_t string_ids_off = dextest::rd32(bytes, 60);
+    uint32_t n = dextest::rd32(bytes, 56);
+    for (uint32_t i = 0; i < n; ++i) {
+      CHECK(dextest::rd32(bytes, string_ids_off + i * 4) % 4 == 0);
+    }
+  };
+  // 演示工程同规模：双载体类（含权限 + 广播事件）。
+  {
+    CarrierSet set = both_carriers();
+    Diagnostics diags;
+    std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+    CHECK(!diags.has_errors());
+    check_aligned(bytes);
+    Diagnostics vdiags;
+    CHECK(verify_dex_bytes(bytes, vdiags));
+  }
+  // 边界：类名长度 1..8 轮换，string_data 段尾余数全覆盖——无论前置
+  // 变长段结尾落在哪，type_list / class_data 仍须对齐。带参方法
+  // "(I)V" 强制出 type_list，行号 42 强制出 debug_info。
+  for (int len = 1; len <= 8; ++len) {
+    CarrierSet set;
+    set.dex_version = 38;
+    CarrierClass cls;
+    cls.binary_name = "t/" + std::string(static_cast<size_t>(len), 'A');
+    cls.super_name = "java/lang/Object";
+    CarrierMethod m;
+    m.name = "run";
+    m.descriptor = "(I)V";
+    m.access_flags = 0x1 | 0x8;  // PUBLIC|STATIC
+    m.code = {0x0012, 0x000e};   // const/4 v0, 0; return-void
+    m.registers_size = 1;
+    m.ins_size = 1;
+    m.outs_size = 0;
+    m.debug_line = 42;
+    cls.methods.push_back(m);
+    set.classes.push_back(cls);
+    Diagnostics diags;
+    std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+    CHECK_MSG(!diags.has_errors(), "边界合成集发射失败");
+    if (diags.has_errors()) continue;
+    check_aligned(bytes);
+    Diagnostics vdiags;
+    CHECK(verify_dex_bytes(bytes, vdiags));
+  }
+}
+
 static void test_dex_backend_driver() {
   {
     // 需要载体类的工程：产出非空 DexFile，计数与发射器一致。
@@ -341,6 +408,7 @@ int main() {
   test_emit_both_carriers();
   test_five_return_forms_exact_opcodes();
   test_carrier_debug_info_present();
+  test_section_alignment();
   test_emit_errors();
   test_debug_info_encoder();
   test_dex_backend_driver();

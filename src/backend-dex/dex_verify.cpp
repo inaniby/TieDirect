@@ -172,6 +172,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   }
   uint32_t map_off = rd32(b, 52);
   if (map_off == 0 || map_off + 4 > b.size()) return fail(9, "map_off 非法");
+  if (map_off % 4 != 0) return fail(98, "map_off 未 4 字节对齐");
   uint32_t data_off = rd32(b, 108);
   uint32_t data_size = rd32(b, 104);
   if (data_off == 0 || data_off + data_size != b.size()) {
@@ -212,6 +213,34 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   }
   if (!table_sane(class_defs_size, class_defs_off, 32)) {
     return fail(16, "class_defs 表越界");
+  }
+  // D-INT-32→D-INT-34：ART 要求 4 字节对齐的段以 AOSP 约束 G14 为准，
+  // 只有 string/type/proto/field/method/class_def 六张 id 表、type_list、
+  // code_item、annotations_directory_item 九类；string_data、class_data、
+  // debug_info 不在内——W0 最小 DEX 的 class_data 在 290（%4=2）、
+  // string_data 单项在 203/283（%4=3），真机照样 PASS。校验器不得比
+  // ART 更严，否则会把 ART 接受的合法 DEX 判死刑（D-INT-34 回归）。
+  // 此处先断言 header 里的各 id 表偏移（空表偏移为 0 时跳过）。
+  auto table_aligned = [&](uint32_t size, uint32_t off) {
+    return size == 0 || off % 4 == 0;
+  };
+  if (!table_aligned(string_ids_size, string_ids_off)) {
+    return fail(99, "string_ids 偏移未 4 字节对齐");
+  }
+  if (!table_aligned(type_ids_size, type_ids_off)) {
+    return fail(100, "type_ids 偏移未 4 字节对齐");
+  }
+  if (!table_aligned(proto_ids_size, proto_ids_off)) {
+    return fail(101, "proto_ids 偏移未 4 字节对齐");
+  }
+  if (!table_aligned(field_ids_size, field_ids_off)) {
+    return fail(102, "field_ids 偏移未 4 字节对齐");
+  }
+  if (!table_aligned(method_ids_size, method_ids_off)) {
+    return fail(103, "method_ids 偏移未 4 字节对齐");
+  }
+  if (!table_aligned(class_defs_size, class_defs_off)) {
+    return fail(104, "class_defs 偏移未 4 字节对齐");
   }
   if (string_ids_size > 65535 || type_ids_size > 65535 ||
       proto_ids_size > 65535 || field_ids_size > 65535 ||
@@ -311,6 +340,9 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     std::string ret = type_desc(ret_idx);
     if (ret.empty()) return fail(30, "proto 返回类型描述符为空");
     std::vector<uint16_t> params;
+    if (params_off != 0 && params_off % 4 != 0) {
+      return fail(106, "proto 参数 type_list 偏移未 4 字节对齐");
+    }
     if (!read_type_list(params_off, params)) {
       return fail(31, "proto 参数 type_list 非法");
     }
@@ -427,6 +459,9 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       return fail(47, "source_file_idx 越界");
     }
     std::vector<uint16_t> ifaces;
+    if (interfaces_off != 0 && interfaces_off % 4 != 0) {
+      return fail(107, "接口 type_list 偏移未 4 字节对齐");
+    }
     if (!read_type_list(interfaces_off, ifaces)) {
       return fail(48, "接口 type_list 非法");
     }
@@ -672,6 +707,16 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         return fail(89, "map_list 类型重复");
       }
       if (off < prev_off) return fail(90, "map_list 未按偏移排序");
+      // G14 九类才须 4 字节对齐：string/type/proto/field/method/
+      // class_def（0x0001–0x0006）、type_list（0x1001）、code（0x2001）、
+      // annotations_directory（0x2007）。string_data（0x2002）、
+      // class_data（0x2000）、debug_info（0x2006）不在内（W0 实测）。
+      bool needs_align =
+          (type >= 0x0001 && type <= 0x0006) || type == 0x1001 ||
+          type == 0x2001 || type == 0x2007;
+      if (needs_align && off % 4 != 0) {
+        return fail(110, "map_list 条目偏移未 4 字节对齐");
+      }
       if (off >= b.size()) return fail(91, "map_list 条目偏移越界");
       if (type == 0x1000) {
         has_map_list = true;

@@ -215,6 +215,60 @@ static void test_debug_info_corrupted() {
   CHECK_MSG(verify_fails(bad), "debug_info line_start 为 0 须被抓住");
 }
 
+static void test_misaligned_sections() {
+  // D-INT-34 负向/正向对照：只改 map_list 里某一条的偏移 +1（其余字节
+  // 不动、重算 checksum/signature；map 条目偏移不参与别处解析）。
+  // G14 九类（id 表六类、TYPE_LIST、CODE、ANNOTATIONS_DIRECTORY）须
+  // 4 字节对齐，未对齐须被抓住；string_data、class_data、debug_info
+  // 不在 G14 内，未对齐须放过（W0 最小 DEX 的 class_data 在 290、
+  // string_data 单项在 203/283，真机照样 PASS）。
+  std::vector<uint8_t> bytes = good_carrier_dex();
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  uint32_t count = dextest::rd32(bytes, map_off);
+  auto find_entry = [&](uint16_t want) -> size_t {
+    for (uint32_t i = 0; i < count; ++i) {
+      size_t e = map_off + 4 + i * 12;
+      if (dextest::rd16(bytes, e) == want) return e;
+    }
+    return 0;
+  };
+  auto bumped = [&](size_t entry) {
+    std::vector<uint8_t> bad = bytes;
+    uint32_t off = dextest::rd32(bad, entry + 8);
+    dextest::wr32(bad, entry + 8, off + 1);
+    refix(bad);
+    return bad;
+  };
+  size_t type_list_entry = find_entry(0x1001);
+  size_t code_entry = find_entry(0x2001);
+  size_t string_id_entry = find_entry(0x0001);
+  size_t class_data_entry = find_entry(0x2000);
+  size_t string_data_entry = find_entry(0x2002);
+  CHECK(type_list_entry != 0 && code_entry != 0 && string_id_entry != 0);
+  CHECK(class_data_entry != 0 && string_data_entry != 0);
+  if (type_list_entry == 0 || code_entry == 0 || string_id_entry == 0 ||
+      class_data_entry == 0 || string_data_entry == 0) {
+    return;
+  }
+  // 负向：G14 三类各一例，演示 DEX 的错法（TYPE_LIST 落 1053）。
+  CHECK_MSG(verify_fails(bumped(type_list_entry)),
+            "TYPE_LIST 偏移未对齐须被抓住");
+  CHECK_MSG(verify_fails(bumped(code_entry)), "CODE 偏移未对齐须被抓住");
+  CHECK_MSG(verify_fails(bumped(string_id_entry)),
+            "STRING_ID 偏移未对齐须被抓住");
+  // 正向：非 G14 两类，未对齐须放过。
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bumped(class_data_entry), diags),
+              "CLASS_DATA 未对齐须放过（W0 实测）");
+  }
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bumped(string_data_entry), diags),
+              "STRING_DATA 未对齐须放过（W0 实测）");
+  }
+}
+
 static void test_map_list_count_decremented() {
   std::vector<uint8_t> bytes = good_carrier_dex();
   uint32_t map_off = dextest::rd32(bytes, 52);
@@ -234,6 +288,7 @@ int main() {
   test_return_opcode_trap();
   test_string_order_swapped();
   test_debug_info_corrupted();
+  test_misaligned_sections();
   test_map_list_count_decremented();
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",

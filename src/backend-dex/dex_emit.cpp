@@ -188,6 +188,7 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
   }
   uint32_t map_off = read_u32(bytes, 52);
   if (map_off == 0 || map_off >= bytes.size()) return bad(7, "map_off 非法");
+  if (map_off % 4 != 0) return bad(46, "map_off 未 4 字节对齐（D-INT-32）");
   // checksum 与 signature 与内容一致。
   uint32_t stored_checksum = read_u32(bytes, 8);
   if (stored_checksum != adler32(bytes.data() + 12, bytes.size() - 12)) {
@@ -392,6 +393,9 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
       uint32_t off = read_u32(bytes, e + 8);
       if (!seen_types.insert(type).second) return bad(42, "map_list 类型重复");
       if (off < prev_off) return bad(43, "map_list 未按偏移排序");
+      if (off % 4 != 0) {
+        return bad(47, "map_list 条目偏移未 4 字节对齐（D-INT-32）");
+      }
       if (off >= bytes.size() || (size > 0 && off + 1 > bytes.size())) {
         return bad(44, "map_list 条目偏移非法");
       }
@@ -633,18 +637,22 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     off += static_cast<uint32_t>(tables.fields.size() * 8);
     off += static_cast<uint32_t>(tables.methods.size() * 8);
     off += static_cast<uint32_t>(sorted.classes.size() * 32);
-    // data：string_data。
+    // data：string_data（D-INT-32：变长项，逐项 4 字节对齐；前置
+    // 项结尾可能落在奇数偏移，未对齐会连累后段）。
     for (size_t i = 0; i < string_data_items.size(); ++i) {
+      off = align4(off);
       string_data_offs[i] = off;
       off += static_cast<uint32_t>(string_data_items[i].size());
     }
-    // data：type_list。
+    // data：type_list（D-INT-32：演示 DEX 曾落 1053，%4=1，ART 拒包）。
     for (size_t i = 0; i < type_lists.size(); ++i) {
+      off = align4(off);
       type_list_offs[i] = off;
       off += 4 + static_cast<uint32_t>(type_lists[i].size() * 2);
     }
-    // data：class_data。
+    // data：class_data（D-INT-32：演示 DEX 曾落 1113，%4=1）。
     for (size_t i = 0; i < class_datas.size(); ++i) {
+      off = align4(off);
       class_data_offs[i] = off;
       off += static_cast<uint32_t>(class_datas[i].size());
     }
@@ -663,12 +671,13 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
         }
       }
     }
-    // data：debug_info。
+    // data：debug_info（D-INT-32：变长项，逐项 4 字节对齐）。
     {
       size_t flat = 0;
       for (const CarrierClass& cls : sorted.classes) {
         for (const CarrierMethod& m : cls.methods) {
           if (!m.code.empty() && !debug_infos[flat].empty()) {
+            off = align4(off);
             debug_info_offs[flat] = off;
             off += static_cast<uint32_t>(debug_infos[flat].size());
           } else {

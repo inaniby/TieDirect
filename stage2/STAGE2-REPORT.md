@@ -855,6 +855,72 @@
 - 未决（W10）：真机 V1–V7（W12）待用户在真机上执行（见下“待用户真机
   做的事”）；W11 套件补齐（新增 ≥50、全量 ≥556）另行做。
 
+## D-INT-34（真机 V2 失败：DEX 段未 4 字节对齐，ART 拒包，已修）
+
+- 编号说明：任务书称 D-INT-32，但报告里 D-INT-32（证书解析器）与
+  D-INT-33（JniExportName）已被 W8 占用，顺延为 D-INT-34。
+- 现象（用户 2026-12-02 13:00 logcat）：演示 APK 启动闪退，
+  `ClassNotFoundException: Didn't find class
+  "com.example.permissiondemo.TieDirectActivity"`；Suppressed 行：
+  `Failure to verify dex file '.../base.apk': Offset(1053) should be
+  aligned by 4 for maplist item of type 4097.`
+- 根因（逐字节核对 1,512 字节旧 DEX）：4097 = 0x1001 是
+  TYPE_TYPE_LIST，不是 map_list——map_list 本身在偏移 1352，是对齐
+  的。出问题的是 map_list 里登记的两个段：**TYPE_TYPE_LIST off=1053
+  （%4=1）、TYPE_CLASS_DATA off=1113（%4=1）**；其余段都对齐
+  （string_ids 112、type_ids 228、proto_ids 280、field_ids 376、
+  method_ids 392、class_defs 496、string_data 560、code 1164、
+  debug_info 1320、map_list 1352）。发射器写 type_list 与 class_data
+  前没做 4 字节对齐填充——前置的 string_data 是变长项，结尾可能落在
+  奇数偏移；W0 最小 DEX 没有这种变长段结尾，所以恰好过了。
+- 修复（发射器 `src/backend-dex/dex_emit.cpp`）：所有段写入前一律按
+  4 字节对齐，不足补零——布局循环里给 string_data、type_list、
+  class_data、debug_info 每项写前补 `align4`（code_item 与 map_list
+  原已有）；自验加两项（46：map_off 对齐；47：map_list 每条偏移对
+  齐）。超对齐无害，只多 44 字节填充。
+- 校验器（`src/backend-dex/dex_verify.cpp`，与发射器零共用）：逐项
+  断言偏移对齐，新增校验项 98（map_off）、99–104（六张 id 表）、
+  106/107（proto 参数与接口 type_list）、110（map_list 条目）。
+- 口径收窄（本轮插曲，教训）：第一版校验器断言了全部段偏移
+  （105 string_data、108 class_data、109 debug_info），全量跑出
+  cli 3 失败——夹具用的 W0 最小 DEX 的 string_data 单项本就未对齐
+  （203/283，%4=3）。按 AOSP 约束 G14 收口：须 4 字节对齐的只有九
+  类（六张 id 表、type_list、code_item、annotations_directory_item）；
+  string_data、class_data、debug_info 不在内——W0 的 class_data 在
+  290（%4=2）真机照样 PASS 就是实证。**校验器不得比 ART 更严**，
+  否则会把 ART 接受的合法 DEX 判死刑。105/108/109 三项已删，110
+  项只对 G14 九类生效。
+- 回归测试：
+  - `tests/dex/test_dex_emit.cpp` 新增 `test_section_alignment`：
+    演示同规模双载体 DEX 逐段断言偏移 %4==0；类名长度 1..8 轮换的
+    边界合成集（带参方法强制出 type_list、行号强制出 debug_info），
+    string_data 段尾余数全覆盖。
+  - `tests/dex/test_dex_verify.cpp` 新增 `test_misaligned_sections`：
+    只改 map 条目偏移 +1 并重算 checksum/signature——G14 三类
+    （TYPE_LIST、CODE、STRING_ID）负向须被抓住，非 G14 两类
+    （CLASS_DATA、STRING_DATA）正向须放过。
+  - 有效性验证：临时撤掉发射器修复重跑，旧错法下新测试全红
+    （map 条目、debug_off、string_data 偏移未对齐，连既有
+    `verify_dex_bytes` 断言也红），撤回后全绿。
+- 新演示 APK：`stage2/permission-demo.apk`，**45,860 字节**，SHA-256
+  `c6f905e2bf541e5f724a95e0f3ec3c644113c6ea09b79fd4bb62ee164f2b092f`
+  （旧包 45,816 字节 `9db71b0c…` 作废）；两次独立构建逐字节一致
+  （构建约 1.9 秒）；新 classes.dex 1,556 字节，13 个段全部 %4==0
+  （TYPE_LIST 1088、CLASS_DATA 1152、map_list 1396）。
+- 三重验证（主机侧，最终二进制重验，全过）：
+  1. `tiecc verify-apk --verbose`：**PASS**，9 项全 ok。
+  2. Google `apksigner verify --verbose --min-sdk-version 26`：
+     **Verifies**，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）。
+  3. `aapt2 dump xmltree` / `dump badging`：package、minSdk=26、
+     targetSdk=35、CAMERA、hasCode=true、主 Activity、exported=true、
+     configChanges=4000、launchMode=1、screenOrientation=-1，全部正确。
+- 全量复验：**TOTAL: 1796 passed, 0 failed, 0 skipped**（基线 1535
+  + dex 新增 261；native 566、binding 83、cli 73、dex 479、hir 10、
+  ir 35、lexer 7、manifest 109、packaging 136、parser 8、permission 4、
+  runtime 255、sema 30、e2e 1）。问候 APK 42,529 字节 `24caadd4…`
+  不变。构建 0 警告。
+- 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
@@ -891,3 +957,6 @@
   新增套件 9 例：permission 4/4、cli 73/73；全量复验 1535/1535）。
   下一步 W11（套件补齐：新增 ≥50、全量 ≥556）与 W12（真机 V1–V7，须
   用户在真机上执行，见上节“待用户真机做的事”）。
+- D-INT-34 已修并提交（见上节；新演示 APK 45,860 字节
+  `c6f905e2…`，旧包 `9db71b0c…` 作废；全量复验 1796/1796）。真机
+  V1–V7 待用户用新包重验（W12）。
