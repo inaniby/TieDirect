@@ -234,6 +234,10 @@ struct HirFunction {
   // 生命周期覆写方法（第 3 段 W3）：体降自 JavaLifecycleMethod，DEX
   // 侧直接发射到 TieDirectActivity，不进合成方法。
   bool is_lifecycle_override = false;
+  // JS 接口方法（第 3 段 W5）：方法带 @JavascriptInterface 标注；
+  // DEX 侧为其所在类生成载体形态（方法上发 RuntimeVisibleAnnotations），
+  // 方法体本身仍为原生结绳方法（不进 is_dex）。
+  bool is_js_interface = false;
   SourceRange range;
 };
 

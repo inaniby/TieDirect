@@ -479,15 +479,16 @@ TD_JNI_SLOT_DECL(4)
 TD_JNI_SLOT_DECL(5)
 TD_JNI_SLOT_DECL(6)
 TD_JNI_SLOT_DECL(7)
+TD_JNI_SLOT_DECL(8)
 
 static void** kTdJniClassSlots[TD_JNI_CACHE_COUNT] = {
     &__td_jni_class_0, &__td_jni_class_1, &__td_jni_class_2,
     &__td_jni_class_3, &__td_jni_class_4, &__td_jni_class_5,
-    &__td_jni_class_6, &__td_jni_class_7};
+    &__td_jni_class_6, &__td_jni_class_7, &__td_jni_class_8};
 static void** kTdJniMethodSlots[TD_JNI_CACHE_COUNT] = {
     &__td_jni_method_0, &__td_jni_method_1, &__td_jni_method_2,
     &__td_jni_method_3, &__td_jni_method_4, &__td_jni_method_5,
-    &__td_jni_method_6, &__td_jni_method_7};
+    &__td_jni_method_6, &__td_jni_method_7, &__td_jni_method_8};
 
 // Fixed framework call table, indexed by TdJniCacheSlot (td_jni_cache.h).
 // All entries are instance methods except IntentFilter.<init> (a
@@ -512,6 +513,9 @@ static const TdJniCacheItem kTdJniCacheItems[TD_JNI_CACHE_COUNT] = {
     {"android/content/Intent", "getData", "()Landroid/net/Uri;"},
     {"android/net/Uri", "toString", "()Ljava/lang/String;"},
     {"android/content/IntentFilter", "<init>", "(Ljava/lang/String;)V"},
+    // 第 3 段 W5：MotionEvent.getAction（悬浮窗触摸；填充失败即
+    // td_panic，与其余固定槽同口径，S2-N33）。
+    {"android/view/MotionEvent", "getAction", "()I"},
 };
 
 // One JNIEnv* table lookup. A JNIEnv* value is NOT the table: in
@@ -582,14 +586,6 @@ static void* td_jni_get_field_id(void* env, void* clazz, const char* name,
   Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_FIELD_ID, Fn);
   return f == NULL ? NULL : f(env, clazz, name, sig);
 }
-
-// One entry of a RegisterNatives table (D-INT-45). Same layout as
-// JNINativeMethod in jni.h: name, signature, function pointer.
-typedef struct {
-  const char* name;
-  const char* signature;
-  void* fn_ptr;
-} TdJNINativeMethod;
 
 static int32_t td_jni_register_natives(void* env, void* clazz,
                                        const TdJNINativeMethod* methods,
@@ -1130,8 +1126,11 @@ static void td_on_input_queue_destroyed_android(ANativeActivity* activity,
 }
 #endif
 
-// Forward: resolves the receiver class, defined next to
-// td_register_receiver (D-INT-42).
+// Forward: resolves a carrier class by suffix swap from the Activity
+// runtime class name, defined next to td_register_receiver (D-INT-42).
+static void* td_carrier_class_by_suffix(void* env, void* activity_class,
+                                        const char* suffix,
+                                        int quiet_missing);
 static void* td_carrier_receiver_class(void* env, void* activity_class,
                                        int quiet_missing);
 // Forward: the running Activity's jobject, defined with the JNI
@@ -1139,12 +1138,30 @@ static void* td_carrier_receiver_class(void* env, void* activity_class,
 static void* td_activity_jobject(void);
 
 // Register the carrier classes' native methods with the VM (D-INT-45).
-// The three entries below are the complete set of native methods in the
-// emitted DEX, read from carrier_templates.cpp + the DEX method table
-// and cross-checked against the .so's exported Java_* symbols:
+// The fourteen entries below are the complete set of native methods in
+// the emitted DEX, read from carrier_templates.cpp + the DEX method
+// table and cross-checked against the .so's exported Java_* symbols:
 //   TieDirectActivity.nativeOnPermissionResult(JI[Ljava/lang/String;[I)V
 //   TieDirectActivity.nativeOnActivityResult(JIILandroid/content/Intent;)V
 //   TieDirectReceiver.nativeOnBroadcast(JLjava/lang/String;)V
+//   TieDirectWebViewClient.nativeOnPageFinished(JLandroid/webkit/WebView;
+//     Ljava/lang/String;)V
+//   TieDirectWebViewClient.nativeOnReceivedError(JLandroid/webkit/WebView;
+//     ILjava/lang/String;Ljava/lang/String;)V
+//   TieDirectWebViewClient.nativeShouldOverrideUrlLoading(JLandroid/webkit/
+//     WebView;Ljava/lang/String;)Z
+//   TieDirectWebChromeClient.nativeOnProgressChanged(JLandroid/webkit/
+//     WebView;I)V
+//   TieDirectWebChromeClient.nativeOnJsAlert(JLandroid/webkit/WebView;
+//     Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z
+//   TieDirectWebChromeClient.nativeOnJsConfirm(JLandroid/webkit/WebView;
+//     Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z
+//   TieDirectTtsInitListener.nativeOnTtsInit(JI)V
+//   TieDirectTtsProgressListener.nativeOnTtsStart(JLjava/lang/String;)V
+//   TieDirectTtsProgressListener.nativeOnTtsDone(JLjava/lang/String;)V
+//   TieDirectTtsProgressListener.nativeOnTtsError(JLjava/lang/String;)V
+//   TieDirectOverlayListener.nativeOnOverlayTouch(JLandroid/view/View;
+//     Landroid/view/MotionEvent;)Z
 // Each method is registered only when its class actually declares it
 // (GetMethodID probe, miss = info-level skip), so a plain
 // NativeActivity app -- no DEX carrier at all -- registers nothing.
@@ -1156,6 +1173,40 @@ static void* td_activity_jobject(void);
 // dialog was answered, although llvm-nm shows the Java_* symbols in
 // the .so). JNI_OnLoad cannot do this: it has no activity instance and
 // the app classes are invisible to its FindClass.
+// Register one template carrier class's natives (stage-3 W5): resolve
+// the class by suffix swap (D-INT-42 generalized), probe each native
+// with GetStaticMethodID (D-INT-45/46: miss = info-level skip after
+// describing the exception), register the declared ones one by one.
+// A missing class is the expected state for an app that does not use
+// that carrier, so it logs an info-level skip, not a warn.
+static void td_register_template_natives(void* env, void* activity_class,
+                                         const char* suffix,
+                                         const TdJNINativeMethod* methods,
+                                         size_t count) {
+  void* cls = td_carrier_class_by_suffix(env, activity_class, suffix, 1);
+  if (cls == NULL) {
+    td_log(0, "register natives: no %s class, skipped", suffix + 1);
+    return;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const TdJNINativeMethod* m = &methods[i];
+    void* mid = td_jni_get_static_method_id(env, cls, m->name, m->signature);
+    if (mid == NULL) {
+      td_jni_describe_exception(env);
+      td_set_last_jni_error(0);
+      td_log(0, "register natives: %s not declared, skipped", m->name);
+      continue;
+    }
+    if (td_jni_register_natives(env, cls, m, 1) == 0) {
+      td_log(0, "registered native %s %s", m->name, m->signature);
+    } else {
+      td_jni_describe_exception(env);
+      td_log(1, "register natives failed: %s", m->name);
+    }
+  }
+  td_jni_delete_local_ref(env, cls);
+}
+
 void td_register_carrier_natives(void) {
   if (g_td_carrier_natives_registered) return;
   void* env = td_jni_env();
@@ -1244,6 +1295,71 @@ void td_register_carrier_natives(void) {
     }
     td_jni_delete_local_ref(env, recv_class);
   }
+  // Stage-3 W5: the five template carrier classes (design §4.2).
+  // Signatures are exactly as emitted in carrier_templates.cpp; the
+  // tables stay in sync with the template table there (the runtime
+  // test cross-checks every template method against this registration).
+  static const TdJNINativeMethod kWebViewClientNatives[] = {
+      {"nativeOnPageFinished",
+       "(JLandroid/webkit/WebView;Ljava/lang/String;)V",
+       (void*)td_on_page_finished},
+      {"nativeOnReceivedError",
+       "(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V",
+       (void*)td_on_received_error},
+      {"nativeShouldOverrideUrlLoading",
+       "(JLandroid/webkit/WebView;Ljava/lang/String;)Z",
+       (void*)td_on_should_override_url_loading},
+  };
+  static const TdJNINativeMethod kWebChromeClientNatives[] = {
+      {"nativeOnProgressChanged", "(JLandroid/webkit/WebView;I)V",
+       (void*)td_on_progress_changed},
+      {"nativeOnJsAlert",
+       "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+       "Landroid/webkit/JsResult;)Z",
+       (void*)td_on_js_alert},
+      {"nativeOnJsConfirm",
+       "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+       "Landroid/webkit/JsResult;)Z",
+       (void*)td_on_js_confirm},
+  };
+  static const TdJNINativeMethod kTtsInitNatives[] = {
+      {"nativeOnTtsInit", "(JI)V", (void*)td_on_tts_init},
+  };
+  static const TdJNINativeMethod kTtsProgressNatives[] = {
+      {"nativeOnTtsStart", "(JLjava/lang/String;)V",
+       (void*)td_on_tts_start},
+      {"nativeOnTtsDone", "(JLjava/lang/String;)V", (void*)td_on_tts_done},
+      {"nativeOnTtsError", "(JLjava/lang/String;)V",
+       (void*)td_on_tts_error},
+  };
+  static const TdJNINativeMethod kOverlayNatives[] = {
+      {"nativeOnOverlayTouch",
+       "(JLandroid/view/View;Landroid/view/MotionEvent;)Z",
+       (void*)td_on_overlay_touch},
+  };
+  td_register_template_natives(env, activity_class,
+                               ".TieDirectWebViewClient",
+                               kWebViewClientNatives,
+                               sizeof(kWebViewClientNatives) /
+                                   sizeof(kWebViewClientNatives[0]));
+  td_register_template_natives(env, activity_class,
+                               ".TieDirectWebChromeClient",
+                               kWebChromeClientNatives,
+                               sizeof(kWebChromeClientNatives) /
+                                   sizeof(kWebChromeClientNatives[0]));
+  td_register_template_natives(env, activity_class,
+                               ".TieDirectTtsInitListener", kTtsInitNatives,
+                               sizeof(kTtsInitNatives) /
+                                   sizeof(kTtsInitNatives[0]));
+  td_register_template_natives(env, activity_class,
+                               ".TieDirectTtsProgressListener",
+                               kTtsProgressNatives,
+                               sizeof(kTtsProgressNatives) /
+                                   sizeof(kTtsProgressNatives[0]));
+  td_register_template_natives(env, activity_class,
+                               ".TieDirectOverlayListener", kOverlayNatives,
+                               sizeof(kOverlayNatives) /
+                                   sizeof(kOverlayNatives[0]));
   td_jni_delete_local_ref(env, activity_class);
   g_td_carrier_natives_registered = 1;
 }
@@ -1657,6 +1773,139 @@ void td_on_broadcast(void* env, void* clazz, int64_t handle, void* action) {
   td_event_fire(fire_handle, event_no, pack);
 }
 
+// Stage-3 W5 forwarders (design §4.2/§4.3; see td_runtime.h). W5
+// bodies only log: the event dispatch is W6's (there is no event
+// registry for these callbacks yet). Boolean forwarders return 0
+// (false): the safe default -- do not consume the touch, do not
+// override the URL, do not dismiss the JS dialog. JS-interface
+// forwarders run on the WebView JS thread, not the main thread, so
+// their bodies must never touch UI directly (design §4.3).
+void td_on_page_finished(void* env, void* clazz, int64_t handle,
+                         void* webview, void* url) {
+  (void)clazz;
+  (void)handle;
+  (void)webview;
+  (void)url;
+  if (env == NULL) return;
+  td_log(0, "webview page finished (W6: event dispatch pending)");
+}
+
+void td_on_received_error(void* env, void* clazz, int64_t handle,
+                          void* webview, int32_t error_code, void* description,
+                          void* failing_url) {
+  (void)clazz;
+  (void)handle;
+  (void)webview;
+  (void)description;
+  (void)failing_url;
+  if (env == NULL) return;
+  td_log(0, "webview received error %d (W6: event dispatch pending)",
+         (int)error_code);
+}
+
+unsigned char td_on_should_override_url_loading(void* env, void* clazz,
+                                                int64_t handle, void* webview,
+                                                void* url) {
+  (void)clazz;
+  (void)handle;
+  (void)webview;
+  (void)url;
+  if (env == NULL) return 0;
+  td_log(0, "webview should override url loading: false "
+            "(W6: event dispatch pending)");
+  return 0;
+}
+
+void td_on_progress_changed(void* env, void* clazz, int64_t handle,
+                            void* webview, int32_t progress) {
+  (void)clazz;
+  (void)handle;
+  (void)webview;
+  if (env == NULL) return;
+  td_log(0, "webview progress %d (W6: event dispatch pending)",
+         (int)progress);
+}
+
+unsigned char td_on_js_alert(void* env, void* clazz, int64_t handle,
+                             void* webview, void* url, void* message,
+                             void* result) {
+  (void)clazz;
+  (void)handle;
+  (void)webview;
+  (void)url;
+  (void)message;
+  (void)result;
+  if (env == NULL) return 0;
+  // Do not pop a dialog here (design §4.2: only forward the event,
+  // never pop a dialog for the user); W6 fires the event and returns
+  // the handler's answer.
+  td_log(0, "webview js alert: false (W6: event dispatch pending)");
+  return 0;
+}
+
+unsigned char td_on_js_confirm(void* env, void* clazz, int64_t handle,
+                               void* webview, void* url, void* message,
+                               void* result) {
+  (void)clazz;
+  (void)handle;
+  (void)webview;
+  (void)url;
+  (void)message;
+  (void)result;
+  if (env == NULL) return 0;
+  td_log(0, "webview js confirm: false (W6: event dispatch pending)");
+  return 0;
+}
+
+void td_on_tts_init(void* env, void* clazz, int64_t handle, int32_t status) {
+  (void)clazz;
+  (void)handle;
+  if (env == NULL) return;
+  td_log(0, "tts init status %d (W6: event dispatch pending)",
+         (int)status);
+}
+
+void td_on_tts_start(void* env, void* clazz, int64_t handle,
+                     void* utterance_id) {
+  (void)clazz;
+  (void)handle;
+  (void)utterance_id;
+  if (env == NULL) return;
+  td_log(0, "tts start (W6: event dispatch pending)");
+}
+
+void td_on_tts_done(void* env, void* clazz, int64_t handle,
+                    void* utterance_id) {
+  (void)clazz;
+  (void)handle;
+  (void)utterance_id;
+  if (env == NULL) return;
+  td_log(0, "tts done (W6: event dispatch pending)");
+}
+
+void td_on_tts_error(void* env, void* clazz, int64_t handle,
+                     void* utterance_id) {
+  (void)clazz;
+  (void)handle;
+  (void)utterance_id;
+  if (env == NULL) return;
+  td_log(0, "tts error (W6: event dispatch pending)");
+}
+
+unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
+                                  void* view, void* event) {
+  (void)clazz;
+  (void)handle;
+  (void)view;
+  (void)event;
+  if (env == NULL) return 0;
+  // Do not consume the touch (W6 reads the action via the
+  // MotionEvent.getAction cache slot and fires the event, returning
+  // the handler's answer).
+  td_log(0, "overlay touch: false (W6: event dispatch pending)");
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Permission / broadcast builtins (stage-2 §3, W5/W6). The compiler
 // resolves the 活动 methods to these; see td_runtime.h.
@@ -1828,17 +2077,18 @@ int32_t td_should_show_rationale(const TdString* permission) {
 // yields java/lang/Class (the class of the Class object), and
 // GetObjectClass of the loader yields its ClassLoader subclass, so both
 // lookups below are correct without any FindClass call -- and
-// td_input_init's FindClass count stays at the 8 cache slots. Returns
+// td_input_init's FindClass count stays at the 9 cache slots. Returns
 // NULL (with a log line) when the activity is not a carrier or the
-// receiver class is absent; the returned class is a local ref owned by
-// the caller. quiet_missing: when non-zero, a missing receiver class is
+// carrier class is absent; the returned class is a local ref owned by
+// the caller. quiet_missing: when non-zero, a missing carrier class is
 // treated as an expected probe miss (D-INT-45: a carrier-less app has
-// no receiver class): the ClassNotFoundException is cleared quietly,
+// no carrier class): the ClassNotFoundException is cleared quietly,
 // with no warn and no sticky error flag, and the caller logs an
 // info-level skip. When zero (td_register_receiver), the miss is loud,
 // as before -- there the user explicitly asked for a receiver.
-static void* td_carrier_receiver_class(void* env, void* activity_class,
-                                       int quiet_missing) {
+static void* td_carrier_class_by_suffix(void* env, void* activity_class,
+                                        const char* suffix,
+                                        int quiet_missing) {
   void* class_class = td_jni_get_object_class(env, activity_class);
   if (td_jni_failed(env, class_class, "GetObjectClass (java/lang/Class)"))
     return NULL;
@@ -1852,79 +2102,89 @@ static void* td_carrier_receiver_class(void* env, void* activity_class,
   char* name = td_jni_copy_string(env, name_jstr, &name_len);
   td_jni_delete_local_ref(env, name_jstr);
   if (name == NULL) {
-    td_log(1, "register receiver: activity class name unreadable");
+    td_log(1, "carrier class: activity class name unreadable");
     return NULL;
   }
-  // "com.example.demo.TieDirectActivity" (dots) -> the receiver
-  // binary name "com.example.demo.TieDirectReceiver" (dots:
-  // ClassLoader.loadClass takes the binary name, not the slash form).
-  // Both suffixes are 18 chars, so the length does not change.
+  // "com.example.demo.TieDirectActivity" (dots) -> the carrier binary
+  // name "com.example.demo<Suffix>" (dots: ClassLoader.loadClass
+  // takes the binary name, not the slash form). The suffixes differ in
+  // length (18..28 chars), so the new name is rebuilt, not patched in
+  // place (stage-3 W5 generalization of the receiver-only swap).
   const char* kActivitySuffix = ".TieDirectActivity";
-  const char* kReceiverSuffix = ".TieDirectReceiver";
   size_t nlen = strlen(name);
-  size_t slen = strlen(kActivitySuffix);
-  if (nlen <= slen || strcmp(name + nlen - slen, kActivitySuffix) != 0) {
-    td_log(1, "broadcast receiver: activity is not a TieDirect carrier (%s)",
-           name);
+  size_t alen = strlen(kActivitySuffix);
+  size_t slen = strlen(suffix);
+  if (nlen <= alen || strcmp(name + nlen - alen, kActivitySuffix) != 0) {
+    td_log(1, "carrier class %s: activity is not a TieDirect carrier (%s)",
+           suffix, name);
     free(name);
     return NULL;
   }
-  char* recv_name = (char*)td_alloc((int64_t)nlen + 1);
-  if (recv_name == NULL) td_panic_alloc(0, 0);
-  memcpy(recv_name, name, nlen + 1);
-  memcpy(recv_name + nlen - slen, kReceiverSuffix, slen + 1);
+  size_t new_len = nlen - alen + slen;
+  char* carrier_name = (char*)td_alloc((int64_t)new_len + 1);
+  if (carrier_name == NULL) td_panic_alloc(0, 0);
+  memcpy(carrier_name, name, nlen - alen);
+  memcpy(carrier_name + nlen - alen, suffix, slen + 1);
   free(name);
   void* get_loader = td_jni_get_method_id(env, class_class,
                                           "getClassLoader",
                                           "()Ljava/lang/ClassLoader;");
   if (td_jni_failed(env, get_loader, "GetMethodID Class.getClassLoader")) {
-    free(recv_name);
+    free(carrier_name);
     return NULL;
   }
   void* loader = td_jni_call_object_method(env, activity_class, get_loader);
   if (td_jni_failed(env, loader, "Class.getClassLoader call")) {
-    free(recv_name);
+    free(carrier_name);
     return NULL;
   }
   void* loader_class = td_jni_get_object_class(env, loader);
   if (td_jni_failed(env, loader_class,
                     "GetObjectClass (java/lang/ClassLoader)")) {
-    free(recv_name);
+    free(carrier_name);
     return NULL;
   }
   void* load_class = td_jni_get_method_id(env, loader_class, "loadClass",
                                           "(Ljava/lang/String;)Ljava/lang/Class;");
   if (td_jni_failed(env, load_class, "GetMethodID ClassLoader.loadClass")) {
-    free(recv_name);
+    free(carrier_name);
     return NULL;
   }
-  void* recv_name_jstr = td_jni_new_string_utf(env, recv_name);
-  if (td_jni_failed(env, recv_name_jstr, "NewStringUTF (receiver name)")) {
-    free(recv_name);
+  void* carrier_name_jstr = td_jni_new_string_utf(env, carrier_name);
+  if (td_jni_failed(env, carrier_name_jstr,
+                    "NewStringUTF (carrier class name)")) {
+    free(carrier_name);
     return NULL;
   }
-  void* recv_class =
-      td_jni_call_object_method1(env, loader, load_class, recv_name_jstr);
-  td_jni_delete_local_ref(env, recv_name_jstr);
-  if (recv_class == NULL) {
+  void* carrier_class =
+      td_jni_call_object_method1(env, loader, load_class, carrier_name_jstr);
+  td_jni_delete_local_ref(env, carrier_name_jstr);
+  if (carrier_class == NULL) {
     if (quiet_missing) {
       // Absence is the expected state here; clear quietly (a loadClass
       // failure for any other reason is swallowed the same way -- the
-      // receiver is a generated carrier class with no static
+      // carrier is a generated carrier class with no static
       // initializer, so in practice absence is the only cause).
       td_jni_clear_exception(env);
     } else {
       td_jni_failed(env, NULL, "ClassLoader.loadClass");
     }
-    free(recv_name);
+    free(carrier_name);
     return NULL;
   }
   if (td_jni_check_exception(env)) {
-    free(recv_name);
+    free(carrier_name);
     return NULL;
   }
-  free(recv_name);
-  return recv_class;
+  free(carrier_name);
+  return carrier_class;
+}
+
+// The receiver is one suffix of the generic helper above (D-INT-42).
+static void* td_carrier_receiver_class(void* env, void* activity_class,
+                                       int quiet_missing) {
+  return td_carrier_class_by_suffix(env, activity_class,
+                                    ".TieDirectReceiver", quiet_missing);
 }
 
 // Load an app (DEX) class by dotted binary name via the Activity class
@@ -1970,6 +2230,103 @@ void* td_jni_load_app_class(const char* dotted_name) {
   }
   if (td_jni_check_exception(env)) return NULL;
   return cls;
+}
+
+// Register the native methods of one JS interface class (stage-3 W5,
+// design §4.3; see td_runtime.h). The class is loaded by dotted name
+// via the Activity class loader; each method is probed with
+// GetStaticMethodID first (D-INT-46: miss = info-level skip after
+// describing the exception) and only the declared ones are
+// registered. Returns the number registered, or -1 when the class
+// itself cannot be loaded.
+int32_t td_register_natives_for_class(const char* dotted_name,
+                                      const TdJNINativeMethod* methods,
+                                      int32_t count) {
+  if (dotted_name == NULL || methods == NULL || count <= 0) return -1;
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "register natives for class: no JNIEnv");
+    return -1;
+  }
+  void* cls = td_jni_load_app_class(dotted_name);
+  if (cls == NULL) {
+    td_log(1, "register natives for class: cannot load %s", dotted_name);
+    return -1;
+  }
+  int32_t registered = 0;
+  for (int32_t i = 0; i < count; ++i) {
+    const TdJNINativeMethod* m = &methods[i];
+    void* mid = td_jni_get_static_method_id(env, cls, m->name, m->signature);
+    if (mid == NULL) {
+      td_jni_describe_exception(env);
+      td_set_last_jni_error(0);
+      td_log(0, "register natives: %s not declared, skipped", m->name);
+      continue;
+    }
+    if (td_jni_register_natives(env, cls, m, 1) == 0) {
+      td_log(0, "registered native %s %s", m->name, m->signature);
+      ++registered;
+    } else {
+      td_jni_describe_exception(env);
+      td_log(1, "register natives failed: %s", m->name);
+    }
+  }
+  td_jni_delete_local_ref(env, cls);
+  return registered;
+}
+
+// JS interface instances (stage-3 W5, design §4.3): the WebView holds
+// only a weak reference to the object passed to addJavascriptInterface,
+// so the runtime keeps a global ref per JS interface instance (same
+// .bss global-ref shape as the stage-2 receiver hold, §3.5). Capped
+// at 16 instances; a 17th hold logs a warn and returns 0. Release-all
+// runs on the onDestroy hook (same hook as the receiver unregister,
+// C-8). The table is file scope so td_test_reset_jni can forget it
+// (fresh-process semantics, same as the JNI cache).
+#define TD_JS_INTERFACE_MAX 16
+static void* g_td_js_interfaces[TD_JS_INTERFACE_MAX];
+static int32_t g_td_js_interface_count = 0;
+
+int32_t td_js_interface_hold(void* instance) {
+  if (instance == NULL) return 0;
+  if (g_td_js_interface_count >= TD_JS_INTERFACE_MAX) {
+    td_log(1, "js interface hold table full (%d)", TD_JS_INTERFACE_MAX);
+    return 0;
+  }
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "js interface hold: no JNIEnv");
+    return 0;
+  }
+  void* global = td_jni_new_global_ref(env, instance);
+  if (global == NULL) {
+    td_jni_describe_exception(env);
+    td_log(1, "js interface hold: NewGlobalRef failed");
+    return 0;
+  }
+  g_td_js_interfaces[g_td_js_interface_count++] = global;
+  return 1;
+}
+
+void td_js_interface_release_all(void) {
+  void* env = td_jni_env();
+  if (env == NULL) {
+    // No JVM (host runs): the table still clears so a later init in
+    // the same process does not see stale entries.
+    g_td_js_interface_count = 0;
+    return;
+  }
+  for (int32_t i = 0; i < g_td_js_interface_count; ++i) {
+    if (g_td_js_interfaces[i] != NULL) {
+      td_jni_delete_global_ref(env, g_td_js_interfaces[i]);
+      g_td_js_interfaces[i] = NULL;
+    }
+  }
+  g_td_js_interface_count = 0;
+}
+
+int32_t td_js_interface_hold_count(void) {
+  return g_td_js_interface_count;
 }
 
 // android.content.Context receiver flags (API 34+; D-INT-46).
@@ -2179,9 +2536,12 @@ static void td_unregister_receiver(void) {
 // path) and on any other destroy; the only teardown stage 2 needs
 // here is the receiver unregister -- the input pump detaches its
 // looper through onInputQueueDestroyed, which runs before this.
+// Stage-3 W5: also release every held JS interface global ref (same
+// hook as the receiver unregister, C-8).
 static void td_on_destroy(void* activity) {
   (void)activity;
   td_unregister_receiver();
+  td_js_interface_release_all();
 }
 
 #ifdef __ANDROID__
@@ -2207,6 +2567,11 @@ void td_test_reset_jni(void) {
   g_td_env_attached = 0;
   g_td_jni_cache_ready = 0;
   g_td_carrier_natives_registered = 0;
+  // 第 3 段 W5：JS 持有表同属“全新进程”语义——测试里只清表（不删
+  // 全局引用；fake 环境的引用无真机资源，删与不删不影响断言）。
+  for (int32_t i = 0; i < g_td_js_interface_count; ++i)
+    g_td_js_interfaces[i] = NULL;
+  g_td_js_interface_count = 0;
   for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
     *kTdJniClassSlots[n] = NULL;
     *kTdJniMethodSlots[n] = NULL;

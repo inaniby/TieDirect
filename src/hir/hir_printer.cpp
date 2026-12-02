@@ -496,6 +496,7 @@ std::string print_hir(const HirModule& module) {
       sig += type_str(fn->signature.return_type);
       if (fn->is_event_handler) sig += " [事件处理]";
       if (fn->is_lifecycle_override) sig += " [生命周期覆写]";
+      if (fn->is_js_interface) sig += " [JS 接口]";
       if (fn->is_static) sig += " [静态]";
       sig += " ; " + at(fn->range);
       p.line(sig);

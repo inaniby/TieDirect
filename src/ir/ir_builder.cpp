@@ -527,6 +527,7 @@ void IrBuilder::lower_function(const HirFunction& fn, IrFunction* out) {
   irfn.is_event_handler = fn.is_event_handler;
   irfn.is_init = fn.is_init;
   irfn.is_lifecycle_override = fn.is_lifecycle_override;
+  irfn.is_js_interface = fn.is_js_interface;  // 第 3 段 W5
   // Slots: parameters first. HIR convention: for instance methods
   // (signature.has_this) param_names[0] is `本对象` and the signature's
   // params list excludes it, so the i-th real parameter is

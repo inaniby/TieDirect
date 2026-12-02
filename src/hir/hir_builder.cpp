@@ -563,6 +563,7 @@ std::unique_ptr<HirFunction> HirBuilder::lower_callable(
   fn->class_name = ctx.cls != nullptr ? ctx.cls->qualified_name : "";
   fn->range = sym->range;
   fn->is_static = sym->is_static;
+  fn->is_js_interface = sym->is_js_interface;  // 第 3 段 W5
   fn->signature = sym->signature;
   fn->signature.name = sym->name;
   fn->signature.qualified_name = fn->qualified_name;

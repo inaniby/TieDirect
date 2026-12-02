@@ -298,6 +298,10 @@ struct IrFunction {
   // carrier Activity subclass (TieDirectActivity), not into a
   // synthetic method.
   bool is_lifecycle_override = false;
+  // JS interface method (stage-3 W5): carries a @JavascriptInterface
+  // annotation; the DEX backend generates a carrier morph for its
+  // class, while the method body itself stays a native method.
+  bool is_js_interface = false;
 };
 
 // Synthetic inner class (stage-3 W3): the lowering product of an

@@ -409,6 +409,12 @@ void Sema::enter_method(Symbol* owner, MethodDecl& m, SymbolKind kind,
       table_.add_member(owner, m.name, kind, m.range, diags_, file_path);
   if (sym == nullptr) return;
   dispatch_annotations(m.annotations, sym, m.range, file_path, false);
+  // 第 3 段 W5：@JavascriptInterface 只在方法上有效（类/字段上的
+  // 该标注不作 JS 接口标记——dispatch_annotations 已接受该名字，
+  // 此处只对方法符号置位；无标注的方法不暴露给 JS，见设计 §4.3）。
+  for (const Annotation* ann : m.annotations)
+    if (ann != nullptr && ann->name == "JavascriptInterface")
+      sym->is_js_interface = true;
   // Signature skeleton (parameter names / type names / return type name).
   NameContext ctx;
   ctx.unit = file.unit;
@@ -608,7 +614,8 @@ bool Sema::is_known_annotation(const std::string& name) const {
       "虚拟方法", "虚拟事件", "属性读", "属性写", "运算符重载",
       "隐式操作", "异步方法", "编译条件", "组件配置", "布局属性",
       "指代类", "导入Java", "外部依赖库", "外部动态库", "附加权限",
-      "附加清单", "废弃使用", "禁止继承", "属性需求"};
+      "附加清单", "废弃使用", "禁止继承", "属性需求",
+      "JavascriptInterface"};  // 第 3 段 W5：JS 接口方法标注
   for (const char* k : kKnown)
     if (name == k) return true;
   return false;

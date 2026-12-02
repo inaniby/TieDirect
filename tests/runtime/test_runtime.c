@@ -65,6 +65,8 @@ void* __td_jni_class_6 = NULL;
 void* __td_jni_method_6 = NULL;
 void* __td_jni_class_7 = NULL;
 void* __td_jni_method_7 = NULL;
+void* __td_jni_class_8 = NULL;  // 第 3 段 W5：MotionEvent.getAction
+void* __td_jni_method_8 = NULL;
 
 // ---------------------------------------------------------------------------
 // Fake JNI. The runtime indexes the JNIEnv* table directly
@@ -122,6 +124,14 @@ static char g_fake_new_obj;
 static char g_fake_perm_array;
 static void* g_fake_loader_obj;
 static char g_fake_receiver_class_obj;
+// 第 3 段 W5：模板载体类与 JS 接口类的 fake 类对象（loadClass 按
+// 后缀返回其中一个，注册断言借此区分各载体类）。
+static char g_fake_webview_client_class_obj;
+static char g_fake_webchrome_client_class_obj;
+static char g_fake_tts_init_class_obj;
+static char g_fake_tts_progress_class_obj;
+static char g_fake_overlay_class_obj;
+static char g_fake_js_class_obj;
 
 #define FAKE_CLASS_OBJ ((void*)&g_fake_class_obj)
 #define FAKE_PERM_JSTR ((void*)&g_fake_perm_jstr)
@@ -137,6 +147,12 @@ static char g_fake_receiver_class_obj;
 #define FAKE_FIELD_ID ((void*)(uintptr_t)0x4001)
 #define FAKE_LOADER ((void*)&g_fake_loader_obj)
 #define FAKE_RECEIVER_CLASS ((void*)&g_fake_receiver_class_obj)
+#define FAKE_WEBVIEW_CLIENT_CLASS ((void*)&g_fake_webview_client_class_obj)
+#define FAKE_WEBCHROME_CLIENT_CLASS ((void*)&g_fake_webchrome_client_class_obj)
+#define FAKE_TTS_INIT_CLASS ((void*)&g_fake_tts_init_class_obj)
+#define FAKE_TTS_PROGRESS_CLASS ((void*)&g_fake_tts_progress_class_obj)
+#define FAKE_OVERLAY_CLASS ((void*)&g_fake_overlay_class_obj)
+#define FAKE_JS_CLASS ((void*)&g_fake_js_class_obj)
 
 static const char* g_find_class_names[16];
 static char g_find_class_name_bufs[16][128];
@@ -169,6 +185,11 @@ static void* g_getclassloader_mid;
 static void* g_loadclass_mid;
 static int g_loadclass_count;
 static char g_loadclass_name[128];
+// 第 3 段 W5：loadClass 名称历史（setup_fake_jni 时清零；单次
+// g_loadclass_name 只留最后一次调用，注册断言须核对 6 个载体类
+// 逐个都被加载过，故另记历史）。
+static char g_loadclass_history[16][128];
+static int g_loadclass_history_count;
 // D-INT-45: loadClass failure control. When set, the fake loader
 // returns NULL with a pending exception, modelling a DEX with no
 // receiver class (a carrier-less app).
@@ -182,7 +203,7 @@ typedef struct {
   const char* signature;
   void* fn_ptr;
 } FakeJNINativeMethod;  // same layout as JNINativeMethod / TdJNINativeMethod
-#define MAX_REG_NATIVES 16
+#define MAX_REG_NATIVES 32  // 第 3 段 W5：14 载体 + JS 接口方法须同表共存
 static void* g_reg_native_clazz[MAX_REG_NATIVES];
 static char g_reg_native_names[MAX_REG_NATIVES][64];
 static char g_reg_native_sigs[MAX_REG_NATIVES][128];
@@ -194,7 +215,7 @@ static int32_t g_register_natives_ret;  // 0 = success (JNI_OK)
 // declare the method (a plain NativeActivity app has no DEX carrier).
 // D-INT-46: the same list gates fake_get_static_method_id -- a
 // carrier-less app declares none of the three static natives either.
-static const char* g_get_method_id_null_names[8];
+static const char* g_get_method_id_null_names[16];
 static int g_get_method_id_null_count;
 // D-INT-46: ART's static/instance split, modelled. The carrier native
 // methods are static (DEX access_flags 0x109); GetMethodID resolves
@@ -213,6 +234,34 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
     {FAKE_ACTIVITY_CLASS, "nativeOnActivityResult",
      "(JIILandroid/content/Intent;)V"},
     {FAKE_RECEIVER_CLASS, "nativeOnBroadcast", "(JLjava/lang/String;)V"},
+    // 第 3 段 W5：模板 5 类的 11 个 native 方法（设计 §4.2，签名与
+    // carrier_templates.cpp 的 kTemplateClasses 逐行一致）。
+    {FAKE_WEBVIEW_CLIENT_CLASS, "nativeOnPageFinished",
+     "(JLandroid/webkit/WebView;Ljava/lang/String;)V"},
+    {FAKE_WEBVIEW_CLIENT_CLASS, "nativeOnReceivedError",
+     "(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V"},
+    {FAKE_WEBVIEW_CLIENT_CLASS, "nativeShouldOverrideUrlLoading",
+     "(JLandroid/webkit/WebView;Ljava/lang/String;)Z"},
+    {FAKE_WEBCHROME_CLIENT_CLASS, "nativeOnProgressChanged",
+     "(JLandroid/webkit/WebView;I)V"},
+    {FAKE_WEBCHROME_CLIENT_CLASS, "nativeOnJsAlert",
+     "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+     "Landroid/webkit/JsResult;)Z"},
+    {FAKE_WEBCHROME_CLIENT_CLASS, "nativeOnJsConfirm",
+     "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+     "Landroid/webkit/JsResult;)Z"},
+    {FAKE_TTS_INIT_CLASS, "nativeOnTtsInit", "(JI)V"},
+    {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsStart",
+     "(JLjava/lang/String;)V"},
+    {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsDone", "(JLjava/lang/String;)V"},
+    {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsError",
+     "(JLjava/lang/String;)V"},
+    {FAKE_OVERLAY_CLASS, "nativeOnOverlayTouch",
+     "(JLandroid/view/View;Landroid/view/MotionEvent;)Z"},
+    // 第 3 段 W5：JS 接口类测试用的两个 nativeJs_* 方法（设计 §4.3）。
+    {FAKE_JS_CLASS, "nativeJs_greet",
+     "(JLjava/lang/String;)Ljava/lang/String;"},
+    {FAKE_JS_CLASS, "nativeJs_add", "(JII)I"},
 };
 static const char* g_get_static_method_names[16];
 static const char* g_get_static_method_sigs[16];
@@ -643,6 +692,27 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
     if (n >= sizeof(g_loadclass_name)) n = sizeof(g_loadclass_name) - 1;
     memcpy(g_loadclass_name, g_new_string_utf_arg, n);
     g_loadclass_name[n] = '\0';
+    if (g_loadclass_history_count < 16) {
+      memcpy(g_loadclass_history[g_loadclass_history_count],
+             g_loadclass_name, n + 1);
+      ++g_loadclass_history_count;
+    }
+    // 第 3 段 W5：按载体后缀返回不同的 fake 类对象（注册断言借此
+    // 区分各载体类；未知名沿用旧行为，返回接收器类）。
+    const char* lname = g_new_string_utf_arg;
+    if (lname != NULL) {
+      if (strstr(lname, ".TieDirectWebViewClient") != NULL)
+        return FAKE_WEBVIEW_CLIENT_CLASS;
+      if (strstr(lname, ".TieDirectWebChromeClient") != NULL)
+        return FAKE_WEBCHROME_CLIENT_CLASS;
+      if (strstr(lname, ".TieDirectTtsInitListener") != NULL)
+        return FAKE_TTS_INIT_CLASS;
+      if (strstr(lname, ".TieDirectTtsProgressListener") != NULL)
+        return FAKE_TTS_PROGRESS_CLASS;
+      if (strstr(lname, ".TieDirectOverlayListener") != NULL)
+        return FAKE_OVERLAY_CLASS;
+      if (strstr(lname, ".JsBridge") != NULL) return FAKE_JS_CLASS;
+    }
     return FAKE_RECEIVER_CLASS;
   }
   // D-INT-46: registerReceiver overloads. The 3-arg call (API 34+)
@@ -887,6 +957,9 @@ static void setup_fake_jni(void) {
   g_reg_recv_3arg_used = 0;
   g_reg_recv_flags = 0;
   g_call_object_arg2 = 0;
+  // 第 3 段 W5：loadClass 名称历史按测试清零（与静态探查记录同例）。
+  g_loadclass_history_count = 0;
+  memset(g_loadclass_history, 0, sizeof(g_loadclass_history));
 }
 
 // FindClass return value recorded for `name` (NULL when never looked
@@ -897,6 +970,13 @@ static void* find_class_ret(const char* name) {
         strcmp(g_find_class_names[i], name) == 0)
       return g_find_class_rets[i];
   return NULL;
+}
+
+// 第 3 段 W5：loadClass 是否加载过该点分名（查本次测试的历史）。
+static int loadclass_saw(const char* name) {
+  for (int i = 0; i < g_loadclass_history_count; ++i)
+    if (strcmp(g_loadclass_history[i], name) == 0) return 1;
+  return 0;
 }
 
 // How many times FindClass was asked for `name` at all (D-INT-42:
@@ -1183,25 +1263,26 @@ static void test_jni_cache(void) {
   CHECK(g_get_env_count == 1);
   CHECK(g_attach_count == 0);  // GetEnv succeeded; no attach needed
 
-  static const char* kClasses[8] = {
+  static const char* kClasses[9] = {
       "android/app/Activity", "android/content/Context",
       "android/app/Activity", "android/content/Context",
       "android/content/Intent", "android/content/Intent",
-      "android/net/Uri", "android/content/IntentFilter"};
-  static const char* kMethods[8] = {
+      "android/net/Uri", "android/content/IntentFilter",
+      "android/view/MotionEvent"};
+  static const char* kMethods[9] = {
       "requestPermissions", "checkSelfPermission",
       "shouldShowRequestPermissionRationale", "registerReceiver",
-      "getAction", "getData", "toString", "<init>"};
-  static const char* kSigs[8] = {
+      "getAction", "getData", "toString", "<init>", "getAction"};
+  static const char* kSigs[9] = {
       "([Ljava/lang/String;I)V", "(Ljava/lang/String;)I",
       "(Ljava/lang/String;)Z",
       "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)"
       "Landroid/content/Intent;",
       "()Ljava/lang/String;", "()Landroid/net/Uri;",
-      "()Ljava/lang/String;", "(Ljava/lang/String;)V"};
-  CHECK(g_find_class_count == 8);
-  CHECK(g_get_method_count == 8);
-  for (int i = 0; i < 8; ++i) {
+      "()Ljava/lang/String;", "(Ljava/lang/String;)V", "()I"};
+  CHECK(g_find_class_count == 9);
+  CHECK(g_get_method_count == 9);
+  for (int i = 0; i < 9; ++i) {
     CHECK(g_find_class_names[i] != NULL &&
           strcmp(g_find_class_names[i], kClasses[i]) == 0);
     CHECK(g_get_method_names[i] != NULL &&
@@ -1212,8 +1293,12 @@ static void test_jni_cache(void) {
     CHECK(td_jni_cached_method(i) == (void*)(uintptr_t)(0x3000 + i));
   }
   CHECK(td_jni_cached_class(-1) == NULL);
-  CHECK(td_jni_cached_class(8) == NULL);
-  CHECK(td_jni_cached_method(8) == NULL);
+  // 第 3 段 W5：槽 8（MotionEvent.getAction）已是合法槽，越界自 9 起。
+  CHECK(td_jni_cached_class(8) != NULL);
+  CHECK(td_jni_cached_method(8) != NULL);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_MOTION_EVENT_GET_ACTION) != NULL);
+  CHECK(td_jni_cached_class(9) == NULL);
+  CHECK(td_jni_cached_method(9) == NULL);
   CHECK(td_last_jni_error() == 0);
 }
 
@@ -1658,13 +1743,14 @@ static void test_input_init_vm(void) {
   g_fake_activity.vm = &g_vm_obj;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_find_class_count == find_before + 8);
-  // D-INT-45: 8 cache fills + 3 receiver-class resolutions
-  // (getName/getClassLoader/loadClass). D-INT-46: the 3 native-method
-  // probes moved from GetMethodID to GetStaticMethodID (the carrier
-  // natives are static), so they no longer count here.
-  CHECK(g_get_method_count == method_before + 11);
-  CHECK(g_get_static_method_count == static_before + 3);
+  CHECK(g_find_class_count == find_before + 9);
+  // D-INT-45: 9 cache fills (第 3 段 W5 加 MotionEvent.getAction 槽)
+  // + 3 receiver-class resolutions + 5 x 3 template-class resolutions
+  // (getName/getClassLoader/loadClass each). D-INT-46: the 14
+  // native-method probes moved from GetMethodID to GetStaticMethodID
+  // (the carrier natives are static), so they no longer count here.
+  CHECK(g_get_method_count == method_before + 27);
+  CHECK(g_get_static_method_count == static_before + 14);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -1808,13 +1894,14 @@ static void test_jni_env_deref(void) {
   int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_find_class_count == find_before + 8);
-  // D-INT-45: 8 cache fills + 3 receiver-class resolutions
-  // (getName/getClassLoader/loadClass). D-INT-46: the 3 native-method
-  // probes moved from GetMethodID to GetStaticMethodID (the carrier
-  // natives are static), so they no longer count here.
-  CHECK(g_get_method_count == method_before + 11);
-  CHECK(g_get_static_method_count == static_before + 3);
+  CHECK(g_find_class_count == find_before + 9);
+  // D-INT-45: 9 cache fills (第 3 段 W5 加 MotionEvent.getAction 槽)
+  // + 3 receiver-class resolutions + 5 x 3 template-class resolutions
+  // (getName/getClassLoader/loadClass each). D-INT-46: the 14
+  // native-method probes moved from GetMethodID to GetStaticMethodID
+  // (the carrier natives are static), so they no longer count here.
+  CHECK(g_get_method_count == method_before + 27);
+  CHECK(g_get_static_method_count == static_before + 14);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -1989,17 +2076,17 @@ static void test_register_carrier_natives(void) {
   CHECK(fake_art_resolve(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
                          "(JLjava/lang/String;)V") == NULL);
 
-  // (2) The device sequence: td_input_init registers all three, with
-  // the exact DEX names/signatures and the C function pointers, and
-  // nothing else (no FindClass beyond the 8 cache slots: the
+  // (2) The device sequence: td_input_init registers all fourteen,
+  // with the exact DEX names/signatures and the C function pointers,
+  // and nothing else (no FindClass beyond the 9 cache slots: the
   // registration path uses GetObjectClass only).
   int reg_before = g_register_natives_count;
   int find_before = g_find_class_count;
   int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_register_natives_count == reg_before + 3);
-  CHECK(g_find_class_count == find_before + 8);
+  CHECK(g_register_natives_count == reg_before + 14);
+  CHECK(g_find_class_count == find_before + 9);
   // Activity natives, in table order.
   CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_ACTIVITY_CLASS);
   CHECK(strcmp(g_reg_native_names[reg_before + 0],
@@ -2021,11 +2108,67 @@ static void test_register_carrier_natives(void) {
   CHECK(strcmp(g_reg_native_sigs[reg_before + 2],
                "(JLjava/lang/String;)V") == 0);
   CHECK(g_reg_native_fns[reg_before + 2] == (void*)td_on_broadcast);
-  CHECK(g_loadclass_count >= 1);
+  // Stage-3 W5: the five template carrier classes, in registration
+  // order (WebViewClient, WebChromeClient, TTS init, TTS progress,
+  // overlay). This table is the sync check of design §4.4: it must
+  // match carrier_templates.cpp's kTemplateClasses row for row --
+  // name, signature and C forwarder -- or the check below fails.
+  static const struct {
+    void* clazz;
+    const char* name;
+    const char* sig;
+    void* fn;
+  } kTemplateNatives[] = {
+      {FAKE_WEBVIEW_CLIENT_CLASS, "nativeOnPageFinished",
+       "(JLandroid/webkit/WebView;Ljava/lang/String;)V",
+       (void*)td_on_page_finished},
+      {FAKE_WEBVIEW_CLIENT_CLASS, "nativeOnReceivedError",
+       "(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V",
+       (void*)td_on_received_error},
+      {FAKE_WEBVIEW_CLIENT_CLASS, "nativeShouldOverrideUrlLoading",
+       "(JLandroid/webkit/WebView;Ljava/lang/String;)Z",
+       (void*)td_on_should_override_url_loading},
+      {FAKE_WEBCHROME_CLIENT_CLASS, "nativeOnProgressChanged",
+       "(JLandroid/webkit/WebView;I)V", (void*)td_on_progress_changed},
+      {FAKE_WEBCHROME_CLIENT_CLASS, "nativeOnJsAlert",
+       "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+       "Landroid/webkit/JsResult;)Z",
+       (void*)td_on_js_alert},
+      {FAKE_WEBCHROME_CLIENT_CLASS, "nativeOnJsConfirm",
+       "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+       "Landroid/webkit/JsResult;)Z",
+       (void*)td_on_js_confirm},
+      {FAKE_TTS_INIT_CLASS, "nativeOnTtsInit", "(JI)V",
+       (void*)td_on_tts_init},
+      {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsStart",
+       "(JLjava/lang/String;)V", (void*)td_on_tts_start},
+      {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsDone",
+       "(JLjava/lang/String;)V", (void*)td_on_tts_done},
+      {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsError",
+       "(JLjava/lang/String;)V", (void*)td_on_tts_error},
+      {FAKE_OVERLAY_CLASS, "nativeOnOverlayTouch",
+       "(JLandroid/view/View;Landroid/view/MotionEvent;)Z",
+       (void*)td_on_overlay_touch},
+  };
+  for (size_t i = 0;
+       i < sizeof(kTemplateNatives) / sizeof(kTemplateNatives[0]); ++i) {
+    int k = reg_before + 3 + (int)i;
+    CHECK(g_reg_native_clazz[k] == kTemplateNatives[i].clazz);
+    CHECK(strcmp(g_reg_native_names[k], kTemplateNatives[i].name) == 0);
+    CHECK(strcmp(g_reg_native_sigs[k], kTemplateNatives[i].sig) == 0);
+    CHECK(g_reg_native_fns[k] == kTemplateNatives[i].fn);
+  }
+  CHECK(g_loadclass_count >= 6);
+  CHECK(loadclass_saw("com.example.demo.TieDirectReceiver"));
+  CHECK(loadclass_saw("com.example.demo.TieDirectWebViewClient"));
+  CHECK(loadclass_saw("com.example.demo.TieDirectWebChromeClient"));
+  CHECK(loadclass_saw("com.example.demo.TieDirectTtsInitListener"));
+  CHECK(loadclass_saw("com.example.demo.TieDirectTtsProgressListener"));
+  CHECK(loadclass_saw("com.example.demo.TieDirectOverlayListener"));
   CHECK(strcmp(g_loadclass_name,
-               "com.example.demo.TieDirectReceiver") == 0);
+               "com.example.demo.TieDirectOverlayListener") == 0);
 
-  // (3) After registration, ART resolves all three to the C functions.
+  // (3) After registration, ART resolves all fourteen to the C functions.
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                          "(JI[Ljava/lang/String;[I)V") ==
         (void*)td_on_permission_result);
@@ -2034,6 +2177,13 @@ static void test_register_carrier_natives(void) {
         (void*)td_on_activity_result);
   CHECK(fake_art_resolve(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
                          "(JLjava/lang/String;)V") == (void*)td_on_broadcast);
+  for (size_t i = 0;
+       i < sizeof(kTemplateNatives) / sizeof(kTemplateNatives[0]); ++i) {
+    CHECK(fake_art_resolve(kTemplateNatives[i].clazz,
+                           kTemplateNatives[i].name,
+                           kTemplateNatives[i].sig) ==
+          kTemplateNatives[i].fn);
+  }
 
   // (4) Dispatch through the resolved pointer reaches the C
   // implementation: a granted permission result fires the handler
@@ -2102,7 +2252,7 @@ static void test_register_carrier_natives(void) {
 
   // (5) A second init is idempotent: no further registrations.
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_before + 3);
+  CHECK(g_register_natives_count == reg_before + 14);
 
   // (6) Registration failure is loud: RegisterNatives returns -1, the
   // warn line is logged (asserted in main), and the failed pass binds
@@ -2118,14 +2268,20 @@ static void test_register_carrier_natives(void) {
   g_register_natives_ret = 0;
 
   // (7) Greeting-like app: the carrier declares none of the native
-  // methods, so all three are skipped and nothing is registered; the
-  // probe misses are expected, not JNI errors.
+  // methods, so all fourteen are skipped and nothing is registered;
+  // the probe misses are expected, not JNI errors.
   td_test_reset_jni();
   td_set_last_jni_error(0);
-  g_get_method_id_null_names[0] = "nativeOnPermissionResult";
-  g_get_method_id_null_names[1] = "nativeOnActivityResult";
-  g_get_method_id_null_names[2] = "nativeOnBroadcast";
-  g_get_method_id_null_count = 3;
+  static const char* kAllNatives[] = {
+      "nativeOnPermissionResult", "nativeOnActivityResult",
+      "nativeOnBroadcast", "nativeOnPageFinished", "nativeOnReceivedError",
+      "nativeShouldOverrideUrlLoading", "nativeOnProgressChanged",
+      "nativeOnJsAlert", "nativeOnJsConfirm", "nativeOnTtsInit",
+      "nativeOnTtsStart", "nativeOnTtsDone", "nativeOnTtsError",
+      "nativeOnOverlayTouch"};
+  for (size_t i = 0; i < sizeof(kAllNatives) / sizeof(kAllNatives[0]); ++i)
+    g_get_method_id_null_names[i] = kAllNatives[i];
+  g_get_method_id_null_count = 14;
   int reg_skip_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
   CHECK(g_register_natives_count == reg_skip_before);
@@ -2178,7 +2334,7 @@ static void test_register_carrier_natives(void) {
                                   "(JLjava/lang/String;)V") != NULL);
   // (9d) The (2) pass's probes went through GetStaticMethodID, on
   // the right classes, with the exact DEX names/signatures.
-  CHECK(g_get_static_method_count >= static_before + 3);
+  CHECK(g_get_static_method_count >= static_before + 14);
   CHECK(g_get_static_method_clazzes[static_before + 0] ==
         FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 0] != NULL &&
@@ -2206,6 +2362,142 @@ static void test_register_carrier_natives(void) {
         strcmp(g_get_static_method_sigs[static_before + 2],
                "(JLjava/lang/String;)V") == 0);
   CHECK(g_get_static_method_rets[static_before + 2] != NULL);
+}
+
+// 第 3 段 W5：模板 5 类的 11 个转发桩。W5 的桩体只记日志（事件
+// 分发是 W6 的事）；布尔桩返回安全默认 0（假），NULL env 是 no-op。
+static void test_template_forwarders(void) {
+  void* env = g_fake_jni_env_obj;
+  setup_fake_jni();
+  td_on_page_finished(env, NULL, 0, NULL, NULL);
+  td_on_received_error(env, NULL, 0, NULL, 404, NULL, NULL);
+  CHECK(td_on_should_override_url_loading(env, NULL, 0, NULL, NULL) == 0);
+  td_on_progress_changed(env, NULL, 0, NULL, 50);
+  CHECK(td_on_js_alert(env, NULL, 0, NULL, NULL, NULL, NULL) == 0);
+  CHECK(td_on_js_confirm(env, NULL, 0, NULL, NULL, NULL, NULL) == 0);
+  td_on_tts_init(env, NULL, 0, 0);
+  td_on_tts_start(env, NULL, 0, NULL);
+  td_on_tts_done(env, NULL, 0, NULL);
+  td_on_tts_error(env, NULL, 0, NULL);
+  CHECK(td_on_overlay_touch(env, NULL, 0, NULL, NULL) == 0);
+  td_on_page_finished(NULL, NULL, 0, NULL, NULL);
+  td_on_received_error(NULL, NULL, 0, NULL, 404, NULL, NULL);
+  CHECK(td_on_should_override_url_loading(NULL, NULL, 0, NULL, NULL) == 0);
+  td_on_progress_changed(NULL, NULL, 0, NULL, 50);
+  CHECK(td_on_js_alert(NULL, NULL, 0, NULL, NULL, NULL, NULL) == 0);
+  CHECK(td_on_js_confirm(NULL, NULL, 0, NULL, NULL, NULL, NULL) == 0);
+  td_on_tts_init(NULL, NULL, 0, 0);
+  td_on_tts_start(NULL, NULL, 0, NULL);
+  td_on_tts_done(NULL, NULL, 0, NULL);
+  td_on_tts_error(NULL, NULL, 0, NULL);
+  CHECK(td_on_overlay_touch(NULL, NULL, 0, NULL, NULL) == 0);
+}
+
+// 第 3 段 W5：JS 接口类的逐类注册（设计 §4.3）。JS 方法名/签名随
+// 应用而定，进不了 td_register_carrier_natives 的静态表，故走此
+// 通用助手：按点分名加载类，逐个探查后注册已声明的方法。
+static void js_greet_stub(void) {}
+static void js_add_stub(void) {}
+static void test_register_natives_for_class(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;  // device-loader model (D-INT-42)
+  g_loadclass_fail = 0;
+  g_register_natives_ret = 0;
+  g_register_natives_count = 0;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  static const TdJNINativeMethod kJsMethods[] = {
+      {"nativeJs_greet", "(JLjava/lang/String;)Ljava/lang/String;",
+       (void*)js_greet_stub},
+      {"nativeJs_add", "(JII)I", (void*)js_add_stub},
+  };
+  int reg_before = g_register_natives_count;
+  CHECK(td_register_natives_for_class("com.example.demo.JsBridge",
+                                      kJsMethods, 2) == 2);
+  CHECK(g_register_natives_count == reg_before + 2);
+  CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_JS_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 0], "nativeJs_greet") == 0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 0],
+               "(JLjava/lang/String;)Ljava/lang/String;") == 0);
+  CHECK(g_reg_native_fns[reg_before + 0] == (void*)js_greet_stub);
+  CHECK(g_reg_native_clazz[reg_before + 1] == FAKE_JS_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 1], "nativeJs_add") == 0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 1], "(JII)I") == 0);
+  CHECK(g_reg_native_fns[reg_before + 1] == (void*)js_add_stub);
+  CHECK(fake_art_resolve(FAKE_JS_CLASS, "nativeJs_greet",
+                         "(JLjava/lang/String;)Ljava/lang/String;") ==
+        (void*)js_greet_stub);
+  // 未声明的方法跳过，其余照常注册。
+  static const TdJNINativeMethod kJsPartial[] = {
+      {"nativeJs_greet", "(JLjava/lang/String;)Ljava/lang/String;",
+       (void*)js_greet_stub},
+      {"nativeJs_missing", "(J)V", (void*)js_add_stub},
+  };
+  int reg2 = g_register_natives_count;
+  CHECK(td_register_natives_for_class("com.example.demo.JsBridge",
+                                      kJsPartial, 2) == 1);
+  CHECK(g_register_natives_count == reg2 + 1);
+  CHECK(td_last_jni_error() == 0);  // 探查 miss 不是 JNI 错误
+  // 类加载不到：-1，无注册。
+  g_loadclass_fail = 1;
+  int reg3 = g_register_natives_count;
+  CHECK(td_register_natives_for_class("com.example.demo.JsBridge",
+                                      kJsMethods, 2) == -1);
+  CHECK(g_register_natives_count == reg3);
+  g_loadclass_fail = 0;
+  // 非法参数：-1。
+  CHECK(td_register_natives_for_class(NULL, kJsMethods, 2) == -1);
+  CHECK(td_register_natives_for_class("com.example.demo.JsBridge", NULL,
+                                      2) == -1);
+  CHECK(td_register_natives_for_class("com.example.demo.JsBridge",
+                                      kJsMethods, 0) == -1);
+  g_find_class_fail_app_classes = 0;
+}
+
+// 第 3 段 W5：JS 接口实例的全局引用持有（设计 §4.3）：hold 计数、
+// release-all、表满、上限 16；onDestroy 钩子释放（与接收器注销
+// 同一钩子，C-8）。
+static void test_js_interface_hold(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  // 无 JVM 时 hold 失败。
+  CHECK(td_js_interface_hold(FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(td_js_interface_hold_count() == 0);
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(td_js_interface_hold_count() == 0);
+  CHECK(td_js_interface_hold(FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(td_js_interface_hold(FAKE_NEW_OBJ) == 1);
+  CHECK(td_js_interface_hold_count() == 2);
+  CHECK(td_js_interface_hold(NULL) == 0);
+  CHECK(td_js_interface_hold_count() == 2);
+  td_js_interface_release_all();
+  CHECK(td_js_interface_hold_count() == 0);
+  // 表满：16 个成功，第 17 个失败。
+  for (int i = 0; i < 16; ++i)
+    CHECK(td_js_interface_hold(FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(td_js_interface_hold_count() == 16);
+  CHECK(td_js_interface_hold(FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(td_js_interface_hold_count() == 16);
+  // onDestroy 钩子释放全部持有（与接收器注销同一钩子）。
+  CHECK(g_fake_callbacks.onDestroy != NULL);
+  g_fake_callbacks.onDestroy(&g_fake_activity);
+  CHECK(td_js_interface_hold_count() == 0);
+  td_test_reset_receiver();
 }
 
 // D-INT-46: registerReceiver overloads. On API 34+ the 2-arg overload
@@ -2488,6 +2780,9 @@ int main(void) {
   test_jni_env_deref();
   test_jni_env_attach();
   test_register_carrier_natives();
+  test_template_forwarders();
+  test_register_natives_for_class();
+  test_js_interface_hold();
   test_register_receiver_api34();
   test_receiver_unregister_on_destroy();
   test_request_table();
@@ -2511,6 +2806,9 @@ int main(void) {
                "ok") != NULL);
   CHECK(strstr(logbuf,
                "jni cache slot 7 android/content/IntentFilter.<init> "
+               "ok") != NULL);
+  CHECK(strstr(logbuf,
+               "jni cache slot 8 android/view/MotionEvent.getAction "
                "ok") != NULL);
   CHECK(strstr(logbuf, "activity handle set") != NULL);
   CHECK(strstr(logbuf, "event 1 dispatched") != NULL);

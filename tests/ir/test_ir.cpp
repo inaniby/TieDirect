@@ -1229,6 +1229,34 @@ void test_verify_bad_file_id() {
   check(!verifies(m), "verify_rejects_bad_file_id");
 }
 
+// 第 3 段 W5：@JavascriptInterface 的方法在 IR 打印里带 [JS 接口]
+// 标记；未标注的方法不带（标记恰出现一次）。
+void test_js_interface_ir_marker() {
+  Builder b;
+  BindingTable bindings;
+  AstCompilationUnit* cu = b.unit("示例.桥接");
+  ClassDecl* c = b.klass("JsBridge");
+  std::vector<AstStmt*> body;
+  body.push_back(b.ret(b.lit_str("你好")));
+  MethodDecl* greet = b.method(
+      "问候", params_of(b.param("内容", b.tref("文本"))), b.tref("文本"),
+      b.block(std::move(body)));
+  greet->annotations.push_back(b.annotation("JavascriptInterface"));
+  c->members.push_back(greet);
+  c->members.push_back(b.method("内部", {}, nullptr, b.block({})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  bool ok = r.ok && r.dump.find("func 示例.桥接.JsBridge.问候(") !=
+                        std::string::npos &&
+            r.dump.find("[JS 接口]") != std::string::npos;
+  size_t count = 0, pos = 0;
+  while ((pos = r.dump.find("[JS 接口]", pos)) != std::string::npos) {
+    ++count;
+    pos += 8;
+  }
+  check(ok && count == 1, "js_interface_ir_marker", r.detail);
+}
+
 }  // namespace
 
 // --- synthetic class / super-call verifier mutations (stage-3 W3) --------
@@ -1410,6 +1438,8 @@ int main() {
   test_java_anon_onclick_ir();
   test_java_lambda_ir();
   test_java_lifecycle_ir();
+  // 第 3 段 W5：@JavascriptInterface。
+  test_js_interface_ir_marker();
   test_verify_synth_new_valid();
   test_verify_synth_new_unknown_class();
   test_verify_synth_new_wrong_arity();

@@ -20,7 +20,17 @@ namespace {
 // 文档（MIN-DEX.md §1）曾把 return-object 误写作 0x0e，W0 真机
 // VerifyError 已证实那是错的；此处三份表均以规范为准。
 constexpr uint16_t kOpReturnVoid = 0x0e;
+constexpr uint16_t kOpReturn = 0x0f;
+constexpr uint16_t kOpReturnWide = 0x10;
+constexpr uint16_t kOpReturnObject = 0x11;
+constexpr uint16_t kOpMove = 0x01;             // move (12x)
+constexpr uint16_t kOpMoveWide = 0x04;         // move-wide (12x)
+constexpr uint16_t kOpMoveObject = 0x07;       // move-object (12x)
+constexpr uint16_t kOpMoveResult = 0x0a;       // move-result (11x)
+constexpr uint16_t kOpMoveResultWide = 0x0b;   // move-result-wide (11x)
 constexpr uint16_t kOpMoveResultObject = 0x0c;
+constexpr uint16_t kOpIputWide = 0x5a;         // iput-wide (22c)
+constexpr uint16_t kOpInvokeStaticRange = 0x77;  // invoke-static/range (3rc)
 constexpr uint16_t kOpIgetWide = 0x53;       // iget-wide，格式 22c
 constexpr uint16_t kOpInvokeVirtual = 0x6e;  // 格式 35c
 constexpr uint16_t kOpInvokeSuper = 0x6f;    // 格式 35c
@@ -50,7 +60,17 @@ uint16_t invoke_unit0(uint16_t opcode, int arg_count, int reg_g) {
 uint16_t invoke_unit2(int c, int d, int e, int f) {
   return static_cast<uint16_t>(c | (d << 4) | (e << 8) | (f << 12));
 }
-// 22c 格式（iget-wide 等）：2 个码元。
+// 12x 格式（move/move-wide/move-object）：1 个码元。
+//   unit0 = opcode | (A << 8) | (B << 12)，A = 目标寄存器，B = 源寄存器。
+uint16_t move12x(uint16_t opcode, int reg_a, int reg_b) {
+  return static_cast<uint16_t>(opcode | (reg_a << 8) | (reg_b << 12));
+}
+// 3rc 格式（invoke-*/range）：3 个码元。
+//   unit0 = opcode | (A << 8)，A = 参数寄存器数；unit1 = 方法引用索引；
+//   unit2 = 首寄存器（参数须连续）。
+uint16_t invoke_range_unit0(uint16_t opcode, int arg_count) {
+  return static_cast<uint16_t>(opcode | (arg_count << 8));
+}
 //   unit0 = opcode | (A << 8) | (B << 12)，A = 目标寄存器，B = 对象寄存器。
 uint16_t field22c_unit0(uint16_t opcode, int reg_a, int reg_b) {
   return static_cast<uint16_t>(opcode | (reg_a << 8) | (reg_b << 12));
@@ -199,6 +219,229 @@ CarrierMethod make_init(int super_init_idx) {
             static_cast<uint16_t>(super_init_idx), 0x0000, kOpReturnVoid};
   return m;
 }
+
+// ---- 第 3 段 W5：固定形态转发方法体（设计 §4.2） ----
+// 寄存器布局：v0-v1 = mNativeHandle（J）；v2 = this；v3.. = 入参
+// （宽类型占 2 格）。体：[invoke-super {this, 入参}] → iget-wide v0,
+// v2 → invoke-static native {handle, 入参} → [move-result] → return。
+// native 入参寄存器数 > 5 时 35c 装不下：super 与 iget-wide 之后
+// this 已死，把入参前移一格覆盖已死的槽位（按入参顺序前移，目标恒
+// 小于源，move 之间不互相覆盖），再发 invoke-static/range {v0..}。
+// 返回形态按描述符的返回类型首字符定（V→return-void；J/D→
+// move-result-wide + return-wide；L/[→move-result-object +
+// return-object；其余→move-result + return）。move-result 复用 v2
+// （this 已死；宽返回占 v2-v3，v3 同样已死）。
+CarrierMethod build_forward_method(const DexRefTables& t,
+                                   const std::string& carrier_desc,
+                                   const std::string& super_desc,
+                                   const CarrierMethod& spec) {
+  CarrierMethod m = spec;
+  std::vector<std::string> params;
+  std::string ret;
+  if (!parse_method_descriptor(m.descriptor, params, ret)) {
+    m.code.clear();  // 描述符非法由 build_ref_tables 的 TD-D-105 兜底
+    return m;
+  }
+  auto width_of = [](const std::string& type) {
+    return (type == "J" || type == "D") ? 2 : 1;
+  };
+  int ins = 1;  // this
+  for (const std::string& p : params) ins += width_of(p);
+  int native_regs = 2;  // handle (J)
+  for (const std::string& p : params) native_regs += width_of(p);
+  m.registers_size = static_cast<uint16_t>(2 + ins);
+  m.ins_size = static_cast<uint16_t>(ins);
+  m.outs_size = static_cast<uint16_t>(
+      std::max(m.calls_super ? ins : 0, native_regs));
+  int field_idx = t.field_index(carrier_desc, "mNativeHandle", "J");
+  int native_idx = t.method_index(carrier_desc, m.forward_native_name,
+                                  m.forward_native_descriptor);
+  std::vector<uint16_t> code;
+  // [invoke-super {v2, v3, ...}]：只限 void 回调（boolean 回调的
+  // super 返回 false 即默认行为，由 native 的返回值决定，不调 super）。
+  if (m.calls_super) {
+    int super_idx = t.method_index(super_desc, m.name, m.descriptor);
+    std::vector<int> regs;
+    for (int i = 0; i < ins; ++i) regs.push_back(2 + i);
+    code.push_back(invoke_unit0(kOpInvokeSuper, ins, regs.size() > 4
+                                                       ? regs[4]
+                                                       : 0));
+    code.push_back(static_cast<uint16_t>(super_idx));
+    code.push_back(invoke_unit2(regs.size() > 0 ? regs[0] : 0,
+                                regs.size() > 1 ? regs[1] : 0,
+                                regs.size() > 2 ? regs[2] : 0,
+                                regs.size() > 3 ? regs[3] : 0));
+  }
+  // iget-wide v0, v2 (mNativeHandle)。
+  code.push_back(field22c_unit0(kOpIgetWide, 0, 2));
+  code.push_back(static_cast<uint16_t>(field_idx));
+  // native 入参寄存器表：v0,v1（handle）+ 入参（原位）。
+  std::vector<int> arg_regs;
+  arg_regs.push_back(0);
+  arg_regs.push_back(1);
+  {
+    int r = 3;
+    for (const std::string& p : params) {
+      arg_regs.push_back(r);
+      if (width_of(p) == 2) arg_regs.push_back(r + 1);
+      r += width_of(p);
+    }
+  }
+  if (native_regs <= 5) {
+    // 35c：A = 参数寄存器数，G = 第 5 个寄存器。
+    int g = arg_regs.size() > 4 ? arg_regs[4] : 0;
+    code.push_back(invoke_unit0(kOpInvokeStatic, native_regs, g));
+    code.push_back(static_cast<uint16_t>(native_idx));
+    code.push_back(invoke_unit2(arg_regs.size() > 0 ? arg_regs[0] : 0,
+                                arg_regs.size() > 1 ? arg_regs[1] : 0,
+                                arg_regs.size() > 2 ? arg_regs[2] : 0,
+                                arg_regs.size() > 3 ? arg_regs[3] : 0));
+  } else {
+    // /range：入参前移一格（目标 = 源 - 1），参数连续排进 v0..。
+    // 前移须在 iget-wide 之后（v2 已死）；按入参顺序前移。
+    int r = 3;
+    for (const std::string& p : params) {
+      int w = width_of(p);
+      uint16_t op = (p[0] == 'L' || p[0] == '[') ? kOpMoveObject
+                    : (w == 2 ? kOpMoveWide : kOpMove);
+      code.push_back(move12x(op, r - 1, r));
+      r += w;
+    }
+    code.push_back(invoke_range_unit0(kOpInvokeStaticRange, native_regs));
+    code.push_back(static_cast<uint16_t>(native_idx));
+    code.push_back(0);  // 首寄存器 v0
+  }
+  // [move-result] + return（void 除外）。
+  char ret_first = ret.empty() ? '?' : ret[0];
+  if (ret_first == 'V') {
+    code.push_back(kOpReturnVoid);
+  } else if (ret_first == 'J' || ret_first == 'D') {
+    code.push_back(reg11x(kOpMoveResultWide, 2));
+    code.push_back(reg11x(kOpReturnWide, 2));
+  } else if (ret_first == 'L' || ret_first == '[') {
+    code.push_back(reg11x(kOpMoveResultObject, 2));
+    code.push_back(reg11x(kOpReturnObject, 2));
+  } else {
+    code.push_back(reg11x(kOpMoveResult, 2));
+    code.push_back(reg11x(kOpReturn, 2));
+  }
+  m.code = code;
+  return m;
+}
+
+// JS 接口类的 <init>(J)V（第 3 段 W5，设计 §4.3）：invoke-direct
+// super.<init>()V 后把 handle 存进 mNativeHandle；实例由运行时持
+// 全局引用（见 td_runtime.c 的 td_js_interface_hold）。
+CarrierMethod make_js_init(int super_init_idx, int field_idx) {
+  CarrierMethod m;
+  m.name = "<init>";
+  m.descriptor = "(J)V";
+  m.access_flags = kAccPublic | kAccConstructor;  // 0x10001
+  m.registers_size = 3;  // v0=this，v1-v2=handle (J)
+  m.ins_size = 3;
+  m.outs_size = 1;
+  m.debug_line = 1;  // 模板自带行（设计 §2.7）
+  // invoke-direct {v0}, super.<init>()V；iput-wide v1, v0,
+  // mNativeHandle；return-void。
+  m.code = {invoke_unit0(kOpInvokeDirect, 1, 0),
+            static_cast<uint16_t>(super_init_idx), 0x0000,
+            field22c_unit0(kOpIputWide, 1, 0),
+            static_cast<uint16_t>(field_idx), kOpReturnVoid};
+  return m;
+}
+
+// 模板方法定义（第 3 段 W5，设计 §4.2）：模板表是数据（加类只加表
+// 行）。event_name 为 W6 的事件名（§7.1），debug_line 取该事件处理
+// 函数的行（无处理函数时为模板自带行 1）。
+struct TemplateMethodDef {
+  const char* name;
+  const char* descriptor;
+  const char* native_name;
+  const char* native_descriptor;
+  bool calls_super;
+  const char* event_name;  // "" = 无对应事件
+};
+struct TemplateClassDef {
+  const char* simple_name;
+  const char* super_name;
+  const char* interface_name;  // "" = 无实现接口
+  const TemplateMethodDef* methods;
+  size_t method_count;
+};
+
+const TemplateMethodDef kWebViewClientMethods[] = {
+    {"onPageFinished", "(Landroid/webkit/WebView;Ljava/lang/String;)V",
+     "nativeOnPageFinished", "(JLandroid/webkit/WebView;Ljava/lang/String;)V",
+     true, "网页加载完毕"},
+    {"onReceivedError",
+     "(Landroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V",
+     "nativeOnReceivedError",
+     "(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V",
+     true, "网页加载失败"},
+    {"shouldOverrideUrlLoading",
+     "(Landroid/webkit/WebView;Ljava/lang/String;)Z",
+     "nativeShouldOverrideUrlLoading",
+     "(JLandroid/webkit/WebView;Ljava/lang/String;)Z", false, ""},
+};
+const TemplateMethodDef kWebChromeClientMethods[] = {
+    {"onProgressChanged", "(Landroid/webkit/WebView;I)V",
+     "nativeOnProgressChanged", "(JLandroid/webkit/WebView;I)V", true,
+     "网页加载进度"},
+    {"onJsAlert",
+     "(Landroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+     "Landroid/webkit/JsResult;)Z",
+     "nativeOnJsAlert",
+     "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+     "Landroid/webkit/JsResult;)Z",
+     false, "网页脚本弹窗"},
+    {"onJsConfirm",
+     "(Landroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+     "Landroid/webkit/JsResult;)Z",
+     "nativeOnJsConfirm",
+     "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+     "Landroid/webkit/JsResult;)Z",
+     false, "网页脚本弹窗"},
+};
+const TemplateMethodDef kTtsInitListenerMethods[] = {
+    {"onInit", "(I)V", "nativeOnTtsInit", "(JI)V", false, "语音合成就绪"},
+};
+const TemplateMethodDef kTtsProgressListenerMethods[] = {
+    {"onStart", "(Ljava/lang/String;)V", "nativeOnTtsStart",
+     "(JLjava/lang/String;)V", false, "语音朗读开始"},
+    {"onDone", "(Ljava/lang/String;)V", "nativeOnTtsDone",
+     "(JLjava/lang/String;)V", false, "语音朗读完成"},
+    {"onError", "(Ljava/lang/String;)V", "nativeOnTtsError",
+     "(JLjava/lang/String;)V", false, "语音朗读失败"},
+};
+const TemplateMethodDef kOverlayListenerMethods[] = {
+    {"onTouch", "(Landroid/view/View;Landroid/view/MotionEvent;)Z",
+     "nativeOnOverlayTouch", "(JLandroid/view/View;Landroid/view/MotionEvent;)Z",
+     false, "悬浮窗触摸"},
+};
+
+const TemplateClassDef kTemplateClasses[] = {
+    {"TieDirectWebViewClient", "android/webkit/WebViewClient", "",
+     kWebViewClientMethods,
+     sizeof(kWebViewClientMethods) / sizeof(kWebViewClientMethods[0])},
+    {"TieDirectWebChromeClient", "android/webkit/WebChromeClient", "",
+     kWebChromeClientMethods,
+     sizeof(kWebChromeClientMethods) / sizeof(kWebChromeClientMethods[0])},
+    {"TieDirectTtsInitListener", "java/lang/Object",
+     "android/speech/tts/TextToSpeech$OnInitListener",
+     kTtsInitListenerMethods,
+     sizeof(kTtsInitListenerMethods) / sizeof(kTtsInitListenerMethods[0])},
+    {"TieDirectTtsProgressListener",
+     "android/speech/tts/UtteranceProgressListener", "",
+     kTtsProgressListenerMethods,
+     sizeof(kTtsProgressListenerMethods) /
+         sizeof(kTtsProgressListenerMethods[0])},
+    {"TieDirectOverlayListener", "java/lang/Object",
+     "android/view/View$OnTouchListener", kOverlayListenerMethods,
+     sizeof(kOverlayListenerMethods) / sizeof(kOverlayListenerMethods[0])},
+};
+
+// JS 接口注解类型（第 3 段 W5，设计 §4.3）。
+const char* kJsInterfaceAnnotation = "Landroid/webkit/JavascriptInterface;";
 
 }  // namespace
 
@@ -358,6 +601,10 @@ DexRefTables build_ref_tables(const CarrierSet& carriers, Diagnostics& diags) {
     }
     for (const CarrierMethod& m : cls.methods) {
       add_method(desc, m.name, m.descriptor);
+      // 方法上的运行期注解类型须进类型表（第 3 段 W5，E-1）。
+      for (const CarrierAnnotation& a : m.annotations) {
+        if (!a.type_desc.empty()) add_type(a.type_desc);
+      }
       // try 的 catch 类型须进类型表（第 3 段 W2）。
       for (const DexTryItem& t : m.tries)
         for (const DexTryHandler& h : t.handlers)
@@ -394,6 +641,10 @@ DexRefTables build_ref_tables(const CarrierSet& carriers, Diagnostics& diags) {
       } else if (m.name == "onReceive") {
         add_method(class_descriptor(kIntentClass), "getAction",
                    "()Ljava/lang/String;");
+      }
+      // 第 3 段 W5：转发方法体调 super 同名方法（calls_super）。
+      if (m.calls_super && m.name != "<init>") {
+        add_method(super_desc, m.name, m.descriptor);
       }
     }
   }
@@ -610,16 +861,343 @@ bool needs_receiver(const IrModule& ir) {
   return false;
 }
 
+// ---- 第 3 段 W5：新增载体模板类的触发（设计 §4.2） ----
+// 主触发是 IR 事件表（W6 的新事件名，先行接入；W6 前无事件订阅即
+// 不触发）；辅触发是绑定调用（用户代码调 setWebViewClient 等即需
+// 对应载体类，即使尚未订阅事件）。
+bool has_event(const IrModule& ir, const std::string& name) {
+  for (const IrClass& cls : ir.classes)
+    for (const IrEventInfo& e : cls.events)
+      if (e.name == name) return true;
+  return false;
+}
+bool has_binding_ref(const IrModule& ir, const std::string& sub) {
+  for (const std::string& b : ir.binding_refs)
+    if (b.find(sub) != std::string::npos) return true;
+  return false;
+}
+bool needs_webview_client(const IrModule& ir) {
+  return has_event(ir, "网页加载完毕") || has_event(ir, "网页加载失败") ||
+         has_binding_ref(ir, "setWebViewClient");
+}
+bool needs_webchrome_client(const IrModule& ir) {
+  return has_event(ir, "网页加载进度") || has_event(ir, "网页脚本弹窗") ||
+         has_binding_ref(ir, "setWebChromeClient");
+}
+bool needs_tts_init_listener(const IrModule& ir) {
+  return has_event(ir, "语音合成就绪") ||
+         has_binding_ref(ir, "TextToSpeech");
+}
+bool needs_tts_progress_listener(const IrModule& ir) {
+  return has_event(ir, "语音朗读开始") || has_event(ir, "语音朗读完成") ||
+         has_event(ir, "语音朗读失败") ||
+         has_binding_ref(ir, "setOnUtteranceProgressListener");
+}
+bool needs_overlay_listener(const IrModule& ir) {
+  return has_event(ir, "悬浮窗触摸") ||
+         has_binding_ref(ir, "OnTouchListener");
+}
+bool has_js_interface(const IrModule& ir) {
+  for (const IrFunction& fn : ir.functions)
+    if (fn.is_js_interface) return true;
+  return false;
+}
+
+// 按模板表建一个载体类骨架（方法体留空，fill 循环按
+// forward_native_* 生成；native 方法由 make_native 建）。
+void append_template_class(CarrierSet& skeleton, const std::string& prefix,
+                           const TemplateClassDef& def, const IrModule& ir) {
+  CarrierClass cls;
+  cls.binary_name = prefix + "/" + def.simple_name;
+  cls.super_name = def.super_name;
+  if (def.interface_name[0] != '\0') cls.interfaces = {def.interface_name};
+  cls.fields = {{"mNativeHandle", "J", kAccPrivate}};
+  cls.methods.push_back(make_init(0));
+  for (size_t i = 0; i < def.method_count; ++i) {
+    const TemplateMethodDef& d = def.methods[i];
+    CarrierMethod m;
+    m.name = d.name;
+    m.descriptor = d.descriptor;
+    m.access_flags = kAccPublic;
+    m.calls_super = d.calls_super;
+    m.forward_native_name = d.native_name;
+    m.forward_native_descriptor = d.native_descriptor;
+    if (d.event_name[0] != '\0') {
+      HandlerLoc loc = find_handler_loc(ir, d.event_name);
+      m.debug_line = loc.found ? loc.line : 1;
+    } else {
+      m.debug_line = 1;  // 模板自带行（设计 §2.7）
+    }
+    cls.methods.push_back(m);
+    cls.methods.push_back(
+        make_native(d.native_name, d.native_descriptor));
+  }
+  skeleton.classes.push_back(cls);
+}
+
+// JS 接口方法允许的 Java 类型（第 3 段 W5，设计 §4.3：返回值与参数
+// 只许 Java 基本类型、String、void——WebView 的 addJavascriptInterface
+// 约束；对象/数组返回值报 TD-D-116）。
+bool js_allowed_type(const std::string& desc, bool is_return) {
+  if (desc == "V") return is_return;
+  if (desc == "Z" || desc == "B" || desc == "S" || desc == "C" ||
+      desc == "I" || desc == "J" || desc == "F" || desc == "D" ||
+      desc == "Ljava/lang/String;") {
+    return true;
+  }
+  return false;
+}
+
+// 按 IR 的 @JavascriptInterface 方法建 JS 接口载体类（设计 §4.3）：
+// 每类一个 DEX 类（<包>/<类名>，mNativeHandle + <init>(J)V + 每个
+// 标注方法一个带 RuntimeVisibleAnnotations 的转发方法）；无标注的
+// 方法不进 DEX 类（不暴露给 JS）。失败记 TD-D-116/TD-D-121。
+bool append_js_interface_classes(CarrierSet& skeleton, const IrModule& ir,
+                                 const std::string& prefix,
+                                 Diagnostics& diags) {
+  // 按类分组（IR functions 已按 qualified_name 排序，分组即确定性）。
+  std::map<std::string, std::vector<const IrFunction*>> by_class;
+  for (const IrFunction& fn : ir.functions) {
+    if (fn.is_js_interface) by_class[fn.class_name].push_back(&fn);
+  }
+  for (const auto& kv : by_class) {
+    const std::string& class_name = kv.first;
+    size_t dot = class_name.rfind('.');
+    std::string simple =
+        dot == std::string::npos ? class_name : class_name.substr(dot + 1);
+    std::string binary = prefix + "/" + simple;
+    for (const CarrierClass& c : skeleton.classes) {
+      if (c.binary_name == binary) {
+        diags.error("TD-D-121",
+                    "JS 接口类与已有载体类重名：" + binary + "（不静默改名）",
+                    SourceRange{});
+        return false;
+      }
+    }
+    CarrierClass cls;
+    cls.binary_name = binary;
+    cls.super_name = "java/lang/Object";
+    cls.is_js_interface_class = true;
+    cls.fields = {{"mNativeHandle", "J", kAccPrivate}};
+    CarrierMethod init;
+    init.name = "<init>";
+    init.descriptor = "(J)V";
+    init.access_flags = kAccPublic | kAccConstructor;
+    init.debug_line = 1;
+    cls.methods.push_back(init);
+    for (const IrFunction* fn : kv.second) {
+      // JS 接口方法须为实例方法（调在实例上；静态方法无实例可挂）。
+      if (!fn->signature.has_this) {
+        diags.error("TD-D-116",
+                    "JS 接口方法须为实例方法：" + fn->qualified_name,
+                    fn->range);
+        return false;
+      }
+      // 描述符：跳过 params[0]（this），其余参数与返回值须为
+      // Java 基本类型/String（void 只许作返回值）。
+      std::string desc = "(";
+      for (size_t i = 1; i < fn->params.size(); ++i) {
+        std::string d = ir_type_descriptor(fn->params[i].type);
+        if (!js_allowed_type(d, false)) {
+          diags.error("TD-D-116",
+                      "JS 接口方法参数类型不许：" + fn->qualified_name +
+                          "（WebView 只接受 Java 基本类型/String 参数）",
+                      fn->range);
+          return false;
+        }
+        desc += d;
+      }
+      std::string ret = ir_type_descriptor(fn->signature.return_type);
+      if (!js_allowed_type(ret, true)) {
+        diags.error("TD-D-116",
+                    "JS 接口方法返回值类型不许：" + fn->qualified_name +
+                        "（WebView 只接受 Java 基本类型/String/void 返回值）",
+                    fn->range);
+        return false;
+      }
+      desc += ")";
+      desc += ret;
+      CarrierMethod m;
+      m.name = fn->signature.name;
+      m.descriptor = desc;
+      m.access_flags = kAccPublic;
+      m.debug_line =
+          fn->range.begin.line == 0 ? 1 : fn->range.begin.line;
+      m.annotations = {{kJsInterfaceAnnotation, 1}};
+      m.forward_native_name = "nativeJs_" + m.name;
+      m.forward_native_descriptor = "(J" + desc.substr(1);
+      cls.methods.push_back(m);
+      cls.methods.push_back(
+          make_native(m.forward_native_name, m.forward_native_descriptor));
+    }
+    skeleton.classes.push_back(cls);
+  }
+  return true;
+}
+
+// 在绑定表里按超类链查找方法（第 3 段 W5）：先查 start_class 本身，
+// 再沿 super_name 上行；接口候选另查其超接口。精确（名 + 描述符）
+// 命中返回方法记录；只有名命中时置 name_found（区分 BND-134
+// “方法缺失”与 TD-D-117“签名不一致”）。
+const MethodInfo* find_platform_method_chain(
+    const BindingTable& bindings, const std::string& start_class,
+    const std::string& name, const std::string& descriptor,
+    bool* name_found) {
+  std::vector<std::string> work{start_class};
+  std::set<std::string> seen;
+  while (!work.empty()) {
+    std::string cur = work.back();
+    work.pop_back();
+    if (!seen.insert(cur).second) continue;
+    const ClassRecord* rec = bindings.find_class(cur);
+    if (rec == nullptr) continue;
+    for (const MethodInfo& m : rec->methods) {
+      if (m.name != name) continue;
+      *name_found = true;
+      if (m.descriptor == descriptor) return &m;
+    }
+    if (!rec->super_name.empty()) work.push_back(rec->super_name);
+    for (const std::string& iface : rec->interfaces)
+      work.push_back(iface);
+  }
+  return nullptr;
+}
+
+// 载体类平台校验（第 3 段 W5，设计 §4.2 / §11 R9）：
+//   TD-D-111  父类/接口不在绑定表；
+//   BND-134   平台方法签名缺失（缺一行报一个）；
+//   TD-D-117  平台方法在但描述符不一致（沿用 TD-D-110 的口径）。
+// 任一失败即该载体类整类跳过（不静默缺类），其余类继续；返回 true
+// 表示有类被跳过（调用方据此直接返回部分骨架 + 诊断，驱动层因
+// has_errors 中止构建）。合成类/$Code 持有类不在此列（其父类与方法
+// 由 HIR/IR 层把关）；JS 接口类只查父类存在，不查方法签名（其方法
+// 是结绳方法，不是平台覆写）。
+bool verify_carrier_platform(CarrierSet& skeleton, const IrModule& ir,
+                             const BindingTable* bindings,
+                             Diagnostics& diags) {
+  if (bindings == nullptr) return false;
+  // 平台校验只在加载了平台 android.jar 时适用：驱动仅在 --android-jar
+  // 或声明了依赖时加载 jar；无 jar 时表里没有 java/lang/Object（第 2
+  // 段行为即不做平台核对）。无平台锚点时跳过，不报 TD-D-111——否则无
+  // jar 的既有构建（如 permission-demo）全被挡住（W5 全量回归曾因此
+  // 失败 2 项：cli 的 new-permission-demo-builds 与 permission 的
+  // test-perm-build-apk；同期另 3 项失败是 golden 未更新，见实现决策）。
+  // jar 已加载但缺某类时仍正常报 TD-D-111。
+  if (bindings->find_class("java/lang/Object") == nullptr) return false;
+  auto is_generated = [&ir](const std::string& binary_name) {
+    for (const IrSyntheticClass& sc : ir.synthetic_classes)
+      if (synthetic_binary_name(sc.qualified_name) == binary_name)
+        return true;
+    for (const IrCodeHolder& h : ir.code_holders)
+      if (synthetic_binary_name(h.qualified_name) == binary_name)
+        return true;
+    return false;
+  };
+  bool skipped = false;
+  for (size_t i = 0; i < skeleton.classes.size();) {
+    CarrierClass& cls = skeleton.classes[i];
+    if (is_generated(cls.binary_name)) {
+      ++i;
+      continue;
+    }
+    bool bad = false;
+    if (bindings->find_class(cls.super_name) == nullptr) {
+      diags.error("TD-D-111",
+                  "载体类 " + cls.binary_name + " 的父类 " + cls.super_name +
+                      " 不在绑定表",
+                  SourceRange{});
+      bad = true;
+    }
+    for (const std::string& iface : cls.interfaces) {
+      if (bindings->find_class(iface) == nullptr) {
+        diags.error("TD-D-111",
+                    "载体类 " + cls.binary_name + " 的接口 " + iface +
+                        " 不在绑定表",
+                    SourceRange{});
+        bad = true;
+      }
+    }
+    if (!bad && !cls.is_js_interface_class) {
+      bool name_found = false;
+      if (find_platform_method_chain(*bindings, cls.super_name, "<init>",
+                                     "()V", &name_found) == nullptr) {
+        diags.error("BND-134",
+                    "平台方法签名缺失：" + cls.super_name + ".<init>()V",
+                    SourceRange{});
+        bad = true;
+      }
+      for (const CarrierMethod& m : cls.methods) {
+        if (m.name == "<init>") continue;
+        if ((m.access_flags & 0x100) != 0) continue;  // native 方法是我们自己的
+        bool ok = false;
+        bool name_found_any = false;
+        for (const std::string& iface : cls.interfaces) {
+          bool nf = false;
+          if (find_platform_method_chain(*bindings, iface, m.name,
+                                         m.descriptor, &nf) != nullptr) {
+            ok = true;
+            break;
+          }
+          name_found_any = name_found_any || nf;
+        }
+        if (!ok) {
+          bool nf = false;
+          if (find_platform_method_chain(*bindings, cls.super_name, m.name,
+                                         m.descriptor, &nf) != nullptr) {
+            ok = true;
+          } else {
+            name_found_any = name_found_any || nf;
+          }
+        }
+        if (!ok) {
+          std::string what = cls.binary_name + "." + m.name + m.descriptor;
+          if (name_found_any) {
+            diags.error("TD-D-117", "载体方法签名与绑定表不一致：" + what,
+                        SourceRange{});
+          } else {
+            diags.error("BND-134", "平台方法签名缺失：" + what, SourceRange{});
+          }
+          bad = true;
+        }
+      }
+    }
+    if (bad) {
+      skeleton.classes.erase(skeleton.classes.begin() + i);
+      skipped = true;
+    } else {
+      ++i;
+    }
+  }
+  return skipped;
+}
+
 }  // namespace
 
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                           const BindingTable* bindings, Diagnostics& diags) {
   // 第 3 段 W3：bindings 供 attach_synthetic_classes 作 TD-D-121 类名
-  // 冲突核对；第 3 段父类核对（TD-D-111）仍待 W4。
+  // 冲突核对；第 3 段 W5：bindings 另供 verify_carrier_platform 作
+  // 父类/接口存在（TD-D-111）与平台方法签名（BND-134/TD-D-117）核对。
   CarrierSet set;
   bool want_activity = needs_activity(ir);
   bool want_receiver = needs_receiver(ir);
-  if (!want_activity && !want_receiver) return set;  // 无载体类 → 无 DEX
+  // 第 3 段 W5：新增模板类（设计 §4.2）。任一载体类都须 TieDirect-
+  // Activity 作锚点：运行时经 Activity 运行时类名派生各载体类的
+  // 点分名，再经其类加载器 loadClass（D-INT-42 的派生形态）；无
+  // Activity 时派生无从谈起，native 注册不到类。接收器走同一派生
+  // 路径（td_carrier_receiver_class），故只建接收器的应用同样缺
+  // 锚点——W5 起统一补上（第 2 段的接收器单建形态是潜伏缺口：
+  // 注册广播接收器在真机上会因派生失败而返回假，见报告）。
+  bool want_templates = needs_webview_client(ir) ||
+                        needs_webchrome_client(ir) ||
+                        needs_tts_init_listener(ir) ||
+                        needs_tts_progress_listener(ir) ||
+                        needs_overlay_listener(ir);
+  bool want_js = has_js_interface(ir);
+  if (want_templates || want_receiver) want_activity = true;
+  if (!want_activity && !want_receiver && !want_templates && !want_js) {
+    return set;  // 无载体类 → 无 DEX
+  }
   if (package_name.empty()) {
     diags.error("TD-D-101", "DEX 发射输入非法：需要载体类但包名为空",
                 SourceRange{});
@@ -682,10 +1260,31 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     skeleton.classes.push_back(cls);
   }
 
+  // 第 3 段 W5：新增模板 5 类（设计 §4.2）与 JS 接口类（设计 §4.3）。
+  if (needs_webview_client(ir))
+    append_template_class(skeleton, prefix, kTemplateClasses[0], ir);
+  if (needs_webchrome_client(ir))
+    append_template_class(skeleton, prefix, kTemplateClasses[1], ir);
+  if (needs_tts_init_listener(ir))
+    append_template_class(skeleton, prefix, kTemplateClasses[2], ir);
+  if (needs_tts_progress_listener(ir))
+    append_template_class(skeleton, prefix, kTemplateClasses[3], ir);
+  if (needs_overlay_listener(ir))
+    append_template_class(skeleton, prefix, kTemplateClasses[4], ir);
+  if (want_js &&
+      !append_js_interface_classes(skeleton, ir, prefix, diags))
+    return CarrierSet{};
+
   // 第 3 段 W3：合成内部类与生命周期覆写进骨架（<init> 体留空，待排
   // 表后由 fill_synthetic_methods 填索引；其余方法在 attach 时已完整）。
   if (!attach_synthetic_classes(ir, skeleton, bindings, diags))
     return CarrierSet{};
+
+  // 第 3 段 W5：平台校验（TD-D-111/BND-134/TD-D-117）。失败的类整
+  // 类跳过并返回部分骨架 + 诊断（驱动层因 has_errors 中止构建，
+  // 不静默缺类）；通过则继续排表。
+  if (verify_carrier_platform(skeleton, ir, bindings, diags))
+    return skeleton;
 
   DexRefTables tables = build_ref_tables(skeleton, diags);
   if (diags.has_errors()) return CarrierSet{};
@@ -717,7 +1316,17 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       if (m.name == "<init>") {
         int idx = tables.method_index(super_desc, "<init>", "()V");
         check_idx(idx, super_desc + ".<init>()V");
-        m = make_init(idx);
+        if (m.descriptor == "(J)V" && cls.is_js_interface_class) {
+          // 第 3 段 W5：JS 接口类的 <init>(J)V（存 handle 进 mNativeHandle）。
+          int fidx = tables.field_index(desc, "mNativeHandle", "J");
+          check_idx(fidx, desc + ".mNativeHandle:J");
+          m = make_js_init(idx, fidx);
+        } else {
+          m = make_init(idx);
+        }
+      } else if (!m.forward_native_name.empty()) {
+        // 第 3 段 W5：固定形态转发方法（模板 5 类 + JS 接口类）。
+        m = build_forward_method(tables, desc, super_desc, m);
       } else if (m.name == "onRequestPermissionsResult") {
         m = build_perm_method(tables, desc, super_desc, desc, m.debug_line);
       } else if (m.name == "onActivityResult") {

@@ -7,6 +7,7 @@
 #include <set>
 
 #include "backend-dex/dex_debug.h"
+#include "binding/binding_table.h"
 #include "common/crypto.h"
 #include "common/leb128.h"
 #include "common/utf8.h"
@@ -319,7 +320,9 @@ constexpr uint16_t kMapClassData = 0x2000;
 constexpr uint16_t kMapCode = 0x2001;
 constexpr uint16_t kMapStringData = 0x2002;
 constexpr uint16_t kMapDebugInfo = 0x2003;
+constexpr uint16_t kMapAnnotationItem = 0x2004;
 constexpr uint16_t kMapAnnotationsDirectory = 0x2006;
+constexpr uint16_t kMapAnnotationSetItem = 0x2007;
 
 uint32_t align4(uint32_t v) { return (v + 3) & ~3u; }
 
@@ -776,6 +779,115 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
       prev_off = off;
     }
   }
+  // 自验项 62（第 3 段 W5，E-1）：注解目录/集/项交叉一致。走字节
+  // 读目录：类级注解恒无（CarrierClass 无类级注解数据），字段与
+  // 参数注解恒无；method_idx 合法；集大小 > 0；项的可见性字节
+  // ∈ {0,1,2}、type_idx 合法、encoded_annotation 大小为 0（本段
+  // 只发零元注解）。
+  {
+    uint32_t class_defs_off = read_u32(bytes, 100);
+    for (size_t ci = 0; ci < carriers.classes.size(); ++ci) {
+      size_t base = class_defs_off + ci * 32;
+      uint32_t ann_off = read_u32(bytes, base + 20);
+      if (ann_off == 0) continue;
+      if (ann_off + 16 > bytes.size()) return bad(62, "注解目录截断");
+      if (read_u32(bytes, ann_off) != 0) return bad(62, "类级注解非空");
+      if (read_u32(bytes, ann_off + 4) != 0)
+        return bad(62, "字段注解非空");
+      uint32_t methods_size = read_u32(bytes, ann_off + 8);
+      if (read_u32(bytes, ann_off + 12) != 0)
+        return bad(62, "参数注解非空");
+      if (methods_size == 0) return bad(62, "注解目录方法数为 0");
+      if (ann_off + 16 + methods_size * 8 > bytes.size())
+        return bad(62, "注解目录方法条目截断");
+      for (uint32_t k = 0; k < methods_size; ++k) {
+        uint32_t method_idx = read_u32(bytes, ann_off + 16 + k * 8);
+        if (method_idx >= tables.methods.size())
+          return bad(62, "注解 method_idx 越界");
+        uint32_t set_off = read_u32(bytes, ann_off + 16 + k * 8 + 4);
+        if (set_off == 0 || set_off + 4 > bytes.size())
+          return bad(62, "注解集偏移非法");
+        uint32_t set_size = read_u32(bytes, set_off);
+        if (set_size == 0) return bad(62, "注解集为空");
+        if (set_off + 4 + set_size * 4 > bytes.size())
+          return bad(62, "注解集截断");
+        for (uint32_t j = 0; j < set_size; ++j) {
+          uint32_t item_off = read_u32(bytes, set_off + 4 + j * 4);
+          if (item_off == 0 || item_off >= bytes.size())
+            return bad(62, "注解项偏移非法");
+          uint8_t vis = bytes[item_off];
+          if (vis > 2) return bad(62, "注解可见性字节非法");
+          uint64_t type_idx = 0;
+          size_t read = 0;
+          if (!decode_uleb128(bytes.data() + item_off + 1,
+                              bytes.size() - item_off - 1, type_idx, read))
+            return bad(62, "注解 type_idx 解码失败");
+          if (type_idx >= tables.types.size())
+            return bad(62, "注解 type_idx 越界");
+          uint64_t ann_size = 0;
+          size_t read2 = 0;
+          if (!decode_uleb128(bytes.data() + item_off + 1 + read,
+                              bytes.size() - item_off - 1 - read, ann_size,
+                              read2))
+            return bad(62, "注解大小解码失败");
+          if (ann_size != 0) return bad(62, "注解含元素（本段只发零元注解）");
+        }
+      }
+    }
+  }
+  // 自验项 63（第 3 段 W5，E-2）：接口 type_list 无重复、不是类自
+  // 身、不是父类。
+  {
+    uint32_t class_defs_off = read_u32(bytes, 100);
+    for (size_t ci = 0; ci < carriers.classes.size(); ++ci) {
+      size_t base = class_defs_off + ci * 32;
+      uint32_t class_idx = read_u32(bytes, base);
+      uint32_t super_idx = read_u32(bytes, base + 8);
+      uint32_t ifaces_off = read_u32(bytes, base + 12);
+      if (ifaces_off == 0) continue;
+      if (ifaces_off + 4 > bytes.size()) return bad(63, "接口列表截断");
+      uint32_t count = read_u32(bytes, ifaces_off);
+      if (ifaces_off + 4 + count * 2 > bytes.size())
+        return bad(63, "接口列表截断");
+      std::set<uint16_t> seen;
+      for (uint32_t k = 0; k < count; ++k) {
+        uint16_t idx = read_u16(bytes, ifaces_off + 4 + k * 2);
+        if (!seen.insert(idx).second) return bad(63, "接口重复");
+        if (idx >= tables.types.size()) return bad(63, "接口 type_idx 越界");
+        if (idx == class_idx) return bad(63, "接口是类自身");
+        if (idx == super_idx) return bad(63, "接口是父类");
+      }
+    }
+  }
+  // 自验项 64（第 3 段 W5，E-7）：合成命名形态。含 '$' 的类名末段
+  // 须为 "$Code"（持有类）或 "$<数字>"（合成内部类）；含 '$' 的
+  // 方法名须为 "$code$<数字>"。
+  {
+    auto is_digits = [](const std::string& s) {
+      if (s.empty()) return false;
+      for (char c : s)
+        if (c < '0' || c > '9') return false;
+      return true;
+    };
+    for (const CarrierClass& cls : carriers.classes) {
+      std::string last = cls.binary_name;
+      size_t slash = last.rfind('/');
+      if (slash != std::string::npos) last = last.substr(slash + 1);
+      size_t dollar = last.rfind('$');
+      if (dollar != std::string::npos) {
+        std::string tail = last.substr(dollar + 1);
+        if (tail != "Code" && !is_digits(tail))
+          return bad(64, "类名含 $ 但不是 $Code/$<数字> 形态：" +
+                             cls.binary_name);
+      }
+      for (const CarrierMethod& m : cls.methods) {
+        if (m.name.find('$') == std::string::npos) continue;
+        if (m.name.rfind("$code$", 0) != 0 ||
+            !is_digits(m.name.substr(6)))
+          return bad(64, "方法名含 $ 但不是 $code$<数字> 形态：" + m.name);
+      }
+    }
+  }
   return true;
 }
 
@@ -784,7 +896,6 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
 std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
                                     const BindingTable* bindings,
                                     Diagnostics& diags, DexEmitStats* stats) {
-  (void)bindings;  // 第 3 段平台绑定引用计数用；第 2 段不消费。
   auto fail_empty = [] { return std::vector<uint8_t>{}; };
   if (carriers.classes.empty()) {
     diags.error("TD-D-101", "DEX 发射输入非法：CarrierSet 为空", SourceRange{});
@@ -938,6 +1049,68 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     }
   }
 
+  // ---- 注解（第 3 段 W5，E-1）：预计算每类的注解布局。大小只依赖
+  // 表（不依赖偏移），故在不动点循环外算好；布局在循环里与
+  // debug_info 同段完成（directory 对齐、集与项紧密排列）。
+  // 注解类型须在绑定表里可查（设计 §4.1 E-1），描述符非法或类型
+  // 不在绑定表时报 TD-D-116（注解发射失败）。
+  struct AnnMethod {
+    size_t flat = 0;
+    std::vector<uint32_t> type_idxs;   // 每注解一个 type_idx
+    std::vector<uint8_t> visibilities;
+    std::vector<uint32_t> ann_offs;
+    uint32_t set_off = 0;
+  };
+  struct AnnClass {
+    size_t class_index = 0;
+    std::vector<AnnMethod> methods;
+    uint32_t dir_off = 0;
+  };
+  std::vector<AnnClass> ann_classes;
+  {
+    size_t flat = 0;
+    for (size_t ci = 0; ci < sorted.classes.size(); ++ci) {
+      const CarrierClass& cls = sorted.classes[ci];
+      AnnClass ac;
+      ac.class_index = ci;
+      for (const CarrierMethod& m : cls.methods) {
+        if (!m.annotations.empty()) {
+          AnnMethod am;
+          am.flat = flat;
+          am.ann_offs.assign(m.annotations.size(), 0);
+          for (const CarrierAnnotation& a : m.annotations) {
+            if (!valid_type_descriptor(a.type_desc)) {
+              diags.error("TD-D-116",
+                          "注解类型描述符非法：" + a.type_desc, SourceRange{});
+              return fail_empty();
+            }
+            if (bindings != nullptr) {
+              std::string bin =
+                  a.type_desc.substr(1, a.type_desc.size() - 2);
+              if (bindings->find_class(bin) == nullptr) {
+                diags.error("TD-D-116",
+                            "注解类型不在绑定表：" + a.type_desc,
+                            SourceRange{});
+                return fail_empty();
+              }
+            }
+            int tidx = tables.type_index(a.type_desc);
+            if (tidx < 0) {
+              diags.error("TD-D-116",
+                          "注解类型未进类型表：" + a.type_desc, SourceRange{});
+              return fail_empty();
+            }
+            am.type_idxs.push_back(static_cast<uint32_t>(tidx));
+            am.visibilities.push_back(a.visibility);
+          }
+          ac.methods.push_back(am);
+        }
+        ++flat;
+      }
+      if (!ac.methods.empty()) ann_classes.push_back(ac);
+    }
+  }
+
   // ---- 不动点迭代：class_data 含 code_off（uleb128），code 偏移又依赖
   // class_data 长度；迭代至 class_data 字节稳定（第 0 段探针同法）。----
   size_t method_flat = 0;
@@ -951,10 +1124,11 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
   std::vector<uint32_t> type_list_offs(type_lists.size(), 0);
   std::vector<uint32_t> class_data_offs(sorted.classes.size(), 0);
   std::vector<uint32_t> debug_info_offs(method_flat, 0);
-  // class_def.annotations_off：第 2 段发射器从不写注解（CarrierClass
-  // 无注解数据），各值恒为 0；map 里恒不登记 0x2006 条目（D-INT-36）。
-  // 向量化是为了让“某 class_def 有注解才登记”这个条件真实可算，
-  // 而不是写死在 map 组装处。
+  // class_def.annotations_off：第 2 段恒为 0（无注解）；第 3 段 W5
+  // 起，有注解的类在布局里填目录偏移（E-1）；map 里只在有非 0
+  // 时登记 0x2006 条目（D-INT-36）。向量化是为了让“某
+  // class_def 有注解才登记”这个条件真实可算，而不是写死在 map
+  // 组装处。
   std::vector<uint32_t> class_annotations_offs(sorted.classes.size(), 0);
 
   auto build_class_data = [&](const std::vector<uint32_t>& offs) {
@@ -1112,6 +1286,31 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
         }
       }
     }
+    // data：annotations（第 3 段 W5，E-1）。annotations_directory_item
+    // 4 字节对齐（九类对齐段之一，C-9）；annotation_set_item 与
+    // annotation_item 紧密排列（无对齐要求）；目录 16 + 8×方法，
+    // 集 4 + 4×注解，项 1 + uleb(type_idx) + 1（size=0 的零元注解）。
+    {
+      auto uleb_len = [](uint32_t v) {
+        std::vector<uint8_t> tmp;
+        append_uleb128(tmp, v);
+        return static_cast<uint32_t>(tmp.size());
+      };
+      for (AnnClass& ac : ann_classes) {
+        off = align4(off);
+        ac.dir_off = off;
+        class_annotations_offs[ac.class_index] = off;
+        off += 16 + 8 * static_cast<uint32_t>(ac.methods.size());
+        for (AnnMethod& am : ac.methods) {
+          am.set_off = off;
+          off += 4 + 4 * static_cast<uint32_t>(am.type_idxs.size());
+          for (size_t k = 0; k < am.type_idxs.size(); ++k) {
+            am.ann_offs[k] = off;
+            off += 1 + uleb_len(am.type_idxs[k]) + 1;
+          }
+        }
+      }
+    }
     // map_list（4 字节对齐）。
     off = align4(off);
     map_off = off;
@@ -1138,6 +1337,17 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
       if (a != 0) ++annotations_count;
     }
     if (annotations_count > 0) ++map_count;
+    // annotation_item / annotation_set_item：有注解才各登记一项
+    // （第 3 段 W5，E-1）。
+    uint32_t ann_item_count = 0;
+    uint32_t ann_set_count = 0;
+    for (const AnnClass& ac : ann_classes) {
+      ann_set_count += static_cast<uint32_t>(ac.methods.size());
+      for (const AnnMethod& am : ac.methods)
+        ann_item_count += static_cast<uint32_t>(am.type_idxs.size());
+    }
+    if (ann_item_count > 0) ++map_count;
+    if (ann_set_count > 0) ++map_count;
     ++map_count;  // MAP_LIST 自身条目
     off += 4 + map_count * 12;
     file_size = off;
@@ -1326,6 +1536,48 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
       }
     }
   }
+  // data：annotations（第 3 段 W5，E-1）。目录的 method_idx 按
+  // method_ids 表算（与 class_data 的 method_idx_of 同法）；目录内
+  // 方法条目按 methods 向量顺序，即 method_idx 升序（排表时同类方法
+  // 按向量顺序进表，见 build_ref_tables）。
+  {
+    std::vector<uint32_t> method_idx_of_flat(method_flat, 0);
+    size_t flat = 0;
+    for (const CarrierClass& cls : sorted.classes) {
+      std::string desc = "L" + cls.binary_name + ";";
+      for (const CarrierMethod& m : cls.methods) {
+        method_idx_of_flat[flat++] = static_cast<uint32_t>(
+            tables.method_index(desc, m.name, m.descriptor));
+      }
+    }
+    for (const AnnClass& ac : ann_classes) {
+      size_t base = ac.dir_off;
+      put_u32_at(bytes, base, 0);      // class_annotations_off（无类级注解）
+      put_u32_at(bytes, base + 4, 0);  // fields_size
+      put_u32_at(bytes, base + 8,
+                 static_cast<uint32_t>(ac.methods.size()));
+      put_u32_at(bytes, base + 12, 0);  // parameters_size
+      for (size_t k = 0; k < ac.methods.size(); ++k) {
+        const AnnMethod& am = ac.methods[k];
+        put_u32_at(bytes, base + 16 + k * 8, method_idx_of_flat[am.flat]);
+        put_u32_at(bytes, base + 16 + k * 8 + 4, am.set_off);
+      }
+      for (const AnnMethod& am : ac.methods) {
+        put_u32_at(bytes, am.set_off,
+                   static_cast<uint32_t>(am.type_idxs.size()));
+        for (size_t k = 0; k < am.type_idxs.size(); ++k)
+          put_u32_at(bytes, am.set_off + 4 + k * 4, am.ann_offs[k]);
+        for (size_t k = 0; k < am.type_idxs.size(); ++k) {
+          size_t ab = am.ann_offs[k];
+          bytes[ab] = am.visibilities[k];  // VISIBILITY_RUNTIME = 1
+          std::vector<uint8_t> t;
+          append_uleb128(t, am.type_idxs[k]);
+          std::memcpy(bytes.data() + ab + 1, t.data(), t.size());
+          bytes[ab + 1 + t.size()] = 0;  // encoded_annotation size = 0
+        }
+      }
+    }
+  }
   // map_list。
   {
     struct MapEntry {
@@ -1398,6 +1650,31 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     }
     if (debug_count > 0) {
       entries.push_back({kMapDebugInfo, debug_count, first_debug});
+    }
+    // annotation_item / annotation_set_item（第 3 段 W5，E-1）：首
+    // 偏移取布局的首项（set 与 item 各自首个）；map 要求 type 升序，
+    // 最终统一排序，插入顺序不影响。
+    uint32_t ann_item_count = 0;
+    uint32_t first_ann_item = 0;
+    uint32_t ann_set_count = 0;
+    uint32_t first_ann_set = 0;
+    for (const AnnClass& ac : ann_classes) {
+      for (const AnnMethod& am : ac.methods) {
+        if (ann_set_count == 0) first_ann_set = am.set_off;
+        ++ann_set_count;
+        for (uint32_t ao : am.ann_offs) {
+          if (ann_item_count == 0) first_ann_item = ao;
+          ++ann_item_count;
+        }
+      }
+    }
+    if (ann_item_count > 0) {
+      entries.push_back(
+          {kMapAnnotationItem, ann_item_count, first_ann_item});
+    }
+    if (ann_set_count > 0) {
+      entries.push_back(
+          {kMapAnnotationSetItem, ann_set_count, first_ann_set});
     }
     // annotations_directory：只在有 class_def 写了 annotations_off
     // 时登记（D-INT-36）；第 2 段恒无，恒不登记。

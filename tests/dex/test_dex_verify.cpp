@@ -12,6 +12,8 @@
 #include "backend-dex/carrier_templates.h"
 #include "backend-dex/dex_emit.h"
 #include "backend-dex/dex_verify.h"
+#include "binding/binding_table.h"
+#include "binding/class_file.h"
 #include "common/crypto.h"
 #include "dex_test_reader.h"
 
@@ -1176,6 +1178,282 @@ static void test_synth_iput_assertions() {
   }
 }
 
+// ---- 第 3 段 W5：校验项 132–135 否定测试 ----
+
+// 含 JavascriptInterface 注解的 DEX（JS 类一个方法），供 132 用。
+static std::vector<uint8_t> good_js_dex() {
+  Diagnostics diags;
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"桥.t"};
+  IrFunction greet;
+  greet.qualified_name = "示例.桥接.JsBridge.问候";
+  greet.class_name = "示例.桥接.JsBridge";
+  greet.is_js_interface = true;
+  greet.signature.name = "问候";
+  greet.signature.qualified_name = greet.qualified_name;
+  IrType text;
+  text.kind = IrTypeKind::Text;
+  greet.signature.return_type = text;
+  greet.signature.has_this = true;
+  IrType cls_t;
+  cls_t.kind = IrTypeKind::Class;
+  cls_t.qualified_name = "示例.桥接.JsBridge";
+  greet.signature.this_type = cls_t;
+  greet.signature.params = {text};
+  greet.params = {IrParam{"本对象", cls_t, 0}, IrParam{"参数0", text, 1}};
+  greet.range = make_range(0, 30, 1);
+  ir.functions.push_back(greet);
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  if (diags.has_errors()) return {};
+  BindingTable bindings;
+  {
+    Diagnostics d;
+    BindingOptions opts;
+    ParsedClass pc;
+    pc.binary_name = "android/webkit/JavascriptInterface";
+    pc.super_name = "java/lang/Object";
+    pc.access_flags = 0x0021;
+    pc.major = 52;
+    pc.sha256 = "test-platform-android/webkit/JavascriptInterface";
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = "android/webkit/JavascriptInterface.class";
+    src.major = 52;
+    bindings.AddParsedClass(pc, src, opts, d);
+  }
+  return emit_dex_bytes(set, &bindings, diags, nullptr);
+}
+
+// 在字符串区等长替换一段字符串内容（长度须相等）。
+static bool patch_string_content(std::vector<uint8_t>& bytes,
+                                 const std::string& from,
+                                 const std::string& to) {
+  if (from.size() != to.size()) return false;
+  uint32_t n = dextest::rd32(bytes, 56);
+  uint32_t off = dextest::rd32(bytes, 60);
+  for (uint32_t i = 0; i < n; ++i) {
+    uint32_t sdo = dextest::rd32(bytes, off + i * 4);
+    size_t pos = sdo;
+    uint64_t len = 0;
+    if (!dextest::read_uleb(bytes, pos, len)) return false;
+    size_t content = pos;
+    std::string s;
+    while (pos < bytes.size() && bytes[pos] != 0)
+      s.push_back(static_cast<char>(bytes[pos++]));
+    if (s == from) {
+      std::memcpy(bytes.data() + content, to.data(), to.size());
+      return true;
+    }
+  }
+  return false;
+}
+
+// map_list 里找某类型条目的偏移（-1 表示无）。
+static int32_t map_entry_off(const std::vector<uint8_t>& bytes,
+                             uint16_t want) {
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  uint32_t count = dextest::rd32(bytes, map_off);
+  for (uint32_t i = 0; i < count; ++i) {
+    uint16_t type = dextest::rd16(bytes, map_off + 4 + i * 12);
+    if (type == want)
+      return static_cast<int32_t>(
+          dextest::rd32(bytes, map_off + 4 + i * 12 + 8));
+  }
+  return -1;
+}
+
+// 132：注解可见性字节非法、注解 type_idx 越界。
+static void test_annotation_item_assertions() {
+  std::vector<uint8_t> good = good_js_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(good, diags), "注解 DEX 正向须通过");
+  }
+  int32_t item_off = map_entry_off(good, 0x2004);
+  CHECK(item_off > 0);
+  if (item_off <= 0) return;
+  {
+    // 可见性字节非法（0x01 → 0x03）。
+    std::vector<uint8_t> bad = good;
+    CHECK(bad[item_off] == 0x01);
+    bad[item_off] = 0x03;
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 132), "注解可见性非法 -> 132");
+  }
+  {
+    // type_idx 越界（单字节 uleb 改为 0x7F，类型表远小于 127 项）。
+    std::vector<uint8_t> bad = good;
+    bad[item_off + 1] = 0x7F;
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 132), "注解 type_idx 越界 -> 132");
+  }
+}
+
+// 含 $ 合成名的 DEX（类 test/Foo$12 + 方法 $code$12），供 133 用。
+static std::vector<uint8_t> good_dollar_dex() {
+  Diagnostics diags;
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass cls;
+  cls.binary_name = "test/Foo$12";
+  cls.super_name = "java/lang/Object";
+  CarrierMethod m;
+  m.name = "$code$12";
+  m.descriptor = "()V";
+  m.access_flags = 0x1 | 0x8 | 0x100;  // PUBLIC|STATIC|NATIVE
+  cls.methods.push_back(m);
+  set.classes.push_back(cls);
+  return emit_dex_bytes(set, nullptr, diags, nullptr);
+}
+
+// 133：定义方法名含 $ 但不是 $code$<数字>；定义类名含 $ 但尾不是
+// Code/数字。等长补丁不改变字符串/类型/方法三张表的排序（均按索引
+// 比较），只触发 133。
+static void test_synthetic_naming_assertions() {
+  std::vector<uint8_t> good = good_dollar_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(good, diags), "$ 命名 DEX 正向须通过");
+  }
+  {
+    std::vector<uint8_t> bad = good;
+    CHECK(patch_string_content(bad, "$code$12", "$code$AB"));
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 133), "方法名 $code$AB -> 133");
+  }
+  {
+    std::vector<uint8_t> bad = good;
+    CHECK(patch_string_content(bad, "Ltest/Foo$12;", "Ltest/Foo$Ba;"));
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 133), "类名 Foo$Ba -> 133");
+  }
+}
+
+// 134：debug_info 行号倒退（首个特殊操作码 0x0e → 0x0d，
+// line_delta -1）。
+static void test_debug_info_line_regression() {
+  std::vector<uint8_t> good = good_carrier_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(good);
+  const dextest::TestMethod* m = nullptr;
+  for (const auto& tm : methods) {
+    if (tm.debug_off != 0) {
+      m = &tm;
+      break;
+    }
+  }
+  CHECK(m != nullptr);
+  if (m == nullptr) return;
+  size_t pos = m->debug_off;
+  uint64_t line_start = 0, params = 0;
+  CHECK(dextest::read_uleb(good, pos, line_start));
+  CHECK(dextest::read_uleb(good, pos, params));
+  CHECK(pos < good.size() && good[pos] == 0x06);  // SET_PROLOGUE_END
+  size_t special_off = pos + 1;
+  CHECK(special_off < good.size() && good[special_off] == 0x0e);
+  if (special_off >= good.size() || good[special_off] != 0x0e) return;
+  std::vector<uint8_t> bad = good;
+  bad[special_off] = 0x0d;  // line_delta -1：行号倒退
+  refix(bad);
+  CHECK_MSG(verify_fails_item(bad, 134), "debug_info 行号倒退 -> 134");
+}
+
+// 双接口 DEX，供 135 用。
+static std::vector<uint8_t> good_iface_dex() {
+  Diagnostics diags;
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass cls;
+  cls.binary_name = "test/DupIface";
+  cls.super_name = "java/lang/Object";
+  // interfaces 存二进制名（无 L...; 包裹，与模板表同形）。
+  cls.interfaces = {"android/speech/tts/TextToSpeech$OnInitListener",
+                    "android/view/View$OnTouchListener"};
+  CarrierMethod m;
+  m.name = "m";
+  m.descriptor = "()V";
+  m.access_flags = 0x1 | 0x8 | 0x100;  // PUBLIC|STATIC|NATIVE
+  cls.methods.push_back(m);
+  set.classes.push_back(cls);
+  return emit_dex_bytes(set, nullptr, diags, nullptr);
+}
+
+// 按描述符找类型索引（-1 表示无）。
+static int32_t find_type_idx(const std::vector<uint8_t>& b,
+                             const std::string& want) {
+  uint32_t n = dextest::rd32(b, 64);
+  uint32_t off = dextest::rd32(b, 68);
+  uint32_t soff = dextest::rd32(b, 60);
+  for (uint32_t i = 0; i < n; ++i) {
+    uint32_t sidx = dextest::rd32(b, off + i * 4);
+    uint32_t sdo = dextest::rd32(b, soff + sidx * 4);
+    size_t pos = sdo;
+    uint64_t len = 0;
+    dextest::read_uleb(b, pos, len);
+    std::string s;
+    while (pos < b.size() && b[pos] != 0)
+      s.push_back(static_cast<char>(b[pos++]));
+    if (s == want) return static_cast<int32_t>(i);
+  }
+  return -1;
+}
+
+// 135：接口重复、接口是类自身、接口是父类。校验器不查 type_list
+// 排序（只查对齐与合法性），三处补丁直达 135。
+static void test_interface_assertions() {
+  std::vector<uint8_t> good = good_iface_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(good, diags), "双接口 DEX 正向须通过");
+  }
+  uint32_t class_defs_off = dextest::rd32(good, 100);
+  // class_def：class_idx +0、access +4、superclass +8、interfaces_off +12。
+  uint32_t ifaces_off = dextest::rd32(good, class_defs_off + 12);
+  CHECK(ifaces_off != 0);
+  if (ifaces_off == 0) return;
+  // type_list：u32 大小（规范如此，非 uleb；D-INT-37 的 d8 实测
+  // “6 字节项后补 2 字节”即 4 字节 size + 1 项）+ u16 条目。
+  CHECK(dextest::rd32(good, ifaces_off) == 0x02);
+  size_t e0 = ifaces_off + 4;
+  size_t e1 = ifaces_off + 6;
+  uint16_t t0 = dextest::rd16(good, e0);
+  uint16_t t1 = dextest::rd16(good, e1);
+  CHECK(t0 != t1);
+  uint32_t class_idx = dextest::rd32(good, class_defs_off);
+  int32_t super_idx = find_type_idx(good, "Ljava/lang/Object;");
+  CHECK(super_idx >= 0);
+  auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  };
+  {
+    std::vector<uint8_t> bad = good;
+    put16(bad, e1, t0);  // 第二项改为第一项：重复
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 135), "接口重复 -> 135");
+  }
+  {
+    std::vector<uint8_t> bad = good;
+    put16(bad, e0, static_cast<uint16_t>(class_idx));  // 接口是类自身
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 135), "接口是类自身 -> 135");
+  }
+  {
+    std::vector<uint8_t> bad = good;
+    put16(bad, e0, static_cast<uint16_t>(super_idx));  // 接口是父类
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 135), "接口是父类 -> 135");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_bad_magic();
@@ -1196,6 +1474,11 @@ int main() {
   test_try_assertions();
   test_synth_dex_passes();
   test_synth_iput_assertions();
+  // 第 3 段 W5：校验项 132–135。
+  test_annotation_item_assertions();
+  test_synthetic_naming_assertions();
+  test_debug_info_line_regression();
+  test_interface_assertions();
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

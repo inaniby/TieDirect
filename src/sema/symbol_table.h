@@ -56,6 +56,7 @@ struct Symbol {
   bool is_virtual_event = false;  // @虚拟事件
   bool is_async = false;          // @异步方法 (annotation only)
   bool is_operator = false;       // @运算符重载
+  bool is_js_interface = false;   // @JavascriptInterface（第 3 段 W5）
   bool no_create = false;         // @禁止创建对象
   bool is_builtin = false;        // compiler-provided (文本/活动/文本框)
   bool is_generic = false;        // generic class / generic instance

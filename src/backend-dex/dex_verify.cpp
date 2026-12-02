@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 
@@ -637,6 +638,19 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     if (!read_type_list(interfaces_off, ifaces)) {
       return fail(48, "接口 type_list 非法");
     }
+    // 第 3 段 W5，校验项 135：接口无重复、不是类自身、不是父类。
+    {
+      std::set<uint16_t> seen_ifaces;
+      for (uint16_t t : ifaces) {
+        if (!seen_ifaces.insert(t).second) {
+          return fail(135, "接口 type_list 有重复");
+        }
+        if (t == class_idx) return fail(135, "接口是类自身");
+        if (super_idx != 0xFFFFFFFF && t == super_idx) {
+          return fail(135, "接口是父类");
+        }
+      }
+    }
     if (class_data_off == 0 || class_data_off >= b.size()) {
       return fail(49, "class_data_off 非法");
     }
@@ -660,6 +674,10 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   };
   std::vector<CodeInfo> codes;
   std::vector<uint32_t> debug_offs;
+  // 第 3 段 W5，校验项 133 用：class_data 里定义的方法名（native
+  // 与非 native 均含；只查定义方法，不查引用——平台方法名从不含
+  // '$'，但引用表里的名字不是本文件的定义）。
+  std::vector<std::string> defined_method_names;
   for (const ClassInfo& ci : classes) {
     size_t pos = ci.class_data_off;
     uint64_t static_fields = 0, instance_fields = 0, direct = 0, virt = 0;
@@ -699,6 +717,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         bool is_native = (access & 0x100) != 0;
         if (is_native && code_off != 0) return false;  // native 方法无 code
         if (!is_native && code_off == 0) return false;  // 非 native 须有 code
+        defined_method_names.push_back(method_name[prev]);
         if (code_off != 0) {
           if (code_off % 4 != 0 || code_off >= b.size()) return false;
           codes.push_back(CodeInfo{});
@@ -998,6 +1017,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       }
     }
     int64_t line = static_cast<int64_t>(line_start);
+    int64_t prev_line = line;  // 第 3 段 W5，校验项 134：行号单调不减。
     uint32_t address = 0;
     bool ended = false;
     while (pos < b.size()) {
@@ -1014,6 +1034,8 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         if (!read_sleb(b, pos, v)) return fail(77, "DBG_ADVANCE_LINE 截断");
         line += v;
         if (line < 0) return fail(78, "debug_info 行号为负");
+        if (line < prev_line) return fail(134, "debug_info 行号倒退");
+        prev_line = line;
       } else if (op == 0x03) {  // DBG_START_LOCAL
         uint64_t reg = 0, name = 0, type = 0;
         if (!read_uleb(b, pos, reg) || !read_uleb(b, pos, name) ||
@@ -1041,6 +1063,8 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         address += static_cast<uint32_t>(v / 15);
         line += (v % 15) - 4;
         if (line < 0) return fail(84, "debug_info 行号为负");
+        if (line < prev_line) return fail(134, "debug_info 行号倒退");
+        prev_line = line;
       }
     }
     if (!ended) return fail(85, "debug_info 缺少 DBG_END_SEQUENCE");
@@ -1085,8 +1109,10 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       // class_def（0x0001–0x0006）、type_list（0x1001）、code（0x2001）、
       // annotations_directory（0x2006）。string_data（0x2002）、
       // class_data（0x2000）、debug_info（0x2003）不在内（W0 实测）。
-      // 注意：0x2007 不存在；0x2006 是注解目录不是 debug_info——
-      // 发射器与校验器曾各持一份错表（D-INT-36），此处已按规范订正。
+      // 0x2004 是 annotation_item、0x2007 是 annotation_set_item，
+      // 两者皆存在且亦不须对齐（第 3 段 W5 订正：此处旧注释称
+      // “0x2007 不存在”是错的——发射器与校验器曾各持一份错表，
+      // D-INT-36；规范的 map 类型码见 DEX 格式文档）。
       bool needs_align =
           (type >= 0x0001 && type <= 0x0006) || type == 0x1001 ||
           type == 0x2001 || type == 0x2006;
@@ -1210,6 +1236,191 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
                                std::to_string(method_ids_size));
         }
         pos += 8;
+      }
+    }
+  }
+  // -- 第 3 段 W5，校验项 132：注解深层有效性。114 只断言目录头与
+  // 索引范围；此处沿目录 → 集 → 项 → encoded_annotation 逐层解析：
+  // 可见性字节 ∈ {0,1,2}、type_idx 合法、encoded_value 按规范跳过
+  // 并核对其中引用的 string/type/field/method/proto 索引；有注解
+  // 时 map 里须有 0x2004（首项偏移）与 0x2007（首集偏移）条目。
+  {
+    // encoded_value 跳过器（规范值：定长型的 value_arg+1 为字节数
+    // 且不得超该型宽度；uleb 型须 value_arg == 0；array/annotation
+    // 递归；boolean/null 无负载）。本文件独立拼写，不共用发射器
+    // 的编码表（D-INT-30）。
+    std::function<bool(size_t&)> skip_encoded_value =
+        [&](size_t& pos) -> bool {
+      if (pos >= b.size()) return false;
+      uint8_t head = b[pos++];
+      uint8_t type = head & 0x1F;
+      uint8_t arg = (head >> 5) & 0x07;
+      switch (type) {
+        case 0x00: case 0x02: case 0x03: case 0x04: case 0x06:
+        case 0x10: case 0x11: {
+          uint8_t max_bytes = 1;
+          if (type == 0x02 || type == 0x03) max_bytes = 2;
+          if (type == 0x04 || type == 0x10) max_bytes = 4;
+          if (type == 0x06 || type == 0x11) max_bytes = 8;
+          if (arg + 1 > max_bytes) return false;
+          if (pos + arg + 1 > b.size()) return false;
+          pos += arg + 1;
+          return true;
+        }
+        case 0x15: case 0x17: case 0x18: case 0x19: case 0x1a: {
+          if (arg != 0) return false;
+          uint64_t idx = 0;
+          if (!read_uleb(b, pos, idx)) return false;
+          if (type == 0x15 && idx >= proto_ids_size) return false;
+          if (type == 0x17 && idx >= string_ids_size) return false;
+          if (type == 0x18 && idx >= type_ids_size) return false;
+          if (type == 0x19 && idx >= field_ids_size) return false;
+          if (type == 0x1a && idx >= method_ids_size) return false;
+          return true;
+        }
+        case 0x16: {  // method_handle：2 个 uleb
+          if (arg != 0) return false;
+          uint64_t a = 0, c = 0;
+          return read_uleb(b, pos, a) && read_uleb(b, pos, c);
+        }
+        case 0x1b: {  // enum：type_idx + name_idx
+          if (arg != 0) return false;
+          uint64_t t = 0, n = 0;
+          if (!read_uleb(b, pos, t) || !read_uleb(b, pos, n)) return false;
+          return t < type_ids_size && n < string_ids_size;
+        }
+        case 0x1c: {  // array：size + 元素
+          if (arg != 0) return false;
+          uint64_t n = 0;
+          if (!read_uleb(b, pos, n)) return false;
+          for (uint64_t i = 0; i < n; ++i)
+            if (!skip_encoded_value(pos)) return false;
+          return true;
+        }
+        case 0x1d: {  // annotation：type_idx + size + 元素
+          if (arg != 0) return false;
+          uint64_t t = 0, n = 0;
+          if (!read_uleb(b, pos, t) || !read_uleb(b, pos, n)) return false;
+          if (t >= type_ids_size) return false;
+          for (uint64_t i = 0; i < n; ++i) {
+            uint64_t name = 0;
+            if (!read_uleb(b, pos, name)) return false;
+            if (name >= string_ids_size) return false;
+            if (!skip_encoded_value(pos)) return false;
+          }
+          return true;
+        }
+        case 0x1e: case 0x1f:  // null / boolean：无负载
+          return arg <= 1;
+        default:
+          return false;
+      }
+    };
+    auto check_ann_set = [&](uint32_t set_off, uint32_t& first_item_off,
+                             bool& any_item) {
+      if (set_off == 0 || set_off + 4 > b.size()) return false;
+      uint32_t size = rd32(b, set_off);
+      if (set_off + 4 + size * 4 > b.size()) return false;
+      for (uint32_t j = 0; j < size; ++j) {
+        uint32_t item_off = rd32(b, set_off + 4 + j * 4);
+        if (item_off == 0 || item_off >= b.size()) return false;
+        if (!any_item || item_off < first_item_off) first_item_off = item_off;
+        any_item = true;
+        uint8_t vis = b[item_off];
+        if (vis > 2) return false;
+        size_t pos = item_off + 1;
+        uint64_t type_idx = 0;
+        if (!read_uleb(b, pos, type_idx)) return false;
+        if (type_idx >= type_ids_size) return false;
+        uint64_t ann_size = 0;
+        if (!read_uleb(b, pos, ann_size)) return false;
+        for (uint64_t i = 0; i < ann_size; ++i) {
+          uint64_t name_idx = 0;
+          if (!read_uleb(b, pos, name_idx)) return false;
+          if (name_idx >= string_ids_size) return false;
+          if (!skip_encoded_value(pos)) return false;
+        }
+      }
+      return true;
+    };
+    std::set<uint32_t> dir_set;
+    for (uint32_t a : annotations_offs)
+      if (a != 0) dir_set.insert(a);
+    bool any_item = false, any_set = false;
+    uint32_t first_item_off = 0, first_set_off = 0;
+    for (uint32_t dir_off : dir_set) {
+      size_t pos = dir_off;
+      if (pos + 16 > b.size()) return fail(132, "annotations_directory 头截断");
+      uint32_t fields_size = rd32(b, pos + 4);
+      uint32_t methods_size = rd32(b, pos + 8);
+      uint32_t params_size = rd32(b, pos + 12);
+      pos += 16;
+      auto walk = [&](uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+          if (pos + 8 > b.size()) return false;
+          pos += 4;  // 索引已由 114 断言合法
+          uint32_t set_off = rd32(b, pos);
+          pos += 4;
+          // 集偏移为 0 即该字段/方法无注解（规范允许；旧测试的
+          // craft_ann_dir_dex 正是此形态）——不校验、不计入 map 核对。
+          if (set_off == 0) continue;
+          if (!any_set || set_off < first_set_off) first_set_off = set_off;
+          any_set = true;
+          if (!check_ann_set(set_off, first_item_off, any_item))
+            return false;
+        }
+        return true;
+      };
+      if (!walk(fields_size) || !walk(methods_size) || !walk(params_size))
+        return fail(132, "注解集/项解析失败");
+    }
+    auto find_map = [&](uint16_t want) -> const MapEntry* {
+      for (const auto& e : map_entries)
+        if (e.type == want) return &e;
+      return nullptr;
+    };
+    if (any_item) {
+      const MapEntry* e = find_map(0x2004);
+      if (e == nullptr || e->off != first_item_off)
+        return fail(132, "map 缺少 annotation_item 条目或首偏移不符");
+    }
+    if (any_set) {
+      const MapEntry* e = find_map(0x2007);
+      if (e == nullptr || e->off != first_set_off)
+        return fail(132, "map 缺少 annotation_set_item 条目或首偏移不符");
+    }
+  }
+  // -- 第 3 段 W5，校验项 133：合成命名形态。定义类中含 '$' 的类名
+  // 末段须为 "$Code"（持有类）或 "$<数字>"（合成内部类）；定义方法
+  // 中含 '$' 的方法名须为 "$code$<数字>"。只查定义类/定义方法：
+  // 平台类型（如 TextToSpeech$OnInitListener）在类型表里同样含
+  // '$'，但不是本文件定义的类，不得误判。
+  {
+    auto is_digits = [](const std::string& s) {
+      if (s.empty()) return false;
+      for (char c : s)
+        if (c < '0' || c > '9') return false;
+      return true;
+    };
+    for (const ClassInfo& ci : classes) {
+      std::string desc = type_desc(ci.class_idx);
+      if (desc.size() < 2 || desc.front() != 'L' || desc.back() != ';')
+        continue;
+      std::string bin = desc.substr(1, desc.size() - 2);
+      size_t slash = bin.rfind('/');
+      std::string last =
+          slash == std::string::npos ? bin : bin.substr(slash + 1);
+      size_t dollar = last.rfind('$');
+      if (dollar == std::string::npos) continue;
+      std::string tail = last.substr(dollar + 1);
+      if (tail != "Code" && !is_digits(tail)) {
+        return fail(133, "类名含 $ 但不是 $Code/$<数字> 形态：" + bin);
+      }
+    }
+    for (const std::string& n : defined_method_names) {
+      if (n.find('$') == std::string::npos) continue;
+      if (n.rfind("$code$", 0) != 0 || !is_digits(n.substr(6))) {
+        return fail(133, "方法名含 $ 但不是 $code$<数字> 形态：" + n);
       }
     }
   }

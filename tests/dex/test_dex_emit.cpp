@@ -12,6 +12,8 @@
 #include "backend-dex/dex_debug.h"
 #include "backend-dex/dex_emit.h"
 #include "backend-dex/dex_verify.h"
+#include "binding/binding_table.h"
+#include "binding/class_file.h"
 #include "dex_test_reader.h"
 
 using namespace tiedirect;
@@ -1079,6 +1081,359 @@ static void test_emit_iput_self_check() {
         std::string::npos);
 }
 
+// ---- 第 3 段 W5：E-1–E-7 查漏补缺测试 ----
+
+// E-4：多点 debug_info 编码（ADVANCE_PC / ADVANCE_LINE 跳变）。
+// line_start=10，映射点 (0,10) (3,12) (20,12) (21,50)：
+//   p0：delta (0,0) → 特殊 0x0e；
+//   p1：delta (3,2) → 特殊 0x0a+3*15+6 = 0x3d；
+//   p2：addr delta 17 ≥ 15 → ADVANCE_PC 0x01 + 0x11，再特殊 0x0e；
+//   p3：line delta 38 > 10 → ADVANCE_PC 0x01 + 0x01、ADVANCE_LINE
+//        0x02 + sleb(38)=0x26，再特殊 0x0e。
+static void test_debug_info_encoder_multi_point() {
+  Diagnostics diags;
+  std::vector<uint8_t> dbg =
+      emit_debug_info(10, {{0, 10}, {3, 12}, {20, 12}, {21, 50}}, diags);
+  CHECK(!diags.has_errors());
+  std::vector<uint8_t> want = {0x0a, 0x00, 0x06, 0x0e, 0x3d, 0x01, 0x11,
+                               0x0e, 0x01, 0x01, 0x02, 0x26, 0x0e, 0x07,
+                               0x00};
+  CHECK(dbg == want);
+}
+
+// E-3 查漏补缺（W2 编码已落地，此处只贯通 IR→code_item 链路）：带 try
+// 的方法 + 多点 debug_positions → 发射 → 独立校验；catch-all 仍编为
+// handler size 0x00（AOSP 规范；设计 §4.1 E-3 的 NO_INDEX 写法是错的）。
+static void test_emit_try_with_debug_positions() {
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass cls;
+  cls.binary_name = "test/TryDebug";
+  cls.super_name = "java/lang/Object";
+  CarrierMethod m;
+  m.name = "demo";
+  m.descriptor = "()V";
+  m.access_flags = 0x1 | 0x8;  // PUBLIC|STATIC
+  m.code = {0x0027, 0x000e, 0x000d, 0x0027};  // throw, ret, move-ex, throw
+  m.registers_size = 1;
+  m.ins_size = 0;
+  m.outs_size = 0;
+  m.debug_line = 10;
+  m.debug_positions = {{0, 10}, {2, 12}};
+  DexTryItem t;
+  t.start_addr = 0;
+  t.insn_count = 1;
+  DexTryHandler h;  // 空 type_desc = catch-all
+  h.handler_addr = 2;
+  t.handlers = {h};
+  m.tries = {t};
+  cls.methods.push_back(m);
+  set.classes.push_back(cls);
+  Diagnostics diags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(bytes, vdiags), "try+debug DEX 须通过独立校验");
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  CHECK(methods.size() == 1);
+  if (methods.empty()) return;
+  // catch-all 的 handler size 字节为 0x00。
+  {
+    size_t base = methods[0].code_off;
+    CHECK(dextest::rd16(bytes, base + 6) == 1);  // tries_size
+    uint32_t insns = dextest::rd32(bytes, base + 12);
+    CHECK(insns == 4);
+    size_t try_base = base + 16 + insns * 2;
+    uint16_t hoff = dextest::rd16(bytes, try_base + 4);
+    size_t list = base + hoff;
+    CHECK(bytes[list - 1] == 0x01);  // handler list count
+    CHECK(bytes[list] == 0x00);      // size 0 = pure catch-all
+    CHECK(bytes[list + 1] == 0x02);  // catch-all addr
+  }
+  // debug_info 为多点编码：{0x0a,0x00,0x06,0x0e,0x2e,0x07,0x00}
+  // （p1：addr delta 2、line delta 2 → 特殊 0x0a+2*15+6 = 0x2e）。
+  {
+    CHECK(methods[0].debug_off != 0);
+    size_t off = methods[0].debug_off;
+    std::vector<uint8_t> want = {0x0a, 0x00, 0x06, 0x0e, 0x2e, 0x07, 0x00};
+    CHECK(off + want.size() <= bytes.size());
+    if (off + want.size() <= bytes.size()) {
+      CHECK(std::vector<uint8_t>(bytes.begin() + off,
+                                 bytes.begin() + off + want.size()) == want);
+    }
+  }
+}
+
+// E-5：7 类同发（Activity + 模板 5 类 + JS 类）→ class_defs 按 class_idx
+// 排序、方法引用去重、两次发射逐字节确定。
+static IrType w5_text_type() {
+  IrType t;
+  t.kind = IrTypeKind::Text;
+  return t;
+}
+static IrType w5_class_type(const std::string& name) {
+  IrType t;
+  t.kind = IrTypeKind::Class;
+  t.qualified_name = name;
+  return t;
+}
+static IrModule make_all_templates_ir() {
+  IrModule ir = make_ir({"网页加载完毕", "网页加载失败", "网页加载进度",
+                         "网页脚本弹窗", "语音合成就绪", "语音朗读开始",
+                         "语音朗读完成", "语音朗读失败", "悬浮窗触摸"});
+  IrFunction greet;
+  greet.qualified_name = "示例.桥接.JsBridge.问候";
+  greet.class_name = "示例.桥接.JsBridge";
+  greet.is_js_interface = true;
+  greet.signature.name = "问候";
+  greet.signature.qualified_name = greet.qualified_name;
+  greet.signature.return_type = w5_text_type();
+  greet.signature.has_this = true;
+  greet.signature.this_type = w5_class_type("示例.桥接.JsBridge");
+  greet.signature.params = {w5_text_type()};
+  greet.params = {IrParam{"本对象", w5_class_type("示例.桥接.JsBridge"), 0},
+                  IrParam{"参数0", w5_text_type(), 1}};
+  greet.range = make_range(0, 30, 1);
+  ir.functions.push_back(greet);
+  return ir;
+}
+static void test_emit_many_classes_sorted_and_dedup() {
+  Diagnostics diags;
+  IrModule ir = make_all_templates_ir();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 7);  // Activity + 模板 5 类 + JS 类
+  if (set.classes.size() != 7) return;
+  DexEmitStats stats;
+  std::vector<uint8_t> bytes =
+      emit_dex_bytes(set, nullptr, diags, &stats);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(bytes, vdiags), "7 类 DEX 须通过独立校验");
+  // class_defs 在文件里按 class_idx 递增，且名字顺序与描述符排序一致。
+  {
+    uint32_t n = dextest::rd32(bytes, 96);
+    uint32_t off = dextest::rd32(bytes, 100);
+    CHECK(n == 7);
+    std::vector<std::string> descs;
+    uint32_t prev = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      uint32_t idx = dextest::rd32(bytes, off + i * 32);
+      if (i > 0) CHECK(prev <= idx);
+      prev = idx;
+      descs.push_back(type_desc_at(bytes, idx));
+    }
+    std::vector<std::string> want = {
+        "Lcom/example/demo/JsBridge;",
+        "Lcom/example/demo/TieDirectActivity;",
+        "Lcom/example/demo/TieDirectOverlayListener;",
+        "Lcom/example/demo/TieDirectTtsInitListener;",
+        "Lcom/example/demo/TieDirectTtsProgressListener;",
+        "Lcom/example/demo/TieDirectWebChromeClient;",
+        "Lcom/example/demo/TieDirectWebViewClient;",
+    };
+    CHECK(descs == want);
+  }
+  // 方法引用去重：Object.<init> 只出现一次；stats 计数与排表一致。
+  {
+    Diagnostics d2;
+    DexRefTables tables = build_ref_tables(set, d2);
+    CHECK(!d2.has_errors());
+    CHECK(stats.method_ref_count == tables.methods.size());
+    CHECK(stats.field_ref_count == tables.fields.size());
+    size_t obj_init = 0;
+    for (const auto& mr : tables.methods) {
+      if (mr.class_desc == "Ljava/lang/Object;" && mr.name == "<init>" &&
+          mr.proto == "()V")
+        ++obj_init;
+    }
+    CHECK(obj_init == 1);
+  }
+  // 确定性：两次发射逐字节相同。
+  {
+    Diagnostics d3;
+    std::vector<uint8_t> bytes2 =
+        emit_dex_bytes(set, nullptr, d3, nullptr);
+    CHECK(!d3.has_errors());
+    CHECK(bytes == bytes2);
+  }
+}
+
+static CarrierSet make_many_methods_set(size_t n) {
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass cls;
+  cls.binary_name = "test/Big";
+  cls.super_name = "java/lang/Object";
+  for (size_t i = 0; i < n; ++i) {
+    CarrierMethod m;
+    m.name = "m" + std::to_string(i);
+    m.descriptor = "()V";
+    m.access_flags = 0x1 | 0x8 | 0x100;  // PUBLIC|STATIC|NATIVE
+    m.registers_size = 0;
+    m.ins_size = 0;
+    m.outs_size = 0;
+    cls.methods.push_back(m);
+  }
+  set.classes.push_back(cls);
+  return set;
+}
+
+// E-6：方法引用数上限 65,536（TD-D-102）。65537 个方法引用 →
+// TD-D-102，返回空。注意：恰 65536 个引用的成功发射不在套件内覆盖——
+// build_ref_tables 在该规模下是二次的（add_method 去重线性扫描 +
+// 方法排序比较器每次调带堆分配 UTF-16 键的 string_index，单建表约
+// 35 秒），发射器 class_data 布局每方法又调两次线性 method_index，
+// 65,536 引用完整发射实测超过 10 分钟。把查找改成二分/索引映射是
+// 共享已验证代码的性能改动，超出 W5 的 E-6 范围（计数与报错），
+// 记为后续事项，见报告。
+static void test_emit_method_ref_limit() {
+  // 65537 个方法引用 → TD-D-102，返回空。
+  CarrierSet set = make_many_methods_set(65537);
+  Diagnostics diags;
+  std::vector<uint8_t> bytes =
+      emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK(bytes.empty());
+  CHECK(diags.has_errors());
+  CHECK(diags.first_error().code == "TD-D-102");
+}
+
+// E-7：合成名含 $（$code$12、Foo$12）与 $ 类型描述符的发射与校验。
+static void test_emit_dollar_names() {
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass inner;
+  inner.binary_name = "test/Foo$12";
+  inner.super_name = "java/lang/Object";
+  CarrierMethod code;
+  code.name = "$code$12";
+  code.descriptor = "()V";
+  code.access_flags = 0x1 | 0x8 | 0x100;  // PUBLIC|STATIC|NATIVE
+  inner.methods.push_back(code);
+  set.classes.push_back(inner);
+  CarrierClass holder;
+  holder.binary_name = "test/Holder";
+  holder.super_name = "java/lang/Object";
+  CarrierField f;
+  f.name = "bar";
+  f.type = "Ltest/Foo$12;";
+  f.access_flags = 0x1;  // PUBLIC
+  holder.fields.push_back(f);
+  set.classes.push_back(holder);
+  Diagnostics diags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(bytes, vdiags), "$ 命名 DEX 须通过独立校验");
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  bool found = false;
+  for (const auto& m : methods)
+    if (m.name == "$code$12") found = true;
+  CHECK(found);
+  // 类型描述符 "Ltest/Foo$12;" 以 MUTF-8 原样出现在字符串区（$ 是
+  // 普通 ASCII，不转义）。
+  {
+    const std::string needle = "Ltest/Foo$12;";
+    bool present = false;
+    for (size_t i = 0; i + needle.size() <= bytes.size(); ++i) {
+      if (std::memcmp(bytes.data() + i, needle.data(), needle.size()) == 0) {
+        present = true;
+        break;
+      }
+    }
+    CHECK(present);
+  }
+}
+
+// E-1：注解发射往返。绑定表含 JavascriptInterface → 通过且 map 有
+// 0x2004/0x2007；绑定表缺该类 → TD-D-116。
+static BindingTable make_js_annotation_bindings(bool with_annotation) {
+  BindingTable t;
+  if (with_annotation) {
+    Diagnostics d;
+    BindingOptions opts;
+    ParsedClass pc;
+    pc.binary_name = "android/webkit/JavascriptInterface";
+    pc.super_name = "java/lang/Object";
+    pc.access_flags = 0x0021;
+    pc.major = 52;
+    pc.sha256 = "test-platform-android/webkit/JavascriptInterface";
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = "android/webkit/JavascriptInterface.class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  }
+  return t;
+}
+static bool map_has_type(const std::vector<uint8_t>& bytes, uint16_t want) {
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  uint32_t count = dextest::rd32(bytes, map_off);
+  for (uint32_t i = 0; i < count; ++i) {
+    uint16_t type = dextest::rd16(bytes, map_off + 4 + i * 12);
+    if (type == want) return true;
+  }
+  return false;
+}
+// E-1 测试用的最小 JS IR（与 test_carrier_templates.cpp 的 make_js_ir
+// 同构，独立拼写）：一个带 @JavascriptInterface 的方法。
+static IrModule make_w5_js_ir() {
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"桥.t"};
+  IrFunction greet;
+  greet.qualified_name = "示例.桥接.JsBridge.问候";
+  greet.class_name = "示例.桥接.JsBridge";
+  greet.is_js_interface = true;
+  greet.signature.name = "问候";
+  greet.signature.qualified_name = greet.qualified_name;
+  greet.signature.return_type = w5_text_type();
+  greet.signature.has_this = true;
+  greet.signature.this_type = w5_class_type("示例.桥接.JsBridge");
+  greet.signature.params = {w5_text_type()};
+  greet.params = {IrParam{"本对象", w5_class_type("示例.桥接.JsBridge"), 0},
+                  IrParam{"参数0", w5_text_type(), 1}};
+  greet.range = make_range(0, 30, 1);
+  ir.functions.push_back(greet);
+  return ir;
+}
+static void test_emit_annotation_round_trip() {
+  Diagnostics diags;
+  IrModule ir = make_w5_js_ir();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 1);  // 仅 JS 类，不牵出 Activity
+  if (set.classes.size() != 1) return;
+  {
+    // 正向：绑定表含 JavascriptInterface → 发射 + 独立校验通过，
+    // map 登记 0x2004（annotation_item）与 0x2007（annotation_set_item）。
+    BindingTable bindings = make_js_annotation_bindings(true);
+    Diagnostics d2;
+    std::vector<uint8_t> bytes =
+        emit_dex_bytes(set, &bindings, d2, nullptr);
+    CHECK(!d2.has_errors());
+    CHECK(!bytes.empty());
+    Diagnostics vdiags;
+    CHECK_MSG(verify_dex_bytes(bytes, vdiags),
+              "注解 DEX 须通过独立校验");
+    CHECK(map_has_type(bytes, 0x2004));
+    CHECK(map_has_type(bytes, 0x2007));
+  }
+  {
+    // 负向：绑定表缺 JavascriptInterface → TD-D-116，返回空。
+    BindingTable bindings = make_js_annotation_bindings(false);
+    Diagnostics d2;
+    std::vector<uint8_t> bytes =
+        emit_dex_bytes(set, &bindings, d2, nullptr);
+    CHECK(bytes.empty());
+    CHECK(d2.has_errors());
+    CHECK(d2.first_error().code == "TD-D-116");
+  }
+}
+
 int main() {
   test_emit_both_carriers();
   test_five_return_forms_exact_opcodes();
@@ -1095,6 +1450,13 @@ int main() {
   test_emit_try_self_check();
   test_emit_synthetic_classes();
   test_emit_iput_self_check();
+  // 第 3 段 W5：E-1–E-7 查漏补缺。
+  test_debug_info_encoder_multi_point();
+  test_emit_try_with_debug_positions();
+  test_emit_many_classes_sorted_and_dedup();
+  test_emit_method_ref_limit();
+  test_emit_dollar_names();
+  test_emit_annotation_round_trip();
   std::printf("dex_emit: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

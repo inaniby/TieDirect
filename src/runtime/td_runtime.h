@@ -244,6 +244,50 @@ void td_on_activity_result(void* env, void* clazz, int64_t handle,
                            void* data);
 void td_on_broadcast(void* env, void* clazz, int64_t handle,
                      void* action);
+// Stage-3 W5 forwarders (design §4.2/§4.3): the five template carrier
+// classes' native methods. Same shape as the three above; W5 bodies
+// only log (the event dispatch is W6's -- there is no event registry
+// for these callbacks yet, and firing into a missing registry would
+// drop the event silently). Boolean forwarders return 0 (false: the
+// safe default -- do not consume the touch / do not override the URL /
+// do not dismiss the JS dialog; W6 replaces the body with the event
+// dispatch and returns the handler's answer).
+//   td_on_page_finished(env, clazz, handle, webview, url)
+//   td_on_received_error(env, clazz, handle, webview, code, desc, url)
+//   td_on_should_override_url_loading(env, clazz, handle, webview, url)
+//   td_on_progress_changed(env, clazz, handle, webview, progress)
+//   td_on_js_alert(env, clazz, handle, webview, url, message, result)
+//   td_on_js_confirm(env, clazz, handle, webview, url, message, result)
+//   td_on_tts_init(env, clazz, handle, status)
+//   td_on_tts_start/done/error(env, clazz, handle, utterance_id)
+//   td_on_overlay_touch(env, clazz, handle, view, event)
+// JS-interface forwarders run on the WebView JS thread, not the main
+// thread: their bodies must never touch UI directly (design §4.3).
+void td_on_page_finished(void* env, void* clazz, int64_t handle,
+                         void* webview, void* url);
+void td_on_received_error(void* env, void* clazz, int64_t handle,
+                          void* webview, int32_t error_code, void* description,
+                          void* failing_url);
+unsigned char td_on_should_override_url_loading(void* env, void* clazz,
+                                                int64_t handle, void* webview,
+                                                void* url);
+void td_on_progress_changed(void* env, void* clazz, int64_t handle,
+                            void* webview, int32_t progress);
+unsigned char td_on_js_alert(void* env, void* clazz, int64_t handle,
+                             void* webview, void* url, void* message,
+                             void* result);
+unsigned char td_on_js_confirm(void* env, void* clazz, int64_t handle,
+                               void* webview, void* url, void* message,
+                               void* result);
+void td_on_tts_init(void* env, void* clazz, int64_t handle, int32_t status);
+void td_on_tts_start(void* env, void* clazz, int64_t handle,
+                     void* utterance_id);
+void td_on_tts_done(void* env, void* clazz, int64_t handle,
+                    void* utterance_id);
+void td_on_tts_error(void* env, void* clazz, int64_t handle,
+                     void* utterance_id);
+unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
+                                  void* view, void* event);
 
 // Pending-callback tables (stage-2 §3.2/§3.5). Kinds share one 16-slot
 // FIFO; a full table makes the registering call fail (the W5/W6
@@ -285,6 +329,14 @@ int td_receiver_lookup(void** handle_out, int32_t* event_no_out);
 //     Any JNI failure (or no activity / no JVM) returns 0.
 //   td_should_show_rationale(permission): Activity's
 //     shouldShowRequestPermissionRationale, same failure rule.
+// One entry of a RegisterNatives table (D-INT-45). Same layout as
+// JNINativeMethod in jni.h: name, signature, function pointer.
+typedef struct {
+  const char* name;
+  const char* signature;
+  void* fn_ptr;
+} TdJNINativeMethod;
+
 //   td_register_carrier_natives(): registers the DEX carrier classes'
 //     native methods with the VM (D-INT-45). Static (by-name)
 //     registration is invisible on device: the .so is loaded by the
@@ -293,14 +345,42 @@ int td_receiver_lookup(void** handle_out, int32_t* event_no_out);
 //     none of the Java_* symbols even though they are exported (device:
 //     twelfth retest, UnsatisfiedLinkError on nativeOnPermissionResult
 //     after the permission dialog was answered). This registers the
-//     three DEX native methods explicitly with their C function
-//     pointers, so no by-name lookup is needed. Idempotent; no-op when
-//     there is no JNIEnv/activity yet, and it skips any method the
-//     carrier class does not declare (a plain NativeActivity app has no
-//     DEX carrier at all). Called from td_input_init once the VM/env/
-//     activity are ready; JNI_OnLoad cannot do it (no activity instance
-//     there, and the app classes are invisible to its FindClass).
+//     fourteen DEX native methods explicitly with their C function
+//     pointers, so no by-name lookup is needed: the Activity's two, the
+//     Receiver's one, and the stage-3 W5 template classes' eleven
+//     (WebViewClient 3, WebChromeClient 3, TTS init 1, TTS progress 3,
+//     overlay 1). Idempotent; no-op when there is no JNIEnv/activity
+//     yet, and it skips any method the carrier class does not declare
+//     (a plain NativeActivity app has no DEX carrier at all). Called
+//     from td_input_init once the VM/env/activity are ready; JNI_OnLoad
+//     cannot do it (no activity instance there, and the app classes are
+//     invisible to its FindClass).
+//   td_register_natives_for_class(dotted_name, methods, count): the
+//     per-class form for JS interface classes (stage-3 W5, design
+//     §4.3): JS method names/signatures are per-app, so they cannot
+//     sit in the static table above. Loads the class via the Activity
+//     class loader (td_jni_load_app_class), probes each method with
+//     GetStaticMethodID (miss = info-level skip, D-INT-46) and
+//     registers the declared ones. Returns the number registered, or
+//     -1 when the class itself cannot be loaded. The per-app call site
+//     (addJavascriptInterface path) is W6's.
 void td_register_carrier_natives(void);
+int32_t td_register_natives_for_class(const char* dotted_name,
+                                      const TdJNINativeMethod* methods,
+                                      int32_t count);
+
+// JS interface instances (stage-3 W5, design §4.3): the WebView holds
+// only a weak reference to the object passed to addJavascriptInterface,
+// so the runtime keeps a global ref per JS interface instance (same
+// .bss global-ref shape as the stage-2 receiver hold, §3.5). Hold is
+// capped at 16 instances (one app rarely exposes more; a 17th hold
+// logs a warn and returns 0). td_js_interface_release_all deletes
+// every held global ref; the onDestroy hook calls it (same hook as
+// the receiver unregister, C-8). td_js_interface_hold_count is the
+// test/observation accessor.
+int32_t td_js_interface_hold(void* instance);
+void td_js_interface_release_all(void);
+int32_t td_js_interface_hold_count(void);
 
 int32_t td_request_permission(void* handle, const TdString* permission,
                               int32_t event_no, int32_t request_code);

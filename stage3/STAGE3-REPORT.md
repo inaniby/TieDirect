@@ -805,3 +805,288 @@
   （B 形态接收者/实参皆无副作用的 #引用点/字面量，故无实际影响；
   Java 的接收者优先顺序仅对有效应接收者有意义，B 形态表达不了）。
 
+## W5：DEX 扩展（发射器 E-1–E-7 + 校验器新增项 + 载体模板 5 类 + JS 接口类 + RegisterNatives 扩展）
+
+### 交付
+
+- 全量套件 **3173/3173**（W4 基线 2759，+414）：native 593（内部
+  550 + external 43；external 曾因 golden 未更新失败 3 项，更新
+  后全过）、binding 105、
+  cli 73、dex 1251（+252：carrier 319、emit 758、verify 135、
+  ir_to_dalvik 35）、hir 33（+1）、ir 69（+1）、lexer 7、manifest 109、
+  packaging 179、parser 9、permission 5、runtime 619（+129）、
+  sema 120（+5）、e2e 1。完整输出见 `~/workspace/w5-full-run.log`。
+- E-1–E-7 落实（逐条）：
+  - **E-1 注解发射：已落地**。`annotations_directory_item` +
+    `annotation_set_item` + `annotation_item` + 零元素
+    `encoded_annotation`；map 登记 0x2004/0x2007；注解类型须在绑
+    定表里可查，否则 TD-D-116；map 登记 0x2006 的条件仍是“某
+    class_def.annotations_off 非 0”（C-11）。发射器自验新增 62
+    （目录/集/项交叉一致）、校验器新增 132（深层解析 + map 首偏
+    移核对）。
+  - **E-2 接口：已落地**。类可声明实现的接口（interfaces
+    type_list，逐项 align4 的例外保留）；载体类实现平台接口时签名
+    须与绑定表一致（TD-D-111 父类/接口存在、缺方法 BND-134、描述
+    符不符 TD-D-117；任一失败该类整类跳过并报用户，不静默缺类，
+    §11 R9）。发射器自验新增 63、校验器新增 135。
+  - **E-3 try：查漏补缺**。W2 的 DEX 编码与校验断言已落地，本轮
+    只贯通 IR→code_item 链路：手建带 try 的方法 + 多点
+    debug_positions → 发射 → 独立校验，catch-all 仍编为 handler
+    size 0x00（AOSP 规范；设计 §4.1 E-3 写的 NO_INDEX 是错的，
+    见偏差 1）。
+  - **E-4 多点 debug_info：查漏补缺**。状态机 W2/W4 已实现完整
+    规则并复用；本轮加多点编码逐字节测试（ADVANCE_PC/LINE 跳变、
+    入口 SET_PROLOGUE_END、出口 SET_EPILOGUE_BEGIN）与校验器新增
+    134（行号单调不减）；模板方法仍为单点 debug_info（固定形态
+    体只有一行映射点，正确）。
+  - **E-5 多类发射：已落地**。7 类同发（Activity + 模板 5 类 +
+    JS 类）→ 发射 → 独立校验：class_defs 按 class_idx 排序、
+    Object.<init> 等方法引用去重、两次发射逐字节确定。
+  - **E-6 字段/方法数扩展：计数与报错已落地，边界成功未覆盖**。
+    65,537 方法引用 → TD-D-102、返回空；恰 65,536 引用的成功发
+    射未在套件内覆盖（性能原因，见遗留 1）。method/field 上限仍
+    65,536，不改；超限走 W7 multidex，不静默截断。
+  - **E-7 字符串与类型扩展：已落地**。MUTF-8 规则不变；合成名
+    `$code$12` 与 `Foo$12`、含 `$` 的类型描述符
+    `Ltest/Foo$12;` 发射 + 独立校验通过（$ 为普通 ASCII）。
+    发射器自验新增 64、校验器新增 133（只查定义类/定义方法；
+    类型表里的平台内部类如 `TextToSpeech$OnInitListener` 不查）。
+- 载体模板 5 类（模板仍是数据，只加表行）：`TieDirectWebViewClient`
+  （onPageFinished、onReceivedError、shouldOverrideUrlLoading）、
+  `TieDirectWebChromeClient`（onProgressChanged、onJsAlert/onJsConfirm，
+  只转事件、不替用户弹框）、`TieDirectTtsInitListener`（onInit）、
+  `TieDirectTtsProgressListener`（onStart/onDone/onError，按
+  utteranceId）、`TieDirectOverlayListener`（onTouch，
+  ACTION_DOWN/MOVE/UP）。方法体为固定形态转发代码（调 native 方法
+  → 事件分发器，沿用第 2 段 §1.2.2 的注册表键与调用约定）；每个
+  模板类的方法签名须与绑定表一致（见 E-2）。
+- JS 接口类（设计 §4.3，Option A）：用户侧结绳类的方法显式标注
+  `@JavascriptInterface` 才暴露；编译器为该类生成 DEX 载体形态：
+  方法上发射 `RuntimeVisibleAnnotations`（注解类型
+  `Landroid/webkit/JavascriptInterface;`），方法体为转发代码
+  （JS 调用 → native 方法 → 结绳方法体）；返回值只许 Java 基本类
+  型、String、void，对象返回值报 TD-D-116；实例由运行时持有全局
+  引用防 GC（16 项持有表，Activity 销毁时删全局引用，与接收器注
+  销同一钩子，C-8）。`addJavascriptInterface` 调用本身走绑定声明
+  （编译器不替用户调）。JS 接口方法的调用线程是 WebView 的 JS 线
+  程（非主线程）——方法体内不得直接碰 UI，已写进演示工程注释与本
+  节；per-app 调用点与 Tie 方法分发表是 W6 的事（见遗留 3）。
+- RegisterNatives 扩展（设计 §4.4）：新增 11 个转发 native 方法
+  一律显式 `RegisterNatives`，注册点仍是 `td_input_init` 里的
+  `td_register_carrier_natives()`（现 14 个：旧 3 + 新 11）；注册
+  表与载体模板表同步维护（套件覆盖对照，见套件一节）；探查按
+  access_flags 分 static/instance（静态用 `GetStaticMethodID`
+  槽位 113，miss 时先打异常原文再清，再记 `not declared, skipped`
+  日志）；`JNI_OnLoad` 不做注册（C-1）；新增缓存项
+  `MotionEvent.getAction()I` 在 `td_jni_init_cache()` 里填充
+  （槽位 8，`TD_JNI_CACHE_COUNT` 8→9；填充失败即 `td_panic`，
+  S2-N33 口径）。
+- sema → HIR → IR 标志贯通：`Symbol.is_js_interface`（方法上的
+  `@JavascriptInterface` 才置位；类/字段上的同名标注不置位）→
+  `HirFunction.is_js_interface` → `IrFunction.is_js_interface`
+  （JS 方法仍是原生方法，不走 `is_dex`）；`"JavascriptInterface"`
+  进 `is_known_annotation`，未知注解仍报 TD-F-303。
+
+### 新诊断码定稿（全仓核对空闲，C-18）
+
+- **TD-D-111**：载体类父类/接口不在绑定表。**首次代码使用**——
+  第 2 段预留（carrier_templates.h 旧注“第 3 段父类核对”），W4
+  未做，W5 落地（carrier_templates.cpp:1097/1105 两处：父类与接
+  口各一）。核对：此前全仓除文档注释外无代码使用。
+- **TD-D-116**：新码（设计附录 A.2 已定）。两处含义：(a) JS 接
+  口方法返回/参数类型不被允许（对象/数组返回值、静态 JS 方法，
+  carrier_templates.cpp:991/1002/1012）；(b) 注解发射失败——注
+  解类型不在绑定表 / 描述符非法（dex_emit.cpp:1083/1091/1099）。
+  核对：此前全仓无代码使用。
+- **TD-D-117**：新码（设计附录 A.2 已定）。载体模板方法在绑定表
+  里但描述符不一致（沿用 TD-D-110 的口径；**TD-D-110 本身代码
+  仍未使用**，只存在于文档）。核对：此前全仓无代码使用。
+- **BND-134**：第 2 段已有码（android_jar.cpp 9 行平台表核对），
+  W5 新用于载体模板平台校验：必需的平台方法签名缺失，缺一行报
+  一个，该载体类整类跳过。套件内仅否定测试出现 1 个（见下）。
+- 其余皆复用既有码：TD-D-102（方法引用超 65,536）、TD-D-107
+  （描述符非法）、TD-D-112（debug_info 行号倒退）、TD-D-114/115
+  （发射器自验/校验器失败——校验项 132–135 均报 TD-D-115，项号
+  在文案里）、TD-D-121（JS 类二进制名冲突）、TD-F-303（未知注解；
+  与“默认参数缺失”共用同一码，第 2 段既有）。
+- **TD-F-516**：仍空闲未用（W2 报告曾暂定为字符串 `==` 警告，
+  从未落地；本轮核对全仓零命中，不占用）。
+- 发射器自验新增项 62/63/64、校验器新增项 132/133/134/135——
+  均为内部检查编号（接 W2/W3 之后：此前 1–131 已用，56/67/108/109
+  空闲未动），不占新诊断码。
+
+### 平台方法签名缺失情况（BND-134，逐条）
+
+- 套件内：**1 个**，只在否定测试
+  `test_platform_missing_method_bnd_134_skips_class` 里：手建绑
+  定表删掉 `WebViewClient.onPageFinished` → 恰 1 个 BND-134，
+  `TieDirectWebViewClient` 整类跳过，其余类继续（Activity +
+  其余模板类仍建出）。其余平台测试全过（全在场、签名不符
+  TD-D-117、缺父类 TD-D-111、无 jar 跳过）。
+- 真实 android.jar：2026-12-03 经 `javap` 核对，
+  `~/workspace/aster-tiecode-plugin/tools/android.jar` 内 5 类
+  模板的全部方法均在（WebViewClient 3 个、WebChromeClient 3 个、
+  OnInitListener 1 个、UtteranceProgressListener 3 个、
+  OnTouchListener 1 个，另 `JavascriptInterface` 注解类与
+  `WebView.addJavascriptInterface` 均在），**预期 0 个 BND-134**。
+- 未做：真实 jar + 模板类的端到端驱动校验（套件只用手建表；
+  cli 的 `build-apk-android-jar-ok` 只建问候程序，不触发模板类；
+  permission-demo 构建不传 `--android-jar`，走跳过分支）。见遗留 2。
+
+### 设计偏差（逐条）
+
+1. **E-3 设计文本错（设计 §4.1 E-3）**：设计写 catch-all 编码为
+   `type_idx = NO_INDEX (0xffffffff)`，是错的。AOSP 规范：纯
+   catch-all 编码为 handler size 0（sleb128 0x00）。W2 已按规范
+   落地，本轮只做查漏补缺（E-3 测试断言 size 字节 0x00），不改
+   设计方向。
+2. **Activity 锚点规则（设计未言明）**：任一载体类都牵出
+   `TieDirectActivity`——运行时经 Activity 运行时类名派生各载
+   体类的点分名，再经其类加载器 loadClass（D-INT-42 的派生形
+   态）；无 Activity 时派生无从谈起，native 注册不到类。接收器
+   走同一派生路径，故只建接收器的应用同样缺锚点：**第 2 段潜伏
+   缺口**（接收器单建的应用在运行时解析不到接收器类），本轮一
+   并关闭。两处旧测试随之改动（`test_broadcast_event_builds_receiver`
+   与 `test_binding_ref_triggers`：类数 1→2，Activity 在前）。
+3. **校验项 134 比 ART 解码严**：ART 只要求 debug_info 能解码，
+   行号倒退在 ART 侧是未定义行为；本轮按发射器不变量收紧——行
+   号单调不减是 `emit_debug_info` 的既有保证（TD-D-112），校验
+   器以项 134 独立复核（D-INT-30：检查与发射零共用代码）。
+4. **平台校验触发条件（设计未言明无 jar 时怎么办）**：实现定为
+   “绑定表无 `java/lang/Object` 锚点即跳过”。驱动仅在
+   `--android-jar` 或声明了依赖时加载 jar；无 jar 时表为空，
+   若照字面跑校验，每个载体类都报 TD-D-111。**全量回归曾因此
+   失败 2 项**（cli `new-permission-demo-builds`、permission
+   `test-perm-build-apk`；同期另 3 项失败是 backend-aarch64 external
+   golden 未更新，见实现决策），修后全绿；
+   回归测试 `test_platform_no_jar_skips_verification`（空表 →
+   不报错、两类照常建出）。jar 已加载但缺某类时仍正常报 TD-D-111。
+5. **0x2007 注释订正**：校验器旧注释称“0x2007 不存在”，实为
+   `ANNOTATION_SET_ITEM`（DEX 规范有此类型码，不需 4 字节对
+   齐）。已修正注释；map 循环只对九类 G14 段断言对齐的既有行为
+   不变。
+6. **项 132 的 set_off==0 合法**：注解目录里集偏移 0 即“该字段/
+   方法无注解集”（规范允许；旧测试 `craft_ann_dir_dex` 正是此
+   形态）。项 132 初版曾拒 set_off==0，测试失败后按规范修正
+   为跳过、不计入 map 核对。
+7. **JS 类不牵 Activity；per-app 调用点是 W6 的事**：JS 方法名
+   与签名随应用而变，无法进静态注册表。本轮交付通用 helper
+   `td_register_natives_for_class`（按点分名加载类 +
+   RegisterNatives，返回注册数）与 16 项全局引用持有表
+   （`td_js_interface_hold` / 销毁时全释放）；per-app 调用点与
+   Tie 方法分发表是 W6 的工作。
+8. **E-6 边界成功未覆盖**：见遗留 1（性能原因，非语义缺口）。
+9. **type_list size 是 u32（测试初版误按 uleb 读）**：DEX 规范里
+   type_list 的大小字段是 4 字节（D-INT-37 的 d8 实测“6 字节项
+   后补 2 字节”即 4+2）；发射器（`put_u32_at`）与校验器
+   （`rd32`）均正确，是测试的等长补丁读法错了，已修正。
+   另：class_def 里 interfaces_off 在 +12（+8 是 superclass_idx），
+   测试初版取错偏移，已修正。
+10. **模板方法体细节以实现为准（测试初版三处算错，已修正）**：
+    move-result 复用已死的 this 槽 v2（非 v3/v5）；/range 洗牌时
+    对象型参数用 move-object（0x?07）而非 move（0x?01）；
+    outs_size = max(调 super 的 ins，native 参数寄存器数)
+    （如 onPageFinished 为 4 非 3、onReceivedError 为 6 非 5）；
+    registers_size = 2 + ins（onReceivedError 为 7 非 8，洗牌不
+    另占寄存器）。另：抽象父类方法（TTS progress 三方法）不调
+    super，且 `build_ref_tables` 只在 `calls_super` 时收集 super
+    引用，故其 super_idx 为 -1 是正确的（测试初版误期望 ≥0）。
+
+### 实现决策（补充设计未定处）
+
+- **转发方法体共享构造器**：`build_forward_method` 一个构造器
+  供全部模板覆写方法用。寄存器布局 v0–v1 = mNativeHandle（J）、
+  v2 = this、v3.. = 入参（宽类型占 2 格）；体：
+  [invoke-super {this, 入参}] → iget-wide v0,v2 →
+  invoke-static native {handle, 入参} → [move-result] → return。
+  super 只调 void 具象回调（WebViewClient/WebChromeClient 的
+  onPageFinished、onReceivedError、onProgressChanged）；布尔回调
+  不调 super（super 返回 false 即默认行为，由 native 返回值定
+  夺）；抽象父类方法不调 super（调了会抛 AbstractMethodError）。
+  native 入参寄存器数 > 5（仅 onReceivedError、onJsAlert、
+  onJsConfirm，均为 6 个）时走 invoke-static/range：入参按顺序
+  前移一格（目标恒小于源，12x move 之间不互相覆盖），首寄存器 v0。
+- **模板方法体逐字节对照数**：`test_template_forward_code_units`
+  覆盖 7 个方法（onPageFinished、onReceivedError、
+  shouldOverrideUrlLoading、onProgressChanged、onJsAlert、onInit、
+  onStart）+ JS `<init>(J)V` 1 个（`test_js_interface_init_code_units`），
+  均逐码元对照（含 super/native/field 的表索引代入）；另 4 个
+  触发/形态测试断言描述符、calls_super、registers/ins/outs 与
+  debug_line 来源；`test_all_templates_together` 对 6 类同发做
+  发射 + 独立校验。
+- **平台校验走超链**：`find_platform_method_chain` 沿 super_name
+  上行 + 接口超接口展开（BindingTable 只做精确类查找，不走超
+  链）；名在但描述符不符 → TD-D-117，名也不在 → BND-134。
+  JS 类只查父类存在，不查方法签名（其方法是结绳方法，不是平台
+  覆写）；合成类/$Code 持有类跳过校验（父类与方法由 HIR/IR 层
+  把关）。
+- **JS 方法形态**：DEX 侧每方法 native 名 `nativeJs_<方法名>`、
+  签名与结绳方法一一对应；`<init>(J)V` 先调 super `<init>` 再把
+  handle 存进 mNativeHandle（registers_size 3）；JS 类二进制名
+  = 包前缀 + 结绳限定名末段；两 JS 类二进制名冲突 → TD-D-121；
+  静态 JS 方法 → TD-D-116（无 this 可绑）。
+- **RegisterNatives 同步对照**：运行时测试以 11 行同步表对照
+  （类 + 方法名 + 签名 + 函数指针，按注册顺序：
+  WebViewClient 3、WebChromeClient 3、TtsInit 1、TtsProgress 3、
+  Overlay 1）+ ART 解析循环（14 个全解析）+ loadClass 历史
+  （6 个类名）+ 幂等重注册 + 静态探查拦截。`MAX_REG_NATIVES`
+  16→32（测试桩：14 初始化 + 2 JS + 1 部分注册 = 17，超 16
+  后桩子静默丢弃导致计数断言失败）。`td_carrier_receiver_class`
+  重构为通用后缀派生加载器（6 类共用；接收器行为不变）。
+- **golden 更新**：`TD_JNI_CACHE_COUNT` 8→9 使原生后端为每个
+  程序多发 slot 8（`MotionEvent.getAction`）的两节
+  `.bss.__td_jni_class_8` / `.bss.__td_jni_method_8`：
+  symbols 86→90、sections 59→61，relocs 仅符号索引重编号，
+  disasm/debugline 无实质变化。`--update-goldens` 再生成并逐行
+  核对后入库（symbols/sections/relocs 三份）。
+
+### 套件（新增断言数）
+
+- dex 1251/1251（+252）：carrier 319/319（+169；模板 5 类触发/
+  形态/逐字节对照、JS 类形态/坏类型 TD-D-116/平台校验 5 测试、
+  接收器锚点规则 2 处更新）；emit 758/758（+51；E-1 注解往返正
+  负、E-3 try+debug、E-4 多点编码、E-5 七类同发、E-6 TD-D-102、
+  E-7 $ 命名）；verify 135/135（+28；项 132–135 正负：可见性/
+  type_idx、$ 命名两形态、行号倒退、接口重复/自身/父类）；
+  ir_to_dalvik 35/35 不变。
+- runtime 619/619（+129；11 模板 native 行 + 2 JS 行进假 JNI 表、
+  6 类 distinct 假类对象 + loadClass 历史、缓存槽 8→9、注册 3→14
+  同步表 + ART 解析 + 幂等 + 拦截、3 个新测试：
+  `test_template_forwarders` / `test_register_natives_for_class` /
+  `test_js_interface_hold`）。
+- sema 120/120（+5；`@JavascriptInterface` 接受 + 标志置位、
+  未标注不置位、未知注解仍 TD-F-303）。
+- hir 33/33（+1；`[JS 接口]` 标记恰出现一次）。
+- ir 69/69（+1；`[JS 接口]` 标记恰出现一次）。
+- native 593/593（内部 550 + external 43，golden 更新后全过）。
+- 其余套件数不变：binding 105、cli 73、lexer 7、manifest 109、
+  packaging 179、parser 9、permission 5、e2e 1。
+
+### 已知遗留（W6 接管 / 本轮发现的缺口，不修）
+
+- **E-6 恰 65,536 成功发射未验证（性能，非语义缺口）**：
+  `build_ref_tables` 在该规模下是二次的（`add_method` 去重线性
+  扫描 65k²/2 ≈ 21 亿次 + 方法排序比较器每次调带堆分配 UTF-16
+  键的 `string_index`；单建表实测约 35 秒），发射器 class_data
+  布局每方法又调两次线性 `method_index`（dex_emit.cpp 约 1148
+  行与 1550 行），65,536 引用完整发射实测超过 10 分钟。把查找
+  改成二分/索引映射是共享已验证代码的性能改动，超出 W5 的 E-6
+  范围（计数与报错），记为后续事项。TD-D-102 失败路径已覆盖
+  （65,537 → TD-D-102、返回空，约 35 秒建表一次）。
+- **真实 android.jar + 模板类的端到端平台校验未跑**：套件只用
+  手建表；javap 核对全部方法在 jar 内，预期 0 个 BND-134；待
+  W12 真机验证或后续演示工程覆盖。
+- **JS per-app 调用点与 Tie 方法分发表是 W6 的事**：W5 只交付
+  `td_register_natives_for_class` + 16 项全局引用持有表；JS 方
+  法体目前只记日志 + 返回安全默认值（布尔回调返回 0/false），
+  W6 换成事件分发。
+- **项 132 的“集内 method_idx 越界”属项 114 已覆盖**：注解目录
+  的 field/method 索引范围由项 114 断言（已有
+  `test_annotations_directory_indices`），项 132 不重复编号。
+- **校验项 134 比 ART 严**（见偏差 3）：行号单调是发射器不变量
+  检查；ART 只要求能解码，倒退的行号映射在 ART 侧未定义。
+- **W4 遗留未动**：裸 Java 静态调用 sema 未解析、结绳方法体内
+  裸字段名不降为 FieldRead、W3 偏差 7 剩余部分、内联 finally
+  在 try 区内的局限、DEX 绑定调用重载决议的近似、B 形态实参求
+  值顺序（均见 W4 一节）。
+

@@ -1,10 +1,13 @@
 // 载体模板单测：触发判定、类/方法/字段形态、模板方法体精确码元、
 // debug_line 来源、JNI 导出名。
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "backend-dex/carrier_templates.h"
+#include "backend-dex/dex_emit.h"
+#include "backend-dex/dex_verify.h"
 #include "binding/binding_table.h"
 #include "binding/class_file.h"
 
@@ -121,8 +124,13 @@ static void test_broadcast_event_builds_receiver() {
   IrModule ir = make_ir({"获得广播"});
   CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
   CHECK(!diags.has_errors());
-  CHECK(set.classes.size() == 1);
-  const CarrierClass& cls = set.classes[0];
+  // 第 3 段 W5：只建接收器的应用仍补 TieDirectActivity 作锚点——
+  // 运行时经 Activity 运行时类名派生接收器类名再 loadClass
+  // （D-INT-42）；无锚点时接收器 native 注册不到，注册广播接收器
+  // 在真机上返回假。Activity 在前、接收器在后（骨架压入顺序）。
+  CHECK(set.classes.size() == 2);
+  CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectActivity");
+  const CarrierClass& cls = set.classes[1];
   CHECK(cls.binary_name == "com/example/demo/TieDirectReceiver");
   CHECK(cls.super_name == "android/content/BroadcastReceiver");
   CHECK(cls.fields.size() == 1);
@@ -163,8 +171,10 @@ static void test_binding_ref_triggers() {
     IrModule ir = make_ir({}, "com.example.demo", {"td_register_receiver"});
     CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
     CHECK(!diags.has_errors());
-    CHECK(set.classes.size() == 1);
-    CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectReceiver");
+    // 第 3 段 W5：接收器触发同样补 Activity 锚点（见上）。
+    CHECK(set.classes.size() == 2);
+    CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectActivity");
+    CHECK(set.classes[1].binary_name == "com/example/demo/TieDirectReceiver");
   }
 }
 
@@ -539,6 +549,770 @@ static void test_synthetic_init_super_args_td_d_109() {
   CHECK(set.classes.empty());
 }
 
+// ---- 第 3 段 W5：模板 5 类 + JS 接口类 + 平台校验 ----
+
+static void test_webview_client_trigger_and_shape() {
+  {
+    Diagnostics diags;
+    IrModule ir = make_ir({"网页加载完毕", "网页加载失败"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    // 事件触发：Activity 锚点 + WebViewClient。
+    CHECK(set.classes.size() == 2);
+    const CarrierClass* cls =
+        find_class(set, "com/example/demo/TieDirectWebViewClient");
+    CHECK(cls != nullptr);
+    if (cls == nullptr) return;
+    CHECK(cls->super_name == "android/webkit/WebViewClient");
+    CHECK(cls->interfaces.empty());
+    CHECK(cls->fields.size() == 1);
+    CHECK(cls->methods.size() == 7);  // <init> + 3 覆写 + 3 native
+    const CarrierMethod* finished = find_method(*cls, "onPageFinished");
+    const CarrierMethod* error = find_method(*cls, "onReceivedError");
+    const CarrierMethod* override = find_method(*cls, "shouldOverrideUrlLoading");
+    const CarrierMethod* n1 = find_method(*cls, "nativeOnPageFinished");
+    const CarrierMethod* n2 = find_method(*cls, "nativeOnReceivedError");
+    const CarrierMethod* n3 =
+        find_method(*cls, "nativeShouldOverrideUrlLoading");
+    CHECK(finished != nullptr && error != nullptr && override != nullptr &&
+          n1 != nullptr && n2 != nullptr && n3 != nullptr);
+    if (!finished || !error || !override || !n1 || !n2 || !n3) return;
+    CHECK(finished->descriptor ==
+          "(Landroid/webkit/WebView;Ljava/lang/String;)V");
+    CHECK(finished->calls_super);
+    CHECK(finished->debug_line == 42);  // 事件处理函数行
+    CHECK(finished->registers_size == 5);
+    CHECK(finished->ins_size == 3);
+    CHECK(finished->outs_size == 4);  // max(ins 3, native 4 参寄存器)
+    CHECK(error->descriptor ==
+          "(Landroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V");
+    CHECK(error->calls_super);
+    CHECK(error->registers_size == 7);  // 2 + ins(5)；洗牌复用已死的 this 槽
+    CHECK(error->ins_size == 5);
+    CHECK(error->outs_size == 6);  // max(ins 5, native 6 参寄存器)
+    CHECK(override->descriptor ==
+          "(Landroid/webkit/WebView;Ljava/lang/String;)Z");
+    CHECK(!override->calls_super);  // 布尔回调：native 定夺，不调 super
+    CHECK(n1->descriptor ==
+          "(JLandroid/webkit/WebView;Ljava/lang/String;)V");
+    CHECK(n1->access_flags == 0x109);
+    CHECK(n2->descriptor ==
+          "(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V");
+    CHECK(n3->descriptor ==
+          "(JLandroid/webkit/WebView;Ljava/lang/String;)Z");
+  }
+  {
+    // 绑定调用触发（setWebViewClient），无事件订阅也建类。
+    Diagnostics diags;
+    IrModule ir = make_ir({}, "com.example.demo", {"setWebViewClient"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    CHECK(set.classes.size() == 2);
+    CHECK(find_class(set, "com/example/demo/TieDirectWebViewClient") !=
+          nullptr);
+  }
+}
+
+static void test_webchrome_client_trigger_and_shape() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"网页加载进度", "网页脚本弹窗"});
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 2);
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectWebChromeClient");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  CHECK(cls->super_name == "android/webkit/WebChromeClient");
+  CHECK(cls->interfaces.empty());
+  CHECK(cls->methods.size() == 7);
+  const CarrierMethod* progress = find_method(*cls, "onProgressChanged");
+  const CarrierMethod* alert = find_method(*cls, "onJsAlert");
+  const CarrierMethod* confirm = find_method(*cls, "onJsConfirm");
+  CHECK(progress != nullptr && alert != nullptr && confirm != nullptr);
+  if (!progress || !alert || !confirm) return;
+  CHECK(progress->descriptor == "(Landroid/webkit/WebView;I)V");
+  CHECK(progress->calls_super);
+  CHECK(alert->descriptor ==
+        "(Landroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+        "Landroid/webkit/JsResult;)Z");
+  CHECK(!alert->calls_super);  // 只转事件，不替用户弹框
+  CHECK(confirm->descriptor == alert->descriptor);
+  CHECK(!confirm->calls_super);
+  CHECK(find_method(*cls, "nativeOnProgressChanged") != nullptr);
+  CHECK(find_method(*cls, "nativeOnJsAlert") != nullptr);
+  CHECK(find_method(*cls, "nativeOnJsConfirm") != nullptr);
+}
+
+static void test_tts_listeners_trigger_and_shape() {
+  Diagnostics diags;
+  IrModule ir = make_ir({}, "com.example.demo", {"TextToSpeech"});
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  // TextToSpeech 绑定调用触发 init 监听器；progress 监听器另由
+  // setOnUtteranceProgressListener / 朗读事件触发。
+  CHECK(set.classes.size() == 2);
+  const CarrierClass* init =
+      find_class(set, "com/example/demo/TieDirectTtsInitListener");
+  CHECK(init != nullptr);
+  if (init == nullptr) return;
+  CHECK(init->super_name == "java/lang/Object");
+  CHECK(init->interfaces.size() == 1);
+  CHECK(init->interfaces[0] ==
+        "android/speech/tts/TextToSpeech$OnInitListener");
+  const CarrierMethod* on_init = find_method(*init, "onInit");
+  CHECK(on_init != nullptr);
+  if (on_init == nullptr) return;
+  CHECK(on_init->descriptor == "(I)V");
+  CHECK(!on_init->calls_super);  // 接口方法无 super 实现
+  CHECK(find_method(*init, "nativeOnTtsInit") != nullptr);
+  {
+    Diagnostics d2;
+    IrModule ir2 = make_ir({"语音朗读开始", "语音朗读完成", "语音朗读失败"});
+    CarrierSet set2 = build_carriers(ir2, ir2.module_name, nullptr, d2);
+    CHECK(!d2.has_errors());
+    CHECK(set2.classes.size() == 2);
+    const CarrierClass* prog =
+        find_class(set2, "com/example/demo/TieDirectTtsProgressListener");
+    CHECK(prog != nullptr);
+    if (prog == nullptr) return;
+    CHECK(prog->super_name ==
+          "android/speech/tts/UtteranceProgressListener");
+    CHECK(prog->interfaces.empty());
+    CHECK(prog->methods.size() == 7);  // <init> + 3 覆写 + 3 native
+    const CarrierMethod* start = find_method(*prog, "onStart");
+    const CarrierMethod* done = find_method(*prog, "onDone");
+    const CarrierMethod* error = find_method(*prog, "onError");
+    CHECK(start != nullptr && done != nullptr && error != nullptr);
+    if (!start || !done || !error) return;
+    CHECK(start->descriptor == "(Ljava/lang/String;)V");
+    // 抽象父类方法：无 super 实现可调（调了即 AbstractMethodError）。
+    CHECK(!start->calls_super);
+    CHECK(!done->calls_super);
+    CHECK(!error->calls_super);
+    CHECK(find_method(*prog, "nativeOnTtsStart") != nullptr);
+    CHECK(find_method(*prog, "nativeOnTtsDone") != nullptr);
+    CHECK(find_method(*prog, "nativeOnTtsError") != nullptr);
+  }
+}
+
+static void test_overlay_listener_trigger_and_shape() {
+  Diagnostics diags;
+  IrModule ir = make_ir({}, "com.example.demo", {"setOnTouchListener"});
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 2);
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectOverlayListener");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  CHECK(cls->super_name == "java/lang/Object");
+  CHECK(cls->interfaces.size() == 1);
+  CHECK(cls->interfaces[0] == "android/view/View$OnTouchListener");
+  const CarrierMethod* touch = find_method(*cls, "onTouch");
+  CHECK(touch != nullptr);
+  if (touch == nullptr) return;
+  CHECK(touch->descriptor ==
+        "(Landroid/view/View;Landroid/view/MotionEvent;)Z");
+  CHECK(!touch->calls_super);
+  CHECK(find_method(*cls, "nativeOnOverlayTouch") != nullptr);
+}
+
+static void test_all_templates_together() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"网页加载完毕", "网页加载进度", "语音合成就绪",
+                         "语音朗读开始", "悬浮窗触摸"});
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 6);  // Activity + 5 模板类
+  CHECK(find_class(set, "com/example/demo/TieDirectActivity") != nullptr);
+  CHECK(find_class(set, "com/example/demo/TieDirectWebViewClient") !=
+        nullptr);
+  CHECK(find_class(set, "com/example/demo/TieDirectWebChromeClient") !=
+        nullptr);
+  CHECK(find_class(set, "com/example/demo/TieDirectTtsInitListener") !=
+        nullptr);
+  CHECK(find_class(set, "com/example/demo/TieDirectTtsProgressListener") !=
+        nullptr);
+  CHECK(find_class(set, "com/example/demo/TieDirectOverlayListener") !=
+        nullptr);
+  // 全部模板类发射 + 校验通过（E-5 的一部分：多类同包）。
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  if (!bytes.empty()) {
+    Diagnostics vdiags;
+    CHECK(verify_dex_bytes(bytes, vdiags));
+  }
+}
+
+// 模板转发方法体逐字节对照（与 build_forward_method 的编码规则逐
+// 项手算：invoke-super 35c 的 A/G 半字节、iget-wide、invoke-static
+// 35c、/range 的 AA 计数与首寄存器、move-result/return 的寄存器号）。
+static void test_template_forward_code_units() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"网页加载完毕", "网页加载失败", "网页加载进度",
+                         "网页脚本弹窗", "语音合成就绪", "语音朗读开始",
+                         "悬浮窗触摸"});
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  DexRefTables t = build_ref_tables(set, diags);
+  CHECK(!diags.has_errors());
+  const CarrierClass* wvc =
+      find_class(set, "com/example/demo/TieDirectWebViewClient");
+  const CarrierClass* wcc =
+      find_class(set, "com/example/demo/TieDirectWebChromeClient");
+  const CarrierClass* tts =
+      find_class(set, "com/example/demo/TieDirectTtsInitListener");
+  const CarrierClass* prog =
+      find_class(set, "com/example/demo/TieDirectTtsProgressListener");
+  CHECK(wvc != nullptr && wcc != nullptr && tts != nullptr &&
+        prog != nullptr);
+  if (!wvc || !wcc || !tts || !prog) return;
+  std::string wvc_desc = "Lcom/example/demo/TieDirectWebViewClient;";
+  std::string wvc_super = "Landroid/webkit/WebViewClient;";
+  std::string wcc_desc = "Lcom/example/demo/TieDirectWebChromeClient;";
+  std::string wcc_super = "Landroid/webkit/WebChromeClient;";
+  std::string tts_desc = "Lcom/example/demo/TieDirectTtsInitListener;";
+  std::string prog_desc = "Lcom/example/demo/TieDirectTtsProgressListener;";
+  std::string prog_super =
+      "Landroid/speech/tts/UtteranceProgressListener;";
+  // onPageFinished：invoke-super（3 参）+ iget-wide + invoke-static
+  // （4 参）+ return-void。
+  {
+    const CarrierMethod* m = find_method(*wvc, "onPageFinished");
+    CHECK(m != nullptr);
+    if (m) {
+      int super_idx = t.method_index(
+          wvc_super, "onPageFinished",
+          "(Landroid/webkit/WebView;Ljava/lang/String;)V");
+      int field_idx = t.field_index(wvc_desc, "mNativeHandle", "J");
+      int nat_idx = t.method_index(
+          wvc_desc, "nativeOnPageFinished",
+          "(JLandroid/webkit/WebView;Ljava/lang/String;)V");
+      CHECK(super_idx >= 0 && field_idx >= 0 && nat_idx >= 0);
+      std::vector<uint16_t> want = {
+          0x306f, static_cast<uint16_t>(super_idx), 0x0432,
+          0x2053, static_cast<uint16_t>(field_idx),
+          0x4071, static_cast<uint16_t>(nat_idx), 0x4310,
+          0x000e};
+      CHECK(m->code == want);
+    }
+  }
+  // onReceivedError：invoke-super（5 参，G=v6）+ iget-wide + 洗牌
+  // （4 条 move 12x，下移一位）+ invoke-static/range（6 参，首寄 v0）。
+  {
+    const CarrierMethod* m = find_method(*wvc, "onReceivedError");
+    CHECK(m != nullptr);
+    if (m) {
+      int super_idx = t.method_index(
+          wvc_super, "onReceivedError",
+          "(Landroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V");
+      int field_idx = t.field_index(wvc_desc, "mNativeHandle", "J");
+      int nat_idx = t.method_index(
+          wvc_desc, "nativeOnReceivedError",
+          "(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V");
+      CHECK(super_idx >= 0 && field_idx >= 0 && nat_idx >= 0);
+      std::vector<uint16_t> want = {
+          0x566f, static_cast<uint16_t>(super_idx), 0x5432,
+          0x2053, static_cast<uint16_t>(field_idx),
+          0x3207, 0x4301, 0x5407, 0x6507,  // 洗牌：v2<-v3, v3<-v4, v4<-v5, v5<-v6
+          // （对象型用 move-object 0x?07，int 用 move 0x?01）
+          0x0677, static_cast<uint16_t>(nat_idx), 0x0000,
+          0x000e};
+      CHECK(m->code == want);
+    }
+  }
+  // shouldOverrideUrlLoading：无 super；invoke-static + move-result v2
+  // + return v2（布尔；move-result 复用已死的 this 槽 v2）。
+  {
+    const CarrierMethod* m =
+        find_method(*wvc, "shouldOverrideUrlLoading");
+    CHECK(m != nullptr);
+    if (m) {
+      int field_idx = t.field_index(wvc_desc, "mNativeHandle", "J");
+      int nat_idx = t.method_index(
+          wvc_desc, "nativeShouldOverrideUrlLoading",
+          "(JLandroid/webkit/WebView;Ljava/lang/String;)Z");
+      CHECK(field_idx >= 0 && nat_idx >= 0);
+      std::vector<uint16_t> want = {
+          0x2053, static_cast<uint16_t>(field_idx),
+          0x4071, static_cast<uint16_t>(nat_idx), 0x4310,
+          0x020a, 0x020f};
+      CHECK(m->code == want);
+    }
+  }
+  // onProgressChanged：invoke-super（3 参）+ iget-wide + invoke-static
+  // （4 参）+ return-void。
+  {
+    const CarrierMethod* m = find_method(*wcc, "onProgressChanged");
+    CHECK(m != nullptr);
+    if (m) {
+      int super_idx = t.method_index(wcc_super, "onProgressChanged",
+                                     "(Landroid/webkit/WebView;I)V");
+      int field_idx = t.field_index(wcc_desc, "mNativeHandle", "J");
+      int nat_idx = t.method_index(wcc_desc, "nativeOnProgressChanged",
+                                   "(JLandroid/webkit/WebView;I)V");
+      CHECK(super_idx >= 0 && field_idx >= 0 && nat_idx >= 0);
+      std::vector<uint16_t> want = {
+          0x306f, static_cast<uint16_t>(super_idx), 0x0432,
+          0x2053, static_cast<uint16_t>(field_idx),
+          0x4071, static_cast<uint16_t>(nat_idx), 0x4310,
+          0x000e};
+      CHECK(m->code == want);
+    }
+  }
+  // onJsAlert：无 super；4 参 native 走 /range；move-result v2 +
+  // return v2（布尔；move-result 复用已死的 this 槽 v2）。
+  {
+    const CarrierMethod* m = find_method(*wcc, "onJsAlert");
+    CHECK(m != nullptr);
+    if (m) {
+      int field_idx = t.field_index(wcc_desc, "mNativeHandle", "J");
+      int nat_idx = t.method_index(
+          wcc_desc, "nativeOnJsAlert",
+          "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
+          "Landroid/webkit/JsResult;)Z");
+      CHECK(field_idx >= 0 && nat_idx >= 0);
+      std::vector<uint16_t> want = {
+          0x2053, static_cast<uint16_t>(field_idx),
+          0x3207, 0x4307, 0x5407, 0x6507,  // 洗牌：对象型全用 move-object
+          0x0677, static_cast<uint16_t>(nat_idx), 0x0000,
+          0x020a, 0x020f};
+      CHECK(m->code == want);
+    }
+  }
+  // onInit：invoke-static（3 参）+ return-void。
+  {
+    const CarrierMethod* m = find_method(*tts, "onInit");
+    CHECK(m != nullptr);
+    if (m) {
+      int field_idx = t.field_index(tts_desc, "mNativeHandle", "J");
+      int nat_idx = t.method_index(tts_desc, "nativeOnTtsInit", "(JI)V");
+      CHECK(field_idx >= 0 && nat_idx >= 0);
+      std::vector<uint16_t> want = {
+          0x2053, static_cast<uint16_t>(field_idx),
+          0x3071, static_cast<uint16_t>(nat_idx), 0x0310,
+          0x000e};
+      CHECK(m->code == want);
+    }
+  }
+  // onTtsStart：抽象父类，无 super；invoke-static（3 参）+ return-void。
+  {
+    const CarrierMethod* m = find_method(*prog, "onStart");
+    CHECK(m != nullptr);
+    if (m) {
+      int field_idx = t.field_index(prog_desc, "mNativeHandle", "J");
+      int nat_idx = t.method_index(prog_desc, "nativeOnTtsStart",
+                                   "(JLjava/lang/String;)V");
+      int super_idx = t.method_index(prog_super, "onStart",
+                                     "(Ljava/lang/String;)V");
+      CHECK(field_idx >= 0 && nat_idx >= 0);
+      // 父类方法是抽象方法：体里不调 super，排表也不收集 super 引用
+      // （calls_super=false 时 build_ref_tables 不加隐含 super 引用），
+      // 故 super_idx 应为 -1。
+      CHECK(super_idx < 0);
+      std::vector<uint16_t> want = {
+          0x2053, static_cast<uint16_t>(field_idx),
+          0x3071, static_cast<uint16_t>(nat_idx), 0x0310,
+          0x000e};
+      CHECK(m->code == want);
+    }
+  }
+}
+
+// ---- JS 接口类（设计 §4.3） ----
+
+static IrFunction make_js_fn(const std::string& class_name,
+                             const std::string& name, IrType ret,
+                             const std::vector<IrType>& params) {
+  IrFunction fn;
+  fn.qualified_name = class_name + "." + name;
+  fn.class_name = class_name;
+  fn.is_js_interface = true;
+  fn.signature.name = name;
+  fn.signature.qualified_name = fn.qualified_name;
+  fn.signature.return_type = ret;
+  fn.signature.has_this = true;
+  fn.signature.this_type = class_type(class_name);
+  fn.signature.params = params;
+  fn.params = {IrParam{"本对象", class_type(class_name), 0}};
+  for (size_t i = 0; i < params.size(); ++i) {
+    fn.params.push_back(
+        IrParam{"参数" + std::to_string(i), params[i],
+                static_cast<uint32_t>(i + 1)});
+  }
+  fn.range = make_range(0, 30, 1);
+  return fn;
+}
+
+static IrModule make_js_ir() {
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"桥.t"};
+  IrFunction greet = make_js_fn("示例.桥接.JsBridge", "问候", text_type(),
+                                {text_type()});
+  IrFunction add = make_js_fn("示例.桥接.JsBridge", "加法", i32_type(),
+                              {i32_type(), i32_type()});
+  IrFunction plain;  // 未标注的方法：不进 JS 类。
+  plain.qualified_name = "示例.桥接.JsBridge.内部";
+  plain.class_name = "示例.桥接.JsBridge";
+  plain.signature.name = "内部";
+  plain.signature.qualified_name = plain.qualified_name;
+  plain.signature.return_type = void_type();
+  plain.signature.has_this = true;
+  plain.signature.this_type = class_type("示例.桥接.JsBridge");
+  plain.params = {IrParam{"本对象", class_type("示例.桥接.JsBridge"), 0}};
+  plain.range = make_range(0, 31, 1);
+  ir.functions = {greet, add, plain};
+  return ir;
+}
+
+static void test_js_interface_class_shape() {
+  Diagnostics diags;
+  IrModule ir = make_js_ir();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  // JS 类不隐含 Activity（无 Activity 锚点需求：实例由
+  // addJavascriptInterface 持有，W6 接线）。
+  CHECK(set.classes.size() == 1);
+  const CarrierClass* cls = find_class(set, "com/example/demo/JsBridge");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  CHECK(cls->super_name == "java/lang/Object");
+  CHECK(cls->is_js_interface_class);
+  CHECK(cls->methods.size() == 5);  // <init>(J)V + 2 转发 + 2 native
+  const CarrierMethod* init = find_method(*cls, "<init>");
+  CHECK(init != nullptr);
+  if (init) {
+    CHECK(init->descriptor == "(J)V");
+    CHECK(init->access_flags == 0x10001);
+  }
+  const CarrierMethod* greet = find_method(*cls, "问候");
+  const CarrierMethod* add = find_method(*cls, "加法");
+  CHECK(greet != nullptr && add != nullptr);
+  CHECK(find_method(*cls, "内部") == nullptr);  // 未标注不暴露
+  if (!greet || !add) return;
+  CHECK(greet->descriptor == "(Ljava/lang/String;)Ljava/lang/String;");
+  CHECK(greet->annotations.size() == 1);
+  CHECK(greet->annotations[0].type_desc ==
+        "Landroid/webkit/JavascriptInterface;");
+  CHECK(greet->annotations[0].visibility == 1);
+  CHECK(greet->forward_native_name == "nativeJs_问候");
+  CHECK(greet->forward_native_descriptor ==
+        "(JLjava/lang/String;)Ljava/lang/String;");
+  CHECK(add->descriptor == "(II)I");
+  CHECK(add->forward_native_name == "nativeJs_加法");
+  CHECK(find_method(*cls, "nativeJs_问候") != nullptr);
+  CHECK(find_method(*cls, "nativeJs_加法") != nullptr);
+  // 发射 + 校验：注解进 DEX（E-1），类/方法形态合法。
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  if (!bytes.empty()) {
+    Diagnostics vdiags;
+    CHECK(verify_dex_bytes(bytes, vdiags));
+  }
+}
+
+static void test_js_interface_init_code_units() {
+  Diagnostics diags;
+  IrModule ir = make_js_ir();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  DexRefTables t = build_ref_tables(set, diags);
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls = find_class(set, "com/example/demo/JsBridge");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  const CarrierMethod* init = find_method(*cls, "<init>");
+  CHECK(init != nullptr);
+  if (!init) return;
+  // <init>(J)V：this=v0、handle=v1-v2；invoke-direct {v0} + iput-wide
+  // v1, v0 + return-void。
+  std::string desc = "Lcom/example/demo/JsBridge;";
+  int super_init = t.method_index("Ljava/lang/Object;", "<init>", "()V");
+  int field_idx = t.field_index(desc, "mNativeHandle", "J");
+  CHECK(super_init >= 0 && field_idx >= 0);
+  std::vector<uint16_t> want = {
+      0x1070, static_cast<uint16_t>(super_init), 0x0000,
+      0x015a, static_cast<uint16_t>(field_idx),
+      0x000e};
+  CHECK(init->code == want);
+  CHECK(init->registers_size == 3);
+  CHECK(init->ins_size == 3);
+}
+
+static void test_js_interface_bad_return_type_td_d_116() {
+  Diagnostics diags;
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"桥.t"};
+  // 对象返回值：WebView 只接受 Java 基本类型/String/void。
+  IrFunction bad = make_js_fn("示例.桥接.JsBridge", "取对象",
+                              class_type("示例.桥接.结果"), {});
+  ir.functions = {bad};
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(diags.has_errors());
+  CHECK(diags.first_error().code == "TD-D-116");
+  CHECK(set.classes.empty());
+}
+
+static void test_js_interface_bad_param_type_td_d_116() {
+  Diagnostics diags;
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"桥.t"};
+  // 数组参数：同上，不许。
+  IrType arr;
+  arr.kind = IrTypeKind::Array;
+  arr.element = std::make_shared<IrType>(i32_type());
+  IrFunction bad = make_js_fn("示例.桥接.JsBridge", "取数组", void_type(),
+                              {arr});
+  ir.functions = {bad};
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(diags.has_errors());
+  CHECK(diags.first_error().code == "TD-D-116");
+  CHECK(set.classes.empty());
+}
+
+// ---- 平台校验（设计 §4.2 / §11 R9） ----
+
+static ParsedMethod parsed_method(const std::string& name,
+                                  const std::string& descriptor) {
+  ParsedMethod m;
+  m.name = name;
+  m.descriptor = descriptor;
+  return m;
+}
+
+static void add_platform_class(BindingTable& t, const std::string& binary,
+                               const std::string& super,
+                               const std::vector<std::string>& ifaces,
+                               const std::vector<ParsedMethod>& methods) {
+  Diagnostics d;
+  BindingOptions opts;
+  ParsedClass pc;
+  pc.binary_name = binary;
+  pc.super_name = super;
+  pc.interfaces = ifaces;
+  pc.access_flags = 0x0021;
+  pc.major = 52;
+  pc.methods = methods;
+  pc.sha256 = "test-platform-" + binary;
+  SourceRef src;
+  src.package_path = "test.jar";
+  src.entry_path = binary + ".class";
+  src.major = 52;
+  t.AddParsedClass(pc, src, opts, d);
+}
+
+// 最小平台表：Object + Activity 链 + WebViewClient/WebChromeClient +
+// TTS 双类 + 监听器接口 + JavascriptInterface 注解类。接口类用
+// access_flags 0x0201（PUBLIC|INTERFACE）单独加（add_platform_class
+// 只发普通类 0x0021）。
+static BindingTable make_platform_bindings() {
+  BindingTable t;
+  add_platform_class(t, "java/lang/Object", "", {}, {parsed_method("<init>", "()V")});
+  add_platform_class(t, "android/app/Activity", "java/lang/Object", {},
+                     {parsed_method("<init>", "()V"),
+                      parsed_method("onRequestPermissionsResult",
+                                    "(I[Ljava/lang/String;[I)V"),
+                      parsed_method("onActivityResult",
+                                    "(IILandroid/content/Intent;)V")});
+  add_platform_class(t, "android/app/NativeActivity", "android/app/Activity",
+                     {}, {parsed_method("<init>", "()V")});
+  add_platform_class(t, "android/content/BroadcastReceiver",
+                     "java/lang/Object", {},
+                     {parsed_method("<init>", "()V"),
+                      parsed_method("onReceive",
+                                    "(Landroid/content/Context;"
+                                    "Landroid/content/Intent;)V")});
+  add_platform_class(t, "android/webkit/WebViewClient", "java/lang/Object",
+                     {},
+                     {parsed_method("<init>", "()V"),
+                      parsed_method("onPageFinished",
+                                    "(Landroid/webkit/WebView;"
+                                    "Ljava/lang/String;)V"),
+                      parsed_method("onReceivedError",
+                                    "(Landroid/webkit/WebView;I"
+                                    "Ljava/lang/String;Ljava/lang/String;)V"),
+                      parsed_method("shouldOverrideUrlLoading",
+                                    "(Landroid/webkit/WebView;"
+                                    "Ljava/lang/String;)Z")});
+  add_platform_class(t, "android/webkit/WebChromeClient", "java/lang/Object",
+                     {},
+                     {parsed_method("<init>", "()V"),
+                      parsed_method("onProgressChanged",
+                                    "(Landroid/webkit/WebView;I)V"),
+                      parsed_method("onJsAlert",
+                                    "(Landroid/webkit/WebView;"
+                                    "Ljava/lang/String;Ljava/lang/String;"
+                                    "Landroid/webkit/JsResult;)Z"),
+                      parsed_method("onJsConfirm",
+                                    "(Landroid/webkit/WebView;"
+                                    "Ljava/lang/String;Ljava/lang/String;"
+                                    "Landroid/webkit/JsResult;)Z")});
+  {
+    Diagnostics d;
+    BindingOptions opts;
+    ParsedClass pc;
+    pc.binary_name = "android/speech/tts/TextToSpeech$OnInitListener";
+    pc.super_name = "java/lang/Object";
+    pc.access_flags = 0x0201;
+    pc.major = 52;
+    pc.methods = {parsed_method("onInit", "(I)V")};
+    pc.sha256 = "test-platform-iface";
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = "android/speech/tts/TextToSpeech$OnInitListener.class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  }
+  add_platform_class(t, "android/speech/tts/UtteranceProgressListener",
+                     "java/lang/Object", {},
+                     {parsed_method("<init>", "()V"),
+                      parsed_method("onStart", "(Ljava/lang/String;)V"),
+                      parsed_method("onDone", "(Ljava/lang/String;)V"),
+                      parsed_method("onError", "(Ljava/lang/String;)V")});
+  {
+    Diagnostics d;
+    BindingOptions opts;
+    ParsedClass pc;
+    pc.binary_name = "android/view/View$OnTouchListener";
+    pc.super_name = "java/lang/Object";
+    pc.access_flags = 0x0201;
+    pc.major = 52;
+    pc.methods = {parsed_method(
+        "onTouch", "(Landroid/view/View;Landroid/view/MotionEvent;)Z")};
+    pc.sha256 = "test-platform-iface2";
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = "android/view/View$OnTouchListener.class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  }
+  add_platform_class(t, "android/webkit/JavascriptInterface",
+                     "java/lang/Object", {},
+                     {parsed_method("<init>", "()V")});
+  return t;
+}
+
+static void test_platform_verification_all_present() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"网页加载完毕", "网页加载进度", "语音合成就绪",
+                         "语音朗读开始", "悬浮窗触摸", "获得广播"});
+  BindingTable bindings = make_platform_bindings();
+  CarrierSet set = build_carriers(ir, ir.module_name, &bindings, diags);
+  CHECK(!diags.has_errors());
+  // Activity + Receiver + 5 模板类全部通过平台校验。
+  CHECK(set.classes.size() == 7);
+}
+
+static void test_platform_missing_method_bnd_134_skips_class() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"网页加载完毕"});
+  // 删掉 WebViewClient.onPageFinished：该行缺失 → 一个 BND-134，
+  // WebViewClient 整类跳过，Activity 留下。
+  BindingTable partial;
+  add_platform_class(partial, "java/lang/Object", "", {},
+                     {parsed_method("<init>", "()V")});
+  add_platform_class(partial, "android/app/Activity", "java/lang/Object", {},
+                     {parsed_method("<init>", "()V"),
+                      parsed_method("onRequestPermissionsResult",
+                                    "(I[Ljava/lang/String;[I)V"),
+                      parsed_method("onActivityResult",
+                                    "(IILandroid/content/Intent;)V")});
+  add_platform_class(partial, "android/app/NativeActivity",
+                     "android/app/Activity", {},
+                     {parsed_method("<init>", "()V")});
+  add_platform_class(partial, "android/webkit/WebViewClient",
+                     "java/lang/Object", {},
+                     {parsed_method("<init>", "()V"),
+                      // onPageFinished 缺失
+                      parsed_method("onReceivedError",
+                                    "(Landroid/webkit/WebView;I"
+                                    "Ljava/lang/String;Ljava/lang/String;)V"),
+                      parsed_method("shouldOverrideUrlLoading",
+                                    "(Landroid/webkit/WebView;"
+                                    "Ljava/lang/String;)Z")});
+  CarrierSet set = build_carriers(ir, ir.module_name, &partial, diags);
+  CHECK(diags.has_errors());
+  CHECK(diags.first_error().code == "BND-134");
+  CHECK(set.classes.size() == 1);  // 只剩 Activity
+  CHECK(find_class(set, "com/example/demo/TieDirectActivity") != nullptr);
+  CHECK(find_class(set, "com/example/demo/TieDirectWebViewClient") ==
+        nullptr);
+}
+
+static void test_platform_signature_mismatch_td_d_117() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"语音合成就绪"});
+  // TTS init 接口的 onInit 改成 (J)V：名在、描述符不符 → TD-D-117，
+  // 类整类跳过。
+  BindingTable wrong;
+  add_platform_class(wrong, "java/lang/Object", "", {},
+                     {parsed_method("<init>", "()V")});
+  add_platform_class(wrong, "android/app/Activity", "java/lang/Object", {},
+                     {parsed_method("<init>", "()V"),
+                      parsed_method("onRequestPermissionsResult",
+                                    "(I[Ljava/lang/String;[I)V"),
+                      parsed_method("onActivityResult",
+                                    "(IILandroid/content/Intent;)V")});
+  add_platform_class(wrong, "android/app/NativeActivity",
+                     "android/app/Activity", {},
+                     {parsed_method("<init>", "()V")});
+  add_platform_class(wrong, "android/speech/tts/TextToSpeech$OnInitListener",
+                     "java/lang/Object", {},
+                     {parsed_method("onInit", "(J)V")});
+  CarrierSet set = build_carriers(ir, ir.module_name, &wrong, diags);
+  CHECK(diags.has_errors());
+  CHECK(diags.first_error().code == "TD-D-117");
+  CHECK(set.classes.size() == 1);  // 只剩 Activity
+  CHECK(find_class(set, "com/example/demo/TieDirectTtsInitListener") ==
+        nullptr);
+}
+
+static void test_platform_missing_super_td_d_111() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"悬浮窗触摸"});
+  BindingTable bindings;
+  add_platform_class(bindings, "java/lang/Object", "", {},
+                     {parsed_method("<init>", "()V")});
+  add_platform_class(bindings, "android/app/Activity", "java/lang/Object",
+                     {},
+                     {parsed_method("<init>", "()V"),
+                      parsed_method("onRequestPermissionsResult",
+                                    "(I[Ljava/lang/String;[I)V"),
+                      parsed_method("onActivityResult",
+                                    "(IILandroid/content/Intent;)V")});
+  add_platform_class(bindings, "android/app/NativeActivity",
+                     "android/app/Activity", {},
+                     {parsed_method("<init>", "()V")});
+  // View$OnTouchListener 接口不在表里 → TD-D-111，类整类跳过。
+  CarrierSet set = build_carriers(ir, ir.module_name, &bindings, diags);
+  CHECK(diags.has_errors());
+  CHECK(diags.first_error().code == "TD-D-111");
+  CHECK(set.classes.size() == 1);
+  CHECK(find_class(set, "com/example/demo/TieDirectOverlayListener") ==
+        nullptr);
+}
+
+// 平台校验只在加载了平台 android.jar 时适用：绑定表无
+// java/lang/Object（无 jar 的构建，如 permission-demo）时跳过校验，
+// 不报 TD-D-111（W5 全量回归：空表曾把每个载体类都挡住）。
+static void test_platform_no_jar_skips_verification() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"网页加载完毕"});
+  BindingTable empty;  // 无类、无平台锚点
+  CarrierSet set = build_carriers(ir, ir.module_name, &empty, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 2);  // Activity + WebViewClient 照常建出
+  CHECK(find_class(set, "com/example/demo/TieDirectActivity") != nullptr);
+  CHECK(find_class(set, "com/example/demo/TieDirectWebViewClient") !=
+        nullptr);
+}
+
 int main() {
   test_no_events_no_carriers();
   test_permission_event_builds_activity();
@@ -555,6 +1329,22 @@ int main() {
   test_synthetic_class_conflict_binding_td_d_121();
   test_synthetic_class_conflict_skeleton_td_d_121();
   test_synthetic_init_super_args_td_d_109();
+  // 第 3 段 W5：模板 5 类 + JS 接口类 + 平台校验。
+  test_webview_client_trigger_and_shape();
+  test_webchrome_client_trigger_and_shape();
+  test_tts_listeners_trigger_and_shape();
+  test_overlay_listener_trigger_and_shape();
+  test_all_templates_together();
+  test_template_forward_code_units();
+  test_js_interface_class_shape();
+  test_js_interface_init_code_units();
+  test_js_interface_bad_return_type_td_d_116();
+  test_js_interface_bad_param_type_td_d_116();
+  test_platform_verification_all_present();
+  test_platform_missing_method_bnd_134_skips_class();
+  test_platform_signature_mismatch_td_d_117();
+  test_platform_missing_super_td_d_111();
+  test_platform_no_jar_skips_verification();
   std::printf("carrier_templates: %d/%d passed\n", g_checks - g_failures,
               g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",

@@ -2262,6 +2262,61 @@ void test_java_lifecycle_valued_return() {
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
+// 第 3 段 W5：@JavascriptInterface 只在方法上置位 is_js_interface；
+// 未标注的方法不置位；未知注解仍报 TD-F-303。
+void test_js_interface_annotation_flag() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例.桥接");
+  ClassDecl* c = b.klass("JsBridge");
+  std::vector<AstStmt*> body;
+  body.push_back(b.ret(b.lit_str("你好")));
+  MethodDecl* greet = b.method(
+      "问候", params_of(b.param("内容", b.tref("文本"))), b.tref("文本"),
+      b.block(std::move(body)));
+  greet->annotations.push_back(b.annotation("JavascriptInterface"));
+  c->members.push_back(greet);
+  c->members.push_back(b.method("内部", {}, nullptr, b.block({})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "js_interface_annotation_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  std::vector<const Symbol*> found =
+      r.sema->symbol_table().lookup_class_by_short_name("JsBridge");
+  check(found.size() == 1, "js_interface_class_found",
+        found.empty() ? "no JsBridge symbol" : "ambiguous JsBridge");
+  if (found.size() != 1) return;
+  const Symbol* cls = found[0];
+  const Symbol* greet_sym = nullptr;
+  const Symbol* plain_sym = nullptr;
+  for (const Symbol* m :
+       r.sema->symbol_table().lookup_member_local(cls, "问候"))
+    greet_sym = m;
+  for (const Symbol* m :
+       r.sema->symbol_table().lookup_member_local(cls, "内部"))
+    plain_sym = m;
+  check(greet_sym != nullptr && greet_sym->is_js_interface,
+        "js_interface_flag_set", greet_sym == nullptr ? "no symbol"
+                                                      : "flag not set");
+  check(plain_sym != nullptr && !plain_sym->is_js_interface,
+        "js_interface_flag_not_set_on_plain",
+        plain_sym == nullptr ? "no symbol" : "flag wrongly set");
+}
+
+void test_unknown_annotation_still_td_f_303() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("窗口");
+  MethodDecl* m = b.method("问候", {}, nullptr, b.block({}));
+  m->annotations.push_back(b.annotation("不存在的注解"));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-303"),
+        "unknown_annotation_td_f_303",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
 int main() {
   test_name_local_shadows_field();
   test_name_same_package();
@@ -2363,6 +2418,9 @@ int main() {
   test_java_lifecycle_local_ref();
   test_java_lifecycle_param_ok();
   test_java_lifecycle_valued_return();
+  // 第 3 段 W5：@JavascriptInterface。
+  test_js_interface_annotation_flag();
+  test_unknown_annotation_still_td_f_303();
   std::cout << "sema: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

@@ -31,6 +31,16 @@ namespace tiedirect {
 // 载体类模型：DEX 发射器的输入（不是 IR；应用类不进 DEX，F2=A）。
 // try/catch 记录见 dex_try.h（第 3 段 W4 拆出，免循环引用）。
 
+// 方法上的一个运行期注解（第 3 段 W5，设计 §4.1 E-1）：
+// RuntimeVisibleAnnotations（annotations_directory_item +
+// annotation_set_item + annotation_item + encoded_annotation）。
+// 本阶段只发无元素的注解（如 @JavascriptInterface）；visibility
+// 恒为 1（RUNTIME，Dalvik 规范值 0=BUILD、1=RUNTIME、2=SYSTEM）。
+struct CarrierAnnotation {
+  std::string type_desc;  // 如 "Landroid/webkit/JavascriptInterface;"
+  uint8_t visibility = 1;
+};
+
 struct CarrierMethod {
   std::string name;            // 如 "onRequestPermissionsResult"
   std::string descriptor;      // 如 "(I[Ljava/lang/String;[I)V"
@@ -42,6 +52,20 @@ struct CarrierMethod {
   uint16_t ins_size = 0;
   uint16_t outs_size = 0;
   uint32_t debug_line = 0;     // 行号：对应 .t 事件声明行（§2.7）
+  // 方法上的运行期注解（第 3 段 W5，E-1）。空表示无注解。
+  std::vector<CarrierAnnotation> annotations;
+  // 方法体先调 super 同名方法（第 3 段 W5）：只用于覆写平台虚方法
+  // 且超类实现非空的模板方法（WebViewClient/WebChromeClient 的 void
+  // 回调）；接口实现与 boolean 回调不调 super。build_ref_tables
+  // 据此收集隐含的 super 方法引用（见 .cpp）。
+  bool calls_super = false;
+  // 固定形态转发方法（第 3 段 W5，设计 §4.2）：方法体 = iget-wide
+  // mNativeHandle → [invoke-super] → invoke-static native →
+  // [move-result] → return。非空时由 build 阶段的 fill 循环按
+  // build_forward_method 生成 code；空表示手写体（第 2 段三方法）
+  // 或编译器产物（ref_fixups）。
+  std::string forward_native_name;
+  std::string forward_native_descriptor;
   // try 记录（第 3 段 W2）：按 start_addr 升序；范围可包含（嵌套）、
   // 不可部分重叠。空表示无异常处理（第 2 段形态）。
   std::vector<DexTryItem> tries;
@@ -68,10 +92,15 @@ struct CarrierClass {
   // 字段：mNativeHandle (J) 一个；其余字段第 2 段不加。
   std::vector<CarrierField> fields;
   std::vector<CarrierMethod> methods;  // direct + virtual，分组由发射器定
+  // JS 接口类（第 3 段 W5，设计 §4.3）：方法为用户结绳方法（非平台
+  // 覆写），平台签名校验只查父类存在，不查方法签名；<init> 为 (J)V。
+  bool is_js_interface_class = false;
 };
 
 struct CarrierSet {
-  std::vector<CarrierClass> classes;  // 第 2 段固定 2 个（§2.2）
+  std::vector<CarrierClass> classes;  // 第 2 段固定 2 个（§2.2）；
+  // 第 3 段 W5 再加 5 个模板类（WebViewClient/WebChromeClient/TTS
+  // 双监听器/悬浮窗监听器，设计 §4.2）与 JS 接口类（设计 §4.3）。
   uint32_t dex_version = 38;          // 038（已定，P2-1；039 须改此一处）
 };
 
