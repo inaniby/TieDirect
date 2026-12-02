@@ -1252,7 +1252,19 @@ std::vector<uint8_t> sign_apk(const std::vector<uint8_t>& unsigned_zip,
     spec.name = e.name;
     spec.data = std::move(raw);
     spec.method = e.method;
-    if (e.method == 0 && e.name.rfind("lib/", 0) == 0) spec.alignment = 4096;
+    // D-INT-27: the v1 rebuild must preserve the alignment the entry
+    // already had in the unsigned ZIP (assemble_zip computed it from
+    // the spec). The old code only restored 4096 for lib/ entries, so
+    // the first APK with a classes.dex (W0) lost its 4-byte alignment
+    // (PKG-446). Infer from the payload offset: a 4096-aligned offset
+    // is also 4-aligned, so check 4096 first.
+    if (e.method == 0) {
+      if (e.data_offset % 4096 == 0) {
+        spec.alignment = 4096;
+      } else if (e.data_offset % 4 == 0) {
+        spec.alignment = 4;
+      }
+    }
     specs.push_back(std::move(spec));
   }
   auto add_meta = [&](const std::string& name,

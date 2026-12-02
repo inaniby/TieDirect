@@ -547,6 +547,61 @@ int main(int argc, char** argv) {
     }
   }
 
+  // 16. sign_apk preserves classes.dex 4-byte alignment (D-INT-27).
+  // The v1 rebuild used to restore alignment only for lib/ entries,
+  // so the first APK with a DEX lost its alignment (PKG-446: classes.dex
+  // must be 4-byte aligned). The unsigned ZIP has the dex aligned;
+  // the signed APK must keep it, and the .so must stay page-aligned.
+  {
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "测试";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "app";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml = generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty(), "dexalign: manifest generates");
+    std::vector<uint8_t> dex(448, 0);  // size only; content irrelevant here
+    Diagnostics d;
+    std::vector<ZipEntrySpec> entries = {
+        {"AndroidManifest.xml", axml, 8, 1},
+        {"lib/arm64-v8a/libapp.so", app_so, 0, 4096},
+        {"classes.dex", dex, 0, 4},
+    };
+    std::vector<uint8_t> unsigned_zip;
+    Check(assemble_zip(entries, &unsigned_zip, d), "dexalign: assemble unsigned");
+    Diagnostics dv0;
+    ZipCentralDirectory cdu;
+    Check(parse_zip_central(unsigned_zip, &cdu, dv0),
+          "dexalign: unsigned parses");
+    size_t dex_off_u = 0;
+    for (const auto& e : cdu.entries)
+      if (e.name == "classes.dex") dex_off_u = e.data_offset;
+    Check(dex_off_u % 4 == 0, "dexalign: unsigned dex is 4-aligned");
+    Diagnostics d2;
+    std::vector<uint8_t> signed_apk = sign_apk(unsigned_zip, key1024, d2);
+    Check(!signed_apk.empty(), "dexalign: sign succeeds");
+    Diagnostics dv;
+    ZipCentralDirectory cd;
+    Check(parse_zip_central(signed_apk, &cd, dv), "dexalign: signed parses");
+    size_t dex_off = 0, so_off = 0;
+    for (const auto& e : cd.entries) {
+      if (e.name == "classes.dex") dex_off = e.data_offset;
+      if (e.name == "lib/arm64-v8a/libapp.so") so_off = e.data_offset;
+    }
+    Check(dex_off != 0 && dex_off % 4 == 0,
+          "dexalign: signed dex stays 4-aligned");
+    Check(so_off != 0 && so_off % 4096 == 0,
+          "dexalign: signed .so stays page-aligned");
+  }
+
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }

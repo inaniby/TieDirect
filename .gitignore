@@ -24,3 +24,6 @@ Makefile
 # Python bytecode
 __pycache__/
 *.pyc
+
+# W0 packer binary
+stage2/w0/w0_pack
