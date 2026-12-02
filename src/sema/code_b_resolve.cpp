@@ -65,7 +65,7 @@ bool contains_word(const std::string& text, const std::string& word) {
 bool CodeBResolver::fragment_is_subset(const std::string& text,
                                        SourceRange range,
                                        const std::string& file_path) {
-  // Beyond-subset shapes (design §2.5 rules 1-3) -> TD-F-504, whole block.
+  // Beyond-subset shapes (design §3.8 rules) -> TD-F-504, whole block.
   static const char* kForbiddenWords[] = {
       "if", "else", "for", "while", "switch", "try", "catch", "finally",
       "throw", "new", "class", "void", "int", "long", "float", "double",
@@ -77,8 +77,9 @@ bool CodeBResolver::fragment_is_subset(const std::string& text,
     // occurrence is beyond-subset.
     if (contains_word(text, w)) {
       diags_.error("TD-F-504",
-                   "暂不支持：@code 的该 Java 形态须走方案 A（第 3 阶段），"
-                   "第 1 阶段只接受调用表达式子集（出现“" +
+                   "暂不支持：@code 的该 Java 形态不在方案 A 子集内，"
+                   "第 3 阶段仍不支持该形态，请改用绑定声明 + 结绳代码"
+                   "（出现“" +
                        std::string(w) + "”）",
                    range, file_path);
       return false;
@@ -94,8 +95,8 @@ bool CodeBResolver::fragment_is_subset(const std::string& text,
   }
   if (depth != 0) {
     diags_.error("TD-F-504",
-                 "暂不支持：@code 块花括号不平衡（第 1 阶段只接受调用表达"
-                 "式子集）",
+                 "暂不支持：@code 块花括号不平衡，"
+                 "第 3 阶段仍不支持该形态，请改用绑定声明 + 结绳代码",
                  range, file_path);
     return false;
   }

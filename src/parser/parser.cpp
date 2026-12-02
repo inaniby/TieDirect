@@ -5,7 +5,7 @@
 #include <utility>
 
 #include "lexer/lexer.h"
-#include "parser/code_b.h"
+#include "parser/code_a.h"
 
 namespace tiedirect {
 
@@ -424,7 +424,7 @@ std::vector<Annotation*> Parser::parse_annotations() {
       advance();  // code
       if (check(TokenKind::LParen)) {
         fail("TD-F-403",
-             "暂不支持：@code 标记（第 3 阶段随方案 A 再议）",
+             "暂不支持：@code 标记（第 3 阶段已定：不接受标记形态）",
              code_token_.range, "去掉 @code 后的标记，只写 @code");
       }
       pending_code_ = true;
@@ -481,12 +481,12 @@ Annotation* Parser::parse_annotation() {
 AstStmt* Parser::parse_code_block_statement(bool inline_only, const Token& code_token) {
   std::vector<Token> slice;
   if (inline_only) {
+    // 行内 code：收整行 Token（第 3 阶段 A 语义：同一行多条语句分号分隔即合法；
+    // 第 1/2 阶段在此处遇第一个 ; 即停，只容一条语句）。
     uint32_t line = code_token.range.begin.line;
     while (!at_eof() && current().range.begin.line == line) {
       slice.push_back(current());
-      bool semi = check(TokenKind::Semicolon);
       advance();
-      if (semi) break;
     }
     if (slice.empty()) {
       fail("TD-F-201", "行内 code 后无内容", code_token.range,
@@ -494,7 +494,7 @@ AstStmt* Parser::parse_code_block_statement(bool inline_only, const Token& code_
     }
   } else {
     // 块式 @code：收 Token 直到 @end；切片含 @code / @end 标记，
-    // 供 CodeBParser 取整块范围。
+    // 供 CodeAParser 取整块范围。
     slice.push_back(code_at_token_);
     slice.push_back(code_token);
     bool closed = false;
@@ -516,8 +516,8 @@ AstStmt* Parser::parse_code_block_statement(bool inline_only, const Token& code_
            "补上 @end 闭合 @code 块");
     }
   }
-  CodeBParser code_b;
-  AstStmt* stmt = code_b.parse_code_block(slice, arena_, diags_);
+  CodeAParser code_a;
+  AstStmt* stmt = code_a.parse_code_block(slice, arena_, diags_);
   if (stmt == nullptr) throw ParseAbort{};  // diags 已记 TD-F-504 / TD-F-201
   return stmt;
 }
@@ -535,18 +535,10 @@ CodeExpr* Parser::parse_inline_code_expr(const Token& code_token) {
     fail("TD-F-201", "行内 code 后无内容", code_token.range,
          "在 code 后写出一条调用或 return 形态");
   }
-  CodeBParser code_b;
-  AstStmt* stmt = code_b.parse_code_block(slice, arena_, diags_);
-  if (stmt == nullptr) throw ParseAbort{};
-  if (auto* code = dynamic_cast<CodeStmt*>(stmt)) {
-    CodeExpr* expr = arena_.make<CodeExpr>();
-    expr->form = code->form;
-    expr->fragment = code->fragment;
-    expr->range = code->range;
-    return expr;
-  }
-  fail("TD-F-201", "行内 code 只允许一条形态", code_token.range,
-       "只写一条调用、赋值或 return 形态");
+  CodeAParser code_a;
+  CodeExpr* expr = code_a.parse_code_expr(slice, arena_, diags_);
+  if (expr == nullptr) throw ParseAbort{};
+  return expr;
 }
 
 // ---------------- 类与成员 ----------------

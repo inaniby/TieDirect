@@ -1,0 +1,9 @@
+CompilationUnit
+  Class: A
+    Method: M()
+      Block
+        JavaTry
+          Block
+            Code: call foo ( )
+          Catch: Exception e
+            Block

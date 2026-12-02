@@ -475,6 +475,7 @@ Token Lexer::lex_punct_or_operator(const SourceLoc& begin) {
       }
       return single(TokenKind::Pipe, "|", 1);
     case '?': return single(TokenKind::Question, "?", 1);
+    case '~': return single(TokenKind::Tilde, "~", 1);
     default: break;
   }
   // 不应到达：调用方已排除其他分支。

@@ -25,7 +25,7 @@ SOURCES = [
     SRC / "lexer" / "lexer.cpp",
     SRC / "parser" / "parser.cpp",
     SRC / "parser" / "ast_printer.cpp",
-    SRC / "parser" / "code_b.cpp",
+    SRC / "parser" / "code_a.cpp",
     TEST_DIR / "test_parser.cpp",
 ]
 

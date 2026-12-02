@@ -118,6 +118,7 @@ const char* token_kind_name(TokenKind kind) {
     case TokenKind::Question: return "Question";
     case TokenKind::Ellipsis: return "Ellipsis";
     case TokenKind::Bang: return "Bang";
+    case TokenKind::Tilde: return "Tilde";
   }
   return "?";
 }
