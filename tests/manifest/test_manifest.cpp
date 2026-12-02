@@ -308,6 +308,78 @@ int main(int argc, char** argv) {
     Check(exported, "gen: exported is true");
   }
 
+  // 3b. Main activity name follows has_code (W5, P2-3): without a DEX
+  // the main activity stays android.app.NativeActivity; with a DEX
+  // (has_code) it is the generated carrier subclass in the app
+  // package. A fragment redeclaring the main activity is MFT-307 in
+  // both shapes.
+  {
+    auto main_activity_name = [](const AxmlElement& root) {
+      std::string name;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "activity")
+              name = e.attr_value(kAndroidNamespace, "name");
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return name;
+    };
+    auto has_code_attr = [](const AxmlElement& root) {
+      std::string v;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "application")
+              v = e.attr_value(kAndroidNamespace, "hasCode");
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return v;
+    };
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = false;
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      Check(!axml.empty() && !d.has_errors(), "carrier: no-DEX generates");
+      AxmlElement root;
+      Diagnostics d2;
+      Check(read_axml(axml, &root, d2), "carrier: no-DEX AXML parses");
+      Check(main_activity_name(root) == "android.app.NativeActivity",
+            "carrier: no-DEX main activity is NativeActivity");
+      Check(has_code_attr(root) == "false", "carrier: no-DEX hasCode false");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      Check(!axml.empty() && !d.has_errors(), "carrier: DEX generates");
+      AxmlElement root;
+      Diagnostics d2;
+      Check(read_axml(axml, &root, d2), "carrier: DEX AXML parses");
+      Check(main_activity_name(root) == "com.example.test.TieDirectActivity",
+            "carrier: DEX main activity is TieDirectActivity");
+      Check(has_code_attr(root) == "true", "carrier: DEX hasCode true");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<activity android:name=\"com.example.test.TieDirectActivity\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      Check(axml.empty() && HasCode(d, "MFT-307"),
+            "carrier: fragment redeclaring carrier main -> MFT-307");
+    }
+  }
+
   // 4. Fragment whitelist: uses-sdk is forbidden anywhere.
   {
     ManifestDecl decl = BasicDecl();

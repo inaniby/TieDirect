@@ -1048,6 +1048,8 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     if (call_e->is_builtin_call) {
       call->is_builtin = true;
       call->builtin_name = call_e->builtin_name;
+      call->builtin_event_no = call_e->builtin_event_no;
+      call->builtin_request_code = call_e->builtin_request_code;
     }
     if (expr_callee(e) != nullptr) {
       FunctionSignature sig = table_.substituted_signature(

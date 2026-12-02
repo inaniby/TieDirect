@@ -2048,6 +2048,43 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
     e.is_builtin_call = true;
     e.builtin_name = "td_print";
   }
+  // Built-in: 活动权限/广播方法 -> CallBuiltin td_request_permission 等
+  // （设计 §3.1/§1.2.8，W5/W6）。接收者须派生自 活动；不是活动时按
+  // 普通方法调用走（前面已按 TD-F-301 报错或决议到声明方法）。
+  // 请求权限 / 注册广播接收器须把事件号传进运行时（W5 契约：运行时
+  // 推不出事件号），请求码按调用点确定性分配（S2-N22）。
+  if (!e.is_builtin_call) {
+    static const std::pair<const char*, const char*> kPermissionBuiltins[] = {
+        {"请求权限", "td_request_permission"},
+        {"权限已授予", "td_check_permission"},
+        {"应显示权限说明", "td_should_show_rationale"},
+        {"注册广播接收器", "td_register_receiver"},
+    };
+    const char* builtin = nullptr;
+    for (const auto& kv : kPermissionBuiltins)
+      if (method_name == kv.first) builtin = kv.second;
+    if (builtin != nullptr) {
+      const Symbol* activity_sym =
+          table_.lookup_class("结绳.安卓.活动");
+      if (activity_sym == nullptr)
+        activity_sym = table_.lookup_class("活动");
+      if (activity_sym != nullptr &&
+          table_.is_derived_from(recv_cls, activity_sym)) {
+        e.is_builtin_call = true;
+        e.builtin_name = builtin;
+        if (method_name == "请求权限") {
+          e.builtin_event_no =
+              table_.event_number_in_chain(recv_cls, "申请权限完毕");
+          e.builtin_request_code = next_permission_request_code_++;
+          if (next_permission_request_code_ > 65535)
+            next_permission_request_code_ = 1;
+        } else if (method_name == "注册广播接收器") {
+          e.builtin_event_no =
+              table_.event_number_in_chain(recv_cls, "获得广播");
+        }
+      }
+    }
+  }
   FunctionSignature sig = table_.substituted_signature(callee, recv_base);
   set_expr_type(&e, sig.return_type != nullptr ? sig.return_type
                                                : interner_.void_type());

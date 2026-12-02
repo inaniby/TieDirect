@@ -1486,6 +1486,91 @@ void test_stage2_native_wiring() {
     }
   }
 }
+void test_permission_builtin_emit() {
+  // W5/W6: the lowered permission builtins carry the event number
+  // (and request code) as extra constant operands; the backend must
+  // emit plain `bl` calls with the receiver in x0 and the constants
+  // in x2/x3. Hand-built IR mirroring the IR test's lowering.
+  IrModule mod = make_greeting_module();
+  const IrType window_ty = class_ty(kWindow);
+  const SourceRange loc = range(0, 12);
+  IrMethodInfo info;
+  info.name = "请求权限测试";
+  info.signature = sig(ty(IrTypeKind::I32), {}, true, window_ty);
+  info.signature.name = "请求权限测试";
+  info.signature.qualified_name = std::string(kWindow) + ".请求权限测试";
+  info.vtable_slot = 6;
+  mod.classes[0].methods.push_back(info);
+
+  IrFunction fn;
+  fn.qualified_name = std::string(kWindow) + ".请求权限测试";
+  fn.class_name = kWindow;
+  fn.signature = info.signature;
+  fn.params = {IrParam{"本对象", window_ty, 0}};
+  fn.range = loc;
+  fn.is_event_handler = false;
+  std::vector<IrInstruction> insts = entry_stores(fn);
+  IrInstruction self = with_result(instr(IrOp::LoadLocal, loc), 0, window_ty);
+  self.slot = 0;
+  insts.push_back(self);
+  IrInstruction str = with_result(instr(IrOp::CallNative, loc), 1,
+                                   ty(IrTypeKind::Text));
+  str.symbol = "td_string_from_utf8";
+  str.signature = sig(ty(IrTypeKind::Text), {ty(IrTypeKind::I32)});
+  str.has_signature = true;
+  str.operands = {const_int(0, ty(IrTypeKind::I32))};
+  insts.push_back(str);
+  IrInstruction req =
+      with_result(instr(IrOp::CallBuiltin, loc), 2, ty(IrTypeKind::I32));
+  req.symbol = "td_request_permission";
+  req.signature = sig(ty(IrTypeKind::I32),
+                      {window_ty, ty(IrTypeKind::Text), ty(IrTypeKind::I32),
+                       ty(IrTypeKind::I32)});
+  req.has_signature = true;
+  req.operands = {temp(0, window_ty), temp(1, ty(IrTypeKind::Text)),
+                  const_int(2, ty(IrTypeKind::I32)),
+                  const_int(1, ty(IrTypeKind::I32))};
+  insts.push_back(req);
+  IrInstruction reg =
+      with_result(instr(IrOp::CallBuiltin, loc), 3, ty(IrTypeKind::I32));
+  reg.symbol = "td_register_receiver";
+  reg.signature = sig(ty(IrTypeKind::I32),
+                      {window_ty, ty(IrTypeKind::Text), ty(IrTypeKind::I32)});
+  reg.has_signature = true;
+  reg.operands = {temp(0, window_ty), temp(1, ty(IrTypeKind::Text)),
+                  const_int(4, ty(IrTypeKind::I32))};
+  insts.push_back(reg);
+  IrInstruction ret = instr(IrOp::Return, loc);
+  ret.operands = {temp(2, ty(IrTypeKind::I32))};
+  insts.push_back(ret);
+  fn.blocks = {block(0, insts)};
+  mod.functions.push_back(fn);
+
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  const ElfSectionInfo* text =
+      elf.find(".text." + mangle_name(fn.qualified_name));
+  CHECK(text != nullptr);
+  if (text != nullptr) {
+    std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+    std::vector<ElfReloc> relocs = read_relocs(elf, ".rela" + text->name);
+    bool saw_request = false, saw_register = false;
+    for (const ElfReloc& r : relocs) {
+      if (r.type == 283 /* R_AARCH64_CALL26 */ && r.sym < syms.size()) {
+        if (syms[r.sym].name == "td_request_permission") saw_request = true;
+        if (syms[r.sym].name == "td_register_receiver") saw_register = true;
+      }
+    }
+    CHECK(saw_request);
+    CHECK(saw_register);
+  }
+}
+
 
 }  // namespace
 
@@ -1503,6 +1588,7 @@ int main(int argc, char** argv) {
   test_dex_backend();
   test_jni();
   test_stage2_native_wiring();
+  test_permission_builtin_emit();
   std::cout << "backend-aarch64: " << g_pass << " passed, " << g_fail
             << " failed\n";
   return g_fail == 0 ? 0 : 1;

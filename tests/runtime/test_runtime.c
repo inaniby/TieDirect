@@ -63,13 +63,16 @@ void* __td_jni_method_7 = NULL;
 // td_runtime.c reads. Indices verified against the host JDK jni.h
 // (struct JNINativeInterface_, counting reserved0..3 first):
 // FindClass 6, ExceptionOccurred 15, ExceptionClear 17, NewGlobalRef
-// 21, DeleteLocalRef 23, GetObjectClass 31, GetMethodID 33,
-// CallObjectMethod 34 (the varargs form — the runtime calls it with
-// no varargs for the no-arg getData/toString methods), CallBoolean
-// 37 (varargs form, one String vararg), GetFieldID 94, SetLongField
-// 110, GetStringUTFLength 168, GetStringUTFChars 169,
-// ReleaseStringUTFChars 170, GetArrayLength 171,
-// GetObjectArrayElement 173, GetIntArrayElements 187,
+// 21, DeleteLocalRef 23, NewObject 28, GetObjectClass 31,
+// GetMethodID 33, CallObjectMethod 34 (the varargs form — the runtime
+// calls it with no varargs for the no-arg getData/toString methods,
+// and with two varargs for registerReceiver), CallBoolean 37 (varargs
+// form, one String vararg), CallIntMethod 49 (varargs form, one String
+// vararg), CallVoidMethod 61 (varargs form, String[] + int), GetFieldID
+// 94, SetLongField 110, NewStringUTF 167, GetStringUTFLength 168,
+// GetStringUTFChars 169, ReleaseStringUTFChars 170, GetArrayLength
+// 171, NewObjectArray 172, GetObjectArrayElement 173,
+// SetObjectArrayElement 174, GetIntArrayElements 187,
 // ReleaseIntArrayElements 195. JavaVM: AttachCurrentThread 4,
 // GetEnv 6.
 // ---------------------------------------------------------------------------
@@ -84,6 +87,9 @@ static char g_fake_uri_str;
 static char g_fake_action_jstr;
 static char g_fake_activity_obj;
 static char g_fake_activity_class;
+static char g_fake_class_name_jstr;
+static char g_fake_new_obj;
+static char g_fake_perm_array;
 
 #define FAKE_CLASS_OBJ ((void*)&g_fake_class_obj)
 #define FAKE_PERM_JSTR ((void*)&g_fake_perm_jstr)
@@ -93,18 +99,27 @@ static char g_fake_activity_class;
 #define FAKE_ACTION_JSTR ((void*)&g_fake_action_jstr)
 #define FAKE_ACTIVITY_OBJ ((void*)&g_fake_activity_obj)
 #define FAKE_ACTIVITY_CLASS ((void*)&g_fake_activity_class)
+#define FAKE_CLASS_NAME_JSTR ((void*)&g_fake_class_name_jstr)
+#define FAKE_NEW_OBJ ((void*)&g_fake_new_obj)
+#define FAKE_PERM_ARRAY ((void*)&g_fake_perm_array)
 #define FAKE_FIELD_ID ((void*)(uintptr_t)0x4001)
 
 static const char* g_find_class_names[16];
+static char g_find_class_name_bufs[16][128];
+static void* g_find_class_rets[16];
 static int g_find_class_count;
 static const char* g_get_method_names[16];
 static const char* g_get_method_sigs[16];
+static void* g_get_method_rets[16];
 static int g_get_method_count;
+static void* g_getname_mid;  // method id of Class.getName, if resolved
 static void* g_last_global_ref_input;
 static int g_exception_pending;
 static int g_exception_clear_count;
 static int g_delete_local_ref_count;
 static int g_call_object_count;
+static void* g_call_object_arg0;
+static void* g_call_object_arg1;
 static int g_call_boolean_count;
 static unsigned char g_call_boolean_ret = 1;
 static void* g_call_boolean_arg;
@@ -120,18 +135,60 @@ static int g_set_long_field_count;
 static void* g_get_object_class_arg;
 static const char* g_get_field_name;
 static const char* g_get_field_sig;
+// W5/W6 builtins.
+static int g_call_int_count;
+static int32_t g_call_int_ret = -1;
+static void* g_call_int_obj;
+static void* g_call_int_method;
+static void* g_call_int_arg;
+static int g_call_void_count;
+static void* g_call_void_obj;
+static void* g_call_void_method;
+static void* g_call_void_arg0;
+static int32_t g_call_void_arg1;
+static int g_raise_exception_in_call_void;
+static int g_new_string_utf_count;
+static char g_new_string_utf_arg[256];
+static int g_new_object_count;
+static void* g_new_object_clazz;
+static void* g_new_object_method;
+static void* g_new_object_arg;
+static void* g_new_object_clazzes[4];
+static void* g_new_object_methods[4];
+static int g_new_object_array_count;
+static int32_t g_new_object_array_len;
+static void* g_new_object_array_elem_class;
+static int g_set_object_array_count;
+static void* g_set_object_array_array;
+static int32_t g_set_object_array_index;
+static void* g_set_object_array_value;
 
 static const char* fake_string_for(void* jstr) {
   if (jstr == FAKE_PERM_JSTR) return "android.permission.CAMERA";
   if (jstr == FAKE_URI_STR) return "content://x/y";
   if (jstr == FAKE_ACTION_JSTR) return "android.intent.action.BOOT_COMPLETED";
+  if (jstr == FAKE_CLASS_NAME_JSTR)
+    return "com.example.demo.TieDirectActivity";
   return "";
 }
 
 static void* fake_find_class(void* env, const char* name) {
   (void)env;
   void* r = (void*)(uintptr_t)(0x1000 + g_find_class_count);
-  g_find_class_names[g_find_class_count++] = name;
+  if (g_find_class_count < 16) {
+    // Copy: the caller may pass a heap buffer it frees right after
+    // the call (the receiver binary name in td_register_receiver).
+    size_t n = name != NULL ? strlen(name) : 0;
+    if (n >= sizeof(g_find_class_name_bufs[0]))
+      n = sizeof(g_find_class_name_bufs[0]) - 1;
+    if (name != NULL) memcpy(g_find_class_name_bufs[g_find_class_count],
+                             name, n);
+    g_find_class_name_bufs[g_find_class_count][n] = '\0';
+    g_find_class_names[g_find_class_count] =
+        g_find_class_name_bufs[g_find_class_count];
+    g_find_class_rets[g_find_class_count] = r;
+  }
+  ++g_find_class_count;
   return r;
 }
 
@@ -146,8 +203,12 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
   (void)env;
   (void)clazz;
   void* r = (void*)(uintptr_t)(0x3000 + g_get_method_count);
-  g_get_method_names[g_get_method_count] = name;
-  g_get_method_sigs[g_get_method_count] = sig;
+  if (g_get_method_count < 16) {
+    g_get_method_names[g_get_method_count] = name;
+    g_get_method_sigs[g_get_method_count] = sig;
+    g_get_method_rets[g_get_method_count] = r;
+  }
+  if (strcmp(name, "getName") == 0) g_getname_mid = r;
   ++g_get_method_count;
   return r;
 }
@@ -224,12 +285,17 @@ static void fake_release_int_array_elements(void* env, void* array,
   ++g_release_int_array_count;
 }
 
-static void* fake_call_object_method(void* env, void* obj, void* method) {
+static void* fake_call_object_method(void* env, void* obj, void* method,
+                                     void* arg0, void* arg1) {
   (void)env;
   (void)obj;
   ++g_call_object_count;
+  g_call_object_arg0 = arg0;
+  g_call_object_arg1 = arg1;
   if (method == (void*)(uintptr_t)0x3005) return FAKE_URI;  // getData
   if (method == (void*)(uintptr_t)0x3006) return FAKE_URI_STR;  // toString
+  if (method != NULL && method == g_getname_mid)
+    return FAKE_CLASS_NAME_JSTR;  // Class.getName
   return NULL;
 }
 
@@ -241,6 +307,75 @@ static unsigned char fake_call_boolean_method(void* env, void* obj,
   ++g_call_boolean_count;
   g_call_boolean_arg = arg;
   return g_call_boolean_ret;
+}
+
+// W5/W6 builtins: the runtime calls these through fixed prototypes
+// over the varargs JNI slots; the fakes take the same fixed shapes.
+static int32_t fake_call_int_method(void* env, void* obj, void* method,
+                                    void* arg) {
+  (void)env;
+  ++g_call_int_count;
+  g_call_int_obj = obj;
+  g_call_int_method = method;
+  g_call_int_arg = arg;
+  return g_call_int_ret;
+}
+
+static void fake_call_void_method(void* env, void* obj, void* method,
+                                  void* arg0, int32_t arg1) {
+  (void)env;
+  ++g_call_void_count;
+  g_call_void_obj = obj;
+  g_call_void_method = method;
+  g_call_void_arg0 = arg0;
+  g_call_void_arg1 = arg1;
+  if (g_raise_exception_in_call_void) g_exception_pending = 1;
+}
+
+static void* fake_new_string_utf(void* env, const char* s) {
+  (void)env;
+  ++g_new_string_utf_count;
+  if (s != NULL) {
+    size_t n = strlen(s);
+    if (n >= sizeof(g_new_string_utf_arg)) n = sizeof(g_new_string_utf_arg) - 1;
+    memcpy(g_new_string_utf_arg, s, n);
+    g_new_string_utf_arg[n] = '\0';
+    if (strstr(s, "BOOT_COMPLETED") != NULL) return FAKE_ACTION_JSTR;
+  }
+  return FAKE_PERM_JSTR;
+}
+
+static void* fake_new_object(void* env, void* clazz, void* method,
+                             void* arg) {
+  (void)env;
+  if (g_new_object_count < 4) {
+    g_new_object_clazzes[g_new_object_count] = clazz;
+    g_new_object_methods[g_new_object_count] = method;
+  }
+  ++g_new_object_count;
+  g_new_object_clazz = clazz;
+  g_new_object_method = method;
+  g_new_object_arg = arg;
+  return FAKE_NEW_OBJ;
+}
+
+static void* fake_new_object_array(void* env, int32_t len, void* elem_class,
+                                   void* init) {
+  (void)env;
+  (void)init;
+  ++g_new_object_array_count;
+  g_new_object_array_len = len;
+  g_new_object_array_elem_class = elem_class;
+  return FAKE_PERM_ARRAY;
+}
+
+static void fake_set_object_array_element(void* env, void* array,
+                                          int32_t index, void* value) {
+  (void)env;
+  ++g_set_object_array_count;
+  g_set_object_array_array = array;
+  g_set_object_array_index = index;
+  g_set_object_array_value = value;
 }
 
 static int32_t fake_get_string_utf_length(void* env, void* jstr) {
@@ -285,22 +420,38 @@ static void setup_fake_jni(void) {
   g_env_table[17] = fake_exception_clear;
   g_env_table[21] = fake_new_global_ref;
   g_env_table[23] = fake_delete_local_ref;
+  g_env_table[28] = fake_new_object;
   g_env_table[31] = fake_get_object_class;
   g_env_table[33] = fake_get_method_id;
   g_env_table[34] = fake_call_object_method;
   g_env_table[37] = fake_call_boolean_method;
+  g_env_table[49] = fake_call_int_method;
+  g_env_table[61] = fake_call_void_method;
   g_env_table[94] = fake_get_field_id;
   g_env_table[110] = fake_set_long_field;
+  g_env_table[167] = fake_new_string_utf;
   g_env_table[168] = fake_get_string_utf_length;
   g_env_table[169] = fake_get_string_utf_chars;
   g_env_table[170] = fake_release_string_utf_chars;
   g_env_table[171] = fake_get_array_length;
+  g_env_table[172] = fake_new_object_array;
   g_env_table[173] = fake_get_object_array_element;
+  g_env_table[174] = fake_set_object_array_element;
   g_env_table[187] = fake_get_int_array_elements;
   g_env_table[195] = fake_release_int_array_elements;
   memset(g_vm_table, 0, sizeof(g_vm_table));
   g_vm_table[4] = fake_attach;
   g_vm_table[6] = fake_get_env;
+}
+
+// FindClass return value recorded for `name` (NULL when never looked
+// up). The W5/W6 tests use it to identify the receiver class object.
+static void* find_class_ret(const char* name) {
+  for (int i = 0; i < g_find_class_count && i < 16; ++i)
+    if (g_find_class_names[i] != NULL &&
+        strcmp(g_find_class_names[i], name) == 0)
+      return g_find_class_rets[i];
+  return NULL;
 }
 
 // ---------------------------------------------------------------------------
@@ -837,6 +988,174 @@ static void test_forwarders(void) {
   CHECK(g_h_calls == 0);
 }
 
+// Permission / broadcast builtins (W5/W6, stage-2 §3). Runs after
+// test_forwarders (it needs the activity installed by the input-pump
+// test and the JNI cache filled by test_jni_cache) and before
+// test_request_table (the queue-full sub-test fills the table, then
+// drains it again).
+static TdString make_td_string(const char* s) {
+  TdString t;
+  t.vtable = NULL;
+  t.len = (int64_t)strlen(s);
+  t.data = s;
+  return t;
+}
+
+static void test_permission_builtins(void) {
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  void* env = g_env_table;
+  TdString cls = make_class_name("示例.应用.主窗口");
+  TdString perm = make_td_string("android.permission.CAMERA");
+  TdString action = make_td_string("android.intent.action.BOOT_COMPLETED");
+
+  // NULL guards: no crash, false.
+  CHECK(td_request_permission(NULL, &perm, 5, 1) == 0);
+  CHECK(td_request_permission(h1, NULL, 5, 1) == 0);
+  CHECK(td_check_permission(NULL) == 0);
+  CHECK(td_should_show_rationale(NULL) == 0);
+  CHECK(td_register_receiver(NULL, &action, 9) == 0);
+  CHECK(td_register_receiver(h1, NULL, 9) == 0);
+
+  // td_check_permission: CallIntMethod on the Activity (Context),
+  // PERMISSION_GRANTED (0) -> 1, anything else -> 0.
+  g_call_int_count = 0;
+  g_call_int_ret = 0;
+  CHECK(td_check_permission(&perm) == 1);
+  CHECK(g_call_int_count == 1);
+  CHECK(g_call_int_obj == FAKE_ACTIVITY_OBJ);
+  CHECK(g_call_int_method ==
+        td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION));
+  CHECK(g_call_int_arg == FAKE_PERM_JSTR);
+  CHECK(strcmp(g_new_string_utf_arg, "android.permission.CAMERA") == 0);
+  g_call_int_ret = -1;
+  CHECK(td_check_permission(&perm) == 0);
+  // JNI exception -> fail-closed false.
+  g_call_int_ret = 0;
+  g_exception_pending = 1;
+  CHECK(td_check_permission(&perm) == 0);
+  CHECK(td_last_jni_error() == 1);
+
+  // td_should_show_rationale: CallBooleanMethod passthrough.
+  g_call_boolean_count = 0;
+  g_call_boolean_ret = 1;
+  CHECK(td_should_show_rationale(&perm) == 1);
+  CHECK(g_call_boolean_count == 1);
+  g_call_boolean_ret = 0;
+  CHECK(td_should_show_rationale(&perm) == 0);
+
+  // td_request_permission, already granted (S2-N15): the event fires
+  // synchronously, no dialog is issued, no table entry is made.
+  td_event_register(h1, &cls, 5, (void*)handler_record);
+  g_call_int_ret = 0;
+  g_call_void_count = 0;
+  g_h_calls = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 42) == 1);
+  CHECK(g_h_calls == 1);
+  TdString* perm_text = (TdString*)(uintptr_t)g_h_args[0];
+  CHECK(perm_text != NULL && perm_text->len == 25 &&
+        strcmp(perm_text->data, "android.permission.CAMERA") == 0);
+  CHECK(g_h_args[1] == 1 && g_h_args[2] == 0);
+  CHECK(g_call_void_count == 0);  // no requestPermissions call
+  void* lookup_handle = NULL;
+  int32_t lookup_event = -1;
+  CHECK(td_request_lookup(TD_REQUEST_PERMISSION, 42, &lookup_handle,
+                          &lookup_event) == 0);
+
+  // td_request_permission, not granted: table entry + requestPermissions
+  // (String[] of one + code); the callback then fires and consumes it.
+  g_call_int_ret = -1;
+  g_call_void_count = 0;
+  g_new_object_array_count = 0;
+  g_set_object_array_count = 0;
+  g_h_calls = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 43) == 1);
+  CHECK(td_request_lookup(TD_REQUEST_PERMISSION, 43, &lookup_handle,
+                          &lookup_event) == 1);
+  CHECK(lookup_handle == h1 && lookup_event == 5);
+  CHECK(g_call_void_count == 1);
+  CHECK(g_call_void_obj == FAKE_ACTIVITY_OBJ);
+  CHECK(g_call_void_method ==
+        td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS));
+  CHECK(g_call_void_arg0 == FAKE_PERM_ARRAY);
+  CHECK(g_call_void_arg1 == 43);
+  CHECK(g_new_object_array_count == 1);
+  CHECK(g_new_object_array_len == 1);
+  CHECK(g_new_object_array_elem_class != NULL &&
+        g_new_object_array_elem_class ==
+            find_class_ret("java/lang/String"));
+  CHECK(g_set_object_array_count == 1);
+  CHECK(g_set_object_array_array == FAKE_PERM_ARRAY);
+  CHECK(g_set_object_array_index == 0);
+  CHECK(g_set_object_array_value == FAKE_PERM_JSTR);
+  g_grant_elems[0] = 0;  // PERMISSION_GRANTED
+  td_on_permission_result(env, NULL, 0, 43, FAKE_CLASS_OBJ, FAKE_CLASS_OBJ);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_args[1] == 1 && g_h_args[2] == 0);
+  CHECK(td_request_lookup(TD_REQUEST_PERMISSION, 43, &lookup_handle,
+                          &lookup_event) == 0);  // consumed
+
+  // Exception while issuing the request: false, entry dropped.
+  g_raise_exception_in_call_void = 1;
+  CHECK(td_request_permission(h1, &perm, 5, 44) == 0);
+  CHECK(td_request_lookup(TD_REQUEST_PERMISSION, 44, &lookup_handle,
+                          &lookup_event) == 0);
+  g_raise_exception_in_call_void = 0;
+
+  // Queue full (S2-N16): false, no dialog, no new entry.
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    CHECK(td_request_register(TD_REQUEST_PERMISSION, 500 + i, h1, 5) == 1);
+  g_call_void_count = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 45) == 0);
+  CHECK(g_call_void_count == 0);
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    td_request_remove(TD_REQUEST_PERMISSION, 500 + i);
+
+  // td_register_receiver (S2-N20): the receiver class is derived from
+  // the running Activity's class name; mNativeHandle is written; the
+  // instance is held by global ref; IntentFilter(action) +
+  // registerReceiver follow. test_forwarders registered a receiver
+  // already, so reset the singleton first.
+  td_test_reset_receiver();
+  void* recv_class_ret = NULL;
+  int set_long_before = g_set_long_field_count;
+  int call_object_before = g_call_object_count;
+  g_new_object_count = 0;
+  g_h_calls = 0;
+  CHECK(td_register_receiver(h1, &action, 9) == 1);
+  recv_class_ret = find_class_ret("com/example/demo/TieDirectReceiver");
+  CHECK(recv_class_ret != NULL);
+  CHECK(g_new_object_count == 2);
+  CHECK(g_new_object_clazzes[0] == recv_class_ret);
+  CHECK(g_new_object_clazzes[1] ==
+        td_jni_cached_class(TD_JNI_CACHE_INTENT_FILTER_INIT));
+  CHECK(g_new_object_methods[1] ==
+        td_jni_cached_method(TD_JNI_CACHE_INTENT_FILTER_INIT));
+  CHECK(g_new_object_arg == FAKE_ACTION_JSTR);
+  CHECK(strcmp(g_new_string_utf_arg,
+               "android.intent.action.BOOT_COMPLETED") == 0);
+  CHECK(g_set_long_field_count == set_long_before + 1);
+  CHECK(g_set_long_field_obj == FAKE_NEW_OBJ);
+  CHECK(g_set_long_field_id == FAKE_FIELD_ID);
+  CHECK(g_set_long_field_value == (int64_t)(intptr_t)h1);
+  CHECK(g_call_object_count > call_object_before);
+  CHECK(g_call_object_arg0 ==
+        (void*)((uintptr_t)FAKE_NEW_OBJ + 0x1000));  // global ref
+  CHECK(g_call_object_arg1 == FAKE_NEW_OBJ);         // IntentFilter
+  CHECK(td_receiver_lookup(&lookup_handle, &lookup_event) == 1);
+  CHECK(lookup_handle == h1 && lookup_event == 9);
+  // Second registration (same or different action) fails.
+  CHECK(td_register_receiver(h1, &action, 9) == 0);
+  // The registered receiver fires #获得广播.
+  td_event_register(h1, &cls, 9, (void*)handler_record);
+  td_on_broadcast(env, NULL, 0, FAKE_ACTION_JSTR);
+  CHECK(g_h_calls == 1);
+  TdString* action_text = (TdString*)(uintptr_t)g_h_args[0];
+  CHECK(action_text != NULL &&
+        strcmp(action_text->data,
+               "android.intent.action.BOOT_COMPLETED") == 0);
+}
+
 // Request table: update-in-place, lookup, remove, full -> 0.
 static void test_request_table(void) {
   static char h_obj;
@@ -861,6 +1180,7 @@ int main(void) {
   test_jni_cache();
   test_input_pump();
   test_forwarders();
+  test_permission_builtins();
   test_request_table();
   printf("runtime: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

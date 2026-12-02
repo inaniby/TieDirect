@@ -332,7 +332,8 @@ struct XmlParser {
 };
 
 bool CheckFragmentNode(const ManifestNode& node, const std::string& mount,
-                       Diagnostics& diags, const std::string& file_path) {
+                       Diagnostics& diags, const std::string& file_path,
+                       const std::string& main_activity) {
   auto err = [&](const std::string& code, const std::string& msg) {
     ReportError(diags, code, msg, file_path);
     return false;
@@ -384,7 +385,7 @@ bool CheckFragmentNode(const ManifestNode& node, const std::string& mount,
   }
   if (node.name == "activity") {
     const auto* name_attr = FindAttr(node, "android:name");
-    if (name_attr != nullptr && name_attr->second == kMainActivity)
+    if (name_attr != nullptr && name_attr->second == main_activity)
       return err("MFT-307", "@附加清单 重复声明主 Activity（由编译器生成）");
     if (mount == "activity" && FindAttr(node, "android:configChanges") != nullptr)
       return err("MFT-309", "不得在 @附加清单 里改主 Activity 的 configChanges");
@@ -521,6 +522,15 @@ std::vector<uint8_t> generate_manifest_axml(
                     "/" + std::to_string(decl.target_sdk));
     return {};
   }
+  // Main activity name (W5, P2-3): when a DEX is emitted (has_code),
+  // the main activity is the compiler-generated NativeActivity
+  // subclass in the app package; without a DEX it stays
+  // android.app.NativeActivity. has_code is set by the driver from
+  // DexFile emptiness before manifest generation (C9), so "has a
+  // carrier class" and "has a DEX" are the same condition here.
+  std::string main_activity = decl.has_code
+      ? decl.package_name + ".TieDirectActivity"
+      : kMainActivity;
   // --- Merge layer 1 + layer 2 (capabilities) ---
   std::vector<CapabilityEntry> caps;
   if (!load_capabilities(&caps, diags)) return {};
@@ -590,7 +600,9 @@ std::vector<uint8_t> generate_manifest_axml(
     if (!parse_manifest_fragment(substituted, mount, &node, diags,
                                  frag.file_path))
       return false;
-    if (!CheckFragmentNode(node, mount, diags, frag.file_path)) return false;
+    if (!CheckFragmentNode(node, mount, diags, frag.file_path,
+                           main_activity))
+      return false;
     if (node.name == "activity") {
       const auto* name_attr = FindAttr(node, "android:name");
       if (name_attr != nullptr) {
@@ -612,7 +624,8 @@ std::vector<uint8_t> generate_manifest_axml(
     if (!handle_fragment(frag)) return {};
   for (const auto& node : decl.raw_nodes) {
     // raw_nodes are already-structured; validate + sort by mount.
-    if (!CheckFragmentNode(node, node.mount, diags, "")) return {};
+    if (!CheckFragmentNode(node, node.mount, diags, "", main_activity))
+      return {};
     if (node.mount == "manifest") manifest_nodes.push_back(node);
     else if (node.mount == "application") application_nodes.push_back(node);
     else if (node.mount == "activity") activity_nodes.push_back(node);
@@ -709,7 +722,7 @@ std::vector<uint8_t> generate_manifest_axml(
   AxmlElement activity;
   activity.name = "activity";
   activity.attrs.push_back(AxmlAttribute::String(kAndroidNamespace, "name",
-                                                 kMainActivity));
+                                                 main_activity));
   // D-INT-23：targetSdk 31+（S）起，带 intent-filter 的 activity 必须
   // 显式声明 android:exported，否则安装报 INSTALL_PARSE_FAILED_
   // MANIFEST_MALFORMED。主 Activity 是启动入口，exported=true。
@@ -746,7 +759,9 @@ std::vector<uint8_t> generate_manifest_axml(
   application.children.push_back(std::move(activity));
   // Declared components other than the main activity.
   for (const auto& comp : decl.components) {
-    if (comp.kind == "activity" && comp.name == kMainActivity) continue;
+    if (comp.kind == "activity" &&
+        (comp.name == main_activity || comp.name == kMainActivity))
+      continue;
     AxmlElement el;
     el.name = comp.kind;
     for (const auto& kv : comp.attributes) el.attrs.push_back(ToAxmlAttr(kv));
@@ -779,7 +794,7 @@ std::vector<uint8_t> generate_manifest_axml(
     if (child.name != "application") continue;
     for (const auto& app_child : child.children) {
       if (app_child.name == "activity" &&
-          app_child.attr_value(kAndroidNamespace, "name") == kMainActivity)
+          app_child.attr_value(kAndroidNamespace, "name") == main_activity)
         found_main = true;
     }
   }

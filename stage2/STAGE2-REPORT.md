@@ -1,9 +1,9 @@
 # 第 2 阶段报告（DEX 第 1 阶段 + 权限流）
 
 > 状态：设计已提交（`216206e`），**W0 已过**（用户 2026-12-02 09:47 真机
-> logcat：`W0: PASS hello() = TieDirect`）；W1–W4 已实现，集成中（驱动接线
-> 已做，全量复验进行中）。
-> 分支：`stage2-dex-permissions`。W0 已提交（`5e34da4`，见下）。
+> logcat：`W0: PASS hello() = TieDirect`）；W1–W4 已实现并集成，已提交
+> （`7c87bac`，全量 1269/1269）；W5/W6 已实现并集成，全量 1397/1397，
+> 待提交。分支：`stage2-dex-permissions`。W0 已提交（`5e34da4`）。
 
 ## 设计与拍板
 
@@ -417,12 +417,142 @@
   5 个条目、只有 `.so`（无载体事件 → 无 DEX，行为与第 1 阶段一致），
   verify-apk PASS（“dex 与 hasCode：ok”）。构建 0 警告。
 
+## W5/W6：权限流 + 广播接收器
+
+- 范围（设计 §9.1）：**W5** 权限流——`活动.t` 声明 + builtin 决议 + 权限
+  状态机（请求码查表、回调 → `#申请权限完毕` 事件；回调请求码不在表里
+  即 logcat 警告 + 丢弃，设计 §3.2 已定）+ 载体 Activity 接线；**W6**
+  广播接收器——动态注册 + `TieDirectReceiver` 接线 + `#获得广播` 事件。
+  演示权限 CAMERA（S2-N21，未换）。
+- 实现（未提交，随本轮提交）：
+  - `stdlib/活动.t`：3 个 `@虚拟事件`（`申请权限完毕` / `获得返回数据`
+    / `获得广播`）+ 4 个方法（`请求权限` / `权限已授予` /
+    `应显示权限说明` / `注册广播接收器`，占位符 `=...` 声明——空体非 void
+    方法会触发 TD-F-308，已实测后改回）。
+  - `src/parser/ast.h`、`src/sema/sema.{h,cpp}`：`AstExpr` 增加
+    `builtin_event_no` / `builtin_request_code`；sema 在 `check_call` 中
+    做 builtin 决议（方法名在 4 名表内且接收者派生自 活动）并分配请求码
+    （1–65535，绕回 1，源码顺序、确定性）。
+  - `src/hir/hir.h`、`src/hir/hir_builder.cpp`、`src/ir/ir_builder.cpp`：
+    注解字段透传 HIR；IR 层 `td_request_permission` /
+    `td_register_receiver` 特判：操作数 = [接收者、显式参数…、const
+    事件号、（权限另加 const 请求码）]。
+  - `src/runtime/td_runtime.{h,c}`：4 个 builtin + 测试专用
+    `td_test_reset_receiver`；新增 JNI 索引 28/49/61/172/174（均对主机
+    JDK 17 `jni.h` 逐个核对）；已授予同步触发（S2-N15）、表满返 0
+    （S2-N16）、永久拒绝判定（S2-N17）、未知请求码回调警告 + 丢弃；
+    接收器类名经 `Class.getName` 从运行中 Activity 推导。
+  - `src/manifest/manifest_gen.cpp`：主 Activity 名切换（P2-3）——
+    `decl.has_code` 为真 → `package_name + ".TieDirectActivity"`；为假
+    → `android.app.NativeActivity`（`has_code` 由驱动在
+    `generate_manifest_axml` 之前按 DEX 是否为空设置）。
+  - `src/packaging/apk_verify.cpp`：V-S5 回归修复（见下）。
+- V-S5 回归（全量首轮 1374/1375 唯一失败，已修）：`build_apk` 的 V-S5
+  自验把主 Activity 名硬编码为 `android.app.NativeActivity`，W5 按 P2-3
+  改名后认不出主 Activity（“缺少 MAIN/LAUNCHER 的主 Activity”），
+  `build_apk` 返回空。修为接受两形（`android.app.NativeActivity` 或
+  `<package>.TieDirectActivity`，包名取自清单根节点），其余形状仍不认；
+  `verify-apk` CLI 与打包自验共用此函数，一处修复两处生效。另加
+  packaging §17b 钉子：载体主 Activity 改名为任意类后重签，断言仅 V-S5
+  失败且原因是“缺少 MAIN/LAUNCHER 的主 Activity”。
+- 交 W9：权限/广播平台 API 签名清单（设计 §3.3，6 个类，9 条；本轮未读
+  android.jar）——`Activity.requestPermissions([Ljava/lang/String;I)V`、
+  `Context.checkSelfPermission(Ljava/lang/String;)I`、
+  `Activity.shouldShowRequestPermissionRationale(Ljava/lang/String;)Z`、
+  `Context.registerReceiver(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;`、
+  `Intent.getAction()Ljava/lang/String;`、
+  `Intent.getData()Landroid/net/Uri;`、`Uri.toString()Ljava/lang/String;`、
+  `IntentFilter.<init>(Ljava/lang/String;)V`、
+  `<包>.TieDirectReceiver.<init>()V`。缓存槽位（`td_jni_cache.h`，W4 定，
+  8 槽）：0 `requestPermissions`、1 `checkSelfPermission`、2
+  `shouldShowRationale`、3 `registerReceiver`、4 `getAction`、5
+  `getData`、6 `toString`、7 `IntentFilter.<init>`；接收器 `<init>` 不进
+  缓存，每次注册现查。
+- 集成裁决（W5/W6 歧义项，设计文档的订正留待 W13 一并做）：
+  - (k) 接收器类名推导：设计 §3.5 未说明运行时如何得知
+    `TieDirectReceiver` 类名（运行时不知道应用包名）。实现为
+    `Class.getName` 取运行中 Activity 类名再换后缀（两后缀均为 18 字符）。
+    被否决的备选（编译器传隐藏参数）：`IrBuilder` 无包名。
+  - (l) 接收器全局引用：设计 §3.5 的“后端 `.bss` 槽”简写未照做——后端不
+    发此类槽；等效实现为运行时静态 `g_td_receiver_obj`（全局引用，
+    Activity 生命周期内持有）。
+  - (m) 请求码分配在 sema，事件号在 sema 用 `event_number_in_chain` 算好
+    随调用下传——`IrClass.events` 只含本类上有处理块的事件，`@虚拟事件`
+    不在其中，IR 层查基类事件会失败。
+  - (n) `td_request_permission` / check / rationale 用
+    `g_td_activity->clazz` 作 Context/Activity jobject；handle 是原生对象
+    指针，不是 jobject。
+  - (o) 广播：仅动态注册（S2-N20），单接收器实例，重复注册返 false +
+    logcat；第 2 段无注销 API；`#获得广播` 只带动作，extras 忽略 + debug
+    logcat（S2-N19）；静态 `<receiver>` 不支持。
+  - (p) `td_test_reset_receiver` 是测试专用 API，只清运行时表项，不向系统
+    注销；生产代码不得调用。
+  - (q) 事件参数用 `TdArray*`（W4 裁决 (d) 的延续）。
+  - (r) JNI varargs 槽：运行时用 `CallObjectMethod`=34、
+    `CallBooleanMethod`=37（W4 裁决 (h)；后端发射器走 A 形态 36/39，
+    两张表不要混用）。
+- 套件（W5/W6 组，`python3 tests/run_all.py`，约 5 分钟）：
+  **TOTAL: 1390 passed, 0 failed, 0 skipped**（基线 1269 → 1390；
+  sema 30、ir 28、runtime 255、manifest 50、backend-aarch64 523、
+  packaging 108；其余不变）。问候 `build-apk` + `verify-apk` 通过：
+  42,529 字节（增长来自新运行时代码链进 `.so`），无 `classes.dex`，
+  `hasCode=false`。构建 0 警告，版本仍 `0.0.1-dev`。
+- 主机未真验：无设备、无系统广播，权限弹窗与广播流程未在真机验证；
+  真机 V1–V7 是 W12 的事。本轮验收 = 套件 + 状态机单测 + 接线检查。
+
+## D-INT-31（集成时发现：只调权限内置、不写处理块的程序不出 DEX，已修）
+
+- 发现：总协调员按 W5/W6 回报第 1 项核对 `build_carriers` 触发扫描，用
+  scratch 工程实测两变体——**A 只调 `请求权限(...)` 不写处理块：
+  不出 `classes.dex`**（APK 42,625 字节，5 条目无 DEX）；
+  **B 只写 `#申请权限完毕` 处理块不调用：出 DEX**（1,036 字节，dex 038，
+  verify-apk PASS）。即触发扫描的事件表通道通、builtin 调用通道断。
+- 根因：`needs_activity` / `needs_receiver`
+  （`src/backend-dex/carrier_templates.cpp`）除事件表外还扫
+  `ir.binding_refs` 找 `request_permission` / `check_permission` /
+  `should_show_rationale` / `register_receiver` 子串（DEX 组已按设计
+  §2.1“IR 事件表 + binding_refs”写好，且 `test_binding_ref_triggers`
+  已测通）；但 IR 层 `lower_call` 的 `CallBuiltin` 分支（通用分支与
+  W5 特判分支）从不把内置名记进 `binding_refs_`——只有 `CallBinding`
+  分支记。生产侧缺了，消费侧没错。
+- 修（IR 层，设计一致的通道）：`src/ir/ir_builder.cpp` 新增
+  `is_carrier_trigger_builtin()`（匿名命名空间），两分支在
+  `call.symbol = e.builtin_name` 后把四个载体触发内置名
+  （`td_request_permission` / `td_check_permission` /
+  `td_should_show_rationale` / `td_register_receiver`，去重沿用
+  `binding_ref_seen_`）记进 `binding_refs_`；其余内置（如 `td_print`）
+  不记。`src/ir/ir.h` 的 `binding_refs` 注释同步。
+  `ir_verify` 只对 `CallBinding` 查 `binding_refs`，无验证影响。
+- 测试：`tests/ir/test_ir.cpp` 新增 `test_permission_builtin_binding_refs`
+  （只调四个内置 + 一次 `文本.输出`、不写处理块）：四名全在
+  `binding_refs`、`td_print` 不在、总数恰为 4。ir 套件 28 → **35/35**。
+- 复验（修复后，同一 scratch 工程 A 重建）：出 `classes.dex`（1,036
+  字节，dex 038），verify-apk PASS；aapt2 实测清单主 Activity 名已为
+  `com.example.permtrig.TieDirectActivity`（P2-3 开关端到端通，
+  exported=true、configChanges=4000、launchMode=1、screenOrientation=-1，
+  资源 ID 全部解析）。变体 B 的 APK SHA-256
+  `67637a399f754a265cbd104df3416d2d626a58396e2714edd8ad68664e341866`
+  （44,272 字节）；变体 A 修复后 SHA-256
+  `a08137725943ae7b5edddeaa5e40622e34a41a2606452c1f7c259f9ca67924aa`。
+- 全量复验（D-INT-31 修复后，`python3 tests/run_all.py
+  /tmp/tiedirect-s2/src/cli/tiecc`，约 4 分 47 秒）：**TOTAL: 1397 passed,
+  0 failed, 0 skipped**（1390 + ir 7 条新断言；native 566、binding 53、
+  cli 56、dex 218、hir 10、ir 35、lexer 7、manifest 50、packaging 108、
+  parser 8、runtime 255、sema 30、e2e 1）。问候 APK（e2e）：42,529 字节，
+  SHA-256 `24caadd4a775d98d325609d530b058510d196262b00690fc7ae24cdf77b6d2a8`，
+  5 个条目、只有 `.so`（无载体事件 → 无 DEX，行为与第 1 阶段一致），
+  verify-apk PASS。构建 0 警告。
+
 ## 待办（只列事实）
 
 - W0 已过（2026-12-02 09:47，用户真机 `W0: PASS hello() = TieDirect`），
   已提交（`5e34da4`）。W1 解锁。
-- W1–W4 已实现，集成中：驱动接线已做，全量复验进行中；复验通过后提交
-  W1–W4，再派 W5/W6（权限流 + 广播接收器）。
-- W5 的前置：W2 的载体类表（已交）+ W4 的分发器（已交）+ 驱动接线（已做）。
-  W5 还须做的事（不在本次集成里）：清单主 Activity 名改为载体子类
-  （`TieDirectActivity`，P2-3 已定）与权限状态机接线。
+- W1–W4 已实现并集成，已提交（`7c87bac`，52 个文件，全量 1269/1269）。
+- W5/W6 已实现（全量 1390/1390），集成时挖出 D-INT-31（只调内置不出
+  DEX）已修，全量复验 1397/1397；待提交。
+  下一步 W7/W8/W9（Manifest 泛化 / 打包 CLI / 绑定接线，可并行，皆依赖
+  W5；W9 须用 W5 交的 9 条 API 签名清单对 android.jar 核对）。
+- W10 依赖 W1–W9：`examples/permission-demo` + `tiecc new
+  --permission-demo` + `build-apk` + `verify-apk` 9 项；另须核实
+  android.jar 的有效 API 级别与第 2 段所需的 9 个方法签名，写入阶段报告。
+  做到 W10 停下回报，不开 W12（真机验证 V1–V7 须用户在真机上执行）。

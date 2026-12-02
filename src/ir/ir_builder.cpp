@@ -44,6 +44,17 @@ IrType ptr_type() {
   return t;
 }
 
+// 载体触发内置名（D-INT-31）：权限/广播内置调用须记进 binding_refs_，
+// build_carriers（设计 §2.1）从 IR 事件表 + binding_refs 现算需要哪些
+// 载体类；只调内置不写处理块的程序，事件表里没有对应事件，全靠这条
+// 通道触发，否则不出 DEX。其余内置（如 td_print）不记。
+bool is_carrier_trigger_builtin(const std::string& name) {
+  return name == "td_request_permission" ||
+         name == "td_check_permission" ||
+         name == "td_should_show_rationale" ||
+         name == "td_register_receiver";
+}
+
 }  // namespace
 
 void IrBuilder::error(const SourceRange& range, const std::string& message) {
@@ -1559,9 +1570,62 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
   call.has_signature = true;
   call.range = e.range;
 
+  // 权限/广播内置调用（W5/W6）：通用内置路径只传显式实参，但这两个
+  // 内置须另传接收者句柄与隐藏参数（事件号；请求权限另传请求码），
+  // 运行时靠它们查请求表/接收器表。操作数 = [接收者, 显式实参...,
+  // 事件号(, 请求码)]；签名按实际操作数类型现拼（ir_verify 要求
+  // 操作数与签名逐项一致，类型须逐项相等）。
+  if (e.is_builtin &&
+      (e.builtin_name == "td_request_permission" ||
+       e.builtin_name == "td_register_receiver")) {
+    if (e.object == nullptr) {
+      error(e.range, "内部错误：权限/广播内置调用缺少接收者");
+      return IrValue{};
+    }
+    call.op = IrOp::CallBuiltin;
+    call.symbol = e.builtin_name;
+    // D-INT-31：载体触发内置名记进 binding_refs_（build_carriers 的
+    // 第二触发通道；本分支两名均为载体触发内置，仍走同一守卫）。
+    if (is_carrier_trigger_builtin(e.builtin_name) &&
+        !binding_ref_seen_.count(e.builtin_name)) {
+      binding_ref_seen_.insert(e.builtin_name);
+      binding_refs_.push_back(e.builtin_name);
+    }
+    IrValue receiver = lower_expr(*e.object, st);
+    if (failed_) return IrValue{};
+    check_null(st, receiver, e.range);
+    call.operands.push_back(receiver);
+    for (const auto& arg : e.args) {
+      IrValue v = lower_expr(*arg, st);
+      if (failed_) return IrValue{};
+      call.operands.push_back(v);
+    }
+    call.operands.push_back(
+        const_int(e.builtin_event_no, i32_type(), e.range));
+    if (e.builtin_name == "td_request_permission")
+      call.operands.push_back(
+          const_int(e.builtin_request_code, i32_type(), e.range));
+    IrSignature sig;
+    sig.return_type = return_type;
+    for (const IrValue& op : call.operands)
+      sig.params.push_back(op.type);
+    sig.name = e.builtin_name;
+    call.signature = sig;
+    call.has_signature = true;
+    IrValue out = call.result;
+    emit(st, call);
+    return out;
+  }
+
   if (e.is_builtin) {
     call.op = IrOp::CallBuiltin;
     call.symbol = e.builtin_name;
+    // D-INT-31：载体触发内置名记进 binding_refs_（见上）。
+    if (is_carrier_trigger_builtin(e.builtin_name) &&
+        !binding_ref_seen_.count(e.builtin_name)) {
+      binding_ref_seen_.insert(e.builtin_name);
+      binding_refs_.push_back(e.builtin_name);
+    }
   } else if (e.is_binding) {
     call.op = IrOp::CallBinding;
     call.symbol = e.binding_id;

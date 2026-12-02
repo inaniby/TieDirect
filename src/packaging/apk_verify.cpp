@@ -546,7 +546,13 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
             if (package.empty()) {
               detail = "manifest 缺少 package 属性";
             } else {
-              // Find the main NativeActivity + lib_name meta-data.
+              // Find the main activity + lib_name meta-data. The main
+              // activity is android.app.NativeActivity when the APK
+              // has no DEX, and the compiler-generated carrier
+              // subclass <package>.TieDirectActivity when it does
+              // (W5, P2-3); both shapes carry the MAIN/LAUNCHER
+              // intent-filter and the lib_name meta-data. Any other
+              // activity name is not the main activity.
               const AxmlElement* app = nullptr;
               for (const auto& c : root.children)
                 if (c.name == "application") app = &c;
@@ -557,7 +563,9 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
                   if (act.name != "activity") continue;
                   std::string act_name = act.attr_value(
                       kAndroidNamespace, "name");
-                  if (act_name != "android.app.NativeActivity") continue;
+                  if (act_name != "android.app.NativeActivity" &&
+                      act_name != package + ".TieDirectActivity")
+                    continue;
                   for (const auto& child : act.children) {
                     if (child.name == "intent-filter") {
                       bool main_action = false, launcher = false;

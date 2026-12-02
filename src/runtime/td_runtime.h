@@ -222,6 +222,41 @@ int td_receiver_register(void* handle, int32_t event_no,
                          const char* action);
 int td_receiver_lookup(void** handle_out, int32_t* event_no_out);
 
+// Permission / broadcast builtins (stage-2 §3, W5/W6). The compiler
+// resolves the 活动 methods 请求权限 / 权限已授予 / 应显示权限说明 /
+// 注册广播接收器 to these (CallBuiltin); all return 1 (true) / 0
+// (false) in the low word of x0 (the IR 逻辑型 result).
+//   td_request_permission(handle, permission, event_no, request_code):
+//     Already granted -> fires #申请权限完毕(permission, 真, 假)
+//     synchronously (S2-N15) and returns 1. Otherwise registers the
+//     pending callback (full table -> logs "permission queue full" and
+//     returns 0, S2-N16) and issues Activity.requestPermissions.
+//     The result arrives through td_on_permission_result, which looks
+//     the code up in the request table and fires the event.
+//   td_check_permission(permission): Context.checkSelfPermission == 0.
+//     Any JNI failure (or no activity / no JVM) returns 0.
+//   td_should_show_rationale(permission): Activity's
+//     shouldShowRequestPermissionRationale, same failure rule.
+//   td_register_receiver(handle, action, event_no): builds a
+//     TieDirectReceiver (class derived from the running Activity's
+//     class name), writes mNativeHandle, holds a global ref, builds an
+//     IntentFilter(action) and calls Context.registerReceiver. Only
+//     one receiver (S2-N20): a second registration returns 0.
+//     The receiver instance is held in a runtime static for the life
+//     of the activity (no unregister API in stage 2).
+int32_t td_request_permission(void* handle, const TdString* permission,
+                              int32_t event_no, int32_t request_code);
+int32_t td_check_permission(const TdString* permission);
+int32_t td_should_show_rationale(const TdString* permission);
+int32_t td_register_receiver(void* handle, const TdString* action,
+                             int32_t event_no);
+
+// Test-only state reset: drop the single-receiver registration (table
+// entry + held global ref) so a later test in the same process can
+// register again. Never called by app code; it does NOT unregister
+// from the system (there is no unregister API in stage 2).
+void td_test_reset_receiver(void);
+
 #ifdef __cplusplus
 }
 #endif

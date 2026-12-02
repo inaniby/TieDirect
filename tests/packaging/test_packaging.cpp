@@ -15,6 +15,7 @@
 
 #include "binding/binding_table.h"
 #include "common/crypto.h"
+#include "manifest/axml.h"
 #include "manifest/manifest_decl.h"
 #include "manifest/manifest_gen.h"
 #include "packaging/apk_verify.h"
@@ -674,6 +675,82 @@ int main(int argc, char** argv) {
     ApkFile bad2 = build_with_dex(true, false, &dp4);
     Check(bad2.bytes.empty() && HasCode(dp4, "MFT-342"),
           "dexapk: hasCode=true + no dex -> MFT-342");
+
+    // 17b. V-S5 accepts only the two main-activity shapes (W5, P2-3):
+    // rename the carrier activity to an arbitrary class and the APK
+    // must fail V-S5 — and only V-S5, because the signatures are
+    // computed over the renamed manifest (signing happens after the
+    // rename), so V-S1..V-S4 still pass.
+    {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      decl.has_code = true;
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      Check(!axml.empty() && !db.has_errors(),
+            "v-s5: carrier manifest generates");
+      AxmlElement root;
+      Diagnostics dr;
+      Check(read_axml(axml, &root, dr), "v-s5: carrier manifest parses");
+      bool renamed = false;
+      for (auto& app : root.children) {
+        if (app.name != "application") continue;
+        for (auto& act : app.children) {
+          if (act.name != "activity") continue;
+          for (auto& attr : act.attrs) {
+            if (attr.ns_uri == kAndroidNamespace && attr.name == "name") {
+              attr.value = "com.example.test.OtherActivity";
+              renamed = true;
+            }
+          }
+        }
+      }
+      Check(renamed, "v-s5: carrier activity renamed");
+      std::vector<uint8_t> tampered;
+      Diagnostics dw;
+      Check(write_axml(root, &tampered, dw),
+            "v-s5: renamed manifest serializes");
+      if (!tampered.empty()) {
+        Diagnostics d;
+        std::vector<ZipEntrySpec> entries = {
+            {"AndroidManifest.xml", tampered, 8, 1},
+            {"lib/arm64-v8a/libapp.so", app_so, 0, 4096},
+            {"classes.dex", dex, 0, 4},
+        };
+        std::vector<uint8_t> unsigned_zip;
+        Check(assemble_zip(entries, &unsigned_zip, d),
+              "v-s5: assemble renamed apk");
+        Diagnostics d2;
+        std::vector<uint8_t> signed_apk = sign_apk(unsigned_zip, key1024, d2);
+        Check(!signed_apk.empty(), "v-s5: sign renamed apk");
+        if (!signed_apk.empty()) {
+          Diagnostics dv;
+          VerifyResult vr = verify_apk_bytes(signed_apk, dv);
+          bool v5_failed = false;
+          std::string v5_detail;
+          for (const auto& item : vr.items)
+            if (item.id == "V-S5" && !item.passed) {
+              v5_failed = true;
+              v5_detail = item.detail;
+            }
+          Check(!vr.ok && v5_failed,
+                "v-s5: arbitrary main activity fails V-S5");
+          Check(v5_detail == "缺少 MAIN/LAUNCHER 的主 Activity",
+                "v-s5: failure reason is the missing main activity");
+        }
+      }
+    }
   }
 
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
