@@ -2,9 +2,11 @@
 // opcode/string 排序/debug_info/map_list/截断）一律报 TD-D-115。
 // 其中 return-opcode 篡改用例是 D-INT-30 的负向对照：只改 opcode
 // 字节并重算 checksum/signature，校验器仍须抓住。
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "backend-dex/carrier_templates.h"
@@ -68,6 +70,33 @@ static std::vector<uint8_t> good_carrier_dex() {
   fn.qualified_name = info.handler_name;
   fn.range = make_range(0, 42, 1);
   ir.functions.push_back(fn);
+  ir.classes.push_back(cls);
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  return bytes;
+}
+
+// 双载体夹具（Activity + Receiver，2 个类）：class_data 负向用例须
+// 至少 2 项 class_data 才能在项间插填充。
+static std::vector<uint8_t> good_two_carrier_dex() {
+  Diagnostics diags;
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"活动.t"};
+  IrClass cls;
+  cls.qualified_name = "活动";
+  int n = 1;
+  for (const char* e : {"申请权限完毕", "获得广播"}) {
+    IrEventInfo info;
+    info.name = e;
+    info.number = n++;
+    info.handler_name = "活动.窗口." + info.name;
+    cls.events.push_back(info);
+    IrFunction fn;
+    fn.qualified_name = info.handler_name;
+    fn.range = make_range(0, 42, 1);
+    ir.functions.push_back(fn);
+  }
   ir.classes.push_back(cls);
   CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
   std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
@@ -316,6 +345,302 @@ static void test_string_data_contiguity() {
   }
 }
 
+// D-INT-37：测试侧的项解析辅助（操作码表按 Dalvik 规范独立拼写，
+// 与生产代码的表互不共用）。返回项末尾偏移，失败返回 0。
+static size_t debug_info_item_end_test(const std::vector<uint8_t>& bytes,
+                                       size_t pos) {
+  auto read_sleb = [](const std::vector<uint8_t>& b, size_t& p,
+                      int64_t& v) {
+    v = 0;
+    unsigned shift = 0;
+    while (p < b.size()) {
+      uint8_t byte = b[p++];
+      v |= static_cast<int64_t>(byte & 0x7F) << shift;
+      shift += 7;
+      if ((byte & 0x80) == 0) {
+        if (shift < 64 && (byte & 0x40) != 0) {
+          v |= static_cast<int64_t>(~static_cast<uint64_t>(0) << shift);
+        }
+        return true;
+      }
+      if (shift >= 70) return false;
+    }
+    return false;
+  };
+  uint64_t line_start = 0, params_size = 0;
+  if (!dextest::read_uleb(bytes, pos, line_start) ||
+      !dextest::read_uleb(bytes, pos, params_size)) {
+    return 0;
+  }
+  for (uint64_t i = 0; i < params_size; ++i) {
+    uint64_t t = 0;
+    if (!dextest::read_uleb(bytes, pos, t)) return 0;
+  }
+  while (pos < bytes.size()) {
+    uint8_t op = bytes[pos++];
+    if (op == 0x00) return pos;
+    if (op == 0x01) {
+      uint64_t v = 0;
+      if (!dextest::read_uleb(bytes, pos, v)) return 0;
+    } else if (op == 0x02) {
+      int64_t v = 0;
+      if (!read_sleb(bytes, pos, v)) return 0;
+    } else if (op == 0x03) {
+      uint64_t a = 0, c = 0, d = 0;
+      if (!dextest::read_uleb(bytes, pos, a) ||
+          !dextest::read_uleb(bytes, pos, c) ||
+          !dextest::read_uleb(bytes, pos, d)) {
+        return 0;
+      }
+    } else if (op == 0x04) {
+      uint64_t a = 0, c = 0, d = 0, e = 0;
+      if (!dextest::read_uleb(bytes, pos, a) ||
+          !dextest::read_uleb(bytes, pos, c) ||
+          !dextest::read_uleb(bytes, pos, d) ||
+          !dextest::read_uleb(bytes, pos, e)) {
+        return 0;
+      }
+    } else if (op == 0x05 || op == 0x06) {
+      uint64_t a = 0;
+      if (!dextest::read_uleb(bytes, pos, a)) return 0;
+    } else if (op == 0x07 || op == 0x08) {
+    } else if (op == 0x09) {
+      uint64_t a = 0;
+      if (!dextest::read_uleb(bytes, pos, a)) return 0;
+    } else {
+    }
+  }
+  return 0;
+}
+
+static size_t class_data_item_end_test(const std::vector<uint8_t>& bytes,
+                                       size_t pos) {
+  uint64_t sf = 0, inf = 0, dm = 0, vm = 0;
+  if (!dextest::read_uleb(bytes, pos, sf) ||
+      !dextest::read_uleb(bytes, pos, inf) ||
+      !dextest::read_uleb(bytes, pos, dm) ||
+      !dextest::read_uleb(bytes, pos, vm)) {
+    return 0;
+  }
+  for (uint64_t i = 0; i < sf + inf; ++i) {
+    uint64_t a = 0, c = 0;
+    if (!dextest::read_uleb(bytes, pos, a) ||
+        !dextest::read_uleb(bytes, pos, c)) {
+      return 0;
+    }
+  }
+  for (uint64_t i = 0; i < dm + vm; ++i) {
+    uint64_t a = 0, c = 0, d = 0;
+    if (!dextest::read_uleb(bytes, pos, a) ||
+        !dextest::read_uleb(bytes, pos, c) ||
+        !dextest::read_uleb(bytes, pos, d)) {
+      return 0;
+    }
+  }
+  return pos;
+}
+
+static void test_debug_info_contiguity() {
+  // D-INT-37：正向——好 DEX 的 debug_info 各项紧密排列，须通过。
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bytes, diags), "好 DEX 的 debug_info 须连续通过");
+  }
+  // 负向——在 debug_info 项 0..n-2 之后各插 2 个 0x00 填充（D-INT-34
+  // 的逐项 align4 错法原样复现），后续 debug_info_off、map_off、
+  // data_size、file_size 相应修正、重算 checksum/signature：逐项解
+  // 析走偏，段尾超过 map_list，须由校验项 115 以 ART 的 overlap 文
+  // 案抓住（"Section overlap or out-of-order map"）。
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+    // （debug_off, code_off）配对，按 debug_off 排序即文件顺序——
+    // parse_methods 返回的是 class_data 顺序（直接方法按索引、虚方法
+    // 在后），与 debug_info 段内顺序不一定一致，不可直接当文件顺序用。
+    std::vector<std::pair<uint32_t, uint32_t>> dbg;
+    for (const auto& m : methods) {
+      if (m.debug_off != 0) dbg.push_back({m.debug_off, m.code_off});
+    }
+    std::sort(dbg.begin(), dbg.end());
+    std::vector<uint32_t> dbg_offs;
+    std::vector<uint32_t> code_offs;
+    for (const auto& p : dbg) {
+      dbg_offs.push_back(p.first);
+      code_offs.push_back(p.second);
+    }
+    CHECK(dbg_offs.size() >= 2);
+    if (dbg_offs.size() < 2) return;
+    for (size_t k = 1; k < dbg_offs.size(); ++k) {
+      CHECK_MSG(dbg_offs[k] > dbg_offs[k - 1], "debug_info 偏移须递增");
+    }
+    std::vector<size_t> ends;
+    for (uint32_t o : dbg_offs) {
+      size_t e = debug_info_item_end_test(bytes, o);
+      CHECK_MSG(e != 0, "好 DEX 的 debug_info 项须可解析");
+      if (e == 0) return;
+      ends.push_back(e);
+    }
+    // 从后往前插（前面的偏移保持有效）：在项 0..n-2 末尾各插 2 字节。
+    std::vector<uint8_t> bad = bytes;
+    size_t n = dbg_offs.size();
+    for (size_t k = n - 1; k-- > 0;) {
+      bad.insert(bad.begin() + static_cast<long>(ends[k]), 2, 0x00);
+    }
+    uint32_t shift = static_cast<uint32_t>(2 * (n - 1));
+    // 项 j 的 debug_info_off += 2j（code_item 在插入点之前，位置不动）。
+    for (size_t j = 1; j < n; ++j) {
+      dextest::wr32(bad, code_offs[j] + 8, dbg_offs[j] + 2 * static_cast<uint32_t>(j));
+    }
+    dextest::wr32(bad, 52, dextest::rd32(bad, 52) + shift);   // map_off
+    dextest::wr32(bad, 104, dextest::rd32(bad, 104) + shift); // data_size
+    dextest::wr32(bad, 32, dextest::rd32(bad, 32) + shift);   // file_size
+    // map 条目 MAP_LIST 自指：其 off 须等于新 map_off（否则先报 92，
+    // 掩盖待测的 115）。
+    {
+      uint32_t mo = dextest::rd32(bad, 52);
+      uint32_t count = dextest::rd32(bad, mo);
+      for (uint32_t i = 0; i < count; ++i) {
+        size_t e = mo + 4 + i * 12;
+        if (dextest::rd16(bad, e) == 0x1000) {
+          dextest::wr32(bad, e + 8, dextest::rd32(bad, e + 8) + shift);
+        }
+      }
+    }
+    refix(bad);
+    Diagnostics diags;
+    CHECK_MSG(!verify_dex_bytes(bad, diags), "debug_info 项间插填充须被抓住");
+    CHECK_MSG(diags.has_errors() &&
+                  diags.first_error().message.find(
+                      "Section overlap or out-of-order map") !=
+                      std::string::npos,
+              "须由校验项 115 报 ART 的 overlap 文案");
+  }
+}
+
+// 解析一个 class_data 项，返回其中 code_off 各 uleb 的（文件偏移，
+// 值，编码字节数）。供 class_data 负向用例修正偏移用。
+static std::vector<std::tuple<size_t, uint64_t, size_t>>
+class_data_code_offs(const std::vector<uint8_t>& bytes, size_t cd_off) {
+  std::vector<std::tuple<size_t, uint64_t, size_t>> out;
+  size_t pos = cd_off;
+  uint64_t sf = 0, inf = 0, dm = 0, vm = 0;
+  if (!dextest::read_uleb(bytes, pos, sf) ||
+      !dextest::read_uleb(bytes, pos, inf) ||
+      !dextest::read_uleb(bytes, pos, dm) ||
+      !dextest::read_uleb(bytes, pos, vm)) {
+    return {};
+  }
+  for (uint64_t i = 0; i < sf + inf; ++i) {
+    uint64_t a = 0, c = 0;
+    if (!dextest::read_uleb(bytes, pos, a) ||
+        !dextest::read_uleb(bytes, pos, c)) {
+      return {};
+    }
+  }
+  for (uint64_t i = 0; i < dm + vm; ++i) {
+    uint64_t a = 0, c = 0, co = 0;
+    if (!dextest::read_uleb(bytes, pos, a) ||
+        !dextest::read_uleb(bytes, pos, c)) {
+      return {};
+    }
+    size_t co_pos = pos;
+    if (!dextest::read_uleb(bytes, pos, co)) return {};
+    if (co != 0) out.push_back({co_pos, co, pos - co_pos});
+  }
+  return out;
+}
+
+static void test_class_data_contiguity() {
+  // D-INT-37：正向——好 DEX 的 class_data 各项紧密排列，须通过。
+  {
+    std::vector<uint8_t> bytes = good_two_carrier_dex();
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bytes, diags), "好 DEX 的 class_data 须连续通过");
+  }
+  // 负向——在 class_data 项 0 末尾插 4 个 0x00 填充（D-INT-34 的逐项
+  // align4 错法），后续 class_data_off、code_off、debug_info_off、
+  // map 条目、data_size、file_size 相应修正、重算 checksum/signature：
+  // 逐项解析时项 1 的起点对不上项 0 的末尾（走偏后段尾与下一段之间
+  // 残留非零字节），须由校验项 116 抓住。
+  // 须至少 2 项 class_data 才能在项间插填充。
+  {
+    std::vector<uint8_t> bytes = good_two_carrier_dex();
+    uint32_t class_defs_off = dextest::rd32(bytes, 100);
+    uint32_t class_defs_size = dextest::rd32(bytes, 96);
+    CHECK(class_defs_size >= 2);
+    if (class_defs_size < 2) return;
+    uint32_t cd0 = dextest::rd32(bytes, class_defs_off + 24);
+    uint32_t cd1 = dextest::rd32(bytes, class_defs_off + 32 + 24);
+    size_t end0 = class_data_item_end_test(bytes, cd0);
+    CHECK_MSG(end0 != 0, "好 DEX 的 class_data 项 0 须可解析");
+    if (end0 == 0) return;
+    CHECK_MSG(end0 == cd1, "好 DEX 的 class_data 各项须紧密排列");
+    // 收集全部 code_off 的 uleb 位置（修正用）。
+    std::vector<std::tuple<size_t, uint64_t, size_t>> co_positions;
+    for (uint32_t k = 0; k < class_defs_size; ++k) {
+      uint32_t cd = dextest::rd32(bytes, class_defs_off + k * 32 + 24);
+      std::vector<std::tuple<size_t, uint64_t, size_t>> part =
+          class_data_code_offs(bytes, cd);
+      CHECK_MSG(!part.empty() || cd == 0, "class_data 须可解析");
+      co_positions.insert(co_positions.end(), part.begin(), part.end());
+    }
+    std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+    std::vector<uint8_t> bad = bytes;
+    bad.insert(bad.begin() + static_cast<long>(end0), 4, 0x00);
+    // class_def[1].class_data_off += 4。
+    dextest::wr32(bad, class_defs_off + 32 + 24, cd1 + 4);
+    // 全部 code_off += 4（uleb 原地重写，编码长度须不变）。
+    for (const auto& [cpos, cval, clen] : co_positions) {
+      size_t new_pos = cpos < end0 ? cpos : cpos + 4;
+      uint64_t nv = cval + 4;
+      std::vector<uint8_t> enc;
+      uint64_t t = nv;
+      do {
+        uint8_t byte = static_cast<uint8_t>(t & 0x7F);
+        t >>= 7;
+        if (t != 0) byte |= 0x80;
+        enc.push_back(byte);
+      } while (t != 0);
+      CHECK_MSG(enc.size() == clen, "code_off 重编码长度须不变");
+      if (enc.size() != clen) return;
+      std::memcpy(bad.data() + new_pos, enc.data(), enc.size());
+    }
+    // 全部 debug_info_off += 4（code_item 在插入点之后，位置 +4）。
+    for (const auto& m : methods) {
+      if (m.debug_off != 0) {
+        dextest::wr32(bad, m.code_off + 4 + 8, m.debug_off + 4);
+      }
+    }
+    // map 条目：code / debug_info / map_list 自指的偏移 += 4（class_data /
+    // type_list / string_data 条目在插入点之前，不动）。注意 map 本身
+    // 已后移 4 字节，须按新 map_off 读条目（否则先报 92，掩盖待测的
+    // 116）。
+    uint32_t map_off = dextest::rd32(bytes, 52);
+    dextest::wr32(bad, 52, map_off + 4);
+    {
+      uint32_t mo = dextest::rd32(bad, 52);
+      uint32_t count = dextest::rd32(bad, mo);
+      for (uint32_t i = 0; i < count; ++i) {
+        size_t e = mo + 4 + i * 12;
+        uint16_t type = dextest::rd16(bad, e);
+        if (type == 0x2001 || type == 0x2003 || type == 0x1000) {
+          dextest::wr32(bad, e + 8, dextest::rd32(bad, e + 8) + 4);
+        }
+      }
+    }
+    dextest::wr32(bad, 104, dextest::rd32(bad, 104) + 4);
+    dextest::wr32(bad, 32, dextest::rd32(bad, 32) + 4);
+    refix(bad);
+    Diagnostics diags;
+    CHECK_MSG(!verify_dex_bytes(bad, diags), "class_data 项间插填充须被抓住");
+    CHECK_MSG(diags.has_errors() &&
+                  diags.first_error().message.find("校验项 116") !=
+                      std::string::npos,
+              "须由校验项 116（class_data 连续）抓住");
+  }
+}
+
 static void test_map_debug_info_type_code() {
   // D-INT-36：正向——好 DEX 的 debug_info 段在 map 里登记为 0x2003，
   // 无 0x2006 条目，须通过；负向——把 0x2003 条目类型码改回 0x2006
@@ -482,6 +807,8 @@ int main() {
   test_debug_info_corrupted();
   test_misaligned_sections();
   test_string_data_contiguity();
+  test_debug_info_contiguity();
+  test_class_data_contiguity();
   test_map_debug_info_type_code();
   test_annotations_directory_indices();
   test_map_list_count_decremented();

@@ -655,15 +655,22 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
       string_data_offs[i] = off;
       off += static_cast<uint32_t>(string_data_items[i].size());
     }
-    // data：type_list（D-INT-32：演示 DEX 曾落 1053，%4=1，ART 拒包）。
+    // data：type_list（D-INT-32：演示 DEX 曾落 1053，%4=1，ART 拒包；
+    // D-INT-37 核对：逐项 4 字节对齐须保留——d8 实测 classes.dex 的
+    // 9454 项全 %4==0、6 字节项后补 2 字节填充；ART 按偏移访问
+    // type_list（不顺序走），106/107 亦要求被引用的 type_list 对齐。
+    // 与 string_data/class_data/debug_info 的紧密排列不同，不要改）。
     for (size_t i = 0; i < type_lists.size(); ++i) {
       off = align4(off);
       type_list_offs[i] = off;
       off += 4 + static_cast<uint32_t>(type_lists[i].size() * 2);
     }
-    // data：class_data（D-INT-32：演示 DEX 曾落 1113，%4=1）。
+    // data：class_data（D-INT-32：演示 DEX 曾落 1113，%4=1；
+    // D-INT-37：变长项必须紧密排列——ART 顺序走 class_data 段算段尾，
+    // 项间填充会把解析带偏；d8 实测 7625 项间隙全为 0。4 字节对齐
+    // 只做在段首）。
+    if (!class_datas.empty()) off = align4(off);
     for (size_t i = 0; i < class_datas.size(); ++i) {
-      off = align4(off);
       class_data_offs[i] = off;
       off += static_cast<uint32_t>(class_datas[i].size());
     }
@@ -682,13 +689,21 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
         }
       }
     }
-    // data：debug_info（D-INT-32：变长项，逐项 4 字节对齐）。
+    // data：debug_info（D-INT-37：变长项必须紧密排列——D-INT-34 的逐项
+    // align4 在项间塞 0x00 填充，ART 按顺序逐项解析 debug_info 段算段
+    // 尾时被填充带偏，走偏后段尾 1375 超过 map_list 开头 1364 而报
+    // "Section overlap or out-of-order map: 55f, 554"；d8 实测 4287 项
+    // 间隙全为 0。4 字节对齐只做在段首）。
     {
+      bool any_debug_info = false;
+      for (const auto& d : debug_infos) {
+        if (!d.empty()) any_debug_info = true;
+      }
+      if (any_debug_info) off = align4(off);
       size_t flat = 0;
       for (const CarrierClass& cls : sorted.classes) {
         for (const CarrierMethod& m : cls.methods) {
           if (!m.code.empty() && !debug_infos[flat].empty()) {
-            off = align4(off);
             debug_info_offs[flat] = off;
             off += static_cast<uint32_t>(debug_infos[flat].size());
           } else {

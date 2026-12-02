@@ -702,6 +702,13 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   // -- map_list：按偏移排序、类型唯一、含自身条目、首项为 header --
   // D-INT-36 交叉核对用：map 里登记的 debug_info / 注解目录条目
   // （声明在块外，供块后的交叉核对用）。
+  // D-INT-37：map 条目表亦供块后的段连续性核对（115/116/117）用。
+  struct MapEntry {
+    uint16_t type = 0;
+    uint32_t size = 0;
+    uint32_t off = 0;
+  };
+  std::vector<MapEntry> map_entries;
   bool has_debug_info_entry = false;
   uint32_t debug_info_entry_off = 0;
   bool has_ann_dir_entry = false;
@@ -726,6 +733,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       if (!seen_types.insert(type).second) {
         return fail(89, "map_list 类型重复");
       }
+      map_entries.push_back({type, size, off});
       if (off < prev_off) return fail(90, "map_list 未按偏移排序");
       // G14 九类才须 4 字节对齐：string/type/proto/field/method/
       // class_def（0x0001–0x0006）、type_list（0x1001）、code（0x2001）、
@@ -856,6 +864,202 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
                                std::to_string(method_ids_size));
         }
         pos += 8;
+      }
+    }
+  }
+  // -- D-INT-37：顺序走的段（debug_info / class_data / type_list） --
+  // ART 的 CheckMap 按顺序逐项解析这些段算段尾（与 105 的 string_data
+  // 同理）：项间填充会把解析带偏。D-INT-34 的逐项 align4 在 debug_info
+  // 项间塞 0x00 填充，ART 走偏后段尾 1375 超过 map_list 开头 1364 而报
+  // "Section overlap or out-of-order map: 55f, 554"（已用规范操作码表
+  // 逐字节复算验证，走偏终点与 ART 报错逐字节吻合）。断言用 ART 的原
+  // 谓词：逐项解析后 walked_end <= 下一段开头、且间隙全为零——d8 实
+  // 测 debug_info 段尾与下一段之间有 2 字节零填充，ART 照样放过，故
+  // 不做等式断言（D-INT-34 教训：校验器不得比 ART 更严）。
+  // type_list 例外：d8 实测逐项 4 字节对齐（ART 按偏移访问，不顺序
+  // 走），此处断言逐项对齐而非连续（与 106/107 同源）。
+  {
+    auto hex_u32 = [](uint32_t v) {
+      const char* digits = "0123456789abcdef";
+      std::string s;
+      if (v == 0) return std::string("0");
+      while (v > 0) {
+        s.push_back(digits[v & 0xF]);
+        v >>= 4;
+      }
+      std::reverse(s.begin(), s.end());
+      return s;
+    };
+    auto find_entry = [&](uint16_t want) -> const MapEntry* {
+      for (const auto& e : map_entries) {
+        if (e.type == want) return &e;
+      }
+      return nullptr;
+    };
+    auto next_off_after = [&](uint32_t off) -> uint32_t {
+      uint32_t next = static_cast<uint32_t>(b.size());
+      for (const auto& e : map_entries) {
+        if (e.off > off && e.off < next) next = e.off;
+      }
+      return next;
+    };
+    auto gap_all_zero = [&](size_t begin, size_t end) {
+      for (size_t i = begin; i < end; ++i) {
+        if (b[i] != 0) return false;
+      }
+      return true;
+    };
+    // 按 Dalvik 规范解析一个 debug_info 项（本函数独立拼写操作码表，
+    // 与 dex_debug.* 的发射表、既有逐项解码的表互不共用，D-INT-30；
+    // 注意规范值：0x06 DBG_RESTART_LOCAL 带 1 个 uleb 操作数，
+    // 0x07 SET_PROLOGUE_END、0x08 SET_EPILOGUE_BEGIN 无操作数，
+    // 0x09 SET_FILE 带 1 个 uleb 操作数，0x0a..0xff 为特殊操作码）。
+    auto parse_debug_info_item = [&](size_t pos, size_t& end) {
+      uint64_t line_start = 0, params_size = 0;
+      if (!read_uleb(b, pos, line_start) ||
+          !read_uleb(b, pos, params_size)) {
+        return false;
+      }
+      for (uint64_t i = 0; i < params_size; ++i) {
+        uint64_t t = 0;
+        if (!read_uleb(b, pos, t)) return false;
+      }
+      while (pos < b.size()) {
+        uint8_t op = b[pos++];
+        if (op == 0x00) {  // DBG_END_SEQUENCE
+          end = pos;
+          return true;
+        } else if (op == 0x01) {  // DBG_ADVANCE_PC
+          uint64_t v = 0;
+          if (!read_uleb(b, pos, v)) return false;
+        } else if (op == 0x02) {  // DBG_ADVANCE_LINE
+          int64_t v = 0;
+          if (!read_sleb(b, pos, v)) return false;
+        } else if (op == 0x03) {  // DBG_START_LOCAL
+          uint64_t a = 0, c = 0, d = 0;
+          if (!read_uleb(b, pos, a) || !read_uleb(b, pos, c) ||
+              !read_uleb(b, pos, d)) {
+            return false;
+          }
+        } else if (op == 0x04) {  // DBG_START_LOCAL_EXTENDED
+          uint64_t a = 0, c = 0, d = 0, e = 0;
+          if (!read_uleb(b, pos, a) || !read_uleb(b, pos, c) ||
+              !read_uleb(b, pos, d) || !read_uleb(b, pos, e)) {
+            return false;
+          }
+        } else if (op == 0x05 || op == 0x06) {  // END_LOCAL / RESTART_LOCAL
+          uint64_t a = 0;
+          if (!read_uleb(b, pos, a)) return false;
+        } else if (op == 0x07 || op == 0x08) {  // PROLOGUE_END / EPILOGUE_BEGIN
+          // 无操作数。
+        } else if (op == 0x09) {  // DBG_SET_FILE
+          uint64_t a = 0;
+          if (!read_uleb(b, pos, a)) return false;
+        } else {  // 特殊操作码 0x0a..0xff：无操作数。
+        }
+      }
+      return false;  // 走到文件尾仍无 DBG_END_SEQUENCE。
+    };
+    // 解析一个 class_data 项（4 个 uleb 计数 + 字段 + 方法）。
+    auto parse_class_data_item = [&](size_t pos, size_t& end) {
+      uint64_t static_fields = 0, instance_fields = 0, direct = 0, virt = 0;
+      if (!read_uleb(b, pos, static_fields) ||
+          !read_uleb(b, pos, instance_fields) ||
+          !read_uleb(b, pos, direct) || !read_uleb(b, pos, virt)) {
+        return false;
+      }
+      uint64_t fields = static_fields + instance_fields;
+      uint64_t methods = direct + virt;
+      if (fields > 65535 || methods > 65535) return false;
+      for (uint64_t i = 0; i < fields; ++i) {
+        uint64_t a = 0, c = 0;
+        if (!read_uleb(b, pos, a) || !read_uleb(b, pos, c)) return false;
+      }
+      for (uint64_t i = 0; i < methods; ++i) {
+        uint64_t a = 0, c = 0, d = 0;
+        if (!read_uleb(b, pos, a) || !read_uleb(b, pos, c) ||
+            !read_uleb(b, pos, d)) {
+          return false;
+        }
+      }
+      end = pos;
+      return true;
+    };
+    // 115：debug_info 逐项连续——像 ART 的 CheckMap 那样从段首起逐项
+    // 解析，下一项紧接上一项的 DBG_END_SEQUENCE 之后（顺序走本身就
+    // 是该断言：项间填充会把解析带偏，段尾随之走偏）。段尾断言用 ART
+    // 的原谓词（见本块头注释）。
+    if (const MapEntry* de = find_entry(0x2003)) {
+      size_t pos = de->off;
+      for (uint32_t k = 0; k < de->size; ++k) {
+        size_t end = 0;
+        if (!parse_debug_info_item(pos, end)) {
+          return fail(115, "debug_info 项解析失败（D-INT-37）");
+        }
+        pos = end;
+      }
+      uint32_t next = next_off_after(de->off);
+      if (pos > next) {
+        return fail(115, "Section overlap or out-of-order map: " +
+                             hex_u32(static_cast<uint32_t>(pos)) + ", " +
+                             hex_u32(next));
+      }
+      if (!gap_all_zero(pos, next)) {
+        return fail(115, "debug_info 段尾与下一段之间有非零字节（D-INT-37）");
+      }
+    }
+    // 116：class_data 逐项连续——从首个 class_def.class_data_off 起
+    // 逐项解析（不用 map 登记的偏移：test_misaligned_sections 把 map
+    // 里的 class_data 偏移 +1 后仍须放过，W0 实测 class_data 不在
+    // G14 内）。段尾断言同 115。
+    if (const MapEntry* ce = find_entry(0x2000)) {
+      uint32_t start = ce->off;
+      for (const auto& ci : classes) {
+        if (ci.class_data_off != 0 && ci.class_data_off < start) {
+          start = ci.class_data_off;
+        }
+      }
+      size_t pos = start;
+      for (uint32_t k = 0; k < ce->size; ++k) {
+        size_t end = 0;
+        if (!parse_class_data_item(pos, end)) {
+          return fail(116, "class_data 项解析失败（D-INT-37）");
+        }
+        pos = end;
+      }
+      uint32_t next = next_off_after(ce->off);
+      if (pos > next) {
+        return fail(116, "Section overlap or out-of-order map: " +
+                             hex_u32(static_cast<uint32_t>(pos)) + ", " +
+                             hex_u32(next));
+      }
+      if (!gap_all_zero(pos, next)) {
+        return fail(116, "class_data 段尾与下一段之间有非零字节（D-INT-37）");
+      }
+    }
+    // 117：type_list 逐项 4 字节对齐（d8 实测；ART 按偏移访问，不顺序
+    // 走，故不断言连续）。从 map 登记处起步，逐项 align4 前进。
+    if (const MapEntry* te = find_entry(0x1001)) {
+      size_t pos = te->off;
+      for (uint32_t k = 0; k < te->size; ++k) {
+        if (pos % 4 != 0) {
+          return fail(117, "type_list 项偏移未 4 字节对齐（D-INT-37）");
+        }
+        if (pos + 4 > b.size()) return fail(117, "type_list 项截断");
+        uint32_t cnt = rd32(b, pos);
+        if (cnt > 65535) return fail(117, "type_list 项大小非法");
+        pos += 4 + static_cast<size_t>(cnt) * 2;
+        pos = (pos + 3) & ~static_cast<size_t>(3);
+        if (pos > b.size()) return fail(117, "type_list 项超出文件");
+      }
+      uint32_t next = next_off_after(te->off);
+      if (pos > next) {
+        return fail(117, "Section overlap or out-of-order map: " +
+                             hex_u32(static_cast<uint32_t>(pos)) + ", " +
+                             hex_u32(next));
+      }
+      if (!gap_all_zero(pos, next)) {
+        return fail(117, "type_list 段尾与下一段之间有非零字节（D-INT-37）");
       }
     }
   }

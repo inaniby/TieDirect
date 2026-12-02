@@ -1057,6 +1057,136 @@
   不变。构建 0 警告。
 - 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
 
+## D-INT-37（真机第四次重验又失败：debug_info 项间填充把 ART 的逐项解析带偏，已修）
+
+- 编号：D-INT-37（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 13:57 logcat）：第四次重验仍启动闪退，
+  `ClassNotFoundException: Didn't find class
+  "com.example.permissiondemo.TieDirectActivity"`；Suppressed 又变了：
+  `Failure to verify dex file '.../base.apk': Section overlap or
+  out-of-order map: 55f, 554`。前三个错（段对齐、字符串、map 类型码）
+  都已消失；这是 D-INT-34 那轮 blanket 对齐留下的第四个后遗症。
+- 根因（逐字节核对 1,524 字节旧 DEX）：debug_info 项每项内容只有 6
+  字节（line_start 1 字节 + parameters_size 1 字节 + RESTART_LOCAL 2
+  字节 + SET_PROLOGUE_END 1 字节 + END_SEQUENCE 1 字节），但 D-INT-34
+  给每项补了 align4，项与项之间隔了 2 个 0x00 填充，5 项占
+  1324..1364（间距 8 字节）。ART 的 CheckMap 按顺序逐项解析
+  debug_info 段算段尾（读 line_start、参数、opcode 直到
+  END_SEQUENCE，再读下一项）；填充字节把解析带偏了，逐项算过，走
+  偏后的段尾恰好落在 1375（0x55f），超过了下一段 map_list 的开头
+  1364（0x554）→ 报错 `Section overlap or out-of-order map: 55f,
+  554`，数值逐字节吻合（Python 按规范操作码表模拟，从 1324 起逐项
+  解析，走偏终点恰好是 1375）。
+- 教训链：D-INT-34 把 align4 blanket 铺到所有段的“项”上；
+  string_data 项间填充爆了 D-INT-35，debug_info 项间填充爆了
+  D-INT-37。
+- 一次清干净（四个顺序走的段逐一核对，确认项间零填充）：
+  - string_data：D-INT-35 已改为紧密排列，无残留。
+  - type_list：**保留逐项 align4**。任务书称“type_list 项间零填
+    充”是错的，未照做——实测真实 d8/R8 编出的 DEX
+    （`~/workspace/apk-analysis/work/dex/classes.dex`，9,223,648 字
+    节，18 个 map 条目）：type_list 9,454 项逐项 4 字节对齐（6 字节
+    项后补 2 字节填充，全部 %4==0）。type_list 是按偏移访问的段，
+    逐项对齐正确，不能打包。
+  - class_data：改为段首 align4 一次、项间紧密排列（d8 实测：
+    7,625 项间隙全为 0）。
+  - debug_info：改为仅当存在非空项时段首 align4 一次、项间紧密
+    排列（d8 实测：4,287 项间隙全为 0；string_data 68,134 项间隙
+    全为 0）。
+  - code_item：项间对齐保留（按偏移访问，G14 要求 code_item 4 字
+    节对齐；code[1] 之后本来就有 2 字节间隙 1226→1228，ART 照样过）。
+  - d8 实测还定出 ART 的原谓词：debug_info 段走完终点
+    5,576,650，下一段 type_list 在 5,576,652，中间 2 字节零填充，
+    ART 照样放过——原谓词是 walked_end <= 下一段开头且间隙全为
+    零，不是等式断言。校验器按此写，不比 ART 更严（D-INT-34 教训）。
+- 修复（发射器 `src/backend-dex/dex_emit.cpp`，布局循环）：type_list
+  保持逐项 align4（注释写明 d8 实测证据与 106/107 要求）；class_data
+  改为段首 align4 一次、项间紧密；debug_info 改为仅当存在非空项时
+  段首 align4 一次、项间紧密；code_item 不动。
+- 校验器（`src/backend-dex/dex_verify.cpp`，与发射器零共用，新增
+  校验项 115/116/117；保留已有的 105 与 111–114）：
+  - 115 debug_info：按规范操作码表从 map 登记处（0x2003）起逐项
+    解析 `size` 项；段尾断言用 ART 原谓词（walked_end > 下一段开
+    头时报 `Section overlap or out-of-order map: <hex>, <hex>`，文
+    案与 ART 一致；否则间隙须全为零）。
+  - 116 class_data：从最小的 class_def.class_data_off 起逐项解析
+    `size` 项（不用 map 登记的偏移——`test_misaligned_sections`
+    把 map 里的 class_data 偏移 +1 后仍须放过）；段尾断言同 115。
+  - 117 type_list：从 map 登记处起逐项 align4 前进，断言每项偏移
+    %4==0、段尾衔接（不断言连续，与 106/107 同源）。
+  - 115/116 不另设“逐项末尾等于下一引用偏移”的边界断言：顺序走
+    查本身就是连续性断言，保留边界断言会先报“项不连续”而掩盖
+    ART 的 overlap 文案。
+- 回归测试：
+  - `tests/dex/test_dex_emit.cpp`：在 `check_string_data_tight` 旁
+    新增 `parse_debug_info_item_test`（测试侧独立拼写规范操作码
+    表）与 `check_debug_info_tight`（逐项解析断言连续、段尾对齐到
+    map_off、间隙全零）；`test_section_alignment` 的 `check_aligned`
+    改为只断言 code_off %4==0，删掉 debug_off %4==0，改为调
+    `check_debug_info_tight`；新增 `test_debug_info_tightly_packed`
+    （一个类含 3 个静态方法 m1/m2/m3，debug_line 分别为 1/42/200，
+    项长 6/6/7 字节，覆盖 %4 余数 2 与 3；断言至少一项长度非 4 倍数、
+    紧密排列、独立校验器通过）。
+  - `tests/dex/test_dex_verify.cpp`：新增 `test_debug_info_contiguity`
+    （正向好 DEX 通过；负向在 debug_info 项 0..n-2 末尾各插 2 个
+    0x00 填充——D-INT-34 的逐项 align4 错法原样复现——修正后续
+    debug_info_off、map_off、data_size、file_size、MAP_LIST 自指，
+    重算 checksum/signature，断言校验项 115 以 ART 的 overlap 文案
+    抓住）与 `test_class_data_contiguity`（正向双载体 DEX 通过；负
+    向在 class_data 项 0 末尾插 4 个 0x00 填充，修正
+    class_def[1].class_data_off、全部 code_off（uleb 原地重写）、
+    全部 debug_info_off、map 的 code/debug_info/map_list 条目、
+    data_size、file_size，重算，断言校验项 116 抓住）；117 只做正
+    向覆盖（好 DEX 通过）+ 发射侧断言，负向难以隔离（type_list 内
+    容处处被引用，改动会先触发别的校验项；已有
+    `test_misaligned_sections` 经 110 覆盖 type_list 未对齐）。
+    负向用例的教训：只改头里的 map_off 不够，map 条目 MAP_LIST
+    自指（0x1000 条目的 off 须等于新 map_off）也要同步改，否则先
+    报 92 掩盖待测项；class_data 负向须按新 map_off 读条目（map
+    本身已后移）。
+  - 有效性验证：临时撤掉发射器修复重跑，新测试全红（dex_emit
+    617/636：新 tight 断言 + 既有 verify 集成断言红；dex_verify
+    115/116 正向红），恢复后全绿。
+- 新演示 APK：`stage2/permission-demo.apk`，**45,820 字节**，SHA-256
+  `a75aa90660ec6023e33ec2ae74f0e4b8930e13e074917b976e8886b04f650e7e`
+  （旧包 45,828 字节 `10931352…` 作废）；两次独立构建逐字节一致
+  （构建约 2.0 秒 / 1.1 秒）；新 classes.dex 1,516 字节（少了 8 字
+  节：5 项 × 2 字节填充 − 段尾 2 字节对齐），debug_info 1324..1354
+  （5 项 × 6 字节零间隙），段尾 2 字节零填充到 map 1356，map 13 条：
+  debug_info 0x2003（1324 处），type_list 1056、class_data 1120、
+  string_data 560 不变。
+- 三重验证（主机侧，最终二进制重验，全过）：
+  1. `tiecc verify-apk --verbose`：**PASS**，9 项全 ok。
+  2. Google `apksigner verify --verbose --min-sdk-version 26`：
+     **Verifies**，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）。注：
+     `/tmp/bt34` 在 VM 重启时又被清掉，本轮用的是
+     `~/workspace/aster-tiecode-plugin/tools/android-14/` 下的
+     build-tools r34；aapt2 新版须用 `aapt2 dump xmltree <apk>
+     --file AndroidManifest.xml` 形态。
+  3. `aapt2 dump xmltree`：package、minSdk=26、targetSdk=35、
+     CAMERA、hasCode=true、主 Activity、exported=true、
+     configChanges=4000、launchMode=1、screenOrientation=-1、
+     lib_name=权限演示，全部正确。
+- 全量复验：**TOTAL: 2128 passed, 0 failed, 0 skipped**（基线 2044
+  + dex 新增 84；native 566、binding 83、cli 73、dex 727→811、hir
+  10、ir 35、lexer 7、manifest 109、packaging 136、parser 8、
+  permission 4、runtime 255、sema 30、e2e 1）。问候 APK 42,529 字节
+  `24caadd4…` 不变。构建 0 警告。
+- 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
+- 发射器铁律（D-INT-34/35/37 三轮的结论，写死）：**顺序走的段
+  （string_data、class_data、debug_info）项间禁填充，紧密排列，
+  4 字节对齐只做在段边界**；type_list 例外——按偏移访问，逐项 4
+  字节对齐（d8 实测 9,454 项全 %4==0 为证）；code_item 逐项 4 字节
+  对齐（按偏移访问，G14 要求）。校验器用 ART 原谓词（walked_end
+  <= 下一段开头且间隙全零）而非等式断言，不得比 ART 更严。
+- 未动（顺带发现，不属本次任务）：`src/backend-dex/dex_debug.cpp`
+  里常量名是错的（kDbgSetPrologueEnd = 0x06，规范里 0x06 是
+  DBG_RESTART_LOCAL，带 1 个 uleb 操作数；0x07 才是
+  SET_PROLOGUE_END）——但发射字节本身与规范解析一致（0x06 的操作
+  数字节恰好就是特殊操作码字节，两种读法落在同一边界），且校验器
+  既有的逐项解码用同款表、对当前发射形态边界一致，故只修项间填充，
+  不顺手改名。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
@@ -1101,4 +1231,7 @@
   V1–V7 待用户用新包重验（W12）。
 - D-INT-36 已修（见上节；新演示 APK 45,828 字节
   `10931352…`，旧包 `baf3c915…` 作废；全量复验 2044/2044）。真机
+  V1–V7 待用户用新包重验（W12）。
+- D-INT-37 已修（见上节；新演示 APK 45,820 字节
+  `a75aa906…`，旧包 `10931352…` 作废；全量复验 2128/2128）。真机
   V1–V7 待用户用新包重验（W12）。

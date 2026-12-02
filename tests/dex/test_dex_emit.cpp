@@ -305,12 +305,113 @@ static void check_string_data_tight(const std::vector<uint8_t>& bytes) {
   }
 }
 
+// D-INT-37：按 Dalvik 规范解析一个 debug_info 项（测试侧独立拼写操作
+// 码表，与生产代码的表互不共用）。返回项末尾偏移，失败返回 0。
+// 注意规范值：0x06 DBG_RESTART_LOCAL 带 1 个 uleb 操作数，0x07
+// SET_PROLOGUE_END、0x08 SET_EPILOGUE_BEGIN 无操作数，0x09 SET_FILE
+// 带 1 个 uleb 操作数，0x0a..0xff 为特殊操作码。
+static size_t parse_debug_info_item_test(const std::vector<uint8_t>& bytes,
+                                         size_t pos) {
+  auto read_sleb = [](const std::vector<uint8_t>& b, size_t& p,
+                      int64_t& v) {
+    v = 0;
+    unsigned shift = 0;
+    while (p < b.size()) {
+      uint8_t byte = b[p++];
+      v |= static_cast<int64_t>(byte & 0x7F) << shift;
+      shift += 7;
+      if ((byte & 0x80) == 0) {
+        if (shift < 64 && (byte & 0x40) != 0) {
+          v |= static_cast<int64_t>(~static_cast<uint64_t>(0) << shift);
+        }
+        return true;
+      }
+      if (shift >= 70) return false;
+    }
+    return false;
+  };
+  uint64_t line_start = 0, params_size = 0;
+  if (!dextest::read_uleb(bytes, pos, line_start) ||
+      !dextest::read_uleb(bytes, pos, params_size)) {
+    return 0;
+  }
+  for (uint64_t i = 0; i < params_size; ++i) {
+    uint64_t t = 0;
+    if (!dextest::read_uleb(bytes, pos, t)) return 0;
+  }
+  while (pos < bytes.size()) {
+    uint8_t op = bytes[pos++];
+    if (op == 0x00) return pos;  // DBG_END_SEQUENCE
+    if (op == 0x01) {
+      uint64_t v = 0;
+      if (!dextest::read_uleb(bytes, pos, v)) return 0;
+    } else if (op == 0x02) {
+      int64_t v = 0;
+      if (!read_sleb(bytes, pos, v)) return 0;
+    } else if (op == 0x03) {
+      uint64_t a = 0, c = 0, d = 0;
+      if (!dextest::read_uleb(bytes, pos, a) ||
+          !dextest::read_uleb(bytes, pos, c) ||
+          !dextest::read_uleb(bytes, pos, d)) {
+        return 0;
+      }
+    } else if (op == 0x04) {
+      uint64_t a = 0, c = 0, d = 0, e = 0;
+      if (!dextest::read_uleb(bytes, pos, a) ||
+          !dextest::read_uleb(bytes, pos, c) ||
+          !dextest::read_uleb(bytes, pos, d) ||
+          !dextest::read_uleb(bytes, pos, e)) {
+        return 0;
+      }
+    } else if (op == 0x05 || op == 0x06) {
+      uint64_t a = 0;
+      if (!dextest::read_uleb(bytes, pos, a)) return 0;
+    } else if (op == 0x07 || op == 0x08) {
+      // 无操作数。
+    } else if (op == 0x09) {
+      uint64_t a = 0;
+      if (!dextest::read_uleb(bytes, pos, a)) return 0;
+    } else {
+      // 特殊操作码 0x0a..0xff：无操作数。
+    }
+  }
+  return 0;
+}
+
+// D-INT-37：debug_info 各项紧密排列——下一项偏移恰为上一项
+// DBG_END_SEQUENCE 之后；段尾（加段边界填充后）等于 map_list 偏移。
+// 不要求逐项 %4==0（D-INT-34 的逐项 align4 在项间塞 0x00 填充，ART
+// 顺序解析时被带偏而报 "Section overlap or out-of-order map"）。
+static void check_debug_info_tight(const std::vector<uint8_t>& bytes) {
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  std::set<uint32_t> offs_set;
+  for (const auto& m : methods) {
+    if (m.debug_off != 0) offs_set.insert(m.debug_off);
+  }
+  if (offs_set.empty()) return;
+  std::vector<uint32_t> offs(offs_set.begin(), offs_set.end());
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  size_t pos = offs[0];
+  for (size_t k = 0; k < offs.size(); ++k) {
+    CHECK_MSG(pos == offs[k], "debug_info 项不连续");
+    size_t end = parse_debug_info_item_test(bytes, pos);
+    CHECK_MSG(end != 0, "debug_info 项解析失败");
+    if (end == 0) return;
+    pos = end;
+  }
+  CHECK_MSG(pos <= map_off, "debug_info 段尾超过 map_list");
+  CHECK_MSG((pos + 3) / 4 * 4 == map_off, "debug_info 段尾与 map_list 不衔接");
+  for (size_t i = pos; i < map_off; ++i) {
+    CHECK_MSG(bytes[i] == 0, "debug_info 段边界填充非零");
+  }
+}
+
 static void test_section_alignment() {
   // D-INT-32 回归：各段起始偏移一律 4 字节对齐。ART 校验 dex 时要求
   // map_list 登记的每个段偏移 %4==0；演示 DEX 曾因 TYPE_LIST 落在
   // 1053（%4=1）、CLASS_DATA 落在 1113（%4=1）被整包拒，启动闪退。
   // 注意：string_data 只要求段首对齐，项间须紧密排列（D-INT-35），
-  // 不要求逐项 %4==0。
+  // 不要求逐项 %4==0；debug_info 同理（D-INT-37）。
   auto check_aligned = [&](const std::vector<uint8_t>& bytes) {
     // map_list：每条 off %4==0。
     uint32_t map_off = dextest::rd32(bytes, 52);
@@ -322,11 +423,13 @@ static void test_section_alignment() {
       uint32_t off = dextest::rd32(bytes, e + 8);
       CHECK_MSG(off % 4 == 0, "map_list 条目偏移未对齐");
     }
-    // 每个 code_item / debug_info 偏移亦然。
+    // 每个 code_item 偏移 %4==0（G14）；debug_info 只要求段首对齐，
+    // 逐项须紧密排列（D-INT-37），不要求逐项 %4==0。
     for (const auto& m : dextest::parse_methods(bytes)) {
       CHECK(m.code_off % 4 == 0);
-      CHECK(m.debug_off % 4 == 0);
     }
+    // debug_info：各项紧密排列、段尾与 map_list 衔接。
+    check_debug_info_tight(bytes);
     // string_data：段首对齐已由 map_list 条目覆盖；各项紧密排列。
     check_string_data_tight(bytes);
   };
@@ -413,6 +516,61 @@ static void test_string_data_tightly_packed() {
     if (pos - start == 1) ++short_items;
   }
   CHECK_MSG(short_items >= 3, "短串用例须含至少 3 个 1 字符短串");
+  Diagnostics vdiags;
+  CHECK(verify_dex_bytes(bytes, vdiags));
+}
+
+static void test_debug_info_tightly_packed() {
+  // D-INT-37：debug_info 项长度非 4 倍数（6/7 字节）时，D-INT-34 的
+  // 逐项 align4 会在项间塞 0x00 填充，ART 顺序解析 debug_info 段算段
+  // 尾时被带偏，走偏后段尾 1375 超过 map_list 开头 1364 而报
+  // "Section overlap or out-of-order map: 55f, 554"。断言各项紧密
+  // 排列、段尾与 map_list 衔接，且独立校验器通过。
+  // 行号 1/42/200：line_start 分别占 1/1/2 字节 uleb，项长 6/6/7
+  // 字节，覆盖 %4 余数 2 与 3。
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass cls;
+  cls.binary_name = "t/D";
+  cls.super_name = "java/lang/Object";
+  const uint32_t kLines[] = {1, 42, 200};
+  const char* kNames[] = {"m1", "m2", "m3"};
+  for (int i = 0; i < 3; ++i) {
+    CarrierMethod m;
+    m.name = kNames[i];
+    m.descriptor = "()V";
+    m.access_flags = 0x1 | 0x8;  // PUBLIC|STATIC
+    m.code = {0x000e};           // return-void
+    m.registers_size = 0;
+    m.ins_size = 0;
+    m.outs_size = 0;
+    m.debug_line = kLines[i];
+    cls.methods.push_back(m);
+  }
+  set.classes.push_back(cls);
+  Diagnostics diags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK_MSG(!diags.has_errors(), "变长 debug_info 合成集发射失败");
+  if (diags.has_errors()) return;
+  check_debug_info_tight(bytes);
+  // 确认用例确实命中错法形状：至少一项长度 %4 != 0。
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  std::set<uint32_t> offs_set;
+  for (const auto& m : methods) {
+    if (m.debug_off != 0) offs_set.insert(m.debug_off);
+  }
+  CHECK_MSG(offs_set.size() == 3, "须有 3 项 debug_info");
+  bool has_odd_len = false;
+  {
+    std::vector<uint32_t> offs(offs_set.begin(), offs_set.end());
+    for (size_t k = 0; k < offs.size(); ++k) {
+      size_t end = parse_debug_info_item_test(bytes, offs[k]);
+      CHECK_MSG(end != 0, "debug_info 项解析失败");
+      if (end == 0) return;
+      if ((end - offs[k]) % 4 != 0) has_odd_len = true;
+    }
+  }
+  CHECK_MSG(has_odd_len, "须至少一项 debug_info 长度非 4 倍数");
   Diagnostics vdiags;
   CHECK(verify_dex_bytes(bytes, vdiags));
 }
@@ -532,6 +690,7 @@ int main() {
   test_carrier_debug_info_present();
   test_section_alignment();
   test_string_data_tightly_packed();
+  test_debug_info_tightly_packed();
   test_map_debug_info_type_code();
   test_emit_errors();
   test_debug_info_encoder();
