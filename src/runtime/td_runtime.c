@@ -20,9 +20,20 @@
 // pointer to the table pointer (NDK jni.h: typedef const struct
 // JNIInvokeInterface* JavaVM), so the call is (*vm)->GetEnv(vm, ...).
 // Indexing the table straight off the JavaVM* reads garbage past the
-// JavaVM object (D-INT-43). The fake-JNI runtime tests assert the
-// same offsets, with the fake JavaVM* modelled as a pointer to the
-// table pointer, exactly like the real ABI.
+// JavaVM object (D-INT-43). JNIEnv: the SAME rule (D-INT-44) — a
+// JNIEnv* value is a pointer to the table pointer, not the table (in
+// ART it is the address of the thread's JNIEnvExt object, whose first
+// field is the JNINativeInterface*; NDK jni.h: struct _JNIEnv has
+// `functions` first; the C call is (*env)->FindClass(env, ...)).
+// Indexing the table straight off env reads JNIEnvExt+idx*8 — on
+// device, JNIEnvExt+48 held a heap pointer, and the first FindClass
+// call in td_jni_init_cache jumped into non-executable scudo heap
+// (SIGSEGV, 11th device log; tombstone fault at
+// td_jni_init_cache+108, the first FindClass blr). The fake-JNI
+// runtime tests assert the same offsets, with the fake JavaVM*
+// modelled as a pointer to the table pointer and the fake JNIEnv*
+// modelled as a fake JNIEnvExt object whose first field is the table,
+// exactly like the real ABI.
 #include "td_runtime.h"
 #include "td_jni_cache.h"
 
@@ -495,9 +506,25 @@ static const TdJniCacheItem kTdJniCacheItems[TD_JNI_CACHE_COUNT] = {
     {"android/content/IntentFilter", "<init>", "(Ljava/lang/String;)V"},
 };
 
-// One JNIEnv* table lookup. `env` points at the JNINativeInterface
-// struct, whose members are the function pointers in jni.h order.
-#define TD_JNI_FN(env, idx, type) ((type)((void**)(env))[(idx)])
+// One JNIEnv* table lookup. A JNIEnv* value is NOT the table: in
+// ART it is the address of the thread's JNIEnvExt object, whose first
+// field is the JNINativeInterface* (NDK jni.h: struct _JNIEnv has
+// `functions` first; the C call is (*env)->FindClass(env, ...)).
+// Dereference once to reach the table, then index. D-INT-44: the old
+// macro indexed the table straight off env (no dereference) and read
+// JNIEnvExt+48 as FindClass; on device that word is a heap pointer,
+// and td_jni_init_cache+108 (the first FindClass blr) jumped into
+// non-executable scudo heap (SIGSEGV, 11th device log). Returns NULL
+// when env or the table is NULL; every caller NULL-checks the
+// returned function pointer before calling it, so a NULL table can
+// never turn into an indirect call.
+static void* td_jni_table_fn(void* env, int32_t idx) {
+  if (env == NULL) return NULL;
+  void** table = *(void***)env;
+  if (table == NULL) return NULL;
+  return table[idx];
+}
+#define TD_JNI_FN(env, idx, type) ((type)td_jni_table_fn((env), (idx)))
 
 static void* td_jni_find_class(void* env, const char* name) {
   typedef void* (*Fn)(void*, const char*);

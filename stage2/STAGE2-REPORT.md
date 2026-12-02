@@ -1756,7 +1756,7 @@
   - `W TieDirect: request permission android.permission.CAMERA: no JNIEnv`
   - 结论：VM 已捕获，但 `td_jni_env()` 拿不到 JNIEnv，缓存初始化、mNativeHandle 写入、接收器注册、权限请求四步全因此失败，弹窗发不出去。
 - 根因：`td_jni_env()` 取 JavaVM 函数表时少一次解引用。NDK `jni.h` 定 `typedef const struct JNIInvokeInterface* JavaVM`，即 `JavaVM*` 是指向函数表指针的指针，正确调用是 `(*vm)->GetEnv(vm, ...)`；旧代码把 `JavaVM*` 当成表本身直接取 `[6]`（GetEnv）/`[4]`（AttachCurrentThread），读到的是 JavaVM 对象之后 32/48 字节处的无关字（两个函数指针全错），两路都“失败”——主线程明明已 attach（TID == PID），却处处报 no JNIEnv。任务书的“回调跑在未 attach 的线程上”假设已被 log 证伪（TID == PID，且 `ANativeActivity_onCreate` 由 `NativeActivity.onCreate` 经 `loadNativeCode` 在主线程调用，wrapper 以 x0 = activity 调 `td_input_init`）。
-  - 为什么主机测试没抓住：fake JNI 把函数表本身当 `JavaVM*` 传（`JNI_OnLoad(g_vm_table, …)`、`g_fake_activity.vm = g_vm_table`），与旧代码的错误模型互相印证——与 D-INT-30 的 opcode 表同款教训（检查与实现共用同一张错表）。`JNIEnv*` 的表访问没有这个问题（`JNIEnv` 本身就是指向 `JNINativeInterface` 的单指针）。
+  - 为什么主机测试没抓住：fake JNI 把函数表本身当 `JavaVM*` 传（`JNI_OnLoad(g_vm_table, …)`、`g_fake_activity.vm = g_vm_table`），与旧代码的错误模型互相印证——与 D-INT-30 的 opcode 表同款教训（检查与实现共用同一张错表）。【D-INT-44 订正：本节原写“`JNIEnv*` 的表访问没有这个问题（`JNIEnv` 本身就是指向 `JNINativeInterface` 的单指针）”是错的——`JNIEnv` 同样是“指向函数表的指针”，`JNIEnv*` 的值是 JNIEnvExt 对象地址，其首字段才是指向 JNINativeInterface 的指针，标准写法 `(*env)->FindClass(env, ...)` 同样须先解引用一次。D-INT-43 只修了 JavaVM 一侧，JNIEnv 一侧的同款错误留到了 D-INT-44。】
   - 附带核实：JNIInvokeInterface 的槽位索引本身没错（NDK `jni.h`：reserved0–2、DestroyJavaVM 3、AttachCurrentThread 4、DetachCurrentThread 5、GetEnv 6），错的只是到达这张表之前的解引用层数；`act->vm` 取值（+8 偏移，D-INT-41）与 wrapper 传参（x0 = activity）都已核对无误。
 - 修复（`src/runtime/td_runtime.c` + `td_runtime.h`）：
   - `td_jni_env()` 先 `void** vm_table = *(void***)g_td_java_vm;` 再取槽位；表指针为 NULL 时打日志返回 NULL。GetEnv 仍优先；返回非 OK 时打 `jni GetEnv failed: <code>`（-2 = JNI_EDETACHED，-3 = JNI_EVERSION，两者可区分）；随后 AttachCurrentThread 改传 `JavaVMAttachArgs {JNI_VERSION_1_6, "TieDirect", NULL}`（旧代码传 NULL），成功打 `jni thread attached`、失败打 `jni attach failed <code>`；成功后记线程局部 `g_td_env_attached = 1`。
@@ -1768,6 +1768,34 @@
   - 负向对照：把运行时解引用临时改回旧写法重跑，runtime 套件多处红（`test_jni_cache` 的 `g_get_env_count == 1` 与 8 项缓存断言全灭），恢复后全绿——证明新 fake 能抓住旧错法。
 - 验证：全量 2263/2263（基线 2236 +27：runtime 303 → 330；其余计数不变），构建 0 警告。新演示 APK `stage2/permission-demo.apk`，49,278 字节，SHA-256 `53e7f8e6510537daa453f7f866d6eb2d2c109123ca6a9173364b4893aaa7ab56`（旧包 49,254 字节 `4ba0d964…` 作废；体积 +24 字节是 .so 里多了 attach 参数与 detach 路径），两次独立构建逐字节一致。三重验证全过：tiecc verify-apk PASS（10 项）；apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）；aapt2：package、minSdk=26、targetSdk=35、CAMERA、hasCode=true、主 Activity、exported=true、configChanges=4000、launchMode=1、screenOrientation=-1、lib_name=`permissiondemo`、label=`权限演示`，全部正确。出包 .so 已复核含新日志串（`jni thread attached`、`jni attach failed`、`jni GetEnv failed`）。
 - 本次新增/变化的日志行（供用户下次贴 log 时对照）：`jni thread attached`（attach 成功时出现，主线程上不应出现——GetEnv 直接成功）；`jni attach failed <code>`；`jni GetEnv failed: <code>`（-2 = 线程未 attach，-3 = 版本被拒）。其余 D-INT-42 的日志行不动。
+- 真机待用户重验 V3（W12，见下节）；主机全绿不代替真机。
+
+## D-INT-44（真机第十一次重验：启动即 SIGSEGV——JNIEnv* 表访问同样少一次解引用，已修）
+
+- 编号：D-INT-44（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 17:11 贴 tombstone）：新包 `53e7f8e6…` 启动即闪退，比第十次更糟——第十次能进应用（只缺弹窗），这次进程启动 1 秒就崩。
+- tombstone 逐行解读：
+  - `signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x0000007372298f10`；`Cause: trying to execute non-executable memory`——CPU 跳去执行了一段堆内存。
+  - `pid: 17617, tid: 17617`（主线程），`Process uptime: 1s`，`Cmdline: com.example.permissiondemo`。
+  - 关键寄存器：`x0 = b40000744229ccb0`（与 x19 相同，应为 env）；`x8 = b400007372298f10`（与 fault addr 同值去 tag，即被跳去的地址，落在 `[anon:scudo:primary]` 堆区）；`lr = 00000072f53d113c`；`pc = 0000007372298f10`。
+  - backtrace（共 4 帧）：`#00 pc 0000000000006f10 [anon:scudo:primary]`；`#01 pc 0000000000006138 libpermissiondemo.so (td_jni_init_cache+108)`；`#02 pc 0000000000006554 libpermissiondemo.so (td_input_init+60)`；`#03 pc 0000000000005750 libpermissiondemo.so (ANativeActivity_onCreate+48)`。
+  - 结论：崩在 `td_jni_init_cache+108` 的一次间接跳转，跳去的函数指针是堆地址——D-INT-43 改的 VM 函数表取指路径读到了错误的值。
+- 根因（一句话）：`TD_JNI_FN` 宏（`src/runtime/td_runtime.c:500`）把 `env` 当成 JNINativeInterface 表本身直接取槽位（`((void**)(env))[(idx)]`），但真实 ART 里 JNIEnv* 值是线程 JNIEnvExt 对象的地址、其首字段才是指向函数表的指针——标准 C JNI 写法是 `(*env)->FindClass(env, ...)`，须先解引用一次；旧宏读到的是 JNIEnvExt+48（堆指针），第一个 FindClass 调用就跳进了不可执行堆内存。D-INT-43 报告里“`JNIEnv*` 的表访问没有这个问题”是错的（见上节订正）——同款错误只修了 JavaVM 一侧，JNIEnv 一侧留到了这次。
+- 反汇编证据（出包 .so，36,880 字节，从旧包 `53e7f8e6…` 提取，逐项核对）：
+  - `td_jni_init_cache` 始于 0x60cc：0x60f4 `bl td_jni_env`；0x60fc `mov x19, x0`（x19 = env）；0x6124 `ldr x8, [x19, #0x30]`（env+48 = slot 6 FindClass，无解引用）；0x6138 `blr x8`——0x60cc+0x6c = 0x6138，**正是 tombstone 的 +108 崩点**。
+  - `td_input_init` 始于 0x6518：0x6528 `ldr x8, [x0, #0x8]`（act->vm，+8）；0x6554 `bl td_jni_init_cache`（= +60，与 backtrace #02 一致）；`ANativeActivity_onCreate` 0x5750 `bl td_input_init`（= +48，与 #03 一致）。调用链与 tombstone 逐帧吻合。
+  - `td_jni_env` 反汇编证实 D-INT-43 的 JavaVM 侧修法是对的：0x6368 `ldr x20, [x8]`（一次解引用得表），0x6370 `ldr x9, [x20, #0x30]`（GetEnv slot 6），0x63e0 `ldr x8, [x20, #0x20]`（Attach slot 4）。所以 GetEnv 已能成功，崩只发生在随后 JNIEnv 表的使用上。
+  - tombstone 寄存器亦吻合：x0/x19 = env（`mov x0, x19` 在 0x6130，FindClass 首参），x8 = [env+48] 读到的堆指针。
+- 类型核实（NDK `jni.h`，`~/workspace/aster-tiecode-plugin/tools/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/jni.h`）：C 模式 `typedef const struct JNINativeInterface* JNIEnv;`、`typedef const struct JNIInvokeInterface* JavaVM;`；C++ 模式 `struct _JNIEnv` 与 `struct _JavaVM` 均以 `functions` 为首字段；JNIInvokeInterface 顺序 reserved0–2、DestroyJavaVM 3、AttachCurrentThread 4、DetachCurrentThread 5、GetEnv 6；JNINativeInterface 顺序 reserved0–3、GetVersion 4、DefineClass 5、FindClass 6。槽位索引本身没错，错的只是到达表之前的解引用层数（与 D-INT-43 同款，只发生在 JNIEnv 一侧）。
+- 修复（`src/runtime/td_runtime.c`）：
+  - `TD_JNI_FN` 改为经 NULL 安全的静态辅助 `td_jni_table_fn(env, idx)`（env 或表为 NULL 时返回 NULL；所有调用点本就先判空再调用，NULL 表永远不会变成间接调用）；文件头注释与宏注释已订正（旧注释“`env` points at the JNINativeInterface struct”是错的）。
+  - D-INT-42 的观测日志保留。
+- 回归测试（`tests/runtime/test_runtime.c`，runtime 330 → 348）：
+  - fake 按真实 ART 建模——新增 `g_fake_jni_env_obj[200]`（[0]=表指针，[1..199]=NULL 哨兵），`fake_get_env`/`fake_attach` 改写 `*env = g_fake_jni_env_obj`，`setup_fake_jni` 初始化该对象，`test_forwarders`/`test_permission_builtins` 的 `env` 改为 `g_fake_jni_env_obj`。
+  - 新增 `test_jni_env_deref`：设备路径（`td_input_init` 填缓存 +8/+8，权限请求发到 `requestPermissions`，请求码 43）；VM 表指针 NULL（`g_vm_obj = NULL` → `td_jni_env()` 返回 NULL、请求返回 0、不崩）；env 表指针 NULL（`g_fake_jni_env_obj[0] = NULL` → 请求返回 0、不崩）；结尾恢复状态，与 `test_jni_cache` 之后的状态一致。
+  - 位置讲究：定义在 `test_jni_env_attach` 之前，main() 里在 `test_device_loader_receiver_and_request()` 之后、`test_jni_env_attach()` 之前调用——必须排在 `test_forwarders` 之后，因为 fake 每次填缓存都从计数器发新方法 id（`0x3000 + g_get_method_count`），而 `test_forwarders` 匹配首次填充的 id（getData 0x3005、toString 0x3006）；曾因排在 `test_jni_cache` 之后导致 `test_forwarders:1113` segfault（CHECK 不中止，NULL 的 data_text 在下一行被解引用），干净树复验 330/330 证实是新测试的排序问题，已移位并加注释说明。
+  - 负向对照已做：把 `TD_JNI_FN` 临时改回旧写法重跑，runtime 测试二进制以 exit 134（SIGABRT）失败，stderr 有 `TieDirect panic: jni cache init: FindClass failed`；修复已用 `/tmp/td_runtime.c.fixed` 恢复（`git diff` 核对：2 文件，132 行新增、11 行删除）。
+- 验证：全量 **2281/2281**（基线 2263 +18：runtime 330 → 348；其余计数不变），构建 0 警告。新演示 APK `stage2/permission-demo.apk`，**50,302 字节**，SHA-256 `53ae4efd210dc7faeecf9a8df9647af152722a9abcefc23cd441e1e1d907f687`（旧包 49,278 字节 `53e7f8e6…` 作废；体积 +1,024 字节是 .so 里多了 `td_jni_table_fn`、NULL 检查与新日志串），两次独立构建逐字节一致。三重验证全过：tiecc verify-apk PASS（10 项）；apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）；aapt2：package、minSdk=26、targetSdk=35、CAMERA、hasCode=true、主 Activity、exported=true、configChanges=4000、launchMode=1、screenOrientation=-1、lib_name=`permissiondemo`、label=`权限演示`，全部正确。出包 .so 已反汇编复核：`td_jni_init_cache` 里 FindClass 前是两次 load（0x6184 `ldr x8, [x19]` 取表指针；0x6188 `cbz x8` NULL 检查；0x618c `ldr x9, [x8, #0x30]` 取 slot 6；0x6190 `cbz x9` NULL 检查；0x61a0 `blr x9`）；`td_jni_env` 亦然（0x640c `ldr x20, [x8]` 解引用得表；0x6414 `ldr x9, [x20, #0x30]` GetEnv slot 6）。
 - 真机待用户重验 V3（W12，见下节）；主机全绿不代替真机。
 
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
@@ -1846,3 +1874,12 @@
   JavaVM 函数表时少一次解引用（`JavaVM*` 是指向表指针的指针），
   任务书的“回调跑在未 attach 的线程上”假设已被 log 证伪
   （TID == PID）。真机 V3–V7 待用户用新包重验（W12）。
+- D-INT-44 已修（见上节；新演示 APK 50,302 字节
+  `53ae4efd…`，旧包 `53e7f8e6…` 作废；全量复验 2281/2281）。用户
+  2026-12-02 17:11 贴第十一次重验 tombstone：新包启动即 SIGSEGV
+  闪退（1 秒就崩，比第十次更糟）；根因见 D-INT-44：`TD_JNI_FN`
+  宏把 `env` 当成 JNINativeInterface 表本身直接取槽位，JNIEnv*
+  的值实为 JNIEnvExt 对象地址、首字段才是指向函数表的指针，
+  旧宏读到 JNIEnvExt+48 的堆指针当 FindClass、第一次调用就跳进
+  不可执行堆内存（D-INT-43 报告里“`JNIEnv*` 的表访问没有这个
+  问题”是错的，已订正）。真机 V3–V7 待用户用新包重验（W12）。

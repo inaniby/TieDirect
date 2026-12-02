@@ -7,7 +7,11 @@
 // and the fake JavaVM* is a pointer to the table pointer, exactly
 // like the real ABI (NDK jni.h: typedef const struct JNIInvokeInterface*
 // JavaVM) — passing the table itself hid the missing dereference
-// until the 10th device log (D-INT-43).
+// until the 10th device log (D-INT-43). The fake JNIEnv* is the same
+// shape (D-INT-44): a fake JNIEnvExt object whose first field is the
+// table pointer — passing the table itself hid the missing
+// dereference until the 11th device log (SIGSEGV in td_jni_init_cache,
+// first FindClass blr jumping to heap).
 // strong libandroid stubs (the runtime declares them weak on the
 // host), and the 16 backend-emitted __td_jni_* .bss globals, which
 // this file defines (a real backend object would define them).
@@ -82,6 +86,15 @@ void* __td_jni_method_7 = NULL;
 // GetEnv 6.
 // ---------------------------------------------------------------------------
 static void* g_env_table[200];
+// Fake JNIEnvExt object (D-INT-44): the real ART JNIEnv* value is the
+// address of the thread's JNIEnvExt object, whose first field is the
+// JNINativeInterface* — so the runtime dereferences env once before
+// indexing, exactly like the JavaVM* (see the file header). The fake
+// env handed out is g_fake_jni_env_obj (== &g_fake_jni_env_obj[0]);
+// [0] is the table pointer and [1..199] are NULL sentinels, so the
+// old no-dereference indexing reads NULL instead of a callable
+// pointer and fails loudly instead of jumping into the heap.
+static void* g_fake_jni_env_obj[200];  // [0] = g_env_table
 // The fake JavaVM function table (JNIInvokeInterface). The fake
 // JavaVM* is &g_vm_obj, NOT g_vm_table: the real ABI is a pointer to
 // the table pointer (NDK jni.h: typedef const struct JNIInvokeInterface*
@@ -485,7 +498,7 @@ static int32_t fake_get_env(void* vm, void** env, int32_t version) {
   (void)version;
   ++g_get_env_count;
   if (g_get_env_ret != 0) return g_get_env_ret;
-  *env = g_env_table;
+  *env = g_fake_jni_env_obj;
   return 0;  // JNI_OK
 }
 
@@ -507,7 +520,7 @@ static int32_t fake_attach(void* vm, void** env, void* args) {
     g_attach_args_name = a->name;
   }
   if (g_attach_ret != 0) return g_attach_ret;
-  *env = g_env_table;
+  *env = g_fake_jni_env_obj;
   return 0;
 }
 
@@ -549,6 +562,8 @@ static void setup_fake_jni(void) {
   g_vm_table[5] = fake_detach;
   g_vm_table[6] = fake_get_env;
   g_vm_obj = g_vm_table;
+  memset(g_fake_jni_env_obj, 0, sizeof(g_fake_jni_env_obj));
+  g_fake_jni_env_obj[0] = g_env_table;
   g_get_env_ret = 0;
   g_attach_ret = 0;
   g_attach_args = NULL;
@@ -1003,7 +1018,7 @@ static void test_input_pump(void) {
 static void test_forwarders(void) {
   static char h1_obj;
   void* h1 = &h1_obj;
-  void* env = g_env_table;
+  void* env = g_fake_jni_env_obj;
 
   // Broadcast with no receiver: logged and dropped, no fire.
   g_h_calls = 0;
@@ -1127,7 +1142,7 @@ static TdString make_td_string(const char* s) {
 static void test_permission_builtins(void) {
   static char h1_obj;
   void* h1 = &h1_obj;
-  void* env = g_env_table;
+  void* env = g_fake_jni_env_obj;
   TdString cls = make_class_name("示例.应用.主窗口");
   TdString perm = make_td_string("android.permission.CAMERA");
   TdString action = make_td_string("android.intent.action.BOOT_COMPLETED");
@@ -1432,6 +1447,84 @@ static void test_device_loader_receiver_and_request(void) {
   td_test_reset_receiver();
 }
 
+// D-INT-44: the JNIEnv* table lookup needs the same one dereference
+// as the JavaVM* (D-INT-43). A JNIEnv* value is the address of the
+// thread's JNIEnvExt object, whose first field is the table pointer;
+// the old macro indexed the table straight off env, so on device the
+// first FindClass call read JNIEnvExt+48 (a heap pointer) and jumped
+// into non-executable memory (SIGSEGV at td_jni_init_cache+108, 11th
+// device log). The fake env is g_fake_jni_env_obj, modelled exactly
+// like the real ABI ([0] = table, [1..199] = NULL sentinels), so
+// reverting the dereference makes this test fail: the old indexing
+// reads NULL sentinels, FindClass returns NULL, and the request
+// never goes out (the cache-init path would panic instead). Runs
+// after test_forwarders: it refills the cache, and the fake mints
+// fresh method ids (0x3000 + counter) on every fill, while
+// test_forwarders matches the first fill's ids (0x3005/0x3006) — a
+// refill before it would break the activity-result sub-test.
+static void test_jni_env_deref(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  g_exception_pending = 0;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString perm = make_td_string("android.permission.CAMERA");
+
+  // Device path: activity init fills the framework cache through the
+  // dereferenced env, then the permission request reaches
+  // requestPermissions with the permission and the request code.
+  int find_before = g_find_class_count;
+  int method_before = g_get_method_count;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(g_find_class_count == find_before + 8);
+  CHECK(g_get_method_count == method_before + 8);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
+  g_call_int_ret = -1;  // not granted -> dialog path
+  g_call_void_count = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 43) == 1);
+  CHECK(g_call_void_count == 1);
+  CHECK(g_call_void_method ==
+        td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS));
+  CHECK(g_call_void_arg1 == 43);
+  td_request_remove(TD_REQUEST_PERMISSION, 43);
+
+  // VM table pointer NULL: td_jni_env() returns NULL, the request
+  // fails without any JNI call, no crash.
+  td_test_reset_jni();
+  g_vm_obj = NULL;
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_jni_env() == NULL);
+  g_call_void_count = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 43) == 0);
+  CHECK(g_call_void_count == 0);
+  g_vm_obj = g_vm_table;
+
+  // Env table pointer NULL: the env object is still handed out, but
+  // every table lookup returns NULL, so the request fails cleanly
+  // (no indirect call through a NULL/garbage slot, no crash).
+  td_test_reset_jni();
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_jni_env() != NULL);
+  g_fake_jni_env_obj[0] = NULL;
+  g_call_void_count = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 43) == 0);
+  CHECK(g_call_void_count == 0);
+  g_fake_jni_env_obj[0] = g_env_table;
+
+  // Leave the state exactly as test_jni_cache left it (cache filled,
+  // VM saved) so the tests after this one see the same world.
+  td_test_reset_jni();
+  setup_fake_jni();
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
+}
+
 // D-INT-43: JNIEnv acquisition on a detached thread, and the real
 // JavaVM* shape. The fake JavaVM* is &g_vm_obj (a pointer to the
 // table pointer, exactly like the NDK ABI); the old code indexed the
@@ -1555,6 +1648,7 @@ int main(void) {
   test_permission_builtins();
   test_input_init_vm();
   test_device_loader_receiver_and_request();
+  test_jni_env_deref();
   test_jni_env_attach();
   test_request_table();
   fflush(stderr);
