@@ -160,7 +160,9 @@ void* td_jni_cached_method(int32_t slot);
 // here so this header needs no Android types on the host).
 //   td_input_init: remember the activity (for ANativeActivity_finish)
 //     and install td_on_input_queue_created/destroyed as the activity's
-//     input-queue callbacks. NULL activity is a no-op.
+//     input-queue callbacks. NULL activity is a no-op. Also captures
+//     act->vm and fills the JNI cache (D-INT-41: JNI_OnLoad never runs
+//     under NativeActivity, so the VM must come from the activity).
 //   td_on_input_queue_created/destroyed: looper attach/detach.
 //   td_on_input: ALooper callback (fd, events, data); BACK key down
 //     finishes the activity once (g_td_finished guard); everything

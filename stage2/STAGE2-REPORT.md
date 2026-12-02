@@ -1561,6 +1561,188 @@
 - 真机待用户重验 V3（W12，见下节）；主机全绿不代替真机。V1/V2 已在
   第八次重验过（见本节现象段的用户 logcat 证据）。
 
+## D-INT-42（真机第九次重验：D-INT-41 修复已进包，CAMERA 弹窗还是没出现，已修）
+
+- 编号：D-INT-42（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 16:33 报 + 上传 logcat
+  `02_12-16-32-36_498_1_y6j9.log`）：新包 `94978029…` 全新安装目录
+  （`~~BfmRk2BSXB1jPg4J36cmPA==`）；`.so` 加载 ok、
+  TieDirectActivity 正常 launch/start/resume、前台停留约 17 秒后
+  pause/stop；全 log 无 FATAL、无 VerifyError；**仍旧零条 TieDirect
+  标签行、零条“权限结果”行**，弹窗未出现。
+- 诊断（按顺序，四步全查完）：
+  1. 任务书的头号嫌疑——`td_jni_init_cache` 用 FindClass 解析应用
+     类——**已证伪（缓存路径）**：8 个缓存项全是框架类
+     （`android/app/Activity`、`android/content/Context`、
+     `android/content/Intent`、`android/net/Uri`、
+     `android/content/IntentFilter`），FindClass 经 boot 加载器可解；
+     权限路径只对 `java/lang/String`（boot 类）用 FindClass。另从
+     NDK `jni.h` 用程序解析 `JNINativeInterface` 成员顺序逐项核对
+     JNI 表偏移（FindClass=6、ExceptionOccurred=15、
+     ExceptionClear=17、NewGlobalRef=21、DeleteLocalRef=23、
+     NewObject=28、GetObjectClass=31、GetMethodID=33、
+     CallObjectMethod=34、CallBooleanMethod=37、CallIntMethod=49、
+     CallVoidMethod=61、GetFieldID=94、SetLongField=110、
+     NewStringUTF=167、GetStringUTFLength=168、GetStringUTFChars=169、
+     ReleaseStringUTFChars=170、GetArrayLength=171、
+     NewObjectArray=172、GetObjectArrayElement=173、
+     SetObjectArrayElement=174、GetIntArrayElements=187、
+     ReleaseIntArrayElements=195；JavaVM AttachCurrentThread=4、
+     GetEnv=6），`td_runtime.c` 的索引与 NDK 头完全一致——“表偏移
+     错位”嫌疑已死（先前手工计数漏了 `ToReflectedField`（index
+     12）才差 1）。
+  2. D-INT-41 修复在出包 .so 里：从当前 APK（SHA `94978029…`）解出
+     .so（34,056 字节）反汇编——`ANativeActivity_onCreate` 依次
+     `bl td_input_init` → `td_alloc` → `__td_init` →
+     `td_set_activity_handle` → 创建完毕处理函数；`td_input_init`
+     里 `ldr x8, [x0, #0x8]` 取 vm、存入 `g_td_java_vm`、
+     `bl td_jni_init_cache`；`td_jni_init_cache` 用 env[48]=FindClass、
+     env[168]=NewGlobalRef、env[264]=GetMethodID，失败时走 panic
+     （log + abort）——log 里无崩溃，所以缓存初始化要么成功、要么因
+     env==NULL 静默返回；`td_request_permission` 有三处静默提前返回
+     （handle/permission 为空、env==NULL、activity 为空、两个缓存方
+     法 ID 全空）；`__td_init` 注册 3 个事件（1 创建完毕、2 申请权限
+     完毕、4 获得广播）；创建完毕处理函数依次调
+     `td_register_receiver`（事件号 4）与 `td_request_permission`
+     （事件号 2、请求码 1），返回值均忽略；.so 里存在全部日志字符
+     串。
+  3. **真 bug（D-INT-42 根因）**：`td_register_receiver`
+     （`src/runtime/td_runtime.c`，旧版）用
+     `td_jni_find_class(env, recv_name)` 解析应用接收器类
+     `com/example/permissiondemo/TieDirectReceiver`——按 D-INT-28
+     （W0 探针在同一台真机上已实证：原生侧 FindClass 走 framework
+     加载器、看不到应用 DEX），该调用在真机上必定返回 NULL + 挂起
+     ClassNotFoundException，随后 `td_jni_check_exception` 清掉异常
+     并静默 return 0。**这会静默破坏 V7（广播注册）**，且是任务头号
+     嫌疑的同一类 bug，只是位置在接收器路径而非缓存路径。
+  4. 弹窗仍未出现的最可能解释：log 本身无法区分新旧包（.so 加载行
+     新旧包一样）；D-INT-41 包交付约 16:31、log 抓于 16:32:36，间隔
+     仅约 90 秒——用户很可能重验时装的仍是 D-INT-40 的旧包（旧包里
+     `g_td_java_vm` 恒为 NULL → env NULL →
+     `td_request_permission` 静默 return 0，与“零条 TieDirect 行”
+     严丝合缝）。但仅凭 log 无法排除——这正是本轮必须加观测日志的
+     原因：新包的每一步都有 TieDirect 日志行，旧包没有这些行，下次
+     贴 log 时一眼可辨新旧包、一步可定位断点。
+  - 根因一句话：`td_register_receiver` 用原生侧 `FindClass` 解析应
+    用接收器类，在真机上必定返回 NULL（D-INT-28 已证实），广播注册
+    静默失败（V7 断）；而第九次 log 里零条 TieDirect 行最可能的原
+    因是用户测的仍是 D-INT-41 之前的旧包——本轮同时把启动/请求路径
+    的每一步都改成带日志的响亮失败，使新旧包可凭 log 区分。
+  - 另发现（超出本轮范围，不修，记入跟进项）：后端
+    `src/backend-aarch64/jni_calls.cpp` 的 CallBinding 懒初始化
+    （约 188–191 行）也用 FindClass 解析类——用户代码经 CallBinding
+    调 Java 方法时在真机上有同类风险，属第 3 段/绑定路径的跟进项
+    （演示程序只走运行时内置，不走 CallBinding）。
+- 修复（`src/runtime/td_runtime.c` + `td_runtime.h`）：
+  - 接收器类解析改经 Activity 自身的类加载器：
+    `Class.getClassLoader()`（在已有的 `java/lang/Class` 上取方法
+    ID）拿到 loader，再
+    `ClassLoader.loadClass("(点分二进制名)")`
+    （`java/lang/ClassLoader` 是框架类，FindClass 安全）。loadClass
+    要点分名（`com.example.permissiondemo.TieDirectReceiver`），不要
+    斜杠形式。新增一参 `CallObjectMethod` 辅助
+    `td_jni_call_object_method1`（loadClass 只取一个 String 参数）。
+    本地解析即可（注册只跑一次），不动固定缓存表
+    （`TD_JNI_CACHE_COUNT` 仍为 8，不动后端 .bss 槽位）。
+  - 异常原文输出：新增 `td_jni_describe_exception(env)`
+    （ExceptionDescribe，JNI 表 index 16、偏移 128，已用 NDK 头核
+    实），在缓存初始化 panic 前、接收器/请求路径的 JNI 失败处先
+    describe 再 clear（D-INT-29 模式）。枚举补
+    `TD_JNI_IDX_EXCEPTION_DESCRIBE = 16`。新增
+    `td_jni_check_exception_logged(env, what)`（带步骤名的
+    describe+warn）与 `td_jni_failed(env, value, what)`（值 NULL 或
+    异常挂起即失败并记日志；与
+    `value == NULL || check_exception` 链不同，异常总是被检查——无
+    短路，见下负向对照的连锁分析）。
+  - 观测日志（TieDirect 标签；新包的身份标识，旧包没有这些行）：
+    - `td_input_init`：VM 取到打 `jni vm captured`，取不到打 warn
+      `jni vm missing: ANativeActivity->vm is NULL`。
+    - `td_jni_init_cache`：逐项打
+      `jni cache slot N <类>.<方法> ok`（8 行）；env 为空打 warn
+      `jni cache init skipped: no JNIEnv`；panic 前先 describe 异常
+      原文。
+    - `td_event_fire`：分发时打 `event <号> dispatched to <类名>`
+      （1=创建完毕、2=申请权限完毕、4=获得广播）。
+    - `td_request_permission`：入口打
+      `request permission <权限名> code=<请求码>`；env/activity/缓存
+      空时各打 warn；`requestPermissions` 调用异常时 describe +
+      `permission request failed`。
+    - `td_register_receiver`：入口打
+      `register receiver action=<动作>`；env/activity 空、各解析步骤
+      失败时打 warn（带步骤名与异常原文）。
+    - `td_set_activity_handle`：env 空打 warn，成功打
+      `activity handle set`。
+    - `td_jni_env` 内部不记（调用频繁）。
+  - 头文件注释：`td_input_init` 注释补“取 act->vm 并填缓存
+    （D-INT-41）”。
+- 回归测试（`tests/runtime/test_runtime.c`，runtime 279→303，+24）：
+  - fake JNI 增加“真机加载器”模式（开关
+    `g_find_class_fail_app_classes`：非 `android/`、`java/` 开头的
+    类名返回 NULL 并挂起异常，框架类正常）；fake 增加
+    ExceptionDescribe（index 16，只计数不清异常）与
+    `getClassLoader`/`loadClass` 支持（`g_getclassloader_mid`、
+    `g_loadclass_mid`、`FAKE_LOADER`、`FAKE_RECEIVER_CLASS`，
+    loadClass 调用时快照最近一次 NewStringUTF 参数为点分接收器
+    名）；新增 `find_class_call_count`（区分“从未查”与“查了失
+    败”）。
+  - 新增测试 `test_device_loader_receiver_and_request`：复位 JNI +
+    接收器单例、开真机模式、带 vm 的 activity 初始化、断言接收器注
+    册成功且走 loadClass（点分名
+    `com.example.demo.TieDirectReceiver`、FindClass 从未被调该类
+    名）、断言请求路径走到 `requestPermissions`（请求码 43）、断言
+    全程无异常被 describe（成功路径不应有失败输出）。
+  - 改 `test_permission_builtins` 的接收器段：在真机模式下断言接收
+    器走 loadClass（FindClass 计数为 0、loadClass 计数 +1、点分名、
+    NewObject 的类是 loadClass 返回的类）。
+  - `main()` 里用 freopen 把 stderr 重定向到临时文件跑完全部测试、
+    恢复后断言 9 条关键日志行都在（VM 已取、缓存逐项 ok、activity
+    handle 已设、事件分发、接收器注册、请求入口/成功）。测试日志共
+    87 行，远小于 64KB 断言缓冲。
+  - 负向对照：临时撤掉接收器修复（只还原 `td_runtime.c` 到 HEAD）
+    重跑，**36 处红**（303→267）：接收器段 19 处（注册失败连带
+    NewObject/SetLongField/广播全断）、新测试 9 处、日志断言 9 处；
+    恢复后全绿。负向分析还挖出旧代码的第二处连锁缺陷：旧接收器代
+    码 `recv_class == NULL || td_jni_check_exception(env)` 短路，
+    FindClass 失败后异常挂起不清，随后的请求路径在 NewStringUTF 检
+    查处把残留异常当成自己的失败而静默 return 0——旧代码下接收器失
+    败还会连带毒死权限请求；新代码的 `td_jni_failed` 无短路且先
+    describe 再 clear，断了这条连锁。
+- 全量复验：**TOTAL: 2236 passed, 0 failed, 0 skipped**（基线 2212
+  +24：runtime 279→303；其余套件计数不变：binding 83、cli 73、dex
+  826、hir 10、ir 35、lexer 7、manifest 109、packaging 179、parser
+  8、permission 5、sema 30、native 567、e2e 1）。构建 0 警告。
+- 新演示 APK：`stage2/permission-demo.apk`，**49,254 字节**，SHA-256
+  `4ba0d9643aad9ebf56aded452ae45e9334648194943abc6ff2159a1f5c71e1ee`
+  （旧包 46,454 字节 `94978029…` 作废——体积变大 2,800 字节是因 .so
+  里多了观测日志串 + describe 辅助 + loadClass 解析路径；.so
+  34,056→36,856 字节；DEX 未变，1,516 字节）。两次独立构建逐字节
+  一致。出包 .so 复核：含 `loadClass`、`getClassLoader`、
+  `jni vm captured`、`jni cache slot %d %s.%s ok`、
+  `register receiver action=`、`request permission %.*s code=%d` 等
+  串。三重验证全过：tiecc verify-apk PASS（.so 名字 ASCII ok、
+  Manifest ok、dex 与 hasCode ok、DEX 载体类 ok 等）；apksigner
+  rc=0，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）；aapt2：package
+  `com.example.permissiondemo`、minSdk=26、targetSdk=35、CAMERA、
+  label=`权限演示`、主 Activity、exported=true、
+  configChanges=4000、launchMode=1、screenOrientation=-1、lib_name=
+  `permissiondemo`，全部正确。
+- 本次新增日志行清单（供用户下次贴 log 时对照——旧包没有这些行，
+  出现即证明跑的是新包）：
+  - `TieDirect info: jni vm captured`
+  - `TieDirect info: jni cache slot 0 android/app/Activity.requestPermissions ok`（slot 1–7 同理，共 8 行）
+  - `TieDirect info: activity handle set`
+  - `TieDirect info: event 1 dispatched to 权限演示`
+  - `TieDirect info: register receiver action=com.example.permissiondemo.PING`
+  - `TieDirect info: broadcast receiver registered com.example.permissiondemo.PING`
+  - `TieDirect info: request permission android.permission.CAMERA code=1`
+  - `TieDirect info: permission request android.permission.CAMERA code=1`
+  - 若某一步失败，对应 warn 行 + 异常原文（ExceptionDescribe 输出）
+    会出现在同一位置。
+- 真机待用户重验 V3（W12，见下节）；主机全绿不代替真机。V1/V2 已在
+  第八次重验过（见 D-INT-41 节）。本次重验请先确认 log 里出现
+  `jni vm captured`（新包身份标识），再看弹窗是否出现；若仍无弹窗，
+  把含上述日志行的完整 log 贴回，按行号即可定位断点。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
@@ -1623,3 +1805,10 @@
   2026-12-02 16:18 贴第八次重验 logcat：V1、V2 过（.so 已解出并加
   载，D-INT-40 修复真机证实有效），V3 失败（CAMERA 弹窗没出现，
   根因见 D-INT-41）。真机 V3–V7 待用户用新包重验（W12）。
+- D-INT-42 已修（见上节；新演示 APK 49,254 字节
+  `4ba0d964…`，旧包 `94978029…` 作废；全量复验 2236/2236）。用户
+  2026-12-02 16:33 报第九次重验还是没有弹窗（CAMERA 弹窗未出现，
+  仍旧零条 TieDirect 行）；根因见 D-INT-42：接收器类解析走
+  FindClass 真机必失败（V7 断），另第九次 log 很可能测的是旧包
+  （本轮已加观测日志作新包身份标识）。真机 V3–V7 待用户用新包重
+  验（W12）。

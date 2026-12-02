@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "runtime/td_jni_cache.h"
 #include "runtime/td_runtime.h"
@@ -62,8 +63,8 @@ void* __td_jni_method_7 = NULL;
 // (TD_JNI_FN), so this table must place each fake at the index
 // td_runtime.c reads. Indices verified against the host JDK jni.h
 // (struct JNINativeInterface_, counting reserved0..3 first):
-// FindClass 6, ExceptionOccurred 15, ExceptionClear 17, NewGlobalRef
-// 21, DeleteLocalRef 23, NewObject 28, GetObjectClass 31,
+// FindClass 6, ExceptionOccurred 15, ExceptionDescribe 16,
+// ExceptionClear 17, NewGlobalRef 21, DeleteLocalRef 23, NewObject 28, GetObjectClass 31,
 // GetMethodID 33, CallObjectMethod 34 (the varargs form — the runtime
 // calls it with no varargs for the no-arg getData/toString methods,
 // and with two varargs for registerReceiver), CallBoolean 37 (varargs
@@ -90,6 +91,8 @@ static char g_fake_activity_class;
 static char g_fake_class_name_jstr;
 static char g_fake_new_obj;
 static char g_fake_perm_array;
+static void* g_fake_loader_obj;
+static char g_fake_receiver_class_obj;
 
 #define FAKE_CLASS_OBJ ((void*)&g_fake_class_obj)
 #define FAKE_PERM_JSTR ((void*)&g_fake_perm_jstr)
@@ -103,6 +106,8 @@ static char g_fake_perm_array;
 #define FAKE_NEW_OBJ ((void*)&g_fake_new_obj)
 #define FAKE_PERM_ARRAY ((void*)&g_fake_perm_array)
 #define FAKE_FIELD_ID ((void*)(uintptr_t)0x4001)
+#define FAKE_LOADER ((void*)&g_fake_loader_obj)
+#define FAKE_RECEIVER_CLASS ((void*)&g_fake_receiver_class_obj)
 
 static const char* g_find_class_names[16];
 static char g_find_class_name_bufs[16][128];
@@ -116,6 +121,16 @@ static void* g_getname_mid;  // method id of Class.getName, if resolved
 static void* g_last_global_ref_input;
 static int g_exception_pending;
 static int g_exception_clear_count;
+static int g_exception_describe_count;
+// D-INT-42: device-loader model. When set, FindClass fails for app
+// classes (anything not under android/ or java/) with a pending
+// exception, exactly like the boot loader on device (D-INT-28); the
+// only way to resolve an app class is the activity's ClassLoader.
+static int g_find_class_fail_app_classes;
+static void* g_getclassloader_mid;
+static void* g_loadclass_mid;
+static int g_loadclass_count;
+static char g_loadclass_name[128];
 static int g_delete_local_ref_count;
 static int g_call_object_count;
 static void* g_call_object_arg0;
@@ -174,6 +189,27 @@ static const char* fake_string_for(void* jstr) {
 
 static void* fake_find_class(void* env, const char* name) {
   (void)env;
+  // D-INT-42 device-loader model: FindClass from native code resolves
+  // via the boot loader and cannot see app DEX classes (D-INT-28).
+  // Framework classes resolve; app classes fail with a pending
+  // exception, exactly as on the device.
+  if (g_find_class_fail_app_classes && name != NULL &&
+      strncmp(name, "android/", 8) != 0 &&
+      strncmp(name, "java/", 5) != 0) {
+    if (g_find_class_count < 16) {
+      size_t n = strlen(name);
+      if (n >= sizeof(g_find_class_name_bufs[0]))
+        n = sizeof(g_find_class_name_bufs[0]) - 1;
+      memcpy(g_find_class_name_bufs[g_find_class_count], name, n);
+      g_find_class_name_bufs[g_find_class_count][n] = '\0';
+      g_find_class_names[g_find_class_count] =
+          g_find_class_name_bufs[g_find_class_count];
+      g_find_class_rets[g_find_class_count] = NULL;
+    }
+    ++g_find_class_count;
+    g_exception_pending = 1;
+    return NULL;
+  }
   void* r = (void*)(uintptr_t)(0x1000 + g_find_class_count);
   if (g_find_class_count < 16) {
     // Copy: the caller may pass a heap buffer it frees right after
@@ -209,6 +245,8 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
     g_get_method_rets[g_get_method_count] = r;
   }
   if (strcmp(name, "getName") == 0) g_getname_mid = r;
+  if (strcmp(name, "getClassLoader") == 0) g_getclassloader_mid = r;
+  if (strcmp(name, "loadClass") == 0) g_loadclass_mid = r;
   ++g_get_method_count;
   return r;
 }
@@ -246,6 +284,14 @@ static void fake_exception_clear(void* env) {
   (void)env;
   g_exception_pending = 0;
   ++g_exception_clear_count;
+}
+
+// ExceptionDescribe (index 16): prints the pending exception; does
+// NOT clear it. Counted so tests can assert failures are described,
+// not swallowed (D-INT-42).
+static void fake_exception_describe(void* env) {
+  (void)env;
+  ++g_exception_describe_count;
 }
 
 static void fake_delete_local_ref(void* env, void* obj) {
@@ -292,6 +338,20 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
   ++g_call_object_count;
   g_call_object_arg0 = arg0;
   g_call_object_arg1 = arg1;
+  // D-INT-42: the activity's ClassLoader path. These branches come
+  // first: the mids are recorded pointers, so they win over the
+  // hardcoded cache-slot ids below even if the numbers collide.
+  if (method != NULL && method == g_getclassloader_mid) return FAKE_LOADER;
+  if (method != NULL && method == g_loadclass_mid) {
+    ++g_loadclass_count;
+    // Snapshot the receiver binary name: it is the most recent
+    // NewStringUTF argument at the time loadClass is called.
+    size_t n = strlen(g_new_string_utf_arg);
+    if (n >= sizeof(g_loadclass_name)) n = sizeof(g_loadclass_name) - 1;
+    memcpy(g_loadclass_name, g_new_string_utf_arg, n);
+    g_loadclass_name[n] = '\0';
+    return FAKE_RECEIVER_CLASS;
+  }
   if (method == (void*)(uintptr_t)0x3005) return FAKE_URI;  // getData
   if (method == (void*)(uintptr_t)0x3006) return FAKE_URI_STR;  // toString
   if (method != NULL && method == g_getname_mid)
@@ -417,6 +477,7 @@ static void setup_fake_jni(void) {
   memset(g_env_table, 0, sizeof(g_env_table));
   g_env_table[6] = fake_find_class;
   g_env_table[15] = fake_exception_occurred;
+  g_env_table[16] = fake_exception_describe;
   g_env_table[17] = fake_exception_clear;
   g_env_table[21] = fake_new_global_ref;
   g_env_table[23] = fake_delete_local_ref;
@@ -452,6 +513,17 @@ static void* find_class_ret(const char* name) {
         strcmp(g_find_class_names[i], name) == 0)
       return g_find_class_rets[i];
   return NULL;
+}
+
+// How many times FindClass was asked for `name` at all (D-INT-42:
+// distinguishes "never looked up" from "looked up and failed").
+static int find_class_call_count(const char* name) {
+  int n = 0;
+  for (int i = 0; i < g_find_class_count && i < 16; ++i)
+    if (g_find_class_names[i] != NULL &&
+        strcmp(g_find_class_names[i], name) == 0)
+      ++n;
+  return n;
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,15 +1188,25 @@ static void test_permission_builtins(void) {
   // instance is held by global ref; IntentFilter(action) +
   // registerReceiver follow. test_forwarders registered a receiver
   // already, so reset the singleton first.
+  // D-INT-42: run this under the device-loader model (FindClass fails
+  // for app classes). The receiver class must come from the
+  // activity's ClassLoader.loadClass with the dotted binary name —
+  // never from FindClass, which cannot see app DEX classes on device.
   td_test_reset_receiver();
   void* recv_class_ret = NULL;
   int set_long_before = g_set_long_field_count;
   int call_object_before = g_call_object_count;
+  int loadclass_before = g_loadclass_count;
   g_new_object_count = 0;
   g_h_calls = 0;
+  g_find_class_fail_app_classes = 1;
   CHECK(td_register_receiver(h1, &action, 9) == 1);
-  recv_class_ret = find_class_ret("com/example/demo/TieDirectReceiver");
-  CHECK(recv_class_ret != NULL);
+  g_find_class_fail_app_classes = 0;
+  CHECK(find_class_call_count("com/example/demo/TieDirectReceiver") == 0);
+  CHECK(g_loadclass_count == loadclass_before + 1);
+  CHECK(strcmp(g_loadclass_name,
+               "com.example.demo.TieDirectReceiver") == 0);
+  recv_class_ret = FAKE_RECEIVER_CLASS;
   CHECK(g_new_object_count == 2);
   CHECK(g_new_object_clazzes[0] == recv_class_ret);
   CHECK(g_new_object_clazzes[1] ==
@@ -1235,6 +1317,70 @@ static void test_input_init_vm(void) {
   td_request_remove(TD_REQUEST_PERMISSION, 43);
 }
 
+// D-INT-42: the full device sequence under the device-loader model.
+// FindClass fails for app classes (the boot loader cannot see app
+// DEX, D-INT-28); the receiver class must still resolve through the
+// activity's ClassLoader.loadClass, and the permission request must
+// still reach requestPermissions. Reverting the receiver fix makes
+// the registration CHECK fail (the old FindClass returns NULL and
+// the exception is pending).
+static void test_device_loader_receiver_and_request(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = g_vm_table;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString cls = make_class_name("示例.应用.主窗口");
+  TdString perm = make_td_string("android.permission.CAMERA");
+  TdString action = make_td_string("com.example.demo.PING");
+  int describe_before = g_exception_describe_count;
+
+  // Device sequence: activity init fills the framework-only cache
+  // (all eight FindClass calls are framework classes, so they
+  // resolve even under the device loader).
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
+
+  // Receiver registration goes through the activity's ClassLoader,
+  // never through FindClass for the app class.
+  int loadclass_before = g_loadclass_count;
+  CHECK(td_register_receiver(h1, &action, 9) == 1);
+  CHECK(g_loadclass_count == loadclass_before + 1);
+  CHECK(strcmp(g_loadclass_name,
+               "com.example.demo.TieDirectReceiver") == 0);
+  CHECK(find_class_call_count("com/example/demo/TieDirectReceiver") == 0);
+  void* lookup_handle = NULL;
+  int32_t lookup_event = -1;
+  CHECK(td_receiver_lookup(&lookup_handle, &lookup_event) == 1);
+  CHECK(lookup_handle == h1 && lookup_event == 9);
+
+  // Permission request still goes out (framework cache path only).
+  td_event_register(h1, &cls, 5, (void*)handler_record);
+  g_call_int_ret = -1;  // not granted -> dialog path
+  g_call_void_count = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 43) == 1);
+  CHECK(g_call_void_count == 1);
+  CHECK(g_call_void_method ==
+        td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS));
+  CHECK(g_call_void_arg1 == 43);
+  td_request_remove(TD_REQUEST_PERMISSION, 43);
+
+  // No JNI failure was described anywhere in this sequence: every
+  // step succeeded, so no exception text should have been printed.
+  CHECK(g_exception_describe_count == describe_before);
+
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_receiver();
+}
+
 // Request table: update-in-place, lookup, remove, full -> 0.
 static void test_request_table(void) {
   static char h_obj;
@@ -1255,13 +1401,51 @@ static void test_request_table(void) {
 }
 
 int main(void) {
+  // Capture td_log (host: stderr) so the suite can assert every
+  // startup/request step logged (D-INT-42 observability). The
+  // marker lines below are the same lines the next device log must
+  // show; a missing one here means a missing one on device.
+  int errfd = dup(STDERR_FILENO);
+  FILE* logf = freopen("/tmp/td_runtime_test.log", "w", stderr);
+  (void)logf;
   test_dispatcher();
   test_jni_cache();
   test_input_pump();
   test_forwarders();
   test_permission_builtins();
   test_input_init_vm();
+  test_device_loader_receiver_and_request();
   test_request_table();
+  fflush(stderr);
+  if (errfd >= 0) {
+    dup2(errfd, STDERR_FILENO);
+    close(errfd);
+  }
+  char logbuf[65536];
+  size_t n = 0;
+  FILE* f = fopen("/tmp/td_runtime_test.log", "r");
+  if (f != NULL) {
+    n = fread(logbuf, 1, sizeof(logbuf) - 1, f);
+    fclose(f);
+  }
+  logbuf[n] = '\0';
+  CHECK(strstr(logbuf, "jni vm captured") != NULL);
+  CHECK(strstr(logbuf,
+               "jni cache slot 0 android/app/Activity.requestPermissions "
+               "ok") != NULL);
+  CHECK(strstr(logbuf,
+               "jni cache slot 7 android/content/IntentFilter.<init> "
+               "ok") != NULL);
+  CHECK(strstr(logbuf, "activity handle set") != NULL);
+  CHECK(strstr(logbuf, "event 1 dispatched") != NULL);
+  CHECK(strstr(logbuf, "register receiver action=") != NULL);
+  CHECK(strstr(logbuf, "broadcast receiver registered") != NULL);
+  CHECK(strstr(logbuf,
+               "request permission android.permission.CAMERA code=43") !=
+        NULL);
+  CHECK(strstr(logbuf,
+               "permission request android.permission.CAMERA code=43") !=
+        NULL);
   printf("runtime: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }
