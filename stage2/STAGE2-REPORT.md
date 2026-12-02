@@ -1798,10 +1798,41 @@
 - 验证：全量 **2281/2281**（基线 2263 +18：runtime 330 → 348；其余计数不变），构建 0 警告。新演示 APK `stage2/permission-demo.apk`，**50,302 字节**，SHA-256 `53ae4efd210dc7faeecf9a8df9647af152722a9abcefc23cd441e1e1d907f687`（旧包 49,278 字节 `53e7f8e6…` 作废；体积 +1,024 字节是 .so 里多了 `td_jni_table_fn`、NULL 检查与新日志串），两次独立构建逐字节一致。三重验证全过：tiecc verify-apk PASS（10 项）；apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）；aapt2：package、minSdk=26、targetSdk=35、CAMERA、hasCode=true、主 Activity、exported=true、configChanges=4000、launchMode=1、screenOrientation=-1、lib_name=`permissiondemo`、label=`权限演示`，全部正确。出包 .so 已反汇编复核：`td_jni_init_cache` 里 FindClass 前是两次 load（0x6184 `ldr x8, [x19]` 取表指针；0x6188 `cbz x8` NULL 检查；0x618c `ldr x9, [x8, #0x30]` 取 slot 6；0x6190 `cbz x9` NULL 检查；0x61a0 `blr x9`）；`td_jni_env` 亦然（0x640c `ldr x20, [x8]` 解引用得表；0x6414 `ldr x9, [x20, #0x30]` GetEnv slot 6）。
 - 真机待用户重验 V3（W12，见下节）；主机全绿不代替真机。
 
+## D-INT-45（真机第十二次重验：弹窗已出现，点弹窗、结果回调就闪退，已修）
+
+- 编号：D-INT-45（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 17:32 贴 logcat，17:33 确认“这次出现弹窗了”）：**V3 已过**——CAMERA 系统弹窗终于出现；但用户一点弹窗、系统把结果发回 carrier，应用即闪退。
+  - `java.lang.UnsatisfiedLinkError: No implementation found for void com.example.permissiondemo.TieDirectActivity.nativeOnPermissionResult(long, int, java.lang.String[], int[]) (tried Java_com_example_permissiondemo_TieDirectActivity_nativeOnPermissionResult and Java_com_example_permissiondemo_TieDirectActivity_nativeOnPermissionResult__JI_3Ljava_lang_String_2_3I) - is the library loaded, e.g. System.loadLibrary?`
+  - 调用链：`TieDirectActivity.nativeOnPermissionResult(Native Method)` ← `onRequestPermissionsResult` ← `Activity.dispatchRequestPermissionsResult` ← `ActivityThread.deliverResults`。
+  - 结论：弹窗出现、用户点了、系统把结果发回 carrier，carrier 调 native 回调时找不到实现而崩。V3 过，V4 断在结果回调的 native 方法解析上。
+- 根因（一句话）：.so 是框架经 `android_dlopen_ext` 在类加载器名字空间（log：`nativeloader: Load .../libpermissiondemo.so using class loader ns clns-9 (caller=<unknown>): ok`）加载的，不是经 `System.loadLibrary`，ART 按名解析 native 方法时搜不到它的符号；且 `JNI_OnLoad` 从不跑（D-INT-41），动态注册那条路也是死的——静态注册在 NativeActivity 加载路径下是死路。
+- 证据（主机上逐项核实，与第十二次 log 互相印证）：
+  - 符号在、无名可查：出包 .so（旧包 `53ae4efd…`）里三个短名符号确实存在（`nm -D`）：`Java_com_example_permissiondemo_TieDirectActivity_nativeOnPermissionResult`（0x57f0）、`..._nativeOnActivityResult`（0x5800）、`Java_com_example_permissiondemo_TieDirectReceiver_nativeOnBroadcast`（0x5810），另有 `JNI_OnLoad`（0x6108）与 `ANativeActivity_onCreate`（0x5780）。符号在、无名可查——不是缺符号，而是解析路径看不见它。
+  - DEX 里 native 方法一共 3 个（从出包 DEX 的 method_ids + class_data 逐条枚举；direct/virtual 的 method_idx 各自从 0 起算，按直接方法累计算成 15/16 是误读）：`TieDirectActivity.nativeOnPermissionResult(JI[Ljava/lang/String;[I)V`、`TieDirectActivity.nativeOnActivityResult(JIILandroid/content/Intent;)V`、`TieDirectReceiver.nativeOnBroadcast(JLjava/lang/String;)V`，access 均为 0x109（public static native），code_off=0。
+  - 全仓无 `RegisterNatives` 调用（`grep` 零命中）：注册只走静态按名查找这一条路，死路是注定的。
+  - 槽位核实（NDK `jni.h`）：JNINativeInterface 顺序 reserved0–3、GetVersion 4……RegisterNatives 215（SetDoubleArrayRegion 214、UnregisterNatives 216），与仓内常量 FindClass=6 交叉核对无误。
+- 与设计稿的偏差：设计 §2.3、S2-N4、DECISIONS.md P2-4 原定“维持静态注册（第 2 段只有 3 个 native 方法）”。真机证据推翻了它：静态注册的前提是 .so 经 `System.loadLibrary` 加载，而 NativeActivity 的 .so 永远走 `android_dlopen_ext`——第 2 段的 3 个方法一个都解析不到。改为显式 `RegisterNatives`；设计稿 §2.3/S2-N4 待修订（见待办）。
+- 修复（`src/runtime/td_runtime.c`、`src/runtime/td_runtime.h`）：
+  - 枚举加 `TD_JNI_IDX_REGISTER_NATIVES = 215`；新增 `TdJNINativeMethod`（与 `JNINativeMethod` 同布局：名、签名、函数指针）与 `td_jni_register_natives()` 包装（经 `TD_JNI_FN`，槽位 NULL 时返回 -1）。
+  - 新增导出函数 `td_register_carrier_natives()`（`td_runtime.h` 有完整注释）：在 `td_input_init` 里 `td_jni_init_cache()` 之后调用（VM/env/Activity 类已就绪的那个点）。对三个 DEX native 方法逐个先 `GetMethodID` 探查（未声明则 info 级跳过——问候类无载体应用一个都不注册），再 `RegisterNatives` 直传 C 函数指针（`td_on_permission_result` / `td_on_activity_result` / `td_on_broadcast`）；每次成功/失败打 TieDirect 日志（含方法名与签名/结果）。一次守卫 `g_td_carrier_natives_registered`（`td_test_reset_jni()` 里复位）；env/activity 缺失时早返、不置守卫，下次 init 重试。
+  - 接收器类解析抽成共用静态辅助 `td_carrier_receiver_class(env, activity_class, quiet_missing)`（D-INT-42 的派生名 + 类加载器 `loadClass`），`td_register_receiver` 与注册函数共用；辅助改用 `GetObjectClass` 代替两处 `FindClass`（`GetObjectClass` 作用在 Class 对象上得 `java/lang/Class`，作用在 loader 上得其 ClassLoader 子类），使 `td_input_init` 的 FindClass 计数保持 +8（只来自缓存填充）。
+  - `quiet_missing=1`（注册路径）：接收器类缺失是问候类应用的预期状态，`ClassNotFoundException` 静默清除、只记 info 级“no receiver class, skipped”，不打 warn、不置粘性 `td_last_jni_error`；`quiet_missing=0`（`td_register_receiver`）保持原样大声。探查未命中同理：新增 `td_jni_clear_exception()`（静默清异常，不置标志），`GetMethodID` 探针 miss 时用它——miss 是预期，不算 JNI 错误。
+  - 静态导出符号保留（无害）；`JNI_OnLoad` 不做注册（它没有 Activity 实例，且应用类对其 FindClass 不可见），只保留缓存初始化第二路径。
+- 回归测试（`tests/runtime/test_runtime.c`，runtime 348 → 391）：
+  - fake：`g_env_table` 扩到 216，槽位 215 接 `fake_register_natives`（记录 clazz、名、签名、函数指针；返回码可控，失败时不记录——与 ART 一致，失败的注册不绑定方法）；新增 `fake_art_resolve`（ART 按名查找模型：只查已注册表，注册前返回 NULL = 真机 UnsatisfiedLinkError 模型）与 `find_reg_entry`（按 pass 起点划范围查表，因表跨 init 累积、ART 从不反注册）；`fake_get_method_id` 加按名返回 NULL 的控制（声明探针模型）；`fake_call_object_method` 的 loadClass 加失败控制（DEX 无接收器类模型）。
+  - 新增 `test_register_carrier_natives`（排在 `test_jni_env_attach` 之后、`test_request_table` 之前；main() 加 6 条日志断言）：(1) 注册前三方法解析全 NULL（真机失败模型）；(2) 设备序列 `td_input_init` 注册恰好 3 条，名/签名/函数指针全对，FindClass 只 +8；(3) 注册后 ART 全能解析到 C 函数；(4) 经解析出的指针调用，分发到 C 实现并触发事件（允许结果，granted=1、permanent=0）；(5) 二次 init 幂等、无新增注册；(6) RegisterNatives 返回 -1 时打 warn、该 pass 不绑定任何方法；(7) 问候形态（三方法均未声明）全部跳过、零注册、且 `td_last_jni_error()` 仍为 0；(8) DEX 无接收器类时广播跳过、两 Activity 方法仍注册、且 `td_last_jni_error()` 仍为 0。
+  - 连带更新两处既有断言（行为有意改变，计数仍钉死）：`test_input_init_vm` 与 `test_jni_env_deref` 的 GetMethodID +8 改为 +14（8 缓存 + 6 注册探针：2 个 Activity 探针 + getName/getClassLoader/loadClass + 1 个广播探针）；`test_jni_env_attach` 的 Attach 失败子块计数 1/1/2 改为 2/2/3（init 里 `td_jni_env()` 在无缓存状态下被调两次——缓存填充与注册各一次，每次都重试 GetEnv+Attach）。
+  - 负向对照已做：(1) 的注册前解析（`fake_art_resolve` 返回 NULL）即第十二次真机失败的复现；(6) 的失败注入与 (7)(8) 的缺失模型覆盖了“注册缺失/失败仍静默”的回归面。测试不依赖 dlsym 按名查找。
+- 验证：全量 **2324/2324**（基线 2281 +43：runtime 348 → 391；其余计数不变），构建 0 警告。新演示 APK `stage2/permission-demo.apk`，**53,070 字节**，SHA-256 `2172fd5167f8cc71837d7a299b3432a12a67b62bfe163dd242a58cf3139e3081`（旧包 50,302 字节 `53ae4efd…` 作废；体积 +2,768 字节是 .so 里多了注册函数、接收器辅助与新日志串），两次独立构建逐字节一致。三重验证全过：tiecc verify-apk PASS（DEX 载体类 ok，方法 13/65536，字段 2/65536）；apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签名既有形态，与问候 APK 一致）；aapt2：package、minSdk=26、targetSdk=35、CAMERA、hasCode=true、label=`权限演示`、lib_name=`permissiondemo`，全部正确。出包 .so 已复核：`nm -D` 三个 `Java_*` 短名符号仍在（0x5b80/0x5b90/0x5ba0，静态注册保留无害）；新日志串在 .so 里（`registered native %s %s`、`register natives failed: %s` 等）；反汇编 `td_register_carrier_natives`（0x69a8）见两处 `ldr …, [#0x6b8]`（215×8=1720，RegisterNatives 槽位）各后跟 `blr`，且取表前均先解引用 env（D-INT-44 修法在场）；新 DEX 再验：native 方法恰好 3 个，签名与注册表逐字一致。另：`apksigner`/`aapt2` 须在 `LC_ALL=C.UTF-8` 下调用——POSIX locale 会把中文文件名 `权限演示.apk` 绞成 `????`（`FileNotFoundException`）。e2e 问候 APK 亦重建通过（49,833 字节，SHA-256 `55dd4df9b0ccf32ced05417cfab581e5492773db68ed4e5aee094f2a6b079191`）。
+- 真机待用户重验 V4–V7（W12，见下节）；**V3 已在第十二次重验通过**（2026-12-02 17:32–17:33，弹窗出现）；主机全绿不代替真机。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
   `com.example.permissiondemo`）后按 §8.3 逐项核：
+  - **V3 已过**（用户 2026-12-02 17:32–17:33 第十二次重验：CAMERA 弹窗
+    出现）；**V1、V2 已过**（第八次重验）；V4–V7 待用新包（53,070 字节
+    `2172fd51…`，D-INT-45 修复版）重验。
   - V1 安装：`adb install` 返回 `Success`，包名一致。
   - V2 启动：点图标 3 秒内出现主 Activity，无 ANR。
   - V3 权限弹窗：启动后出现 CAMERA 权限系统弹窗（截图确认）。
@@ -1883,3 +1914,13 @@
   旧宏读到 JNIEnvExt+48 的堆指针当 FindClass、第一次调用就跳进
   不可执行堆内存（D-INT-43 报告里“`JNIEnv*` 的表访问没有这个
   问题”是错的，已订正）。真机 V3–V7 待用户用新包重验（W12）。
+- D-INT-45 已修（见上节；新演示 APK 53,070 字节
+  `2172fd51…`，旧包 `53ae4efd…` 作废；全量复验 2324/2324）。用户
+  2026-12-02 17:32–17:33 报第十二次重验：**V3 过**（弹窗出现），V4
+  断在结果回调——点弹窗后 `UnsatisfiedLinkError: No implementation
+  found for ... nativeOnPermissionResult`；根因见 D-INT-45：.so 经
+  `android_dlopen_ext` 加载，ART 按名解析搜不到已存在的 `Java_*`
+  符号，`JNI_OnLoad` 又从不跑，须在 `td_input_init` 里显式
+  `RegisterNatives`。真机 V4–V7 待用户用新包重验（W12）。
+- 设计稿 §2.3/S2-N4（维持静态注册）与 DECISIONS.md P2-4 已被
+  D-INT-45 的真机证据推翻，待修订为 RegisterNatives。

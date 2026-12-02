@@ -82,19 +82,19 @@ void* __td_jni_method_7 = NULL;
 // GetStringUTFChars 169, ReleaseStringUTFChars 170, GetArrayLength
 // 171, NewObjectArray 172, GetObjectArrayElement 173,
 // SetObjectArrayElement 174, GetIntArrayElements 187,
-// ReleaseIntArrayElements 195. JavaVM: AttachCurrentThread 4,
-// GetEnv 6.
+// ReleaseIntArrayElements 195, RegisterNatives 215 (D-INT-45).
+// JavaVM: AttachCurrentThread 4, GetEnv 6.
 // ---------------------------------------------------------------------------
-static void* g_env_table[200];
+static void* g_env_table[216];
 // Fake JNIEnvExt object (D-INT-44): the real ART JNIEnv* value is the
 // address of the thread's JNIEnvExt object, whose first field is the
 // JNINativeInterface* — so the runtime dereferences env once before
 // indexing, exactly like the JavaVM* (see the file header). The fake
 // env handed out is g_fake_jni_env_obj (== &g_fake_jni_env_obj[0]);
-// [0] is the table pointer and [1..199] are NULL sentinels, so the
+// [0] is the table pointer and [1..215] are NULL sentinels, so the
 // old no-dereference indexing reads NULL instead of a callable
 // pointer and fails loudly instead of jumping into the heap.
-static void* g_fake_jni_env_obj[200];  // [0] = g_env_table
+static void* g_fake_jni_env_obj[216];  // [0] = g_env_table
 // The fake JavaVM function table (JNIInvokeInterface). The fake
 // JavaVM* is &g_vm_obj, NOT g_vm_table: the real ABI is a pointer to
 // the table pointer (NDK jni.h: typedef const struct JNIInvokeInterface*
@@ -157,6 +157,31 @@ static void* g_getclassloader_mid;
 static void* g_loadclass_mid;
 static int g_loadclass_count;
 static char g_loadclass_name[128];
+// D-INT-45: loadClass failure control. When set, the fake loader
+// returns NULL with a pending exception, modelling a DEX with no
+// receiver class (a carrier-less app).
+static int g_loadclass_fail;
+// D-INT-45: RegisterNatives recording. The fake records every
+// registered method (clazz, name, signature, function pointer); the
+// return code is controllable, so the tests can assert the exact
+// registration table and model ART's by-name lookup on device.
+typedef struct {
+  const char* name;
+  const char* signature;
+  void* fn_ptr;
+} FakeJNINativeMethod;  // same layout as JNINativeMethod / TdJNINativeMethod
+#define MAX_REG_NATIVES 16
+static void* g_reg_native_clazz[MAX_REG_NATIVES];
+static char g_reg_native_names[MAX_REG_NATIVES][64];
+static char g_reg_native_sigs[MAX_REG_NATIVES][128];
+static void* g_reg_native_fns[MAX_REG_NATIVES];
+static int g_register_natives_count;
+static int32_t g_register_natives_ret;  // 0 = success (JNI_OK)
+// D-INT-45: declaration-probe control. GetMethodID returns NULL with a
+// pending exception for these names, modelling a class that does not
+// declare the method (a plain NativeActivity app has no DEX carrier).
+static const char* g_get_method_id_null_names[8];
+static int g_get_method_id_null_count;
 static int g_delete_local_ref_count;
 static int g_call_object_count;
 static void* g_call_object_arg0;
@@ -274,15 +299,35 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
                                 const char* sig) {
   (void)env;
   (void)clazz;
-  void* r = (void*)(uintptr_t)(0x3000 + g_get_method_count);
+  // D-INT-45: declaration probe. The runtime uses GetMethodID to test
+  // whether the carrier declares a native method; a blocked name
+  // returns NULL with a pending exception, like NoSuchMethodError on
+  // device. Blocked probes are still recorded (with a NULL return) so
+  // the tests can assert the probe happened.
+  int blocked = 0;
+  for (int i = 0; i < g_get_method_id_null_count; ++i) {
+    if (strcmp(name, g_get_method_id_null_names[i]) == 0) {
+      blocked = 1;
+      break;
+    }
+  }
+  void* r;
+  if (blocked) {
+    r = NULL;
+    g_exception_pending = 1;
+  } else {
+    r = (void*)(uintptr_t)(0x3000 + g_get_method_count);
+  }
   if (g_get_method_count < 16) {
     g_get_method_names[g_get_method_count] = name;
     g_get_method_sigs[g_get_method_count] = sig;
     g_get_method_rets[g_get_method_count] = r;
   }
-  if (strcmp(name, "getName") == 0) g_getname_mid = r;
-  if (strcmp(name, "getClassLoader") == 0) g_getclassloader_mid = r;
-  if (strcmp(name, "loadClass") == 0) g_loadclass_mid = r;
+  if (!blocked) {
+    if (strcmp(name, "getName") == 0) g_getname_mid = r;
+    if (strcmp(name, "getClassLoader") == 0) g_getclassloader_mid = r;
+    if (strcmp(name, "loadClass") == 0) g_loadclass_mid = r;
+  }
   ++g_get_method_count;
   return r;
 }
@@ -300,6 +345,62 @@ static void* fake_get_field_id(void* env, void* clazz, const char* name,
   g_get_field_name = name;
   g_get_field_sig = sig;
   return FAKE_FIELD_ID;
+}
+
+// D-INT-45: RegisterNatives. A failed call (g_register_natives_ret
+// != 0) records nothing, like ART: a failed registration binds no
+// method. On success every entry is recorded (clazz, name, signature,
+// function pointer) for the registration-table assertions and for
+// fake_art_resolve below.
+static int32_t fake_register_natives(void* env, void* clazz,
+                                     const void* methods, int32_t n) {
+  (void)env;
+  if (g_register_natives_ret != 0) return g_register_natives_ret;
+  const FakeJNINativeMethod* m = (const FakeJNINativeMethod*)methods;
+  for (int32_t i = 0; i < n; ++i) {
+    if (g_register_natives_count >= MAX_REG_NATIVES) break;
+    int k = g_register_natives_count++;
+    g_reg_native_clazz[k] = clazz;
+    snprintf(g_reg_native_names[k], sizeof(g_reg_native_names[k]), "%s",
+             m[i].name);
+    snprintf(g_reg_native_sigs[k], sizeof(g_reg_native_sigs[k]), "%s",
+             m[i].signature);
+    g_reg_native_fns[k] = m[i].fn_ptr;
+  }
+  return 0;
+}
+
+// Model of ART's by-name native lookup on device (D-INT-45): the device
+// resolves a native method ONLY when it was registered with
+// RegisterNatives. The Java_* short-name symbols in the .so are
+// invisible to it (android_dlopen_ext load path, no System.loadLibrary),
+// so before registration this returns NULL -- the twelfth retest's
+// UnsatisfiedLinkError -- and after registration it returns the
+// registered C function pointer.
+static void* fake_art_resolve(void* clazz, const char* name,
+                              const char* sig) {
+  for (int i = 0; i < g_register_natives_count; ++i) {
+    if (g_reg_native_clazz[i] == clazz &&
+        strcmp(g_reg_native_names[i], name) == 0 &&
+        strcmp(g_reg_native_sigs[i], sig) == 0)
+      return g_reg_native_fns[i];
+  }
+  return NULL;
+}
+
+// Index of the first registration of (clazz, name, sig) at or after
+// `from`, or -1. The table is cumulative across inits (ART never
+// unregisters), so per-pass assertions must scope the search with the
+// pass's start index instead of asking the whole table.
+static int find_reg_entry(void* clazz, const char* name, const char* sig,
+                          int from) {
+  for (int i = from; i < g_register_natives_count; ++i) {
+    if (g_reg_native_clazz[i] == clazz &&
+        strcmp(g_reg_native_names[i], name) == 0 &&
+        strcmp(g_reg_native_sigs[i], sig) == 0)
+      return i;
+  }
+  return -1;
 }
 
 static void fake_set_long_field(void* env, void* obj, void* field,
@@ -380,6 +481,12 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
   if (method != NULL && method == g_getclassloader_mid) return FAKE_LOADER;
   if (method != NULL && method == g_loadclass_mid) {
     ++g_loadclass_count;
+    // D-INT-45: loadClass failure control -- NULL with a pending
+    // exception, modelling a DEX with no receiver class.
+    if (g_loadclass_fail) {
+      g_exception_pending = 1;
+      return NULL;
+    }
     // Snapshot the receiver binary name: it is the most recent
     // NewStringUTF argument at the time loadClass is called.
     size_t n = strlen(g_new_string_utf_arg);
@@ -557,6 +664,7 @@ static void setup_fake_jni(void) {
   g_env_table[174] = fake_set_object_array_element;
   g_env_table[187] = fake_get_int_array_elements;
   g_env_table[195] = fake_release_int_array_elements;
+  g_env_table[215] = fake_register_natives;  // D-INT-45
   memset(g_vm_table, 0, sizeof(g_vm_table));
   g_vm_table[4] = fake_attach;
   g_vm_table[5] = fake_detach;
@@ -1340,7 +1448,10 @@ static void test_input_init_vm(void) {
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
   CHECK(g_find_class_count == find_before + 8);
-  CHECK(g_get_method_count == method_before + 8);
+  // D-INT-45: 8 cache fills + 6 registration probes (2 activity
+  // natives + getName/getClassLoader/loadClass for the receiver class
+  // + 1 broadcast native). Registration itself does no FindClass.
+  CHECK(g_get_method_count == method_before + 14);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -1483,7 +1594,9 @@ static void test_jni_env_deref(void) {
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
   CHECK(g_find_class_count == find_before + 8);
-  CHECK(g_get_method_count == method_before + 8);
+  // D-INT-45: 8 cache fills + 6 registration probes (see
+  // test_input_init_vm for the breakdown).
+  CHECK(g_get_method_count == method_before + 14);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -1583,6 +1696,10 @@ static void test_jni_env_attach(void) {
   CHECK(g_get_env_count == 2);
 
   // Attach failure: no env, the request fails without any JNI call.
+  // D-INT-45: td_input_init now acquires the env twice here -- once
+  // for the cache fill, once for the native registration -- and
+  // nothing is cached in this state, so each attempt retries GetEnv
+  // and Attach (2 + 2 after init, 3 after the extra td_jni_env below).
   td_test_reset_jni();
   g_get_env_count = 0;
   g_attach_count = 0;
@@ -1590,10 +1707,10 @@ static void test_jni_env_attach(void) {
   g_get_env_ret = -2;
   g_attach_ret = -1;
   td_input_init(&g_fake_activity);
-  CHECK(g_get_env_count == 1);
-  CHECK(g_attach_count == 1);
-  CHECK(td_jni_env() == NULL);
+  CHECK(g_get_env_count == 2);
   CHECK(g_attach_count == 2);
+  CHECK(td_jni_env() == NULL);
+  CHECK(g_attach_count == 3);
   g_call_void_count = 0;
   CHECK(td_request_permission(h1, &perm, 5, 43) == 0);
   CHECK(g_call_void_count == 0);
@@ -1612,6 +1729,162 @@ static void test_jni_env_attach(void) {
   CHECK(g_attach_count == 0);
   td_jni_detach_current_thread();
   CHECK(g_jni_detach_count == 0);
+}
+
+// D-INT-45: carrier native registration. Runs after
+// test_jni_env_attach (it refills the cache and the fake mints fresh
+// method ids, so nothing after it may depend on specific ids) and
+// before test_request_table (which uses no JNI). The device sequence:
+// td_input_init registers the three DEX native methods with
+// RegisterNatives, because ART's by-name lookup cannot see the .so's
+// Java_* symbols (android_dlopen_ext load path, no System.loadLibrary
+// -- twelfth retest: UnsatisfiedLinkError on nativeOnPermissionResult
+// after the dialog was answered).
+static void test_register_carrier_natives(void) {
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  void* env = g_fake_jni_env_obj;
+  TdString cls = make_class_name("示例.应用.主窗口");
+
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;  // device-loader model (D-INT-42)
+  g_register_natives_ret = 0;
+  g_get_method_id_null_count = 0;
+  g_loadclass_fail = 0;
+  g_register_natives_count = 0;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+
+  // (1) Before registration, ART's by-name lookup finds nothing: the
+  // device failure, modelled. The symbols exist in the .so, but the
+  // lookup path cannot see them.
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
+                         "(JI[Ljava/lang/String;[I)V") == NULL);
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnActivityResult",
+                         "(JIILandroid/content/Intent;)V") == NULL);
+  CHECK(fake_art_resolve(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
+                         "(JLjava/lang/String;)V") == NULL);
+
+  // (2) The device sequence: td_input_init registers all three, with
+  // the exact DEX names/signatures and the C function pointers, and
+  // nothing else (no FindClass beyond the 8 cache slots: the
+  // registration path uses GetObjectClass only).
+  int reg_before = g_register_natives_count;
+  int find_before = g_find_class_count;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(g_register_natives_count == reg_before + 3);
+  CHECK(g_find_class_count == find_before + 8);
+  // Activity natives, in table order.
+  CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_ACTIVITY_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 0],
+               "nativeOnPermissionResult") == 0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 0],
+               "(JI[Ljava/lang/String;[I)V") == 0);
+  CHECK(g_reg_native_fns[reg_before + 0] ==
+        (void*)td_on_permission_result);
+  CHECK(g_reg_native_clazz[reg_before + 1] == FAKE_ACTIVITY_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 1],
+               "nativeOnActivityResult") == 0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 1],
+               "(JIILandroid/content/Intent;)V") == 0);
+  CHECK(g_reg_native_fns[reg_before + 1] == (void*)td_on_activity_result);
+  // Receiver native, resolved through the activity's class loader.
+  CHECK(g_reg_native_clazz[reg_before + 2] == FAKE_RECEIVER_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 2], "nativeOnBroadcast") ==
+        0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 2],
+               "(JLjava/lang/String;)V") == 0);
+  CHECK(g_reg_native_fns[reg_before + 2] == (void*)td_on_broadcast);
+  CHECK(g_loadclass_count >= 1);
+  CHECK(strcmp(g_loadclass_name,
+               "com.example.demo.TieDirectReceiver") == 0);
+
+  // (3) After registration, ART resolves all three to the C functions.
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
+                         "(JI[Ljava/lang/String;[I)V") ==
+        (void*)td_on_permission_result);
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnActivityResult",
+                         "(JIILandroid/content/Intent;)V") ==
+        (void*)td_on_activity_result);
+  CHECK(fake_art_resolve(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
+                         "(JLjava/lang/String;)V") == (void*)td_on_broadcast);
+
+  // (4) Dispatch through the resolved pointer reaches the C
+  // implementation: a granted permission result fires the handler
+  // with (perm text, granted=1, permanent=0).
+  typedef void (*PermResultFn)(void*, void*, int64_t, int32_t, void*,
+                               void*);
+  PermResultFn perm_fn = (PermResultFn)fake_art_resolve(
+      FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
+      "(JI[Ljava/lang/String;[I)V");
+  CHECK(perm_fn != NULL);
+  td_event_register(h1, &cls, 5, (void*)handler_record);
+  CHECK(td_request_register(TD_REQUEST_PERMISSION, 7, h1, 5) == 1);
+  g_grant_elems[0] = 0;  // PERMISSION_GRANTED
+  g_h_calls = 0;
+  perm_fn(env, FAKE_ACTIVITY_CLASS, 0, 7, FAKE_CLASS_OBJ, FAKE_CLASS_OBJ);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_args[1] == 1);
+  CHECK(g_h_args[2] == 0);
+
+  // (5) A second init is idempotent: no further registrations.
+  td_input_init(&g_fake_activity);
+  CHECK(g_register_natives_count == reg_before + 3);
+
+  // (6) Registration failure is loud: RegisterNatives returns -1, the
+  // warn line is logged (asserted in main), and the failed pass binds
+  // no method -- scoped to this pass, since the earlier successful
+  // registrations stay in the table (ART never unregisters).
+  td_test_reset_jni();
+  g_register_natives_ret = -1;
+  int reg_fail_before = g_register_natives_count;
+  td_input_init(&g_fake_activity);
+  CHECK(g_register_natives_count == reg_fail_before);
+  CHECK(find_reg_entry(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
+                       "(JI[Ljava/lang/String;[I)V", reg_fail_before) == -1);
+  g_register_natives_ret = 0;
+
+  // (7) Greeting-like app: the carrier declares none of the native
+  // methods, so all three are skipped and nothing is registered; the
+  // probe misses are expected, not JNI errors.
+  td_test_reset_jni();
+  td_set_last_jni_error(0);
+  g_get_method_id_null_names[0] = "nativeOnPermissionResult";
+  g_get_method_id_null_names[1] = "nativeOnActivityResult";
+  g_get_method_id_null_names[2] = "nativeOnBroadcast";
+  g_get_method_id_null_count = 3;
+  int reg_skip_before = g_register_natives_count;
+  td_input_init(&g_fake_activity);
+  CHECK(g_register_natives_count == reg_skip_before);
+  CHECK(td_last_jni_error() == 0);
+  g_get_method_id_null_count = 0;
+
+  // (8) No receiver class in the DEX: loadClass fails, the broadcast
+  // native is skipped, but the two activity natives still register.
+  // Scoped to this pass: the broadcast entry from (2) stays in the
+  // table, so only the absence of a NEW broadcast entry proves the
+  // skip.
+  td_test_reset_jni();
+  td_set_last_jni_error(0);
+  g_loadclass_fail = 1;
+  int reg_norecv_before = g_register_natives_count;
+  td_input_init(&g_fake_activity);
+  CHECK(g_register_natives_count == reg_norecv_before + 2);
+  CHECK(find_reg_entry(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
+                       "(JI[Ljava/lang/String;[I)V", reg_norecv_before) >=
+        0);
+  CHECK(find_reg_entry(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
+                       "(JLjava/lang/String;)V", reg_norecv_before) == -1);
+  CHECK(td_last_jni_error() == 0);  // quiet miss, not a JNI error
+  g_loadclass_fail = 0;
+  g_find_class_fail_app_classes = 0;
 }
 
 // Request table: update-in-place, lookup, remove, full -> 0.
@@ -1650,6 +1923,7 @@ int main(void) {
   test_device_loader_receiver_and_request();
   test_jni_env_deref();
   test_jni_env_attach();
+  test_register_carrier_natives();
   test_request_table();
   fflush(stderr);
   if (errfd >= 0) {
@@ -1684,6 +1958,22 @@ int main(void) {
   CHECK(strstr(logbuf, "jni thread attached") != NULL);
   CHECK(strstr(logbuf, "jni attach failed") != NULL);
   CHECK(strstr(logbuf, "jni GetEnv failed: -2") != NULL);
+  CHECK(strstr(logbuf,
+               "registered native nativeOnPermissionResult "
+               "(JI[Ljava/lang/String;[I)V") != NULL);
+  CHECK(strstr(logbuf,
+               "registered native nativeOnActivityResult "
+               "(JIILandroid/content/Intent;)V") != NULL);
+  CHECK(strstr(logbuf,
+               "registered native nativeOnBroadcast "
+               "(JLjava/lang/String;)V") != NULL);
+  CHECK(strstr(logbuf,
+               "register natives failed: nativeOnPermissionResult") != NULL);
+  CHECK(strstr(logbuf,
+               "register natives: nativeOnPermissionResult not declared, "
+               "skipped") != NULL);
+  CHECK(strstr(logbuf, "register natives: no receiver class, skipped") !=
+        NULL);
   printf("runtime: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

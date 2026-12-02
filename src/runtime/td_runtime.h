@@ -251,13 +251,23 @@ int td_receiver_lookup(void** handle_out, int32_t* event_no_out);
 //     Any JNI failure (or no activity / no JVM) returns 0.
 //   td_should_show_rationale(permission): Activity's
 //     shouldShowRequestPermissionRationale, same failure rule.
-//   td_register_receiver(handle, action, event_no): builds a
-//     TieDirectReceiver (class derived from the running Activity's
-//     class name), writes mNativeHandle, holds a global ref, builds an
-//     IntentFilter(action) and calls Context.registerReceiver. Only
-//     one receiver (S2-N20): a second registration returns 0.
-//     The receiver instance is held in a runtime static for the life
-//     of the activity (no unregister API in stage 2).
+//   td_register_carrier_natives(): registers the DEX carrier classes'
+//     native methods with the VM (D-INT-45). Static (by-name)
+//     registration is invisible on device: the .so is loaded by the
+//     framework with android_dlopen_ext in the class-loader namespace,
+//     never through System.loadLibrary, so ART's by-name lookup finds
+//     none of the Java_* symbols even though they are exported (device:
+//     twelfth retest, UnsatisfiedLinkError on nativeOnPermissionResult
+//     after the permission dialog was answered). This registers the
+//     three DEX native methods explicitly with their C function
+//     pointers, so no by-name lookup is needed. Idempotent; no-op when
+//     there is no JNIEnv/activity yet, and it skips any method the
+//     carrier class does not declare (a plain NativeActivity app has no
+//     DEX carrier at all). Called from td_input_init once the VM/env/
+//     activity are ready; JNI_OnLoad cannot do it (no activity instance
+//     there, and the app classes are invisible to its FindClass).
+void td_register_carrier_natives(void);
+
 int32_t td_request_permission(void* handle, const TdString* permission,
                               int32_t event_no, int32_t request_code);
 int32_t td_check_permission(const TdString* permission);

@@ -131,6 +131,9 @@ enum {
   TD_JNI_IDX_SET_OBJECT_ARRAY_ELEMENT = 174,
   TD_JNI_IDX_GET_INT_ARRAY_ELEMENTS = 187,
   TD_JNI_IDX_RELEASE_INT_ARRAY_ELEMENTS = 195,
+  TD_JNI_IDX_REGISTER_NATIVES = 215, /* jni.h: SetDoubleArrayRegion 214,
+                                        RegisterNatives 215,
+                                        UnregisterNatives 216 */
 };
 // JavaVM* function-table slot indices (JNIInvokeInterface, NDK
 // jni.h: reserved0..2, DestroyJavaVM 3, AttachCurrentThread 4,
@@ -552,6 +555,22 @@ static void* td_jni_get_field_id(void* env, void* clazz, const char* name,
   return f == NULL ? NULL : f(env, clazz, name, sig);
 }
 
+// One entry of a RegisterNatives table (D-INT-45). Same layout as
+// JNINativeMethod in jni.h: name, signature, function pointer.
+typedef struct {
+  const char* name;
+  const char* signature;
+  void* fn_ptr;
+} TdJNINativeMethod;
+
+static int32_t td_jni_register_natives(void* env, void* clazz,
+                                       const TdJNINativeMethod* methods,
+                                       int32_t n_methods) {
+  typedef int32_t (*Fn)(void*, void*, const TdJNINativeMethod*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_REGISTER_NATIVES, Fn);
+  return f == NULL ? -1 : f(env, clazz, methods, n_methods);
+}
+
 static void* td_jni_get_object_class(void* env, void* obj) {
   typedef void* (*Fn)(void*, void*);
   Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_OBJECT_CLASS, Fn);
@@ -703,6 +722,21 @@ static int td_jni_check_exception(void* env) {
   if (clear != NULL) clear(env);
   td_set_last_jni_error(1);
   return 1;
+}
+
+// Clear a pending exception without logging it and without setting the
+// sticky last-JNI-error flag. For GetMethodID used as a declaration
+// probe (D-INT-45): a missing method leaves NoSuchMethodError pending,
+// but the miss is expected -- a plain NativeActivity app declares none
+// of the carrier natives -- so it must neither be logged as a failure
+// nor poison td_last_jni_error() for later diagnostics.
+static void td_jni_clear_exception(void* env) {
+  typedef void* (*OccFn)(void*);
+  typedef void (*ClearFn)(void*);
+  OccFn occ = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_OCCURRED, OccFn);
+  if (occ == NULL || occ(env) == NULL) return;
+  ClearFn clear = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_CLEAR, ClearFn);
+  if (clear != NULL) clear(env);
 }
 
 // Describe a pending Java exception to the log (ART prints the
@@ -868,6 +902,11 @@ void td_jni_detach_current_thread(void) {
 // filled cache and simulate a fresh process (D-INT-41).
 static int g_td_jni_cache_ready = 0;
 
+// Once-guard for td_register_carrier_natives (D-INT-45). Set only after
+// a full pass (activity + receiver attempts); early returns on a
+// missing JNIEnv/activity leave it clear so a later init retries.
+static int g_td_carrier_natives_registered = 0;
+
 void td_jni_init_cache(void) {
   if (g_td_jni_cache_ready) return;
   void* env = td_jni_env();
@@ -964,6 +1003,107 @@ static void td_on_input_queue_destroyed_android(ANativeActivity* activity,
 }
 #endif
 
+// Forward: resolves the receiver class, defined next to
+// td_register_receiver (D-INT-42).
+static void* td_carrier_receiver_class(void* env, void* activity_class,
+                                       int quiet_missing);
+// Forward: the running Activity's jobject, defined with the JNI
+// builtins below.
+static void* td_activity_jobject(void);
+
+// Register the carrier classes' native methods with the VM (D-INT-45).
+// The three entries below are the complete set of native methods in the
+// emitted DEX, read from carrier_templates.cpp + the DEX method table
+// and cross-checked against the .so's exported Java_* symbols:
+//   TieDirectActivity.nativeOnPermissionResult(JI[Ljava/lang/String;[I)V
+//   TieDirectActivity.nativeOnActivityResult(JIILandroid/content/Intent;)V
+//   TieDirectReceiver.nativeOnBroadcast(JLjava/lang/String;)V
+// Each method is registered only when its class actually declares it
+// (GetMethodID probe, miss = info-level skip), so a plain
+// NativeActivity app -- no DEX carrier at all -- registers nothing.
+// RegisterNatives hands ART the C function pointer directly, so no
+// by-name lookup is needed: static registration is invisible on device
+// because the .so is loaded by the framework with android_dlopen_ext in
+// the class-loader namespace, never via System.loadLibrary (twelfth
+// retest: UnsatisfiedLinkError on nativeOnPermissionResult after the
+// dialog was answered, although llvm-nm shows the Java_* symbols in
+// the .so). JNI_OnLoad cannot do this: it has no activity instance and
+// the app classes are invisible to its FindClass.
+void td_register_carrier_natives(void) {
+  if (g_td_carrier_natives_registered) return;
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "register natives: no JNIEnv");
+    return;
+  }
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
+    td_log(1, "register natives: no activity");
+    return;
+  }
+  void* activity_class = td_jni_get_object_class(env, activity);
+  if (td_jni_failed(env, activity_class, "GetObjectClass (activity)"))
+    return;
+  // The Activity's native methods. Each entry pairs the DEX method
+  // (name + JNI signature, exactly as emitted) with the C function the
+  // backend forwarder branch would have reached.
+  static const TdJNINativeMethod kActivityNatives[] = {
+      {"nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V",
+       (void*)td_on_permission_result},
+      {"nativeOnActivityResult", "(JIILandroid/content/Intent;)V",
+       (void*)td_on_activity_result},
+  };
+  for (size_t i = 0;
+       i < sizeof(kActivityNatives) / sizeof(kActivityNatives[0]); ++i) {
+    const TdJNINativeMethod* m = &kActivityNatives[i];
+    void* mid =
+        td_jni_get_method_id(env, activity_class, m->name, m->signature);
+    if (mid == NULL) {
+      td_jni_clear_exception(env);  // probe miss: expected, not a failure
+      td_log(0, "register natives: %s not declared, skipped", m->name);
+      continue;
+    }
+    int32_t rc = td_jni_register_natives(env, activity_class, m, 1);
+    if (rc == 0) {
+      td_log(0, "registered native %s %s", m->name, m->signature);
+    } else {
+      td_jni_describe_exception(env);
+      td_log(1, "register natives failed: %s", m->name);
+    }
+  }
+  // The receiver's native method, via the shared class resolution
+  // (D-INT-42). Absent when the DEX has no receiver class: that is the
+  // expected state for a carrier-less app, so the helper clears the
+  // ClassNotFoundException quietly (quiet_missing=1) and this logs an
+  // info-level skip instead of a warn.
+  void* recv_class = td_carrier_receiver_class(env, activity_class, 1);
+  if (recv_class == NULL) {
+    td_log(0, "register natives: no receiver class, skipped");
+  } else {
+    static const TdJNINativeMethod kBroadcastNative = {
+        "nativeOnBroadcast", "(JLjava/lang/String;)V",
+        (void*)td_on_broadcast};
+    void* mid = td_jni_get_method_id(env, recv_class,
+                                     kBroadcastNative.name,
+                                     kBroadcastNative.signature);
+    if (mid == NULL) {
+      td_jni_clear_exception(env);  // probe miss: expected, not a failure
+      td_log(0, "register natives: %s not declared, skipped",
+             kBroadcastNative.name);
+    } else if (td_jni_register_natives(env, recv_class, &kBroadcastNative,
+                                       1) == 0) {
+      td_log(0, "registered native %s %s", kBroadcastNative.name,
+             kBroadcastNative.signature);
+    } else {
+      td_jni_describe_exception(env);
+      td_log(1, "register natives failed: %s", kBroadcastNative.name);
+    }
+    td_jni_delete_local_ref(env, recv_class);
+  }
+  td_jni_delete_local_ref(env, activity_class);
+  g_td_carrier_natives_registered = 1;
+}
+
 void td_input_init(void* activity) {
   if (activity == NULL) return;
   ANativeActivity* act = (ANativeActivity*)activity;
@@ -984,6 +1124,12 @@ void td_input_init(void* activity) {
     g_td_java_vm = act->vm;
     td_log(0, "jni vm captured");
     td_jni_init_cache();
+    // D-INT-45: register the carrier natives explicitly (RegisterNatives
+    // with direct C function pointers). Static registration is invisible
+    // on device (android_dlopen_ext load path, no System.loadLibrary),
+    // so without this the permission/activity-result/broadcast callbacks
+    // die in UnsatisfiedLinkError the moment the carrier calls them.
+    td_register_carrier_natives();
   } else {
     td_log(1, "jni vm missing: ANativeActivity->vm is NULL");
   }
@@ -1509,6 +1655,118 @@ int32_t td_should_show_rationale(const TdString* permission) {
   return show != 0 ? 1 : 0;
 }
 
+// Derive and resolve the carrier receiver class from the running
+// Activity's runtime class: "<pkg>.TieDirectActivity" ->
+// "<pkg>.TieDirectReceiver" (D-INT-42). The runtime never learns the app
+// package any other way (the carrier Activity instance IS the running
+// activity, and its class name carries the package). The receiver class
+// is resolved through the Activity's own class loader: FindClass from
+// native code resolves via the boot loader and cannot see app DEX
+// classes (D-INT-28, proven by the W0 probe on this device). Shared by
+// td_register_receiver and td_register_carrier_natives (D-INT-45).
+// Uses GetObjectClass, never FindClass: GetObjectClass of a Class object
+// yields java/lang/Class (the class of the Class object), and
+// GetObjectClass of the loader yields its ClassLoader subclass, so both
+// lookups below are correct without any FindClass call -- and
+// td_input_init's FindClass count stays at the 8 cache slots. Returns
+// NULL (with a log line) when the activity is not a carrier or the
+// receiver class is absent; the returned class is a local ref owned by
+// the caller. quiet_missing: when non-zero, a missing receiver class is
+// treated as an expected probe miss (D-INT-45: a carrier-less app has
+// no receiver class): the ClassNotFoundException is cleared quietly,
+// with no warn and no sticky error flag, and the caller logs an
+// info-level skip. When zero (td_register_receiver), the miss is loud,
+// as before -- there the user explicitly asked for a receiver.
+static void* td_carrier_receiver_class(void* env, void* activity_class,
+                                       int quiet_missing) {
+  void* class_class = td_jni_get_object_class(env, activity_class);
+  if (td_jni_failed(env, class_class, "GetObjectClass (java/lang/Class)"))
+    return NULL;
+  void* get_name = td_jni_get_method_id(env, class_class, "getName",
+                                        "()Ljava/lang/String;");
+  if (td_jni_failed(env, get_name, "GetMethodID Class.getName")) return NULL;
+  void* name_jstr =
+      td_jni_call_object_method(env, activity_class, get_name);
+  if (td_jni_failed(env, name_jstr, "Class.getName call")) return NULL;
+  int64_t name_len = 0;
+  char* name = td_jni_copy_string(env, name_jstr, &name_len);
+  td_jni_delete_local_ref(env, name_jstr);
+  if (name == NULL) {
+    td_log(1, "register receiver: activity class name unreadable");
+    return NULL;
+  }
+  // "com.example.demo.TieDirectActivity" (dots) -> the receiver
+  // binary name "com.example.demo.TieDirectReceiver" (dots:
+  // ClassLoader.loadClass takes the binary name, not the slash form).
+  // Both suffixes are 18 chars, so the length does not change.
+  const char* kActivitySuffix = ".TieDirectActivity";
+  const char* kReceiverSuffix = ".TieDirectReceiver";
+  size_t nlen = strlen(name);
+  size_t slen = strlen(kActivitySuffix);
+  if (nlen <= slen || strcmp(name + nlen - slen, kActivitySuffix) != 0) {
+    td_log(1, "broadcast receiver: activity is not a TieDirect carrier (%s)",
+           name);
+    free(name);
+    return NULL;
+  }
+  char* recv_name = (char*)td_alloc((int64_t)nlen + 1);
+  if (recv_name == NULL) td_panic_alloc(0, 0);
+  memcpy(recv_name, name, nlen + 1);
+  memcpy(recv_name + nlen - slen, kReceiverSuffix, slen + 1);
+  free(name);
+  void* get_loader = td_jni_get_method_id(env, class_class,
+                                          "getClassLoader",
+                                          "()Ljava/lang/ClassLoader;");
+  if (td_jni_failed(env, get_loader, "GetMethodID Class.getClassLoader")) {
+    free(recv_name);
+    return NULL;
+  }
+  void* loader = td_jni_call_object_method(env, activity_class, get_loader);
+  if (td_jni_failed(env, loader, "Class.getClassLoader call")) {
+    free(recv_name);
+    return NULL;
+  }
+  void* loader_class = td_jni_get_object_class(env, loader);
+  if (td_jni_failed(env, loader_class,
+                    "GetObjectClass (java/lang/ClassLoader)")) {
+    free(recv_name);
+    return NULL;
+  }
+  void* load_class = td_jni_get_method_id(env, loader_class, "loadClass",
+                                          "(Ljava/lang/String;)Ljava/lang/Class;");
+  if (td_jni_failed(env, load_class, "GetMethodID ClassLoader.loadClass")) {
+    free(recv_name);
+    return NULL;
+  }
+  void* recv_name_jstr = td_jni_new_string_utf(env, recv_name);
+  if (td_jni_failed(env, recv_name_jstr, "NewStringUTF (receiver name)")) {
+    free(recv_name);
+    return NULL;
+  }
+  void* recv_class =
+      td_jni_call_object_method1(env, loader, load_class, recv_name_jstr);
+  td_jni_delete_local_ref(env, recv_name_jstr);
+  if (recv_class == NULL) {
+    if (quiet_missing) {
+      // Absence is the expected state here; clear quietly (a loadClass
+      // failure for any other reason is swallowed the same way -- the
+      // receiver is a generated carrier class with no static
+      // initializer, so in practice absence is the only cause).
+      td_jni_clear_exception(env);
+    } else {
+      td_jni_failed(env, NULL, "ClassLoader.loadClass");
+    }
+    free(recv_name);
+    return NULL;
+  }
+  if (td_jni_check_exception(env)) {
+    free(recv_name);
+    return NULL;
+  }
+  free(recv_name);
+  return recv_class;
+}
+
 int32_t td_register_receiver(void* handle, const TdString* action,
                              int32_t event_no) {
   if (handle == NULL || action == NULL || action->data == NULL) return 0;
@@ -1534,90 +1792,13 @@ int32_t td_register_receiver(void* handle, const TdString* action,
     return 0;
   }
   // Derive the carrier receiver class from the running Activity's
-  // runtime class: "<pkg>.TieDirectActivity" ->
-  // "<pkg>.TieDirectReceiver". The runtime never learns the app
-  // package any other way (the carrier Activity instance IS the
-  // running activity, and its class name carries the package).
+  // runtime class (D-INT-42; helper shared with
+  // td_register_carrier_natives, D-INT-45).
   void* activity_class = td_jni_get_object_class(env, activity);
   if (td_jni_failed(env, activity_class, "GetObjectClass (activity)"))
     return 0;
-  void* class_class = td_jni_find_class(env, "java/lang/Class");
-  if (td_jni_failed(env, class_class, "FindClass java/lang/Class"))
-    return 0;
-  void* get_name = td_jni_get_method_id(env, class_class, "getName",
-                                        "()Ljava/lang/String;");
-  if (td_jni_failed(env, get_name, "GetMethodID Class.getName")) return 0;
-  void* name_jstr =
-      td_jni_call_object_method(env, activity_class, get_name);
-  if (td_jni_failed(env, name_jstr, "Class.getName call")) return 0;
-  int64_t name_len = 0;
-  char* name = td_jni_copy_string(env, name_jstr, &name_len);
-  td_jni_delete_local_ref(env, name_jstr);
-  if (name == NULL) {
-    td_log(1, "register receiver: activity class name unreadable");
-    return 0;
-  }
-  // "com.example.demo.TieDirectActivity" (dots) -> the receiver
-  // binary name "com.example.demo.TieDirectReceiver" (dots:
-  // ClassLoader.loadClass takes the binary name, not the slash form).
-  // Both suffixes are 18 chars, so the length does not change.
-  const char* kActivitySuffix = ".TieDirectActivity";
-  const char* kReceiverSuffix = ".TieDirectReceiver";
-  size_t nlen = strlen(name);
-  size_t slen = strlen(kActivitySuffix);
-  if (nlen <= slen || strcmp(name + nlen - slen, kActivitySuffix) != 0) {
-    td_log(1, "broadcast receiver: activity is not a TieDirect carrier (%s)",
-           name);
-    free(name);
-    return 0;
-  }
-  char* recv_name = (char*)td_alloc((int64_t)nlen + 1);
-  if (recv_name == NULL) td_panic_alloc(0, 0);
-  memcpy(recv_name, name, nlen + 1);
-  memcpy(recv_name + nlen - slen, kReceiverSuffix, slen + 1);
-  free(name);
-  // Resolve the receiver class through the running Activity's own
-  // class loader (D-INT-42). FindClass from native code resolves via
-  // the boot loader and cannot see app DEX classes (D-INT-28, proven
-  // by the W0 probe on this device): the old FindClass call returned
-  // NULL here on device and the registration silently failed, so V7
-  // could never fire.
-  void* get_loader = td_jni_get_method_id(env, class_class,
-                                          "getClassLoader",
-                                          "()Ljava/lang/ClassLoader;");
-  if (td_jni_failed(env, get_loader, "GetMethodID Class.getClassLoader")) {
-    free(recv_name);
-    return 0;
-  }
-  void* loader = td_jni_call_object_method(env, activity_class, get_loader);
-  if (td_jni_failed(env, loader, "Class.getClassLoader call")) {
-    free(recv_name);
-    return 0;
-  }
-  void* loader_class = td_jni_find_class(env, "java/lang/ClassLoader");
-  if (td_jni_failed(env, loader_class, "FindClass java/lang/ClassLoader")) {
-    free(recv_name);
-    return 0;
-  }
-  void* load_class = td_jni_get_method_id(env, loader_class, "loadClass",
-                                          "(Ljava/lang/String;)Ljava/lang/Class;");
-  if (td_jni_failed(env, load_class, "GetMethodID ClassLoader.loadClass")) {
-    free(recv_name);
-    return 0;
-  }
-  void* recv_name_jstr = td_jni_new_string_utf(env, recv_name);
-  if (td_jni_failed(env, recv_name_jstr, "NewStringUTF (receiver name)")) {
-    free(recv_name);
-    return 0;
-  }
-  void* recv_class =
-      td_jni_call_object_method1(env, loader, load_class, recv_name_jstr);
-  td_jni_delete_local_ref(env, recv_name_jstr);
-  if (td_jni_failed(env, recv_class, "ClassLoader.loadClass")) {
-    free(recv_name);
-    return 0;
-  }
-  free(recv_name);
+  void* recv_class = td_carrier_receiver_class(env, activity_class, 0);
+  if (recv_class == NULL) return 0;
   void* ctor = td_jni_get_method_id(env, recv_class, "<init>", "()V");
   if (td_jni_failed(env, ctor, "GetMethodID TieDirectReceiver.<init>")) {
     return 0;
@@ -1700,6 +1881,7 @@ void td_test_reset_jni(void) {
   g_td_env = NULL;
   g_td_env_attached = 0;
   g_td_jni_cache_ready = 0;
+  g_td_carrier_natives_registered = 0;
   for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
     *kTdJniClassSlots[n] = NULL;
     *kTdJniMethodSlots[n] = NULL;
