@@ -332,7 +332,8 @@ struct XmlParser {
 };
 
 bool CheckFragmentNode(const ManifestNode& node, const std::string& mount,
-                       Diagnostics& diags, const std::string& file_path) {
+                       Diagnostics& diags, const std::string& file_path,
+                       const std::string& main_activity) {
   auto err = [&](const std::string& code, const std::string& msg) {
     ReportError(diags, code, msg, file_path);
     return false;
@@ -384,10 +385,28 @@ bool CheckFragmentNode(const ManifestNode& node, const std::string& mount,
   }
   if (node.name == "activity") {
     const auto* name_attr = FindAttr(node, "android:name");
-    if (name_attr != nullptr && name_attr->second == kMainActivity)
+    if (name_attr != nullptr && name_attr->second == main_activity)
       return err("MFT-307", "@附加清单 重复声明主 Activity（由编译器生成）");
     if (mount == "activity" && FindAttr(node, "android:configChanges") != nullptr)
       return err("MFT-309", "不得在 @附加清单 里改主 Activity 的 configChanges");
+  }
+  // Stage 2 (§6.2, W7): static <receiver> is not supported yet —
+  // broadcast receivers are registered dynamically with
+  // 注册广播接收器() (stage 3 delivers static receivers).
+  if (node.name == "receiver" && mount == "application")
+    return err("MFT-301",
+               "静态 receiver 第 3 阶段交付，请用 注册广播接收器() 动态注册");
+  // Stage 2 (§1.2.4, W7): a component with an intent-filter must
+  // explicitly declare android:exported (Android 12+ install rule;
+  // stage 1 only enforced it for the main Activity, D-INT-23).
+  if ((node.name == "activity" || node.name == "service" ||
+       node.name == "receiver") &&
+      FindAttr(node, "android:exported") == nullptr) {
+    for (const auto& child : node.children) {
+      if (child.name == "intent-filter")
+        return err("MFT-343", node.name +
+                                  " 带 intent-filter 但缺 android:exported");
+    }
   }
   if (node.name == "intent-filter") {
     for (const auto& child : node.children) {
@@ -521,6 +540,15 @@ std::vector<uint8_t> generate_manifest_axml(
                     "/" + std::to_string(decl.target_sdk));
     return {};
   }
+  // Main activity name (W5, P2-3): when a DEX is emitted (has_code),
+  // the main activity is the compiler-generated NativeActivity
+  // subclass in the app package; without a DEX it stays
+  // android.app.NativeActivity. has_code is set by the driver from
+  // DexFile emptiness before manifest generation (C9), so "has a
+  // carrier class" and "has a DEX" are the same condition here.
+  std::string main_activity = decl.has_code
+      ? decl.package_name + ".TieDirectActivity"
+      : kMainActivity;
   // --- Merge layer 1 + layer 2 (capabilities) ---
   std::vector<CapabilityEntry> caps;
   if (!load_capabilities(&caps, diags)) return {};
@@ -541,7 +569,7 @@ std::vector<uint8_t> generate_manifest_axml(
         if (!known.empty()) known += ", ";
         known += k;
       }
-      ReportError(diags, "CLI-011",
+      ReportError(diags, "CLI-301",
                   "未知能力名: " + cap_name + "（已知: " + known + ")");
       return {};
     }
@@ -558,6 +586,15 @@ std::vector<uint8_t> generate_manifest_axml(
   std::vector<std::string> sorted_perms(permissions.begin(),
                                         permissions.end());
   std::sort(sorted_perms.begin(), sorted_perms.end());
+  // Stage 2 (§6.3 item 2, W7): merged uses-feature entries (from AAR
+  // merge; the app has no source syntax for them yet). Sorted for a
+  // deterministic manifest. "glEsVersion:<v>" entries carry an int
+  // attribute instead of android:name.
+  std::vector<std::string> sorted_features = decl.uses_features;
+  std::sort(sorted_features.begin(), sorted_features.end());
+  sorted_features.erase(
+      std::unique(sorted_features.begin(), sorted_features.end()),
+      sorted_features.end());
 
   // --- Parse + validate @附加清单 fragments ---
   std::vector<ManifestNode> manifest_nodes;
@@ -590,7 +627,9 @@ std::vector<uint8_t> generate_manifest_axml(
     if (!parse_manifest_fragment(substituted, mount, &node, diags,
                                  frag.file_path))
       return false;
-    if (!CheckFragmentNode(node, mount, diags, frag.file_path)) return false;
+    if (!CheckFragmentNode(node, mount, diags, frag.file_path,
+                           main_activity))
+      return false;
     if (node.name == "activity") {
       const auto* name_attr = FindAttr(node, "android:name");
       if (name_attr != nullptr) {
@@ -612,7 +651,8 @@ std::vector<uint8_t> generate_manifest_axml(
     if (!handle_fragment(frag)) return {};
   for (const auto& node : decl.raw_nodes) {
     // raw_nodes are already-structured; validate + sort by mount.
-    if (!CheckFragmentNode(node, node.mount, diags, "")) return {};
+    if (!CheckFragmentNode(node, node.mount, diags, "", main_activity))
+      return {};
     if (node.mount == "manifest") manifest_nodes.push_back(node);
     else if (node.mount == "application") application_nodes.push_back(node);
     else if (node.mount == "activity") activity_nodes.push_back(node);
@@ -645,6 +685,27 @@ std::vector<uint8_t> generate_manifest_axml(
     perm.attrs.push_back(
         AxmlAttribute::String(kAndroidNamespace, "name", p));
     manifest.children.push_back(std::move(perm));
+  }
+  for (const auto& f : sorted_features) {
+    AxmlElement feat;
+    feat.name = "uses-feature";
+    if (f.rfind("glEsVersion:", 0) == 0) {
+      int32_t v = 0;
+      try {
+        v = std::stoi(f.substr(12), nullptr, 0);
+      } catch (...) {
+        feat.attrs.push_back(AxmlAttribute::String(
+            kAndroidNamespace, "glEsVersion", f.substr(12)));
+        manifest.children.push_back(std::move(feat));
+        continue;
+      }
+      feat.attrs.push_back(
+          AxmlAttribute::Int(kAndroidNamespace, "glEsVersion", v));
+    } else {
+      feat.attrs.push_back(
+          AxmlAttribute::String(kAndroidNamespace, "name", f));
+    }
+    manifest.children.push_back(std::move(feat));
   }
   if (!queries.empty() || !queries_nodes.empty()) {
     AxmlElement queries_el;
@@ -686,13 +747,19 @@ std::vector<uint8_t> generate_manifest_axml(
   AxmlElement application;
   application.name = "application";
   application.attrs.push_back(
-      AxmlAttribute::Boolean(kAndroidNamespace, "hasCode", false));
+      AxmlAttribute::Boolean(kAndroidNamespace, "hasCode", decl.has_code));
   application.attrs.push_back(AxmlAttribute::String(
       kAndroidNamespace, "label", decl.effective_label()));
+  // Stage 2 (§6.3 item 4, W7): icon/theme come from the app when set,
+  // else from the first AAR that declared them (merge fills decl.icon
+  // / decl.theme); empty still means the built-in defaults.
   application.attrs.push_back(AxmlAttribute::String(
-      kAndroidNamespace, "icon", "@mipmap/ic_launcher"));
+      kAndroidNamespace, "icon",
+      decl.icon.empty() ? "@mipmap/ic_launcher" : decl.icon));
   application.attrs.push_back(AxmlAttribute::String(
-      kAndroidNamespace, "theme", "@android:style/Theme.NoTitleBar.Fullscreen"));
+      kAndroidNamespace, "theme",
+      decl.theme.empty() ? "@android:style/Theme.NoTitleBar.Fullscreen"
+                         : decl.theme));
   // Main activity (compiler-generated, §6.3).
   // D-INT-22：configChanges / launchMode / screenOrientation 必须写
   // 整数（aapt 同款；PackageParser 用 getInt 读，字符串会抛
@@ -709,7 +776,7 @@ std::vector<uint8_t> generate_manifest_axml(
   AxmlElement activity;
   activity.name = "activity";
   activity.attrs.push_back(AxmlAttribute::String(kAndroidNamespace, "name",
-                                                 kMainActivity));
+                                                 main_activity));
   // D-INT-23：targetSdk 31+（S）起，带 intent-filter 的 activity 必须
   // 显式声明 android:exported，否则安装报 INSTALL_PARSE_FAILED_
   // MANIFEST_MALFORMED。主 Activity 是启动入口，exported=true。
@@ -745,8 +812,44 @@ std::vector<uint8_t> generate_manifest_axml(
     activity.children.push_back(NodeToElement(node));
   application.children.push_back(std::move(activity));
   // Declared components other than the main activity.
+  // Stage 2 (§6.3, W7): a merged (AAR) component that the app also
+  // declares in @附加清单 is dropped here — the app fragment wins and
+  // is emitted below via application_nodes. Warn MFT-344 (the merge
+  // pass itself cannot see fragments, so the conflict surfaces here).
+  std::set<std::pair<std::string, std::string>> fragment_components;
+  for (const auto& node : application_nodes) {
+    if (node.name != "activity" && node.name != "service" &&
+        node.name != "receiver" && node.name != "provider")
+      continue;
+    const auto* name_attr = FindAttr(node, "android:name");
+    if (name_attr != nullptr)
+      fragment_components.insert({node.name, name_attr->second});
+  }
   for (const auto& comp : decl.components) {
-    if (comp.kind == "activity" && comp.name == kMainActivity) continue;
+    if (comp.kind == "activity" &&
+        (comp.name == main_activity || comp.name == kMainActivity))
+      continue;
+    if (fragment_components.count({comp.kind, comp.name}) != 0) {
+      ReportWarning(diags, "MFT-344",
+                    "组件与 @附加清单 声明冲突，@附加清单 优先，丢弃合并的: " +
+                        comp.kind + " " + comp.name);
+      continue;
+    }
+    // MFT-343 also applies to merged components: an intent-filter
+    // without an explicit android:exported fails install on Android
+    // 12+ (merge_aar_manifests reports the AAR case; this covers any
+    // other filler of decl.components).
+    if (comp.has_intent_filter) {
+      bool has_exported = false;
+      for (const auto& kv : comp.attributes)
+        if (kv.first == "android:exported") has_exported = true;
+      if (!has_exported) {
+        ReportError(diags, "MFT-343",
+                    comp.kind + " 带 intent-filter 但缺 android:exported: " +
+                        comp.name);
+        return {};
+      }
+    }
     AxmlElement el;
     el.name = comp.kind;
     for (const auto& kv : comp.attributes) el.attrs.push_back(ToAxmlAttr(kv));
@@ -779,7 +882,7 @@ std::vector<uint8_t> generate_manifest_axml(
     if (child.name != "application") continue;
     for (const auto& app_child : child.children) {
       if (app_child.name == "activity" &&
-          app_child.attr_value(kAndroidNamespace, "name") == kMainActivity)
+          app_child.attr_value(kAndroidNamespace, "name") == main_activity)
         found_main = true;
     }
   }

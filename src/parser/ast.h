@@ -38,6 +38,13 @@ struct AstExpr : AstNode {
   // is_builtin_call / builtin_name：调用内置函数（文本.输出等）。
   bool is_builtin_call = false;
   std::string builtin_name;
+  // builtin_event_no / builtin_request_code：权限/广播内置调用的隐藏
+  // 参数（W5/W6，设计 §3.2/S2-N22）。事件号按类内声明顺序（sema 的
+  // event_number_in_chain，与事件块的 resolved_event_number 同源）；
+  // 请求码由编译器按调用点确定性分配（16 位，1 起，按源码顺序递增，
+  // 超 65535 后绕回 1；同一调用点多次申请复用同一码）。
+  int builtin_event_no = 0;
+  int builtin_request_code = 0;
 };
 
 // ---------------- @code 方案 B（设计 §2.5 / §2.5.1）----------------

@@ -13,8 +13,12 @@
 #include <string>
 #include <vector>
 
+#include "backend-dex/carrier_templates.h"
+#include "backend-dex/dex_emit.h"
 #include "binding/binding_table.h"
+#include "cli/options.h"  // deriveAsciiSoName unit cases (§23c, D-INT-40)
 #include "common/crypto.h"
+#include "manifest/axml.h"
 #include "manifest/manifest_decl.h"
 #include "manifest/manifest_gen.h"
 #include "packaging/apk_verify.h"
@@ -54,6 +58,43 @@ static bool ReadFileBytes(const std::string& path,
   *out = std::vector<uint8_t>(std::istreambuf_iterator<char>(f),
                               std::istreambuf_iterator<char>());
   return true;
+}
+
+// Real DEX for V-S7 tests (W8): one carrier class with a single
+// method. native_name empty -> static ()V hello with a return-void
+// body; non-empty -> an ACC_NATIVE method of that name (no code), for
+// the PKG-448 check. A fake 448-zero-byte DEX no longer passes V-S7,
+// so these tests must emit a real one.
+static std::vector<uint8_t> MakeTestDex(const std::string& binary_class,
+                                        const std::string& native_name) {
+  CarrierSet carriers;
+  CarrierClass cls;
+  cls.binary_name = binary_class;
+  cls.super_name = "android/app/NativeActivity";
+  CarrierMethod m;
+  if (native_name.empty()) {
+    m.name = "hello";
+    m.descriptor = "()V";
+    m.access_flags = 0x0009;  // ACC_PUBLIC | ACC_STATIC
+    m.code = {0x000e};        // return-void
+    m.registers_size = 0;
+    m.ins_size = 0;
+    m.outs_size = 0;
+  } else {
+    m.name = native_name;
+    m.descriptor = "()V";
+    m.access_flags = 0x0109;  // ACC_PUBLIC | ACC_STATIC | ACC_NATIVE
+  }
+  cls.methods = {m};
+  carriers.classes = {cls};
+  Diagnostics d;
+  std::vector<uint8_t> dex = emit_dex_bytes(carriers, nullptr, d);
+  if (dex.empty()) {
+    for (const auto& item : d.items())
+      printf("  dex emit %s: %s\n", item.code.c_str(),
+             item.message.c_str());
+  }
+  return dex;
 }
 
 static bool SystemOk(const std::string& cmd) {
@@ -241,12 +282,14 @@ int main(int argc, char** argv) {
 
   // 8-10. Linking (needs the cross gcc driver).
   std::vector<uint8_t> app_so;
+  std::vector<uint8_t> app_obj;  // hoisted: §20 re-links it with a JNI stub
+  std::vector<uint8_t> seam_so;  // hoisted: §11/§17/§17b/§18/§20 need the
+                                 // NDK-linked .so (V-S6 rejects host-gcc)
   {
     std::string app_c = (fixtures / "app.c").string();
     std::string rt_c = (fixtures / "td_runtime.c").string();
     std::string app_o = (tmp / "app.o").string();
     Check(CompileFixture(app_c, app_o), "link: compile app fixture");
-    std::vector<uint8_t> app_obj;
     Check(ReadFileBytes(app_o, &app_obj), "link: read app .o");
     Check(elf_machine(app_obj) == 183, "link: app .o is AArch64");
     Check(elf_has_symbol(app_obj, "ANativeActivity_onCreate"),
@@ -269,8 +312,7 @@ int main(int argc, char** argv) {
     // Driver seam with env runtime.
     setenv("TIEDIRECT_RUNTIME_C", rt_c.c_str(), 1);
     Diagnostics d3;
-    std::vector<uint8_t> seam_so =
-        linkObjectsToSharedLibrary({app_obj}, opts, d3);
+    seam_so = linkObjectsToSharedLibrary({app_obj}, opts, d3);
     Check(!seam_so.empty() && !d3.has_errors(),
           "link: driver seam links via env runtime");
     // D-INT-24：seam 链 APK .so 必须走 NDK clang（bionic）。断言
@@ -335,7 +377,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> axml = generate_manifest_axml(decl, empty_bindings, db);
     Check(!axml.empty() && !db.has_errors(), "apk: manifest generates");
     SharedLibrary so;
-    so.bytes = app_so;
+    so.bytes = seam_so;  // W8: V-S6 rejects the host-gcc app_so (glibc)
     Diagnostics dp;
     Packaging packaging(so, decl, axml, dp);
     SigningConfig signing;
@@ -368,7 +410,7 @@ int main(int argc, char** argv) {
           "apk: debug keystore auto-created and reused");
     Diagnostics dv;
     VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
-    Check(vr.ok && vr.items.size() == 5, "apk: self-verify V-S1..V-S5 pass");
+    Check(vr.ok && vr.items.size() == 8, "apk: self-verify V-S1..V-S8 pass");
     apk_bytes = apk.bytes;
     // Rebuild: the debug key is reused, so the APK must be identical.
     Diagnostics dp2;
@@ -458,7 +500,7 @@ int main(int argc, char** argv) {
     Diagnostics d;
     std::vector<ZipEntrySpec> entries = {
         {"AndroidManifest.xml", axml, 8, 1},
-        {"lib/arm64-v8a/libapp.so", app_so, 0, 4096},
+        {"lib/arm64-v8a/libapp.so", seam_so, 0, 4096},
     };
     std::vector<uint8_t> unsigned_zip;
     Check(assemble_zip(entries, &unsigned_zip, d), "sign: assemble unsigned");
@@ -545,6 +587,864 @@ int main(int argc, char** argv) {
       std::vector<uint8_t> spki = build_spki_der(n, e);
       Check(pub == spki, "v23: public key is the cert SPKI");
     }
+  }
+
+  // 16. sign_apk preserves classes.dex 4-byte alignment (D-INT-27).
+  // The v1 rebuild used to restore alignment only for lib/ entries,
+  // so the first APK with a DEX lost its alignment (PKG-446: classes.dex
+  // must be 4-byte aligned). The unsigned ZIP has the dex aligned;
+  // the signed APK must keep it, and the .so must stay page-aligned.
+  {
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "测试";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "app";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml = generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty(), "dexalign: manifest generates");
+    std::vector<uint8_t> dex(448, 0);  // size only; content irrelevant here
+    Diagnostics d;
+    std::vector<ZipEntrySpec> entries = {
+        {"AndroidManifest.xml", axml, 8, 1},
+        {"lib/arm64-v8a/libapp.so", app_so, 0, 4096},
+        {"classes.dex", dex, 0, 4},
+    };
+    std::vector<uint8_t> unsigned_zip;
+    Check(assemble_zip(entries, &unsigned_zip, d), "dexalign: assemble unsigned");
+    Diagnostics dv0;
+    ZipCentralDirectory cdu;
+    Check(parse_zip_central(unsigned_zip, &cdu, dv0),
+          "dexalign: unsigned parses");
+    size_t dex_off_u = 0;
+    for (const auto& e : cdu.entries)
+      if (e.name == "classes.dex") dex_off_u = e.data_offset;
+    Check(dex_off_u % 4 == 0, "dexalign: unsigned dex is 4-aligned");
+    Diagnostics d2;
+    std::vector<uint8_t> signed_apk = sign_apk(unsigned_zip, key1024, d2);
+    Check(!signed_apk.empty(), "dexalign: sign succeeds");
+    Diagnostics dv;
+    ZipCentralDirectory cd;
+    Check(parse_zip_central(signed_apk, &cd, dv), "dexalign: signed parses");
+    size_t dex_off = 0, so_off = 0;
+    for (const auto& e : cd.entries) {
+      if (e.name == "classes.dex") dex_off = e.data_offset;
+      if (e.name == "lib/arm64-v8a/libapp.so") so_off = e.data_offset;
+    }
+    Check(dex_off != 0 && dex_off % 4 == 0,
+          "dexalign: signed dex stays 4-aligned");
+    Check(so_off != 0 && so_off % 4096 == 0,
+          "dexalign: signed .so stays page-aligned");
+  }
+
+  // 17. Packaging with DEX bytes (stage-2 integration): set_dex_bytes
+  // writes classes.dex (STORED, 4-byte aligned) and the C9 check
+  // (MFT-342) requires hasCode/DEX consistency both ways. The DEX is
+  // real (emitted from a hand-built CarrierSet, W8): the 448-zero-byte
+  // fake no longer passes V-S7 structural verification.
+  {
+    std::vector<uint8_t> dex =
+        MakeTestDex("com/example/test/TieDirectActivity", "");
+    Check(!dex.empty(), "dexapk: real DEX emits");
+    auto build_with_dex = [&](bool has_code, bool give_dex,
+                              Diagnostics* out_diags) {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      decl.has_code = has_code;
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      if (axml.empty() || db.has_errors()) return ApkFile{};
+      SharedLibrary so;
+      so.bytes = seam_so;  // W8: V-S6 rejects the host-gcc app_so
+      Packaging packaging(so, decl, axml, *out_diags);
+      SigningConfig signing;
+      signing.project_dir = tmp.string();
+      signing.key_bits = 1024;  // fast debug key for tests
+      packaging.set_signing_config(signing);
+      if (give_dex) packaging.set_dex_bytes(dex);
+      return packaging.build_apk();
+    };
+    Diagnostics dp;
+    ApkFile dex_apk = build_with_dex(true, true, &dp);
+    Check(!dex_apk.bytes.empty() && !dp.has_errors(),
+          "dexapk: build with dex + hasCode=true succeeds");
+    if (!dex_apk.bytes.empty()) {
+      Diagnostics dv;
+      ZipCentralDirectory cd;
+      Check(parse_zip_central(dex_apk.bytes, &cd, dv),
+            "dexapk: apk parses");
+      const ZipCentralEntry* dex_entry = nullptr;
+      for (const auto& e : cd.entries)
+        if (e.name == "classes.dex") dex_entry = &e;
+      Check(dex_entry != nullptr, "dexapk: classes.dex present");
+      if (dex_entry != nullptr) {
+        Check(dex_entry->method == 0, "dexapk: classes.dex is STORED");
+        Check(dex_entry->data_offset % 4 == 0,
+              "dexapk: classes.dex is 4-aligned");
+        Check(dex_entry->uncompressed_size == dex.size(),
+              "dexapk: classes.dex size matches");
+      }
+      Diagnostics dv2;
+      VerifyResult vr = verify_apk_bytes(dex_apk.bytes, dv2);
+      Check(vr.ok && vr.items.size() == 8,
+            "dexapk: self-verify V-S1..V-S8 pass");
+      Diagnostics dp2;
+      ApkFile dex_apk2 = build_with_dex(true, true, &dp2);
+      Check(dex_apk2.bytes == dex_apk.bytes,
+            "dexapk: rebuild with dex is identical");
+    }
+    // C9 negative controls (MFT-342 both ways).
+    Diagnostics dp3;
+    ApkFile bad1 = build_with_dex(false, true, &dp3);
+    Check(bad1.bytes.empty() && HasCode(dp3, "MFT-342"),
+          "dexapk: dex + hasCode=false -> MFT-342");
+    Diagnostics dp4;
+    ApkFile bad2 = build_with_dex(true, false, &dp4);
+    Check(bad2.bytes.empty() && HasCode(dp4, "MFT-342"),
+          "dexapk: hasCode=true + no dex -> MFT-342");
+
+    // 17b. V-S5 accepts only the two main-activity shapes (W5, P2-3):
+    // rename the carrier activity to an arbitrary class and the APK
+    // must fail V-S5 — and only V-S5, because the signatures are
+    // computed over the renamed manifest (signing happens after the
+    // rename), so V-S1..V-S4 still pass.
+    {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      decl.has_code = true;
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      Check(!axml.empty() && !db.has_errors(),
+            "v-s5: carrier manifest generates");
+      AxmlElement root;
+      Diagnostics dr;
+      Check(read_axml(axml, &root, dr), "v-s5: carrier manifest parses");
+      bool renamed = false;
+      for (auto& app : root.children) {
+        if (app.name != "application") continue;
+        for (auto& act : app.children) {
+          if (act.name != "activity") continue;
+          for (auto& attr : act.attrs) {
+            if (attr.ns_uri == kAndroidNamespace && attr.name == "name") {
+              attr.value = "com.example.test.OtherActivity";
+              renamed = true;
+            }
+          }
+        }
+      }
+      Check(renamed, "v-s5: carrier activity renamed");
+      std::vector<uint8_t> tampered;
+      Diagnostics dw;
+      Check(write_axml(root, &tampered, dw),
+            "v-s5: renamed manifest serializes");
+      if (!tampered.empty()) {
+        Diagnostics d;
+        std::vector<ZipEntrySpec> entries = {
+            {"AndroidManifest.xml", tampered, 8, 1},
+            {"lib/arm64-v8a/libapp.so", seam_so, 0, 4096},
+            {"classes.dex", dex, 0, 4},
+        };
+        std::vector<uint8_t> unsigned_zip;
+        Check(assemble_zip(entries, &unsigned_zip, d),
+              "v-s5: assemble renamed apk");
+        Diagnostics d2;
+        std::vector<uint8_t> signed_apk = sign_apk(unsigned_zip, key1024, d2);
+        Check(!signed_apk.empty(), "v-s5: sign renamed apk");
+        if (!signed_apk.empty()) {
+          Diagnostics dv;
+          VerifyResult vr = verify_apk_bytes(signed_apk, dv);
+          bool v5_failed = false;
+          std::string v5_detail;
+          for (const auto& item : vr.items)
+            if (item.id == "V-S5" && !item.passed) {
+              v5_failed = true;
+              v5_detail = item.detail;
+            }
+          Check(!vr.ok && v5_failed,
+                "v-s5: arbitrary main activity fails V-S5");
+          // Wording is the migrated CLI's (old cmd_verify_apk.cpp),
+          // not the stage-1 packaging text ("缺少 MAIN/LAUNCHER…").
+          Check(v5_detail == "主 Activity 缺失（无 MAIN + LAUNCHER 的 activity）",
+                "v-s5: failure reason is the missing main activity");
+        }
+      }
+    }
+  }
+
+  // 18. --no-sign (W8, S2-N29): SigningConfig.sign=false skips
+  // v1+v2+v3, creates no key material, and the self-verify skips
+  // V-S1..V-S3 while the other items still pass.
+  {
+    fs::path ns_dir = tmp / "nosign";
+    fs::create_directories(ns_dir);
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "测试";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "app";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty() && !db.has_errors(), "nosign: manifest generates");
+    SharedLibrary so;
+    so.bytes = seam_so;
+    Diagnostics dp;
+    Packaging packaging(so, decl, axml, dp);
+    SigningConfig signing;
+    signing.project_dir = ns_dir.string();
+    signing.sign = false;
+    packaging.set_signing_config(signing);
+    ApkFile apk = packaging.build_apk();
+    Check(!apk.bytes.empty() && !dp.has_errors(),
+          "nosign: unsigned build succeeds");
+    Check(!fs::exists(ns_dir / ".tie" / "debug.keystore"),
+          "nosign: no debug keystore created");
+    if (!apk.bytes.empty()) {
+      Diagnostics dg;
+      ZipCentralDirectory cd;
+      Check(parse_zip_central(apk.bytes, &cd, dg), "nosign: apk parses");
+      bool has_meta = false;
+      for (const auto& e : cd.entries)
+        if (e.name.rfind("META-INF/", 0) == 0) has_meta = true;
+      size_t block_size = 0;
+      std::vector<std::pair<uint32_t, std::vector<uint8_t>>> pairs;
+      bool has_block =
+          find_apk_signing_block(apk.bytes, &block_size, &pairs);
+      Check(!has_meta, "nosign: no META-INF entries");
+      Check(!has_block, "nosign: no APK Signing Block");
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
+      bool skips = vr.ok && vr.items.size() == 8;
+      for (const auto& item : vr.items) {
+        if (item.id == "V-S1" || item.id == "V-S2" || item.id == "V-S3")
+          skips = skips && item.skipped;
+      }
+      Check(skips, "nosign: self-verify skips V-S1..V-S3, rest pass");
+    }
+  }
+
+  // 19. v1 RSA verification (W8, S2-N31 / PKG-449): flipping a byte
+  // late in the .RSA payload breaks the RSA signature (PKG-449);
+  // flipping a byte inside the .SF's stored manifest digest breaks
+  // the digest stage (PKG-441, not 449).
+  {
+    Check(!apk_bytes.empty(), "rsa449: apk available");
+    if (!apk_bytes.empty()) {
+      Diagnostics d;
+      ZipCentralDirectory cd;
+      Check(parse_zip_central(apk_bytes, &cd, d), "rsa449: parse apk zip");
+      const ZipCentralEntry* rsa_entry = nullptr;
+      const ZipCentralEntry* sf_entry = nullptr;
+      for (const auto& e : cd.entries) {
+        // Names come from the key alias (JarAlias: "tie-debug" ->
+        // "TIE-DEBUG"), so match by suffix, not by a fixed name.
+        auto has_suffix = [&e](const char* suf) {
+          size_t n = std::strlen(suf);
+          return e.name.size() >= n &&
+                 e.name.compare(e.name.size() - n, n, suf) == 0;
+        };
+        if (e.name.rfind("META-INF/", 0) == 0 && has_suffix(".RSA"))
+          rsa_entry = &e;
+        if (e.name.rfind("META-INF/", 0) == 0 && has_suffix(".SF"))
+          sf_entry = &e;
+      }
+      Check(rsa_entry != nullptr, "rsa449: .RSA entry found");
+      Check(sf_entry != nullptr, "rsa449: .SF entry found");
+      if (rsa_entry != nullptr) {
+        // Last byte of the .RSA DER = tail of the signature OCTET
+        // STRING: structure stays valid, the RSA check must fail.
+        std::vector<uint8_t> bad = apk_bytes;
+        bad[rsa_entry->data_offset + rsa_entry->uncompressed_size - 1] ^=
+            0xFF;
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(bad, dv);
+        bool v1_449 = false;
+        for (const auto& item : vr.items)
+          if (item.id == "V-S1" && !item.passed &&
+              item.fail_code == "PKG-449")
+            v1_449 = true;
+        Check(!vr.ok && v1_449,
+              "rsa449: flipped .RSA tail fails V-S1/PKG-449");
+        Check(HasCode(dv, "PKG-449"), "rsa449: diagnostic is PKG-449");
+      }
+      if (sf_entry != nullptr) {
+        // Flip a byte inside the .SF's stored SHA-256-Digest-Manifest
+        // value: the digest stage must fail with PKG-441.
+        std::vector<uint8_t> bad = apk_bytes;
+        const std::string marker = "SHA-256-Digest-Manifest: ";
+        size_t at = 0;
+        bool found = false;
+        size_t sf_end = sf_entry->data_offset + sf_entry->uncompressed_size;
+        for (size_t i = sf_entry->data_offset;
+             i + marker.size() + 4 < sf_end; ++i) {
+          if (std::memcmp(bad.data() + i, marker.data(), marker.size()) ==
+              0) {
+            at = i + marker.size() + 4;  // inside the base64 value
+            found = true;
+            break;
+          }
+        }
+        Check(found, "rsa449: .SF manifest digest located");
+        if (found) {
+          bad[at] ^= 0xFF;
+          Diagnostics dv;
+          VerifyResult vr = verify_apk_bytes(bad, dv);
+          bool v1_441 = false;
+          for (const auto& item : vr.items)
+            if (item.id == "V-S1" && !item.passed &&
+                item.fail_code == "PKG-441")
+              v1_441 = true;
+          Check(!vr.ok && v1_441,
+                "rsa449: flipped .SF digest fails V-S1/PKG-441");
+        }
+      }
+    }
+  }
+
+  // 20. V-S7 PKG-448 (W8, §2.3): a DEX native method without its JNI
+  // export in the main .so fails the build; with the export it passes.
+  {
+    std::vector<uint8_t> dex =
+        MakeTestDex("com/example/test/TieDirectActivity", "nativeHello");
+    Check(!dex.empty(), "pkg448: native DEX emits");
+    auto build_with_native_dex = [&](const std::vector<uint8_t>& so_bytes,
+                                     Diagnostics* out_diags) {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      decl.has_code = true;
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      if (axml.empty() || db.has_errors()) return ApkFile{};
+      SharedLibrary so;
+      so.bytes = so_bytes;
+      Packaging packaging(so, decl, axml, *out_diags);
+      SigningConfig signing;
+      signing.project_dir = tmp.string();
+      signing.key_bits = 1024;  // fast debug key for tests
+      packaging.set_signing_config(signing);
+      packaging.set_dex_bytes(dex);
+      return packaging.build_apk();
+    };
+    Diagnostics dp;
+    ApkFile bad = build_with_native_dex(seam_so, &dp);
+    Check(bad.bytes.empty() && HasCode(dp, "PKG-448"),
+          "pkg448: native method without JNI export -> PKG-448");
+    // Positive control: link a .o defining the JNI export through
+    // the NDK seam, then the same DEX builds fine.
+    std::string jni_c = (tmp / "jni.c").string();
+    {
+      std::ofstream f(jni_c);
+      f << "void Java_com_example_test_TieDirectActivity_nativeHello(void) "
+           "{}\n";
+    }
+    std::string jni_o = (tmp / "jni.o").string();
+    Check(CompileFixture(jni_c, jni_o), "pkg448: compile JNI stub");
+    std::vector<uint8_t> jni_obj;
+    Check(ReadFileBytes(jni_o, &jni_obj), "pkg448: read JNI .o");
+    setenv("TIEDIRECT_RUNTIME_C",
+           (fixtures / "td_runtime.c").string().c_str(), 1);
+    Diagnostics d3;
+    LinkOptions opts;
+    std::vector<uint8_t> jni_so =
+        linkObjectsToSharedLibrary({app_obj, jni_obj}, opts, d3);
+    unsetenv("TIEDIRECT_RUNTIME_C");
+    Check(!jni_so.empty() && !d3.has_errors(),
+          "pkg448: NDK .so with JNI export links");
+    Check(elf_has_symbol(
+              jni_so,
+              "Java_com_example_test_TieDirectActivity_nativeHello"),
+          "pkg448: .so exports the JNI symbol");
+    Diagnostics dp2;
+    ApkFile good = build_with_native_dex(jni_so, &dp2);
+    Check(!good.bytes.empty() && !dp2.has_errors(),
+          "pkg448: native method with JNI export builds");
+  }
+
+  // 21. C4/C5 wiring through Packaging setters (stage-2 integration,
+  // W7): the driver passes carrier binary names (dex_classes), project
+  // class names, and the bindings table; C4/C5 then run instead of
+  // skipping. Unset inputs keep the skip contract (never a silent pass).
+  {
+    std::vector<uint8_t> dex =
+        MakeTestDex("com/example/test/TieDirectActivity", "");
+    Check(!dex.empty(), "c45: real DEX emits");
+    auto build_with_c45 = [&](std::vector<std::string> carrier_classes,
+                              std::vector<std::string> dex_classes,
+                              std::vector<std::string> project_classes,
+                              std::vector<ManifestComponent> components,
+                              bool wire_c45, Diagnostics* out_diags) {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      decl.has_code = true;
+      decl.carrier_classes = std::move(carrier_classes);
+      decl.components = std::move(components);
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      if (axml.empty() || db.has_errors()) return ApkFile{};
+      SharedLibrary so;
+      so.bytes = seam_so;
+      Packaging packaging(so, decl, axml, *out_diags);
+      SigningConfig signing;
+      signing.project_dir = tmp.string();
+      signing.key_bits = 1024;
+      packaging.set_signing_config(signing);
+      packaging.set_dex_bytes(dex);
+      if (wire_c45) {
+        packaging.set_dex_classes(std::move(dex_classes));
+        packaging.set_project_classes(std::move(project_classes));
+        packaging.set_bindings(&empty_bindings);
+      }
+      return packaging.build_apk();
+    };
+    ManifestComponent window_comp;
+    window_comp.kind = "activity";
+    window_comp.name = "com.example.test.主窗口";
+    // C4 + C5 pass: carrier in DEX, component points at a project class.
+    {
+      Diagnostics dp;
+      ApkFile apk = build_with_c45(
+          {"com/example/test/TieDirectActivity"},
+          {"com/example/test/TieDirectActivity"},
+          {"com.example.test.主窗口"}, {window_comp}, true, &dp);
+      Check(!apk.bytes.empty() && !dp.has_errors(),
+            "c45: carrier in dex + component at project class builds");
+    }
+    // C4 fails: carrier declared but the DEX class list is empty.
+    {
+      Diagnostics dp;
+      ApkFile apk = build_with_c45(
+          {"com/example/test/TieDirectActivity"}, {},
+          {"com.example.test.主窗口"}, {window_comp}, true, &dp);
+      Check(apk.bytes.empty() && HasCode(dp, "MFT-341"),
+            "c45: carrier missing from dex -> MFT-341");
+    }
+    // C5 fails: component points at a class in no table.
+    {
+      ManifestComponent dangling;
+      dangling.kind = "activity";
+      dangling.name = "com.example.test.不存在";
+      Diagnostics dp;
+      ApkFile apk = build_with_c45(
+          {"com/example/test/TieDirectActivity"},
+          {"com/example/test/TieDirectActivity"},
+          {"com.example.test.主窗口"}, {dangling}, true, &dp);
+      Check(apk.bytes.empty() && HasCode(dp, "MFT-341"),
+            "c45: component at unknown class -> MFT-341");
+    }
+    // Skip contract: without the setters C4/C5 record skips and the
+    // build still succeeds (never a silent pass, never a false error).
+    {
+      Diagnostics dp;
+      ApkFile apk = build_with_c45(
+          {"com/example/test/TieDirectActivity"},
+          {"com/example/test/TieDirectActivity"},
+          {"com.example.test.主窗口"}, {window_comp}, false, &dp);
+      Check(!apk.bytes.empty() && !dp.has_errors(),
+            "c45: unwired inputs skip C4/C5 and build");
+    }
+  }
+
+  // 22. ZIP UTF-8 flag for non-ASCII entry names (D-INT-39): the
+  // permission-demo .so was lib权限演示.so; the flag (bit 11) is
+  // required by the ZIP spec for non-ASCII names. D-INT-40
+  // correction: the CP437-misread mechanism once written here is
+  // falsified (device `ls` showed no lib/ dir at all — the installer
+  // skips non-ASCII .so entries entirely); the flag check stays as
+  // spec-correct defense, and the .so name itself must be ASCII
+  // (V-S8, §23).
+  std::vector<uint8_t> cn_apk;
+  {
+    // 22a. assemble_zip sets bit 11 in the local header and the
+    // central directory of every entry (ASCII names decode the same
+    // either way, so all entries carry it).
+    std::vector<uint8_t> so_data(5000, 0x7F);
+    std::vector<ZipEntrySpec> entries = {
+        {"AndroidManifest.xml", {'<', 'm', '/', '>'}, 8, 1},
+        {"lib/arm64-v8a/lib权限演示.so", so_data, 0, 4096},
+        {"classes.dex", {'d', 'e', 'x'}, 0, 4},
+    };
+    std::vector<uint8_t> zip;
+    Diagnostics d;
+    Check(assemble_zip(entries, &zip, d), "utf8flag: assemble");
+    ZipCentralDirectory cd;
+    Diagnostics d2;
+    Check(parse_zip_central(zip, &cd, d2), "utf8flag: parse back");
+    bool all_utf8 = true;
+    bool name_ok = false;
+    for (const auto& e : cd.entries) {
+      if ((e.flags & 0x0800) == 0 || (e.local_flags & 0x0800) == 0)
+        all_utf8 = false;
+      if (e.name == "lib/arm64-v8a/lib权限演示.so") name_ok = true;
+    }
+    Check(all_utf8,
+          "utf8flag: bit 11 set in local + central of every entry");
+    Check(name_ok, "utf8flag: Chinese .so name bytes round-trip");
+    // Local-header flags read straight off the bytes (not via the
+    // parser): the writer and the parser must not share one misread.
+    bool lh_raw_ok = true;
+    for (const auto& e : cd.entries) {
+      size_t lh = e.local_header_offset;
+      uint16_t f =
+          static_cast<uint16_t>(zip[lh + 6] | (zip[lh + 7] << 8));
+      if (f != 0x0800) lh_raw_ok = false;
+    }
+    Check(lh_raw_ok, "utf8flag: local header flags are 0x0800 on disk");
+  }
+  {
+    // 22b. Fixture APK with a Chinese so_name, built BELOW the
+    // Packaging self-verify gate (assemble_zip + sign_apk directly):
+    // manifest lib_name is 权限演示, the .so entry is
+    // lib权限演示.so, flags set in both headers. D-INT-40: the
+    // self-verify must now FAIL on the new V-S8 (the installer skips
+    // non-ASCII .so entries entirely), while V-S4/V-S5 still pass
+    // (the flags are set). Packaging::build_apk would refuse this
+    // input outright (see §23b); the fixture exists so §22c can still
+    // tamper-test the flag checks.
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "权限演示";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "权限演示";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty() && !db.has_errors(),
+          "utf8flag: manifest generates");
+    std::vector<ZipEntrySpec> entries = {
+        {"AndroidManifest.xml", axml, 8, 1},
+        {"lib/arm64-v8a/lib权限演示.so", seam_so, 0, 4096},
+    };
+    std::vector<uint8_t> unsigned_zip;
+    Diagnostics dz;
+    Check(assemble_zip(entries, &unsigned_zip, dz),
+          "utf8flag: fixture assembles");
+    RsaKeyPair fixture_key;
+    Diagnostics dk;
+    Check(generate_rsa_key(1024, "tie-debug",
+                           "CN=TieDirect Debug, O=TieDirect", &fixture_key,
+                           dk),
+          "utf8flag: fixture key generates");
+    Diagnostics ds;
+    std::vector<uint8_t> signed_apk =
+        sign_apk(unsigned_zip, fixture_key, ds);
+    Check(!signed_apk.empty() && !ds.has_errors(),
+          "utf8flag: fixture signs");
+    if (!signed_apk.empty()) {
+      cn_apk = signed_apk;
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(signed_apk, dv);
+      Check(vr.items.size() == 8, "utf8flag: self-verify has 8 items");
+      bool vs8_failed = false, vs4_ok = false, vs5_ok = false;
+      for (const auto& item : vr.items) {
+        if (item.id == "V-S8" && !item.passed) vs8_failed = true;
+        if (item.id == "V-S4" && item.passed) vs4_ok = true;
+        if (item.id == "V-S5" && item.passed) vs5_ok = true;
+      }
+      Check(!vr.ok && vs8_failed,
+            "utf8flag: Chinese .so name fails V-S8 (D-INT-40)");
+      Check(vs4_ok, "utf8flag: flags set, V-S4 still passes");
+      Check(vs5_ok, "utf8flag: flags set, V-S5 still passes");
+      Diagnostics dg;
+      ZipCentralDirectory cdg;
+      Check(parse_zip_central(signed_apk, &cdg, dg),
+            "utf8flag: apk parses");
+      const ZipCentralEntry* so_entry = nullptr;
+      for (const auto& e : cdg.entries)
+        if (e.name == "lib/arm64-v8a/lib权限演示.so") so_entry = &e;
+      Check(so_entry != nullptr, "utf8flag: Chinese .so entry present");
+      if (so_entry != nullptr)
+        Check((so_entry->flags & 0x0800) != 0 &&
+                  (so_entry->local_flags & 0x0800) != 0,
+              "utf8flag: built .so entry has bit 11 in both headers");
+    }
+  }
+  {
+    // 22c. Clearing bit 11 must fail self-verify: both headers, and
+    // each header alone (the verifier requires both).
+    Check(!cn_apk.empty(), "utf8flag: apk available for tamper");
+    auto cd_record_offset = [&](const std::vector<uint8_t>& bytes,
+                                const std::string& name) {
+      Diagnostics dg;
+      ZipCentralDirectory cdg;
+      if (!parse_zip_central(bytes, &cdg, dg))
+        return static_cast<size_t>(-1);
+      size_t p = cdg.cd_offset;
+      for (const auto& e : cdg.entries) {
+        if (e.name == name) return p;
+        uint16_t nl = static_cast<uint16_t>(bytes[p + 28] |
+                                            (bytes[p + 29] << 8));
+        uint16_t xl = static_cast<uint16_t>(bytes[p + 30] |
+                                            (bytes[p + 31] << 8));
+        uint16_t cl = static_cast<uint16_t>(bytes[p + 32] |
+                                            (bytes[p + 33] << 8));
+        p += 46 + nl + xl + cl;
+      }
+      return static_cast<size_t>(-1);
+    };
+    // Clear bit 11 (0x0800: high flag byte &= 0xF7) in the chosen
+    // header(s) of the Chinese .so entry; returns a copy.
+    auto clear_utf8 = [&](std::vector<uint8_t> bytes, bool local,
+                          bool central) {
+      Diagnostics dg;
+      ZipCentralDirectory cdg;
+      if (!parse_zip_central(bytes, &cdg, dg)) return bytes;
+      for (const auto& e : cdg.entries) {
+        if (e.name != "lib/arm64-v8a/lib权限演示.so") continue;
+        if (local) bytes[e.local_header_offset + 7] &= 0xF7;
+        if (central) {
+          size_t rec = cd_record_offset(bytes, e.name);
+          if (rec != static_cast<size_t>(-1)) bytes[rec + 9] &= 0xF7;
+        }
+      }
+      return bytes;
+    };
+    auto item_failed = [&](const VerifyResult& vr,
+                           const std::string& id) {
+      for (const auto& item : vr.items)
+        if (item.id == id && !item.passed) return true;
+      return false;
+    };
+    if (!cn_apk.empty()) {
+      // Both headers cleared -> V-S4 and V-S5 fail.
+      {
+        std::vector<uint8_t> bad = clear_utf8(cn_apk, true, true);
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(bad, dv);
+        Check(!vr.ok, "utf8flag: both flags cleared fails self-verify");
+        Check(item_failed(vr, "V-S4"),
+              "utf8flag: both cleared fails V-S4");
+        Check(item_failed(vr, "V-S5"),
+              "utf8flag: both cleared fails V-S5");
+      }
+      // Local header only -> V-S4 fails (central alone is not enough).
+      {
+        std::vector<uint8_t> bad = clear_utf8(cn_apk, true, false);
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(bad, dv);
+        Check(!vr.ok && item_failed(vr, "V-S4"),
+              "utf8flag: local flag cleared fails V-S4");
+      }
+      // Central directory only -> V-S4 fails (local alone is not enough).
+      {
+        std::vector<uint8_t> bad = clear_utf8(cn_apk, false, true);
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(bad, dv);
+        Check(!vr.ok && item_failed(vr, "V-S4"),
+              "utf8flag: central flag cleared fails V-S4");
+      }
+    }
+  }
+
+  // 23. ASCII .so base name (D-INT-40): a Chinese label must not leak
+  // into the .so entry name or lib_name — the Android 16 installer
+  // skips non-ASCII .so entries entirely (device `ls`: no lib/ dir).
+  {
+    // 23a. Full APK, package com.example.permissiondemo, label
+    // 权限演示, so_name permissiondemo (what deriveAsciiSoName
+    // returns for this package): builds, self-verify passes with
+    // 8 items, .so entry is lib/arm64-v8a/libpermissiondemo.so,
+    // AXML lib_name is permissiondemo, label stays 权限演示.
+    ManifestDecl decl;
+    decl.package_name = "com.example.permissiondemo";
+    decl.label = "权限演示";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "permissiondemo";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty() && !db.has_errors(),
+          "asciiso: manifest generates");
+    // AXML round-trip on the exact bytes that go into the APK:
+    // lib_name is permissiondemo, label stays 权限演示 (only the
+    // internal library name is ASCII).
+    {
+      AxmlElement root;
+      Diagnostics da;
+      Check(read_axml(axml, &root, da), "asciiso: AXML parses");
+      const AxmlElement* app = nullptr;
+      for (const auto& c : root.children)
+        if (c.name == "application") app = &c;
+      Check(app != nullptr, "asciiso: application node present");
+      if (app != nullptr) {
+        Check(app->attr_value(kAndroidNamespace, "label") == "权限演示",
+              "asciiso: label stays 权限演示");
+        std::string lib_name;
+        for (const auto& act : app->children) {
+          if (act.name != "activity") continue;
+          for (const auto& ch : act.children)
+            if (ch.name == "meta-data" &&
+                ch.attr_value(kAndroidNamespace, "name") ==
+                    "android.app.lib_name")
+              lib_name = ch.attr_value(kAndroidNamespace, "value");
+        }
+        Check(lib_name == "permissiondemo",
+              "asciiso: AXML lib_name is permissiondemo");
+      }
+    }
+    SharedLibrary so;
+    so.bytes = seam_so;
+    Diagnostics dp;
+    Packaging packaging(so, decl, axml, dp);
+    SigningConfig signing;
+    signing.project_dir = tmp.string();
+    signing.key_bits = 1024;
+    packaging.set_signing_config(signing);
+    ApkFile apk = packaging.build_apk();
+    Check(!apk.bytes.empty() && !dp.has_errors(),
+          "asciiso: apk builds");
+    if (!apk.bytes.empty()) {
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
+      Check(vr.ok && vr.items.size() == 8,
+            "asciiso: self-verify passes with 8 items");
+      bool vs8_ok = false;
+      std::string vs5_detail;
+      for (const auto& item : vr.items) {
+        if (item.id == "V-S8" && item.passed) vs8_ok = true;
+        if (item.id == "V-S5") vs5_detail = item.detail;
+      }
+      Check(vs8_ok, "asciiso: V-S8 passes");
+      Check(vs5_detail.find("lib_name=permissiondemo") !=
+                std::string::npos,
+            "asciiso: V-S5 reports lib_name=permissiondemo");
+      Diagnostics dg;
+      ZipCentralDirectory cdg;
+      Check(parse_zip_central(apk.bytes, &cdg, dg),
+            "asciiso: apk parses");
+      bool so_ok = false, so_cn_absent = true;
+      for (const auto& e : cdg.entries) {
+        if (e.name == "lib/arm64-v8a/libpermissiondemo.so") so_ok = true;
+        if (e.name == "lib/arm64-v8a/lib权限演示.so")
+          so_cn_absent = false;
+      }
+      Check(so_ok, "asciiso: .so entry is libpermissiondemo.so");
+      Check(so_cn_absent, "asciiso: no Chinese .so entry");
+    }
+  }
+  {
+    // 23b. Packaging refuses a Chinese so_name outright: build_apk
+    // returns empty and reports PKG-447 (V-S8).
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "权限演示";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "权限演示";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty() && !db.has_errors(),
+          "asciiso: refuse manifest generates");
+    SharedLibrary so;
+    so.bytes = seam_so;
+    Diagnostics dp;
+    Packaging packaging(so, decl, axml, dp);
+    SigningConfig signing;
+    signing.project_dir = tmp.string();
+    signing.key_bits = 1024;
+    packaging.set_signing_config(signing);
+    ApkFile apk = packaging.build_apk();
+    Check(apk.bytes.empty() && dp.has_errors() &&
+              HasCode(dp, "PKG-447"),
+          "asciiso: Chinese so_name refused with PKG-447");
+  }
+  {
+    // 23c. deriveAsciiSoName unit cases (cli/options.cpp, linked into
+    // this binary — see run_tests.py).
+    Check(deriveAsciiSoName("com.example.permissiondemo", "权限演示") ==
+              "permissiondemo",
+          "asciiso: package last segment wins");
+    Check(deriveAsciiSoName("com.example.greeting", "问候") == "greeting",
+          "asciiso: greeting stays greeting");
+    Check(deriveAsciiSoName("com.example.permission_demo", "mydemo") ==
+              "permission_demo",
+          "asciiso: underscore segment kept as-is");
+    Check(deriveAsciiSoName("", "权限演示") == "app",
+          "asciiso: empty package falls back to cleansed name");
+    Check(deriveAsciiSoName("", "MyApp") == "myapp",
+          "asciiso: ASCII fallback lowercased by segment rule");
+    Check(deriveAsciiSoName("com.example.权限演示", "fallback") == "app",
+          "asciiso: non-ASCII last segment cleansed");
+    Check(deriveAsciiSoName("com.example.9lives", "fallback") == "lives",
+          "asciiso: digit-leading segment stripped to letters");
   }
 
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);

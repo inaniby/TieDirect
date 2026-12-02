@@ -42,6 +42,11 @@ struct ManifestComponent {
   std::string kind;  // "activity" | "service" | "receiver" | "provider"
   std::string name;  // android:name, e.g. "android.app.NativeActivity"
   std::vector<std::pair<std::string, std::string>> attributes;
+  // Stage 2 (W7, §6.3): true when the source declaration carried an
+  // <intent-filter> child. The child itself is not preserved (only the
+  // flag, for the MFT-343 exported rule); full intent-filter merging
+  // from AARs is future work.
+  bool has_intent_filter = false;
 };
 
 // One structured raw node from @附加清单 (task shape: `raw_nodes`).
@@ -72,10 +77,33 @@ struct ManifestDecl {
   std::string version_name = "1.0";
   int version_code = 1;
   // .so base name for android.app.lib_name (without `lib` prefix / `.so`
-  // suffix). Empty = fall back to the package name's last segment (S1
-  // rule, see DEVIATIONS.md D-C6; the driver should set this to the
-  // output name explicitly).
+  // suffix). The driver sets this explicitly via deriveAsciiSoName
+  // (D-INT-40): the package name's last segment, ASCII-cleaned; the
+  // raw project name must NOT be used (a Chinese name would make the
+  // .so entry non-ASCII and the Android 16 installer skips such
+  // entries entirely). Empty = fall back to the package name's last
+  // segment (S1 rule, see DEVIATIONS.md D-C6).
   std::string so_name;
+
+  // Stage 2: true when a classes.dex is emitted (driver sets it from
+  // DexFile emptiness before manifest generation); false = no DEX.
+  bool has_code = false;
+
+  // Stage 2 (§6.1, W7): carrier class binary names (slash form, e.g.
+  // "com/example/app/TieDirectActivity"), filled by the driver from
+  // build_carriers()/DexBackend::carriers() before manifest generation.
+  // Read by ManifestGen (main Activity name) and manifest_check C4.
+  // INTEGRATION: the driver does not fill this yet (see stage2/w7-NOTES.md);
+  // until it does, C4 skips for lack of a DEX class list.
+  std::vector<std::string> carrier_classes;
+  // Stage 2 (§6.1, W7): true once the AAR manifest merge pass ran
+  // (merge_aar_manifests sets it), so --verbose can print one line.
+  bool aar_components_merged = false;
+  // Stage 2 (§6.3 item 4, W7): application icon/theme. Empty = the
+  // built-in defaults (see manifest_gen.cpp); an AAR merge fills them
+  // only when the app leaves them empty.
+  std::string icon;
+  std::string theme;
 
   bool has_permission(const std::string& name) const {
     for (const auto& p : permissions)

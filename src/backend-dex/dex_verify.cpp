@@ -1,0 +1,1161 @@
+// DEX 独立校验（设计 §2.5）。与 dex_emit.* 零共用代码：本文件自带
+// LEB128 / MUTF-8 解码、header 解析与反汇编；opcode 表亦独立拼写
+// （对照 Dalvik 字节码规范，D-INT-30）。
+#include "backend-dex/dex_verify.h"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <set>
+
+#include "common/crypto.h"
+
+namespace tiedirect {
+namespace {
+
+// ---- Dalvik opcode 表（本文件独立拼写，对照 Dalvik 字节码规范） ----
+// 返回形态（规范值）：0x0e return-void / 0x0f return /
+// 0x10 return-wide / 0x11 return-object。注意 0x0e 不是 return-object
+// （第 0 段探针文档曾误写，W0 真机 VerifyError 已证实）。
+// 长度以 16 位码元计；未知 opcode 返回 -1（校验失败）。
+int verify_opcode_units(uint8_t opcode) {
+  switch (opcode) {
+    case 0x00: return 1;  // nop
+    case 0x0c: return 1;  // move-result-object
+    case 0x0e: return 1;  // return-void
+    case 0x0f: return 1;  // return
+    case 0x10: return 1;  // return-wide
+    case 0x11: return 1;  // return-object
+    case 0x12: return 1;  // const/4
+    case 0x17: return 2;  // const-wide/16
+    case 0x1a: return 2;  // const-string
+    case 0x53: return 2;  // iget-wide
+    case 0x6e: return 3;  // invoke-virtual
+    case 0x6f: return 3;  // invoke-super
+    case 0x70: return 3;  // invoke-direct
+    case 0x71: return 3;  // invoke-static
+    case 0x72: return 3;  // invoke-interface
+    case 0x74:           // invoke-virtual/range
+    case 0x75:           // invoke-super/range
+    case 0x76:           // invoke-direct/range
+    case 0x77:           // invoke-static/range
+    case 0x78: return 3;  // invoke-interface/range
+    default: return -1;
+  }
+}
+
+// invoke 种类名（校验报错文案与 ART 一致：
+// "invalid arg count (0) in invoke-direct"）。
+const char* invoke_kind_name(uint8_t opcode) {
+  switch (opcode) {
+    case 0x6e: return "invoke-virtual";
+    case 0x6f: return "invoke-super";
+    case 0x70: return "invoke-direct";
+    case 0x71: return "invoke-static";
+    case 0x72: return "invoke-interface";
+    case 0x74: return "invoke-virtual/range";
+    case 0x75: return "invoke-super/range";
+    case 0x76: return "invoke-direct/range";
+    case 0x77: return "invoke-static/range";
+    case 0x78: return "invoke-interface/range";
+    default: return "invoke";
+  }
+}
+
+uint8_t expected_return_for(char ret_first) {
+  switch (ret_first) {
+    case 'V': return 0x0e;
+    case 'J':
+    case 'D': return 0x10;
+    case 'L':
+    case '[': return 0x11;
+    default: return 0x0f;
+  }
+}
+
+// ---- 独立的底层读取器（不引用 common/leb128.h） ----
+uint16_t rd16(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
+}
+uint32_t rd32(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint32_t>(b[off]) | (static_cast<uint32_t>(b[off + 1]) << 8) |
+         (static_cast<uint32_t>(b[off + 2]) << 16) |
+         (static_cast<uint32_t>(b[off + 3]) << 24);
+}
+bool read_uleb(const std::vector<uint8_t>& b, size_t& pos, uint64_t& value) {
+  value = 0;
+  unsigned shift = 0;
+  while (pos < b.size()) {
+    uint8_t byte = b[pos++];
+    if (shift >= 64 && (byte & 0x7F) != 0) return false;
+    value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+    if ((byte & 0x80) == 0) return true;
+    shift += 7;
+    if (shift >= 70) return false;
+  }
+  return false;
+}
+bool read_sleb(const std::vector<uint8_t>& b, size_t& pos, int64_t& value) {
+  value = 0;
+  unsigned shift = 0;
+  uint8_t byte = 0;
+  while (pos < b.size()) {
+    byte = b[pos++];
+    value |= static_cast<int64_t>(byte & 0x7F) << shift;
+    shift += 7;
+    if ((byte & 0x80) == 0) {
+      if (shift < 64 && (byte & 0x40) != 0) {
+        value |= static_cast<int64_t>(~static_cast<uint64_t>(0) << shift);
+      }
+      return true;
+    }
+    if (shift >= 70) return false;
+  }
+  return false;
+}
+
+// MUTF-8 解码为 UTF-16 码元序列。裸 NUL、超长编码、孤代理均判非法。
+bool mutf8_to_utf16(const uint8_t* data, size_t len,
+                    std::vector<uint16_t>& out) {
+  out.clear();
+  size_t i = 0;
+  while (i < len) {
+    uint8_t b0 = data[i];
+    if (b0 == 0) return false;  // MUTF-8 内不得出现裸 NUL
+    if (b0 < 0x80) {
+      out.push_back(b0);
+      ++i;
+    } else if ((b0 & 0xE0) == 0xC0) {
+      if (i + 1 >= len) return false;
+      uint8_t b1 = data[i + 1];
+      if ((b1 & 0xC0) != 0x80) return false;
+      uint32_t cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+      // C0 80 是 U+0000 在 MUTF-8 中的唯一合法编码；其余 < 0x80 的
+      // 两字节编码均为超长编码，非法。
+      if (cp != 0 && cp < 0x80) return false;
+      out.push_back(static_cast<uint16_t>(cp));
+      i += 2;
+    } else if ((b0 & 0xF0) == 0xE0) {
+      if (i + 2 >= len) return false;
+      uint8_t b1 = data[i + 1], b2 = data[i + 2];
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+      uint32_t cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+      if (cp < 0x800) return false;  // 超长编码
+      out.push_back(static_cast<uint16_t>(cp));
+      i += 3;
+    } else {
+      return false;
+    }
+  }
+  // 代理对须成对出现。
+  for (size_t j = 0; j < out.size(); ++j) {
+    uint16_t u = out[j];
+    if (u >= 0xD800 && u <= 0xDBFF) {
+      if (j + 1 >= out.size() || out[j + 1] < 0xDC00 || out[j + 1] > 0xDFFF) {
+        return false;
+      }
+      ++j;
+    } else if (u >= 0xDC00 && u <= 0xDFFF) {
+      return false;  // 孤低代理
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
+  const std::vector<uint8_t>& b = bytes;
+  auto fail = [&](int item, const std::string& detail) {
+    diags.error("TD-D-115",
+                "DEX 独立校验失败（校验项 " + std::to_string(item) + "：" +
+                    detail + ")",
+                SourceRange{});
+    return false;
+  };
+
+  // -- header --
+  if (b.size() < 112) return fail(1, "文件小于 112 字节");
+  if (std::memcmp(b.data(), "dex\n038\0", 8) != 0) {
+    return fail(2, "magic 不是 dex\\n038\\0");
+  }
+  if (rd32(b, 8) != adler32(b.data() + 12, b.size() - 12)) {
+    return fail(3, "checksum（Adler-32）与内容不一致");
+  }
+  {
+    std::array<uint8_t, 20> sig = sha1(b.data() + 32, b.size() - 32);
+    if (std::memcmp(b.data() + 12, sig.data(), 20) != 0) {
+      return fail(4, "signature（SHA-1）与内容不一致");
+    }
+  }
+  if (rd32(b, 32) != b.size()) return fail(5, "file_size 与实际大小不一致");
+  if (rd32(b, 36) != 112) return fail(6, "header_size 不是 112");
+  if (rd32(b, 40) != 0x12345678) return fail(7, "endian_tag 错误");
+  if (rd32(b, 44) != 0 || rd32(b, 48) != 0) {
+    return fail(8, "link_size/link_off 非零");
+  }
+  uint32_t map_off = rd32(b, 52);
+  if (map_off == 0 || map_off + 4 > b.size()) return fail(9, "map_off 非法");
+  if (map_off % 4 != 0) return fail(98, "map_off 未 4 字节对齐");
+  uint32_t data_off = rd32(b, 108);
+  uint32_t data_size = rd32(b, 104);
+  if (data_off == 0 || data_off + data_size != b.size()) {
+    return fail(10, "data_off/data_size 与文件尾不一致");
+  }
+  uint32_t string_ids_size = rd32(b, 56);
+  uint32_t string_ids_off = rd32(b, 60);
+  uint32_t type_ids_size = rd32(b, 64);
+  uint32_t type_ids_off = rd32(b, 68);
+  uint32_t proto_ids_size = rd32(b, 72);
+  uint32_t proto_ids_off = rd32(b, 76);
+  uint32_t field_ids_size = rd32(b, 80);
+  uint32_t field_ids_off = rd32(b, 84);
+  uint32_t method_ids_size = rd32(b, 88);
+  uint32_t method_ids_off = rd32(b, 92);
+  uint32_t class_defs_size = rd32(b, 96);
+  uint32_t class_defs_off = rd32(b, 100);
+  auto table_sane = [&](uint32_t size, uint32_t off, uint32_t item_size) {
+    if (size == 0) return off == 0;
+    if (off == 0 || off < 112) return false;
+    uint64_t end = static_cast<uint64_t>(off) + size * item_size;
+    return end <= b.size();
+  };
+  if (!table_sane(string_ids_size, string_ids_off, 4)) {
+    return fail(11, "string_ids 表越界");
+  }
+  if (!table_sane(type_ids_size, type_ids_off, 4)) {
+    return fail(12, "type_ids 表越界");
+  }
+  if (!table_sane(proto_ids_size, proto_ids_off, 12)) {
+    return fail(13, "proto_ids 表越界");
+  }
+  if (!table_sane(field_ids_size, field_ids_off, 8)) {
+    return fail(14, "field_ids 表越界");
+  }
+  if (!table_sane(method_ids_size, method_ids_off, 8)) {
+    return fail(15, "method_ids 表越界");
+  }
+  if (!table_sane(class_defs_size, class_defs_off, 32)) {
+    return fail(16, "class_defs 表越界");
+  }
+  // D-INT-32→D-INT-34：ART 要求 4 字节对齐的段以 AOSP 约束 G14 为准，
+  // 只有 string/type/proto/field/method/class_def 六张 id 表、type_list、
+  // code_item、annotations_directory_item 九类；string_data、class_data、
+  // debug_info 不在内——W0 最小 DEX 的 class_data 在 290（%4=2）、
+  // string_data 单项在 203/283（%4=3），真机照样 PASS。校验器不得比
+  // ART 更严，否则会把 ART 接受的合法 DEX 判死刑（D-INT-34 回归）。
+  // 此处先断言 header 里的各 id 表偏移（空表偏移为 0 时跳过）。
+  auto table_aligned = [&](uint32_t size, uint32_t off) {
+    return size == 0 || off % 4 == 0;
+  };
+  if (!table_aligned(string_ids_size, string_ids_off)) {
+    return fail(99, "string_ids 偏移未 4 字节对齐");
+  }
+  if (!table_aligned(type_ids_size, type_ids_off)) {
+    return fail(100, "type_ids 偏移未 4 字节对齐");
+  }
+  if (!table_aligned(proto_ids_size, proto_ids_off)) {
+    return fail(101, "proto_ids 偏移未 4 字节对齐");
+  }
+  if (!table_aligned(field_ids_size, field_ids_off)) {
+    return fail(102, "field_ids 偏移未 4 字节对齐");
+  }
+  if (!table_aligned(method_ids_size, method_ids_off)) {
+    return fail(103, "method_ids 偏移未 4 字节对齐");
+  }
+  if (!table_aligned(class_defs_size, class_defs_off)) {
+    return fail(104, "class_defs 偏移未 4 字节对齐");
+  }
+  if (string_ids_size > 65535 || type_ids_size > 65535 ||
+      proto_ids_size > 65535 || field_ids_size > 65535 ||
+      method_ids_size > 65535) {
+    return fail(17, "id 表大小超 65535");
+  }
+
+  // -- 字符串：解码 + 排序 + 去重 --
+  std::vector<std::string> strings(string_ids_size);
+  std::vector<std::vector<uint16_t>> string_keys(string_ids_size);
+  // D-INT-35：上一项 string_data 的末尾（NUL 之后），供连续性断言用。
+  uint32_t prev_string_data_end = 0;
+  for (uint32_t i = 0; i < string_ids_size; ++i) {
+    uint32_t sdo = rd32(b, string_ids_off + i * 4);
+    if (sdo == 0 || sdo >= b.size()) return fail(18, "string_data_off 非法");
+    size_t pos = sdo;
+    uint64_t utf16_size = 0;
+    if (!read_uleb(b, pos, utf16_size)) return fail(19, "utf16_size 解码失败");
+    size_t start = pos;
+    while (pos < b.size() && b[pos] != 0) ++pos;
+    if (pos >= b.size()) return fail(20, "string_data 缺少终止 NUL");
+    std::vector<uint16_t> key;
+    if (!mutf8_to_utf16(b.data() + start, pos - start, key)) {
+      return fail(21, "MUTF-8 解码失败");
+    }
+    if (key.size() != utf16_size) return fail(22, "utf16_size 与内容不一致");
+    // 重建 UTF-8 字符串（仅用于后续描述符比对）。
+    std::string s;
+    for (size_t j = 0; j < key.size(); ++j) {
+      uint32_t cp = key[j];
+      if (cp >= 0xD800 && cp <= 0xDBFF && j + 1 < key.size()) {
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (key[j + 1] - 0xDC00);
+        ++j;
+      }
+      if (cp < 0x80) {
+        s.push_back(static_cast<char>(cp));
+      } else if (cp < 0x800) {
+        s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      } else if (cp < 0x10000) {
+        s.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      } else {
+        s.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      }
+    }
+    strings[i] = s;
+    string_keys[i] = key;
+    // D-INT-35：string_data 各项必须紧密排列——ART 按顺序逐项走
+    // string_data 段，项间填充 0x00 会被当成长度 0 的字符串头而报
+    // "String longer than indicated size 0"。下一项偏移必须恰为
+    // 上一项末尾（NUL 之后）；顺序与 string_ids 一致（本循环即按
+    // string_ids 顺序走）。
+    if (i > 0 && sdo != prev_string_data_end) {
+      return fail(105, "string_data 项不连续（D-INT-35）");
+    }
+    prev_string_data_end = static_cast<uint32_t>(pos + 1);
+    if (i > 0) {
+      if (string_keys[i - 1] == key) return fail(23, "string_ids 有重复");
+      if (string_keys[i - 1] > key) return fail(24, "string_ids 未按 UTF-16 排序");
+    }
+  }
+  auto type_desc = [&](uint32_t idx) -> std::string {
+    if (idx >= type_ids_size) return "";
+    uint32_t sidx = rd32(b, type_ids_off + idx * 4);
+    if (sidx >= string_ids_size) return "";
+    return strings[sidx];
+  };
+  // -- type_ids：按 string_id 索引排序、无重复 --
+  for (uint32_t i = 0; i < type_ids_size; ++i) {
+    uint32_t sidx = rd32(b, type_ids_off + i * 4);
+    if (sidx >= string_ids_size) return fail(25, "type_ids 描述符索引越界");
+    if (i > 0) {
+      uint32_t prev = rd32(b, type_ids_off + (i - 1) * 4);
+      if (prev == sidx) return fail(26, "type_ids 有重复");
+      if (prev > sidx) return fail(27, "type_ids 未按 string_id 排序");
+    }
+  }
+  // -- type_list 读取 --
+  auto read_type_list = [&](uint32_t off, std::vector<uint16_t>& out) {
+    out.clear();
+    if (off == 0) return true;
+    if (off + 4 > b.size()) return false;
+    uint32_t n = rd32(b, off);
+    if (n > 65535 || off + 4 + n * 2 > b.size()) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+      uint16_t t = rd16(b, off + 4 + i * 2);
+      if (t >= type_ids_size) return false;
+      out.push_back(t);
+    }
+    return true;
+  };
+  // -- proto_ids：shorty 与返回/参数一致 --
+  std::vector<std::string> proto_ret(proto_ids_size);
+  std::vector<std::vector<uint16_t>> proto_params(proto_ids_size);
+  for (uint32_t i = 0; i < proto_ids_size; ++i) {
+    size_t base = proto_ids_off + i * 12;
+    uint32_t shorty_idx = rd32(b, base);
+    uint32_t ret_idx = rd32(b, base + 4);
+    uint32_t params_off = rd32(b, base + 8);
+    if (shorty_idx >= string_ids_size) return fail(28, "proto shorty 索引越界");
+    if (ret_idx >= type_ids_size) return fail(29, "proto 返回类型索引越界");
+    std::string shorty = strings[shorty_idx];
+    std::string ret = type_desc(ret_idx);
+    if (ret.empty()) return fail(30, "proto 返回类型描述符为空");
+    std::vector<uint16_t> params;
+    if (params_off != 0 && params_off % 4 != 0) {
+      return fail(106, "proto 参数 type_list 偏移未 4 字节对齐");
+    }
+    if (!read_type_list(params_off, params)) {
+      return fail(31, "proto 参数 type_list 非法");
+    }
+    if (params_off == 0 && !params.empty()) return fail(32, "proto 参数表矛盾");
+    auto shorty_of = [](const std::string& t) {
+      char c0 = t.empty() ? '?' : t[0];
+      return (c0 == 'L' || c0 == '[') ? 'L' : c0;
+    };
+    std::string want_shorty;
+    want_shorty.push_back(shorty_of(ret));
+    for (uint16_t p : params) want_shorty.push_back(shorty_of(type_desc(p)));
+    if (shorty != want_shorty) return fail(33, "proto shorty 与类型不一致");
+    proto_ret[i] = ret;
+    proto_params[i] = params;
+    if (i > 0) {
+      uint32_t prev_ret = rd32(b, base - 12 + 4);
+      if (prev_ret > ret_idx) return fail(34, "proto_ids 未按返回类型排序");
+      if (prev_ret == ret_idx) {
+        // 参数表字典序：逐项比较 type_idx。
+        uint32_t prev_params_off = rd32(b, base - 12 + 8);
+        std::vector<uint16_t> prev_params;
+        if (!read_type_list(prev_params_off, prev_params)) {
+          return fail(35, "proto 参数表读取失败");
+        }
+        size_t n = std::min(prev_params.size(), params.size());
+        bool all_equal = true;
+        for (size_t j = 0; j < n; ++j) {
+          if (prev_params[j] != params[j]) {
+            all_equal = false;
+            if (prev_params[j] > params[j]) {
+              return fail(36, "proto_ids 未按参数表字典序排序");
+            }
+            break;
+          }
+        }
+        if (all_equal && prev_params.size() > params.size()) {
+          return fail(37, "proto_ids 参数表排序错误");
+        }
+      }
+    }
+  }
+  // -- field_ids / method_ids：排序与范围 --
+  for (uint32_t i = 0; i < field_ids_size; ++i) {
+    size_t base = field_ids_off + i * 8;
+    uint16_t cls = rd16(b, base);
+    uint16_t type = rd16(b, base + 2);
+    uint32_t name = rd32(b, base + 4);
+    if (cls >= type_ids_size || type >= type_ids_size || name >= string_ids_size) {
+      return fail(38, "field_ids 索引越界");
+    }
+    if (i > 0) {
+      uint16_t pcls = rd16(b, base - 8);
+      uint16_t ptype = rd16(b, base - 8 + 2);
+      uint32_t pname = rd32(b, base - 8 + 4);
+      if (pcls > cls || (pcls == cls && pname > name) ||
+          (pcls == cls && pname == name && ptype > type)) {
+        return fail(39, "field_ids 未排序");
+      }
+      if (pcls == cls && pname == name && ptype == type) {
+        return fail(40, "field_ids 有重复");
+      }
+    }
+  }
+  std::vector<std::string> method_class(method_ids_size);
+  std::vector<std::string> method_name(method_ids_size);
+  std::vector<uint32_t> method_proto(method_ids_size);
+  for (uint32_t i = 0; i < method_ids_size; ++i) {
+    size_t base = method_ids_off + i * 8;
+    uint16_t cls = rd16(b, base);
+    uint16_t proto = rd16(b, base + 2);
+    uint32_t name = rd32(b, base + 4);
+    if (cls >= type_ids_size || proto >= proto_ids_size ||
+        name >= string_ids_size) {
+      return fail(41, "method_ids 索引越界");
+    }
+    method_class[i] = type_desc(cls);
+    method_name[i] = strings[name];
+    method_proto[i] = proto;
+    if (i > 0) {
+      uint16_t pcls = rd16(b, base - 8);
+      uint16_t pproto = rd16(b, base - 8 + 2);
+      uint32_t pname = rd32(b, base - 8 + 4);
+      if (pcls > cls || (pcls == cls && pname > name) ||
+          (pcls == cls && pname == name && pproto > proto)) {
+        return fail(42, "method_ids 未排序");
+      }
+      if (pcls == cls && pname == name && pproto == proto) {
+        return fail(43, "method_ids 有重复");
+      }
+    }
+  }
+  // -- class_defs 与 class_data --
+  std::set<uint32_t> seen_class_idx;
+  struct ClassInfo {
+    uint32_t class_idx = 0;
+    uint32_t class_data_off = 0;
+  };
+  std::vector<ClassInfo> classes;
+  std::vector<uint32_t> annotations_offs;  // D-INT-36：供 map 交叉核对。
+  for (uint32_t i = 0; i < class_defs_size; ++i) {
+    size_t base = class_defs_off + i * 32;
+    uint32_t class_idx = rd32(b, base);
+    uint32_t super_idx = rd32(b, base + 8);
+    uint32_t interfaces_off = rd32(b, base + 12);
+    uint32_t source_idx = rd32(b, base + 16);
+    uint32_t annotations_off = rd32(b, base + 20);
+    uint32_t class_data_off = rd32(b, base + 24);
+    if (class_idx >= type_ids_size) return fail(44, "class_idx 越界");
+    if (!seen_class_idx.insert(class_idx).second) {
+      return fail(45, "class_defs 有同名重复类");
+    }
+    if (super_idx != 0xFFFFFFFF && super_idx >= type_ids_size) {
+      return fail(46, "superclass_idx 越界");
+    }
+    if (source_idx != 0xFFFFFFFF && source_idx >= string_ids_size) {
+      return fail(47, "source_file_idx 越界");
+    }
+    std::vector<uint16_t> ifaces;
+    if (interfaces_off != 0 && interfaces_off % 4 != 0) {
+      return fail(107, "接口 type_list 偏移未 4 字节对齐");
+    }
+    if (!read_type_list(interfaces_off, ifaces)) {
+      return fail(48, "接口 type_list 非法");
+    }
+    if (class_data_off == 0 || class_data_off >= b.size()) {
+      return fail(49, "class_data_off 非法");
+    }
+    classes.push_back({class_idx, class_data_off});
+    annotations_offs.push_back(annotations_off);
+    if (i > 0 && classes[i - 1].class_idx > class_idx) {
+      return fail(50, "class_defs 未按 class_idx 排序");
+    }
+  }
+  // code_item 与 debug_info 的收集（供后核对）。
+  struct CodeInfo {
+    uint32_t off = 0;
+    uint16_t registers = 0;
+    uint16_t ins = 0;
+    uint16_t outs = 0;
+    uint32_t debug_off = 0;
+    uint32_t insns_size = 0;
+    std::string caller_class;
+    std::string caller_name;
+    uint32_t caller_proto = 0;
+    std::string caller_ret;
+  };
+  std::vector<CodeInfo> codes;
+  std::vector<uint32_t> debug_offs;
+  for (const ClassInfo& ci : classes) {
+    size_t pos = ci.class_data_off;
+    uint64_t static_fields = 0, instance_fields = 0, direct = 0, virt = 0;
+    if (!read_uleb(b, pos, static_fields) ||
+        !read_uleb(b, pos, instance_fields) ||
+        !read_uleb(b, pos, direct) || !read_uleb(b, pos, virt)) {
+      return fail(51, "class_data 头解码失败");
+    }
+    auto read_fields = [&](uint64_t count) {
+      uint64_t prev = 0;
+      for (uint64_t j = 0; j < count; ++j) {
+        uint64_t diff = 0, access = 0;
+        if (!read_uleb(b, pos, diff) || !read_uleb(b, pos, access)) {
+          return false;
+        }
+        if (j > 0 && diff == 0) return false;  // 列表须严格升序
+        prev += diff;
+        if (prev >= field_ids_size) return false;
+        (void)access;
+      }
+      return true;
+    };
+    if (!read_fields(static_fields) || !read_fields(instance_fields)) {
+      return fail(52, "class_data 字段列表非法");
+    }
+    auto read_methods = [&](uint64_t count, bool is_direct) {
+      uint64_t prev = 0;
+      for (uint64_t j = 0; j < count; ++j) {
+        uint64_t diff = 0, access = 0, code_off = 0;
+        if (!read_uleb(b, pos, diff) || !read_uleb(b, pos, access) ||
+            !read_uleb(b, pos, code_off)) {
+          return false;
+        }
+        if (j > 0 && diff == 0) return false;  // 列表须严格升序
+        prev += diff;
+        if (prev >= method_ids_size) return false;
+        bool is_native = (access & 0x100) != 0;
+        if (is_native && code_off != 0) return false;  // native 方法无 code
+        if (!is_native && code_off == 0) return false;  // 非 native 须有 code
+        if (code_off != 0) {
+          if (code_off % 4 != 0 || code_off >= b.size()) return false;
+          codes.push_back(CodeInfo{});
+          CodeInfo& info = codes.back();
+          info.off = static_cast<uint32_t>(code_off);
+          info.caller_class = method_class[prev];
+          info.caller_name = method_name[prev];
+          info.caller_proto = method_proto[prev];
+          info.caller_ret = proto_ret[method_proto[prev]];
+        }
+        (void)is_direct;
+      }
+      return true;
+    };
+    if (!read_methods(direct, true)) {
+      return fail(53, "class_data direct 方法列表非法");
+    }
+    if (!read_methods(virt, false)) {
+      return fail(54, "class_data virtual 方法列表非法");
+    }
+  }
+  // 被调方法原型要求的参数寄存器数（Dalvik 规范）：J/D 各占 2 个，
+  // 其余 1 个；非静态方法另加 1 个 this。35c 要求个数 <= 5。
+  auto invoke_arg_regs = [&](uint32_t proto_idx, bool is_static) -> int {
+    if (proto_idx >= proto_params.size()) return -1;
+    int n = is_static ? 0 : 1;
+    for (uint16_t p : proto_params[proto_idx]) {
+      std::string d = type_desc(p);
+      char c0 = d.empty() ? '?' : d[0];
+      n += (c0 == 'J' || c0 == 'D') ? 2 : 1;
+    }
+    return n;
+  };
+  // -- code_item：结构与指令 --
+  for (const CodeInfo& info : codes) {
+    size_t base = info.off;
+    if (base + 16 > b.size()) return fail(55, "code_item 头截断");
+    uint16_t registers = rd16(b, base);
+    uint16_t ins = rd16(b, base + 2);
+    uint16_t outs = rd16(b, base + 4);
+    uint16_t tries = rd16(b, base + 6);
+    uint32_t debug_off = rd32(b, base + 8);
+    uint32_t insns_size = rd32(b, base + 12);
+    if (tries != 0) return fail(56, "tries_size 非零（第 2 段无异常处理）");
+    if (ins > registers) return fail(57, "ins_size 超出 registers_size");
+    if (debug_off != 0) {
+      if (debug_off >= b.size()) return fail(58, "debug_info_off 越界");
+      debug_offs.push_back(debug_off);
+    }
+    if (base + 16 + insns_size * 2 > b.size()) {
+      return fail(59, "code_item 指令区截断");
+    }
+    (void)outs;
+    // 逐指令走：长度、move-result 紧跟 invoke、末尾 return 与 proto 一致。
+    size_t pc = 0;
+    bool prev_invoke = false;
+    bool saw_return = false;
+    while (pc < insns_size) {
+      uint16_t unit = rd16(b, base + 16 + pc * 2);
+      uint8_t op = static_cast<uint8_t>(unit & 0xFF);
+      int units = verify_opcode_units(op);
+      if (units < 0) return fail(60, "code 含未知 opcode");
+      if (pc + static_cast<size_t>(units) > insns_size) {
+        return fail(61, "指令超出 insns_size");
+      }
+      if (op == 0x0c && !prev_invoke) {
+        return fail(62, "move-result* 未紧跟 invoke-kind");
+      }
+      if (op >= 0x0e && op <= 0x11) {
+        if (pc + static_cast<size_t>(units) != insns_size) {
+          return fail(63, "return 之后仍有指令（非唯一出口）");
+        }
+        char ret_first = info.caller_ret.empty() ? '?' : info.caller_ret[0];
+        if (op != expected_return_for(ret_first)) {
+          return fail(64, "return opcode 与 proto 返回类型不一致");
+        }
+        saw_return = true;
+      }
+      if (op >= 0x6e && op <= 0x72) {  // 35c：invoke-virtual/super/
+        // direct/static/interface。unit0 = opcode | G<<8 | A<<12，
+        // A = 参数个数（bits 12–15），G = 第 5 个参数寄存器（bits
+        // 8–11）；unit2 = C | D<<4 | E<<8 | F<<12（D-INT-38：发射器
+        // 曾把 A 与 G 写反，A 永远是 0，真机报 invalid arg count）。
+        uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
+        if (ref >= method_ids_size) return fail(65, "invoke 方法引用越界");
+        int want = invoke_arg_regs(method_proto[ref], op == 0x71);
+        if (want < 0) return fail(65, "invoke 方法引用越界");
+        int arg_count = (unit >> 12) & 0xF;
+        if (arg_count != want || arg_count > 5) {
+          return fail(118, std::string("invalid arg count (") +
+                               std::to_string(arg_count) + ") in " +
+                               invoke_kind_name(op) + " (D-INT-38)");
+        }
+        uint16_t unit2 = rd16(b, base + 16 + (pc + 2) * 2);
+        uint16_t regs35[5] = {
+            static_cast<uint16_t>(unit2 & 0xF),
+            static_cast<uint16_t>((unit2 >> 4) & 0xF),
+            static_cast<uint16_t>((unit2 >> 8) & 0xF),
+            static_cast<uint16_t>((unit2 >> 12) & 0xF),
+            static_cast<uint16_t>((unit >> 8) & 0xF)};
+        for (int i = 0; i < arg_count; ++i) {
+          if (regs35[i] >= registers) {
+            return fail(119, "invoke 参数寄存器超出 registers_size (D-INT-38)");
+          }
+        }
+        if (op == 0x6f) {  // invoke-super：目标须与调用方同名同 proto
+          if (method_name[ref] != info.caller_name ||
+              method_proto[ref] != info.caller_proto) {
+            return fail(66, "invoke-super 目标与调用方签名不符");
+          }
+        }
+        if (op == 0x71) {  // invoke-static 转发须落在同一类
+          if (method_class[ref] != info.caller_class) {
+            return fail(67, "invoke-static 转发目标不在同一类");
+          }
+        }
+      }
+      if (op >= 0x74 && op <= 0x78) {  // 3rc：invoke-*/range。unit0 =
+        // opcode | AA<<8，AA = 参数个数（bits 8–15）；unit1 = 方法引用
+        // 索引；unit2 = 首寄存器 vBBBB（连续存放）。
+        uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
+        if (ref >= method_ids_size) return fail(65, "invoke 方法引用越界");
+        int want = invoke_arg_regs(method_proto[ref], op == 0x77);
+        if (want < 0) return fail(65, "invoke 方法引用越界");
+        int arg_count = (unit >> 8) & 0xFF;
+        if (arg_count != want) {
+          return fail(120, std::string("invalid arg count (") +
+                               std::to_string(arg_count) + ") in " +
+                               invoke_kind_name(op) + " (D-INT-38)");
+        }
+        uint16_t first_reg = rd16(b, base + 16 + (pc + 2) * 2);
+        if (arg_count > 0 &&
+            static_cast<uint32_t>(first_reg) +
+                    static_cast<uint32_t>(arg_count) >
+                registers) {
+          return fail(121, "invoke/range 首寄存器超出 registers_size (D-INT-38)");
+        }
+        if (op == 0x75) {  // invoke-super/range：目标须与调用方同名同 proto
+          if (method_name[ref] != info.caller_name ||
+              method_proto[ref] != info.caller_proto) {
+            return fail(66, "invoke-super 目标与调用方签名不符");
+          }
+        }
+        if (op == 0x77) {  // invoke-static/range 转发须落在同一类
+          if (method_class[ref] != info.caller_class) {
+            return fail(67, "invoke-static 转发目标不在同一类");
+          }
+        }
+      }
+      if (op == 0x53) {  // iget-wide
+        uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
+        if (ref >= field_ids_size) return fail(68, "iget 字段引用越界");
+      }
+      if (op == 0x1a) {  // const-string
+        uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
+        if (ref >= string_ids_size) return fail(69, "const-string 引用越界");
+      }
+      prev_invoke = (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78);
+      pc += static_cast<size_t>(units);
+    }
+    if (!saw_return) return fail(70, "方法无 return 出口");
+    if (insns_size == 0) return fail(71, "code_item 为空");
+  }
+  // -- debug_info：状态机完整解码 --
+  for (uint32_t doff : debug_offs) {
+    size_t pos = doff;
+    uint64_t line_start = 0, params_size = 0;
+    if (!read_uleb(b, pos, line_start) || !read_uleb(b, pos, params_size)) {
+      return fail(72, "debug_info 头解码失败");
+    }
+    if (line_start == 0) return fail(73, "debug_info line_start 为 0");
+    for (uint64_t i = 0; i < params_size; ++i) {
+      uint64_t name_idx = 0;
+      if (!read_uleb(b, pos, name_idx)) return fail(74, "debug_info 参数名解码失败");
+      if (name_idx != 0 && name_idx - 1 >= string_ids_size) {
+        return fail(75, "debug_info 参数名索引越界");
+      }
+    }
+    int64_t line = static_cast<int64_t>(line_start);
+    uint32_t address = 0;
+    bool ended = false;
+    while (pos < b.size()) {
+      uint8_t op = b[pos++];
+      if (op == 0x00) {
+        ended = true;
+        break;
+      } else if (op == 0x01) {  // DBG_ADVANCE_PC
+        uint64_t v = 0;
+        if (!read_uleb(b, pos, v)) return fail(76, "DBG_ADVANCE_PC 截断");
+        address += static_cast<uint32_t>(v);
+      } else if (op == 0x02) {  // DBG_ADVANCE_LINE
+        int64_t v = 0;
+        if (!read_sleb(b, pos, v)) return fail(77, "DBG_ADVANCE_LINE 截断");
+        line += v;
+        if (line < 0) return fail(78, "debug_info 行号为负");
+      } else if (op == 0x03) {  // DBG_START_LOCAL
+        uint64_t reg = 0, name = 0, type = 0;
+        if (!read_uleb(b, pos, reg) || !read_uleb(b, pos, name) ||
+            !read_uleb(b, pos, type)) {
+          return fail(79, "DBG_START_LOCAL 截断");
+        }
+      } else if (op == 0x04) {  // DBG_START_LOCAL_EXTENDED
+        uint64_t reg = 0, name = 0, type = 0, sig = 0;
+        if (!read_uleb(b, pos, reg) || !read_uleb(b, pos, name) ||
+            !read_uleb(b, pos, type) || !read_uleb(b, pos, sig)) {
+          return fail(80, "DBG_START_LOCAL_EXTENDED 截断");
+        }
+      } else if (op == 0x05) {  // DBG_END_LOCAL
+        uint64_t reg = 0;
+        if (!read_uleb(b, pos, reg)) return fail(81, "DBG_END_LOCAL 截断");
+      } else if (op == 0x06 || op == 0x07) {
+        // DBG_SET_PROLOGUE_END / DBG_SET_EPILOGUE_BEGIN：无操作数。
+      } else if (op == 0x08) {  // DBG_SET_FILE
+        uint64_t name = 0;
+        if (!read_uleb(b, pos, name)) return fail(82, "DBG_SET_FILE 截断");
+      } else if (op == 0x09) {
+        return fail(83, "debug_info 含非法操作码 0x09");
+      } else {  // 特殊操作码 0x0a..0xff
+        int v = op - 0x0a;
+        address += static_cast<uint32_t>(v / 15);
+        line += (v % 15) - 4;
+        if (line < 0) return fail(84, "debug_info 行号为负");
+      }
+    }
+    if (!ended) return fail(85, "debug_info 缺少 DBG_END_SEQUENCE");
+  }
+  // -- map_list：按偏移排序、类型唯一、含自身条目、首项为 header --
+  // D-INT-36 交叉核对用：map 里登记的 debug_info / 注解目录条目
+  // （声明在块外，供块后的交叉核对用）。
+  // D-INT-37：map 条目表亦供块后的段连续性核对（115/116/117）用。
+  struct MapEntry {
+    uint16_t type = 0;
+    uint32_t size = 0;
+    uint32_t off = 0;
+  };
+  std::vector<MapEntry> map_entries;
+  bool has_debug_info_entry = false;
+  uint32_t debug_info_entry_off = 0;
+  bool has_ann_dir_entry = false;
+  uint32_t ann_dir_entry_off = 0;
+  {
+    if (map_off + 4 > b.size()) return fail(86, "map_list 截断");
+    uint32_t count = rd32(b, map_off);
+    if (count == 0 || count > 64) return fail(87, "map_list 条目数非法");
+    if (map_off + 4 + count * 12 > b.size()) {
+      return fail(88, "map_list 超出文件");
+    }
+    std::set<uint16_t> seen_types;
+    bool has_map_list = false;
+    bool has_header = false;
+    uint32_t prev_off = 0;
+    uint32_t prev_end = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      size_t e = map_off + 4 + i * 12;
+      uint16_t type = rd16(b, e);
+      uint32_t size = rd32(b, e + 4);
+      uint32_t off = rd32(b, e + 8);
+      if (!seen_types.insert(type).second) {
+        return fail(89, "map_list 类型重复");
+      }
+      map_entries.push_back({type, size, off});
+      if (off < prev_off) return fail(90, "map_list 未按偏移排序");
+      // G14 九类才须 4 字节对齐：string/type/proto/field/method/
+      // class_def（0x0001–0x0006）、type_list（0x1001）、code（0x2001）、
+      // annotations_directory（0x2006）。string_data（0x2002）、
+      // class_data（0x2000）、debug_info（0x2003）不在内（W0 实测）。
+      // 注意：0x2007 不存在；0x2006 是注解目录不是 debug_info——
+      // 发射器与校验器曾各持一份错表（D-INT-36），此处已按规范订正。
+      bool needs_align =
+          (type >= 0x0001 && type <= 0x0006) || type == 0x1001 ||
+          type == 0x2001 || type == 0x2006;
+      if (needs_align && off % 4 != 0) {
+        return fail(110, "map_list 条目偏移未 4 字节对齐");
+      }
+      if (off >= b.size()) return fail(91, "map_list 条目偏移越界");
+      if (type == 0x1000) {
+        has_map_list = true;
+        if (off != map_off || size != 1) return fail(92, "MAP_LIST 条目自指错误");
+      }
+      if (type == 0x0000) {
+        has_header = true;
+        if (off != 0 || size != 1) return fail(93, "HEADER 条目错误");
+      }
+      if (type == 0x2003) {
+        has_debug_info_entry = true;
+        debug_info_entry_off = off;
+      }
+      if (type == 0x2006) {
+        has_ann_dir_entry = true;
+        ann_dir_entry_off = off;
+      }
+      // 定长节跨度：与下一节起点比较，不重叠即可（允许对齐填充）。
+      // TYPE_LIST 是变长节（4 + 2n 字节），不按定长算。
+      static const std::map<uint16_t, uint32_t> kFixed = {
+          {0x0000, 112}, {0x0001, 4}, {0x0002, 4}, {0x0003, 12},
+          {0x0004, 8},   {0x0005, 8}, {0x0006, 32}, {0x0007, 4},
+          {0x0008, 8},   {0x1000, 12},
+      };
+      auto it = kFixed.find(type);
+      uint32_t span = 0;
+      if (it != kFixed.end()) {
+        span = size * it->second;
+        if (off + span > b.size()) return fail(94, "map_list 定长节超出文件");
+      }
+      if (off < prev_end) return fail(95, "map_list 条目重叠");
+      if (span > 0) prev_end = off + span;
+      prev_off = off;
+    }
+    if (!has_map_list) return fail(96, "map_list 缺少自身条目");
+    if (!has_header) return fail(97, "map_list 缺少 HEADER 条目");
+  }
+  // -- D-INT-36：map 条目与引用方的交叉一致性（ART 就是这么查的） --
+  // debug_info 条目（0x2003）必须被某个 code_item.debug_info_off 引用；
+  // 注解目录条目（0x2006）必须被某个 class_def.annotations_off 引用；
+  // 反之 class_def 写了 annotations_off，map 里必须有 0x2006 条目。
+  // 0x2003 与 0x2006 绝不能互换：上一轮发射器把 debug_info 登记成
+  // 0x2006，ART 按注解目录解析 debug_info 字节，读出 field_idx
+  // 0x0e060001（field_ids 只有 2 个）而报 Bad index for field
+  // annotation，整包被拒。
+  {
+    std::set<uint32_t> debug_off_set(debug_offs.begin(), debug_offs.end());
+    if (has_debug_info_entry &&
+        debug_off_set.find(debug_info_entry_off) == debug_off_set.end()) {
+      return fail(111, "map 里的 debug_info 条目未被任何 "
+                       "code_item.debug_info_off 引用");
+    }
+    std::set<uint32_t> ann_off_set;
+    for (uint32_t a : annotations_offs) {
+      if (a != 0) ann_off_set.insert(a);
+    }
+    if (has_ann_dir_entry &&
+        ann_off_set.find(ann_dir_entry_off) == ann_off_set.end()) {
+      return fail(112, "map 里的 annotations_directory 条目未被任何 "
+                       "class_def.annotations_off 引用");
+    }
+    if (!ann_off_set.empty() && !has_ann_dir_entry) {
+      return fail(113, "class_def.annotations_off 非零但 map 里无 "
+                       "annotations_directory 条目");
+    }
+    // annotations_directory 项逐项解析：field_idx/method_idx 对照
+    // field_ids/method_ids 数量断言合法（ART 的同名检查）。
+    auto hex_u32 = [](uint32_t v) {
+      const char* digits = "0123456789abcdef";
+      std::string s;
+      if (v == 0) return std::string("0");
+      while (v > 0) {
+        s.push_back(digits[v & 0xF]);
+        v >>= 4;
+      }
+      std::reverse(s.begin(), s.end());
+      return s;
+    };
+    for (uint32_t dir_off : ann_off_set) {
+      size_t pos = dir_off;
+      auto need = [&](size_t n) { return pos + n <= b.size(); };
+      if (!need(16)) return fail(114, "annotations_directory 头截断");
+      uint32_t class_ann_off = rd32(b, pos);
+      uint32_t fields_size = rd32(b, pos + 4);
+      uint32_t methods_size = rd32(b, pos + 8);
+      uint32_t params_size = rd32(b, pos + 12);
+      (void)class_ann_off;
+      pos += 16;
+      for (uint32_t i = 0; i < fields_size; ++i) {
+        if (!need(8)) return fail(114, "annotations_directory 字段表截断");
+        uint32_t field_idx = rd32(b, pos);
+        if (field_idx >= field_ids_size) {
+          return fail(114, "Bad index for field annotation: " +
+                               hex_u32(field_idx) + " >= " +
+                               std::to_string(field_ids_size));
+        }
+        pos += 8;
+      }
+      for (uint32_t i = 0; i < methods_size; ++i) {
+        if (!need(8)) return fail(114, "annotations_directory 方法表截断");
+        uint32_t method_idx = rd32(b, pos);
+        if (method_idx >= method_ids_size) {
+          return fail(114, "Bad index for method annotation: " +
+                               hex_u32(method_idx) + " >= " +
+                               std::to_string(method_ids_size));
+        }
+        pos += 8;
+      }
+      for (uint32_t i = 0; i < params_size; ++i) {
+        if (!need(8)) return fail(114, "annotations_directory 参数表截断");
+        uint32_t method_idx = rd32(b, pos);
+        if (method_idx >= method_ids_size) {
+          return fail(114, "Bad index for parameter annotation: " +
+                               hex_u32(method_idx) + " >= " +
+                               std::to_string(method_ids_size));
+        }
+        pos += 8;
+      }
+    }
+  }
+  // -- D-INT-37：顺序走的段（debug_info / class_data / type_list） --
+  // ART 的 CheckMap 按顺序逐项解析这些段算段尾（与 105 的 string_data
+  // 同理）：项间填充会把解析带偏。D-INT-34 的逐项 align4 在 debug_info
+  // 项间塞 0x00 填充，ART 走偏后段尾 1375 超过 map_list 开头 1364 而报
+  // "Section overlap or out-of-order map: 55f, 554"（已用规范操作码表
+  // 逐字节复算验证，走偏终点与 ART 报错逐字节吻合）。断言用 ART 的原
+  // 谓词：逐项解析后 walked_end <= 下一段开头、且间隙全为零——d8 实
+  // 测 debug_info 段尾与下一段之间有 2 字节零填充，ART 照样放过，故
+  // 不做等式断言（D-INT-34 教训：校验器不得比 ART 更严）。
+  // type_list 例外：d8 实测逐项 4 字节对齐（ART 按偏移访问，不顺序
+  // 走），此处断言逐项对齐而非连续（与 106/107 同源）。
+  {
+    auto hex_u32 = [](uint32_t v) {
+      const char* digits = "0123456789abcdef";
+      std::string s;
+      if (v == 0) return std::string("0");
+      while (v > 0) {
+        s.push_back(digits[v & 0xF]);
+        v >>= 4;
+      }
+      std::reverse(s.begin(), s.end());
+      return s;
+    };
+    auto find_entry = [&](uint16_t want) -> const MapEntry* {
+      for (const auto& e : map_entries) {
+        if (e.type == want) return &e;
+      }
+      return nullptr;
+    };
+    auto next_off_after = [&](uint32_t off) -> uint32_t {
+      uint32_t next = static_cast<uint32_t>(b.size());
+      for (const auto& e : map_entries) {
+        if (e.off > off && e.off < next) next = e.off;
+      }
+      return next;
+    };
+    auto gap_all_zero = [&](size_t begin, size_t end) {
+      for (size_t i = begin; i < end; ++i) {
+        if (b[i] != 0) return false;
+      }
+      return true;
+    };
+    // 按 Dalvik 规范解析一个 debug_info 项（本函数独立拼写操作码表，
+    // 与 dex_debug.* 的发射表、既有逐项解码的表互不共用，D-INT-30；
+    // 注意规范值：0x06 DBG_RESTART_LOCAL 带 1 个 uleb 操作数，
+    // 0x07 SET_PROLOGUE_END、0x08 SET_EPILOGUE_BEGIN 无操作数，
+    // 0x09 SET_FILE 带 1 个 uleb 操作数，0x0a..0xff 为特殊操作码）。
+    auto parse_debug_info_item = [&](size_t pos, size_t& end) {
+      uint64_t line_start = 0, params_size = 0;
+      if (!read_uleb(b, pos, line_start) ||
+          !read_uleb(b, pos, params_size)) {
+        return false;
+      }
+      for (uint64_t i = 0; i < params_size; ++i) {
+        uint64_t t = 0;
+        if (!read_uleb(b, pos, t)) return false;
+      }
+      while (pos < b.size()) {
+        uint8_t op = b[pos++];
+        if (op == 0x00) {  // DBG_END_SEQUENCE
+          end = pos;
+          return true;
+        } else if (op == 0x01) {  // DBG_ADVANCE_PC
+          uint64_t v = 0;
+          if (!read_uleb(b, pos, v)) return false;
+        } else if (op == 0x02) {  // DBG_ADVANCE_LINE
+          int64_t v = 0;
+          if (!read_sleb(b, pos, v)) return false;
+        } else if (op == 0x03) {  // DBG_START_LOCAL
+          uint64_t a = 0, c = 0, d = 0;
+          if (!read_uleb(b, pos, a) || !read_uleb(b, pos, c) ||
+              !read_uleb(b, pos, d)) {
+            return false;
+          }
+        } else if (op == 0x04) {  // DBG_START_LOCAL_EXTENDED
+          uint64_t a = 0, c = 0, d = 0, e = 0;
+          if (!read_uleb(b, pos, a) || !read_uleb(b, pos, c) ||
+              !read_uleb(b, pos, d) || !read_uleb(b, pos, e)) {
+            return false;
+          }
+        } else if (op == 0x05 || op == 0x06) {  // END_LOCAL / RESTART_LOCAL
+          uint64_t a = 0;
+          if (!read_uleb(b, pos, a)) return false;
+        } else if (op == 0x07 || op == 0x08) {  // PROLOGUE_END / EPILOGUE_BEGIN
+          // 无操作数。
+        } else if (op == 0x09) {  // DBG_SET_FILE
+          uint64_t a = 0;
+          if (!read_uleb(b, pos, a)) return false;
+        } else {  // 特殊操作码 0x0a..0xff：无操作数。
+        }
+      }
+      return false;  // 走到文件尾仍无 DBG_END_SEQUENCE。
+    };
+    // 解析一个 class_data 项（4 个 uleb 计数 + 字段 + 方法）。
+    auto parse_class_data_item = [&](size_t pos, size_t& end) {
+      uint64_t static_fields = 0, instance_fields = 0, direct = 0, virt = 0;
+      if (!read_uleb(b, pos, static_fields) ||
+          !read_uleb(b, pos, instance_fields) ||
+          !read_uleb(b, pos, direct) || !read_uleb(b, pos, virt)) {
+        return false;
+      }
+      uint64_t fields = static_fields + instance_fields;
+      uint64_t methods = direct + virt;
+      if (fields > 65535 || methods > 65535) return false;
+      for (uint64_t i = 0; i < fields; ++i) {
+        uint64_t a = 0, c = 0;
+        if (!read_uleb(b, pos, a) || !read_uleb(b, pos, c)) return false;
+      }
+      for (uint64_t i = 0; i < methods; ++i) {
+        uint64_t a = 0, c = 0, d = 0;
+        if (!read_uleb(b, pos, a) || !read_uleb(b, pos, c) ||
+            !read_uleb(b, pos, d)) {
+          return false;
+        }
+      }
+      end = pos;
+      return true;
+    };
+    // 115：debug_info 逐项连续——像 ART 的 CheckMap 那样从段首起逐项
+    // 解析，下一项紧接上一项的 DBG_END_SEQUENCE 之后（顺序走本身就
+    // 是该断言：项间填充会把解析带偏，段尾随之走偏）。段尾断言用 ART
+    // 的原谓词（见本块头注释）。
+    if (const MapEntry* de = find_entry(0x2003)) {
+      size_t pos = de->off;
+      for (uint32_t k = 0; k < de->size; ++k) {
+        size_t end = 0;
+        if (!parse_debug_info_item(pos, end)) {
+          return fail(115, "debug_info 项解析失败（D-INT-37）");
+        }
+        pos = end;
+      }
+      uint32_t next = next_off_after(de->off);
+      if (pos > next) {
+        return fail(115, "Section overlap or out-of-order map: " +
+                             hex_u32(static_cast<uint32_t>(pos)) + ", " +
+                             hex_u32(next));
+      }
+      if (!gap_all_zero(pos, next)) {
+        return fail(115, "debug_info 段尾与下一段之间有非零字节（D-INT-37）");
+      }
+    }
+    // 116：class_data 逐项连续——从首个 class_def.class_data_off 起
+    // 逐项解析（不用 map 登记的偏移：test_misaligned_sections 把 map
+    // 里的 class_data 偏移 +1 后仍须放过，W0 实测 class_data 不在
+    // G14 内）。段尾断言同 115。
+    if (const MapEntry* ce = find_entry(0x2000)) {
+      uint32_t start = ce->off;
+      for (const auto& ci : classes) {
+        if (ci.class_data_off != 0 && ci.class_data_off < start) {
+          start = ci.class_data_off;
+        }
+      }
+      size_t pos = start;
+      for (uint32_t k = 0; k < ce->size; ++k) {
+        size_t end = 0;
+        if (!parse_class_data_item(pos, end)) {
+          return fail(116, "class_data 项解析失败（D-INT-37）");
+        }
+        pos = end;
+      }
+      uint32_t next = next_off_after(ce->off);
+      if (pos > next) {
+        return fail(116, "Section overlap or out-of-order map: " +
+                             hex_u32(static_cast<uint32_t>(pos)) + ", " +
+                             hex_u32(next));
+      }
+      if (!gap_all_zero(pos, next)) {
+        return fail(116, "class_data 段尾与下一段之间有非零字节（D-INT-37）");
+      }
+    }
+    // 117：type_list 逐项 4 字节对齐（d8 实测；ART 按偏移访问，不顺序
+    // 走，故不断言连续）。从 map 登记处起步，逐项 align4 前进。
+    if (const MapEntry* te = find_entry(0x1001)) {
+      size_t pos = te->off;
+      for (uint32_t k = 0; k < te->size; ++k) {
+        if (pos % 4 != 0) {
+          return fail(117, "type_list 项偏移未 4 字节对齐（D-INT-37）");
+        }
+        if (pos + 4 > b.size()) return fail(117, "type_list 项截断");
+        uint32_t cnt = rd32(b, pos);
+        if (cnt > 65535) return fail(117, "type_list 项大小非法");
+        pos += 4 + static_cast<size_t>(cnt) * 2;
+        pos = (pos + 3) & ~static_cast<size_t>(3);
+        if (pos > b.size()) return fail(117, "type_list 项超出文件");
+      }
+      uint32_t next = next_off_after(te->off);
+      if (pos > next) {
+        return fail(117, "Section overlap or out-of-order map: " +
+                             hex_u32(static_cast<uint32_t>(pos)) + ", " +
+                             hex_u32(next));
+      }
+      if (!gap_all_zero(pos, next)) {
+        return fail(117, "type_list 段尾与下一段之间有非零字节（D-INT-37）");
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace tiedirect

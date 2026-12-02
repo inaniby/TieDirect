@@ -215,6 +215,9 @@ class Sema {
   std::map<std::string, bool> defines_{{"调试版", true}, {"正式版", false}};
   std::string compile_time_ = "2026-12-01T00:00:00+08:00";
   bool debug_build_ = true;
+  // 权限请求码分配器（W5，S2-N22）：按调用点确定性分配，检查顺序即源码
+  // 顺序，一次 Sema::run() 内单调递增；超 65535 后绕回 1。
+  int next_permission_request_code_ = 1;
 };
 
 }  // namespace tiedirect

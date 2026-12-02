@@ -30,12 +30,25 @@ BUILD_DIR = os.path.join(TEST_DIR, ".build")
 
 # Undefined dynamic symbols a linked .so may still carry (libc only,
 # plus the weak CRT bookkeeping symbols gcc injects into shared objects).
+# Stage 2 (D-INT-26): the runtime's input pump calls libandroid
+# (ALooper_*/AInputQueue_*/ANativeActivity_finish). On the host these
+# are weak undefined symbols (td_runtime.c declares them weak and the
+# pump no-ops when they are absent); an NDK link resolves them
+# against -landroid. They are allowed here exactly by name.
 ALLOWED_UNDEFINED = {
-    "malloc", "free", "strlen", "strcmp", "memcpy", "memset", "abort",
+    "malloc", "free", "strlen", "strcmp", "memcpy", "memset", "memcmp",
+    "abort",
     "fputs", "fputc", "fflush", "fprintf", "fwrite", "stderr", "stdout",
-    "__stack_chk_fail", "__fprintf_chk",
+    "__stack_chk_fail", "__stack_chk_guard", "__fprintf_chk",
+    "__vsnprintf_chk",
     "_ITM_deregisterTMCloneTable", "_ITM_registerTMCloneTable",
     "__gmon_start__", "__cxa_finalize",
+    "ALooper_forThread", "ALooper_prepare",
+    "AInputQueue_attachLooper", "AInputQueue_detachLooper",
+    "AInputQueue_getEvent", "AInputQueue_preDispatchEvent",
+    "AInputQueue_finishEvent", "AInputEvent_getType",
+    "AKeyEvent_getAction", "AKeyEvent_getKeyCode",
+    "ANativeActivity_finish",
 }
 
 PASS = 0
@@ -76,7 +89,13 @@ def main():
     ] + [os.path.join(backend_dir, f)
          for f in sorted(os.listdir(backend_dir))
          if f.endswith(".cpp")] + [
-        os.path.join(REPO, "src", "backend-dex", "dex_stub.cpp"),
+        # Stage 2: the real DEX backend (dex_stub.cpp / TD-N-401 is gone;
+        # see tests/dex for the emitter/verifier suites).
+        os.path.join(REPO, "src", "backend-dex", "dex_backend.cpp"),
+        os.path.join(REPO, "src", "backend-dex", "dex_emit.cpp"),
+        os.path.join(REPO, "src", "backend-dex", "dex_verify.cpp"),
+        os.path.join(REPO, "src", "backend-dex", "dex_debug.cpp"),
+        os.path.join(REPO, "src", "backend-dex", "carrier_templates.cpp"),
         # Integration: the real Diagnostics lives in common (the
         # provisional sema/ast.h it replaced was header-only).
         os.path.join(common_dir, "diagnostics.cpp"),
@@ -118,11 +137,30 @@ def main():
     check("td_alloc" in syms, "td_alloc referenced (entry wrapper)")
     check("td_string_from_utf8" in syms,
           "td_string_from_utf8 referenced (handler)")
+    # Stage 2 (W3): wrapper input-pump wiring + JNI cache slots.
+    check("td_input_init" in syms, "td_input_init referenced (wrapper)")
+    check("td_set_activity_handle" in syms,
+          "td_set_activity_handle referenced (wrapper)")
+    check("td_on_input_queue_created" in syms,
+          "td_on_input_queue_created referenced (callback table)")
+    check("td_on_input_queue_destroyed" in syms,
+          "td_on_input_queue_destroyed referenced (callback table)")
+    check("__td_jni_class_0" in syms, "__td_jni_class_0 slot present")
+    check("__td_jni_method_7" in syms, "__td_jni_method_7 slot present")
+    # No package is set in this flow, so no Java_* forwarders exist
+    # (the in-process tests cover the packaged case).
+    check("Java_" not in syms, "no Java_* without an app package")
 
     r = run(["aarch64-linux-gnu-readelf", "-SW", greeting_o])
     sections = r.stdout
     check(".rodata.str" in sections, "section .rodata.str present")
     check(".data.rel.ro.tdstrtab" in sections, "section .data.rel.ro.tdstrtab present")
+    check(".data.rel.ro.tdinputcbs" in sections,
+          "section .data.rel.ro.tdinputcbs present (stage-2 input pump)")
+    check(".bss.__td_jni_class_0" in sections,
+          "section .bss.__td_jni_class_0 present (D-BE-12)")
+    check(".bss.__td_jni_method_7" in sections,
+          "section .bss.__td_jni_method_7 present (D-BE-12)")
     check(".debug_line" in sections, "section .debug_line present")
     check(".debug_info" in sections, "section .debug_info present")
     check(".eh_frame" in sections, "section .eh_frame present")

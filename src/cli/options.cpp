@@ -1,6 +1,7 @@
 // options.cpp — 参数/配置/包名派生/版本文案/诊断打印的实现。
 #include "options.h"
 
+#include "manifest/capabilities.h"  // load_capabilities (W8, D-CLI-4)
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -195,6 +196,24 @@ std::string derivePackageName(const std::string& project_name,
   return full;
 }
 
+std::string deriveAsciiSoName(const std::string& package_name,
+                              const std::string& fallback) {
+  std::string seg;
+  size_t dot = package_name.rfind('.');
+  seg = (dot == std::string::npos) ? package_name
+                                   : package_name.substr(dot + 1);
+  if (seg.empty()) return derivePackageSegment(fallback);
+  // 包名最后一段本身已是 ASCII 安全名（字母开头、仅字母数字下划线）
+  // 时原样返回，保留大小写；否则按包名派生规则做 ASCII 清洗。
+  bool safe = std::isalpha(static_cast<unsigned char>(seg[0]));
+  for (size_t i = 0; safe && i < seg.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(seg[i]);
+    if (c >= 0x80 || (!std::isalnum(c) && c != '_')) safe = false;
+  }
+  if (safe) return seg;
+  return derivePackageSegment(seg);
+}
+
 bool isValidPackageName(const std::string& package) {
   // [a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+，至少两段（§6.3）。
   if (package.empty()) return false;
@@ -231,12 +250,26 @@ std::string tieccVersionString() {
 }
 
 bool isKnownCapability(const std::string& name) {
-  return name == "notify" || name == "wifi-scan" || name == "tts" ||
-         name == "webview";
+  // W8 (D-CLI-4, S2-N28): the single source of truth is
+  // capabilities.def, loaded through manifest::load_capabilities()
+  // (compile-time embedded, no runtime file). No hardcoded list here.
+  std::vector<CapabilityEntry> table;
+  Diagnostics diags;
+  if (!load_capabilities(&table, diags)) return false;
+  return find_capability(table, name) != nullptr;
 }
 
 std::string knownCapabilitiesList() {
-  return "notify, wifi-scan, tts, webview";
+  std::vector<CapabilityEntry> table;
+  Diagnostics diags;
+  if (!load_capabilities(&table, diags)) return "";
+  std::vector<std::string> names = known_capability_names(table);
+  std::string out;
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (i != 0) out += ", ";
+    out += names[i];
+  }
+  return out;
 }
 
 void printDiagnostic(const Diagnostic& d, bool verbose) {
@@ -260,7 +293,7 @@ void printFirstError(const Diagnostics& diags, bool verbose) {
   size_t n = diags.error_count();
   if (n > 1) {
     std::cerr << "（共 " << n
-              << " 个错误，见 tiecc diagnose --format json）\n"
+              << " 个错误，见 tiecc diagnose --json）\n"
               << std::flush;
   }
 }

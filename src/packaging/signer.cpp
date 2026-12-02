@@ -305,6 +305,21 @@ bool DerExpectSeq(DerReader* r, const uint8_t** content, size_t* len) {
   if (!r->ReadTlv(&tag, content, len)) return false;
   return tag == 0x30;
 }
+// TBSCertificate 的 version 是 [0] EXPLICIT INTEGER：v3 证书
+// （openssl/keytool 产物）有，tiecc 自签的 v1 证书没有。读序列号前
+// 有则跳过、无则原样读；否则 v3 证书的公钥解析必败（W8 修，见
+// D-INT-32：CLI 夹具用 openssl 证书时 V-S1/V-S2/V-S3 全败于此）。
+bool SkipTbsVersion(DerReader* r) {
+  size_t saved = r->pos;
+  uint8_t tag = 0;
+  const uint8_t* c = nullptr;
+  size_t len = 0;
+  if (!r->ReadTlv(&tag, &c, &len)) return false;
+  if (tag == 0xA0) return true;
+  r->pos = saved;
+  return true;
+}
+
 bool DerExpectInt(DerReader* r, Big* out) {
   uint8_t tag = 0;
   const uint8_t* c = nullptr;
@@ -491,6 +506,10 @@ std::vector<uint8_t> build_pkcs7_signed_data(
       return {};
     }
     DerReader fields{tbs_body, tbs_len, 0};
+    if (!SkipTbsVersion(&fields)) {
+      packaging_detail::ReportError(diags, "PKG-441", "证书解析失败");
+      return {};
+    }
     if (!DerExpectInt(&fields, &serial)) {
       packaging_detail::ReportError(diags, "PKG-441", "证书序列号解析失败");
       return {};
@@ -686,6 +705,7 @@ bool parse_cert_pubkey(const std::vector<uint8_t>& cert_der, Big* n, Big* e) {
   if (!DerExpectSeq(&tbs, &tbs_body, &tbs_len)) return false;
   DerReader f{tbs_body, tbs_len, 0};
   Big serial;
+  if (!SkipTbsVersion(&f)) return false;
   if (!DerExpectInt(&f, &serial)) return false;
   uint8_t tag = 0;
   const uint8_t* c = nullptr;
@@ -1252,7 +1272,19 @@ std::vector<uint8_t> sign_apk(const std::vector<uint8_t>& unsigned_zip,
     spec.name = e.name;
     spec.data = std::move(raw);
     spec.method = e.method;
-    if (e.method == 0 && e.name.rfind("lib/", 0) == 0) spec.alignment = 4096;
+    // D-INT-27: the v1 rebuild must preserve the alignment the entry
+    // already had in the unsigned ZIP (assemble_zip computed it from
+    // the spec). The old code only restored 4096 for lib/ entries, so
+    // the first APK with a classes.dex (W0) lost its 4-byte alignment
+    // (PKG-446). Infer from the payload offset: a 4096-aligned offset
+    // is also 4-aligned, so check 4096 first.
+    if (e.method == 0) {
+      if (e.data_offset % 4096 == 0) {
+        spec.alignment = 4096;
+      } else if (e.data_offset % 4 == 0) {
+        spec.alignment = 4;
+      }
+    }
     specs.push_back(std::move(spec));
   }
   auto add_meta = [&](const std::string& name,

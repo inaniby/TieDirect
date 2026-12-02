@@ -1,4 +1,4 @@
-There are 41 section headers, starting at offset 0x2350:
+There are 59 section headers, starting at offset 0x2ab8:
 
 Section Headers:
   [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
@@ -15,34 +15,52 @@ Section Headers:
   [10] .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_96_B0_E6_95_B0_E7_BB_84 PROGBITS        0000000000000000 000330 00003c 00  AX  0   0 16
   [11] .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3 PROGBITS        0000000000000000 000370 000050 00  AX  0   0 16
   [12] .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_AF_BB_E9_9D_99_E6_80_81 PROGBITS        0000000000000000 0003c0 000014 00  AX  0   0 16
-  [13] .text.ANativeActivity_onCreate PROGBITS        0000000000000000 0003e0 000028 00  AX  0   0 16
-  [14] .rodata.str       PROGBITS        0000000000000000 000408 000011 00   A  0   0  8
-  [15] .data.rel.ro.tdstrtab PROGBITS        0000000000000000 000420 000018 00  WA  0   0  8
-  [16] .data.rel.ro.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3.vtable PROGBITS        0000000000000000 000438 000030 00  WA  0   0  8
-  [17] .bss.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_AE_A1_E6_95_B0 NOBITS          0000000000000000 000468 000008 00  WA  0   0  8
-  [18] .bss.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E7_A9_BA_E4_BD_8D NOBITS          0000000000000000 000468 000008 00  WA  0   0  8
-  [19] .bss.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_9D_99_E6_80_81_E8_AE_A1_E6_95_B0 NOBITS          0000000000000000 000468 000008 00  WA  0   0  8
-  [20] .debug_line       PROGBITS        0000000000000000 000468 00016e 00      0   0  1
-  [21] .debug_info       PROGBITS        0000000000000000 0005d6 000250 00      0   0  1
-  [22] .debug_abbrev     PROGBITS        0000000000000000 000826 00001d 00      0   0  1
-  [23] .eh_frame         PROGBITS        0000000000000000 000848 000198 00   A  0   0  8
-  [24] .comment          PROGBITS        0000000000000000 0009e0 000015 00      0   0  1
-  [25] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_88_9B_E5_BB_BA_E5_AE_8C_E6_AF_95 RELA            0000000000000000 0009f8 000030 18     38   1  8
-  [26] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_99_A4_E6_B3_95 RELA            0000000000000000 000a28 000018 18     38   3  8
-  [27] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E6_A8_A1 RELA            0000000000000000 000a40 000018 18     38   4  8
-  [28] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_95_B0_E7_BB_84_E9_A6_96_E5_85_83 RELA            0000000000000000 000a58 000018 18     38   9  8
-  [29] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_96_B0_E6_95_B0_E7_BB_84 RELA            0000000000000000 000a70 000018 18     38  10  8
-  [30] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3 RELA            0000000000000000 000a88 000030 18     38  11  8
-  [31] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_AF_BB_E9_9D_99_E6_80_81 RELA            0000000000000000 000ab8 000030 18     38  12  8
-  [32] .rela.text.ANativeActivity_onCreate RELA            0000000000000000 000ae8 000060 18     38  13  8
-  [33] .rela.data.rel.ro.tdstrtab RELA            0000000000000000 000b48 000018 18     38  15  8
-  [34] .rela.data.rel.ro.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3.vtable RELA            0000000000000000 000b60 000090 18     38  16  8
-  [35] .rela.debug_line  RELA            0000000000000000 000bf0 000138 18     38  20  8
-  [36] .rela.debug_info  RELA            0000000000000000 000d28 000138 18     38  21  8
-  [37] .rela.eh_frame    RELA            0000000000000000 000e60 000138 18     38  23  8
-  [38] .symtab           SYMTAB          0000000000000000 000f98 000498 18     39  25  8
-  [39] .strtab           STRTAB          0000000000000000 001430 000584 00      0   0  1
-  [40] .shstrtab         STRTAB          0000000000000000 0019b4 000998 00      0   0  1
+  [13] .text.ANativeActivity_onCreate PROGBITS        0000000000000000 0003e0 000064 00  AX  0   0 16
+  [14] .data.rel.ro.tdinputcbs PROGBITS        0000000000000000 000448 000010 00  WA  0   0  8
+  [15] .rodata.str       PROGBITS        0000000000000000 000458 000011 00   A  0   0  8
+  [16] .data.rel.ro.tdstrtab PROGBITS        0000000000000000 000470 000018 00  WA  0   0  8
+  [17] .data.rel.ro.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3.vtable PROGBITS        0000000000000000 000488 000030 00  WA  0   0  8
+  [18] .bss.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_AE_A1_E6_95_B0 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [19] .bss.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E7_A9_BA_E4_BD_8D NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [20] .bss.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_9D_99_E6_80_81_E8_AE_A1_E6_95_B0 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [21] .bss.__td_jni_class_0 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [22] .bss.__td_jni_method_0 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [23] .bss.__td_jni_class_1 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [24] .bss.__td_jni_method_1 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [25] .bss.__td_jni_class_2 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [26] .bss.__td_jni_method_2 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [27] .bss.__td_jni_class_3 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [28] .bss.__td_jni_method_3 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [29] .bss.__td_jni_class_4 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [30] .bss.__td_jni_method_4 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [31] .bss.__td_jni_class_5 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [32] .bss.__td_jni_method_5 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [33] .bss.__td_jni_class_6 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [34] .bss.__td_jni_method_6 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [35] .bss.__td_jni_class_7 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [36] .bss.__td_jni_method_7 NOBITS          0000000000000000 0004b8 000008 00  WA  0   0  8
+  [37] .debug_line       PROGBITS        0000000000000000 0004b8 00016e 00      0   0  1
+  [38] .debug_info       PROGBITS        0000000000000000 000626 000250 00      0   0  1
+  [39] .debug_abbrev     PROGBITS        0000000000000000 000876 00001d 00      0   0  1
+  [40] .eh_frame         PROGBITS        0000000000000000 000898 000198 00   A  0   0  8
+  [41] .comment          PROGBITS        0000000000000000 000a30 000015 00      0   0  1
+  [42] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_88_9B_E5_BB_BA_E5_AE_8C_E6_AF_95 RELA            0000000000000000 000a48 000030 18     56   1  8
+  [43] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_99_A4_E6_B3_95 RELA            0000000000000000 000a78 000018 18     56   3  8
+  [44] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E6_A8_A1 RELA            0000000000000000 000a90 000018 18     56   4  8
+  [45] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_95_B0_E7_BB_84_E9_A6_96_E5_85_83 RELA            0000000000000000 000aa8 000018 18     56   9  8
+  [46] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_96_B0_E6_95_B0_E7_BB_84 RELA            0000000000000000 000ac0 000018 18     56  10  8
+  [47] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3 RELA            0000000000000000 000ad8 000030 18     56  11  8
+  [48] .rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_AF_BB_E9_9D_99_E6_80_81 RELA            0000000000000000 000b08 000030 18     56  12  8
+  [49] .rela.text.ANativeActivity_onCreate RELA            0000000000000000 000b38 0000c0 18     56  13  8
+  [50] .rela.data.rel.ro.tdinputcbs RELA            0000000000000000 000bf8 000030 18     56  14  8
+  [51] .rela.data.rel.ro.tdstrtab RELA            0000000000000000 000c28 000018 18     56  16  8
+  [52] .rela.data.rel.ro.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3.vtable RELA            0000000000000000 000c40 000090 18     56  17  8
+  [53] .rela.debug_line  RELA            0000000000000000 000cd0 000138 18     56  37  8
+  [54] .rela.debug_info  RELA            0000000000000000 000e08 000138 18     56  38  8
+  [55] .rela.eh_frame    RELA            0000000000000000 000f40 000138 18     56  40  8
+  [56] .symtab           SYMTAB          0000000000000000 001078 000810 18     57  42  8
+  [57] .strtab           STRTAB          0000000000000000 001888 0006f7 00      0   0  1
+  [58] .shstrtab         STRTAB          0000000000000000 001f7f 000b35 00      0   0  1
 Key to Flags:
   W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
   L (link order), O (extra OS processing required), G (group), T (TLS),

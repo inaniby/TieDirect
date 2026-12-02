@@ -1,15 +1,193 @@
-// TieDirect stage-1 runtime skeleton (C). See td_runtime.h.
+// TieDirect stage-2 runtime (C). See td_runtime.h.
+//
+// Stage-2 additions (STAGE2-DESIGN.md): real event dispatch
+// (td_event_register / td_event_fire), the input pump (D-INT-26),
+// JNI_OnLoad + td_jni_init_cache (D-BE-12), the pending-callback
+// tables and the Java->native forwarder helpers (td_on_*).
+//
+// JNI without jni.h: the runtime never includes <jni.h> (the host
+// build has no Android sysroot). JNIEnv*/JavaVM* are opaque void* and
+// their functions are reached through the function tables at the
+// offsets verified against the JDK's jni.h (FindClass 48,
+// GetMethodID 264, GetStaticMethodID 904, NewGlobalRef 168,
+// ExceptionOccurred 120, ExceptionClear 136, NewObject 224,
+// NewObjectA 240, CallObjectMethodA 288, CallBooleanMethodA 312,
+// CallIntMethod 392, CallVoidMethod 488, CallVoidMethodA 504,
+// NewObjectArray 1376, SetObjectArrayElement 1392;
+// JavaVM: the table is JNIInvokeInterface (GetEnv slot 6 = byte 48,
+// AttachCurrentThread slot 4 = byte 32, DetachCurrentThread slot 5),
+// reached by ONE dereference of the JavaVM* first — JavaVM* is a
+// pointer to the table pointer (NDK jni.h: typedef const struct
+// JNIInvokeInterface* JavaVM), so the call is (*vm)->GetEnv(vm, ...).
+// Indexing the table straight off the JavaVM* reads garbage past the
+// JavaVM object (D-INT-43). JNIEnv: the SAME rule (D-INT-44) — a
+// JNIEnv* value is a pointer to the table pointer, not the table (in
+// ART it is the address of the thread's JNIEnvExt object, whose first
+// field is the JNINativeInterface*; NDK jni.h: struct _JNIEnv has
+// `functions` first; the C call is (*env)->FindClass(env, ...)).
+// Indexing the table straight off env reads JNIEnvExt+idx*8 — on
+// device, JNIEnvExt+48 held a heap pointer, and the first FindClass
+// call in td_jni_init_cache jumped into non-executable scudo heap
+// (SIGSEGV, 11th device log; tombstone fault at
+// td_jni_init_cache+108, the first FindClass blr). The fake-JNI
+// runtime tests assert the same offsets, with the fake JavaVM*
+// modelled as a pointer to the table pointer and the fake JNIEnv*
+// modelled as a fake JNIEnvExt object whose first field is the table,
+// exactly like the real ABI.
 #include "td_runtime.h"
+#include "td_jni_cache.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <android/input.h>
+#include <android/looper.h>
+#include <android/native_activity.h>
+#else
+// Host build: minimal ABI-compatible stand-ins (field order copied
+// from the NDK headers; only the fields the runtime touches are
+// listed). The libandroid functions are declared weak: a host binary
+// without stubs links (they resolve to NULL) and the pump no-ops;
+// the runtime tests provide strong stub definitions.
+typedef struct ALooper ALooper;
+typedef struct AInputQueue AInputQueue;
+typedef struct AInputEvent AInputEvent;
+typedef struct ANativeActivityCallbacks {
+  void (*onStart)(void* activity);
+  void (*onResume)(void* activity);
+  void* (*onSaveInstanceState)(void* activity, size_t* outSize);
+  void (*onPause)(void* activity);
+  void (*onStop)(void* activity);
+  void (*onDestroy)(void* activity);
+  void (*onWindowFocusChanged)(void* activity, int hasFocus);
+  void (*onNativeWindowCreated)(void* activity, void* window);
+  void (*onNativeWindowResized)(void* activity, void* window);
+  void (*onNativeWindowRedrawNeeded)(void* activity, void* window);
+  void (*onNativeWindowDestroyed)(void* activity, void* window);
+  void (*onInputQueueCreated)(void* activity, void* queue);
+  void (*onInputQueueDestroyed)(void* activity, void* queue);
+  void (*onContentRectChanged)(void* activity, const void* rect);
+  void (*onConfigurationChanged)(void* activity);
+  void (*onLowMemory)(void* activity);
+} ANativeActivityCallbacks;
+typedef struct ANativeActivity {
+  ANativeActivityCallbacks* callbacks;
+  void* vm;
+  void* env;
+  void* clazz;
+  const char* internalDataPath;
+  const char* externalDataPath;
+  int32_t sdkVersion;
+  void* instance;
+  void* assetManager;
+  const char* obbPath;
+} ANativeActivity;
+__attribute__((weak)) ALooper* ALooper_forThread(void);
+__attribute__((weak)) ALooper* ALooper_prepare(int opts);
+__attribute__((weak)) void AInputQueue_attachLooper(
+    AInputQueue* queue, ALooper* looper, int ident,
+    int (*callback)(int fd, int events, void* data), void* data);
+__attribute__((weak)) void AInputQueue_detachLooper(AInputQueue* queue);
+__attribute__((weak)) int32_t AInputQueue_getEvent(AInputQueue* queue,
+                                                   AInputEvent** outEvent);
+__attribute__((weak)) int32_t
+AInputQueue_preDispatchEvent(AInputQueue* queue, AInputEvent* event);
+__attribute__((weak)) void AInputQueue_finishEvent(AInputQueue* queue,
+                                                   AInputEvent* event,
+                                                   int handled);
+__attribute__((weak)) int32_t AInputEvent_getType(const AInputEvent* event);
+__attribute__((weak)) int32_t AKeyEvent_getAction(const AInputEvent* event);
+__attribute__((weak)) int32_t AKeyEvent_getKeyCode(const AInputEvent* event);
+__attribute__((weak)) void ANativeActivity_finish(ANativeActivity* activity);
 #endif
+// JNIEnv* function-table slot indices (jni.h order; see file header).
+enum {
+  TD_JNI_IDX_FIND_CLASS = 6,
+  TD_JNI_IDX_EXCEPTION_OCCURRED = 15,
+  TD_JNI_IDX_EXCEPTION_DESCRIBE = 16,
+  TD_JNI_IDX_EXCEPTION_CLEAR = 17,
+  TD_JNI_IDX_NEW_GLOBAL_REF = 21,
+  TD_JNI_IDX_DELETE_GLOBAL_REF = 22, /* jni.h: NewGlobalRef 21,
+      DeleteGlobalRef 22, DeleteLocalRef 23 (D-INT-47: the destroy
+      hook releases the receiver's global ref) */
+  TD_JNI_IDX_DELETE_LOCAL_REF = 23,
+  TD_JNI_IDX_NEW_OBJECT = 28,
+  TD_JNI_IDX_GET_OBJECT_CLASS = 31,
+  TD_JNI_IDX_GET_METHOD_ID = 33,
+  TD_JNI_IDX_GET_STATIC_METHOD_ID = 113, /* jni.h: GetFieldID 94,
+      SetLongField 110, GetStaticMethodID 113 (904/8; see file header) */
+  TD_JNI_IDX_CALL_OBJECT_METHOD = 34,
+  TD_JNI_IDX_CALL_BOOLEAN_METHOD = 37,
+  TD_JNI_IDX_CALL_INT_METHOD = 49,
+  TD_JNI_IDX_CALL_VOID_METHOD = 61,
+  TD_JNI_IDX_GET_FIELD_ID = 94,
+  TD_JNI_IDX_SET_LONG_FIELD = 110,
+  TD_JNI_IDX_NEW_STRING_UTF = 167,
+  TD_JNI_IDX_GET_STRING_UTF_LENGTH = 168,
+  TD_JNI_IDX_GET_STRING_UTF_CHARS = 169,
+  TD_JNI_IDX_RELEASE_STRING_UTF_CHARS = 170,
+  TD_JNI_IDX_GET_ARRAY_LENGTH = 171,
+  TD_JNI_IDX_NEW_OBJECT_ARRAY = 172,
+  TD_JNI_IDX_GET_OBJECT_ARRAY_ELEMENT = 173,
+  TD_JNI_IDX_SET_OBJECT_ARRAY_ELEMENT = 174,
+  TD_JNI_IDX_GET_INT_ARRAY_ELEMENTS = 187,
+  TD_JNI_IDX_RELEASE_INT_ARRAY_ELEMENTS = 195,
+  TD_JNI_IDX_REGISTER_NATIVES = 215, /* jni.h: SetDoubleArrayRegion 214,
+                                        RegisterNatives 215,
+                                        UnregisterNatives 216 */
+};
+// JavaVM* function-table slot indices (JNIInvokeInterface, NDK
+// jni.h: reserved0..2, DestroyJavaVM 3, AttachCurrentThread 4,
+// DetachCurrentThread 5, GetEnv 6, AttachCurrentThreadAsDaemon 7).
+// These are indices WITHIN the interface struct: a JavaVM* is a
+// pointer TO the struct (typedef const struct JNIInvokeInterface*
+// JavaVM), so the call is (*vm)->GetEnv(vm, ...) — one dereference
+// first. D-INT-43: the old td_jni_env indexed the table straight off
+// the JavaVM* (missing that dereference) and read garbage 32/48
+// bytes past the JavaVM object, so GetEnv and AttachCurrentThread
+// both "failed" on device even though the main thread is attached
+// (10th device log: TID == PID, yet "no JNIEnv" on every path).
+enum {
+  TD_JVM_IDX_ATTACH_CURRENT_THREAD = 4,
+  TD_JVM_IDX_DETACH_CURRENT_THREAD = 5,
+  TD_JVM_IDX_GET_ENV = 6,
+};
+
+#define TD_JNI_VERSION_1_6 0x00010006
+#define TD_JNI_OK 0
+#define TD_JNI_EDETACHED (-2)
+#define TD_JNI_EVERSION (-3)
+#define TD_JNI_ABORT 2
 
 static _Thread_local int32_t g_last_jni_error = 0;
+
+// JavaVM* saved by JNI_OnLoad or taken from ANativeActivity->vm in
+// td_input_init (D-INT-41: NativeActivity loads the .so with
+// android_dlopen_ext, never via System.loadLibrary, so the VM never
+// calls JNI_OnLoad); the JNIEnv* cache is thread-local (design §4.5:
+// a global JNIEnv* would be wrong under threads).
+static void* g_td_java_vm = NULL;
+static _Thread_local void* g_td_env = NULL;
+
+// One log line (logcat on Android, stderr on host).
+static void td_log(int is_warn, const char* fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+#ifdef __ANDROID__
+  __android_log_print(is_warn ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
+                      "TieDirect", "%s", buf);
+#else
+  fprintf(stderr, "TieDirect %s: %s\n", is_warn ? "warn" : "info", buf);
+  fflush(stderr);
+#endif
+}
 
 void* td_alloc(int64_t size) {
   if (size <= 0) size = 1;
@@ -84,6 +262,24 @@ TdString* td_string_concat(const TdString* a, const TdString* b) {
   return obj;
 }
 
+TdString* td_string_from_cstr(const char* s, int64_t len) {
+  if (s == NULL) len = 0;
+  if (len < 0) len = (int64_t)strlen(s);
+  char* data = (char*)td_alloc(len + 1);
+  if (data == NULL) td_panic_alloc(0, 0);
+  if (len > 0) memcpy(data, s, (size_t)len);
+  data[len] = '\0';
+  TdString* obj = (TdString*)td_alloc((int64_t)sizeof(TdString));
+  if (obj == NULL) {
+    free(data);
+    td_panic_alloc(0, 0);
+  }
+  obj->vtable = NULL;
+  obj->len = len;
+  obj->data = data;
+  return obj;
+}
+
 TdArray* td_array_new(int64_t elem_size, int64_t len) {
   if (elem_size <= 0 || len < 0) return NULL;
   if (len > 0 && elem_size > (INT64_MAX - 16) / len) return NULL;
@@ -96,22 +292,131 @@ TdArray* td_array_new(int64_t elem_size, int64_t len) {
   return obj;
 }
 
+// Event dispatch (stage 2, S2-N26/S2-N27). The registry is a fixed
+// 256-entry table: (handle, class_name, event_no) -> fn_ptr.
+// Registration upserts by the full key; firing looks up by
+// (handle, event_no) and calls the most recently registered match.
+//
+// Known limit (design gap, see stage2/w3-w4-NOTES.md): event numbers
+// are class-local (sema numbers each class's events from 1), so two
+// event blocks on the same instance can share (handle, event_no) when
+// one targets a base-class event and the other a derived-class event
+// with the same number. td_event_fire cannot tell them apart (it is
+// not passed a class name); last registration wins. The compiler
+// would have to pass a class name to td_event_fire, or number events
+// per hierarchy, to close this.
+#define TD_EVENT_REGISTRY_MAX 256
+#define TD_EVENT_MAX_ARGS 7  // handler takes (handle, arg0..arg6) in x0..x7
+
+typedef struct {
+  void* handle;
+  char* class_name;  // owned copy (bytes, NUL-terminated)
+  int64_t class_len;
+  int32_t event_no;
+  void* fn_ptr;
+  uint32_t seq;  // registration order (last wins on lookup)
+} TdEventEntry;
+
+static TdEventEntry g_td_events[TD_EVENT_REGISTRY_MAX];
+static uint32_t g_td_event_count = 0;
+static uint32_t g_td_event_seq = 0;
+
+static int td_event_name_eq(const TdEventEntry* e, const char* name,
+                            int64_t len) {
+  if (e->class_len != len) return 0;
+  if (len == 0) return 1;
+  return memcmp(e->class_name, name, (size_t)len) == 0;
+}
+
+static void td_panic(const char* kind, int32_t file_id, int32_t line);
+
 void td_event_register(void* handle, const TdString* class_name,
                        int32_t event_no, void* fn_ptr) {
-  // Stage-1 stub: real event dispatch lands with the event model in
-  // stage 2. Accept the call so IR that registers events links.
-  (void)handle;
-  (void)class_name;
-  (void)event_no;
-  (void)fn_ptr;
+  if (handle == NULL || fn_ptr == NULL) {
+    td_log(1, "td_event_register: null handle or handler, ignored");
+    return;
+  }
+  const char* name = "";
+  int64_t name_len = 0;
+  if (class_name != NULL && class_name->data != NULL && class_name->len > 0) {
+    name = class_name->data;
+    name_len = class_name->len;
+  }
+  for (uint32_t i = 0; i < g_td_event_count; ++i) {
+    if (g_td_events[i].handle == handle &&
+        g_td_events[i].event_no == event_no &&
+        td_event_name_eq(&g_td_events[i], name, name_len)) {
+      g_td_events[i].fn_ptr = fn_ptr;
+      g_td_events[i].seq = ++g_td_event_seq;
+      return;
+    }
+  }
+  if (g_td_event_count >= TD_EVENT_REGISTRY_MAX) {
+    // A full registry is a compiler bug (design §1.2.2), not a
+    // runtime error: explode at startup rather than dropping events.
+    td_panic("event registry full", 0, 0);
+  }
+  char* copy = (char*)td_alloc(name_len + 1);
+  if (copy == NULL) td_panic_alloc(0, 0);
+  if (name_len > 0) memcpy(copy, name, (size_t)name_len);
+  copy[name_len] = '\0';
+  TdEventEntry* e = &g_td_events[g_td_event_count++];
+  e->handle = handle;
+  e->class_name = copy;
+  e->class_len = name_len;
+  e->event_no = event_no;
+  e->fn_ptr = fn_ptr;
+  e->seq = ++g_td_event_seq;
 }
 
 int64_t td_event_fire(void* handle, int32_t event_no, void* args) {
-  // Stage-1 stub (see td_event_register).
-  (void)handle;
-  (void)event_no;
-  (void)args;
-  return 0;
+  if (handle == NULL) return 0;
+  const TdEventEntry* best = NULL;
+  for (uint32_t i = 0; i < g_td_event_count; ++i) {
+    if (g_td_events[i].handle == handle &&
+        g_td_events[i].event_no == event_no) {
+      if (best == NULL || g_td_events[i].seq > best->seq) {
+        best = &g_td_events[i];
+      }
+    }
+  }
+  if (best == NULL) {
+    // Unsubscribed events are silently dropped by design (§1.2.2):
+    // warn, do not crash.
+    td_log(1, "no handler for event %d (handle %p)", (int)event_no, handle);
+    return 0;
+  }
+  // D-INT-42: log every dispatch (event 1 = 创建完毕, 2 = 申请权限完毕,
+  // 4 = 获得广播 in the demo) so the next device log shows whether the
+  // handler was reached at all.
+  td_log(0, "event %d dispatched to %s", (int)event_no,
+         best->class_name != NULL ? best->class_name : "");
+  // Handlers are compiled (handle, arg0, ...) functions: unpack the
+  // TdArray* args pack (the same pack TriggerEvent builds) into
+  // integer registers. Integer/pointer/text/bool params arrive intact;
+  // a float/double param would arrive as raw bits in an integer
+  // register (its handler reads d0) — unsupported, see NOTES.
+  // Return value: the handler's x0. For void handlers x0 is
+  // unspecified (the backend does not zero it on void return), so
+  // callers must ignore the result for void events (S2-N27's "void
+  // events return 0" cannot be told apart at runtime — the registry
+  // carries no return type; see NOTES).
+  typedef int64_t (*TdHandlerFn)(void*, int64_t, int64_t, int64_t, int64_t,
+                                 int64_t, int64_t, int64_t);
+  TdHandlerFn fn = (TdHandlerFn)best->fn_ptr;
+  int64_t slots[TD_EVENT_MAX_ARGS] = {0, 0, 0, 0, 0, 0, 0};
+  if (args != NULL) {
+    const TdArray* pack = (const TdArray*)args;
+    int64_t n = pack->len;
+    if (n < 0) n = 0;
+    if (n > TD_EVENT_MAX_ARGS) n = TD_EVENT_MAX_ARGS;
+    if (n > 0) {
+      const int64_t* elems = (const int64_t*)pack->elems;
+      for (int64_t i = 0; i < n; ++i) slots[i] = elems[i];
+    }
+  }
+  return fn(handle, slots[0], slots[1], slots[2], slots[3], slots[4],
+            slots[5], slots[6]);
 }
 
 static void td_panic(const char* kind, int32_t file_id, int32_t line) {
@@ -150,3 +455,1638 @@ void td_panic_alloc(int32_t file_id, int32_t line) {
 int32_t td_last_jni_error(void) { return g_last_jni_error; }
 
 void td_set_last_jni_error(int32_t code) { g_last_jni_error = code; }
+
+// ---------------------------------------------------------------------------
+// JNI layer (stage 2, D-BE-12 / §4.5).
+//
+// The backend emits one .bss slot pair per fixed framework cache item
+// (td_jni_cache.h); the runtime fills them here at JNI_OnLoad or from
+// td_input_init (D-INT-41).
+// Callers read them back through td_jni_cached_class/method.
+// ---------------------------------------------------------------------------
+
+// The backend defines these symbols (NOBITS .bss, 8 bytes each); the
+// runtime only declares them. The runtime tests define them instead
+// (they link td_runtime.c without a backend object).
+#define TD_JNI_SLOT_DECL(n) \
+  extern void* __td_jni_class_##n; \
+  extern void* __td_jni_method_##n;
+TD_JNI_SLOT_DECL(0)
+TD_JNI_SLOT_DECL(1)
+TD_JNI_SLOT_DECL(2)
+TD_JNI_SLOT_DECL(3)
+TD_JNI_SLOT_DECL(4)
+TD_JNI_SLOT_DECL(5)
+TD_JNI_SLOT_DECL(6)
+TD_JNI_SLOT_DECL(7)
+
+static void** kTdJniClassSlots[TD_JNI_CACHE_COUNT] = {
+    &__td_jni_class_0, &__td_jni_class_1, &__td_jni_class_2,
+    &__td_jni_class_3, &__td_jni_class_4, &__td_jni_class_5,
+    &__td_jni_class_6, &__td_jni_class_7};
+static void** kTdJniMethodSlots[TD_JNI_CACHE_COUNT] = {
+    &__td_jni_method_0, &__td_jni_method_1, &__td_jni_method_2,
+    &__td_jni_method_3, &__td_jni_method_4, &__td_jni_method_5,
+    &__td_jni_method_6, &__td_jni_method_7};
+
+// Fixed framework call table, indexed by TdJniCacheSlot (td_jni_cache.h).
+// All entries are instance methods except IntentFilter.<init> (a
+// constructor, resolved with GetMethodID("<init>") like any method).
+typedef struct {
+  const char* class_name;
+  const char* method_name;
+  const char* descriptor;
+} TdJniCacheItem;
+
+static const TdJniCacheItem kTdJniCacheItems[TD_JNI_CACHE_COUNT] = {
+    {"android/app/Activity", "requestPermissions",
+     "([Ljava/lang/String;I)V"},
+    {"android/content/Context", "checkSelfPermission",
+     "(Ljava/lang/String;)I"},
+    {"android/app/Activity", "shouldShowRequestPermissionRationale",
+     "(Ljava/lang/String;)Z"},
+    {"android/content/Context", "registerReceiver",
+     "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)"
+     "Landroid/content/Intent;"},
+    {"android/content/Intent", "getAction", "()Ljava/lang/String;"},
+    {"android/content/Intent", "getData", "()Landroid/net/Uri;"},
+    {"android/net/Uri", "toString", "()Ljava/lang/String;"},
+    {"android/content/IntentFilter", "<init>", "(Ljava/lang/String;)V"},
+};
+
+// One JNIEnv* table lookup. A JNIEnv* value is NOT the table: in
+// ART it is the address of the thread's JNIEnvExt object, whose first
+// field is the JNINativeInterface* (NDK jni.h: struct _JNIEnv has
+// `functions` first; the C call is (*env)->FindClass(env, ...)).
+// Dereference once to reach the table, then index. D-INT-44: the old
+// macro indexed the table straight off env (no dereference) and read
+// JNIEnvExt+48 as FindClass; on device that word is a heap pointer,
+// and td_jni_init_cache+108 (the first FindClass blr) jumped into
+// non-executable scudo heap (SIGSEGV, 11th device log). Returns NULL
+// when env or the table is NULL; every caller NULL-checks the
+// returned function pointer before calling it, so a NULL table can
+// never turn into an indirect call.
+static void* td_jni_table_fn(void* env, int32_t idx) {
+  if (env == NULL) return NULL;
+  void** table = *(void***)env;
+  if (table == NULL) return NULL;
+  return table[idx];
+}
+#define TD_JNI_FN(env, idx, type) ((type)td_jni_table_fn((env), (idx)))
+
+static void* td_jni_find_class(void* env, const char* name) {
+  typedef void* (*Fn)(void*, const char*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_FIND_CLASS, Fn);
+  return f == NULL ? NULL : f(env, name);
+}
+
+static void* td_jni_new_global_ref(void* env, void* obj) {
+  typedef void* (*Fn)(void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_NEW_GLOBAL_REF, Fn);
+  return f == NULL ? NULL : f(env, obj);
+}
+
+// D-INT-47: release a global ref (the destroy hook drops the
+// receiver's, so the TieDirectReceiver instance can be collected
+// once the system unregisters it).
+static void td_jni_delete_global_ref(void* env, void* obj) {
+  typedef void (*Fn)(void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_DELETE_GLOBAL_REF, Fn);
+  if (f != NULL) f(env, obj);
+}
+
+static void* td_jni_get_method_id(void* env, void* clazz, const char* name,
+                                  const char* sig) {
+  typedef void* (*Fn)(void*, void*, const char*, const char*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_METHOD_ID, Fn);
+  return f == NULL ? NULL : f(env, clazz, name, sig);
+}
+
+// D-INT-46: GetStaticMethodID (slot 113) resolves static methods only.
+// The carrier native methods are static (DEX access_flags 0x109:
+// public|static|native), so the D-INT-45 probe with GetMethodID (slot
+// 33, instance methods only) returned NULL + NoSuchMethodError for
+// all three on device -- the 13th/14th logs' "not declared, skipped"
+// -- while the fake's GetMethodID returned ids for any name and hid
+// it. Use this helper for static-method probes only.
+static void* td_jni_get_static_method_id(void* env, void* clazz,
+                                         const char* name, const char* sig) {
+  typedef void* (*Fn)(void*, void*, const char*, const char*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_STATIC_METHOD_ID, Fn);
+  return f == NULL ? NULL : f(env, clazz, name, sig);
+}
+
+static void* td_jni_get_field_id(void* env, void* clazz, const char* name,
+                                 const char* sig) {
+  typedef void* (*Fn)(void*, void*, const char*, const char*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_FIELD_ID, Fn);
+  return f == NULL ? NULL : f(env, clazz, name, sig);
+}
+
+// One entry of a RegisterNatives table (D-INT-45). Same layout as
+// JNINativeMethod in jni.h: name, signature, function pointer.
+typedef struct {
+  const char* name;
+  const char* signature;
+  void* fn_ptr;
+} TdJNINativeMethod;
+
+static int32_t td_jni_register_natives(void* env, void* clazz,
+                                       const TdJNINativeMethod* methods,
+                                       int32_t n_methods) {
+  typedef int32_t (*Fn)(void*, void*, const TdJNINativeMethod*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_REGISTER_NATIVES, Fn);
+  return f == NULL ? -1 : f(env, clazz, methods, n_methods);
+}
+
+static void* td_jni_get_object_class(void* env, void* obj) {
+  typedef void* (*Fn)(void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_OBJECT_CLASS, Fn);
+  return f == NULL ? NULL : f(env, obj);
+}
+
+static void td_jni_set_long_field(void* env, void* obj, void* field,
+                                  int64_t value) {
+  typedef void (*Fn)(void*, void*, void*, int64_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_LONG_FIELD, Fn);
+  if (f != NULL) f(env, obj, field, value);
+}
+
+static int32_t td_jni_get_array_length(void* env, void* array) {
+  typedef int32_t (*Fn)(void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_ARRAY_LENGTH, Fn);
+  return f == NULL ? 0 : f(env, array);
+}
+
+static void* td_jni_get_object_array_element(void* env, void* array,
+                                             int32_t index) {
+  typedef void* (*Fn)(void*, void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_OBJECT_ARRAY_ELEMENT, Fn);
+  return f == NULL ? NULL : f(env, array, index);
+}
+
+static int32_t* td_jni_get_int_array_elements(void* env, void* array) {
+  typedef int32_t* (*Fn)(void*, void*, unsigned char*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_INT_ARRAY_ELEMENTS, Fn);
+  return f == NULL ? NULL : f(env, array, NULL);
+}
+
+static void td_jni_release_int_array_elements(void* env, void* array,
+                                              int32_t* elems, int32_t mode) {
+  typedef void (*Fn)(void*, void*, int32_t*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_RELEASE_INT_ARRAY_ELEMENTS, Fn);
+  if (f != NULL) f(env, array, elems, mode);
+}
+
+static void* td_jni_call_object_method(void* env, void* obj, void* method) {
+  typedef void* (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_OBJECT_METHOD, Fn);
+  return f == NULL ? NULL : f(env, obj, method);
+}
+
+static unsigned char td_jni_call_boolean_method(void* env, void* obj,
+                                                void* method, void* arg) {
+  typedef unsigned char (*Fn)(void*, void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_BOOLEAN_METHOD, Fn);
+  return f == NULL ? 0 : f(env, obj, method, arg);
+}
+
+static void td_jni_delete_local_ref(void* env, void* obj) {
+  typedef void (*Fn)(void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_DELETE_LOCAL_REF, Fn);
+  if (f != NULL) f(env, obj);
+}
+
+// New helpers for the W5/W6 builtins (same fixed-prototype pattern as
+// the helpers above: the varargs JNI entry is called through a fixed
+// prototype, which is ABI-safe on AArch64 — the varargs land in the
+// same registers).
+static void* td_jni_new_string_utf(void* env, const char* s) {
+  typedef void* (*Fn)(void*, const char*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_NEW_STRING_UTF, Fn);
+  return f == NULL ? NULL : f(env, s);
+}
+
+static void* td_jni_new_object0(void* env, void* clazz, void* method) {
+  typedef void* (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_NEW_OBJECT, Fn);
+  return f == NULL ? NULL : f(env, clazz, method);
+}
+
+static void* td_jni_new_object1(void* env, void* clazz, void* method,
+                                void* arg) {
+  typedef void* (*Fn)(void*, void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_NEW_OBJECT, Fn);
+  return f == NULL ? NULL : f(env, clazz, method, arg);
+}
+
+static void* td_jni_new_object_array(void* env, int32_t len,
+                                     void* elem_class, void* init) {
+  typedef void* (*Fn)(void*, int32_t, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_NEW_OBJECT_ARRAY, Fn);
+  return f == NULL ? NULL : f(env, len, elem_class, init);
+}
+
+static void td_jni_set_object_array_element(void* env, void* array,
+                                            int32_t index, void* value) {
+  typedef void (*Fn)(void*, void*, int32_t, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_OBJECT_ARRAY_ELEMENT, Fn);
+  if (f != NULL) f(env, array, index, value);
+}
+
+static int32_t td_jni_call_int_method(void* env, void* obj, void* method,
+                                      void* arg) {
+  typedef int32_t (*Fn)(void*, void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_INT_METHOD, Fn);
+  return f == NULL ? -1 : f(env, obj, method, arg);
+}
+
+static void td_jni_call_void_method(void* env, void* obj, void* method,
+                                    void* arg0, int32_t arg1) {
+  typedef void (*Fn)(void*, void*, void*, void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_VOID_METHOD, Fn);
+  if (f != NULL) f(env, obj, method, arg0, arg1);
+}
+
+// One-object-argument variant of td_jni_call_void_method (D-INT-47:
+// Context.unregisterReceiver(BroadcastReceiver) takes exactly one
+// argument). Same fixed-prototype pattern as the helpers above.
+static void td_jni_call_void_method1(void* env, void* obj, void* method,
+                                     void* arg0) {
+  typedef void (*Fn)(void*, void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_VOID_METHOD, Fn);
+  if (f != NULL) f(env, obj, method, arg0);
+}
+
+static void* td_jni_call_object_method2(void* env, void* obj, void* method,
+                                        void* arg0, void* arg1) {
+  typedef void* (*Fn)(void*, void*, void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_OBJECT_METHOD, Fn);
+  return f == NULL ? NULL : f(env, obj, method, arg0, arg1);
+}
+
+// Three-argument variant of td_jni_call_object_method2 (D-INT-46:
+// Context.registerReceiver(BroadcastReceiver, IntentFilter, int),
+// the API 34+ overload that takes the exported-ness flags). Same
+// fixed-prototype pattern as the helpers above.
+static void* td_jni_call_object_method3(void* env, void* obj, void* method,
+                                        void* arg0, void* arg1,
+                                        int32_t arg2) {
+  typedef void* (*Fn)(void*, void*, void*, void*, void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_OBJECT_METHOD, Fn);
+  return f == NULL ? NULL : f(env, obj, method, arg0, arg1, arg2);
+}
+
+// One-argument variant of td_jni_call_object_method2 (D-INT-42:
+// ClassLoader.loadClass(String) takes exactly one argument).
+static void* td_jni_call_object_method1(void* env, void* obj, void* method,
+                                        void* arg0) {
+  typedef void* (*Fn)(void*, void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_OBJECT_METHOD, Fn);
+  return f == NULL ? NULL : f(env, obj, method, arg0);
+}
+
+// Copy a TdString's bytes into a fresh NUL-terminated buffer (for
+// NewStringUTF, which takes a C string; TdString data is not
+// guaranteed NUL-terminated). NULL on NULL input; panics on alloc
+// failure (same contract as td_jni_copy_string). Free with free().
+static char* td_cstr_from_td(const TdString* s) {
+  if (s == NULL || s->data == NULL) return NULL;
+  int64_t len = s->len < 0 ? 0 : s->len;
+  char* copy = (char*)td_alloc(len + 1);
+  if (copy == NULL) td_panic_alloc(0, 0);
+  if (len > 0) memcpy(copy, s->data, (size_t)len);
+  copy[len] = '\0';
+  return copy;
+}
+
+// True when a Java exception is pending: clear it, record the generic
+// code (stage-1 §4.5 mechanism), and report it so the caller can fall
+// back to a safe default instead of propagating garbage.
+static int td_jni_check_exception(void* env) {
+  typedef void* (*OccFn)(void*);
+  typedef void (*ClearFn)(void*);
+  OccFn occ = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_OCCURRED, OccFn);
+  if (occ == NULL || occ(env) == NULL) return 0;
+  ClearFn clear = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_CLEAR, ClearFn);
+  if (clear != NULL) clear(env);
+  td_set_last_jni_error(1);
+  return 1;
+}
+
+// Clear a pending exception without logging it and without setting the
+// sticky last-JNI-error flag. For GetMethodID used as a declaration
+// probe (D-INT-45): a missing method leaves NoSuchMethodError pending,
+// but the miss is expected -- a plain NativeActivity app declares none
+// of the carrier natives -- so it must neither be logged as a failure
+// nor poison td_last_jni_error() for later diagnostics.
+static void td_jni_clear_exception(void* env) {
+  typedef void* (*OccFn)(void*);
+  typedef void (*ClearFn)(void*);
+  OccFn occ = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_OCCURRED, OccFn);
+  if (occ == NULL || occ(env) == NULL) return;
+  ClearFn clear = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_CLEAR, ClearFn);
+  if (clear != NULL) clear(env);
+}
+
+// Describe a pending Java exception to the log (ART prints the
+// exception + stack trace to logcat), then clear it. D-INT-29/D-INT-42:
+// a JNI failure must never be swallowed without its original text —
+// the 9th device log had zero TieDirect lines precisely because every
+// failure path returned silently.
+static void td_jni_describe_exception(void* env) {
+  typedef void (*DescFn)(void*);
+  typedef void (*ClearFn)(void*);
+  DescFn desc = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_DESCRIBE, DescFn);
+  if (desc != NULL) desc(env);
+  ClearFn clear = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_CLEAR, ClearFn);
+  if (clear != NULL) clear(env);
+  td_set_last_jni_error(1);
+}
+
+// Like td_jni_check_exception, but prints the pending exception's
+// original text and a warn line naming `what` before clearing it.
+// Returns 1 when an exception was pending.
+static int td_jni_check_exception_logged(void* env, const char* what) {
+  typedef void* (*OccFn)(void*);
+  OccFn occ = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_OCCURRED, OccFn);
+  if (occ == NULL || occ(env) == NULL) return 0;
+  td_log(1, "jni exception in %s:", what);
+  td_jni_describe_exception(env);
+  return 1;
+}
+
+// Returns 1 when `value` is NULL or a Java exception is pending (in
+// which case the exception's original text is described and a warn
+// line naming `what` is logged). Use after JNI lookups/calls whose
+// failure must be diagnosable on device (D-INT-42). Unlike a
+// `value == NULL || td_jni_check_exception(env)` chain, the exception
+// is always checked even when the value is NULL (no short-circuit).
+static int td_jni_failed(void* env, void* value, const char* what) {
+  int failed = (value == NULL);
+  if (td_jni_check_exception_logged(env, what)) failed = 1;
+  if (failed) td_log(1, "jni failed: %s", what);
+  return failed;
+}
+
+// Copy a jstring's UTF-8 bytes (fresh allocation; NULL when the
+// string cannot be read). The JNI chars are released before returning.
+static char* td_jni_copy_string(void* env, void* jstr, int64_t* len_out) {
+  typedef int32_t (*LenFn)(void*, void*);
+  typedef const char* (*CharsFn)(void*, void*, unsigned char*);
+  typedef void (*RelFn)(void*, void*, const char*);
+  LenFn get_len = TD_JNI_FN(env, TD_JNI_IDX_GET_STRING_UTF_LENGTH, LenFn);
+  CharsFn get_chars =
+      TD_JNI_FN(env, TD_JNI_IDX_GET_STRING_UTF_CHARS, CharsFn);
+  if (get_len == NULL || get_chars == NULL) return NULL;
+  int32_t len = get_len(env, jstr);
+  if (len < 0) len = 0;
+  const char* chars = get_chars(env, jstr, NULL);
+  if (chars == NULL) return NULL;
+  char* copy = (char*)td_alloc((int64_t)len + 1);
+  if (copy == NULL) td_panic_alloc(0, 0);
+  if (len > 0) memcpy(copy, chars, (size_t)len);
+  copy[len] = '\0';
+  RelFn rel = TD_JNI_FN(env, TD_JNI_IDX_RELEASE_STRING_UTF_CHARS, RelFn);
+  if (rel != NULL) rel(env, jstr, chars);
+  if (len_out != NULL) *len_out = len;
+  return copy;
+}
+
+#ifdef __ANDROID__
+jint JNI_OnLoad(JavaVM* vm, void* reserved) {
+  (void)reserved;
+  g_td_java_vm = (void*)vm;
+  td_jni_init_cache();
+  return TD_JNI_VERSION_1_6;
+}
+#else
+int32_t JNI_OnLoad(void* vm, void* reserved) {
+  (void)reserved;
+  g_td_java_vm = vm;
+  td_jni_init_cache();
+  return TD_JNI_VERSION_1_6;
+}
+#endif
+
+// JavaVMAttachArgs (NDK jni.h: version, name, group). Used when
+// td_jni_env attaches a thread that GetEnv reports as detached.
+typedef struct {
+  int32_t version;
+  const char* name;
+  void* group;
+} TdJavaVMAttachArgs;
+
+// Set when td_jni_env attached THIS thread (thread-local): only such
+// a thread may be detached again (td_jni_detach_current_thread). The
+// main thread and any Java-originated thread get their env from
+// GetEnv and are never detached.
+static _Thread_local int g_td_env_attached = 0;
+
+void* td_jni_env(void) {
+  if (g_td_env != NULL) return g_td_env;
+  if (g_td_java_vm == NULL) return NULL;
+  // JavaVM* is a pointer to the JNIInvokeInterface* (see the enum
+  // comment above): dereference once to reach the table, then index.
+  void** vm_table = *(void***)g_td_java_vm;
+  if (vm_table == NULL) {
+    td_log(1, "jni vm table is NULL");
+    return NULL;
+  }
+  typedef int32_t (*GetEnvFn)(void*, void**, int32_t);
+  typedef int32_t (*AttachFn)(void*, void**, void*);
+  GetEnvFn get_env = (GetEnvFn)vm_table[TD_JVM_IDX_GET_ENV];
+  void* env = NULL;
+  if (get_env != NULL) {
+    int32_t rc = get_env(g_td_java_vm, &env, TD_JNI_VERSION_1_6);
+    if (rc == TD_JNI_OK && env != NULL) {
+      g_td_env = env;
+      return env;
+    }
+    // Expected on a thread the VM has not attached yet (JNI_EDETACHED
+    // -2); unexpected for any other code (JNI_EVERSION -3 means the
+    // version itself was refused). Either way the attach below is the
+    // next step, and the code is logged so the device log tells the
+    // two apart.
+    td_log(1, "jni GetEnv failed: %d", (int)rc);
+  }
+  AttachFn attach = (AttachFn)vm_table[TD_JVM_IDX_ATTACH_CURRENT_THREAD];
+  if (attach != NULL) {
+    TdJavaVMAttachArgs args;
+    args.version = TD_JNI_VERSION_1_6;
+    args.name = "TieDirect";
+    args.group = NULL;
+    void* attached_env = NULL;
+    int32_t rc = attach(g_td_java_vm, &attached_env, &args);
+    if (rc == TD_JNI_OK && attached_env != NULL) {
+      g_td_env = attached_env;
+      g_td_env_attached = 1;
+      td_log(0, "jni thread attached");
+      return attached_env;
+    }
+    td_log(1, "jni attach failed %d", (int)rc);
+  }
+  return NULL;
+}
+
+// Detach this thread from the VM, but only when td_jni_env attached
+// it (g_td_env_attached). The main thread and Java-originated threads
+// are never detached: their env came from GetEnv. Stage 2 spawns no
+// runtime-owned threads, so nothing calls this yet; it exists for
+// runtime-owned threads added later, which must call it before they
+// exit (an attached thread that exits without detaching leaks its
+// JNIEnv*).
+void td_jni_detach_current_thread(void) {
+  if (!g_td_env_attached || g_td_java_vm == NULL) return;
+  void** vm_table = *(void***)g_td_java_vm;
+  if (vm_table == NULL) return;
+  typedef int32_t (*DetachFn)(void*);
+  DetachFn detach =
+      (DetachFn)vm_table[TD_JVM_IDX_DETACH_CURRENT_THREAD];
+  if (detach != NULL) detach(g_td_java_vm);
+  g_td_env = NULL;
+  g_td_env_attached = 0;
+}
+
+// File scope (not function-static) so td_test_reset_jni can forget a
+// filled cache and simulate a fresh process (D-INT-41).
+static int g_td_jni_cache_ready = 0;
+
+// Once-guard for td_register_carrier_natives (D-INT-45). Set only after
+// a full pass (activity + receiver attempts); early returns on a
+// missing JNIEnv/activity leave it clear so a later init retries.
+static int g_td_carrier_natives_registered = 0;
+
+void td_jni_init_cache(void) {
+  if (g_td_jni_cache_ready) return;
+  void* env = td_jni_env();
+  if (env == NULL) {
+    // No JVM (host runs) or the VM never arrived (D-INT-41 state):
+    // slots stay zero. Loud, not silent: the 9th device log proved a
+    // silent return here is indistinguishable from "never ran".
+    td_log(1, "jni cache init skipped: no JNIEnv");
+    return;
+  }
+  for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
+    const TdJniCacheItem* item = &kTdJniCacheItems[n];
+    void* cls = td_jni_find_class(env, item->class_name);
+    if (cls == NULL) {
+      td_jni_describe_exception(env);
+      td_panic("jni cache init: FindClass failed", 0, 0);
+    }
+    void* global = td_jni_new_global_ref(env, cls);
+    if (global == NULL) {
+      td_jni_describe_exception(env);
+      td_panic("jni cache init: NewGlobalRef failed", 0, 0);
+    }
+    *kTdJniClassSlots[n] = global;
+    void* mid = td_jni_get_method_id(env, global, item->method_name,
+                                     item->descriptor);
+    if (mid == NULL) {
+      td_jni_describe_exception(env);
+      td_panic("jni cache init: GetMethodID failed", 0, 0);
+    }
+    *kTdJniMethodSlots[n] = mid;
+    // One line per item (D-INT-42): the next device log must show
+    // which method IDs were obtained, and the eight lines double as
+    // the new package's identity markers (the old package logs none).
+    td_log(0, "jni cache slot %d %s.%s ok", (int)n, item->class_name,
+           item->method_name);
+  }
+  g_td_jni_cache_ready = 1;
+}
+
+void* td_jni_cached_class(int32_t slot) {
+  if (slot < 0 || slot >= TD_JNI_CACHE_COUNT) return NULL;
+  return *kTdJniClassSlots[slot];
+}
+
+void* td_jni_cached_method(int32_t slot) {
+  if (slot < 0 || slot >= TD_JNI_CACHE_COUNT) return NULL;
+  return *kTdJniMethodSlots[slot];
+}
+
+// ---------------------------------------------------------------------------
+// Input pump (D-INT-26, stage-2 §5.2). Aster aui_on_input shape, design
+// only: ALooper_prepare + AInputQueue_attachLooper + td_on_input;
+// AKEYCODE_BACK (4) down -> ANativeActivity_finish once (g_td_finished
+// guard); every other event is finished unconsumed. Host builds cannot
+// see a real looper: the pump no-ops when the libandroid functions
+// are absent (weak symbols), and the runtime tests stub them.
+// ---------------------------------------------------------------------------
+
+static ANativeActivity* g_td_activity = NULL;
+static ALooper* g_td_looper = NULL;
+static AInputQueue* g_td_input_queue = NULL;
+static volatile int g_td_finished = 0;
+static void* g_td_activity_handle = NULL;
+
+#ifdef __ANDROID__
+// On Android the functions come from the NDK headers (strong refs;
+// the linker adds -landroid, so a missing libandroid fails the link
+// instead of silently disabling the pump).
+static int td_input_fns_available(void) { return 1; }
+#else
+static int td_input_fns_available(void) {
+  return ALooper_forThread != NULL && ALooper_prepare != NULL &&
+         AInputQueue_attachLooper != NULL &&
+         AInputQueue_detachLooper != NULL &&
+         AInputQueue_getEvent != NULL &&
+         AInputQueue_preDispatchEvent != NULL &&
+         AInputQueue_finishEvent != NULL &&
+         AInputEvent_getType != NULL && AKeyEvent_getAction != NULL &&
+         AKeyEvent_getKeyCode != NULL && ANativeActivity_finish != NULL;
+}
+#endif
+
+#ifdef __ANDROID__
+// The NDK callback fields take (ANativeActivity*, AInputQueue*); the
+// public runtime functions take void* so the header needs no Android
+// types. These shims bridge the two spellings.
+static void td_on_input_queue_created_android(ANativeActivity* activity,
+                                              AInputQueue* queue) {
+  td_on_input_queue_created((void*)activity, (void*)queue);
+}
+static void td_on_input_queue_destroyed_android(ANativeActivity* activity,
+                                                AInputQueue* queue) {
+  td_on_input_queue_destroyed((void*)activity, (void*)queue);
+}
+#endif
+
+// Forward: resolves the receiver class, defined next to
+// td_register_receiver (D-INT-42).
+static void* td_carrier_receiver_class(void* env, void* activity_class,
+                                       int quiet_missing);
+// Forward: the running Activity's jobject, defined with the JNI
+// builtins below.
+static void* td_activity_jobject(void);
+
+// Register the carrier classes' native methods with the VM (D-INT-45).
+// The three entries below are the complete set of native methods in the
+// emitted DEX, read from carrier_templates.cpp + the DEX method table
+// and cross-checked against the .so's exported Java_* symbols:
+//   TieDirectActivity.nativeOnPermissionResult(JI[Ljava/lang/String;[I)V
+//   TieDirectActivity.nativeOnActivityResult(JIILandroid/content/Intent;)V
+//   TieDirectReceiver.nativeOnBroadcast(JLjava/lang/String;)V
+// Each method is registered only when its class actually declares it
+// (GetMethodID probe, miss = info-level skip), so a plain
+// NativeActivity app -- no DEX carrier at all -- registers nothing.
+// RegisterNatives hands ART the C function pointer directly, so no
+// by-name lookup is needed: static registration is invisible on device
+// because the .so is loaded by the framework with android_dlopen_ext in
+// the class-loader namespace, never via System.loadLibrary (twelfth
+// retest: UnsatisfiedLinkError on nativeOnPermissionResult after the
+// dialog was answered, although llvm-nm shows the Java_* symbols in
+// the .so). JNI_OnLoad cannot do this: it has no activity instance and
+// the app classes are invisible to its FindClass.
+void td_register_carrier_natives(void) {
+  if (g_td_carrier_natives_registered) return;
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "register natives: no JNIEnv");
+    return;
+  }
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
+    td_log(1, "register natives: no activity");
+    return;
+  }
+  void* activity_class = td_jni_get_object_class(env, activity);
+  if (td_jni_failed(env, activity_class, "GetObjectClass (activity)"))
+    return;
+  // The Activity's native methods. Each entry pairs the DEX method
+  // (name + JNI signature, exactly as emitted) with the C function the
+  // backend forwarder branch would have reached. The probe MUST use
+  // GetStaticMethodID: the carrier natives are static (DEX
+  // access_flags 0x109, public|static|native), and GetMethodID
+  // resolves instance methods only -- the D-INT-45 probe with
+  // GetMethodID returned NULL + NoSuchMethodError for all three on
+  // device (13th/14th logs: "not declared, skipped"), which left
+  // RegisterNatives uncalled and the Java callback path dead (14th
+  // log: UnsatisfiedLinkError on nativeOnPermissionResult after the
+  // dialog was answered).
+  static const TdJNINativeMethod kActivityNatives[] = {
+      {"nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V",
+       (void*)td_on_permission_result},
+      {"nativeOnActivityResult", "(JIILandroid/content/Intent;)V",
+       (void*)td_on_activity_result},
+  };
+  for (size_t i = 0;
+       i < sizeof(kActivityNatives) / sizeof(kActivityNatives[0]); ++i) {
+    const TdJNINativeMethod* m = &kActivityNatives[i];
+    void* mid = td_jni_get_static_method_id(env, activity_class, m->name,
+                                            m->signature);
+    if (mid == NULL) {
+      // D-INT-46: describe the exception before clearing it, so the
+      // reason is visible on device -- the 13th log only said "not
+      // declared, skipped" while the methods were declared, which hid
+      // the probe bug for a full round. The miss stays expected for a
+      // carrier-less app, so the sticky error flag is reset to keep
+      // that contract (a probe miss is not a JNI error).
+      td_jni_describe_exception(env);
+      td_set_last_jni_error(0);
+      td_log(0, "register natives: %s not declared, skipped", m->name);
+      continue;
+    }
+    int32_t rc = td_jni_register_natives(env, activity_class, m, 1);
+    if (rc == 0) {
+      td_log(0, "registered native %s %s", m->name, m->signature);
+    } else {
+      td_jni_describe_exception(env);
+      td_log(1, "register natives failed: %s", m->name);
+    }
+  }
+  // The receiver's native method, via the shared class resolution
+  // (D-INT-42). Absent when the DEX has no receiver class: that is the
+  // expected state for a carrier-less app, so the helper clears the
+  // ClassNotFoundException quietly (quiet_missing=1) and this logs an
+  // info-level skip instead of a warn.
+  void* recv_class = td_carrier_receiver_class(env, activity_class, 1);
+  if (recv_class == NULL) {
+    td_log(0, "register natives: no receiver class, skipped");
+  } else {
+    static const TdJNINativeMethod kBroadcastNative = {
+        "nativeOnBroadcast", "(JLjava/lang/String;)V",
+        (void*)td_on_broadcast};
+    void* mid = td_jni_get_static_method_id(env, recv_class,
+                                            kBroadcastNative.name,
+                                            kBroadcastNative.signature);
+    if (mid == NULL) {
+      // D-INT-46: describe first, same as the activity probes above.
+      td_jni_describe_exception(env);
+      td_set_last_jni_error(0);
+      td_log(0, "register natives: %s not declared, skipped",
+             kBroadcastNative.name);
+    } else if (td_jni_register_natives(env, recv_class, &kBroadcastNative,
+                                       1) == 0) {
+      td_log(0, "registered native %s %s", kBroadcastNative.name,
+             kBroadcastNative.signature);
+    } else {
+      td_jni_describe_exception(env);
+      td_log(1, "register natives failed: %s", kBroadcastNative.name);
+    }
+    td_jni_delete_local_ref(env, recv_class);
+  }
+  td_jni_delete_local_ref(env, activity_class);
+  g_td_carrier_natives_registered = 1;
+}
+
+// Forward: the destroy hook (D-INT-47), defined next to
+// td_register_receiver; td_input_init wires it into the callbacks.
+static void td_on_destroy(void* activity);
+#ifdef __ANDROID__
+static void td_on_destroy_android(ANativeActivity* activity);
+#endif
+
+void td_input_init(void* activity) {
+  if (activity == NULL) return;
+  ANativeActivity* act = (ANativeActivity*)activity;
+  g_td_activity = act;
+  // D-INT-41: take the JavaVM from the activity struct and fill the
+  // JNI cache now. NativeActivity loads the .so with
+  // android_dlopen_ext (class-loader namespace), never via
+  // System.loadLibrary, so the VM never calls JNI_OnLoad and
+  // g_td_java_vm stayed NULL: every JNI builtin then failed silently
+  // (td_jni_env() == NULL -> early return, no log), which is why the
+  // permission dialog never appeared and logcat showed zero
+  // TieDirect lines. This runs on the main thread, before __td_init
+  // and the 创建完毕 handler, so every JNI call the handler makes has
+  // a live env. Idempotent: the cache fill is guarded by
+  // g_td_jni_cache_ready, and a later JNI_OnLoad (if the .so is ever
+  // loaded via System.loadLibrary) saves the same VM again.
+  if (act->vm != NULL) {
+    g_td_java_vm = act->vm;
+    td_log(0, "jni vm captured");
+    td_jni_init_cache();
+    // D-INT-45: register the carrier natives explicitly (RegisterNatives
+    // with direct C function pointers). Static registration is invisible
+    // on device (android_dlopen_ext load path, no System.loadLibrary),
+    // so without this the permission/activity-result/broadcast callbacks
+    // die in UnsatisfiedLinkError the moment the carrier calls them.
+    td_register_carrier_natives();
+  } else {
+    td_log(1, "jni vm missing: ANativeActivity->vm is NULL");
+  }
+  if (act->callbacks == NULL) return;
+  // The backend wrapper assigns the same pair in emitted code; this
+  // re-assignment is idempotent and keeps the runtime correct when
+  // the activity is set up without going through the wrapper.
+#ifdef __ANDROID__
+  act->callbacks->onInputQueueCreated = td_on_input_queue_created_android;
+  act->callbacks->onInputQueueDestroyed =
+      td_on_input_queue_destroyed_android;
+  // D-INT-47: the destroy hook unregisters the broadcast receiver
+  // (V6 back-key exit leaked it: IntentReceiverLeaked ERROR on every
+  // exit, 16th device log). The framework calls onDestroy after
+  // ANativeActivity_finish; without this the system force-unregisters
+  // the receiver at destroy and reports the leak.
+  act->callbacks->onDestroy = td_on_destroy_android;
+#else
+  act->callbacks->onInputQueueCreated = td_on_input_queue_created;
+  act->callbacks->onInputQueueDestroyed = td_on_input_queue_destroyed;
+  act->callbacks->onDestroy = td_on_destroy;
+#endif
+}
+
+void td_on_input_queue_created(void* activity, void* queue) {
+  (void)activity;
+  if (queue == NULL) return;
+  g_td_input_queue = (AInputQueue*)queue;
+  if (!td_input_fns_available()) return;
+  ALooper* looper = ALooper_forThread();
+  if (looper == NULL) looper = ALooper_prepare(1);
+  if (looper == NULL) return;
+  g_td_looper = looper;
+  AInputQueue_attachLooper((AInputQueue*)queue, looper, 1, td_on_input,
+                           NULL);
+}
+
+void td_on_input_queue_destroyed(void* activity, void* queue) {
+  (void)activity;
+  if (queue == NULL) return;
+  if (g_td_input_queue == (AInputQueue*)queue) g_td_input_queue = NULL;
+  g_td_looper = NULL;
+  if (!td_input_fns_available()) return;
+  AInputQueue_detachLooper((AInputQueue*)queue);
+}
+
+int32_t td_on_input(int32_t fd, int32_t events, void* data) {
+  (void)fd;
+  (void)events;
+  (void)data;
+  AInputQueue* queue = g_td_input_queue;
+  if (queue == NULL || !td_input_fns_available()) return 1;
+  AInputEvent* ev = NULL;
+  while (AInputQueue_getEvent(queue, &ev) >= 0) {
+    if (ev == NULL) continue;
+    // Pre-dispatched by the framework (e.g. IME): already consumed,
+    // do not finish it again (native_app_glue shape).
+    if (AInputQueue_preDispatchEvent(queue, ev) != 0) continue;
+    int32_t handled = 0;
+    if (AInputEvent_getType(ev) == 1 /* AINPUT_EVENT_TYPE_KEY */) {
+      int32_t action = AKeyEvent_getAction(ev);
+      int32_t code = AKeyEvent_getKeyCode(ev);
+      if (code == 4 /* AKEYCODE_BACK */ && action == 0 /* ACTION_DOWN */) {
+        if (g_td_finished == 0) {
+          g_td_finished = 1;
+          if (g_td_activity != NULL) {
+            ANativeActivity_finish(g_td_activity);
+          }
+        }
+        handled = 1;
+      }
+    }
+    // Motion and all other keys: not consumed by stage 2 (S2-N24).
+    AInputQueue_finishEvent(queue, ev, handled);
+  }
+  return 1;
+}
+
+void td_set_activity_handle(void* handle) {
+  g_td_activity_handle = handle;
+  if (handle == NULL || g_td_activity == NULL) return;
+  // Best-effort mNativeHandle write (stage-2 §2.3, main path): the
+  // carrier class is resolved from the activity instance itself
+  // (GetObjectClass), so no app package is needed. Any failure leaves
+  // the global handle as the fallback; forwarders fall back to it.
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "activity handle: no JNIEnv, mNativeHandle not written");
+    return;
+  }
+  void* activity_obj = g_td_activity->clazz;
+  if (activity_obj == NULL) return;
+  void* cls = td_jni_get_object_class(env, activity_obj);
+  if (td_jni_failed(env, cls, "GetObjectClass (activity)")) return;
+  void* fid = td_jni_get_field_id(env, cls, "mNativeHandle", "J");
+  if (td_jni_failed(env, fid, "GetFieldID mNativeHandle")) {
+    td_jni_delete_local_ref(env, cls);
+    return;
+  }
+  td_jni_set_long_field(env, activity_obj, fid, (int64_t)handle);
+  if (td_jni_check_exception_logged(env, "SetLongField mNativeHandle")) {
+    td_log(1, "mNativeHandle write failed");
+  } else {
+    td_log(0, "activity handle set");
+  }
+  td_jni_delete_local_ref(env, cls);
+}
+
+void* td_activity_handle(void) { return g_td_activity_handle; }
+
+// ---------------------------------------------------------------------------
+// Pending-callback tables (stage-2 §3.2/§3.5).
+// ---------------------------------------------------------------------------
+
+typedef struct {
+  int32_t in_use;
+  int32_t kind;
+  int32_t code;
+  void* handle;
+  int32_t event_no;
+} TdRequestEntry;
+
+static TdRequestEntry g_td_requests[TD_REQUEST_MAX];
+
+int td_request_register(int32_t kind, int32_t code, void* handle,
+                        int32_t event_no) {
+  if (handle == NULL) return 0;
+  for (int i = 0; i < TD_REQUEST_MAX; ++i) {
+    if (g_td_requests[i].in_use && g_td_requests[i].kind == kind &&
+        g_td_requests[i].code == code) {
+      g_td_requests[i].handle = handle;
+      g_td_requests[i].event_no = event_no;
+      return 1;
+    }
+  }
+  for (int i = 0; i < TD_REQUEST_MAX; ++i) {
+    if (!g_td_requests[i].in_use) {
+      g_td_requests[i].in_use = 1;
+      g_td_requests[i].kind = kind;
+      g_td_requests[i].code = code;
+      g_td_requests[i].handle = handle;
+      g_td_requests[i].event_no = event_no;
+      return 1;
+    }
+  }
+  td_log(1, "request table full (kind=%d code=%d)", (int)kind, (int)code);
+  return 0;
+}
+
+int td_request_lookup(int32_t kind, int32_t code, void** handle_out,
+                      int32_t* event_no_out) {
+  for (int i = 0; i < TD_REQUEST_MAX; ++i) {
+    if (g_td_requests[i].in_use && g_td_requests[i].kind == kind &&
+        g_td_requests[i].code == code) {
+      if (handle_out != NULL) *handle_out = g_td_requests[i].handle;
+      if (event_no_out != NULL) *event_no_out = g_td_requests[i].event_no;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+void td_request_remove(int32_t kind, int32_t code) {
+  for (int i = 0; i < TD_REQUEST_MAX; ++i) {
+    if (g_td_requests[i].in_use && g_td_requests[i].kind == kind &&
+        g_td_requests[i].code == code) {
+      g_td_requests[i].in_use = 0;
+      g_td_requests[i].handle = NULL;
+      return;
+    }
+  }
+}
+
+static int g_td_receiver_in_use = 0;
+static void* g_td_receiver_handle = NULL;
+static int32_t g_td_receiver_event_no = 0;
+static char* g_td_receiver_action = NULL;  // owned copy (may be NULL)
+// Global ref to the TieDirectReceiver instance, held for the life of
+// the activity so the system cannot GC it. Released in
+// td_unregister_receiver (D-INT-47) when the activity is destroyed;
+// until then the receiver must stay alive, or a broadcast arriving
+// while the app runs would fire into a collected object.
+static void* g_td_receiver_obj = NULL;
+
+int td_receiver_register(void* handle, int32_t event_no,
+                         const char* action) {
+  if (handle == NULL) return 0;
+  if (g_td_receiver_in_use) {
+    td_log(1, "broadcast receiver already registered");
+    return 0;
+  }
+  char* copy = NULL;
+  if (action != NULL) {
+    size_t len = strlen(action);
+    copy = (char*)td_alloc((int64_t)len + 1);
+    if (copy == NULL) td_panic_alloc(0, 0);
+    memcpy(copy, action, len + 1);
+  }
+  g_td_receiver_in_use = 1;
+  g_td_receiver_handle = handle;
+  g_td_receiver_event_no = event_no;
+  g_td_receiver_action = copy;
+  return 1;
+}
+
+int td_receiver_lookup(void** handle_out, int32_t* event_no_out) {
+  if (!g_td_receiver_in_use) return 0;
+  if (handle_out != NULL) *handle_out = g_td_receiver_handle;
+  if (event_no_out != NULL) *event_no_out = g_td_receiver_event_no;
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Java->native forwarders (stage-2 §2.3/§3.3). The backend emits the
+// Java_* symbols as one-instruction branches to these helpers; all
+// conversion lives here. Conversion failures fall back to
+// refused/empty and still fire the event (design §3.3); an unknown
+// request code (or no receiver) is logged and dropped.
+// ---------------------------------------------------------------------------
+
+static TdArray* td_make_pack(int64_t count) {
+  TdArray* pack = td_array_new(8, count);
+  if (pack == NULL) td_panic_alloc(0, 0);
+  return pack;
+}
+
+void td_on_permission_result(void* env, void* clazz, int64_t handle,
+                             int32_t request_code, void* permissions,
+                             void* grant_results) {
+  (void)clazz;
+  (void)handle;
+  if (env == NULL) return;
+  void* fire_handle = NULL;
+  int32_t event_no = 0;
+  if (!td_request_lookup(TD_REQUEST_PERMISSION, request_code, &fire_handle,
+                         &event_no)) {
+    td_log(1, "permission result: unknown request code %d",
+           (int)request_code);
+    return;
+  }
+  td_request_remove(TD_REQUEST_PERMISSION, request_code);
+  void* perm_jstr = NULL;
+  char* perm = NULL;
+  int64_t perm_len = 0;
+  if (permissions != NULL &&
+      td_jni_get_array_length(env, permissions) >= 1) {
+    perm_jstr = td_jni_get_object_array_element(env, permissions, 0);
+    if (perm_jstr != NULL) {
+      perm = td_jni_copy_string(env, perm_jstr, &perm_len);
+    }
+  }
+  if (td_jni_check_exception(env)) {
+    perm = NULL;
+    perm_len = 0;
+  }
+  int granted = 0;
+  if (grant_results != NULL &&
+      td_jni_get_array_length(env, grant_results) >= 1) {
+    int32_t* elems = td_jni_get_int_array_elements(env, grant_results);
+    if (elems != NULL) {
+      granted = (elems[0] == 0);  // PERMISSION_GRANTED == 0
+      td_jni_release_int_array_elements(env, grant_results, elems,
+                                        TD_JNI_ABORT);
+    }
+  }
+  if (td_jni_check_exception(env)) granted = 0;
+  int permanent = 0;
+  if (!granted && perm_jstr != NULL) {
+    // Permanent denial = denied and shouldShowRequestPermission-
+    // Rationale == false (S2-N17). The rationale call needs the
+    // Activity instance (g_td_activity->clazz); without it the
+    // answer is unknowable and permanent stays false.
+    void* mid =
+        td_jni_cached_method(TD_JNI_CACHE_SHOULD_SHOW_RATIONALE);
+    void* activity =
+        (g_td_activity != NULL) ? g_td_activity->clazz : NULL;
+    if (mid != NULL && activity != NULL) {
+      unsigned char show =
+          td_jni_call_boolean_method(env, activity, mid, perm_jstr);
+      if (!td_jni_check_exception(env)) permanent = (show == 0);
+    }
+  }
+  TdString* perm_text =
+      td_string_from_cstr(perm != NULL ? perm : "", perm_len);
+  TdArray* pack = td_make_pack(3);
+  int64_t* slots = (int64_t*)pack->elems;
+  slots[0] = (int64_t)(intptr_t)perm_text;
+  slots[1] = granted ? 1 : 0;
+  slots[2] = permanent ? 1 : 0;
+  td_log(0, "permission result %s granted=%s permanent=%s",
+         perm != NULL ? perm : "", granted ? "真" : "假",
+         permanent ? "真" : "假");
+  td_event_fire(fire_handle, event_no, pack);
+  if (perm != NULL) free(perm);
+  if (perm_jstr != NULL) td_jni_delete_local_ref(env, perm_jstr);
+}
+
+void td_on_activity_result(void* env, void* clazz, int64_t handle,
+                           int32_t request_code, int32_t result_code,
+                           void* data) {
+  (void)clazz;
+  (void)handle;
+  if (env == NULL) return;
+  void* fire_handle = NULL;
+  int32_t event_no = 0;
+  if (!td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, request_code,
+                         &fire_handle, &event_no)) {
+    td_log(1, "activity result: unknown request code %d",
+           (int)request_code);
+    return;
+  }
+  td_request_remove(TD_REQUEST_ACTIVITY_RESULT, request_code);
+  TdString* data_text = NULL;
+  if (data != NULL) {
+    void* get_data = td_jni_cached_method(TD_JNI_CACHE_INTENT_GET_DATA);
+    void* uri = NULL;
+    if (get_data != NULL) {
+      uri = td_jni_call_object_method(env, data, get_data);
+    }
+    if (!td_jni_check_exception(env) && uri != NULL) {
+      void* to_string = td_jni_cached_method(TD_JNI_CACHE_URI_TO_STRING);
+      void* str = NULL;
+      if (to_string != NULL) {
+        str = td_jni_call_object_method(env, uri, to_string);
+      }
+      if (!td_jni_check_exception(env) && str != NULL) {
+        int64_t len = 0;
+        char* bytes = td_jni_copy_string(env, str, &len);
+        if (bytes != NULL) {
+          data_text = td_string_from_cstr(bytes, len);
+          free(bytes);
+        }
+        td_jni_delete_local_ref(env, str);
+      }
+      td_jni_delete_local_ref(env, uri);
+    }
+  }
+  TdArray* pack = td_make_pack(3);
+  int64_t* slots = (int64_t*)pack->elems;
+  slots[0] = request_code;
+  slots[1] = result_code;
+  slots[2] = (int64_t)(intptr_t)data_text;
+  td_log(0, "activity result code=%d result=%d data=%s",
+         (int)request_code, (int)result_code,
+         data_text != NULL ? data_text->data : "");
+  td_event_fire(fire_handle, event_no, pack);
+}
+
+void td_on_broadcast(void* env, void* clazz, int64_t handle, void* action) {
+  (void)clazz;
+  (void)handle;
+  if (env == NULL) return;
+  void* fire_handle = NULL;
+  int32_t event_no = 0;
+  if (!td_receiver_lookup(&fire_handle, &event_no)) {
+    td_log(1, "broadcast received with no receiver registered");
+    return;
+  }
+  TdString* action_text = NULL;
+  if (action != NULL) {
+    int64_t len = 0;
+    char* bytes = td_jni_copy_string(env, action, &len);
+    if (bytes != NULL) {
+      action_text = td_string_from_cstr(bytes, len);
+      free(bytes);
+    }
+  }
+  td_jni_check_exception(env);
+  TdArray* pack = td_make_pack(1);
+  int64_t* slots = (int64_t*)pack->elems;
+  slots[0] = (int64_t)(intptr_t)action_text;
+  td_log(0, "broadcast received %s",
+         action_text != NULL ? action_text->data : "");
+  td_event_fire(fire_handle, event_no, pack);
+}
+
+// ---------------------------------------------------------------------------
+// Permission / broadcast builtins (stage-2 §3, W5/W6). The compiler
+// resolves the 活动 methods to these; see td_runtime.h.
+// ---------------------------------------------------------------------------
+
+// The running Activity instance as a jobject (its clazz); NULL when no
+// activity is known (host runs, or before td_input_init). The
+// Activity doubles as the Context for checkSelfPermission /
+// registerReceiver.
+static void* td_activity_jobject(void) {
+  return (g_td_activity != NULL) ? g_td_activity->clazz : NULL;
+}
+
+int32_t td_request_permission(void* handle, const TdString* permission,
+                              int32_t event_no, int32_t request_code) {
+  if (handle == NULL || permission == NULL || permission->data == NULL)
+    return 0;
+  int64_t perm_len = permission->len < 0 ? 0 : permission->len;
+  // D-INT-42: log the request at entry, before any early return, so
+  // the next device log shows the handler reached this point even
+  // when the request itself cannot go out.
+  td_log(0, "request permission %.*s code=%d", (int)perm_len,
+         permission->data, (int)request_code);
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "request permission %.*s: no JNIEnv", (int)perm_len,
+           permission->data);
+    return 0;
+  }
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
+    td_log(1, "request permission %.*s: no activity", (int)perm_len,
+           permission->data);
+    return 0;
+  }
+  void* check_mid =
+      td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION);
+  void* req_mid =
+      td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS);
+  if (check_mid == NULL && req_mid == NULL) {
+    td_log(1, "request permission %.*s: no JNI bindings (cache empty)",
+           (int)perm_len, permission->data);
+    return 0;
+  }
+  char* perm_bytes = td_cstr_from_td(permission);
+  if (perm_bytes == NULL) return 0;
+  void* perm_jstr = td_jni_new_string_utf(env, perm_bytes);
+  if (td_jni_failed(env, perm_jstr, "NewStringUTF (permission)")) {
+    free(perm_bytes);
+    return 0;
+  }
+  // Already granted? Fire synchronously (S2-N15), no dialog.
+  int granted = 0;
+  if (check_mid != NULL) {
+    int32_t r = td_jni_call_int_method(env, activity, check_mid, perm_jstr);
+    if (!td_jni_check_exception(env)) granted = (r == 0);
+  }
+  if (granted) {
+    TdString* perm_text = td_string_from_cstr(perm_bytes, perm_len);
+    TdArray* pack = td_make_pack(3);
+    int64_t* slots = (int64_t*)pack->elems;
+    slots[0] = (int64_t)(intptr_t)perm_text;
+    slots[1] = 1;
+    slots[2] = 0;
+    td_log(0, "permission result %s granted=真 permanent=假", perm_bytes);
+    td_event_fire(handle, event_no, pack);
+    td_jni_delete_local_ref(env, perm_jstr);
+    free(perm_bytes);
+    return 1;
+  }
+  // Register the pending callback first (S2-N16: full -> false, no
+  // event), then issue the request. A request that never goes out
+  // (missing method, bad array, exception) drops its entry again so
+  // a later callback for this code cannot fire a stale event.
+  if (req_mid == NULL) {
+    td_jni_delete_local_ref(env, perm_jstr);
+    free(perm_bytes);
+    return 0;
+  }
+  if (!td_request_register(TD_REQUEST_PERMISSION, request_code, handle,
+                           event_no)) {
+    td_log(1, "permission queue full");
+    td_jni_delete_local_ref(env, perm_jstr);
+    free(perm_bytes);
+    return 0;
+  }
+  void* str_cls = td_jni_find_class(env, "java/lang/String");
+  void* arr = NULL;
+  if (!td_jni_failed(env, str_cls, "FindClass java/lang/String"))
+    arr = td_jni_new_object_array(env, 1, str_cls, NULL);
+  if (arr != NULL) {
+    td_jni_set_object_array_element(env, arr, 0, perm_jstr);
+    if (td_jni_check_exception(env)) arr = NULL;
+  }
+  if (arr == NULL) {
+    td_request_remove(TD_REQUEST_PERMISSION, request_code);
+    td_jni_delete_local_ref(env, perm_jstr);
+    free(perm_bytes);
+    return 0;
+  }
+  td_jni_call_void_method(env, activity, req_mid, arr, request_code);
+  if (td_jni_check_exception_logged(env, "requestPermissions")) {
+    td_request_remove(TD_REQUEST_PERMISSION, request_code);
+    td_log(1, "permission request failed");
+    td_jni_delete_local_ref(env, perm_jstr);
+    free(perm_bytes);
+    return 0;
+  }
+  td_log(0, "permission request %s code=%d", perm_bytes,
+         (int)request_code);
+  td_jni_delete_local_ref(env, perm_jstr);
+  free(perm_bytes);
+  return 1;
+}
+
+int32_t td_check_permission(const TdString* permission) {
+  if (permission == NULL || permission->data == NULL) return 0;
+  void* env = td_jni_env();
+  if (env == NULL) return 0;
+  void* activity = td_activity_jobject();
+  if (activity == NULL) return 0;
+  void* mid = td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION);
+  if (mid == NULL) return 0;
+  char* bytes = td_cstr_from_td(permission);
+  if (bytes == NULL) return 0;
+  void* jstr = td_jni_new_string_utf(env, bytes);
+  int32_t result = 1;  // PERMISSION_DENIED: the fail-closed default.
+  if (jstr != NULL) {
+    result = td_jni_call_int_method(env, activity, mid, jstr);
+    if (td_jni_check_exception(env)) result = 1;
+    td_jni_delete_local_ref(env, jstr);
+  }
+  free(bytes);
+  return result == 0 ? 1 : 0;  // PERMISSION_GRANTED == 0
+}
+
+int32_t td_should_show_rationale(const TdString* permission) {
+  if (permission == NULL || permission->data == NULL) return 0;
+  void* env = td_jni_env();
+  if (env == NULL) return 0;
+  void* activity = td_activity_jobject();
+  if (activity == NULL) return 0;
+  void* mid =
+      td_jni_cached_method(TD_JNI_CACHE_SHOULD_SHOW_RATIONALE);
+  if (mid == NULL) return 0;
+  char* bytes = td_cstr_from_td(permission);
+  if (bytes == NULL) return 0;
+  void* jstr = td_jni_new_string_utf(env, bytes);
+  unsigned char show = 0;
+  if (jstr != NULL) {
+    show = td_jni_call_boolean_method(env, activity, mid, jstr);
+    if (td_jni_check_exception(env)) show = 0;
+    td_jni_delete_local_ref(env, jstr);
+  }
+  free(bytes);
+  return show != 0 ? 1 : 0;
+}
+
+// Derive and resolve the carrier receiver class from the running
+// Activity's runtime class: "<pkg>.TieDirectActivity" ->
+// "<pkg>.TieDirectReceiver" (D-INT-42). The runtime never learns the app
+// package any other way (the carrier Activity instance IS the running
+// activity, and its class name carries the package). The receiver class
+// is resolved through the Activity's own class loader: FindClass from
+// native code resolves via the boot loader and cannot see app DEX
+// classes (D-INT-28, proven by the W0 probe on this device). Shared by
+// td_register_receiver and td_register_carrier_natives (D-INT-45).
+// Uses GetObjectClass, never FindClass: GetObjectClass of a Class object
+// yields java/lang/Class (the class of the Class object), and
+// GetObjectClass of the loader yields its ClassLoader subclass, so both
+// lookups below are correct without any FindClass call -- and
+// td_input_init's FindClass count stays at the 8 cache slots. Returns
+// NULL (with a log line) when the activity is not a carrier or the
+// receiver class is absent; the returned class is a local ref owned by
+// the caller. quiet_missing: when non-zero, a missing receiver class is
+// treated as an expected probe miss (D-INT-45: a carrier-less app has
+// no receiver class): the ClassNotFoundException is cleared quietly,
+// with no warn and no sticky error flag, and the caller logs an
+// info-level skip. When zero (td_register_receiver), the miss is loud,
+// as before -- there the user explicitly asked for a receiver.
+static void* td_carrier_receiver_class(void* env, void* activity_class,
+                                       int quiet_missing) {
+  void* class_class = td_jni_get_object_class(env, activity_class);
+  if (td_jni_failed(env, class_class, "GetObjectClass (java/lang/Class)"))
+    return NULL;
+  void* get_name = td_jni_get_method_id(env, class_class, "getName",
+                                        "()Ljava/lang/String;");
+  if (td_jni_failed(env, get_name, "GetMethodID Class.getName")) return NULL;
+  void* name_jstr =
+      td_jni_call_object_method(env, activity_class, get_name);
+  if (td_jni_failed(env, name_jstr, "Class.getName call")) return NULL;
+  int64_t name_len = 0;
+  char* name = td_jni_copy_string(env, name_jstr, &name_len);
+  td_jni_delete_local_ref(env, name_jstr);
+  if (name == NULL) {
+    td_log(1, "register receiver: activity class name unreadable");
+    return NULL;
+  }
+  // "com.example.demo.TieDirectActivity" (dots) -> the receiver
+  // binary name "com.example.demo.TieDirectReceiver" (dots:
+  // ClassLoader.loadClass takes the binary name, not the slash form).
+  // Both suffixes are 18 chars, so the length does not change.
+  const char* kActivitySuffix = ".TieDirectActivity";
+  const char* kReceiverSuffix = ".TieDirectReceiver";
+  size_t nlen = strlen(name);
+  size_t slen = strlen(kActivitySuffix);
+  if (nlen <= slen || strcmp(name + nlen - slen, kActivitySuffix) != 0) {
+    td_log(1, "broadcast receiver: activity is not a TieDirect carrier (%s)",
+           name);
+    free(name);
+    return NULL;
+  }
+  char* recv_name = (char*)td_alloc((int64_t)nlen + 1);
+  if (recv_name == NULL) td_panic_alloc(0, 0);
+  memcpy(recv_name, name, nlen + 1);
+  memcpy(recv_name + nlen - slen, kReceiverSuffix, slen + 1);
+  free(name);
+  void* get_loader = td_jni_get_method_id(env, class_class,
+                                          "getClassLoader",
+                                          "()Ljava/lang/ClassLoader;");
+  if (td_jni_failed(env, get_loader, "GetMethodID Class.getClassLoader")) {
+    free(recv_name);
+    return NULL;
+  }
+  void* loader = td_jni_call_object_method(env, activity_class, get_loader);
+  if (td_jni_failed(env, loader, "Class.getClassLoader call")) {
+    free(recv_name);
+    return NULL;
+  }
+  void* loader_class = td_jni_get_object_class(env, loader);
+  if (td_jni_failed(env, loader_class,
+                    "GetObjectClass (java/lang/ClassLoader)")) {
+    free(recv_name);
+    return NULL;
+  }
+  void* load_class = td_jni_get_method_id(env, loader_class, "loadClass",
+                                          "(Ljava/lang/String;)Ljava/lang/Class;");
+  if (td_jni_failed(env, load_class, "GetMethodID ClassLoader.loadClass")) {
+    free(recv_name);
+    return NULL;
+  }
+  void* recv_name_jstr = td_jni_new_string_utf(env, recv_name);
+  if (td_jni_failed(env, recv_name_jstr, "NewStringUTF (receiver name)")) {
+    free(recv_name);
+    return NULL;
+  }
+  void* recv_class =
+      td_jni_call_object_method1(env, loader, load_class, recv_name_jstr);
+  td_jni_delete_local_ref(env, recv_name_jstr);
+  if (recv_class == NULL) {
+    if (quiet_missing) {
+      // Absence is the expected state here; clear quietly (a loadClass
+      // failure for any other reason is swallowed the same way -- the
+      // receiver is a generated carrier class with no static
+      // initializer, so in practice absence is the only cause).
+      td_jni_clear_exception(env);
+    } else {
+      td_jni_failed(env, NULL, "ClassLoader.loadClass");
+    }
+    free(recv_name);
+    return NULL;
+  }
+  if (td_jni_check_exception(env)) {
+    free(recv_name);
+    return NULL;
+  }
+  free(recv_name);
+  return recv_class;
+}
+
+// android.content.Context receiver flags (API 34+; D-INT-46).
+// RECEIVER_EXPORTED (2): the receiver accepts broadcasts from other
+// apps and the system. RECEIVER_NOT_EXPORTED (4): only the app's own
+// broadcasts. The demo uses EXPORTED: the V7 trigger is
+// `adb shell am broadcast` from outside the app.
+#define TD_RECEIVER_EXPORTED 2
+#define TD_RECEIVER_NOT_EXPORTED 4
+
+int32_t td_register_receiver(void* handle, const TdString* action,
+                             int32_t event_no) {
+  if (handle == NULL || action == NULL || action->data == NULL) return 0;
+  int64_t action_len = action->len < 0 ? 0 : action->len;
+  td_log(0, "register receiver action=%.*s", (int)action_len,
+         action->data);
+  // Single receiver (S2-N20): a second registration fails before any
+  // JNI work, so no second system receiver is ever created.
+  void* out_h = NULL;
+  int32_t out_ev = 0;
+  if (td_receiver_lookup(&out_h, &out_ev)) {
+    td_log(1, "broadcast receiver already registered");
+    return 0;
+  }
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "register receiver: no JNIEnv");
+    return 0;
+  }
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
+    td_log(1, "register receiver: no activity");
+    return 0;
+  }
+  // Derive the carrier receiver class from the running Activity's
+  // runtime class (D-INT-42; helper shared with
+  // td_register_carrier_natives, D-INT-45).
+  void* activity_class = td_jni_get_object_class(env, activity);
+  if (td_jni_failed(env, activity_class, "GetObjectClass (activity)"))
+    return 0;
+  void* recv_class = td_carrier_receiver_class(env, activity_class, 0);
+  if (recv_class == NULL) return 0;
+  void* ctor = td_jni_get_method_id(env, recv_class, "<init>", "()V");
+  if (td_jni_failed(env, ctor, "GetMethodID TieDirectReceiver.<init>")) {
+    return 0;
+  }
+  void* receiver = td_jni_new_object0(env, recv_class, ctor);
+  if (td_jni_failed(env, receiver, "TieDirectReceiver.<init> call")) {
+    return 0;
+  }
+  void* fid = td_jni_get_field_id(env, recv_class, "mNativeHandle", "J");
+  if (td_jni_failed(env, fid, "GetFieldID TieDirectReceiver.mNativeHandle"))
+    return 0;
+  td_jni_set_long_field(env, receiver, fid, (int64_t)handle);
+  if (td_jni_check_exception_logged(env, "SetLongField mNativeHandle")) {
+    return 0;
+  }
+  void* global = td_jni_new_global_ref(env, receiver);
+  if (global == NULL) {
+    td_log(1, "register receiver: NewGlobalRef failed");
+    return 0;
+  }
+  // IntentFilter(action).
+  void* filter_class =
+      td_jni_cached_class(TD_JNI_CACHE_INTENT_FILTER_INIT);
+  void* filter_ctor =
+      td_jni_cached_method(TD_JNI_CACHE_INTENT_FILTER_INIT);
+  if (filter_class == NULL || filter_ctor == NULL) return 0;
+  char* action_bytes = td_cstr_from_td(action);
+  if (action_bytes == NULL) return 0;
+  void* action_jstr = td_jni_new_string_utf(env, action_bytes);
+  if (action_jstr == NULL || td_jni_check_exception(env)) {
+    free(action_bytes);
+    return 0;
+  }
+  void* filter =
+      td_jni_new_object1(env, filter_class, filter_ctor, action_jstr);
+  if (filter == NULL || td_jni_check_exception(env)) {
+    free(action_bytes);
+    return 0;
+  }
+  // Context.registerReceiver(receiver, filter) on the Activity.
+  // D-INT-46: prefer the API 34+ 3-arg overload
+  // registerReceiver(BroadcastReceiver, IntentFilter, int) with
+  // RECEIVER_EXPORTED. The 2-arg overload throws SecurityException
+  // for non-system broadcasts when the app targets API 34+ ("One of
+  // RECEIVER_EXPORTED or RECEIVER_NOT_EXPORTED should be specified
+  // when a receiver isn't being registered exclusively for system
+  // broadcasts") -- the 13th/14th device logs' "broadcast
+  // registerReceiver failed" on Android 16, targetSdk 35, custom
+  // action com.example.permissiondemo.PING. The 3-arg overload exists
+  // only on API 34+, so resolve it lazily; when absent (older
+  // device), fall back to the cached 2-arg method, which is the
+  // correct form there. EXPORTED, not NOT_EXPORTED: the V7 trigger is
+  // `adb shell am broadcast` from outside the app, which a
+  // NOT_EXPORTED receiver never receives. (Exporting a receiver for
+  // the app's own action means any app can send that action; the
+  // handler only logs, which the demo accepts.)
+  void* reg_mid = td_jni_cached_method(TD_JNI_CACHE_REGISTER_RECEIVER);
+  if (reg_mid == NULL) {
+    free(action_bytes);
+    return 0;
+  }
+  void* ctx_class = td_jni_cached_class(TD_JNI_CACHE_REGISTER_RECEIVER);
+  void* reg3_mid = NULL;
+  if (ctx_class != NULL) {
+    reg3_mid = td_jni_get_method_id(
+        env, ctx_class, "registerReceiver",
+        "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;I)"
+        "Landroid/content/Intent;");
+    if (reg3_mid == NULL) td_jni_clear_exception(env);  // API < 34
+  }
+  if (reg3_mid != NULL) {
+    td_jni_call_object_method3(env, activity, reg3_mid, global, filter,
+                               TD_RECEIVER_EXPORTED);
+  } else {
+    td_jni_call_object_method2(env, activity, reg_mid, global, filter);
+  }
+  if (td_jni_check_exception_logged(env, "registerReceiver")) {
+    td_log(1, "broadcast registerReceiver failed");
+    free(action_bytes);
+    return 0;
+  }
+  // Only now commit the table entry (the system registration is live).
+  if (!td_receiver_register(handle, event_no, action_bytes)) {
+    free(action_bytes);
+    return 0;
+  }
+  g_td_receiver_obj = global;
+  // D-INT-46: name the overload actually used, so the next device
+  // log proves the 3-arg path was taken (not the 2-arg form that
+  // throws on API 34+).
+  td_log(0, "broadcast receiver registered %s via %s", action_bytes,
+         reg3_mid != NULL ? "registerReceiver 3-arg (flags=2)"
+                          : "registerReceiver 2-arg");
+  free(action_bytes);
+  return 1;
+}
+
+// Drop the single-receiver table entry (and the held global ref):
+// the shared clearing path for the destroy hook and the test reset.
+static void td_receiver_clear_state(void) {
+  g_td_receiver_in_use = 0;
+  g_td_receiver_handle = NULL;
+  g_td_receiver_event_no = 0;
+  if (g_td_receiver_action != NULL) {
+    free(g_td_receiver_action);
+    g_td_receiver_action = NULL;
+  }
+  g_td_receiver_obj = NULL;
+}
+
+// D-INT-47: unregister the single broadcast receiver from the system
+// (Context.unregisterReceiver, resolved lazily from the cached
+// Context class -- the method exists since API 1, so no overload
+// fallback is needed). Called from the onDestroy hook when the
+// activity is destroyed; idempotent, because the table entry is
+// cleared on the first call, so a second destroy (or a destroy with
+// no receiver at all) is a silent no-op and never calls
+// unregisterReceiver. The table is cleared whether the call
+// succeeded or threw (a receiver that threw is already gone, and
+// destroy never runs twice); only the "cannot even attempt" paths
+// (no JNIEnv/activity/class/method) return early and leave the
+// state, since there is nothing to clean up with.
+static void td_unregister_receiver(void) {
+  if (!g_td_receiver_in_use) return;
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "broadcast unregister: no JNIEnv");
+    return;
+  }
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
+    td_log(1, "broadcast unregister: no activity");
+    return;
+  }
+  void* ctx_class = td_jni_cached_class(TD_JNI_CACHE_REGISTER_RECEIVER);
+  if (ctx_class == NULL) {
+    td_log(1, "broadcast unregister: no Context class");
+    return;
+  }
+  void* unreg_mid = td_jni_get_method_id(
+      env, ctx_class, "unregisterReceiver",
+      "(Landroid/content/BroadcastReceiver;)V");
+  if (td_jni_failed(env, unreg_mid,
+                    "GetMethodID Context.unregisterReceiver")) {
+    return;
+  }
+  void* receiver = g_td_receiver_obj;
+  const char* action =
+      g_td_receiver_action != NULL ? g_td_receiver_action : "";
+  td_jni_call_void_method1(env, activity, unreg_mid, receiver);
+  if (td_jni_check_exception_logged(env, "unregisterReceiver")) {
+    td_log(1, "broadcast unregisterReceiver failed");
+  } else {
+    td_log(0, "broadcast receiver unregistered %s", action);
+  }
+  // The system no longer holds the receiver (or never will again):
+  // drop our global ref so the TieDirectReceiver instance can be
+  // collected, then clear the table entry.
+  if (receiver != NULL) td_jni_delete_global_ref(env, receiver);
+  td_receiver_clear_state();
+}
+
+// D-INT-47: the Activity-destroy hook. The framework calls
+// callbacks->onDestroy after ANativeActivity_finish (the V6 back-key
+// path) and on any other destroy; the only teardown stage 2 needs
+// here is the receiver unregister -- the input pump detaches its
+// looper through onInputQueueDestroyed, which runs before this.
+static void td_on_destroy(void* activity) {
+  (void)activity;
+  td_unregister_receiver();
+}
+
+#ifdef __ANDROID__
+// The NDK callback field takes (ANativeActivity*); the public runtime
+// function takes void*, so this shim bridges the two spellings (same
+// pattern as the input-queue shims above td_input_init).
+static void td_on_destroy_android(ANativeActivity* activity) {
+  td_on_destroy((void*)activity);
+}
+#endif
+
+void td_test_reset_receiver(void) {
+  td_receiver_clear_state();
+}
+
+// Test-only: forget the JavaVM/JNIEnv* and the JNI cache (simulates a
+// fresh process in which JNI_OnLoad never ran, i.e. the NativeActivity
+// load path, D-INT-41). Follows td_test_reset_receiver. Never called
+// by app code.
+void td_test_reset_jni(void) {
+  g_td_java_vm = NULL;
+  g_td_env = NULL;
+  g_td_env_attached = 0;
+  g_td_jni_cache_ready = 0;
+  g_td_carrier_natives_registered = 0;
+  for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
+    *kTdJniClassSlots[n] = NULL;
+    *kTdJniMethodSlots[n] = NULL;
+  }
+}

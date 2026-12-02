@@ -74,6 +74,8 @@ struct BuildOptions {
   std::string key_alias;
   std::string keystore_password_file;
   std::string keystore_password;  // 已解析的 release 口令（文件 > 环境变量 > 空）；永不由命令行明文传入
+  std::string android_jar;  // --android-jar，显式平台 jar 路径；空 = 不加载
+                            // 平台 jar（W9 集成，选项 B：问候程序不受影响）
   int page_size = 4096;
   int min_sdk = -1;     // -1 = 取工程配置
   int target_sdk = -1;  // -1 = 取工程配置

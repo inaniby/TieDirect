@@ -207,6 +207,47 @@ def main():
     check("new-language-fr",
           rc == 2 and "CLI-033" in err, f"rc={rc} err={err!r}")
 
+    # ---- new --permission-demo（W10，设计 §7.2/§8.1）----
+    # 无工程名时默认 permission-demo（含 --apk 的含义）。
+    rc, out, err = run(["new", "--permission-demo", "--no-git"], cwd=work)
+    demo = os.path.join(work, "permission-demo")
+    demo_proj = os.path.join(demo, "tiedirect.proj")
+    demo_main = os.path.join(demo, "src", "main.t")
+    check("new-permission-demo-default",
+          rc == 0 and os.path.isfile(demo_proj) and os.path.isfile(demo_main),
+          f"rc={rc} err={err!r}")
+    if os.path.isfile(demo_proj) and os.path.isfile(demo_main):
+        ptext = open(demo_proj, encoding="utf-8").read()
+        mtext = open(demo_main, encoding="utf-8").read()
+        check("new-permission-demo-content",
+              "package = com.example.permission_demo" in ptext
+              and "@附加权限(\"android.permission.CAMERA\")" in mtext
+              and "请求权限(\"android.permission.CAMERA\")" in mtext
+              and "注册广播接收器(\"com.example.permission_demo.PING\")"
+              in mtext
+              and "申请权限完毕" in mtext and "获得广播" in mtext
+              and "权限结果 " in mtext,
+              f"proj={ptext!r} main={mtext[:400]!r}")
+    # 具名形态：广播动作随工程包名走；脚手架工程能编出 APK。
+    rc, out, err = run(["new", "mydemo", "--permission-demo", "--apk",
+                        "--no-git"], cwd=work)
+    mydemo = os.path.join(work, "mydemo")
+    mydemo_main = os.path.join(mydemo, "src", "main.t")
+    check("new-permission-demo-named",
+          rc == 0 and os.path.isfile(mydemo_main),
+          f"rc={rc} err={err!r}")
+    if os.path.isfile(mydemo_main):
+        mtext = open(mydemo_main, encoding="utf-8").read()
+        check("new-permission-demo-ping-action",
+              "注册广播接收器(\"com.example.mydemo.PING\")" in mtext,
+              f"main={mtext[:400]!r}")
+    rc, out, err = run(["build-apk"], cwd=mydemo)
+    demo_apk = os.path.join(mydemo, "out", "mydemo.apk")
+    check("new-permission-demo-builds",
+          rc == 0 and os.path.isfile(demo_apk)
+          and os.path.getsize(demo_apk) > 0,
+          f"rc={rc} err={err!r}")
+
     # ---- build / build-apk 参数校验（在 myapp 工程内）----
     rc, out, err = run(["build", "--jobs", "2"], cwd=proj)
     check("build-jobs-gt-1",
@@ -222,7 +263,9 @@ def main():
           rc == 1 and "TD-F-505" in err, f"rc={rc} err={err!r}")
     rc, out, err = run(["build-apk", "--capability", "bogus"], cwd=proj)
     check("build-apk-bad-capability",
-          rc == 2 and "CLI-011" in err, f"rc={rc} err={err!r}")
+          rc == 2 and "CLI-301" in err and "已知能力名" in err
+          and "notify" in err and "wifi-scan" in err,
+          f"rc={rc} err={err!r}")
     rc, out, err = run(["build-apk", "--release"], cwd=proj)
     check("build-apk-release-no-keystore",
           rc == 1 and "PKG-421" in err, f"rc={rc} err={err!r}")
@@ -246,6 +289,57 @@ def main():
     check("build-apk",
           rc == 0 and os.path.isfile(apk) and os.path.getsize(apk) > 0,
           f"rc={rc} err={err!r}")
+
+    # ---- --no-sign（W8，S2-N29）与 CLI-302 ----
+    proj_ns = os.path.join(work, "nosign")
+    rc, out, err = run(["new", "nosign", "--apk"], cwd=work)
+    ks_ns = os.path.join(proj_ns, ".tie", "debug.keystore")
+    # new --apk 已预建调试密钥；删掉它，--no-sign 构建不得重建。
+    if os.path.isfile(ks_ns):
+        os.remove(ks_ns)
+    rc, out, err = run(["build-apk", "--no-sign"], cwd=proj_ns)
+    apk_ns = os.path.join(proj_ns, "out", "nosign.apk")
+    check("build-apk-no-sign",
+          rc == 0 and os.path.isfile(apk_ns)
+          and "warning: unsigned APK cannot be installed" in err
+          and not os.path.isfile(ks_ns),
+          f"rc={rc} err={err!r}")
+    # 未签名 APK：verify-apk 的签名三项 skip，其余照常，总体 PASS。
+    rc, out, err = run(["verify-apk", apk_ns])
+    check("verify-no-sign-apk",
+          rc == 0 and "[verify] v1 签名：skip" in out
+          and "[verify] v2 签名：skip" in out
+          and "[verify] v3 签名：skip" in out
+          and "verify-apk: PASS" in out, f"rc={rc} out={out!r}")
+    rc, out, err = run(["build-apk", "--no-sign", "--keystore", "x.ks"],
+                       cwd=proj_ns)
+    check("build-apk-no-sign-keystore",
+          rc == 2 and "CLI-302" in err, f"rc={rc} err={err!r}")
+    rc, out, err = run(["build-apk", "--no-sign", "--key-alias", "a"],
+                       cwd=proj_ns)
+    check("build-apk-no-sign-key-alias",
+          rc == 2 and "CLI-302" in err, f"rc={rc} err={err!r}")
+
+    # ---- --android-jar（W9 集成，选项 B）----
+    # 显式路径不存在 → 立即 BND-133，不继续往下找（D-W9-1）。
+    rc, out, err = run(["build-apk", "--android-jar",
+                        os.path.join(work, "no-such-android.jar")], cwd=proj)
+    check("build-apk-android-jar-missing",
+          rc == 1 and "BND-133" in err, f"rc={rc} err={err!r}")
+    # 真实 jar → 构建成功，且问候程序产物逐字节不变（平台表加载不
+    # 影响无绑定引用的程序）。
+    real_jar = os.path.expanduser(
+        "~/workspace/aster-tiecode-plugin/tools/android.jar")
+    if os.path.isfile(real_jar):
+        with open(apk, "rb") as f:
+            before = f.read()
+        rc, out, err = run(["build-apk", "--android-jar", real_jar], cwd=proj)
+        with open(apk, "rb") as f:
+            after = f.read()
+        check("build-apk-android-jar-ok",
+              rc == 0 and before == after, f"rc={rc} err={err!r}")
+    else:
+        skip("build-apk-android-jar-ok", "no android.jar on this machine")
 
     # ---- diagnose ----
     rc, out, err = run(["diagnose", GREETING])
@@ -289,42 +383,101 @@ def main():
     # ---- verify-apk（夹具现场生成）----
     fx = os.path.join(work, "fx")
     if not has("openssl"):
-        skip("verify-apk 全部（7 例）", "无 openssl，无法生成签名夹具")
+        skip("verify-apk 全部（15 例）", "无 openssl，无法生成签名夹具")
     else:
         p = subprocess.run(
             [sys.executable, os.path.join(HERE, "make_fixtures.py"), fx],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             timeout=180)
         if p.returncode != 0:
-            skip("verify-apk 全部（7 例）",
+            skip("verify-apk 全部（15 例）",
                  f"夹具生成失败：{p.stderr[-300:]}")
         else:
+            # 内迁前后打印格式对照（W8，D-CLI-3）：非 verbose 输出逐字
+            # 节等于旧 CLI 的黄金输出（见 stage2/w8-NOTES.md），只差
+            # 三处有意的变更：(a) 新增第 9 行 DEX 载体类；(b)
+            # no_signature 的 v1/v2/v3 由 FAIL 改为 skip（S2-N29），
+            # 总体由 FAIL 改为 PASS；(c) D-INT-40 新增第 7 行
+            # .so 名字 ASCII（V-S8）。
+            def rows(status):
+                # status: 10 个状态，顺序 zip/v1/v2/v3/.so 对齐/.so 动态
+                # 依赖/.so 名字 ASCII/Manifest/dex 与 hasCode/DEX 载体类。
+                names = ["zip 结构", "v1 签名", "v2 签名", "v3 签名",
+                         ".so 对齐", ".so 动态依赖", ".so 名字 ASCII",
+                         "Manifest", "dex 与 hasCode", "DEX 载体类"]
+                return "".join("[verify] %s：%s\n" % (n, s)
+                               for n, s in zip(names, status))
+
+            ok10 = ["ok"] * 10
             cases = [
                 ("verify-good", "good.apk", 0,
-                 ["verify-apk: PASS", "[verify] Manifest：ok"]),
+                 rows(["ok"] * 9 + ["skip"]) + "verify-apk: PASS\n"),
                 ("verify-tampered", "tampered.apk", 1,
-                 ["[verify] v1 签名：FAIL", "[verify] v2 签名：FAIL",
-                  "[verify] v3 签名：FAIL", "[verify] zip 结构：FAIL"]),
-                ("verify-no-signature", "no_signature.apk", 1,
-                 ["[verify] v1 签名：FAIL", "[verify] v2 签名：FAIL",
-                  "[verify] v3 签名：FAIL"]),
+                 rows(["FAIL"] * 4 + ["ok"] * 5 + ["skip"])
+                 + "verify-apk: FAIL\n"),
+                ("verify-no-signature", "no_signature.apk", 0,
+                 rows(["ok", "skip", "skip", "skip", "ok", "ok", "ok",
+                       "ok", "ok", "skip"]) + "verify-apk: PASS\n"),
                 ("verify-with-dex", "with_dex.apk", 1,
-                 ["[verify] dex 与 hasCode：FAIL"]),
+                 rows(["ok"] * 8 + ["FAIL", "skip"])
+                 + "verify-apk: FAIL\n"),
                 ("verify-misaligned", "misaligned.apk", 1,
-                 ["[verify] .so 对齐：FAIL"]),
+                 rows(["ok"] * 4 + ["FAIL", "ok", "ok", "ok", "ok",
+                       "skip"])
+                 + "verify-apk: FAIL\n"),
                 ("verify-bad-libname", "bad_libname.apk", 1,
-                 ["[verify] Manifest：FAIL"]),
+                 rows(["ok"] * 7 + ["FAIL", "ok", "skip"])
+                 + "verify-apk: FAIL\n"),
+                ("verify-with-dex-good", "with_dex_good.apk", 0,
+                 rows(ok10) + "verify-apk: PASS\n"),
+                ("verify-with-dex-no-carrier", "with_dex_no_carrier.apk",
+                 1, rows(["ok"] * 9 + ["FAIL"]) + "verify-apk: FAIL\n"),
+                ("verify-with-dex-bad-opcode", "with_dex_bad_opcode.apk",
+                 1, rows(["ok"] * 8 + ["FAIL", "skip"])
+                 + "verify-apk: FAIL\n"),
             ]
-            for name, apk, want_rc, wants in cases:
+            for name, apk, want_rc, want_out in cases:
                 rc, out, err = run(["verify-apk", os.path.join(fx, apk)])
-                ok = rc == want_rc and all(w in out for w in wants)
+                ok = rc == want_rc and out == want_out
                 check(name, ok,
                       f"rc={rc}（期望 {want_rc}）out={out!r}")
             rc, out, err = run(["verify-apk", os.path.join(fx, "good.apk"),
                                 "--verbose"])
             check("verify-good-verbose",
-                  rc == 0 and "package=com.example.greeting" in out
+                  rc == 0
+                  and "RSA 签名验证通过" in out
+                  and "RSA 验签跳过" not in out
+                  and re.search(
+                      r"签名者证书指纹前 16 位：[0-9a-f]{16}", out)
+                  is not None
+                  and "package=com.example.greeting" in out
                   and "hasCode=false" in out,
+                  f"rc={rc} out={out!r}")
+            rc, out, err = run(["verify-apk",
+                                os.path.join(fx, "tampered.apk"),
+                                "--verbose"])
+            check("verify-tampered-verbose",
+                  rc == 1
+                  and "条目 lib/arm64-v8a/libgreeting.so CRC 不一致" in out
+                  and "的 SHA-256 摘要与 MANIFEST.MF 不一致" in out
+                  and "content digest 与 v2 块内摘要不一致" in out
+                  and "v3 摘要与内容重算摘要不一致" in out,
+                  f"rc={rc} out={out!r}")
+            rc, out, err = run(["verify-apk",
+                                os.path.join(fx, "with_dex.apk"),
+                                "--verbose"])
+            check("verify-with-dex-verbose",
+                  rc == 1
+                  and "hasCode=false 但包内有 classes.dex" in out
+                  and "hasCode=false，载体类未核对" in out,
+                  f"rc={rc} out={out!r}")
+            rc, out, err = run(["verify-apk",
+                                os.path.join(fx, "with_dex_bad_opcode.apk"),
+                                "--verbose"])
+            check("verify-bad-opcode-verbose",
+                  rc == 1
+                  and "return opcode 与 proto 返回类型不一致" in out
+                  and "DEX 结构自验失败，载体类未核对" in out,
                   f"rc={rc} out={out!r}")
             rc, out, err = run(["verify-apk",
                                 os.path.join(fx, "not_a_zip.bin")])

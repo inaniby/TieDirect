@@ -589,6 +589,122 @@ void test_text_output_static_stdlib() {
         r.ok ? "not builtin" : dump_diags(r.diags));
 }
 
+// W5/W6: 活动权限/广播方法决议为 CallBuiltin（设计 §3.1/§1.2.8）。
+// stdlib 活动.t 形态：@虚拟事件 创建完毕/申请权限完毕/获得返回数据/
+// 获得广播（声明顺序即事件号 1..4）+ 四个占位方法。
+static AstCompilationUnit* permission_lib_unit(Builder& b) {
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  auto virt = [&](const std::string& name, std::vector<Param> params) {
+    MethodDecl* m = b.method(name, std::move(params));
+    m->annotations.push_back(b.annotation("虚拟事件"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  virt("创建完毕", {});
+  virt("申请权限完毕",
+       params_of(b.param("权限名", b.tref("文本")),
+                 b.param("已授予", b.tref("逻辑型")),
+                 b.param("永久拒绝", b.tref("逻辑型"))));
+  virt("获得返回数据",
+       params_of(b.param("请求码", b.tref("整数")),
+                 b.param("结果码", b.tref("整数")),
+                 b.param("数据", b.tref("文本"))));
+  virt("获得广播", params_of(b.param("动作", b.tref("文本"))));
+  auto perm_method = [&](const std::string& name) {
+    MethodDecl* m = b.method(
+        name, params_of(b.param(name == "注册广播接收器" ? "动作" : "权限名",
+                                 b.tref("文本"))),
+        b.tref("逻辑型"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  perm_method("请求权限");
+  perm_method("权限已授予");
+  perm_method("应显示权限说明");
+  perm_method("注册广播接收器");
+  cu_lib->classes.push_back(act);
+  return cu_lib;
+}
+
+void test_permission_builtins_activity() {
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "权限已授予", {b.lit_str("android.permission.CAMERA")})));
+  body.push_back(b.expr_stmt(b.call(
+      nullptr, "应显示权限说明", {b.lit_str("android.permission.CAMERA")})));
+  body.push_back(b.expr_stmt(b.call(
+      nullptr, "注册广播接收器", {b.lit_str("com.example.demo.PING")})));
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  MethodDecl* m = method_at(cu, 0, 0);
+  auto call_at = [&](size_t i) {
+    auto* es = dynamic_cast<ExprStmt*>(body_of(m)->stmts[i]);
+    return es == nullptr ? nullptr
+                         : dynamic_cast<const CallExpr*>(es->expr);
+  };
+  const CallExpr* c0 = call_at(0);
+  const CallExpr* c1 = call_at(1);
+  const CallExpr* c2 = call_at(2);
+  const CallExpr* c3 = call_at(3);
+  const CallExpr* c4 = call_at(4);
+  bool ok = r.ok && c0 != nullptr && c1 != nullptr && c2 != nullptr &&
+            c3 != nullptr && c4 != nullptr;
+  // 请求权限 -> td_request_permission，事件号 2（申请权限完毕），
+  // 请求码按调用点顺序 1、2。
+  ok = ok && c0->is_builtin_call &&
+       c0->builtin_name == "td_request_permission" &&
+       c0->builtin_event_no == 2 && c0->builtin_request_code == 1;
+  ok = ok && c4->is_builtin_call &&
+       c4->builtin_name == "td_request_permission" &&
+       c4->builtin_event_no == 2 && c4->builtin_request_code == 2;
+  // 其余三个不带请求码；注册广播接收器带事件号 4（获得广播）。
+  ok = ok && c1->is_builtin_call &&
+       c1->builtin_name == "td_check_permission" &&
+       c1->builtin_request_code == 0;
+  ok = ok && c2->is_builtin_call &&
+       c2->builtin_name == "td_should_show_rationale" &&
+       c2->builtin_request_code == 0;
+  ok = ok && c3->is_builtin_call &&
+       c3->builtin_name == "td_register_receiver" &&
+       c3->builtin_event_no == 4 && c3->builtin_request_code == 0;
+  check(ok, "permission_builtins_activity",
+        r.ok ? "builtin resolution wrong" : dump_diags(r.diags));
+}
+
+// W5: 接收者不是活动时不决议为内置（设计 §1.2.8）：普通类上没有这
+// 四个方法，调用报 TD-F-301。
+void test_permission_builtins_non_activity() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  ClassDecl* c = b.klass("工具");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  c->members.push_back(
+      b.method("执行", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "permission_builtins_non_activity",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
 void test_language_en() {
   Diagnostics diags;
   LanguageInputs in;
@@ -693,6 +809,38 @@ void test_event_unsubscribed() {
         r.ok ? "no error" : r.diags.first_error().code);
 }
 
+void test_event_block_in_method_body() {
+  // Stage 2 (S2-N25): an event block inside a method body is a
+  // compile-time error TD-F-312, with a "move it to the class body"
+  // hint — it used to be silently dropped by HIR.
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("按钮");
+  auto* ev = b.mk<DefineEventDecl>();
+  ev->name = "点击";
+  c->members.push_back(ev);
+  auto* eb = b.mk<EventBlockDecl>();
+  eb->target = b.this_expr();
+  eb->event_name = "点击";
+  eb->body = b.block({});
+  std::vector<AstStmt*> body;
+  body.push_back(eb);
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  bool has_hint = false;
+  for (const Diagnostic& d : r.diags.all()) {
+    if (d.code == "TD-F-312" &&
+        d.message.find("移到类体") != std::string::npos) {
+      has_hint = true;
+    }
+  }
+  check(!r.ok && has_code(r.diags, "TD-F-312") && has_hint,
+        "event_block_in_method_body",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
 void test_await_outside_async() {
   Builder b;
   AstCompilationUnit* cu = b.unit("示例");
@@ -755,6 +903,8 @@ int main() {
   test_default_filling();
   test_default_hole_no_default();
   test_text_output_static_stdlib();
+  test_permission_builtins_activity();
+  test_permission_builtins_non_activity();
   test_language_en();
   test_language_unknown();
   test_language_cli_wins();
@@ -763,6 +913,7 @@ int main() {
   test_manifest_capability_needs_permission();
   test_code_unresolved_ref();
   test_event_unsubscribed();
+  test_event_block_in_method_body();
   test_await_outside_async();
   test_async_return_value();
   test_async_return_type_declared();

@@ -60,6 +60,10 @@ struct HirExpr {
   bool is_static_call = false;
   bool is_builtin = false;      // CallBuiltin, e.g. td_print
   std::string builtin_name;
+  // 权限/广播内置调用的隐藏参数（W5/W6）：sema 在 CallExpr 上填好后
+  // 经此透传到 IR（事件号、请求码；其余内置调用为 0）。
+  int builtin_event_no = 0;
+  int builtin_request_code = 0;
   bool is_binding = false;      // CallBinding (platform call via JNI)
   std::string binding_id;
 

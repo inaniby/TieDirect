@@ -1,0 +1,81 @@
+W0 minimal DEX emitter (038, from P0-3) (dex 038)
+class: Lcom/tiedirect/probe/Probe;  method: public static String hello() -> "TieDirect"
+assembled 448 bytes in memory (map_off=324, code_off=300)
+self-check: 76/76 passed
+  [PASS] magic == dex\n038\0 -- b'dex\n038\x00'
+  [PASS] file_size matches len(data) -- 448 vs 448
+  [PASS] header_size == 112 -- 112
+  [PASS] endian_tag == 0x12345678 -- 0x12345678
+  [PASS] link_size == 0 and link_off == 0
+  [PASS] map_off != 0 -- 324
+  [PASS] checksum == Adler-32(data[12:]) -- stored=637f3b1a computed=637f3b1a
+  [PASS] signature == SHA-1(data[32:]) -- stored=f8232258a7855a0c26423b02c592d0fe3a21dacc computed=f8232258a7855a0c26423b02c592d0fe3a21dacc
+  [PASS] string_data_off[0] inside file
+  [PASS] string_data utf16_size matches[0] -- L
+  [PASS] string_data_off[1] inside file
+  [PASS] string_data utf16_size matches[1] -- Lcom/tiedirect/probe/Probe;
+  [PASS] string_ids sorted, no duplicates [1] -- 'L' vs 'Lcom/tiedirect/probe/Probe;'
+  [PASS] string_data_off[2] inside file
+  [PASS] string_data utf16_size matches[2] -- Ljava/lang/Object;
+  [PASS] string_ids sorted, no duplicates [2] -- 'Lcom/tiedirect/probe/Probe;' vs 'Ljava/lang/Object;'
+  [PASS] string_data_off[3] inside file
+  [PASS] string_data utf16_size matches[3] -- Ljava/lang/String;
+  [PASS] string_ids sorted, no duplicates [3] -- 'Ljava/lang/Object;' vs 'Ljava/lang/String;'
+  [PASS] string_data_off[4] inside file
+  [PASS] string_data utf16_size matches[4] -- TieDirect
+  [PASS] string_ids sorted, no duplicates [4] -- 'Ljava/lang/String;' vs 'TieDirect'
+  [PASS] string_data_off[5] inside file
+  [PASS] string_data utf16_size matches[5] -- hello
+  [PASS] string_ids sorted, no duplicates [5] -- 'TieDirect' vs 'hello'
+  [PASS] string_ids contents as expected -- ['L', 'Lcom/tiedirect/probe/Probe;', 'Ljava/lang/Object;', 'Ljava/lang/String;', 'TieDirect', 'hello']
+  [PASS] type_ids sorted by string idx, no duplicates -- [1, 2, 3]
+  [PASS] type_ids descriptors as expected
+  [PASS] proto_ids sorted (return type, params) -- [(0, 2, 0)]
+  [PASS] proto_ids as expected
+  [PASS] proto shorty == 'L' -- L
+  [PASS] proto parameters_off == 0 (no params)
+  [PASS] proto return type is Ljava/lang/String;
+  [PASS] field_ids_size == 0
+  [PASS] method_ids sorted (class, name, proto), no duplicates -- [(0, 0, 5)]
+  [PASS] method_ids as expected -- [(0, 0, 5)]
+  [PASS] method name == 'hello'
+  [PASS] method class == Probe
+  [PASS] class_defs: no duplicate class names -- ['Lcom/tiedirect/probe/Probe;']
+  [PASS] class_def access_flags == PUBLIC -- 0x1
+  [PASS] class_def superclass == Ljava/lang/Object;
+  [PASS] class_def source_file_idx == NO_INDEX
+  [PASS] class_def annotations_off == 0
+  [PASS] class_def static_values_off == 0
+  [PASS] class_def class_data_off == layout
+  [PASS] class_data counts (0 static, 0 instance, 1 direct, 0 virtual) -- (0, 0, 1, 0)
+  [PASS] direct method idx diff == 0
+  [PASS] direct method access == PUBLIC|STATIC (0x9) -- 0x9
+  [PASS] class_data code_off == layout code_off -- 300
+  [PASS] code_item registers_size == 1 -- 1
+  [PASS] code_item ins_size == 0 (static, no params) -- 0
+  [PASS] code_item outs_size == 0 -- 0
+  [PASS] code_item tries_size == 0 -- 0
+  [PASS] code_item debug_info_off == 0 -- 0
+  [PASS] code_item insns_size == 3 (const-string takes 2 units, return-object 1) -- 3
+  [PASS] code_item 4-byte aligned -- 300
+  [PASS] insn[0] const-string v0 (21c, opcode 0x1a, reg 0) -- 0x1a
+  [PASS] insn[1] const-string string idx == 'TieDirect' -- 4
+  [PASS] insn[2] return-object v0 (11x, opcode 0x11, reg 0) -- 0x11
+  [PASS] all opcodes in the code stream are the Dalvik spec values for this probe (0x1a const-string, 0x11 return-object) -- got {0x1a, 0x11}
+  [PASS] code_item ends inside file
+  [PASS] map_off matches header -- 324
+  [PASS] map_list entries sorted by offset -- [(0, 1, 0), (1, 6, 112), (2, 3, 136), (3, 1, 148), (5, 1, 160), (6, 1, 168), (8194, 6, 200), (8192, 1, 290), (8193, 1, 300), (4096, 1, 324)]
+  [PASS] map_list: each type at most once -- [(0, 1, 0), (1, 6, 112), (2, 3, 136), (3, 1, 148), (5, 1, 160), (6, 1, 168), (8194, 6, 200), (8192, 1, 290), (8193, 1, 300), (4096, 1, 324)]
+  [PASS] map_list entries match expected sections (type/size/off) -- expected=[(0, 1, 0, 112), (1, 6, 112, 136), (2, 3, 136, 148), (3, 1, 148, 160), (5, 1, 160, 168), (6, 1, 168, 200), (4096, 1, 324, 448), (8192, 1, 290, 300), (8193, 1, 300, 324), (8194, 6, 200, 290)] actual=[(0, 1, 0), (1, 6, 112), (2, 3, 136), (3, 1, 148), (5, 1, 160), (6, 1, 168), (4096, 1, 324), (8192, 1, 290), (8193, 1, 300), (8194, 6, 200)]
+  [PASS] map_list: sections do not overlap -- (0, 112) vs (112, 136)
+  [PASS] map_list: sections do not overlap -- (112, 136) vs (136, 148)
+  [PASS] map_list: sections do not overlap -- (136, 148) vs (148, 160)
+  [PASS] map_list: sections do not overlap -- (148, 160) vs (160, 168)
+  [PASS] map_list: sections do not overlap -- (160, 168) vs (168, 200)
+  [PASS] map_list: sections do not overlap -- (168, 200) vs (200, 290)
+  [PASS] map_list: sections do not overlap -- (200, 290) vs (290, 300)
+  [PASS] map_list: sections do not overlap -- (290, 300) vs (300, 324)
+  [PASS] map_list: sections do not overlap -- (300, 324) vs (324, 448)
+  [PASS] map_list covers the whole file (first off 0, last end == file_size) -- [(0, 112), (112, 136), (136, 148), (148, 160), (160, 168), (168, 200), (200, 290), (290, 300), (300, 324), (324, 448)]
+  [PASS] map_list entry count as expected -- 10
+wrote /home/hatch/workspace/projects/TieDirect/stage2/w0/classes.dex (448 bytes, sha256=b579cb15ee4646d08dd5b40d773120face3c65b42fbb91191c3a83b379e4ec08)

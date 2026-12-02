@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -51,5 +52,24 @@ bool ParseMethodDescriptor(const std::string& text,
 // the signature is malformed (bracket mismatch, bad type variable ref).
 bool EraseSignature(const std::string& sig, std::string* erased,
                     std::string* error);
+
+// EraseSignature with outer (class-level) type variable bounds: a
+// method signature may use a type variable declared on its class
+// (`(TE;)V`); its erasure is the class bound, not Object. Method-level
+// parameters shadow outer ones of the same name. (W9: 27 of the 65
+// android.jar BND-118s were class-level type variables.)
+bool EraseSignatureWithOuter(
+    const std::string& sig,
+    const std::map<std::string, std::string>& outer_bounds,
+    std::string* erased, std::string* error);
+
+// Parse the leading `<...>` formal type parameters of a class or method
+// signature into name -> leftmost-bound-erasure (JLS §4.4: class bound
+// if present, else first interface bound, else Object). Signatures
+// without type parameters yield an empty map. Returns false when the
+// parameter block is malformed.
+bool ParseTypeVarBounds(const std::string& sig,
+                        std::map<std::string, std::string>* bounds,
+                        std::string* error);
 
 }  // namespace tiedirect

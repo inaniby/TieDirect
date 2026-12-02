@@ -1,0 +1,921 @@
+// 独立校验器单测：好 DEX 通过、坏 DEX（篡改 magic/checksum/return
+// opcode/string 排序/debug_info/map_list/截断）一律报 TD-D-115。
+// 其中 return-opcode 篡改用例是 D-INT-30 的负向对照：只改 opcode
+// 字节并重算 checksum/signature，校验器仍须抓住。
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "backend-dex/carrier_templates.h"
+#include "backend-dex/dex_emit.h"
+#include "backend-dex/dex_verify.h"
+#include "common/crypto.h"
+#include "dex_test_reader.h"
+
+using namespace tiedirect;
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+#define CHECK(cond)                                                     \
+  do {                                                                  \
+    ++g_checks;                                                         \
+    if (!(cond)) {                                                      \
+      ++g_failures;                                                     \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+    }                                                                   \
+  } while (0)
+
+#define CHECK_MSG(cond, msg)                                            \
+  do {                                                                  \
+    ++g_checks;                                                         \
+    if (!(cond)) {                                                      \
+      ++g_failures;                                                     \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, msg);         \
+    }                                                                   \
+  } while (0)
+
+// 重算 signature（SHA-1 over [32:]）再重算 checksum（Adler-32 over [12:]）。
+static void refix(std::vector<uint8_t>& b) {
+  std::fill(b.begin() + 12, b.begin() + 32, 0);
+  std::array<uint8_t, 20> sig = sha1(b.data() + 32, b.size() - 32);
+  std::memcpy(b.data() + 12, sig.data(), 20);
+  dextest::wr32(b, 8, adler32(b.data() + 12, b.size() - 12));
+}
+
+static bool verify_fails(const std::vector<uint8_t>& bytes) {
+  Diagnostics diags;
+  bool ok = verify_dex_bytes(bytes, diags);
+  if (ok) return false;
+  if (!diags.has_errors()) return false;
+  return diags.first_error().code == "TD-D-115";
+}
+
+static std::vector<uint8_t> good_carrier_dex() {
+  Diagnostics diags;
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"活动.t"};
+  IrClass cls;
+  cls.qualified_name = "活动";
+  IrEventInfo info;
+  info.name = "申请权限完毕";
+  info.number = 1;
+  info.handler_name = "活动.窗口.申请权限完毕";
+  cls.events.push_back(info);
+  IrFunction fn;
+  fn.qualified_name = info.handler_name;
+  fn.range = make_range(0, 42, 1);
+  ir.functions.push_back(fn);
+  ir.classes.push_back(cls);
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  return bytes;
+}
+
+// 双载体夹具（Activity + Receiver，2 个类）：class_data 负向用例须
+// 至少 2 项 class_data 才能在项间插填充。
+static std::vector<uint8_t> good_two_carrier_dex() {
+  Diagnostics diags;
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"活动.t"};
+  IrClass cls;
+  cls.qualified_name = "活动";
+  int n = 1;
+  for (const char* e : {"申请权限完毕", "获得广播"}) {
+    IrEventInfo info;
+    info.name = e;
+    info.number = n++;
+    info.handler_name = "活动.窗口." + info.name;
+    cls.events.push_back(info);
+    IrFunction fn;
+    fn.qualified_name = info.handler_name;
+    fn.range = make_range(0, 42, 1);
+    ir.functions.push_back(fn);
+  }
+  ir.classes.push_back(cls);
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  return bytes;
+}
+
+// 五种返回形态的合成 DEX（与 test_dex_emit.cpp 相同的夹具）。
+static std::vector<uint8_t> good_five_forms_dex() {
+  Diagnostics diags;
+  CarrierSet set;
+  set.dex_version = 38;
+  auto add = [&](const std::string& binary, const std::string& name,
+                 const std::string& desc, std::vector<uint16_t> code,
+                 uint16_t regs) {
+    CarrierClass cls;
+    cls.binary_name = binary;
+    cls.super_name = "java/lang/Object";
+    CarrierMethod m;
+    m.name = name;
+    m.descriptor = desc;
+    m.access_flags = 0x1 | 0x8;
+    m.code = code;
+    m.registers_size = regs;
+    m.ins_size = 0;
+    m.outs_size = 0;
+    m.debug_line = 0;
+    cls.methods.push_back(m);
+    set.classes.push_back(cls);
+  };
+  add("test/RetVoid", "retVoid", "()V", {0x000e}, 0);
+  add("test/RetInt", "retInt", "()I", {0x0012, 0x000f}, 1);
+  add("test/RetLong", "retLong", "()J", {0x0017, 0x0000, 0x0010}, 2);
+  add("test/RetDouble", "retDouble", "()D", {0x0017, 0x0000, 0x0010}, 2);
+  add("test/RetObject", "retObject", "()Ljava/lang/String;", {0x0012, 0x0011}, 1);
+  return emit_dex_bytes(set, nullptr, diags, nullptr);
+}
+
+static void test_good_dex_passes() {
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    CHECK(!bytes.empty());
+    Diagnostics diags;
+    CHECK(verify_dex_bytes(bytes, diags));
+    CHECK(!diags.has_errors());
+  }
+  {
+    std::vector<uint8_t> bytes = good_five_forms_dex();
+    CHECK(!bytes.empty());
+    Diagnostics diags;
+    CHECK(verify_dex_bytes(bytes, diags));
+  }
+}
+
+static void test_bad_magic() {
+  std::vector<uint8_t> bytes = good_carrier_dex();
+  bytes[0] = 'x';
+  CHECK(verify_fails(bytes));
+}
+
+static void test_bad_checksum() {
+  std::vector<uint8_t> bytes = good_carrier_dex();
+  bytes[150] ^= 0xFF;  // 改一个数据字节，不重算 checksum
+  CHECK(verify_fails(bytes));
+}
+
+static void test_truncated() {
+  std::vector<uint8_t> bytes = good_carrier_dex();
+  bytes.resize(bytes.size() - 10);
+  CHECK(verify_fails(bytes));
+  std::vector<uint8_t> empty;
+  CHECK(verify_fails(empty));
+}
+
+static void test_return_opcode_trap() {
+  // D-INT-30 负向对照：把 return-object（0x11）改成 return-void
+  // （0x0e），并重算 checksum/signature 使文件“自洽”——校验器仍须
+  // 抓住（校验项 64：return opcode 与 proto 返回类型不一致）。
+  std::vector<uint8_t> bytes = good_five_forms_dex();
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  const dextest::TestMethod* obj = nullptr;
+  const dextest::TestMethod* intm = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "retObject") obj = &m;
+    if (m.name == "retInt") intm = &m;
+  }
+  CHECK(obj != nullptr && intm != nullptr);
+  if (!obj || !intm) return;
+  CHECK(obj->code.back() == 0x0011);
+  {
+    std::vector<uint8_t> bad = bytes;
+    size_t off = obj->code_off + 16 + (obj->code.size() - 1) * 2;
+    bad[off] = 0x0e;  // 0x0011 → 0x000e：W0 的错法
+    bad[off + 1] = 0x00;
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "return-object 被写成 return-void 须被抓住");
+  }
+  {
+    // 反向：把 return（0x0f）改成 return-object（0x11）同样须被抓住。
+    std::vector<uint8_t> bad = bytes;
+    size_t off = intm->code_off + 16 + (intm->code.size() - 1) * 2;
+    bad[off] = 0x11;
+    bad[off + 1] = 0x00;
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "return 被写成 return-object 须被抓住");
+  }
+  {
+    // 正向对照：只重算 checksum/signature，不改 opcode，仍须通过。
+    std::vector<uint8_t> same = bytes;
+    refix(same);
+    Diagnostics diags;
+    CHECK(verify_dex_bytes(same, diags));
+  }
+}
+
+static void test_string_order_swapped() {
+  std::vector<uint8_t> bytes = good_carrier_dex();
+  uint32_t string_ids_off = dextest::rd32(bytes, 60);
+  uint32_t n = dextest::rd32(bytes, 56);
+  CHECK(n >= 2);
+  // 交换前两条 string_id，并重算 checksum/signature。
+  uint32_t a = dextest::rd32(bytes, string_ids_off);
+  uint32_t b0 = dextest::rd32(bytes, string_ids_off + 4);
+  dextest::wr32(bytes, string_ids_off, b0);
+  dextest::wr32(bytes, string_ids_off + 4, a);
+  refix(bytes);
+  CHECK_MSG(verify_fails(bytes), "string_ids 乱序须被抓住");
+}
+
+static void test_debug_info_corrupted() {
+  std::vector<uint8_t> bytes = good_carrier_dex();
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  uint32_t debug_off = 0;
+  for (const auto& m : methods) {
+    if (m.debug_off != 0) {
+      debug_off = m.debug_off;
+      break;
+    }
+  }
+  CHECK(debug_off != 0);
+  if (debug_off == 0) return;
+  // 把 line_start 改成 0（非法），重算校验和。
+  std::vector<uint8_t> bad = bytes;
+  bad[debug_off] = 0x00;
+  refix(bad);
+  CHECK_MSG(verify_fails(bad), "debug_info line_start 为 0 须被抓住");
+}
+
+static void test_misaligned_sections() {
+  // D-INT-34 负向/正向对照：只改 map_list 里某一条的偏移 +1（其余字节
+  // 不动、重算 checksum/signature；map 条目偏移不参与别处解析）。
+  // G14 九类（id 表六类、TYPE_LIST、CODE、ANNOTATIONS_DIRECTORY）须
+  // 4 字节对齐，未对齐须被抓住；string_data、class_data、debug_info
+  // 不在 G14 内，未对齐须放过（W0 最小 DEX 的 class_data 在 290、
+  // string_data 单项在 203/283，真机照样 PASS）。
+  std::vector<uint8_t> bytes = good_carrier_dex();
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  uint32_t count = dextest::rd32(bytes, map_off);
+  auto find_entry = [&](uint16_t want) -> size_t {
+    for (uint32_t i = 0; i < count; ++i) {
+      size_t e = map_off + 4 + i * 12;
+      if (dextest::rd16(bytes, e) == want) return e;
+    }
+    return 0;
+  };
+  auto bumped = [&](size_t entry) {
+    std::vector<uint8_t> bad = bytes;
+    uint32_t off = dextest::rd32(bad, entry + 8);
+    dextest::wr32(bad, entry + 8, off + 1);
+    refix(bad);
+    return bad;
+  };
+  size_t type_list_entry = find_entry(0x1001);
+  size_t code_entry = find_entry(0x2001);
+  size_t string_id_entry = find_entry(0x0001);
+  size_t class_data_entry = find_entry(0x2000);
+  size_t string_data_entry = find_entry(0x2002);
+  CHECK(type_list_entry != 0 && code_entry != 0 && string_id_entry != 0);
+  CHECK(class_data_entry != 0 && string_data_entry != 0);
+  if (type_list_entry == 0 || code_entry == 0 || string_id_entry == 0 ||
+      class_data_entry == 0 || string_data_entry == 0) {
+    return;
+  }
+  // 负向：G14 三类各一例，演示 DEX 的错法（TYPE_LIST 落 1053）。
+  CHECK_MSG(verify_fails(bumped(type_list_entry)),
+            "TYPE_LIST 偏移未对齐须被抓住");
+  CHECK_MSG(verify_fails(bumped(code_entry)), "CODE 偏移未对齐须被抓住");
+  CHECK_MSG(verify_fails(bumped(string_id_entry)),
+            "STRING_ID 偏移未对齐须被抓住");
+  // 正向：非 G14 两类，未对齐须放过。
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bumped(class_data_entry), diags),
+              "CLASS_DATA 未对齐须放过（W0 实测）");
+  }
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bumped(string_data_entry), diags),
+              "STRING_DATA 未对齐须放过（W0 实测）");
+  }
+}
+
+static void test_string_data_contiguity() {
+  // D-INT-35：正向——好 DEX 的 string_data 各项紧密排列，须通过。
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bytes, diags), "好 DEX 的 string_data 须连续通过");
+  }
+  // 负向——在 string_data 项 0 与项 1 之间插 0x00 填充（D-INT-34 修
+  // 过头的错法），string_ids[1..]、map_off、data_size、file_size
+  // 相应修正、重算 checksum/signature：须由校验项 105（string_data
+  // 项不连续）抓住。
+  // 注意：插 4 个 0 字节而不是 1 个——插 1 个会把 map_off 移歪 1
+  // 字节而先触发 98（map_off 未对齐），掩盖了待测的 105；插 4 个
+  // 保持 map_off 对齐，失败唯一归因于 105。错法本质相同（项间出现
+  // 0x00 填充，ART 会把它当成长度 0 的字符串头）。
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    uint32_t string_ids_off = dextest::rd32(bytes, 60);
+    uint32_t n = dextest::rd32(bytes, 56);
+    CHECK(n >= 2);
+    if (n < 2) return;
+    // 项 0 的末尾（NUL 之后）即插入点。
+    size_t pos = dextest::rd32(bytes, string_ids_off);
+    uint64_t utf16_size = 0;
+    CHECK(dextest::read_uleb(bytes, pos, utf16_size));
+    while (pos < bytes.size() && bytes[pos] != 0) ++pos;
+    CHECK(pos < bytes.size());
+    size_t ins = pos + 1;
+    std::vector<uint8_t> bad = bytes;
+    bad.insert(bad.begin() + static_cast<long>(ins), 4, 0x00);
+    for (uint32_t i = 1; i < n; ++i) {
+      uint32_t sdo = dextest::rd32(bad, string_ids_off + i * 4);
+      dextest::wr32(bad, string_ids_off + i * 4, sdo + 4);
+    }
+    dextest::wr32(bad, 52, dextest::rd32(bad, 52) + 4);   // map_off
+    dextest::wr32(bad, 104, dextest::rd32(bad, 104) + 4); // data_size
+    dextest::wr32(bad, 32, dextest::rd32(bad, 32) + 4);   // file_size
+    refix(bad);
+    Diagnostics diags;
+    CHECK_MSG(!verify_dex_bytes(bad, diags), "string_data 项间插 0 字节须被抓住");
+    CHECK_MSG(diags.has_errors() &&
+                  diags.first_error().message.find("string_data 项不连续") !=
+                      std::string::npos,
+              "须由校验项 105（string_data 不连续）抓住");
+  }
+}
+
+// D-INT-37：测试侧的项解析辅助（操作码表按 Dalvik 规范独立拼写，
+// 与生产代码的表互不共用）。返回项末尾偏移，失败返回 0。
+static size_t debug_info_item_end_test(const std::vector<uint8_t>& bytes,
+                                       size_t pos) {
+  auto read_sleb = [](const std::vector<uint8_t>& b, size_t& p,
+                      int64_t& v) {
+    v = 0;
+    unsigned shift = 0;
+    while (p < b.size()) {
+      uint8_t byte = b[p++];
+      v |= static_cast<int64_t>(byte & 0x7F) << shift;
+      shift += 7;
+      if ((byte & 0x80) == 0) {
+        if (shift < 64 && (byte & 0x40) != 0) {
+          v |= static_cast<int64_t>(~static_cast<uint64_t>(0) << shift);
+        }
+        return true;
+      }
+      if (shift >= 70) return false;
+    }
+    return false;
+  };
+  uint64_t line_start = 0, params_size = 0;
+  if (!dextest::read_uleb(bytes, pos, line_start) ||
+      !dextest::read_uleb(bytes, pos, params_size)) {
+    return 0;
+  }
+  for (uint64_t i = 0; i < params_size; ++i) {
+    uint64_t t = 0;
+    if (!dextest::read_uleb(bytes, pos, t)) return 0;
+  }
+  while (pos < bytes.size()) {
+    uint8_t op = bytes[pos++];
+    if (op == 0x00) return pos;
+    if (op == 0x01) {
+      uint64_t v = 0;
+      if (!dextest::read_uleb(bytes, pos, v)) return 0;
+    } else if (op == 0x02) {
+      int64_t v = 0;
+      if (!read_sleb(bytes, pos, v)) return 0;
+    } else if (op == 0x03) {
+      uint64_t a = 0, c = 0, d = 0;
+      if (!dextest::read_uleb(bytes, pos, a) ||
+          !dextest::read_uleb(bytes, pos, c) ||
+          !dextest::read_uleb(bytes, pos, d)) {
+        return 0;
+      }
+    } else if (op == 0x04) {
+      uint64_t a = 0, c = 0, d = 0, e = 0;
+      if (!dextest::read_uleb(bytes, pos, a) ||
+          !dextest::read_uleb(bytes, pos, c) ||
+          !dextest::read_uleb(bytes, pos, d) ||
+          !dextest::read_uleb(bytes, pos, e)) {
+        return 0;
+      }
+    } else if (op == 0x05 || op == 0x06) {
+      uint64_t a = 0;
+      if (!dextest::read_uleb(bytes, pos, a)) return 0;
+    } else if (op == 0x07 || op == 0x08) {
+    } else if (op == 0x09) {
+      uint64_t a = 0;
+      if (!dextest::read_uleb(bytes, pos, a)) return 0;
+    } else {
+    }
+  }
+  return 0;
+}
+
+static size_t class_data_item_end_test(const std::vector<uint8_t>& bytes,
+                                       size_t pos) {
+  uint64_t sf = 0, inf = 0, dm = 0, vm = 0;
+  if (!dextest::read_uleb(bytes, pos, sf) ||
+      !dextest::read_uleb(bytes, pos, inf) ||
+      !dextest::read_uleb(bytes, pos, dm) ||
+      !dextest::read_uleb(bytes, pos, vm)) {
+    return 0;
+  }
+  for (uint64_t i = 0; i < sf + inf; ++i) {
+    uint64_t a = 0, c = 0;
+    if (!dextest::read_uleb(bytes, pos, a) ||
+        !dextest::read_uleb(bytes, pos, c)) {
+      return 0;
+    }
+  }
+  for (uint64_t i = 0; i < dm + vm; ++i) {
+    uint64_t a = 0, c = 0, d = 0;
+    if (!dextest::read_uleb(bytes, pos, a) ||
+        !dextest::read_uleb(bytes, pos, c) ||
+        !dextest::read_uleb(bytes, pos, d)) {
+      return 0;
+    }
+  }
+  return pos;
+}
+
+static void test_debug_info_contiguity() {
+  // D-INT-37：正向——好 DEX 的 debug_info 各项紧密排列，须通过。
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bytes, diags), "好 DEX 的 debug_info 须连续通过");
+  }
+  // 负向——在 debug_info 项 0..n-2 之后各插 2 个 0x00 填充（D-INT-34
+  // 的逐项 align4 错法原样复现），后续 debug_info_off、map_off、
+  // data_size、file_size 相应修正、重算 checksum/signature：逐项解
+  // 析走偏，段尾超过 map_list，须由校验项 115 以 ART 的 overlap 文
+  // 案抓住（"Section overlap or out-of-order map"）。
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+    // （debug_off, code_off）配对，按 debug_off 排序即文件顺序——
+    // parse_methods 返回的是 class_data 顺序（直接方法按索引、虚方法
+    // 在后），与 debug_info 段内顺序不一定一致，不可直接当文件顺序用。
+    std::vector<std::pair<uint32_t, uint32_t>> dbg;
+    for (const auto& m : methods) {
+      if (m.debug_off != 0) dbg.push_back({m.debug_off, m.code_off});
+    }
+    std::sort(dbg.begin(), dbg.end());
+    std::vector<uint32_t> dbg_offs;
+    std::vector<uint32_t> code_offs;
+    for (const auto& p : dbg) {
+      dbg_offs.push_back(p.first);
+      code_offs.push_back(p.second);
+    }
+    CHECK(dbg_offs.size() >= 2);
+    if (dbg_offs.size() < 2) return;
+    for (size_t k = 1; k < dbg_offs.size(); ++k) {
+      CHECK_MSG(dbg_offs[k] > dbg_offs[k - 1], "debug_info 偏移须递增");
+    }
+    std::vector<size_t> ends;
+    for (uint32_t o : dbg_offs) {
+      size_t e = debug_info_item_end_test(bytes, o);
+      CHECK_MSG(e != 0, "好 DEX 的 debug_info 项须可解析");
+      if (e == 0) return;
+      ends.push_back(e);
+    }
+    // 从后往前插（前面的偏移保持有效）：在项 0..n-2 末尾各插 2 字节。
+    std::vector<uint8_t> bad = bytes;
+    size_t n = dbg_offs.size();
+    for (size_t k = n - 1; k-- > 0;) {
+      bad.insert(bad.begin() + static_cast<long>(ends[k]), 2, 0x00);
+    }
+    uint32_t shift = static_cast<uint32_t>(2 * (n - 1));
+    // 项 j 的 debug_info_off += 2j（code_item 在插入点之前，位置不动）。
+    for (size_t j = 1; j < n; ++j) {
+      dextest::wr32(bad, code_offs[j] + 8, dbg_offs[j] + 2 * static_cast<uint32_t>(j));
+    }
+    dextest::wr32(bad, 52, dextest::rd32(bad, 52) + shift);   // map_off
+    dextest::wr32(bad, 104, dextest::rd32(bad, 104) + shift); // data_size
+    dextest::wr32(bad, 32, dextest::rd32(bad, 32) + shift);   // file_size
+    // map 条目 MAP_LIST 自指：其 off 须等于新 map_off（否则先报 92，
+    // 掩盖待测的 115）。
+    {
+      uint32_t mo = dextest::rd32(bad, 52);
+      uint32_t count = dextest::rd32(bad, mo);
+      for (uint32_t i = 0; i < count; ++i) {
+        size_t e = mo + 4 + i * 12;
+        if (dextest::rd16(bad, e) == 0x1000) {
+          dextest::wr32(bad, e + 8, dextest::rd32(bad, e + 8) + shift);
+        }
+      }
+    }
+    refix(bad);
+    Diagnostics diags;
+    CHECK_MSG(!verify_dex_bytes(bad, diags), "debug_info 项间插填充须被抓住");
+    CHECK_MSG(diags.has_errors() &&
+                  diags.first_error().message.find(
+                      "Section overlap or out-of-order map") !=
+                      std::string::npos,
+              "须由校验项 115 报 ART 的 overlap 文案");
+  }
+}
+
+// 解析一个 class_data 项，返回其中 code_off 各 uleb 的（文件偏移，
+// 值，编码字节数）。供 class_data 负向用例修正偏移用。
+static std::vector<std::tuple<size_t, uint64_t, size_t>>
+class_data_code_offs(const std::vector<uint8_t>& bytes, size_t cd_off) {
+  std::vector<std::tuple<size_t, uint64_t, size_t>> out;
+  size_t pos = cd_off;
+  uint64_t sf = 0, inf = 0, dm = 0, vm = 0;
+  if (!dextest::read_uleb(bytes, pos, sf) ||
+      !dextest::read_uleb(bytes, pos, inf) ||
+      !dextest::read_uleb(bytes, pos, dm) ||
+      !dextest::read_uleb(bytes, pos, vm)) {
+    return {};
+  }
+  for (uint64_t i = 0; i < sf + inf; ++i) {
+    uint64_t a = 0, c = 0;
+    if (!dextest::read_uleb(bytes, pos, a) ||
+        !dextest::read_uleb(bytes, pos, c)) {
+      return {};
+    }
+  }
+  for (uint64_t i = 0; i < dm + vm; ++i) {
+    uint64_t a = 0, c = 0, co = 0;
+    if (!dextest::read_uleb(bytes, pos, a) ||
+        !dextest::read_uleb(bytes, pos, c)) {
+      return {};
+    }
+    size_t co_pos = pos;
+    if (!dextest::read_uleb(bytes, pos, co)) return {};
+    if (co != 0) out.push_back({co_pos, co, pos - co_pos});
+  }
+  return out;
+}
+
+static void test_class_data_contiguity() {
+  // D-INT-37：正向——好 DEX 的 class_data 各项紧密排列，须通过。
+  {
+    std::vector<uint8_t> bytes = good_two_carrier_dex();
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bytes, diags), "好 DEX 的 class_data 须连续通过");
+  }
+  // 负向——在 class_data 项 0 末尾插 4 个 0x00 填充（D-INT-34 的逐项
+  // align4 错法），后续 class_data_off、code_off、debug_info_off、
+  // map 条目、data_size、file_size 相应修正、重算 checksum/signature：
+  // 逐项解析时项 1 的起点对不上项 0 的末尾（走偏后段尾与下一段之间
+  // 残留非零字节），须由校验项 116 抓住。
+  // 须至少 2 项 class_data 才能在项间插填充。
+  {
+    std::vector<uint8_t> bytes = good_two_carrier_dex();
+    uint32_t class_defs_off = dextest::rd32(bytes, 100);
+    uint32_t class_defs_size = dextest::rd32(bytes, 96);
+    CHECK(class_defs_size >= 2);
+    if (class_defs_size < 2) return;
+    uint32_t cd0 = dextest::rd32(bytes, class_defs_off + 24);
+    uint32_t cd1 = dextest::rd32(bytes, class_defs_off + 32 + 24);
+    size_t end0 = class_data_item_end_test(bytes, cd0);
+    CHECK_MSG(end0 != 0, "好 DEX 的 class_data 项 0 须可解析");
+    if (end0 == 0) return;
+    CHECK_MSG(end0 == cd1, "好 DEX 的 class_data 各项须紧密排列");
+    // 收集全部 code_off 的 uleb 位置（修正用）。
+    std::vector<std::tuple<size_t, uint64_t, size_t>> co_positions;
+    for (uint32_t k = 0; k < class_defs_size; ++k) {
+      uint32_t cd = dextest::rd32(bytes, class_defs_off + k * 32 + 24);
+      std::vector<std::tuple<size_t, uint64_t, size_t>> part =
+          class_data_code_offs(bytes, cd);
+      CHECK_MSG(!part.empty() || cd == 0, "class_data 须可解析");
+      co_positions.insert(co_positions.end(), part.begin(), part.end());
+    }
+    std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+    std::vector<uint8_t> bad = bytes;
+    bad.insert(bad.begin() + static_cast<long>(end0), 4, 0x00);
+    // class_def[1].class_data_off += 4。
+    dextest::wr32(bad, class_defs_off + 32 + 24, cd1 + 4);
+    // 全部 code_off += 4（uleb 原地重写，编码长度须不变）。
+    for (const auto& [cpos, cval, clen] : co_positions) {
+      size_t new_pos = cpos < end0 ? cpos : cpos + 4;
+      uint64_t nv = cval + 4;
+      std::vector<uint8_t> enc;
+      uint64_t t = nv;
+      do {
+        uint8_t byte = static_cast<uint8_t>(t & 0x7F);
+        t >>= 7;
+        if (t != 0) byte |= 0x80;
+        enc.push_back(byte);
+      } while (t != 0);
+      CHECK_MSG(enc.size() == clen, "code_off 重编码长度须不变");
+      if (enc.size() != clen) return;
+      std::memcpy(bad.data() + new_pos, enc.data(), enc.size());
+    }
+    // 全部 debug_info_off += 4（code_item 在插入点之后，位置 +4）。
+    for (const auto& m : methods) {
+      if (m.debug_off != 0) {
+        dextest::wr32(bad, m.code_off + 4 + 8, m.debug_off + 4);
+      }
+    }
+    // map 条目：code / debug_info / map_list 自指的偏移 += 4（class_data /
+    // type_list / string_data 条目在插入点之前，不动）。注意 map 本身
+    // 已后移 4 字节，须按新 map_off 读条目（否则先报 92，掩盖待测的
+    // 116）。
+    uint32_t map_off = dextest::rd32(bytes, 52);
+    dextest::wr32(bad, 52, map_off + 4);
+    {
+      uint32_t mo = dextest::rd32(bad, 52);
+      uint32_t count = dextest::rd32(bad, mo);
+      for (uint32_t i = 0; i < count; ++i) {
+        size_t e = mo + 4 + i * 12;
+        uint16_t type = dextest::rd16(bad, e);
+        if (type == 0x2001 || type == 0x2003 || type == 0x1000) {
+          dextest::wr32(bad, e + 8, dextest::rd32(bad, e + 8) + 4);
+        }
+      }
+    }
+    dextest::wr32(bad, 104, dextest::rd32(bad, 104) + 4);
+    dextest::wr32(bad, 32, dextest::rd32(bad, 32) + 4);
+    refix(bad);
+    Diagnostics diags;
+    CHECK_MSG(!verify_dex_bytes(bad, diags), "class_data 项间插填充须被抓住");
+    CHECK_MSG(diags.has_errors() &&
+                  diags.first_error().message.find("校验项 116") !=
+                      std::string::npos,
+              "须由校验项 116（class_data 连续）抓住");
+  }
+}
+
+static void test_map_debug_info_type_code() {
+  // D-INT-36：正向——好 DEX 的 debug_info 段在 map 里登记为 0x2003，
+  // 无 0x2006 条目，须通过；负向——把 0x2003 条目类型码改回 0x2006
+  // （上一轮发射器的错法），须由校验项 112（annotations_directory
+  // 条目未被 class_def.annotations_off 引用）抓住。
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bytes, diags), "好 DEX 须通过");
+    uint32_t map_off = dextest::rd32(bytes, 52);
+    uint32_t count = dextest::rd32(bytes, map_off);
+    bool has_2003 = false, has_2006 = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      uint16_t t = dextest::rd16(bytes, map_off + 4 + i * 12);
+      if (t == 0x2003) has_2003 = true;
+      if (t == 0x2006) has_2006 = true;
+    }
+    CHECK_MSG(has_2003, "好 DEX 的 map 里须有 0x2003 条目");
+    CHECK_MSG(!has_2006, "好 DEX 的 map 里须无 0x2006 条目");
+  }
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    uint32_t map_off = dextest::rd32(bytes, 52);
+    uint32_t count = dextest::rd32(bytes, map_off);
+    size_t entry = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      size_t e = map_off + 4 + i * 12;
+      if (dextest::rd16(bytes, e) == 0x2003) entry = e;
+    }
+    CHECK_MSG(entry != 0, "好 DEX 须有 0x2003 条目可改");
+    if (entry == 0) return;
+    std::vector<uint8_t> bad = bytes;
+    bad[entry] = 0x06;  // 0x2003 → 0x2006：D-INT-36 的错法
+    bad[entry + 1] = 0x20;
+    refix(bad);
+    Diagnostics diags;
+    CHECK_MSG(!verify_dex_bytes(bad, diags),
+              "0x2003 被改成 0x2006 须被抓住");
+    CHECK_MSG(diags.has_errors() &&
+                  diags.first_error().message.find("校验项 112") !=
+                      std::string::npos,
+              "须由校验项 112（annotations_directory 未被引用）抓住");
+  }
+}
+
+// 拼一个带真实 annotations_directory 的 DEX（发射器第 2 段不产生
+// 注解目录，只能手工拼）：在 map_list 末尾追加一条 0x2006 条目，
+// 在文件尾追加注解目录字节，class_def[0].annotations_off 指向它，
+// file_size/data_size 相应修正、重算 checksum/signature。
+static std::vector<uint8_t> craft_ann_dir_dex(uint32_t field_idx,
+                                              uint32_t method_idx) {
+  std::vector<uint8_t> bytes = good_carrier_dex();
+  uint32_t class_defs_off = dextest::rd32(bytes, 100);
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  uint32_t count = dextest::rd32(bytes, map_off);
+  // map_list 须在文件尾，否则无法原地追加条目。
+  CHECK(map_off + 4 + count * 12 == bytes.size());
+  if (map_off + 4 + count * 12 != bytes.size()) return {};
+  uint32_t old_size = static_cast<uint32_t>(bytes.size());
+  // 注解目录：头 16 字节 + 1 个字段项 + 1 个方法项。
+  std::vector<uint8_t> dir;
+  auto put32 = [&](uint32_t v) {
+    dir.push_back(static_cast<uint8_t>(v & 0xFF));
+    dir.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    dir.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    dir.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+  };
+  put32(0);           // class_annotations_off
+  put32(1);           // fields_size
+  put32(1);           // annotated_methods_size
+  put32(0);           // annotated_parameters_size
+  put32(field_idx);   // field_annotations[0].field_idx
+  put32(0);           // field_annotations[0].annotations_off
+  put32(method_idx);  // method_annotations[0].method_idx
+  put32(0);           // method_annotations[0].annotations_off
+  uint32_t dir_off = old_size + 12;  // 新 map 条目占 12 字节
+  bytes.resize(old_size + 12 + dir.size(), 0);
+  // 新 map 条目（排最后：偏移最大）。
+  size_t e = map_off + 4 + count * 12;
+  bytes[e] = 0x06;      // type 0x2006
+  bytes[e + 1] = 0x20;  // （小端 u16）
+  bytes[e + 2] = 0;     // unused
+  bytes[e + 3] = 0;
+  dextest::wr32(bytes, e + 4, 1);        // size
+  dextest::wr32(bytes, e + 8, dir_off);  // off
+  std::memcpy(bytes.data() + dir_off, dir.data(), dir.size());
+  dextest::wr32(bytes, map_off, count + 1);  // map 条目数
+  // class_def[0].annotations_off 指向注解目录。
+  dextest::wr32(bytes, class_defs_off + 20, dir_off);
+  dextest::wr32(bytes, 104,
+                dextest::rd32(bytes, 104) + 12 + dir.size());  // data_size
+  dextest::wr32(bytes, 32, old_size + 12 + dir.size());        // file_size
+  refix(bytes);
+  return bytes;
+}
+
+static void test_annotations_directory_indices() {
+  // D-INT-36：校验项 114——注解目录的 field_idx/method_idx 对照
+  // field_ids/method_ids 数量断言合法（ART 的同名检查，真机报错
+  // "Bad index for field annotation: e060001 >= 2" 就是它）。
+  std::vector<uint8_t> good = good_carrier_dex();
+  uint32_t field_ids_size = dextest::rd32(good, 80);
+  uint32_t method_ids_size = dextest::rd32(good, 88);
+  CHECK(field_ids_size >= 1 && method_ids_size >= 1);
+  {
+    // 正向：field_idx=0、method_idx=0 均合法，须通过。
+    std::vector<uint8_t> bytes = craft_ann_dir_dex(0, 0);
+    CHECK(!bytes.empty());
+    if (!bytes.empty()) {
+      Diagnostics diags;
+      CHECK_MSG(verify_dex_bytes(bytes, diags),
+                "合法注解目录的 DEX 须通过");
+    }
+  }
+  {
+    // 负向：field_idx 越界（== field_ids_size），须由 114 抓住，
+    // 报错文案与 ART 一致。
+    std::vector<uint8_t> bad = craft_ann_dir_dex(field_ids_size, 0);
+    CHECK(!bad.empty());
+    if (!bad.empty()) {
+      Diagnostics diags;
+      CHECK_MSG(!verify_dex_bytes(bad, diags), "field_idx 越界须被抓住");
+      CHECK_MSG(diags.has_errors() &&
+                    diags.first_error().message.find(
+                        "Bad index for field annotation") !=
+                        std::string::npos,
+                "须由校验项 114 报 Bad index for field annotation");
+    }
+  }
+  {
+    // 负向：method_idx 越界，同样须由 114 抓住。
+    std::vector<uint8_t> bad = craft_ann_dir_dex(0, method_ids_size);
+    CHECK(!bad.empty());
+    if (!bad.empty()) {
+      Diagnostics diags;
+      CHECK_MSG(!verify_dex_bytes(bad, diags), "method_idx 越界须被抓住");
+      CHECK_MSG(diags.has_errors() &&
+                    diags.first_error().message.find(
+                        "Bad index for method annotation") !=
+                        std::string::npos,
+                "须由校验项 114 报 Bad index for method annotation");
+    }
+  }
+}
+
+static void test_map_list_count_decremented() {
+  std::vector<uint8_t> bytes = good_carrier_dex();
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  uint32_t count = dextest::rd32(bytes, map_off);
+  CHECK(count > 1);
+  std::vector<uint8_t> bad = bytes;
+  dextest::wr32(bad, map_off, count - 1);  // 丢掉最后一条（MAP_LIST 自身）
+  refix(bad);
+  CHECK_MSG(verify_fails(bad), "map_list 缺自身条目须被抓住");
+}
+
+static void test_invoke_arg_count_trap() {
+  // D-INT-38：35c 的 A（bits 12–15）是参数个数，G（bits 8–11）是
+  // 第 5 个参数寄存器；发射器曾把两者写反，A 永远是 0，真机报
+  // invalid arg count (0) in invoke-*。以下用篡改后的 DEX 负向对照。
+  std::vector<uint8_t> bytes = good_two_carrier_dex();
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  const dextest::TestMethod* init = nullptr;
+  const dextest::TestMethod* perm = nullptr;
+  const dextest::TestMethod* on_recv = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "<init>" &&
+        m.class_desc.find("TieDirectActivity") != std::string::npos) {
+      init = &m;
+    }
+    if (m.name == "onRequestPermissionsResult") perm = &m;
+    if (m.name == "onReceive") on_recv = &m;
+  }
+  CHECK(init != nullptr && perm != nullptr && on_recv != nullptr);
+  if (!init || !perm || !on_recv) return;
+  // 逐形态断言 word0 精确字节（D-INT-30 的教训：编码表须逐项核对）。
+  CHECK(init->code.size() >= 1 && init->code[0] == 0x1070);
+  CHECK(perm->code.size() >= 6 && perm->code[0] == 0x406f);
+  CHECK(perm->code[5] == 0x5571);
+  CHECK(perm->code[7] == 0x4310);
+  CHECK(on_recv->code.size() >= 3 && on_recv->code[2] == 0x106e);
+  auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  };
+  {
+    // 35c A 被写成 0（D-INT-38 的旧错法原样复现）：<init> 的
+    // invoke-direct 0x1070 → 0x0170。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, init->code_off + 16, 0x0170);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke-direct A=0 须被校验项 118 抓住");
+  }
+  {
+    // 同上：invoke-super 0x406f → 0x046f（A=4 被写成 0）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, perm->code_off + 16, 0x046f);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke-super A=0 须被校验项 118 抓住");
+  }
+  {
+    // 35c 参数寄存器越界：invoke-super 的 F 从 v5 改成 v6（registers=6）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, perm->code_off + 16 + 2 * 2, 0x6432);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke 参数寄存器越界须被校验项 119 抓住");
+  }
+  {
+    // invoke-interface 正向：invoke-virtual 0x106e → 0x1072，A=1 不变。
+    std::vector<uint8_t> ok = bytes;
+    put16(ok, on_recv->code_off + 16 + 2 * 2, 0x1072);
+    refix(ok);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(ok, diags), "invoke-interface A=1 须通过");
+  }
+  {
+    // invoke-interface 负向：A=0。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, on_recv->code_off + 16 + 2 * 2, 0x0072);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke-interface A=0 须被校验项 118 抓住");
+  }
+  {
+    // range 正向：invoke-super 0x406f → 0x0475（count=4），unit2 改
+    // 成首寄存器 v2（v2..v5 连续 4 个）。
+    std::vector<uint8_t> ok = bytes;
+    put16(ok, perm->code_off + 16, 0x0475);
+    put16(ok, perm->code_off + 16 + 2 * 2, 0x0002);
+    refix(ok);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(ok, diags), "invoke-super/range count=4 须通过");
+  }
+  {
+    // range 负向：count=3（应为 4）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, perm->code_off + 16, 0x0375);
+    put16(bad, perm->code_off + 16 + 2 * 2, 0x0002);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke-super/range count=3 须被校验项 120 抓住");
+  }
+  {
+    // range 负向：首寄存器 v4，4 个参数占到 v7，超出 registers=6。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, perm->code_off + 16, 0x0475);
+    put16(bad, perm->code_off + 16 + 2 * 2, 0x0004);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "invoke/range 首寄存器越界须被校验项 121 抓住");
+  }
+  {
+    // 正向对照：只重算 checksum/signature，不改指令，仍须通过。
+    std::vector<uint8_t> same = bytes;
+    refix(same);
+    Diagnostics diags;
+    CHECK(verify_dex_bytes(same, diags));
+  }
+}
+
+int main() {
+  test_good_dex_passes();
+  test_bad_magic();
+  test_bad_checksum();
+  test_truncated();
+  test_return_opcode_trap();
+  test_string_order_swapped();
+  test_debug_info_corrupted();
+  test_misaligned_sections();
+  test_string_data_contiguity();
+  test_debug_info_contiguity();
+  test_class_data_contiguity();
+  test_map_debug_info_type_code();
+  test_annotations_directory_indices();
+  test_map_list_count_decremented();
+  test_invoke_arg_count_trap();
+  std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
+  std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
+              g_checks - g_failures, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

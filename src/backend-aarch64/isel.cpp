@@ -350,6 +350,16 @@ void CodeBuffer::bl_symbol(const std::string& symbol) {
   add_reloc(Reloc{offset, kRelocCall26, symbol, "", 0});
 }
 
+void CodeBuffer::b_symbol(const std::string& symbol) {
+  // Unconditional branch to a named symbol (tail call: x30 untouched,
+  // so the callee returns directly to our caller). Used by the
+  // Java_* forwarder stubs, which are one-instruction branches to the
+  // td_on_* runtime helpers.
+  const uint32_t offset = static_cast<uint32_t>(size_bytes());
+  emit32(0x14000000);
+  add_reloc(Reloc{offset, kRelocJump26, symbol, "", 0});
+}
+
 void CodeBuffer::blr(unsigned rn) {
   emit32(0xD63F0000 | ((rn & 0x1F) << 5));
 }

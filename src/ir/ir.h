@@ -242,6 +242,7 @@ struct IrModule {
   std::vector<IrGlobal> globals;
   std::vector<std::string> string_table;  // deduped by content
   std::vector<std::string> binding_refs;  // binding ids used, first-use order
+  // （另含载体触发内置名：权限/广播内置调用也记于此，D-INT-31）
   std::vector<std::string> files;         // file id -> path
 };
 

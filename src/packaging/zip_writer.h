@@ -19,6 +19,16 @@ namespace tiedirect {
 inline constexpr uint16_t kZipFixedDosDate = 0x0021;
 inline constexpr uint16_t kZipFixedDosTime = 0x0000;
 
+// General-purpose bit 11: entry names are UTF-8 (APPNOTE §4.4.5).
+// D-INT-39: every entry carries it (ASCII names decode identically
+// either way). D-INT-40 correction: the CP437-misread mechanism once
+// written here is falsified — the Android 16 installer skips
+// non-ASCII .so entries entirely (device `ls`: no lib/ dir at all),
+// it does not install them under a mangled name. The flag is still
+// required by the ZIP spec for any non-ASCII entry name, and the
+// .so name itself must be ASCII (V-S8).
+inline constexpr uint16_t kZipFlagUtf8 = 0x0800;
+
 struct ZipEntrySpec {
   std::string name;
   std::vector<uint8_t> data;
@@ -42,6 +52,20 @@ std::vector<uint8_t> deflate_stored(const std::vector<uint8_t>& data);
 bool inflate_stored_blocks(const uint8_t* data, size_t len,
                            std::vector<uint8_t>* out);
 
+// Decode any raw DEFLATE stream (method 8 payload). With zlib linked
+// (TIECC_HAVE_ZLIB, see src/packaging/CMakeLists.txt) this inflates
+// real compressed streams too, so verify-apk keeps the old CLI's
+// ability to check APKs that were not built by tiecc; without zlib
+// it falls back to inflate_stored_blocks. `expected_size` is the
+// entry's uncompressed size from the central directory.
+bool inflate_entry_data(const uint8_t* data, size_t len,
+                        size_t expected_size, std::vector<uint8_t>* out);
+
+// True when this build linked zlib (inflate_entry_data handles real
+// compressed DEFLATE). Callers use it to tell "cannot inflate" apart
+// from "corrupt entry" and report the former as skipped, not FAIL.
+bool deflate_zlib_available();
+
 struct ZipCentralEntry {
   std::string name;
   uint16_t method = 0;
@@ -50,7 +74,10 @@ struct ZipCentralEntry {
   uint32_t uncompressed_size = 0;
   uint32_t local_header_offset = 0;
   uint32_t data_offset = 0;  // offset of the entry payload
-  uint16_t flags = 0;
+  uint16_t flags = 0;        // central-directory general-purpose flags
+  uint16_t local_flags = 0;  // local-header general-purpose flags
+                             // (D-INT-39: the verifier checks both;
+                             // the two must agree on the UTF-8 bit)
 };
 
 // Parse the central directory of ZIP bytes. Also returns the EOCD

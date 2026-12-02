@@ -308,6 +308,78 @@ int main(int argc, char** argv) {
     Check(exported, "gen: exported is true");
   }
 
+  // 3b. Main activity name follows has_code (W5, P2-3): without a DEX
+  // the main activity stays android.app.NativeActivity; with a DEX
+  // (has_code) it is the generated carrier subclass in the app
+  // package. A fragment redeclaring the main activity is MFT-307 in
+  // both shapes.
+  {
+    auto main_activity_name = [](const AxmlElement& root) {
+      std::string name;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "activity")
+              name = e.attr_value(kAndroidNamespace, "name");
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return name;
+    };
+    auto has_code_attr = [](const AxmlElement& root) {
+      std::string v;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "application")
+              v = e.attr_value(kAndroidNamespace, "hasCode");
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return v;
+    };
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = false;
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      Check(!axml.empty() && !d.has_errors(), "carrier: no-DEX generates");
+      AxmlElement root;
+      Diagnostics d2;
+      Check(read_axml(axml, &root, d2), "carrier: no-DEX AXML parses");
+      Check(main_activity_name(root) == "android.app.NativeActivity",
+            "carrier: no-DEX main activity is NativeActivity");
+      Check(has_code_attr(root) == "false", "carrier: no-DEX hasCode false");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      Check(!axml.empty() && !d.has_errors(), "carrier: DEX generates");
+      AxmlElement root;
+      Diagnostics d2;
+      Check(read_axml(axml, &root, d2), "carrier: DEX AXML parses");
+      Check(main_activity_name(root) == "com.example.test.TieDirectActivity",
+            "carrier: DEX main activity is TieDirectActivity");
+      Check(has_code_attr(root) == "true", "carrier: DEX hasCode true");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<activity android:name=\"com.example.test.TieDirectActivity\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      Check(axml.empty() && HasCode(d, "MFT-307"),
+            "carrier: fragment redeclaring carrier main -> MFT-307");
+    }
+  }
+
   // 4. Fragment whitelist: uses-sdk is forbidden anywhere.
   {
     ManifestDecl decl = BasicDecl();
@@ -345,14 +417,16 @@ int main(int argc, char** argv) {
           "frag: activity at application mount accepted");
   }
 
-  // 6. Unknown capability -> CLI-011.
+  // 6. Unknown capability -> CLI-301 (stage 2, W7: the code for an
+  // unknown capability name; the CLI path still reports CLI-011 until
+  // W8 moves it to load_capabilities() — see stage2/w7-NOTES.md).
   {
     ManifestDecl decl = BasicDecl();
     decl.capabilities = {"fly-to-the-moon"};
     Diagnostics d;
     Check(generate_manifest_axml(decl, EmptyBindings(), d).empty() &&
-              HasCode(d, "CLI-011"),
-          "gen: unknown capability -> CLI-011");
+              HasCode(d, "CLI-301"),
+          "gen: unknown capability -> CLI-301");
   }
 
   // 7. minSdk > targetSdk -> MFT-311.
@@ -454,6 +528,607 @@ int main(int argc, char** argv) {
     Check(info.permissions.size() == 1 &&
               info.permissions[0] == "android.permission.INTERNET",
           "aar: uses-permission extracted");
+  }
+
+  // 11. Stage 2 (W7): ManifestDecl new fields + the capability table
+  // as the single source of truth (D-CLI-4 / S2-N28).
+  {
+    ManifestDecl decl = BasicDecl();
+    Check(decl.carrier_classes.empty() && !decl.aar_components_merged &&
+              decl.icon.empty() && decl.theme.empty(),
+          "w7: new ManifestDecl fields default empty/false");
+    Diagnostics d;
+    std::vector<CapabilityEntry> table;
+    Check(load_capabilities(&table, d), "w7: capability table loads");
+    std::vector<std::string> names = known_capability_names(table);
+    Check(names.size() == 4 && names[0] == "notify" &&
+              names[1] == "wifi-scan" && names[2] == "tts" &&
+              names[3] == "webview",
+          "w7: known names are exactly the .def rows");
+    // Every known capability generates (the manifest side reads the
+    // .def, not a hardcoded list).
+    for (const auto& cap : names) {
+      ManifestDecl c = BasicDecl();
+      c.capabilities = {cap};
+      Diagnostics dc;
+      Check(!generate_manifest_axml(c, EmptyBindings(), dc).empty() &&
+                !dc.has_errors(),
+            "w7: known capability generates: " + cap);
+    }
+    // The CLI-301 message carries the available-name list.
+    ManifestDecl bad = BasicDecl();
+    bad.capabilities = {"fly-to-the-moon"};
+    Diagnostics db;
+    Check(generate_manifest_axml(bad, EmptyBindings(), db).empty(),
+          "w7: unknown capability fails generation");
+    bool listed = false;
+    for (const auto& item : db.items())
+      if (item.code == "CLI-301" &&
+          item.message.find("notify, wifi-scan, tts, webview") !=
+              std::string::npos)
+        listed = true;
+    Check(listed, "w7: CLI-301 message lists known capabilities");
+  }
+
+  // 12. Stage 2 (W7): AAR manifest parsing extension (§6.3) —
+  // components, uses-feature, queries, <application> attributes.
+  {
+    std::string xml =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/"
+        "android\" package=\"com.example.lib\">\n"
+        "  <uses-sdk android:minSdkVersion=\"28\" />\n"
+        "  <uses-permission "
+        "android:name=\"android.permission.INTERNET\" />\n"
+        "  <uses-feature android:name=\"android.hardware.camera\" />\n"
+        "  <uses-feature android:glEsVersion=\"0x00020000\" />\n"
+        "  <queries>\n"
+        "    <package android:name=\"com.example.other\" />\n"
+        "    <intent>\n"
+        "      <action android:name=\"android.intent.action.VIEW\" />\n"
+        "    </intent>\n"
+        "    <provider android:name=\"com.example.lib.provider\" />\n"
+        "  </queries>\n"
+        "  <application android:label=\"LibLabel\" "
+        "android:icon=\"@mipmap/lib_icon\" "
+        "android:theme=\"@style/LibTheme\">\n"
+        "    <activity android:name=\"com.example.lib.Main\" "
+        "android:exported=\"true\">\n"
+        "      <intent-filter>\n"
+        "        <action android:name=\"android.intent.action.MAIN\" />\n"
+        "      </intent-filter>\n"
+        "    </activity>\n"
+        "    <service android:name=\"com.example.lib.Svc\" />\n"
+        "    <receiver android:name=\"com.example.lib.Recv\" />\n"
+        "    <provider android:name=\"com.example.lib.Prov\" "
+        "android:authorities=\"com.example.lib.prov\" />\n"
+        "  </application>\n"
+        "</manifest>\n";
+    Diagnostics d;
+    AarManifestInfo info;
+    Check(parse_aar_manifest(
+              std::vector<uint8_t>(xml.begin(), xml.end()), "lib.aar",
+              &info, d),
+          "w7: aar text manifest with components parses");
+    Check(info.package == "com.example.lib" && info.min_sdk == 28 &&
+              info.permissions.size() == 1,
+          "w7: aar text package/minSdk/permission kept");
+    Check(info.components.size() == 4, "w7: aar text 4 components");
+    const ManifestComponent* act = nullptr;
+    const ManifestComponent* svc = nullptr;
+    for (const auto& c : info.components) {
+      if (c.kind == "activity") act = &c;
+      if (c.kind == "service") svc = &c;
+    }
+    Check(act != nullptr && act->name == "com.example.lib.Main" &&
+              act->has_intent_filter,
+          "w7: aar text activity has intent-filter flag");
+    Check(svc != nullptr && svc->name == "com.example.lib.Svc" &&
+              !svc->has_intent_filter,
+          "w7: aar text service without intent-filter");
+    Check(info.uses_features.size() == 2 &&
+              info.uses_features[0] == "android.hardware.camera" &&
+              info.uses_features[1] == "glEsVersion:0x00020000",
+          "w7: aar text uses-feature (name + glEsVersion)");
+    Check(info.queries.size() == 3 &&
+              info.queries[0].kind == "package" &&
+              info.queries[0].name == "com.example.other" &&
+              info.queries[1].kind == "provider" &&
+              info.queries[1].name == "com.example.lib.provider" &&
+              info.queries[2].kind == "intent" &&
+              info.queries[2].action == "android.intent.action.VIEW",
+          "w7: aar text queries (package/provider/intent)");
+    Check(info.app_label == "LibLabel" &&
+              info.app_icon == "@mipmap/lib_icon" &&
+              info.app_theme == "@style/LibTheme",
+          "w7: aar text application label/icon/theme");
+    // Missing package still warns MFT-391, not an error.
+    std::string no_pkg =
+        "<manifest><uses-sdk android:minSdkVersion=\"26\" /></manifest>";
+    Diagnostics d391;
+    AarManifestInfo info391;
+    Check(parse_aar_manifest(
+              std::vector<uint8_t>(no_pkg.begin(), no_pkg.end()), "x.aar",
+              &info391, d391) &&
+              HasCode(d391, "MFT-391"),
+          "w7: aar without package -> MFT-391 warning");
+    // Binary AXML form of the same facts.
+    AxmlElement root;
+    root.name = "manifest";
+    root.attrs.push_back(AxmlAttribute::String("", "package", "com.example.lib"));
+    AxmlElement feat;
+    feat.name = "uses-feature";
+    feat.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "name", "android.hardware.camera"));
+    root.children.push_back(feat);
+    AxmlElement queries_el;
+    queries_el.name = "queries";
+    AxmlElement pkg;
+    pkg.name = "package";
+    pkg.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "name", "com.example.other"));
+    queries_el.children.push_back(pkg);
+    root.children.push_back(queries_el);
+    AxmlElement app;
+    app.name = "application";
+    app.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "label", "LibLabel"));
+    AxmlElement bact;
+    bact.name = "activity";
+    bact.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "name", "com.example.lib.Main"));
+    AxmlElement filter;
+    filter.name = "intent-filter";
+    bact.children.push_back(filter);
+    app.children.push_back(bact);
+    AxmlElement bsvc;
+    bsvc.name = "service";
+    bsvc.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "name", "com.example.lib.Svc"));
+    app.children.push_back(bsvc);
+    root.children.push_back(app);
+    Diagnostics dw;
+    std::vector<uint8_t> axml_bytes;
+    Check(write_axml(root, &axml_bytes, dw), "w7: aar axml fixture writes");
+    Diagnostics dbin;
+    AarManifestInfo binfo;
+    Check(parse_aar_manifest(axml_bytes, "lib.aar", &binfo, dbin),
+          "w7: aar binary AXML parses");
+    Check(binfo.components.size() == 2 &&
+              binfo.components[0].has_intent_filter &&
+              !binfo.components[1].has_intent_filter,
+          "w7: aar binary components + intent-filter flag");
+    Check(binfo.uses_features.size() == 1 &&
+              binfo.uses_features[0] == "android.hardware.camera",
+          "w7: aar binary uses-feature");
+    Check(binfo.queries.size() == 1 &&
+              binfo.queries[0].kind == "package",
+          "w7: aar binary queries");
+    Check(binfo.app_label == "LibLabel", "w7: aar binary app label");
+  }
+
+  // 13. Stage 2 (W7): AAR manifest merge (§6.3).
+  {
+    auto count_code = [](const Diagnostics& d, const std::string& code,
+                         bool warnings) {
+      int n = 0;
+      for (const auto& item : d.items())
+        if (item.code == code &&
+            ((warnings && item.level == Diagnostic::Level::Warning) ||
+             (!warnings && item.level == Diagnostic::Level::Error)))
+          ++n;
+      return n;
+    };
+    ManifestDecl decl = BasicDecl();
+    decl.label = "AppLabel";
+    ManifestComponent app_svc;
+    app_svc.kind = "service";
+    app_svc.name = "com.example.AppSvc";
+    app_svc.attributes = {{"android:name", "com.example.AppSvc"},
+                          {"android:exported", "true"}};
+    decl.components.push_back(app_svc);
+    AarManifestInfo aar1;
+    aar1.package_path = "lib1.aar";
+    ManifestComponent aar_svc;
+    aar_svc.kind = "service";
+    aar_svc.name = "com.example.AppSvc";
+    aar_svc.attributes = {{"android:name", "com.example.AppSvc"},
+                          {"android:exported", "false"}};
+    aar1.components.push_back(aar_svc);
+    ManifestComponent lib_act;
+    lib_act.kind = "activity";
+    lib_act.name = "com.example.LibAct";
+    lib_act.attributes = {{"android:name", "com.example.LibAct"},
+                          {"android:exported", "true"}};
+    lib_act.has_intent_filter = true;
+    aar1.components.push_back(lib_act);
+    aar1.uses_features = {"android.hardware.camera"};
+    aar1.queries = {QueryDecl{"package", "com.example.other", ""}};
+    aar1.app_label = "LibLabel";
+    aar1.app_icon = "@mipmap/lib_icon";
+    aar1.app_theme = "@style/LibTheme";
+    AarManifestInfo aar2;
+    aar2.package_path = "lib2.aar";
+    aar2.components.push_back(lib_act);  // identical: silent dedup
+    aar2.uses_features = {"android.hardware.camera"};
+    aar2.app_label = "SecondLabel";
+    Diagnostics dm;
+    merge_aar_manifests(&decl, {aar1, aar2}, dm);
+    Check(!dm.has_errors(), "w7: merge reports no errors");
+    Check(count_code(dm, "MFT-344", true) == 1,
+          "w7: merge warns MFT-344 exactly once (conflicting service)");
+    Check(decl.components.size() == 2,
+          "w7: merge keeps app service + one lib activity");
+    bool svc_exported_true = false;
+    for (const auto& c : decl.components)
+      if (c.name == "com.example.AppSvc")
+        for (const auto& kv : c.attributes)
+          if (kv.first == "android:exported" && kv.second == "true")
+            svc_exported_true = true;
+    Check(svc_exported_true, "w7: merge keeps the app service (app wins)");
+    Check(decl.uses_features.size() == 1 &&
+              decl.uses_features[0] == "android.hardware.camera",
+          "w7: merge dedups uses-feature");
+    Check(decl.queries.size() == 1 &&
+              decl.queries[0].name == "com.example.other",
+          "w7: merge adds AAR queries");
+    Check(decl.label == "AppLabel", "w7: merge keeps app label");
+    Check(decl.icon == "@mipmap/lib_icon" &&
+              decl.theme == "@style/LibTheme",
+          "w7: merge fills empty icon/theme from first AAR");
+    Check(decl.aar_components_merged, "w7: merge sets aar_components_merged");
+    // Merged declarations reach the generated AXML.
+    Diagnostics dg;
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, EmptyBindings(), dg);
+    Check(!axml.empty() && !dg.has_errors(),
+          "w7: merged manifest generates");
+    AxmlElement r;
+    Diagnostics dr;
+    Check(read_axml(axml, &r, dr), "w7: merged AXML parses back");
+    bool has_lib_act = false, has_feature = false;
+    std::string icon, theme;
+    std::function<void(const AxmlElement&)> walk = [&](const AxmlElement& e) {
+      if (e.name == "activity" &&
+          e.attr_value(kAndroidNamespace, "name") == "com.example.LibAct")
+        has_lib_act = true;
+      if (e.name == "uses-feature" &&
+          e.attr_value(kAndroidNamespace, "name") ==
+              "android.hardware.camera")
+        has_feature = true;
+      if (e.name == "application") {
+        icon = e.attr_value(kAndroidNamespace, "icon");
+        theme = e.attr_value(kAndroidNamespace, "theme");
+      }
+      for (const auto& c : e.children) walk(c);
+    };
+    walk(r);
+    Check(has_lib_act && has_feature,
+          "w7: merged activity + uses-feature emitted");
+    Check(icon == "@mipmap/lib_icon" && theme == "@style/LibTheme",
+          "w7: merged icon/theme emitted");
+    // AAR component with intent-filter but no exported -> MFT-343,
+    // and it is not merged.
+    ManifestDecl decl2 = BasicDecl();
+    AarManifestInfo bad_aar;
+    bad_aar.package_path = "bad.aar";
+    ManifestComponent bad_recv;
+    bad_recv.kind = "receiver";
+    bad_recv.name = "com.example.BadRecv";
+    bad_recv.attributes = {{"android:name", "com.example.BadRecv"}};
+    bad_recv.has_intent_filter = true;
+    bad_aar.components.push_back(bad_recv);
+    Diagnostics d343;
+    merge_aar_manifests(&decl2, {bad_aar}, d343);
+    Check(d343.has_errors() && HasCode(d343, "MFT-343") &&
+              decl2.components.empty(),
+          "w7: merge rejects intent-filter without exported (MFT-343)");
+  }
+
+  // 14. Stage 2 (W7): C4 — carrier classes in DEX (design §6.4).
+  {
+    auto check_input = []() {
+      ManifestCheckInput input;
+      input.main_so_present = true;
+      input.main_so_machine = 183;
+      input.expected_abi = "arm64-v8a";
+      input.bindings = &EmptyBindings();
+      return input;
+    };
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      decl.carrier_classes = {"com/example/test/TieDirectActivity"};
+      ManifestCheckInput input = check_input();
+      input.decl = &decl;
+      input.has_dex = true;
+      input.dex_classes_known = true;
+      input.dex_classes = {"com/example/test/TieDirectActivity",
+                           "com/example/test/TieDirectReceiver"};
+      Diagnostics d;
+      ManifestCheckResult r = run_manifest_checks(input, d);
+      Check(r.ok && !HasCode(d, "MFT-341"),
+            "w7: C4 carrier class present in DEX passes");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      decl.carrier_classes = {"com/example/test/TieDirectActivity",
+                              "com/example/test/TieDirectReceiver"};
+      ManifestCheckInput input = check_input();
+      input.decl = &decl;
+      input.has_dex = true;
+      input.dex_classes_known = true;
+      input.dex_classes = {"com/example/test/TieDirectActivity"};
+      Diagnostics d;
+      ManifestCheckResult r = run_manifest_checks(input, d);
+      bool msg_names_class = false;
+      for (const auto& item : d.items())
+        if (item.code == "MFT-341" &&
+            item.message.find("TieDirectReceiver") != std::string::npos)
+          msg_names_class = true;
+      Check(!r.ok && HasCode(d, "MFT-341") && msg_names_class,
+            "w7: C4 missing carrier class -> MFT-341 naming the class");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      decl.carrier_classes = {"com/example/test/TieDirectActivity"};
+      ManifestCheckInput input = check_input();
+      input.decl = &decl;
+      input.has_dex = true;
+      // dex_classes_known stays false: no DEX class list supplied.
+      Diagnostics d;
+      ManifestCheckResult r = run_manifest_checks(input, d);
+      bool skipped_c4 = false;
+      for (const auto& s : r.skipped)
+        if (s.rfind("C4", 0) == 0) skipped_c4 = true;
+      Check(r.ok && skipped_c4 && !HasCode(d, "MFT-341"),
+            "w7: C4 without DEX class list skips (never silent pass)");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = false;
+      ManifestCheckInput input = check_input();
+      input.decl = &decl;
+      input.has_dex = false;
+      input.dex_classes_known = true;
+      input.dex_classes = {};
+      Diagnostics d;
+      ManifestCheckResult r = run_manifest_checks(input, d);
+      Check(r.ok, "w7: C4 with no carriers passes (greeting shape)");
+    }
+  }
+
+  // 15. Stage 2 (W7): C5 is now an error (MFT-341); fragment rules
+  // MFT-343 (exported) and MFT-301 (static receiver).
+  {
+    auto check_input = [](ManifestDecl* decl) {
+      ManifestCheckInput input;
+      input.decl = decl;
+      input.main_so_present = true;
+      input.main_so_machine = 183;
+      input.expected_abi = "arm64-v8a";
+      input.bindings = &EmptyBindings();
+      input.has_dex = false;
+      return input;
+    };
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestNode node;
+      node.name = "service";
+      node.mount = "application";
+      node.attributes = {{"android:name", "com.example.NoSuch"}};
+      decl.raw_nodes.push_back(node);
+      Diagnostics d;
+      ManifestCheckResult r =
+          run_manifest_checks(check_input(&decl), d);
+      Check(!r.ok && HasCode(d, "MFT-341"),
+            "w7: C5 unknown component class -> MFT-341 error");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestNode node;
+      node.name = "service";
+      node.mount = "application";
+      node.attributes = {{"android:name", "com.example.MySvc"}};
+      decl.raw_nodes.push_back(node);
+      ManifestCheckInput input = check_input(&decl);
+      input.project_classes = {"com/example/MySvc"};
+      Diagnostics d;
+      Check(run_manifest_checks(input, d).ok,
+            "w7: C5 class in project table passes");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.carrier_classes = {"com/example/test/TieDirectActivity"};
+      ManifestNode node;
+      node.name = "activity";
+      node.mount = "application";
+      node.attributes = {
+          {"android:name", "com.example.test.TieDirectActivity"}};
+      decl.raw_nodes.push_back(node);
+      Diagnostics d;
+      Check(run_manifest_checks(check_input(&decl), d).ok,
+            "w7: C5 class in carrier_classes passes");
+    }
+    {
+      // Framework class via the real android.jar when present
+      // (optional: skipped when the jar is absent, as in the
+      // binding suite's platform section).
+      std::string jar =
+          (std::string(std::getenv("HOME") == nullptr
+                           ? ""
+                           : std::getenv("HOME")) +
+           "/workspace/aster-tiecode-plugin/tools/android.jar");
+      if (fs::is_regular_file(jar)) {
+        Diagnostics dl;
+        BindingTable t = BindingTable::load({jar}, dl);
+        ManifestDecl decl = BasicDecl();
+        ManifestNode node;
+        node.name = "activity";
+        node.mount = "application";
+        node.attributes = {{"android:name", "android.app.Activity"}};
+        decl.raw_nodes.push_back(node);
+        ManifestCheckInput input = check_input(&decl);
+        input.bindings = &t;
+        Diagnostics d;
+        Check(run_manifest_checks(input, d).ok,
+              "w7: C5 framework class found in bindings passes");
+      } else {
+        printf("SKIP w7: C5 framework class (android.jar absent)\n");
+      }
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<activity android:name=\"com.example.Second\">"
+          "<intent-filter>"
+          "<action android:name=\"android.intent.action.VIEW\" />"
+          "</intent-filter></activity>";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(generate_manifest_axml(decl, EmptyBindings(), d).empty() &&
+                HasCode(d, "MFT-343"),
+            "w7: fragment activity + intent-filter, no exported -> MFT-343");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<activity android:name=\"com.example.Second\" "
+          "android:exported=\"false\">"
+          "<intent-filter>"
+          "<action android:name=\"android.intent.action.VIEW\" />"
+          "</intent-filter></activity>";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(!generate_manifest_axml(decl, EmptyBindings(), d).empty() &&
+                !d.has_errors(),
+            "w7: fragment activity + intent-filter + exported=false ok");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<service android:name=\"com.example.Svc\">"
+          "<intent-filter>"
+          "<action android:name=\"com.example.DO\" />"
+          "</intent-filter></service>";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(generate_manifest_axml(decl, EmptyBindings(), d).empty() &&
+                HasCode(d, "MFT-343"),
+            "w7: fragment service + intent-filter, no exported -> MFT-343");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<receiver android:name=\"com.example.Recv\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      bool msg = false;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      for (const auto& item : d.items())
+        if (item.code == "MFT-301" &&
+            item.message.find("注册广播接收器") != std::string::npos)
+          msg = true;
+      Check(axml.empty() && HasCode(d, "MFT-301") && msg,
+            "w7: static receiver fragment -> MFT-301 (use dynamic)");
+    }
+  }
+
+  // 16. Stage 2 (W7): generation-time merge behaviour — uses-feature
+  // emission, icon/theme, fragment-vs-merged dedup (MFT-344).
+  {
+    ManifestDecl decl = BasicDecl();
+    decl.uses_features = {"android.hardware.bluetooth",
+                          "android.hardware.camera",
+                          "glEsVersion:0x00020000"};
+    decl.icon = "@mipmap/custom";
+    decl.theme = "@style/Custom";
+    Diagnostics d;
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, EmptyBindings(), d);
+    Check(!axml.empty() && !d.has_errors(),
+          "w7: uses-feature/icon/theme manifest generates");
+    AxmlElement root;
+    Diagnostics d2;
+    Check(read_axml(axml, &root, d2), "w7: uses-feature AXML parses");
+    std::vector<std::string> feats;
+    std::string gles, icon, theme;
+    std::function<void(const AxmlElement&)> walk = [&](const AxmlElement& e) {
+      if (e.name == "uses-feature") {
+        std::string n = e.attr_value(kAndroidNamespace, "name");
+        if (!n.empty()) feats.push_back(n);
+        std::string g = e.attr_value(kAndroidNamespace, "glEsVersion");
+        if (!g.empty()) gles = g;
+      }
+      if (e.name == "application") {
+        icon = e.attr_value(kAndroidNamespace, "icon");
+        theme = e.attr_value(kAndroidNamespace, "theme");
+      }
+      for (const auto& c : e.children) walk(c);
+    };
+    walk(root);
+    Check(feats.size() == 2 &&
+              feats[0] == "android.hardware.bluetooth" &&
+              feats[1] == "android.hardware.camera",
+          "w7: uses-feature entries emitted sorted");
+    Check(gles == "131072", "w7: glEsVersion emitted as int 131072");
+    Check(icon == "@mipmap/custom" && theme == "@style/Custom",
+          "w7: decl icon/theme emitted");
+    // Fragment-declared component wins over a merged one.
+    ManifestDecl decl2 = BasicDecl();
+    ManifestComponent merged;
+    merged.kind = "activity";
+    merged.name = "com.example.Second";
+    merged.attributes = {{"android:name", "com.example.Second"},
+                         {"android:exported", "false"}};
+    decl2.components.push_back(merged);
+    ManifestFragment frag;
+    frag.node = "application";
+    frag.content =
+        "<activity android:name=\"com.example.Second\" "
+        "android:exported=\"true\" />";
+    decl2.fragments.push_back(frag);
+    Diagnostics d3;
+    std::vector<uint8_t> axml2 =
+        generate_manifest_axml(decl2, EmptyBindings(), d3);
+    Check(!axml2.empty() && !d3.has_errors(),
+          "w7: fragment-vs-merged component generates");
+    bool warned344 = false;
+    for (const auto& item : d3.items())
+      if (item.code == "MFT-344" &&
+          item.level == Diagnostic::Level::Warning)
+        warned344 = true;
+    Check(warned344, "w7: fragment-vs-merged warns MFT-344");
+    AxmlElement r2;
+    Diagnostics d4;
+    Check(read_axml(axml2, &r2, d4), "w7: fragment-vs-merged AXML parses");
+    int count_second = 0;
+    bool exported_true = false;
+    std::function<void(const AxmlElement&)> walk2 =
+        [&](const AxmlElement& e) {
+          if (e.name == "activity" &&
+              e.attr_value(kAndroidNamespace, "name") ==
+                  "com.example.Second") {
+            ++count_second;
+            exported_true =
+                e.attr_value(kAndroidNamespace, "exported") == "true";
+          }
+          for (const auto& c : e.children) walk2(c);
+        };
+    walk2(r2);
+    Check(count_second == 1 && exported_true,
+          "w7: fragment component emitted once (app wins)");
   }
 
   printf("manifest: %d/%d passed\n", g_checks - g_failures, g_checks);

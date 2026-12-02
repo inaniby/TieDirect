@@ -1,6 +1,7 @@
 // APK assembly (design §6.5, §1.2.11): .so + Manifest -> ZIP -> sign
-// (v1+v2+v3) -> in-memory self-verify -> ApkFile. Stage 1 has no DEX
-// and never writes an empty classes.dex.
+// (v1+v2+v3) -> in-memory self-verify -> ApkFile. Stage 2 writes
+// classes.dex only when set_dex_bytes() was given non-empty bytes
+// (and never writes an empty classes.dex).
 //
 // Signing configuration is set via setters before build_apk():
 //   - debug key: auto-generated on first use, reused from
@@ -16,8 +17,10 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "binding/binding_table.h"
 #include "common/diagnostics.h"
 #include "manifest/manifest_decl.h"
 #include "packaging/artifact.h"
@@ -26,6 +29,7 @@ namespace tiedirect {
 
 struct SigningConfig {
   bool release = false;       // false = debug key
+  bool sign = true;           // false = --no-sign: skip v1+v2+v3 (S2-N29)
   std::string keystore_path;  // release only
   std::string key_alias;      // release only
   std::string password;       // resolved by the caller (see header)
@@ -43,6 +47,28 @@ class Packaging {
   }
   void set_abi(const std::string& abi) { abi_ = abi; }
   void set_page_size(size_t page_size) { page_size_ = page_size; }
+  // Stage 2: DEX bytes for classes.dex (STORED, 4-byte aligned).
+  // Empty (the default) means no classes.dex entry at all.
+  void set_dex_bytes(std::vector<uint8_t> dex_bytes) {
+    dex_bytes_ = std::move(dex_bytes);
+  }
+  // Stage 2 (W7 integration): inputs for manifest self-checks C4/C5.
+  // dex_classes are the binary names (slash form) actually present in
+  // classes.dex class_defs; the list is authoritative (it comes from
+  // the same CarrierSet the DEX was built from), so setting it also
+  // marks the list known and C4 runs instead of skipping. An empty
+  // list means the DEX authoritatively holds no carrier classes.
+  // project_classes are the app's own class names (dotted or slash;
+  // C5 normalizes). bindings is borrowed: the caller must keep it
+  // alive through build_apk() (C5 skips when null).
+  void set_dex_classes(std::vector<std::string> dex_classes) {
+    dex_classes_ = std::move(dex_classes);
+    dex_classes_known_ = true;
+  }
+  void set_project_classes(std::vector<std::string> project_classes) {
+    project_classes_ = std::move(project_classes);
+  }
+  void set_bindings(const BindingTable* bindings) { bindings_ = bindings; }
 
   // Full pipeline. Returns an empty ApkFile (bytes empty) + diagnostic
   // on any failure; nothing is written to disk by this class.
@@ -56,6 +82,12 @@ class Packaging {
   SigningConfig signing_;
   std::string abi_ = "arm64-v8a";
   size_t page_size_ = 4096;
+  std::vector<uint8_t> dex_bytes_;  // empty = no classes.dex (stage 1)
+  // Stage 2 (W7 integration): C4/C5 inputs, see the setters above.
+  std::vector<std::string> dex_classes_;
+  bool dex_classes_known_ = false;
+  std::vector<std::string> project_classes_;
+  const BindingTable* bindings_ = nullptr;
 };
 
 }  // namespace tiedirect

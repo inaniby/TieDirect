@@ -237,9 +237,252 @@ void test_greeting_pipeline() {
   check_golden("greeting", print_ir(*ir));
 }
 
+// W5/W6: permission builtins lower to CallBuiltin with the hidden
+// operands (receiver handle, event number, request code). Full
+// pipeline: stdlib 活动.t shape + user class calling the four
+// methods from its 创建完毕 event block.
+void test_permission_builtin_lowering() {
+  Builder b;
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  auto virt = [&](const std::string& name, std::vector<Param> params) {
+    MethodDecl* m = b.method(name, std::move(params));
+    m->annotations.push_back(b.annotation("虚拟事件"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  virt("创建完毕", {});
+  virt("申请权限完毕",
+       params_of(b.param("权限名", b.tref("文本")),
+                 b.param("已授予", b.tref("逻辑型")),
+                 b.param("永久拒绝", b.tref("逻辑型"))));
+  virt("获得返回数据",
+       params_of(b.param("请求码", b.tref("整数")),
+                 b.param("结果码", b.tref("整数")),
+                 b.param("数据", b.tref("文本"))));
+  virt("获得广播", params_of(b.param("动作", b.tref("文本"))));
+  auto perm_method = [&](const std::string& name) {
+    MethodDecl* m = b.method(
+        name, params_of(b.param(name == "注册广播接收器" ? "动作" : "权限名",
+                                 b.tref("文本"))),
+        b.tref("逻辑型"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  perm_method("请求权限");
+  perm_method("权限已授予");
+  perm_method("应显示权限说明");
+  perm_method("注册广播接收器");
+  cu_lib->classes.push_back(act);
+
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  auto* eb_create = b.mk<EventBlockDecl>();
+  eb_create->target = b.this_expr();
+  eb_create->event_name = "创建完毕";
+  std::vector<AstStmt*> cbody;
+  cbody.push_back(b.expr_stmt(
+      b.call(nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  cbody.push_back(b.expr_stmt(
+      b.call(nullptr, "权限已授予", {b.lit_str("android.permission.CAMERA")})));
+  cbody.push_back(b.expr_stmt(b.call(
+      nullptr, "应显示权限说明", {b.lit_str("android.permission.CAMERA")})));
+  cbody.push_back(b.expr_stmt(b.call(
+      nullptr, "注册广播接收器", {b.lit_str("com.example.demo.PING")})));
+  eb_create->body = b.block(std::move(cbody));
+  c->members.push_back(eb_create);
+  auto* eb_perm = b.mk<EventBlockDecl>();
+  eb_perm->target = b.this_expr();
+  eb_perm->event_name = "申请权限完毕";
+  std::vector<AstStmt*> pbody;
+  pbody.push_back(b.expr_stmt(
+      b.call(b.ident("文本"), "输出", {b.lit_str("权限结果")})));
+  eb_perm->body = b.block(std::move(pbody));
+  c->members.push_back(eb_perm);
+  cu->classes.push_back(c);
+
+  Diagnostics diags;
+  BindingTable bindings;
+  std::vector<SemaFile> files{{cu_lib, "活动.t"}, {cu, "主.t"}};
+  Sema sema(files, b.arena, bindings, diags);
+  if (!sema.run()) {
+    check(false, "permission_lowering_sema", diags.first_error().message);
+    return;
+  }
+  HirBuilder hb(files, sema.symbol_table_mut(),
+                sema.generic_instantiations(), bindings, diags, "测试");
+  std::unique_ptr<HirModule> hir = hb.build();
+  if (hir == nullptr) {
+    check(false, "permission_lowering_hir", diags.first_error().message);
+    return;
+  }
+  IrBuilder ib(hir.get(), diags);
+  std::unique_ptr<IrModule> ir = ib.build();
+  if (ir == nullptr) {
+    check(false, "permission_lowering_ir", diags.first_error().message);
+    return;
+  }
+  check(verifies(*ir), "permission_lowering_verify");
+  // Scan for the four CallBuiltins and their hidden operands.
+  int seen_request = 0, seen_check = 0, seen_rationale = 0,
+      seen_register = 0;
+  for (const IrFunction& fn : ir->functions) {
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::CallBuiltin) continue;
+        if (in.symbol == "td_request_permission") {
+          ++seen_request;
+          check(in.operands.size() == 4, "perm_request_operands",
+                "got " + std::to_string(in.operands.size()));
+          if (in.operands.size() == 4) {
+            check(in.operands[2].kind == IrValue::Kind::ConstInt &&
+                      in.operands[2].int_value == 2,
+                  "perm_request_event_no");
+            check(in.operands[3].kind == IrValue::Kind::ConstInt &&
+                      in.operands[3].int_value == 1,
+                  "perm_request_code");
+            check(in.signature.params.size() == 4,
+                  "perm_request_signature");
+          }
+        } else if (in.symbol == "td_check_permission") {
+          ++seen_check;
+          check(in.operands.size() == 1, "perm_check_operands");
+        } else if (in.symbol == "td_should_show_rationale") {
+          ++seen_rationale;
+          check(in.operands.size() == 1, "perm_rationale_operands");
+        } else if (in.symbol == "td_register_receiver") {
+          ++seen_register;
+          check(in.operands.size() == 3, "perm_register_operands",
+                "got " + std::to_string(in.operands.size()));
+          if (in.operands.size() == 3) {
+            check(in.operands[2].kind == IrValue::Kind::ConstInt &&
+                      in.operands[2].int_value == 4,
+                  "perm_register_event_no");
+            check(in.signature.params.size() == 3,
+                  "perm_register_signature");
+          }
+        }
+      }
+    }
+  }
+  check(seen_request == 1, "perm_request_seen",
+        "got " + std::to_string(seen_request));
+  check(seen_check == 1, "perm_check_seen",
+        "got " + std::to_string(seen_check));
+  check(seen_rationale == 1, "perm_rationale_seen",
+        "got " + std::to_string(seen_rationale));
+  check(seen_register == 1, "perm_register_seen",
+        "got " + std::to_string(seen_register));
+}
+
 void test_verify_accepts_valid() {
   IrModule m = make_valid_module();
   check(verifies(m), "verify_accepts_valid");
+}
+
+// D-INT-31：只调权限/广播内置、不写任何处理块的程序，IR 的
+// binding_refs 必须含四个载体触发内置名（build_carriers 的第二触发
+// 通道；事件表里没有对应事件时全靠它出 DEX）。非载体内置 td_print
+// 不得记入。
+void test_permission_builtin_binding_refs() {
+  Builder b;
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  auto virt = [&](const std::string& name, std::vector<Param> params) {
+    MethodDecl* m = b.method(name, std::move(params));
+    m->annotations.push_back(b.annotation("虚拟事件"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  virt("创建完毕", {});
+  virt("申请权限完毕",
+       params_of(b.param("权限名", b.tref("文本")),
+                 b.param("已授予", b.tref("逻辑型")),
+                 b.param("永久拒绝", b.tref("逻辑型"))));
+  virt("获得返回数据",
+       params_of(b.param("请求码", b.tref("整数")),
+                 b.param("结果码", b.tref("整数")),
+                 b.param("数据", b.tref("文本"))));
+  virt("获得广播", params_of(b.param("动作", b.tref("文本"))));
+  auto perm_method = [&](const std::string& name) {
+    MethodDecl* m = b.method(
+        name, params_of(b.param(name == "注册广播接收器" ? "动作" : "权限名",
+                                 b.tref("文本"))),
+        b.tref("逻辑型"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  perm_method("请求权限");
+  perm_method("权限已授予");
+  perm_method("应显示权限说明");
+  perm_method("注册广播接收器");
+  cu_lib->classes.push_back(act);
+
+  // 用户程序：只调四个内置 + 一次 文本.输出，不写任何处理块。
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  auto* eb_create = b.mk<EventBlockDecl>();
+  eb_create->target = b.this_expr();
+  eb_create->event_name = "创建完毕";
+  std::vector<AstStmt*> cbody;
+  cbody.push_back(b.expr_stmt(
+      b.call(nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  cbody.push_back(b.expr_stmt(
+      b.call(nullptr, "权限已授予", {b.lit_str("android.permission.CAMERA")})));
+  cbody.push_back(b.expr_stmt(b.call(
+      nullptr, "应显示权限说明", {b.lit_str("android.permission.CAMERA")})));
+  cbody.push_back(b.expr_stmt(b.call(
+      nullptr, "注册广播接收器", {b.lit_str("com.example.demo.PING")})));
+  cbody.push_back(b.expr_stmt(
+      b.call(b.ident("文本"), "输出", {b.lit_str("只调内置")})));
+  eb_create->body = b.block(std::move(cbody));
+  c->members.push_back(eb_create);
+  cu->classes.push_back(c);
+
+  Diagnostics diags;
+  BindingTable bindings;
+  std::vector<SemaFile> files{{cu_lib, "活动.t"}, {cu, "主.t"}};
+  Sema sema(files, b.arena, bindings, diags);
+  if (!sema.run()) {
+    check(false, "perm_refs_sema", diags.first_error().message);
+    return;
+  }
+  HirBuilder hb(files, sema.symbol_table_mut(),
+                sema.generic_instantiations(), bindings, diags, "测试");
+  std::unique_ptr<HirModule> hir = hb.build();
+  if (hir == nullptr) {
+    check(false, "perm_refs_hir", diags.first_error().message);
+    return;
+  }
+  IrBuilder ib(hir.get(), diags);
+  std::unique_ptr<IrModule> ir = ib.build();
+  if (ir == nullptr) {
+    check(false, "perm_refs_ir", diags.first_error().message);
+    return;
+  }
+  check(verifies(*ir), "perm_refs_verify");
+  auto has_ref = [&](const std::string& name) {
+    for (const std::string& r : ir->binding_refs)
+      if (r == name) return true;
+    return false;
+  };
+  check(has_ref("td_request_permission"), "perm_refs_request");
+  check(has_ref("td_check_permission"), "perm_refs_check");
+  check(has_ref("td_should_show_rationale"), "perm_refs_rationale");
+  check(has_ref("td_register_receiver"), "perm_refs_register");
+  check(!has_ref("td_print"), "perm_refs_no_td_print");
+  check(ir->binding_refs.size() == 4, "perm_refs_size",
+        "got " + std::to_string(ir->binding_refs.size()));
 }
 
 void test_verify_temp_used_before_def() {
@@ -375,6 +618,8 @@ void test_verify_bad_file_id() {
 
 int main() {
   test_greeting_pipeline();
+  test_permission_builtin_lowering();
+  test_permission_builtin_binding_refs();
   test_verify_accepts_valid();
   test_verify_temp_used_before_def();
   test_verify_temp_defined_twice();
