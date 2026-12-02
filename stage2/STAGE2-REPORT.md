@@ -2081,3 +2081,25 @@
   新增 B-7–B-10；待办里“设计稿 §2.3/S2-N4 待修订”与“§3.5/S2-N20 待修订”两项已闭合。
 - 第 2 阶段通过（W12 最终结论见上节；V1–V7 全过，最终包 54,510 字节 `53295861…`，
   全量 2401/2401）。下一步：合入 main（用户 2026-12-02 18:44 点确认，见末尾合入记录一节）。
+
+## 合入记录：stage2-dex-permissions → main（用户 2026-12-02 18:44 点确认）
+
+- 合并提交：`c499041`（`merge stage2-dex-permissions: 第 2 阶段 DEX 第 1 阶段 + 权限流
+  （真机 V1–V7 全过，全量 2401/2401）`，--no-ff 合并提交；分支 `stage2-dex-permissions`
+  保留未删，与 stage0-probes/stage1-frontend-ir 同例）。main 原为 `c862f21`（第 1 阶段合入点）。
+- 合入后验证（main 上，2026-12-02）：重建通过（`tiecc 0.0.1-dev (IR v1, c499041)`）；
+  全量套件 **2401/2401**，0 失败，0 跳过，构建 0 警告（e2e 问候 APK 51,273 字节，
+  SHA-256 `3f090da5f72d3bf6f685c96ae2fc2edb71b960485f551ea2b3a9d89985b0bcfb`，与 D-INT-47
+  报告一致）。
+- 合入后权限演示 APK（main 上重打）：**54,510 字节**，SHA-256
+  `53295861595b7dd9329e1ad46763daedb50c110a9ed581587bec1a0a74a1cae9`——与合入前最终包逐字节
+  一致（合并提交本身无冲突消解改动，main 的代码树与分支尖端一致；APK 逐字节一致是证据）。
+  三重验证全过：tiecc verify-apk PASS（10 项）；apksigner Verifies（v2 ✓、v3 ✓，v1 false
+  为自研签名既有形态）；aapt2 属性全对（package、minSdk=26、targetSdk=35、CAMERA、
+  hasCode=true、主 Activity、exported=true、configChanges=4000、launchMode=1、
+  screenOrientation=-1、lib_name=`permissiondemo`、label=`权限演示`）。
+- 真机结论：V1–V7 已在合入前最终包上全过（见 W12 最终结论一节）；合入后未再真机重验
+  （合入不改代码行为）。不推送（本仓无远端）。
+- 附记：`tests/backend-aarch64/.build/harness` 与 `test_backend` 两个二进制在仓内已被跟踪
+  （自第 1 阶段起），套件每次跑都会改动它们；本次合入把分支上的版本带进 main，属既有状态，
+  未新增入库的构建产物（APK 与调试密钥仍不入库）。
