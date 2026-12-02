@@ -278,7 +278,7 @@ int32_t td_register_receiver(void* handle, const TdString* action,
 // Test-only state reset: drop the single-receiver registration (table
 // entry + held global ref) so a later test in the same process can
 // register again. Never called by app code; it does NOT unregister
-// from the system (there is no unregister API in stage 2).
+// from the system -- that is the onDestroy hook's job (D-INT-47).
 void td_test_reset_receiver(void);
 
 // Test-only state reset: forget the JavaVM/JNIEnv* and the JNI cache

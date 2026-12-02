@@ -1891,13 +1891,56 @@
     - 接收器强制走 2-arg：API-34 测试 (a) 变红（`g_reg_recv_3arg_used`、`g_reg_recv_flags`、注册返回），既有的两处接收器测试（`test_permission_builtins`、`test_device_loader_receiver_and_request`）也红（默认 fake 即 API 34+，2-arg 抛异常）——证明测试覆盖了 2-arg 死路。
 - 验证：全量 **2371/2371**（基线 2324 +47：runtime 391 → 438；其余计数不变：native 567、binding 83、cli 73、dex 826、hir 10、ir 35、lexer 7、manifest 109、packaging 179、parser 8、permission 5、sema 30、e2e 1），构建 0 警告。新演示 APK `stage2/permission-demo.apk`，**53,374 字节**，SHA-256 `a126c5eefaa350f8fe4ebbd2f85eaab3a49519e43762295625fad7bbb8dbcf50`（旧包 53,070 字节 `2172fd51…` 作废；体积 +304 字节是 .so 里多了静态探查、3-arg 注册路径与新日志串），两次独立构建逐字节一致。三重验证全过：tiecc verify-apk PASS（10 项）；apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）；aapt2：package、minSdk=26、targetSdk=35、CAMERA、hasCode=true、主 Activity、exported=true、configChanges=4000、launchMode=1、screenOrientation=-1、lib_name=`permissiondemo`、label=`权限演示`，全部正确；DEX native 方法恰好 3 个。出包 .so 已复核：新日志串在 .so 里（`registered native %s %s`、`registerReceiver 3-arg (flags=2)`、`jni exception in %s:`）；`nm -D` 三个 `Java_*` 短名符号仍在。e2e 问候 APK 亦重建通过（50,137 字节，SHA-256 `0e8fe0461bf5542774afdb4306b073cd7af858f63fce6f80bc1c4a3c8af4f653`）。
 
+## D-INT-47（真机第十六次重验：V6 过了，但退出时 IntentReceiverLeaked，已修）
+
+- 编号：D-INT-47（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 18:19 贴第十六次重验两份 log）：
+  - V5 前半过（`02_12-18-16-57_585_7_5bc8.log`）：`权限结果 android.permission.CAMERA 假 假`（拒绝、非永久），无崩溃。V5 后半（第二次拒绝→`假 真`）未验。
+  - V6 过（`02_12-18-18-24_908_6_b8lw.log`，PID 16049）：返回键（KEYCODE_BACK）→ `finished= true`、`quitSafely`，无 FATAL、无崩溃弹窗；但退出时出一条 ERROR（见下）。
+  - V7 未验到：广播是在应用已退出后才发的，接收器已不在，log 里无 `广播 …` 行，须应用在前台时再发一次。
+- V6 的判定标准（设计 §8.3：返回键退出、无崩溃弹窗、logcat 无 `FATAL EXCEPTION`）是满足的——V6 算过。但 `IntentReceiverLeaked` 是 ERROR 级，每次退出都会出一条，必须修掉。
+- 泄漏证据（V6 log，1796206678.732）：
+  ```
+  E ActivityThread: Activity com.example.permissiondemo.TieDirectActivity has leaked IntentReceiver com.example.permissiondemo.TieDirectReceiver@3733f7a that was originally registered here. Are you missing a call to unregisterReceiver()?
+  E ActivityThread: android.app.IntentReceiverLeaked: Activity com.example.permissiondemo.TieDirectActivity has leaked IntentReceiver ...
+      at android.app.LoadedApk$ReceiverDispatcher.<init>(LoadedApk.java:1960)
+      at android.app.LoadedApk.getReceiverDispatcher(LoadedApk.java:1627)
+      at android.app.ContextImpl.registerReceiverInternal(ContextImpl.java:1920)
+      at android.app.ContextImpl.registerReceiver(ContextImpl.java:1871)
+      at android.app.ContextImpl.registerReceiver(ContextImpl.java:1858)
+      at android.content.ContextWrapper.registerReceiver(ContextWrapper.java:784)
+      at android.app.NativeActivity.loadNativeCode(Native Method)
+      at android.app.NativeActivity.onCreate(NativeActivity.java:170)
+  ```
+  注册点在 onCreate（经 loadNativeCode），销毁时系统强制注销并报错。
+- 根因（一句话）：`td_register_receiver` 只注册、从不注销——运行时没有任何 Activity 销毁钩子（`td_input_init` 只接了 onInputQueueCreated/Destroyed），`ANativeActivity_finish` 之后框架调 onDestroy 时无人调 `Context.unregisterReceiver`，系统在销毁时强制注销并报 `IntentReceiverLeaked`。
+- 修复（`src/runtime/td_runtime.c`、`.h`）：
+  - `td_input_init` 接 `callbacks->onDestroy`（Android 侧经 `td_on_destroy_android` shim，与 onInputQueueCreated/Destroyed 同款模式；后端 wrapper 不用动——它只写输入队列那一对，`td_input_init` 是唯一接线点，且 wrapper 先调 `td_input_init`，无覆盖冲突）。
+  - 新增 `td_on_destroy` → `td_unregister_receiver`：表项在用才动手；从缓存的 Context 类上惰性解析 `unregisterReceiver(BroadcastReceiver)V`（API 1 就有，无需重载回退）；调 `CallVoidMethod`（新增单对象参数辅助 `td_jni_call_void_method1`，槽位 61），成功打 `broadcast receiver unregistered <action>`；失败打异常原文 + `broadcast unregisterReceiver failed`；随后 `DeleteGlobalRef`（新增 `td_jni_delete_global_ref`，槽位 22）放掉接收器的全局引用，再清表项。表项在调用成功或抛异常后都清（抛过异常的接收器已不在，再调一次只会再抛）；只有“连尝试都做不到”（无 JNIEnv/activity/Context 类/方法）才提前返回、保留状态。
+  - 共享清表路径：新增 `td_receiver_clear_state()`，`td_unregister_receiver` 与 `td_test_reset_receiver` 共用；`g_td_receiver_obj` 与头文件里“stage 2 没有注销 API”的两处旧注释已订正。
+  - 不动 V7：注销只发生在 onDestroy——应用运行时接收器一直在，广播仍能收到；V6 的退出路径不变（finish → destroy → unregister），无 FATAL。
+- 回归测试（`tests/runtime/test_runtime.c`，runtime 438 → 468）：
+  - fake 新增 `fake_delete_global_ref`（槽位 22）+ 计数/记录；`unregisterReceiver` 探针用专用记录（`g_unregister_mid`/`g_unregister_sig`，与 `g_getname_mid` 同款模式——16 项的 GetMethodID 累积记录数组到本测时索引已越界，首次实现用它定位探针直接段错误，见下）。
+  - 新增 `test_receiver_unregister_on_destroy`：(a) 注册→销毁：探针恰好一次（名 `unregisterReceiver`、签名 `(Landroid/content/BroadcastReceiver;)V`）、CallVoidMethod 恰好一次（对象是 Activity、方法是该 mid、参数是接收器全局引用）、DeleteGlobalRef 恰好一次（同一引用）、表项已清；(b) 销毁两次：第二次静默无操作（无第二次注销、无第二次删引用、无第二次探针）；(c) 从未注册就销毁：零 JNI 调用、零报错；(d) 注册失败（D-INT-46 的 2-arg 抛错形态）后销毁：不调 unregister；(e) unregisterReceiver 本身抛异常：调用照样发生、异常被 describe、表项照样清、第二次销毁仍无操作。main() 加日志断言（`broadcast receiver unregistered com.example.demo.PING`）。
+  - 插曲：首次实现在测试里用累积的 `g_get_method_count` 作下标去 16 项的 `g_get_method_names` 数组里找探针，数组早已越界、测试二进制段错误（exit 139，日志里注销行已打、随后崩）；改专用记录后通过——与 D-INT-46 的教训一致：累积计数不能当数组下标。
+  - 负向对照已做（均已恢复原代码、复跑全绿）：(1) 去掉 onDestroy 接线：构建直接失败（-Werror 下未使用的静态 shim）——接线缺失在编译期就露馅；(2) `td_unregister_receiver` 开头直接 return：runtime 测试 23 处变红（445 passed / 23 failed，含新日志断言）——证明测试覆盖了注销本身。
+- 验证：全量 **2401/2401**（基线 2371 +30：runtime 438 → 468；其余计数不变：native 567、binding 83、cli 73、dex 826、hir 10、ir 35、lexer 7、manifest 109、packaging 179、parser 8、permission 5、sema 30、e2e 1），构建 0 警告。新演示 APK `stage2/permission-demo.apk`，**54,510 字节**，SHA-256 `53295861595b7dd9329e1ad46763daedb50c110a9ed581587bec1a0a74a1cae9`（旧包 53,374 字节 `a126c5ee…` 作废；体积 +1,136 字节是 .so 里多了销毁钩子、注销路径与新日志串），两次独立构建逐字节一致。三重验证全过：tiecc verify-apk PASS（10 项）；apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）；aapt2：package、minSdk=26、targetSdk=35、CAMERA、hasCode=true、主 Activity、exported=true、configChanges=4000、launchMode=1、screenOrientation=-1、lib_name=`permissiondemo`、label=`权限演示`，全部正确；DEX native 方法恰好 3 个（dexdump：`nativeOnPermissionResult`、 `nativeOnActivityResult`、`nativeOnBroadcast`，均为 0x0109 PUBLIC STATIC NATIVE）。出包 .so 已复核：新日志串在 .so 里（`broadcast receiver unregistered %s`、`broadcast unregister: no JNIEnv`）；`registered native %s %s` 仍在。e2e 问候 APK 亦重建通过（51,273 字节，SHA-256 `3f090da5f72d3bf6f685c96ae2fc2edb71b960485f551ea2b3a9d89985b0bcfb`）。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
   `com.example.permissiondemo`）后按 §8.3 逐项核：
-  - **V3 已过**（用户 2026-12-02 17:32–17:33 第十二次重验：CAMERA 弹窗
-    出现）；**V1、V2 已过**（第八次重验）；V4–V7 待用新包（53,374 字节
-    `a126c5ef…`，D-INT-46 修复版）重验。
+  - **V1、V2 已过**（第八次重验）；**V3 过**（第十二次重验：CAMERA 弹窗
+    出现）；**V4 过**（第十五次重验：撤销→弹窗→点允许→`权限结果
+    android.permission.CAMERA 真 假`、无崩溃，Java 回调真走通）；
+    **V5 前半过**（第十六次重验：点“拒绝”→`权限结果
+    android.permission.CAMERA 假 假`，无崩溃）；**V6 过**（第十六次重验：
+    返回键→`finished= true`、`quitSafely`，无 FATAL、无崩溃弹窗——但带
+    一条 `IntentReceiverLeaked` ERROR，根因见 D-INT-47）；V5 后半
+    （第二次拒绝→`假 真`）与 V7 待用新包（54,510 字节 `53295861…`，
+    D-INT-47 修复版）重验；V6 也须用新包复验（销毁路径动了，确认
+    leak 已无）；V7 须应用在前台时发广播（第十六次是应用已退出后才
+    发的，接收器已不在）。
   - **重验前必须先撤销授权**，否则 V3 测不到（系统已授予直接回
     结果、不弹系统弹窗——第十三次的教训）：
     `adb shell pm revoke com.example.permissiondemo android.permission.CAMERA`
@@ -2006,6 +2049,12 @@
   一次没发生；(2) 2-arg `registerReceiver` 在 API 34+ 上对非系统
   广播抛 `SecurityException`，接收器从未注册上。真机 V3–V7 待用户
   先撤销授权再用新包重验（W12）。
+- D-INT-47 已修（见上节；新演示 APK 54,510 字节
+  `53295861…`，旧包 `a126c5ef…` 作废；全量复验 2401/2401）。用户
+  2026-12-02 18:19 报第十六次重验：V5 前半过（拒绝→`假 假`）、V6
+  过（返回键退出、无崩溃）但带 `IntentReceiverLeaked` ERROR；根因
+  见 D-INT-47：接收器只注册不注销。真机 V5 后半、V6、V7 待用户用新
+  包复验（W12；V7 须应用在前台时发广播）。
 - 设计稿 §2.3/S2-N4（维持静态注册）与 DECISIONS.md P2-4 已被
   D-INT-45 的真机证据推翻，待修订为 RegisterNatives。
 - 设计稿 §3.5/S2-N20（`registerReceiver` 2-arg 形态）已被 D-INT-46

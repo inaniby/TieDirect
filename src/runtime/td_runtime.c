@@ -111,6 +111,9 @@ enum {
   TD_JNI_IDX_EXCEPTION_DESCRIBE = 16,
   TD_JNI_IDX_EXCEPTION_CLEAR = 17,
   TD_JNI_IDX_NEW_GLOBAL_REF = 21,
+  TD_JNI_IDX_DELETE_GLOBAL_REF = 22, /* jni.h: NewGlobalRef 21,
+      DeleteGlobalRef 22, DeleteLocalRef 23 (D-INT-47: the destroy
+      hook releases the receiver's global ref) */
   TD_JNI_IDX_DELETE_LOCAL_REF = 23,
   TD_JNI_IDX_NEW_OBJECT = 28,
   TD_JNI_IDX_GET_OBJECT_CLASS = 31,
@@ -543,6 +546,15 @@ static void* td_jni_new_global_ref(void* env, void* obj) {
   return f == NULL ? NULL : f(env, obj);
 }
 
+// D-INT-47: release a global ref (the destroy hook drops the
+// receiver's, so the TieDirectReceiver instance can be collected
+// once the system unregisters it).
+static void td_jni_delete_global_ref(void* env, void* obj) {
+  typedef void (*Fn)(void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_DELETE_GLOBAL_REF, Fn);
+  if (f != NULL) f(env, obj);
+}
+
 static void* td_jni_get_method_id(void* env, void* clazz, const char* name,
                                   const char* sig) {
   typedef void* (*Fn)(void*, void*, const char*, const char*);
@@ -694,6 +706,16 @@ static void td_jni_call_void_method(void* env, void* obj, void* method,
   typedef void (*Fn)(void*, void*, void*, void*, int32_t);
   Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_VOID_METHOD, Fn);
   if (f != NULL) f(env, obj, method, arg0, arg1);
+}
+
+// One-object-argument variant of td_jni_call_void_method (D-INT-47:
+// Context.unregisterReceiver(BroadcastReceiver) takes exactly one
+// argument). Same fixed-prototype pattern as the helpers above.
+static void td_jni_call_void_method1(void* env, void* obj, void* method,
+                                     void* arg0) {
+  typedef void (*Fn)(void*, void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_VOID_METHOD, Fn);
+  if (f != NULL) f(env, obj, method, arg0);
 }
 
 static void* td_jni_call_object_method2(void* env, void* obj, void* method,
@@ -1149,6 +1171,13 @@ void td_register_carrier_natives(void) {
   g_td_carrier_natives_registered = 1;
 }
 
+// Forward: the destroy hook (D-INT-47), defined next to
+// td_register_receiver; td_input_init wires it into the callbacks.
+static void td_on_destroy(void* activity);
+#ifdef __ANDROID__
+static void td_on_destroy_android(ANativeActivity* activity);
+#endif
+
 void td_input_init(void* activity) {
   if (activity == NULL) return;
   ANativeActivity* act = (ANativeActivity*)activity;
@@ -1186,9 +1215,16 @@ void td_input_init(void* activity) {
   act->callbacks->onInputQueueCreated = td_on_input_queue_created_android;
   act->callbacks->onInputQueueDestroyed =
       td_on_input_queue_destroyed_android;
+  // D-INT-47: the destroy hook unregisters the broadcast receiver
+  // (V6 back-key exit leaked it: IntentReceiverLeaked ERROR on every
+  // exit, 16th device log). The framework calls onDestroy after
+  // ANativeActivity_finish; without this the system force-unregisters
+  // the receiver at destroy and reports the leak.
+  act->callbacks->onDestroy = td_on_destroy_android;
 #else
   act->callbacks->onInputQueueCreated = td_on_input_queue_created;
   act->callbacks->onInputQueueDestroyed = td_on_input_queue_destroyed;
+  act->callbacks->onDestroy = td_on_destroy;
 #endif
 }
 
@@ -1346,8 +1382,10 @@ static void* g_td_receiver_handle = NULL;
 static int32_t g_td_receiver_event_no = 0;
 static char* g_td_receiver_action = NULL;  // owned copy (may be NULL)
 // Global ref to the TieDirectReceiver instance, held for the life of
-// the activity so the system cannot GC it (stage 2 has no unregister
-// API; the ref is never released).
+// the activity so the system cannot GC it. Released in
+// td_unregister_receiver (D-INT-47) when the activity is destroyed;
+// until then the receiver must stay alive, or a broadcast arriving
+// while the app runs would fire into a collected object.
 static void* g_td_receiver_obj = NULL;
 
 int td_receiver_register(void* handle, int32_t event_no,
@@ -1949,7 +1987,9 @@ int32_t td_register_receiver(void* handle, const TdString* action,
   return 1;
 }
 
-void td_test_reset_receiver(void) {
+// Drop the single-receiver table entry (and the held global ref):
+// the shared clearing path for the destroy hook and the test reset.
+static void td_receiver_clear_state(void) {
   g_td_receiver_in_use = 0;
   g_td_receiver_handle = NULL;
   g_td_receiver_event_no = 0;
@@ -1958,6 +1998,81 @@ void td_test_reset_receiver(void) {
     g_td_receiver_action = NULL;
   }
   g_td_receiver_obj = NULL;
+}
+
+// D-INT-47: unregister the single broadcast receiver from the system
+// (Context.unregisterReceiver, resolved lazily from the cached
+// Context class -- the method exists since API 1, so no overload
+// fallback is needed). Called from the onDestroy hook when the
+// activity is destroyed; idempotent, because the table entry is
+// cleared on the first call, so a second destroy (or a destroy with
+// no receiver at all) is a silent no-op and never calls
+// unregisterReceiver. The table is cleared whether the call
+// succeeded or threw (a receiver that threw is already gone, and
+// destroy never runs twice); only the "cannot even attempt" paths
+// (no JNIEnv/activity/class/method) return early and leave the
+// state, since there is nothing to clean up with.
+static void td_unregister_receiver(void) {
+  if (!g_td_receiver_in_use) return;
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "broadcast unregister: no JNIEnv");
+    return;
+  }
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
+    td_log(1, "broadcast unregister: no activity");
+    return;
+  }
+  void* ctx_class = td_jni_cached_class(TD_JNI_CACHE_REGISTER_RECEIVER);
+  if (ctx_class == NULL) {
+    td_log(1, "broadcast unregister: no Context class");
+    return;
+  }
+  void* unreg_mid = td_jni_get_method_id(
+      env, ctx_class, "unregisterReceiver",
+      "(Landroid/content/BroadcastReceiver;)V");
+  if (td_jni_failed(env, unreg_mid,
+                    "GetMethodID Context.unregisterReceiver")) {
+    return;
+  }
+  void* receiver = g_td_receiver_obj;
+  const char* action =
+      g_td_receiver_action != NULL ? g_td_receiver_action : "";
+  td_jni_call_void_method1(env, activity, unreg_mid, receiver);
+  if (td_jni_check_exception_logged(env, "unregisterReceiver")) {
+    td_log(1, "broadcast unregisterReceiver failed");
+  } else {
+    td_log(0, "broadcast receiver unregistered %s", action);
+  }
+  // The system no longer holds the receiver (or never will again):
+  // drop our global ref so the TieDirectReceiver instance can be
+  // collected, then clear the table entry.
+  if (receiver != NULL) td_jni_delete_global_ref(env, receiver);
+  td_receiver_clear_state();
+}
+
+// D-INT-47: the Activity-destroy hook. The framework calls
+// callbacks->onDestroy after ANativeActivity_finish (the V6 back-key
+// path) and on any other destroy; the only teardown stage 2 needs
+// here is the receiver unregister -- the input pump detaches its
+// looper through onInputQueueDestroyed, which runs before this.
+static void td_on_destroy(void* activity) {
+  (void)activity;
+  td_unregister_receiver();
+}
+
+#ifdef __ANDROID__
+// The NDK callback field takes (ANativeActivity*); the public runtime
+// function takes void*, so this shim bridges the two spellings (same
+// pattern as the input-queue shims above td_input_init).
+static void td_on_destroy_android(ANativeActivity* activity) {
+  td_on_destroy((void*)activity);
+}
+#endif
+
+void td_test_reset_receiver(void) {
+  td_receiver_clear_state();
 }
 
 // Test-only: forget the JavaVM/JNIEnv* and the JNI cache (simulates a

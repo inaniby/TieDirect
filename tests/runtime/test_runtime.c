@@ -147,6 +147,11 @@ static const char* g_get_method_sigs[16];
 static void* g_get_method_rets[16];
 static int g_get_method_count;
 static void* g_getname_mid;  // method id of Class.getName, if resolved
+// D-INT-47: unregisterReceiver probe recording (same pattern as
+// g_getname_mid): the destroy hook resolves it lazily, and the test
+// asserts the exact method id + signature the hook called with.
+static void* g_unregister_mid;
+static const char* g_unregister_sig;
 static void* g_last_global_ref_input;
 static int g_exception_pending;
 static int g_exception_clear_count;
@@ -226,6 +231,9 @@ static int g_reg_recv_3arg_used;
 static int32_t g_reg_recv_flags;  // flags arg of the 3-arg call
 static int32_t g_call_object_arg2;  // third vararg of CallObjectMethod
 static int g_delete_local_ref_count;
+// D-INT-47: DeleteGlobalRef recording for the destroy hook (slot 22).
+static int g_delete_global_ref_count;
+static void* g_delete_global_ref_obj;
 static int g_call_object_count;
 static void* g_call_object_arg0;
 static void* g_call_object_arg1;
@@ -393,6 +401,10 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
   }
   if (!blocked) {
     if (strcmp(name, "getName") == 0) g_getname_mid = r;
+    if (strcmp(name, "unregisterReceiver") == 0) {  // D-INT-47
+      g_unregister_mid = r;
+      g_unregister_sig = sig;
+    }
     if (strcmp(name, "getClassLoader") == 0) g_getclassloader_mid = r;
     if (strcmp(name, "loadClass") == 0) g_loadclass_mid = r;
     // D-INT-46: remember the registerReceiver overloads so the call
@@ -556,6 +568,14 @@ static void fake_delete_local_ref(void* env, void* obj) {
   (void)env;
   (void)obj;
   ++g_delete_local_ref_count;
+}
+
+// D-INT-47: DeleteGlobalRef (slot 22) -- the destroy hook drops the
+// receiver's global ref after unregistering it.
+static void fake_delete_global_ref(void* env, void* obj) {
+  (void)env;
+  ++g_delete_global_ref_count;
+  g_delete_global_ref_obj = obj;
 }
 
 static int32_t fake_get_array_length(void* env, void* array) {
@@ -797,6 +817,7 @@ static void setup_fake_jni(void) {
   g_env_table[16] = fake_exception_describe;
   g_env_table[17] = fake_exception_clear;
   g_env_table[21] = fake_new_global_ref;
+  g_env_table[22] = fake_delete_global_ref;  // D-INT-47
   g_env_table[23] = fake_delete_local_ref;
   g_env_table[28] = fake_new_object;
   g_env_table[31] = fake_get_object_class;
@@ -836,6 +857,9 @@ static void setup_fake_jni(void) {
   // entries and the tests scope their assertions with in-test
   // before/after deltas, so entries from earlier tests must not push
   // this test's probes past the array.
+  // D-INT-47: same per-test reset for the unregisterReceiver probe.
+  g_unregister_mid = NULL;
+  g_unregister_sig = NULL;
   g_get_static_method_count = 0;
   memset(g_get_static_method_names, 0,
          sizeof(g_get_static_method_names));
@@ -2243,6 +2267,112 @@ static void test_register_receiver_api34(void) {
   td_test_reset_receiver();
 }
 
+// D-INT-47: the Activity-destroy hook unregisters the broadcast
+// receiver (V6 back-key exit leaked it: IntentReceiverLeaked ERROR
+// on every exit, 16th device log). The receiver is registered in
+// onCreate and must be unregistered in onDestroy; td_input_init wires
+// the hook into callbacks->onDestroy.
+static void test_receiver_unregister_on_destroy(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;  // device-loader model (D-INT-42)
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString action = make_td_string("com.example.demo.PING");
+  void* lookup_handle = NULL;
+  int32_t lookup_event = -1;
+
+  // td_input_init wires the destroy hook (not just the input-queue
+  // pair): without it the leak fix is not installed at all.
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(g_fake_callbacks.onDestroy != NULL);
+
+  // (a) Register, then destroy: exactly one unregisterReceiver call
+  // on the activity, with the receiver's global ref, then one
+  // DeleteGlobalRef of the same ref, and the table entry is gone.
+  CHECK(td_register_receiver(h1, &action, 9) == 1);
+  CHECK(g_last_global_ref_input == FAKE_NEW_OBJ);
+  void* receiver_global =
+      (void*)((uintptr_t)g_last_global_ref_input + 0x1000);
+  int method_before = g_get_method_count;
+  int call_void_before = g_call_void_count;
+  int delete_global_before = g_delete_global_ref_count;
+  g_fake_callbacks.onDestroy(&g_fake_activity);
+  // The unregisterReceiver probe ran once, on the Context class.
+  // (The probe's method id/signature are recorded in dedicated
+  // globals, not the 16-entry GetMethodID arrays: those are
+  // cumulative across tests, so by this test the probe's index is
+  // past the array -- reading it there segfaulted the first run.)
+  CHECK(g_get_method_count == method_before + 1);
+  CHECK(g_unregister_mid != NULL);
+  CHECK(g_unregister_sig != NULL &&
+        strcmp(g_unregister_sig,
+               "(Landroid/content/BroadcastReceiver;)V") == 0);
+  // Exactly one CallVoidMethod: unregisterReceiver(receiver).
+  CHECK(g_call_void_count == call_void_before + 1);
+  CHECK(g_call_void_obj == FAKE_ACTIVITY_OBJ);
+  CHECK(g_call_void_method == g_unregister_mid);
+  CHECK(g_call_void_arg0 == receiver_global);
+  // The global ref is released, and the receiver is unregistered.
+  CHECK(g_delete_global_ref_count == delete_global_before + 1);
+  CHECK(g_delete_global_ref_obj == receiver_global);
+  CHECK(td_receiver_lookup(&lookup_handle, &lookup_event) == 0);
+
+  // (b) Destroy twice: the second destroy is a silent no-op -- no
+  // second unregisterReceiver, no second DeleteGlobalRef, no second
+  // probe.
+  g_fake_callbacks.onDestroy(&g_fake_activity);
+  CHECK(g_call_void_count == call_void_before + 1);
+  CHECK(g_delete_global_ref_count == delete_global_before + 1);
+  CHECK(g_get_method_count == method_before + 1);
+
+  // (c) Destroy with no receiver ever registered: no JNI call at
+  // all, no error, no log line (the hook checks the table first).
+  td_test_reset_receiver();
+  g_fake_callbacks.onDestroy(&g_fake_activity);
+  CHECK(g_call_void_count == call_void_before + 1);
+  CHECK(g_delete_global_ref_count == delete_global_before + 1);
+  CHECK(g_get_method_count == method_before + 1);
+
+  // (d) Registration failed (2-arg-only on API 34+, the D-INT-46
+  // case (c)): destroy must not call unregisterReceiver -- there is
+  // nothing registered to unregister.
+  g_register_receiver_3arg_missing = 1;  // force the 2-arg path
+  CHECK(td_register_receiver(h1, &action, 9) == 0);
+  g_fake_callbacks.onDestroy(&g_fake_activity);
+  CHECK(g_call_void_count == call_void_before + 1);
+  CHECK(g_delete_global_ref_count == delete_global_before + 1);
+  g_register_receiver_3arg_missing = 0;
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_receiver();
+
+  // (e) unregisterReceiver itself throws (receiver already gone):
+  // the call still happens, the exception is described, the table
+  // is cleared anyway, and a second destroy stays a no-op.
+  g_raise_exception_in_call_void = 1;
+  CHECK(td_register_receiver(h1, &action, 9) == 1);
+  int describe_before = g_exception_describe_count;
+  int call_void_e = g_call_void_count;
+  int delete_global_e = g_delete_global_ref_count;
+  g_fake_callbacks.onDestroy(&g_fake_activity);
+  CHECK(g_call_void_count == call_void_e + 1);
+  CHECK(g_exception_describe_count > describe_before);
+  CHECK(td_receiver_lookup(&lookup_handle, &lookup_event) == 0);
+  CHECK(g_delete_global_ref_count == delete_global_e + 1);
+  g_fake_callbacks.onDestroy(&g_fake_activity);
+  CHECK(g_call_void_count == call_void_e + 1);
+  g_raise_exception_in_call_void = 0;
+  td_test_reset_receiver();
+}
+
 // Request table: update-in-place, lookup, remove, full -> 0.
 static void test_request_table(void) {
   static char h_obj;
@@ -2281,6 +2411,7 @@ int main(void) {
   test_jni_env_attach();
   test_register_carrier_natives();
   test_register_receiver_api34();
+  test_receiver_unregister_on_destroy();
   test_request_table();
   fflush(stderr);
   if (errfd >= 0) {
@@ -2311,6 +2442,9 @@ int main(void) {
                "registerReceiver 3-arg (flags=2)") != NULL);
   CHECK(strstr(logbuf, "broadcast registerReceiver failed") != NULL);
   CHECK(strstr(logbuf, "jni exception in registerReceiver:") != NULL);
+  CHECK(strstr(logbuf,
+               "broadcast receiver unregistered com.example.demo.PING") !=
+        NULL);
   CHECK(strstr(logbuf,
                "request permission android.permission.CAMERA code=43") !=
         NULL);
