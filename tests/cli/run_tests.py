@@ -272,6 +272,16 @@ def main():
     rc, out, err = run(["build-apk", "--page-size", "8192"], cwd=proj)
     check("build-apk-bad-page-size",
           rc == 2 and "CLI-001" in err, f"rc={rc} err={err!r}")
+    # W7 multidex CLI：--multidex-keep 与 --no-multidex 同用 → CLI-304；
+    # --multidex-keep 指不存在的文件 → CLI-303（驱动层，须先进到构建）。
+    rc, out, err = run(["build-apk", "--no-multidex",
+                        "--multidex-keep", "keep.txt"], cwd=proj)
+    check("build-apk-multidex-keep-conflict",
+          rc == 2 and "CLI-304" in err, f"rc={rc} err={err!r}")
+    rc, out, err = run(["build-apk", "--multidex-keep",
+                        "no-such-keep.txt"], cwd=proj)
+    check("build-apk-multidex-keep-missing",
+          rc == 1 and "CLI-303" in err, f"rc={rc} err={err!r}")
     rc, out, err = run(["build"], cwd=work)  # 非工程目录
     check("build-not-a-project",
           rc == 2 and "CLI-002" in err, f"rc={rc} err={err!r}")

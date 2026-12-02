@@ -10,6 +10,8 @@ add_library(tiedirect_backend_dex STATIC
   carrier_templates.cpp
   synth_classes.cpp
   ir_to_dalvik.cpp
+  multidex.cpp
+  dex_cache.cpp
 )
 
 target_include_directories(tiedirect_backend_dex PUBLIC

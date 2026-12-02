@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "backend-dex/carrier_templates.h"
+#include "backend-dex/dex_cache.h"
+#include "backend-dex/multidex.h"
 #include "common/diagnostics.h"
 
 namespace tiedirect {
@@ -37,5 +39,17 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
                                     const BindingTable* bindings,
                                     Diagnostics& diags,
                                     DexEmitStats* stats = nullptr);
+
+// 多 dex 发射（第 3 段 W7，设计 §5）。总引用 ≤ 65,536 时与
+// emit_dex_bytes 等价（单 dex，TD-D-102/103 语义不变）；超限时
+// 按 partition_carriers 分包后逐 dex 发射（--no-multidex 时仍报
+// TD-D-102/103，不分包）。cache 为空即不用缓存；非空时每 dex 的
+// 每类先查缓存（命中复用码元、miss 存入），损坏回退全量发射并记
+// TD-D-116 警告。成功返回每 dex 的字节（[0] 为主 dex）；失败返
+// 回空向量，诊断已记；stats 非空时与返回值一一对应。
+std::vector<std::vector<uint8_t>> emit_dex_files(
+    const CarrierSet& carriers, const BindingTable* bindings,
+    const MultidexOptions& opts, DexCache* cache, Diagnostics& diags,
+    std::vector<DexEmitStats>* stats = nullptr);
 
 }  // namespace tiedirect

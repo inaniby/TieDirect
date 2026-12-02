@@ -1447,6 +1447,139 @@ int main(int argc, char** argv) {
           "asciiso: digit-leading segment stripped to letters");
   }
 
+  // 24. Multidex 打包（第 3 段 W7，设计 §5.4/§8.2）：set_dex_files 写
+  // classes.dex + classes2.dex（STORED、4 字节对齐、紧跟主 dex），
+  // ZIP 顺序 Manifest → lib → dex → META-INF；V-S7 扩展：每 dex 各
+  // 自计数 + 主 dex 含启动类 + 无类跨 dex 重复 + 从 dex 顺序连续。
+  {
+    std::vector<uint8_t> dex_main =
+        MakeTestDex("com/example/test/TieDirectActivity", "");
+    std::vector<uint8_t> dex_second =
+        MakeTestDex("com/example/test/Extra", "");
+    Check(!dex_main.empty() && !dex_second.empty(),
+          "multidex: two test dexes emit");
+    auto build_multidex = [&](std::vector<std::vector<uint8_t>> dexes,
+                              Diagnostics* out_diags) {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      decl.has_code = true;
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      if (axml.empty() || db.has_errors()) return ApkFile{};
+      SharedLibrary so;
+      so.bytes = seam_so;
+      Packaging packaging(so, decl, axml, *out_diags);
+      SigningConfig signing;
+      signing.project_dir = tmp.string();
+      signing.key_bits = 1024;
+      packaging.set_signing_config(signing);
+      packaging.set_dex_files(std::move(dexes));
+      return packaging.build_apk();
+    };
+    Diagnostics dp;
+    ApkFile apk = build_multidex({dex_main, dex_second}, &dp);
+    Check(!apk.bytes.empty() && !dp.has_errors(),
+          "multidex: build with two dexes succeeds");
+    if (!apk.bytes.empty()) {
+      Diagnostics dv;
+      ZipCentralDirectory cd;
+      Check(parse_zip_central(apk.bytes, &cd, dv),
+            "multidex: apk parses");
+      std::vector<std::string> names;
+      for (const auto& e : cd.entries) names.push_back(e.name);
+      // ZIP 顺序：Manifest → lib → classes.dex → classes2.dex → META-INF。
+      auto pos = [&](const std::string& n) {
+        for (size_t i = 0; i < names.size(); ++i)
+          if (names[i] == n) return static_cast<int>(i);
+        return -1;
+      };
+      Check(pos("AndroidManifest.xml") == 0, "multidex: manifest first");
+      int lib_pos = pos("lib/arm64-v8a/libapp.so");
+      int dex1_pos = pos("classes.dex");
+      int dex2_pos = pos("classes2.dex");
+      Check(lib_pos > 0 && dex1_pos == lib_pos + 1,
+            "multidex: classes.dex follows .so");
+      Check(dex2_pos == dex1_pos + 1,
+            "multidex: classes2.dex follows classes.dex");
+      bool meta_after = true;
+      for (size_t i = 0; i < names.size(); ++i)
+        if (names[i].rfind("META-INF/", 0) == 0 &&
+            static_cast<int>(i) < dex2_pos)
+          meta_after = false;
+      Check(meta_after, "multidex: META-INF after dexes");
+      for (const auto& e : cd.entries) {
+        if (e.name == "classes.dex" || e.name == "classes2.dex") {
+          Check(e.method == 0, "multidex: dex entries are STORED");
+          Check(e.data_offset % 4 == 0, "multidex: dex entries 4-aligned");
+        }
+      }
+      Diagnostics dv2;
+      VerifyResult vr = verify_apk_bytes(apk.bytes, dv2);
+      Check(vr.ok && vr.items.size() == 8,
+            "multidex: self-verify V-S1..V-S8 pass");
+    }
+    // 负向 1：同一类出现在两个 dex → TD-D-120（自验在 build 内失败）。
+    Diagnostics dp2;
+    ApkFile dup = build_multidex({dex_main, dex_main}, &dp2);
+    Check(dup.bytes.empty() && HasCode(dp2, "TD-D-120"),
+          "multidex: same class in two dexes -> TD-D-120");
+    // 负向 2：启动类只在从 dex 内 → TD-D-118。
+    Diagnostics dp3;
+    ApkFile no_main = build_multidex({dex_second, dex_main}, &dp3);
+    Check(no_main.bytes.empty() && HasCode(dp3, "TD-D-118"),
+          "multidex: activity only in secondary dex -> TD-D-118");
+    // 负向 3：从 dex 编号跳号（classes.dex + classes3.dex）→ PKG-452。
+    // 直接用 assemble_zip 拼无签名包（V-S1..V-S3 跳过未签名包），
+    // 再调 verify_apk_bytes 核对 V-S7 行。
+    {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      decl.has_code = true;
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      Check(!axml.empty() && !db.has_errors(),
+            "multidex: gap test manifest builds");
+      std::vector<ZipEntrySpec> entries;
+      entries.push_back(ZipEntrySpec{"AndroidManifest.xml", axml, 8, 1});
+      entries.push_back(ZipEntrySpec{"lib/arm64-v8a/libapp.so", seam_so, 0,
+                                     4096});
+      entries.push_back(ZipEntrySpec{"classes.dex", dex_main, 0, 4});
+      entries.push_back(ZipEntrySpec{"classes3.dex", dex_second, 0, 4});
+      Diagnostics dz;
+      std::vector<uint8_t> zip;
+      Check(assemble_zip(entries, &zip, dz), "multidex: gap zip assembles");
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(zip, dv);
+      Check(!vr.ok, "multidex: gap zip fails verify");
+      std::string code;
+      for (const auto& item : vr.items)
+        if (item.id == "V-S7") code = item.fail_code;
+      Check(code == "PKG-452", "multidex: dex sequence gap -> PKG-452");
+    }
+  }
+
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }

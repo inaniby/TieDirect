@@ -13,8 +13,10 @@
 #include "backend-dex/dex_backend.h"
 
 #include "backend-dex/carrier_templates.h"
+#include "backend-dex/dex_cache.h"
 #include "backend-dex/dex_emit.h"
 #include "backend-dex/dex_verify.h"
+#include "backend-dex/multidex.h"
 
 namespace tiedirect {
 
@@ -37,6 +39,44 @@ DexFile DexBackend::emit_dex() {
   out.bytes = bytes;
   out.method_ref_count = stats.method_ref_count;
   out.field_ref_count = stats.field_ref_count;
+  return out;
+}
+
+std::vector<DexFile> DexBackend::emit_dexes() {
+  CarrierSet carriers = build_carriers(
+      ir_, package_.empty() ? ir_.module_name : package_, bindings_, diags_);
+  carriers_ = carriers;
+  if (diags_.has_errors()) return {};
+  if (carriers.classes.empty()) return {};  // 无载体类 → 无 DEX
+  DexCache cache(cache_dir_);
+  std::vector<DexEmitStats> stats;
+  std::vector<std::vector<uint8_t>> files = emit_dex_files(
+      carriers, bindings_, multidex_opts_, cache.enabled() ? &cache : nullptr,
+      diags_, &stats);
+  if (diags_.has_errors() || files.empty()) return {};
+  // 独立校验逐 dex 跑；同时记分包结果（单 dex 时 partition 为一箱）。
+  std::vector<DexFile> out;
+  for (size_t i = 0; i < files.size(); ++i) {
+    if (!verify_dex_bytes(files[i], diags_)) return {};
+    DexFile f;
+    f.bytes = std::move(files[i]);
+    f.method_ref_count = stats[i].method_ref_count;
+    f.field_ref_count = stats[i].field_ref_count;
+    out.push_back(std::move(f));
+  }
+  if (files.size() == 1) {
+    partition_.dexes = {carriers};
+    partition_.stats = {{carriers.classes.size(), out[0].method_ref_count,
+                         out[0].field_ref_count}};
+    partition_.main_dex_classes.clear();
+    for (const CarrierClass& c : carriers.classes)
+      partition_.main_dex_classes.push_back(c.binary_name);
+  } else {
+    Diagnostics tmp;
+    partition_ = partition_carriers(carriers, multidex_opts_, tmp);
+    if (tmp.has_errors()) return {};  // 不应发生：emit 已成功分包
+  }
+  cache_stats_ = cache.stats();
   return out;
 }
 

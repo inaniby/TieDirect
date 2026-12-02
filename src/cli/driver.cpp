@@ -372,19 +372,53 @@ int Compilation::runPipeline(bool apk) {
 
   // ---- DEX（第 2 段 W1/W2）：载体类 → classes.dex；无载体类时为空，
   // 不产 DEX、不改 hasCode。包名唯一来源是工程配置 cfg.package。
+  // W7 multidex（设计 §5）：超限时分包为 classes.dex +
+  // classes2.dex……；--no-multidex 时仍报 TD-D-102/103。
   DexBackend dex_backend(*ir_module, &bindings, diags_);
   dex_backend.set_package(cfg.package);
-  DexFile dex = dex_backend.emit_dex();
+  {
+    MultidexOptions mdx;
+    mdx.no_multidex = bo.no_multidex;
+    if (!bo.multidex_keep.empty()) {
+      if (!parse_multidex_keep_file(bo.multidex_keep, &mdx.keep_classes,
+                                    diags_))
+        return 1;  // CLI-303（文件不存在 / 语法超出子集）
+    }
+    dex_backend.set_multidex_options(mdx);
+    std::string cache_dir = bo.project_dir;
+    if (!cache_dir.empty() && cache_dir.back() != '/') cache_dir += '/';
+    cache_dir += ".tie/dex-cache";
+    dex_backend.set_cache_dir(cache_dir);
+  }
+  std::vector<DexFile> dexes = dex_backend.emit_dexes();
   if (diags_.has_errors()) return 1;
   if (bo.verbose) {
-    if (dex.bytes.empty()) {
+    if (dexes.empty()) {
       std::cout << "dex: none" << std::endl;
     } else {
-      std::cout << "dex: methods=" << dex.method_ref_count << "/65536 fields="
-                << dex.field_ref_count << "/65536" << std::endl;
+      const DexPartition& part = dex_backend.partition();
+      for (size_t i = 0; i < dexes.size(); ++i) {
+        std::cout << "dex[" << (i + 1) << "]: methods="
+                  << dexes[i].method_ref_count << "/65536 fields="
+                  << dexes[i].field_ref_count << "/65536 classes="
+                  << (i < part.stats.size() ? part.stats[i].class_count : 0)
+                  << std::endl;
+      }
+      if (dexes.size() > 1) {
+        std::cout << "multidex: " << dexes.size() << " dex files; main dex classes:";
+        for (const std::string& c : part.main_dex_classes)
+          std::cout << " " << c;
+        std::cout << std::endl;
+      }
+      const DexCacheStats& cs = dex_backend.cache_stats();
+      if (cs.total > 0) {
+        std::cout << "dex-cache: hit=" << cs.hits << "/total=" << cs.total
+                  << std::endl;
+      }
     }
   }
-  if (!dex.bytes.empty()) {
+  bool has_dex = !dexes.empty();
+  if (has_dex) {
     // 行号映射写 <工程>/.tie/line-map.txt，不进 APK（设计 §2.7）。
     std::string tie_dir = bo.project_dir;
     if (!tie_dir.empty() && tie_dir.back() != '/') tie_dir += '/';
@@ -409,7 +443,7 @@ int Compilation::runPipeline(bool apk) {
   manifest_decl.target_sdk = cfg.target_sdk;
   manifest_decl.capabilities = bo.capabilities;
   manifest_decl.package_name = cfg.package;
-  manifest_decl.has_code = !dex.bytes.empty();  // C9: 与 DEX 存在性一致
+  manifest_decl.has_code = has_dex;  // C9: 与 DEX 存在性一致
   // Stage 2 (W7 integration): carrier classes for manifest self-check
   // C4 (each must appear in DEX class_defs) and C5 (components may
   // point at carrier classes). Binary names come from the same
@@ -454,7 +488,11 @@ int Compilation::runPipeline(bool apk) {
   packaging.set_signing_config(signing);
   packaging.set_abi(bo.abi);
   packaging.set_page_size(static_cast<size_t>(bo.page_size));
-  packaging.set_dex_bytes(dex.bytes);  // 空 = 不写 classes.dex
+  {
+    std::vector<std::vector<uint8_t>> dex_bytes;
+    for (const DexFile& d : dexes) dex_bytes.push_back(d.bytes);
+    packaging.set_dex_files(std::move(dex_bytes));  // 空 = 不写 classes.dex
+  }
   // Stage 2 (W7 integration): C4/C5 inputs. dex_classes are the carrier
   // binary names (in stage 2 the DEX holds only carrier classes);
   // project_classes are the app's own IR class names; bindings is

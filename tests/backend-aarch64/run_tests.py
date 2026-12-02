@@ -108,6 +108,10 @@ def main():
         os.path.join(REPO, "src", "backend-dex", "synth_classes.cpp"),
         # Stage-3 W4: synth_classes.cpp calls compile_ir_to_dalvik.
         os.path.join(REPO, "src", "backend-dex", "ir_to_dalvik.cpp"),
+        # Stage-3 W7: dex_emit.cpp references partition_carriers (multidex)
+        # and DexCache (dex_cache).
+        os.path.join(REPO, "src", "backend-dex", "multidex.cpp"),
+        os.path.join(REPO, "src", "backend-dex", "dex_cache.cpp"),
         # Stage-3 W4: synth_classes.cpp / isel.cpp call the shared
         # ir_type_descriptor / ir_signature_descriptor (ir.cpp).
         os.path.join(REPO, "src", "ir", "ir.cpp"),

@@ -54,7 +54,7 @@ ApkFile Packaging::build_apk() {
   input.main_so_present = true;
   input.main_so_machine = elf_machine(so_.bytes);
   input.expected_abi = abi_;
-  input.has_dex = !dex_bytes_.empty();  // C9: consistency with hasCode
+  input.has_dex = !dex_files_.empty();  // C9: consistency with hasCode
   // Stage 2 (W7 integration): C4/C5 inputs, set by the driver via the
   // setters (unset = skip, never a silent pass).
   input.bindings = bindings_;
@@ -71,10 +71,15 @@ ApkFile Packaging::build_apk() {
   entries.push_back(ZipEntrySpec{"lib/" + abi_ + "/lib" + so_name + ".so",
                                  so_.bytes, 0, page_size_});
   // Stage 2: classes.dex (STORED, 4-byte aligned; zip_writer aligns
-  // by name too). Empty dex_bytes_ means no entry at all.
-  if (!dex_bytes_.empty()) {
-    entries.push_back(
-        ZipEntrySpec{"classes.dex", dex_bytes_, 0, 4});
+  // by name too). Empty dex_files_ means no entry at all.
+  // W7: multidex — classes.dex, classes2.dex, ... in order, each
+  // STORED + 4-byte aligned, immediately after the .so (design §5.4
+  // order; res/ entries, when W8 adds them, go before the .so).
+  for (size_t i = 0; i < dex_files_.size(); ++i) {
+    if (dex_files_[i].empty()) continue;
+    std::string name =
+        i == 0 ? "classes.dex" : "classes" + std::to_string(i + 1) + ".dex";
+    entries.push_back(ZipEntrySpec{name, dex_files_[i], 0, 4});
   }
   std::vector<uint8_t> unsigned_zip;
   if (!assemble_zip(entries, &unsigned_zip, diags_)) return empty;

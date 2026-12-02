@@ -43,9 +43,12 @@ struct VerifyItem {
   std::string detail2;
   // Diagnostic code for this item's failure. Empty = use the legacy
   // V-S1..V-S5 mapping (PKG-441..PKG-445); V-S1 sets PKG-449 for its
-  // RSA stage, V-S7 sets a per-reason code (PKG-446/448, MFT-341/342,
-  // TD-D-102/103/115), V-S6 sets PKG-450 (W8, see NOTES), V-S8
-  // sets PKG-447 (D-INT-40).
+  // RSA stage, V-S7 sets a per-reason code (PKG-446/448/452, MFT-341/342,
+  // TD-D-102/103/115/118/120; PKG-450 belongs to V-S6, not V-S7 —
+  // design §8.2's PKG-450 assignment for multidex sequence errors
+  // conflicts with the shipped V-S6 use, so W7 uses PKG-452),
+  // V-S6 sets PKG-450 (W8, see NOTES), V-S8 sets PKG-447 (D-INT-40),
+  // V-S9 (W8 resources) sets PKG-451.
   std::string fail_code;
   // Detail of the failing row (detail when the first row fails,
   // detail2 when only the second row fails). Used for the diagnostic.

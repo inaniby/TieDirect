@@ -1483,3 +1483,201 @@ JNI_OnLoad 作测试 setup 路径，注释准确）、
 - **W5 遗留已关闭**：JS per-app 接线（本轮）、真实 jar 端到端
   平台校验（本轮，见上）。仍遗留：E-6 恰 65,536 成功发射未验
   证（W7）、W4 遗留未动（见 W5 一节末）。
+
+## W7：multidex（引用图贪心分包 + DEX 类级增量缓存 + 性能修复）
+
+### 交付
+
+- 全量套件 **3979/3979**（W6 基线 3668，+311）：native 825、binding
+  105、cli 75（+2）、dex 1548（+291）、hir 33、ir 132、lexer 7、
+  manifest 109、packaging 197（+18）、parser 9、permission 5、
+  runtime 805、sema 128、e2e 1。完整输出见
+  `~/workspace/runall-w7.log`。
+- 触发语义（§5.2，S3-N15）：方法引用数或字段引用数任一超 65,536
+  即分包；TD-D-102/103 从“报错”改为“触发分包并记 --verbose 行”
+  （`dex[<i>]: methods=<n>/65536 fields=<n>/65536 classes=<n>`，
+  多 dex 时加 `multidex: <n> dex files; main dex classes:...` 行）。
+  未超限时仍只产 `classes.dex`。计数口径不变（method_ref_count =
+  method_ids 条数，field_ref_count = field_ids 条数）；分包后每
+  dex 各自计数，各自 < 65,536（校验器断言）。`--no-multidex` 逃生
+  口（S3-N29）：超限仍报 TD-D-102/103，不分包。
+- 分包算法（§5.3，P3-5 (a) 引用图贪心，`src/backend-dex/multidex.*`，
+  `partition_carriers`）：
+  - 步骤 0：单类自身需求 ≥ 65,536 报 TD-D-119（设计写“超 65,536”，
+    按 verify-apk 的 > 65,535 口径收紧一位，见偏差 4）。
+  - 步骤 1 建图：全量类为节点，类间引用为边，边权为引用数；边源：
+    父类、接口、方法/字段描述符里的 `L...;`、ref_fixups 的类。
+    节点按类名排序，不依赖哈希迭代顺序。
+  - 步骤 2 定主 dex：主 Activity 类 + 沿引用图从主 Activity 出发
+    **一跳可达**的类 + 全部回调载体类 + 用户 keep 类。**“一跳可达”
+    界定原文**：与主 Activity 类直接相邻的类——被主 Activity 直接
+    引用，或直接引用主 Activity，无向一跳邻居；边含父类/接口/
+    描述符/ref_fixups 四种。常量 `kMainDexOneHop = 1`（`multidex.h`），
+    若真机证伪启动 `NoClassDefFoundError`，返工点是把 hop 上限改为
+    沿引用图全闭包，不改分包框架。回调载体判定：二进制名末段以
+    `TieDirect` 开头，或 `is_js_interface_class`；合成类只按启动
+    期可达性进主 dex。主 dex 强制集需求 > 65,535 报 TD-D-118
+    （附最大的引用来源）。
+  - 步骤 3 装箱：待分包池按类名排序，每次取与已装箱类引用最强的
+    类，并列取类名最小者；加入后任一计数将超 65,535 即封箱开新
+    dex。装箱用每类预计算的引用键集并集计数（与精确重算等价），
+    循环内不再重建表。
+  - 步骤 4 校验：每 dex 各自计数 < 65,536；主 dex 缺启动类 →
+    TD-D-118；类跨 dex 重复 → TD-D-120；分包后仍超限报 TD-D-119
+    内部错误。
+  - 步骤 5 输出：`classes.dex` 主 + `classes2.dex`、`classes3.dex`……
+    按装箱顺序编号；两次分包同一分配（确定性构建，分包后两次构建
+    逐字节一致，套件断言）。
+- 打包接线与 keep 规则（§5.4，P3-6 (b) 自动 + 用户 keep 文件结合）：
+  ZIP 顺序 `AndroidManifest.xml` → `res/…` → `assets/…` →
+  `lib/<abi>/lib*.so`（字典序）→ `classes.dex` → `classes2.dex`……
+  （编号顺序，紧跟主 dex）→ `META-INF/…`；每个 dex 条目 4 字节
+  对齐（PKG-446 口径扩展到全部 dex 条目）；`zip_entry_order_rank`
+  对 `classesN.dex`（N≥2）同样返回 rank 4，排序比较器加数字序
+  分支（避免 `classes10.dex` 按字典排在 `classes2.dex` 之前）。
+  用户 keep 文件 `--multidex-keep <文件>`：只支持
+  `-keep class <类名>` 一行一类（`#` 后注释、空行忽略），其余
+  ProGuard 语法报 CLI-303；文件不存在报 CLI-303；keep 的类不在
+  类表亦报 CLI-303；用户 keep 的类强制进主 dex。`--multidex-keep`
+  与 `--no-multidex` 同用报 CLI-304（退出码 2）。
+  编译器自动 keep：启动路径类 + 全部载体类 + 反射/JNI 触达类
+  （由绑定表与 JNI 调用点静态算出；载体判定见上）。
+- DEX 类级增量缓存（§5.5，S3-N17，`src/backend-dex/dex_cache.*`）：
+  缓存对象是单个类的已发射方法码元（`CarrierMethod.code` 的 16 位
+  码元序列，逐方法序列化）；键 = 类内容哈希（类名+父类+接口+字段
+  表+方法表，含方法体码元与 ref_fixups）+ 编译器版本 `0.0.1-dev`
+  + dex 基线 `038` + 本次分包引用表指纹（全部 method/field 引用
+  排序后的 SHA-256；表指纹必须进键，因码元里的 invoke/iget 操作
+  数是全局表索引）。位置 `<工程>/.tie/dex-cache/`（不入库），
+  每类一文件 `<key-hex>.bin`，形态 magic `TDC1` + payload 的
+  SHA-256 + payload。命中复用码元（lookup 内逐字节核对缓存码元
+  与当前类内容一致，否则按 miss 处理，不记警告、不计命中：存疑
+  即重编）；损坏（读不出/magic 不符/哈希不符/方法表不一致）→
+  警告 TD-D-116 + miss，不报错；`store` 写盘失败静默（缓存是优化，
+  不是正确性）；命中不改变分包结果；命中率由调用方打 --verbose 行
+  `dex-cache: hit=<n>/total=<n>`。**诚实说明**：本阶段缓存复用的是
+  `build_carriers` 已物化在内存里的方法码元，发射器仍按全局表布局
+  整个 dex，字节输出与无缓存时逐字节一致；真正的“跳过整类发射”
+  须等第 4 段增量编译重构发射器后才有时间收益；本模块交付键、
+  命中/失效/损坏回退与命中率统计的完整形态，不是计时收益。
+  与绑定表缓存（第 4 段）是两张表，不得混淆。
+- verify-apk V-S7 扩展（§8.2）：循环处理 `classes.dex`、
+  `classes2.dex`……：编号须连续（出现 `classes3.dex` 却无
+  `classes2.dex` → PKG-452，见偏差 1）；每 dex 各自结构自验 +
+  引用计数 < 65,536 + 4 字节对齐（PKG-446 口径扩展到全部 dex
+  条目）；无类跨 dex 重复 → TD-D-120；任一 dex 含
+  `TieDirectActivity` 而它不在主 dex → TD-D-118；载体行改查主
+  dex（Activity 缺失 → MFT-341），PKG-448 native 检查覆盖全部
+  dex 的 native 方法。V-S7 失败码：PKG-446/448/452、MFT-341/342、
+  TD-D-102/103/115/118/120。
+
+### W5 遗留性能缺口（本轮先修）
+
+- 修复前（W5 报告实测）：`build_ref_tables` 单建表约 35 秒
+  （`add_method` 去重线性扫描 65k²/2 ≈ 21 亿次 + 排序比较器每次
+  调带堆分配 UTF-16 键的 `string_index`）；完整发射超过 10 分钟
+  （class_data 布局每方法两次线性 `method_index`）。
+- 修复后（本轮实测，65,000 方法单类，> 65,536 规模）：
+  `build_ref_tables` **820.0 ms**，`emit_dex_bytes` **1,626.8 ms**，
+  合计 **2,446.8 ms**（套件 `[perf]` 行；探针复测发射 1,815.0 ms，
+  同一量级）。修复前后对照：建表 35 秒 → 0.82 秒（约 43 倍）；
+  发射 > 10 分钟 → 1.6 秒（约 370 倍以上）。
+- 四处修复（均不改字节布局，回归见下）：
+  1. `DexRefTables` 惰性哈希索引（`carrier_templates.*`）：
+     6 张 `unordered_map`（string/type/proto/method/field/proto
+     描述符），`string_index`/`type_index`/`proto_index`/
+     `proto_index_for_descriptor`/`method_index`/`field_index`
+     全部改走哈希；`add_method`/`add_field` 去重改走
+     `unordered_set`。
+  2. `ensure_index` 过期 bug（修复中发现，见偏差 5）：惰性索引在
+     排序中途就被建好，随后向量赋值导致索引过期（`method_index`
+     返回 -1，`test_dex_emit`/`test_carrier_templates` 段错误）。
+     改为按向量规模失效——任一规模与建表时不同即清空全部映射
+     重建（含 `proto_desc_index_` 缓存一并清空）。
+  3. `build_class_data` 定位线性扫（`dex_emit.cpp`）：每方法用指针
+     线性扫定位类内序号（65k²/2）与类序号，改为每类预算一次
+     指针→序号映射与类基址（O(1)）。
+  4. 比较器堆分配与每轮重排（`dex_emit.cpp`）：`method_idx_of`/
+     `field_idx_of` 比较器每次比较都拼 `"L"+类名+";"`（数百万次
+     堆分配），描述符按类预计算一次；方法/字段排序从定点迭代内
+     提到循环外只排一次（顺序只由 method_idx/field_idx 决定，与
+     code_off 无关；uleb 长度爬升使迭代跑多轮，gprof 实测旧实现
+     `method_index` 被调 1,836 万次，其中 1,609 万次来自每轮重排）。
+- 字节回归证据：dex 套件 1548/1548 全绿（含发射器字节级断言）；
+  65k 探针发射字节数在三次修复阶段全程不变（2,968,944 字节）。
+  448 字节探针是第 0 段手写 dex 039 产物（`stage0-probes/min-dex/`），
+  不是当前 038 发射器的 golden，本轮未作该口径的逐字节对照——
+  发射器字节回归以 dex 套件为准。
+
+### 诊断码定稿清单（C-18，全仓核对）
+
+| 码 | 含义 | 核对证据 |
+|---|---|---|
+| TD-D-118 | 主 dex 装不下启动类（强制集需求 > 65,535，或 verify-apk 发现启动类只在从 dex） | 新码，全仓零命中后启用 |
+| TD-D-119 | 单类自身引用超限（≥ 65,536），或分包后仍超限（内部错误） | 新码，全仓零命中后启用 |
+| TD-D-120 | 同一类出现在两个 dex | 新码，全仓零命中后启用 |
+| PKG-452 | 从 dex 缺失/顺序错（`classes3.dex` 却无 `classes2.dex`） | 新码；设计写 PKG-450，但 PKG-450 已被 V-S6（.so 动态依赖）占用，见偏差 1 |
+| CLI-303 | keep 文件错误（不存在、语法超出 `-keep class` 子集、keep 的类不在类表） | 新码，全仓零命中后启用 |
+| CLI-304 | `--multidex-keep` 与 `--no-multidex` 同用（冲突，退出码 2） | 新码，全仓零命中后启用 |
+
+### 偏差（实现与设计不符处，逐条）
+
+1. **PKG-450 冲突 → PKG-452**：设计附录 A 把 PKG-450 指给 multidex
+   从 dex 缺失/顺序错；全仓核对发现 PKG-450 已被占用
+   （`src/packaging/apk_verify.cpp:1254`、`apk_verify.h:47`，V-S6
+   的 .so 动态依赖检查）。从 dex 顺序错改用新码 PKG-452（全仓零
+   命中）；`apk_verify.h` 注释已更新。
+2. **V-S8 冲突 → 资源检查改 V-S9**：设计 §8.2 把 V-S8 指给资源检查；
+   现有 V-S8 是 .so 条目名与 lib_name 须 ASCII（D-INT-40，失败码
+   PKG-447）。资源检查改用新项 V-S9（W8 落地，`apk_verify.h` 注释
+   已预留）。
+3. **从 dex 压缩方法 STORED，不是 DEFLATED**：设计 §5.4 称从 dex 与主
+   dex 一致为 DEFLATED 级别 6；但已落地的第 1/2 段实现对
+   `classes.dex` 用 STORED。W7 为全部 dex 保持 STORED，主 dex 字节
+   不变（`packaging.h` 注释已写明）。
+4. **TD-D-119 边界收紧一位**：设计写单类“超 65,536”报 TD-D-119；
+   verify-apk 按 > 65,535 判超限，故单类自身需求 ≥ 65,536 即报
+   TD-D-119，主 dex 强制集 > 65,535 即报 TD-D-118，每 dex 上限取
+   65,535（含）。
+5. **`ensure_index` 过期 bug**：见“性能修复”第 2 项。惰性索引在
+   `build_ref_tables` 排序中途被建好、随后向量赋值过期，导致
+   `method_index` 返回 -1、两个 dex 二进制段错误（13 个失败）。
+   修为按规模失效重建；探针确认 `method_index`/`type_index`/
+   `proto_index_for_descriptor` 恢复正确后 dex 套件 1548/1548。
+6. **TD-D-116 警告码的复用**：缓存损坏警告用 TD-D-116（设计附录 A
+   的“TD-D-116 的子形态”）；TD-D-116 在 W5 已作注解发射失败码，
+   本轮未另立子码——警告与错误的区分靠 diagnostics 的
+   warning/error 级别，不靠码号后缀。
+
+### 套件（新增断言数）
+
+- dex 1548/1548（+291；`tests/dex/test_multidex.cpp` 新：方法超限
+  分包、字段超限分包、未超限单 dex、TD-D-119、TD-D-118、
+  `--no-multidex` 逃生口、keep 文件自动+用户两路、keep 文件错误
+  CLI-303 三例、`emit_dex_files` 端到端（≥2 文件、逐 dex 独立校验、
+  两次构建逐字节一致）、dex_cache（首查 miss、存入后 hit、类内容
+  变了 miss、损坏文件 → TD-D-116 警告 + miss）、缓存命中复用发射
+  两次逐字节一致、性能探针 `[perf]` 行（建表/发射分开计时，各
+  < 60 秒断言）。
+- packaging 197/197（+18；第 24 节两 dex 打包：ZIP 顺序 Manifest
+  → lib → classes.dex → classes2.dex → META-INF、两 dex 均为
+  STORED、4 字节对齐、自验 V-S1..V-S8 通过；负向 1 同类跨 dex →
+  TD-D-120；负向 2 启动类只在从 dex → TD-D-118；负向 3 跳号包
+  `classes.dex` + `classes3.dex` → V-S7 失败码 PKG-452）。
+- cli 75/75（+2；`--no-multidex --multidex-keep` → CLI-304，rc=2；
+  `--multidex-keep` 不存在的文件 → CLI-303，rc=1）。
+- 其余套件数不变：native 825、binding 105、hir 33、ir 132、lexer 7、
+  manifest 109、parser 9、permission 5、runtime 805、sema 128、e2e 1。
+
+### 已知遗留（W8 接管 / 本轮发现的缺口，不修）
+
+- **真机验收**：分包 APK（classes2.dex 及以后）的设备侧加载、
+  主 dex 一跳可达性的真机证伪（`NoClassDefFoundError` 时返工点
+  是步骤 2 扩为启动路径闭包）、dex-cache 的真机构建耗时——主机/
+  套件通过，真机待 W12。
+- **W6 遗留已关闭**：E-6 恰 65,536 成功发射未验证（W7）——本轮分包
+  边界套件只覆盖“每 dex < 65,536”与超限分包；恰 65,536 个引用的
+  单 dex 成功发射仍不在套件内覆盖（`test_dex_emit.cpp:1285` 明文），
+  仍遗留，待后续补用例。W4 遗留未动（见 W5 一节末）。
+- **缓存的计时收益**：本轮缓存只交付形态与正确性（见上“诚实说明”），
+  跳过整类发射的计时收益等第 4 段增量编译重构发射器。

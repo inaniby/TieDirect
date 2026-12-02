@@ -5,6 +5,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 #include "backend-dex/dex_debug.h"
 #include "binding/binding_table.h"
@@ -1131,77 +1132,107 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
   // 组装处。
   std::vector<uint32_t> class_annotations_offs(sorted.classes.size(), 0);
 
+  // W7 性能修复：方法/字段在 class_data 内的顺序只由 method_idx /
+  // field_idx 决定，与定点迭代中的 code_off 无关。故每类只排一次，
+  // 循环内复用；旧实现每轮迭代都重排（65k 方法时 uleb 长度爬升使
+  // 迭代跑多轮，每轮一次 65k 排序 ≈ 230 万次哈希查找），是发射
+  // 慢点的大头。排序结果与逐轮重排逐字节一致。
+  struct SortedClassBody {
+    std::vector<const CarrierMethod*> direct;  // 已按 method_idx 升序
+    std::vector<const CarrierMethod*> virt;    // 已按 method_idx 升序
+    std::vector<const CarrierField*> fields;   // 已按 field_idx 升序
+    // 每个方法的 method_idx（与 direct/virt 向量内顺序一一对应，
+    // 循环内直接取，不再调 method_index）。
+    std::vector<uint32_t> direct_idx;
+    std::vector<uint32_t> virt_idx;
+    std::vector<uint32_t> field_idx;
+  };
+  std::vector<SortedClassBody> sorted_bodies;
+  for (const CarrierClass& cls : sorted.classes) {
+    SortedClassBody sb;
+    const std::string class_desc = "L" + cls.binary_name + ";";
+    auto method_idx_of = [&](const CarrierMethod* m) {
+      return static_cast<uint32_t>(
+          tables.method_index(class_desc, m->name, m->descriptor));
+    };
+    auto field_idx_of = [&](const CarrierField& f) {
+      return static_cast<uint32_t>(
+          tables.field_index(class_desc, f.name, f.type));
+    };
+    for (const CarrierMethod& m : cls.methods) {
+      if (m.name == "<init>" || (m.access_flags & 0x8) != 0)
+        sb.direct.push_back(&m);
+      else
+        sb.virt.push_back(&m);
+    }
+    std::sort(sb.direct.begin(), sb.direct.end(),
+              [&](const CarrierMethod* a, const CarrierMethod* b) {
+                return method_idx_of(a) < method_idx_of(b);
+              });
+    std::sort(sb.virt.begin(), sb.virt.end(),
+              [&](const CarrierMethod* a, const CarrierMethod* b) {
+                return method_idx_of(a) < method_idx_of(b);
+              });
+    for (const CarrierMethod* m : sb.direct) sb.direct_idx.push_back(method_idx_of(m));
+    for (const CarrierMethod* m : sb.virt) sb.virt_idx.push_back(method_idx_of(m));
+    for (const CarrierField& f : cls.fields) sb.fields.push_back(&f);
+    std::sort(sb.fields.begin(), sb.fields.end(),
+              [&](const CarrierField* a, const CarrierField* b) {
+                return field_idx_of(*a) < field_idx_of(*b);
+              });
+    for (const CarrierField* f : sb.fields) sb.field_idx.push_back(field_idx_of(*f));
+    sorted_bodies.push_back(std::move(sb));
+  }
+
   auto build_class_data = [&](const std::vector<uint32_t>& offs) {
     std::vector<std::vector<uint8_t>> out;
     size_t flat = 0;
-    for (const CarrierClass& cls : sorted.classes) {
+    for (size_t ci = 0; ci < sorted.classes.size(); ++ci) {
+      const CarrierClass& cls = sorted.classes[ci];
+      const SortedClassBody& sb = sorted_bodies[ci];
+      // W7 性能修复：旧实现在 emit_methods 内对每方法用指针线性扫
+      // 定位其在类内的序号（within，65k²/2 次比较）与类序号（fidx），
+      // 单类 65k 方法时即占发射大头。现每类预算一次指针→序号映射
+      // 与类基址（flat），均为 O(1) 查找；输出字节不变（同一 offs
+      // 下标，只换定位方式）。
+      std::unordered_map<const CarrierMethod*, size_t> within_of;
+      for (size_t i = 0; i < cls.methods.size(); ++i)
+        within_of[&cls.methods[i]] = i;
+      const size_t class_base = flat;
       std::vector<uint8_t> cd;
-      // 分组：direct = <init> + static；virtual = 其余。
-      std::vector<const CarrierMethod*> direct, virt;
-      for (const CarrierMethod& m : cls.methods) {
-        if (m.name == "<init>" || (m.access_flags & 0x8) != 0) direct.push_back(&m);
-        else virt.push_back(&m);
-      }
-      auto method_idx_of = [&](const CarrierMethod* m) {
-        std::string desc = "L" + cls.binary_name + ";";
-        return static_cast<uint32_t>(
-            tables.method_index(desc, m->name, m->descriptor));
-      };
-      auto field_idx_of = [&](const CarrierField& f) {
-        std::string desc = "L" + cls.binary_name + ";";
-        return static_cast<uint32_t>(tables.field_index(desc, f.name, f.type));
-      };
       append_uleb128(cd, 0);  // static_fields
       append_uleb128(cd, cls.fields.size());
-      append_uleb128(cd, direct.size());
-      append_uleb128(cd, virt.size());
+      append_uleb128(cd, sb.direct.size());
+      append_uleb128(cd, sb.virt.size());
       // instance fields：按 field_idx 升序，idx_diff 累进。
-      std::vector<const CarrierField*> fields_sorted;
-      for (const CarrierField& f : cls.fields) fields_sorted.push_back(&f);
-      std::sort(fields_sorted.begin(), fields_sorted.end(),
-                [&](const CarrierField* a, const CarrierField* b) {
-                  return field_idx_of(*a) < field_idx_of(*b);
-                });
       uint32_t prev_field = 0;
-      for (const CarrierField* f : fields_sorted) {
-        uint32_t idx = field_idx_of(*f);
+      for (size_t k = 0; k < sb.fields.size(); ++k) {
+        const CarrierField* f = sb.fields[k];
+        uint32_t idx = sb.field_idx[k];
         append_uleb128(cd, idx - prev_field);
         append_uleb128(cd, f->access_flags);
         prev_field = idx;
       }
-      auto emit_methods = [&](std::vector<const CarrierMethod*> ms) {
-        std::sort(ms.begin(), ms.end(), [&](const CarrierMethod* a,
-                                            const CarrierMethod* b) {
-          return method_idx_of(a) < method_idx_of(b);
-        });
+      auto emit_methods = [&](const std::vector<const CarrierMethod*>& ms,
+                              const std::vector<uint32_t>& idxs) {
         uint32_t prev = 0;
-        for (const CarrierMethod* m : ms) {
-          uint32_t idx = method_idx_of(m);
+        for (size_t k = 0; k < ms.size(); ++k) {
+          const CarrierMethod* m = ms[k];
+          uint32_t idx = idxs[k];
           append_uleb128(cd, idx - prev);
           append_uleb128(cd, m->access_flags);
           // code_off：native 方法为 0；其余取迭代中的偏移。
+          // flat 序号 = 类基址 + 类内序号（见 build_class_data 头注）。
           uint32_t coff = 0;
           if (!m->code.empty()) {
-            // flat 序号：按类与方法顺序与外层一致。
-            size_t fidx = 0;
-            for (size_t ci = 0; ci < sorted.classes.size(); ++ci) {
-              if (&sorted.classes[ci] == &cls) break;
-              fidx += sorted.classes[ci].methods.size();
-            }
-            // 在本类内定位方法序号。
-            size_t within = 0;
-            for (const CarrierMethod& mm : cls.methods) {
-              if (&mm == m) break;
-              ++within;
-            }
-            coff = offs[fidx + within];
+            coff = offs[class_base + within_of[m]];
           }
           append_uleb128(cd, coff);
           prev = idx;
         }
       };
-      emit_methods(direct);
-      emit_methods(virt);
+      emit_methods(sb.direct, sb.direct_idx);
+      emit_methods(sb.virt, sb.virt_idx);
       out.push_back(cd);
       flat += cls.methods.size();
     }
@@ -1726,6 +1757,79 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     stats->dex_version = sorted.dex_version;
   }
   return bytes;
+}
+
+// 多 dex 发射（第 3 段 W7，设计 §5）。未超限时与单 dex 等价；超限
+// 时分包逐 dex 发射；--no-multidex 时仍走单 dex 既有路径（其
+// TD-D-102/103 报错不变）。每 dex 发射后仍跑 emit_dex_bytes 的
+// 写盘前自验；独立校验（verify_dex_bytes）由调用方逐 dex 跑。
+std::vector<std::vector<uint8_t>> emit_dex_files(
+    const CarrierSet& carriers, const BindingTable* bindings,
+    const MultidexOptions& opts, DexCache* cache, Diagnostics& diags,
+    std::vector<DexEmitStats>* stats) {
+  auto fail_empty = [] { return std::vector<std::vector<uint8_t>>{}; };
+  if (carriers.classes.empty()) {
+    diags.error("TD-D-101", "DEX 发射输入非法：CarrierSet 为空",
+                SourceRange{});
+    return fail_empty();
+  }
+  Diagnostics probe;
+  DexRefTables tables = build_ref_tables(carriers, probe);
+  if (probe.has_errors()) {
+    for (const Diagnostic& d : probe.items()) diags.report(d);
+    return fail_empty();
+  }
+  // 未超限：单 dex（与第 2 段行为一致；--verbose 行由调用方按单 dex 打）。
+  if (tables.methods.size() <= kMultidexLimit &&
+      tables.fields.size() <= kMultidexLimit) {
+    DexEmitStats one;
+    std::vector<uint8_t> bytes =
+        emit_dex_bytes(carriers, bindings, diags, &one);
+    if (diags.has_errors() || bytes.empty()) return fail_empty();
+    if (stats != nullptr) stats->push_back(one);
+    return {std::move(bytes)};
+  }
+  // 超限且逃生口开：不分包，单 dex 既有路径报 TD-D-102/103。
+  if (opts.no_multidex) {
+    DexEmitStats one;
+    std::vector<uint8_t> bytes =
+        emit_dex_bytes(carriers, bindings, diags, &one);
+    (void)bytes;
+    return fail_empty();
+  }
+  DexPartition part = partition_carriers(carriers, opts, diags);
+  if (diags.has_errors() || part.dexes.empty()) return fail_empty();
+  std::vector<std::vector<uint8_t>> out;
+  for (const CarrierSet& sub : part.dexes) {
+    CarrierSet emit_set = sub;  // 缓存命中时把码元写回本份（见下）。
+    if (cache != nullptr && cache->enabled()) {
+      Diagnostics fp_probe;
+      DexRefTables sub_tables = build_ref_tables(sub, fp_probe);
+      if (fp_probe.has_errors()) {
+        for (const Diagnostic& d : fp_probe.items()) diags.report(d);
+        return fail_empty();
+      }
+      std::string fp = DexCache::tables_fingerprint(sub_tables);
+      for (CarrierClass& cls : emit_set.classes) {
+        auto cached = cache->lookup(cls, fp, diags);
+        if (cached.has_value()) {
+          // 命中：缓存码元与当前码元已在 lookup 内逐字节核对一致，
+          // 写回即复用（字节输出与无缓存时一致）。
+          for (size_t i = 0; i < cls.methods.size(); ++i)
+            cls.methods[i].code = (*cached)[i];
+        } else {
+          cache->store(cls, fp);
+        }
+      }
+    }
+    DexEmitStats one;
+    std::vector<uint8_t> bytes =
+        emit_dex_bytes(emit_set, bindings, diags, &one);
+    if (diags.has_errors() || bytes.empty()) return fail_empty();
+    if (stats != nullptr) stats->push_back(one);
+    out.push_back(std::move(bytes));
+  }
+  return out;
 }
 
 }  // namespace tiedirect

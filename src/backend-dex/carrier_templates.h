@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "backend-dex/dex_debug.h"
@@ -158,6 +159,21 @@ struct DexRefTables {
   std::vector<Proto> protos;         // 已排序、去重
   std::vector<MethodRef> methods;    // 已排序、去重
   std::vector<FieldRef> fields;      // 已排序、去重
+  // ---- 第 3 段 W7：哈希索引（性能修复） ----
+  // 旧实现是线性扫描：add_method 去重 65k²/2 次比较、string_index
+  // 每次比较都算 UTF-16 键、排序比较器每次调线性查找；65,536 引用
+  // 规模下单建表约 35 秒、完整发射超 10 分钟。现全部查找走惰性建
+  // 立的哈希表（首次查找时由向量内容建表；向量此后不再变动，故索
+  // 引永不失效）。排序结果与旧实现逐字节一致（同一比较谓词，只
+  // 是查找变 O(1)；回归见 448 字节探针 + 全量套件）。
+  mutable bool index_built_ = false;
+  mutable std::unordered_map<std::string, int> string_index_;
+  mutable std::unordered_map<std::string, int> type_index_;
+  mutable std::unordered_map<std::string, int> proto_index_;
+  mutable std::unordered_map<std::string, int> method_index_;
+  mutable std::unordered_map<std::string, int> field_index_;
+  mutable std::unordered_map<std::string, int> proto_desc_index_;
+  void ensure_index() const;
   int string_index(const std::string& s) const;
   int type_index(const std::string& t) const;
   int proto_index(const std::string& return_type,

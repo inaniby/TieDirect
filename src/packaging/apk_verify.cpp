@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <set>
 
 #include "backend-dex/dex_verify.h"
 #include "common/crypto.h"
@@ -1257,8 +1258,44 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
   }
 
   // ---- V-S7: DEX (two printed rows: dex 与 hasCode / DEX 载体类) ----
+  // W7 multidex（设计 §5、§8.2）：循环处理 classes.dex、classes2.dex……
+  //   - 顺序：从 dex 编号须连续（classes.dex → classes2.dex → ……），
+  //     缺失/跳号报 PKG-452（设计附录 A 写 PKG-450，但 PKG-450 已被
+  //     V-S6（.so 动态依赖）占用，见 apk_verify.h；C-18 不改旧码，
+  //     故 multidex 顺序错用新码 PKG-452）。
+  //   - 每 dex 各自结构自验 + 引用计数 < 65,536 + 4 字节对齐（PKG-446
+  //     口径扩展到全部 dex 条目）。
+  //   - 无类跨 dex 重复（同一类出现在两个 dex → TD-D-120）。
+  //   - 主 dex 含启动类：任一 dex 含 TieDirectActivity 时它必须在
+  //     classes.dex 内，否则 TD-D-118。
   {
-    const ZipCentralEntry* dex_entry = FindEntry(cd, "classes.dex");
+    // 收集 dex 条目（按编号顺序）。
+    std::vector<std::pair<std::string, const ZipCentralEntry*>> dex_entries;
+    for (int n = 1;; ++n) {
+      std::string name =
+          n == 1 ? "classes.dex" : "classes" + std::to_string(n) + ".dex";
+      const ZipCentralEntry* e = FindEntry(cd, name);
+      if (e == nullptr) break;
+      dex_entries.push_back({name, e});
+    }
+    // 顺序错：ZIP 内出现 classes3.dex 却无 classes2.dex（FindEntry
+    // 循环在首个缺失处停下，后续条目须逐一核对，不得静默漏过）。
+    bool seq_ok = true;
+    std::string seq_bad;
+    for (const auto& e : cd.entries) {
+      if (e.name == "classes.dex" || e.name == "classes2.dex") continue;
+      if (e.name.rfind("classes", 0) == 0 && e.name.size() > 4 &&
+          e.name.compare(e.name.size() - 4, 4, ".dex") == 0) {
+        bool found = false;
+        for (const auto& d : dex_entries)
+          if (d.first == e.name) found = true;
+        if (!found) {
+          seq_ok = false;
+          seq_bad = e.name;
+          break;
+        }
+      }
+    }
     bool row8_pass = true;
     std::string row8_detail;
     std::string row8_code;
@@ -1266,7 +1303,17 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     bool row9_skip = false;
     std::string row9_detail;
     std::string row9_code;
-    if (dex_entry == nullptr) {
+    std::vector<std::string> all_classes;  // 全部 dex 的类名并集
+    std::vector<std::pair<std::string, std::string>> all_natives;
+    std::string main_dex_classes_detail;
+    if (!seq_ok) {
+      row8_pass = false;
+      row8_detail = "multidex 从 dex 顺序错：包内有 " + seq_bad +
+                    " 但前面的 dex 缺失（编号须连续）";
+      row8_code = "PKG-452";
+      row9_skip = true;
+      row9_detail = "从 dex 顺序错，载体类未核对";
+    } else if (dex_entries.empty()) {
       if (!manifest_has_code) {
         row8_detail = "hasCode=false，包内无 classes.dex";
       } else {
@@ -1276,130 +1323,169 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
       }
       row9_skip = true;
       row9_detail = "包内无 classes.dex，无载体类检查";
+    } else if (!manifest_has_code) {
+      row8_pass = false;
+      row8_detail = "hasCode=false 但包内有 classes.dex";
+      row8_code = "MFT-342";
+      row9_skip = true;
+      row9_detail = "hasCode=false，载体类未核对";
     } else {
-      std::vector<uint8_t> dex_bytes;
-      bool dex_skip = false;
-      bool dex_read = ZipEntryRawData(apk, *dex_entry, &dex_bytes, &dex_skip);
-      DexInfo dex_info;
-      if (!dex_read) {
-        row8_pass = false;
-        row8_detail = "classes.dex 解压失败";
-        row8_code = "PKG-444";
-        row9_skip = true;
-        row9_detail = "classes.dex 读不到，载体类未核对";
-      } else if (!manifest_has_code) {
-        // hasCode is checked before alignment: the pre-migration CLI
-        // reported the hasCode mismatch for a dex that was both
-        // misaligned and hasCode=false (with_dex.apk golden).
-        row8_pass = false;
-        row8_detail = "hasCode=false 但包内有 classes.dex";
-        row8_code = "MFT-342";
-        row9_skip = true;
-        row9_detail = "hasCode=false，载体类未核对";
-      } else if (dex_entry->data_offset % 4 != 0) {
-        // PKG-446: classes.dex must be 4-byte aligned (§6.8).
-        row8_pass = false;
-        row8_detail = "classes.dex 数据偏移未按 4 字节对齐（偏移 " +
-                      std::to_string(dex_entry->data_offset) + "）";
-        row8_code = "PKG-446";
-        row9_skip = true;
-        row9_detail = "classes.dex 未对齐，载体类未核对";
-      } else {
+      // 逐 dex 核对。
+      std::vector<std::string> per_dex_counts;
+      std::vector<std::string> main_classes;
+      std::set<std::string> seen_classes;
+      bool dup_found = false;
+      std::string dup_name;
+      bool activity_outside_main = false;
+      for (size_t di = 0; di < dex_entries.size() && row8_pass; ++di) {
+        const std::string& dex_name = dex_entries[di].first;
+        const ZipCentralEntry* dex_entry = dex_entries[di].second;
+        if (dex_entry->data_offset % 4 != 0) {
+          row8_pass = false;
+          row8_detail = dex_name + " 数据偏移未按 4 字节对齐（偏移 " +
+                        std::to_string(dex_entry->data_offset) + "）";
+          row8_code = "PKG-446";
+          row9_skip = true;
+          row9_detail = dex_name + " 未对齐，载体类未核对";
+          break;
+        }
+        std::vector<uint8_t> dex_bytes;
+        bool dex_skip = false;
+        bool dex_read = ZipEntryRawData(apk, *dex_entry, &dex_bytes, &dex_skip);
+        if (!dex_read) {
+          row8_pass = false;
+          row8_detail = dex_name + " 解压失败";
+          row8_code = "PKG-444";
+          row9_skip = true;
+          row9_detail = dex_name + " 读不到，载体类未核对";
+          break;
+        }
         Diagnostics dex_diags;
         if (!verify_dex_bytes(dex_bytes, dex_diags)) {
           row8_pass = false;
-          row8_detail =
-              "DEX 结构自验失败：" +
-              (dex_diags.has_errors()
-                   ? dex_diags.first_error().message
-                   : "结构不对");
-          row8_code = dex_diags.has_errors()
-                          ? dex_diags.first_error().code
-                          : "TD-D-115";
+          row8_detail = dex_name + " DEX 结构自验失败：" +
+                        (dex_diags.has_errors()
+                             ? dex_diags.first_error().message
+                             : "结构不对");
+          row8_code = dex_diags.has_errors() ? dex_diags.first_error().code
+                                              : "TD-D-115";
           row9_skip = true;
-          row9_detail = "DEX 结构自验失败，载体类未核对";
-        } else {
-          dex_info = ReadDexInfo(dex_bytes);
-          if (!dex_info.ok) {
-            row8_pass = false;
-            row8_detail = "DEX 结构自验失败：元数据读不到";
-            row8_code = "TD-D-115";
-            row9_skip = true;
-            row9_detail = "DEX 结构自验失败，载体类未核对";
-          } else if (dex_info.method_ref_count > 65535 ||
-                     dex_info.field_ref_count > 65535) {
-            row8_pass = false;
-            row8_detail = "DEX 引用计数超限：方法 " +
-                          std::to_string(dex_info.method_ref_count) +
-                          "/65536，字段 " +
-                          std::to_string(dex_info.field_ref_count) +
-                          "/65536";
-            row8_code = dex_info.method_ref_count > 65535 ? "TD-D-102"
-                                                          : "TD-D-103";
-            row9_skip = true;
-            row9_detail = "DEX 引用计数超限，载体类未核对";
-          } else {
-            row8_detail = "hasCode=true，包内有 classes.dex；DEX 结构自验"
-                          "通过；方法 " +
-                          std::to_string(dex_info.method_ref_count) +
-                          "/65536，字段 " +
-                          std::to_string(dex_info.field_ref_count) +
-                          "/65536";
-            // Carrier row: the carrier Activity class must be in the
-            // DEX when the manifest's main activity names it.
-            std::string want_carrier;
-            if (main_activity_name ==
-                manifest_package + ".TieDirectActivity") {
-              want_carrier = manifest_package + ".TieDirectActivity";
-              std::string want_binary = want_carrier;
-              for (char& c : want_binary)
-                if (c == '.') c = '/';
-              bool found = false;
-              for (const auto& cls : dex_info.class_names)
-                if (cls == want_binary) found = true;
-              if (!found) {
-                row9_pass = false;
-                row9_detail = "DEX 载体类缺失：" + want_binary;
-                row9_code = "MFT-341";
-              }
+          row9_detail = dex_name + " DEX 结构自验失败，载体类未核对";
+          break;
+        }
+        DexInfo dex_info = ReadDexInfo(dex_bytes);
+        if (!dex_info.ok) {
+          row8_pass = false;
+          row8_detail = dex_name + " DEX 结构自验失败：元数据读不到";
+          row8_code = "TD-D-115";
+          row9_skip = true;
+          row9_detail = dex_name + " DEX 结构自验失败，载体类未核对";
+          break;
+        }
+        if (dex_info.method_ref_count > 65535 ||
+            dex_info.field_ref_count > 65535) {
+          row8_pass = false;
+          row8_detail = dex_name + " DEX 引用计数超限：方法 " +
+                        std::to_string(dex_info.method_ref_count) +
+                        "/65536，字段 " +
+                        std::to_string(dex_info.field_ref_count) + "/65536";
+          row8_code = dex_info.method_ref_count > 65535 ? "TD-D-102"
+                                                        : "TD-D-103";
+          row9_skip = true;
+          row9_detail = dex_name + " DEX 引用计数超限，载体类未核对";
+          break;
+        }
+        per_dex_counts.push_back(
+            dex_name + " 方法 " +
+            std::to_string(dex_info.method_ref_count) + "/65536，字段 " +
+            std::to_string(dex_info.field_ref_count) + "/65536");
+        for (const std::string& cls : dex_info.class_names) {
+          if (!seen_classes.insert(cls).second && !dup_found) {
+            dup_found = true;
+            dup_name = cls;
+          }
+          all_classes.push_back(cls);
+          if (di == 0) main_classes.push_back(cls);
+          if (di != 0 && EndsWith(cls, "/TieDirectActivity"))
+            activity_outside_main = true;
+        }
+        for (const auto& nm : dex_info.native_methods)
+          all_natives.push_back(nm);
+      }
+      if (row8_pass && dup_found) {
+        row8_pass = false;
+        row8_detail = "同一类出现在两个 dex： " + dup_name;
+        row8_code = "TD-D-120";
+        row9_skip = true;
+        row9_detail = "类跨 dex 重复，载体类未核对";
+      } else if (row8_pass && activity_outside_main) {
+        row8_pass = false;
+        row8_detail = "主 dex 缺启动类：TieDirectActivity 在从 dex 内";
+        row8_code = "TD-D-118";
+        row9_skip = true;
+        row9_detail = "启动类不在主 dex，载体类未核对";
+      } else if (row8_pass) {
+        std::string counts;
+        for (size_t i = 0; i < per_dex_counts.size(); ++i) {
+          if (i != 0) counts += "；";
+          counts += per_dex_counts[i];
+        }
+        row8_detail = "hasCode=true，包内有 " +
+                      std::to_string(dex_entries.size()) +
+                      " 个 dex；DEX 结构自验通过；" + counts;
+        // Carrier row: the carrier Activity class must be in the
+        // DEX when the manifest's main activity names it.
+        std::string want_carrier;
+        if (main_activity_name ==
+            manifest_package + ".TieDirectActivity") {
+          want_carrier = manifest_package + ".TieDirectActivity";
+          std::string want_binary = want_carrier;
+          for (char& c : want_binary)
+            if (c == '.') c = '/';
+          bool found = false;
+          for (const auto& cls : main_classes)
+            if (cls == want_binary) found = true;
+          if (!found) {
+            row9_pass = false;
+            row9_detail = "DEX 载体类缺失：主 dex 内无 " + want_binary;
+            row9_code = "MFT-341";
+          }
+        }
+        if (row9_pass) {
+          // List the carrier classes actually present.
+          std::string carriers;
+          for (const auto& cls : all_classes) {
+            if (EndsWith(cls, "/TieDirectActivity") ||
+                EndsWith(cls, "/TieDirectReceiver")) {
+              if (!carriers.empty()) carriers += "、";
+              carriers += cls;
             }
-            if (row9_pass) {
-              // List the carrier classes actually present.
-              std::string carriers;
-              for (const auto& cls : dex_info.class_names) {
-                if (EndsWith(cls, "/TieDirectActivity") ||
-                    EndsWith(cls, "/TieDirectReceiver")) {
-                  if (!carriers.empty()) carriers += "、";
-                  carriers += cls;
-                }
-              }
-              row9_detail =
-                  carriers.empty()
-                      ? "DEX 内无载体类（主 Activity 为 " +
-                            main_activity_name + "）"
-                      : "载体类：" + carriers;
-            }
-            if (row9_pass) {
-              // PKG-448: every native method the DEX references must
-              // have its JNI export in the APK's main .so.
-              std::string so_path = "lib/arm64-v8a/lib" +
-                                    manifest_lib_name + ".so";
-              const ZipCentralEntry* so_entry = FindEntry(cd, so_path);
-              if (so_entry != nullptr && !manifest_lib_name.empty()) {
-                std::vector<uint8_t> so_bytes;
-                bool so_skip = false;
-                if (ZipEntryRawData(apk, *so_entry, &so_bytes, &so_skip)) {
-                  for (const auto& nm : dex_info.native_methods) {
-                    std::string sym =
-                        JniExportName(nm.first, nm.second);
-                    if (!elf_has_symbol(so_bytes, sym)) {
-                      row9_pass = false;
-                      row9_detail =
-                          "DEX 引用的 native 方法在 .so 中缺失：" + sym;
-                      row9_code = "PKG-448";
-                      break;
-                    }
-                  }
+          }
+          row9_detail =
+              carriers.empty()
+                  ? "DEX 内无载体类（主 Activity 为 " +
+                        main_activity_name + "）"
+                  : "载体类：" + carriers;
+        }
+        if (row9_pass) {
+          // PKG-448: every native method the DEX references must
+          // have its JNI export in the APK's main .so.
+          std::string so_path = "lib/arm64-v8a/lib" +
+                                manifest_lib_name + ".so";
+          const ZipCentralEntry* so_entry = FindEntry(cd, so_path);
+          if (so_entry != nullptr && !manifest_lib_name.empty()) {
+            std::vector<uint8_t> so_bytes;
+            bool so_skip = false;
+            if (ZipEntryRawData(apk, *so_entry, &so_bytes, &so_skip)) {
+              for (const auto& nm : all_natives) {
+                std::string sym =
+                    JniExportName(nm.first, nm.second);
+                if (!elf_has_symbol(so_bytes, sym)) {
+                  row9_pass = false;
+                  row9_detail =
+                      "DEX 引用的 native 方法在 .so 中缺失：" + sym;
+                  row9_code = "PKG-448";
+                  break;
                 }
               }
             }

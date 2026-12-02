@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <unordered_set>
 
 #include "backend-dex/dex_debug.h"
 #include "backend-dex/synth_classes.h"
@@ -447,61 +448,120 @@ const char* kJsInterfaceAnnotation = "Landroid/webkit/JavascriptInterface;";
 
 // ---- DexRefTables ----
 
-int DexRefTables::string_index(const std::string& s) const {
-  auto it = std::lower_bound(strings.begin(), strings.end(), s,
-                             [](const std::string& a, const std::string& b) {
-                               std::vector<uint16_t> ka, kb;
-                               utf16_key(a, ka);
-                               utf16_key(b, kb);
-                               return ka < kb;
-                             });
-  if (it != strings.end() && *it == s) {
-    return static_cast<int>(it - strings.begin());
+// 第 3 段 W7：哈希索引。键用 '\0' 连接各分量（描述符/类名/方法名
+// 均不含 '\0'，故无歧义）。proto 键 = 返回类型 + '\0' + 各参数
+// （各以 '\0' 分隔）；描述符→proto 索引另行缓存（比较器高频调用）。
+void DexRefTables::ensure_index() const {
+  // 向量在 build_ref_tables 排序中途会被逐个赋值：首次查找发生在
+  // types 排序时（此时 types/protos/methods/fields 仍为空），若只
+  // 建一次索引，后续赋值会让索引过期（空表）。故按各向量规模校验：
+  // 任一规模与建表时不同即全量重建。规模相等即内容一致——向量只
+  // 在 build 内被整体赋值，且首次建表时未赋值的向量规模为 0、赋
+  // 值后 >0（空表不可能出现在已赋值的向量里：类型/方法表恒非空，
+  // 字段/proto 表为空时其索引本就是空的，正确）。
+  if (index_built_ && string_index_.size() == strings.size() &&
+      type_index_.size() == types.size() &&
+      proto_index_.size() == protos.size() &&
+      method_index_.size() == methods.size() &&
+      field_index_.size() == fields.size())
+    return;
+  string_index_.clear();
+  type_index_.clear();
+  proto_index_.clear();
+  method_index_.clear();
+  field_index_.clear();
+  proto_desc_index_.clear();
+  for (size_t i = 0; i < strings.size(); ++i)
+    string_index_.emplace(strings[i], static_cast<int>(i));
+  for (size_t i = 0; i < types.size(); ++i)
+    type_index_.emplace(types[i], static_cast<int>(i));
+  for (size_t i = 0; i < protos.size(); ++i) {
+    std::string key = protos[i].return_type;
+    key.push_back('\0');
+    for (const std::string& p : protos[i].params) {
+      key += p;
+      key.push_back('\0');
+    }
+    proto_index_.emplace(std::move(key), static_cast<int>(i));
   }
-  return -1;
+  for (size_t i = 0; i < methods.size(); ++i) {
+    std::string key = methods[i].class_desc;
+    key.push_back('\0');
+    key += methods[i].name;
+    key.push_back('\0');
+    key += methods[i].proto;
+    method_index_.emplace(std::move(key), static_cast<int>(i));
+  }
+  for (size_t i = 0; i < fields.size(); ++i) {
+    std::string key = fields[i].class_desc;
+    key.push_back('\0');
+    key += fields[i].name;
+    key.push_back('\0');
+    key += fields[i].type;
+    field_index_.emplace(std::move(key), static_cast<int>(i));
+  }
+  index_built_ = true;
+}
+
+int DexRefTables::string_index(const std::string& s) const {
+  ensure_index();
+  auto it = string_index_.find(s);
+  return it == string_index_.end() ? -1 : it->second;
 }
 int DexRefTables::type_index(const std::string& t) const {
-  for (size_t i = 0; i < types.size(); ++i) {
-    if (types[i] == t) return static_cast<int>(i);
-  }
-  return -1;
+  ensure_index();
+  auto it = type_index_.find(t);
+  return it == type_index_.end() ? -1 : it->second;
 }
 int DexRefTables::proto_index(const std::string& return_type,
                               const std::vector<std::string>& params) const {
-  for (size_t i = 0; i < protos.size(); ++i) {
-    if (protos[i].return_type == return_type && protos[i].params == params) {
-      return static_cast<int>(i);
-    }
+  ensure_index();
+  std::string key = return_type;
+  key.push_back('\0');
+  for (const std::string& p : params) {
+    key += p;
+    key.push_back('\0');
   }
-  return -1;
+  auto it = proto_index_.find(key);
+  return it == proto_index_.end() ? -1 : it->second;
 }
 int DexRefTables::proto_index_for_descriptor(const std::string& descriptor) const {
+  ensure_index();
+  auto it = proto_desc_index_.find(descriptor);
+  if (it != proto_desc_index_.end()) return it->second;
   std::vector<std::string> params;
   std::string ret;
-  if (!parse_method_descriptor(descriptor, params, ret)) return -1;
-  return proto_index(ret, params);
+  if (!parse_method_descriptor(descriptor, params, ret)) {
+    proto_desc_index_.emplace(descriptor, -1);
+    return -1;
+  }
+  int idx = proto_index(ret, params);
+  proto_desc_index_.emplace(descriptor, idx);
+  return idx;
 }
 int DexRefTables::method_index(const std::string& class_desc,
                                const std::string& name,
                                const std::string& proto) const {
-  for (size_t i = 0; i < methods.size(); ++i) {
-    if (methods[i].class_desc == class_desc && methods[i].name == name &&
-        methods[i].proto == proto) {
-      return static_cast<int>(i);
-    }
-  }
-  return -1;
+  ensure_index();
+  std::string key = class_desc;
+  key.push_back('\0');
+  key += name;
+  key.push_back('\0');
+  key += proto;
+  auto it = method_index_.find(key);
+  return it == method_index_.end() ? -1 : it->second;
 }
 int DexRefTables::field_index(const std::string& class_desc,
                               const std::string& name,
                               const std::string& type) const {
-  for (size_t i = 0; i < fields.size(); ++i) {
-    if (fields[i].class_desc == class_desc && fields[i].name == name &&
-        fields[i].type == type) {
-      return static_cast<int>(i);
-    }
-  }
-  return -1;
+  ensure_index();
+  std::string key = class_desc;
+  key.push_back('\0');
+  key += name;
+  key.push_back('\0');
+  key += type;
+  auto it = field_index_.find(key);
+  return it == field_index_.end() ? -1 : it->second;
 }
 
 // 回填编译器产物（功能方法、生命周期覆写、$code 方法）的引用索
@@ -537,14 +597,22 @@ DexRefTables build_ref_tables(const CarrierSet& carriers, Diagnostics& diags) {
   auto add_string = [&](const std::string& s) { string_set.insert(s); };
 
   // 收集全部方法/字段引用（含隐含引用）与类型。
+  // 第 3 段 W7：去重走哈希集（旧实现每次线性扫描全部已有引用，
+  // 65k 规模下约 21 亿次比较）。键与 DexRefTables::ensure_index
+  // 的键同一形态（'\0' 连接），排序结果不变。
   std::vector<DexRefTables::MethodRef> all_methods;
   std::vector<DexRefTables::FieldRef> all_fields;
+  std::unordered_set<std::string> method_seen;
+  std::unordered_set<std::string> field_seen;
   auto add_method = [&](const std::string& cls, const std::string& name,
                         const std::string& proto) {
+    std::string dedup_key = cls;
+    dedup_key.push_back('\0');
+    dedup_key += name;
+    dedup_key.push_back('\0');
+    dedup_key += proto;
+    if (!method_seen.insert(dedup_key).second) return;
     DexRefTables::MethodRef r{cls, name, proto};
-    for (const auto& e : all_methods) {
-      if (e.class_desc == cls && e.name == name && e.proto == proto) return;
-    }
     all_methods.push_back(r);
     std::vector<std::string> params;
     std::string ret;
@@ -569,10 +637,13 @@ DexRefTables build_ref_tables(const CarrierSet& carriers, Diagnostics& diags) {
   };
   auto add_field = [&](const std::string& cls, const std::string& name,
                        const std::string& type) {
+    std::string dedup_key = cls;
+    dedup_key.push_back('\0');
+    dedup_key += name;
+    dedup_key.push_back('\0');
+    dedup_key += type;
+    if (!field_seen.insert(dedup_key).second) return;
     DexRefTables::FieldRef r{cls, name, type};
-    for (const auto& e : all_fields) {
-      if (e.class_desc == cls && e.name == name && e.type == type) return;
-    }
     all_fields.push_back(r);
     add_type(cls);
     add_string(name);
