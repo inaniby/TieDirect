@@ -115,6 +115,8 @@ enum {
   TD_JNI_IDX_NEW_OBJECT = 28,
   TD_JNI_IDX_GET_OBJECT_CLASS = 31,
   TD_JNI_IDX_GET_METHOD_ID = 33,
+  TD_JNI_IDX_GET_STATIC_METHOD_ID = 113, /* jni.h: GetFieldID 94,
+      SetLongField 110, GetStaticMethodID 113 (904/8; see file header) */
   TD_JNI_IDX_CALL_OBJECT_METHOD = 34,
   TD_JNI_IDX_CALL_BOOLEAN_METHOD = 37,
   TD_JNI_IDX_CALL_INT_METHOD = 49,
@@ -548,6 +550,20 @@ static void* td_jni_get_method_id(void* env, void* clazz, const char* name,
   return f == NULL ? NULL : f(env, clazz, name, sig);
 }
 
+// D-INT-46: GetStaticMethodID (slot 113) resolves static methods only.
+// The carrier native methods are static (DEX access_flags 0x109:
+// public|static|native), so the D-INT-45 probe with GetMethodID (slot
+// 33, instance methods only) returned NULL + NoSuchMethodError for
+// all three on device -- the 13th/14th logs' "not declared, skipped"
+// -- while the fake's GetMethodID returned ids for any name and hid
+// it. Use this helper for static-method probes only.
+static void* td_jni_get_static_method_id(void* env, void* clazz,
+                                         const char* name, const char* sig) {
+  typedef void* (*Fn)(void*, void*, const char*, const char*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_STATIC_METHOD_ID, Fn);
+  return f == NULL ? NULL : f(env, clazz, name, sig);
+}
+
 static void* td_jni_get_field_id(void* env, void* clazz, const char* name,
                                  const char* sig) {
   typedef void* (*Fn)(void*, void*, const char*, const char*);
@@ -685,6 +701,18 @@ static void* td_jni_call_object_method2(void* env, void* obj, void* method,
   typedef void* (*Fn)(void*, void*, void*, void*, void*);
   Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_OBJECT_METHOD, Fn);
   return f == NULL ? NULL : f(env, obj, method, arg0, arg1);
+}
+
+// Three-argument variant of td_jni_call_object_method2 (D-INT-46:
+// Context.registerReceiver(BroadcastReceiver, IntentFilter, int),
+// the API 34+ overload that takes the exported-ness flags). Same
+// fixed-prototype pattern as the helpers above.
+static void* td_jni_call_object_method3(void* env, void* obj, void* method,
+                                        void* arg0, void* arg1,
+                                        int32_t arg2) {
+  typedef void* (*Fn)(void*, void*, void*, void*, void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_OBJECT_METHOD, Fn);
+  return f == NULL ? NULL : f(env, obj, method, arg0, arg1, arg2);
 }
 
 // One-argument variant of td_jni_call_object_method2 (D-INT-42:
@@ -1046,7 +1074,15 @@ void td_register_carrier_natives(void) {
     return;
   // The Activity's native methods. Each entry pairs the DEX method
   // (name + JNI signature, exactly as emitted) with the C function the
-  // backend forwarder branch would have reached.
+  // backend forwarder branch would have reached. The probe MUST use
+  // GetStaticMethodID: the carrier natives are static (DEX
+  // access_flags 0x109, public|static|native), and GetMethodID
+  // resolves instance methods only -- the D-INT-45 probe with
+  // GetMethodID returned NULL + NoSuchMethodError for all three on
+  // device (13th/14th logs: "not declared, skipped"), which left
+  // RegisterNatives uncalled and the Java callback path dead (14th
+  // log: UnsatisfiedLinkError on nativeOnPermissionResult after the
+  // dialog was answered).
   static const TdJNINativeMethod kActivityNatives[] = {
       {"nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V",
        (void*)td_on_permission_result},
@@ -1056,10 +1092,17 @@ void td_register_carrier_natives(void) {
   for (size_t i = 0;
        i < sizeof(kActivityNatives) / sizeof(kActivityNatives[0]); ++i) {
     const TdJNINativeMethod* m = &kActivityNatives[i];
-    void* mid =
-        td_jni_get_method_id(env, activity_class, m->name, m->signature);
+    void* mid = td_jni_get_static_method_id(env, activity_class, m->name,
+                                            m->signature);
     if (mid == NULL) {
-      td_jni_clear_exception(env);  // probe miss: expected, not a failure
+      // D-INT-46: describe the exception before clearing it, so the
+      // reason is visible on device -- the 13th log only said "not
+      // declared, skipped" while the methods were declared, which hid
+      // the probe bug for a full round. The miss stays expected for a
+      // carrier-less app, so the sticky error flag is reset to keep
+      // that contract (a probe miss is not a JNI error).
+      td_jni_describe_exception(env);
+      td_set_last_jni_error(0);
       td_log(0, "register natives: %s not declared, skipped", m->name);
       continue;
     }
@@ -1083,11 +1126,13 @@ void td_register_carrier_natives(void) {
     static const TdJNINativeMethod kBroadcastNative = {
         "nativeOnBroadcast", "(JLjava/lang/String;)V",
         (void*)td_on_broadcast};
-    void* mid = td_jni_get_method_id(env, recv_class,
-                                     kBroadcastNative.name,
-                                     kBroadcastNative.signature);
+    void* mid = td_jni_get_static_method_id(env, recv_class,
+                                            kBroadcastNative.name,
+                                            kBroadcastNative.signature);
     if (mid == NULL) {
-      td_jni_clear_exception(env);  // probe miss: expected, not a failure
+      // D-INT-46: describe first, same as the activity probes above.
+      td_jni_describe_exception(env);
+      td_set_last_jni_error(0);
       td_log(0, "register natives: %s not declared, skipped",
              kBroadcastNative.name);
     } else if (td_jni_register_natives(env, recv_class, &kBroadcastNative,
@@ -1767,6 +1812,14 @@ static void* td_carrier_receiver_class(void* env, void* activity_class,
   return recv_class;
 }
 
+// android.content.Context receiver flags (API 34+; D-INT-46).
+// RECEIVER_EXPORTED (2): the receiver accepts broadcasts from other
+// apps and the system. RECEIVER_NOT_EXPORTED (4): only the app's own
+// broadcasts. The demo uses EXPORTED: the V7 trigger is
+// `adb shell am broadcast` from outside the app.
+#define TD_RECEIVER_EXPORTED 2
+#define TD_RECEIVER_NOT_EXPORTED 4
+
 int32_t td_register_receiver(void* handle, const TdString* action,
                              int32_t event_no) {
   if (handle == NULL || action == NULL || action->data == NULL) return 0;
@@ -1839,13 +1892,43 @@ int32_t td_register_receiver(void* handle, const TdString* action,
     return 0;
   }
   // Context.registerReceiver(receiver, filter) on the Activity.
+  // D-INT-46: prefer the API 34+ 3-arg overload
+  // registerReceiver(BroadcastReceiver, IntentFilter, int) with
+  // RECEIVER_EXPORTED. The 2-arg overload throws SecurityException
+  // for non-system broadcasts when the app targets API 34+ ("One of
+  // RECEIVER_EXPORTED or RECEIVER_NOT_EXPORTED should be specified
+  // when a receiver isn't being registered exclusively for system
+  // broadcasts") -- the 13th/14th device logs' "broadcast
+  // registerReceiver failed" on Android 16, targetSdk 35, custom
+  // action com.example.permissiondemo.PING. The 3-arg overload exists
+  // only on API 34+, so resolve it lazily; when absent (older
+  // device), fall back to the cached 2-arg method, which is the
+  // correct form there. EXPORTED, not NOT_EXPORTED: the V7 trigger is
+  // `adb shell am broadcast` from outside the app, which a
+  // NOT_EXPORTED receiver never receives. (Exporting a receiver for
+  // the app's own action means any app can send that action; the
+  // handler only logs, which the demo accepts.)
   void* reg_mid = td_jni_cached_method(TD_JNI_CACHE_REGISTER_RECEIVER);
   if (reg_mid == NULL) {
     free(action_bytes);
     return 0;
   }
-  td_jni_call_object_method2(env, activity, reg_mid, global, filter);
-  if (td_jni_check_exception(env)) {
+  void* ctx_class = td_jni_cached_class(TD_JNI_CACHE_REGISTER_RECEIVER);
+  void* reg3_mid = NULL;
+  if (ctx_class != NULL) {
+    reg3_mid = td_jni_get_method_id(
+        env, ctx_class, "registerReceiver",
+        "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;I)"
+        "Landroid/content/Intent;");
+    if (reg3_mid == NULL) td_jni_clear_exception(env);  // API < 34
+  }
+  if (reg3_mid != NULL) {
+    td_jni_call_object_method3(env, activity, reg3_mid, global, filter,
+                               TD_RECEIVER_EXPORTED);
+  } else {
+    td_jni_call_object_method2(env, activity, reg_mid, global, filter);
+  }
+  if (td_jni_check_exception_logged(env, "registerReceiver")) {
     td_log(1, "broadcast registerReceiver failed");
     free(action_bytes);
     return 0;
@@ -1856,7 +1939,12 @@ int32_t td_register_receiver(void* handle, const TdString* action,
     return 0;
   }
   g_td_receiver_obj = global;
-  td_log(0, "broadcast receiver registered %s", action_bytes);
+  // D-INT-46: name the overload actually used, so the next device
+  // log proves the 3-arg path was taken (not the 2-arg form that
+  // throws on API 34+).
+  td_log(0, "broadcast receiver registered %s via %s", action_bytes,
+         reg3_mid != NULL ? "registerReceiver 3-arg (flags=2)"
+                          : "registerReceiver 2-arg");
   free(action_bytes);
   return 1;
 }

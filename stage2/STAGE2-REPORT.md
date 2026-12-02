@@ -1826,13 +1826,87 @@
 - 验证：全量 **2324/2324**（基线 2281 +43：runtime 348 → 391；其余计数不变），构建 0 警告。新演示 APK `stage2/permission-demo.apk`，**53,070 字节**，SHA-256 `2172fd5167f8cc71837d7a299b3432a12a67b62bfe163dd242a58cf3139e3081`（旧包 50,302 字节 `53ae4efd…` 作废；体积 +2,768 字节是 .so 里多了注册函数、接收器辅助与新日志串），两次独立构建逐字节一致。三重验证全过：tiecc verify-apk PASS（DEX 载体类 ok，方法 13/65536，字段 2/65536）；apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签名既有形态，与问候 APK 一致）；aapt2：package、minSdk=26、targetSdk=35、CAMERA、hasCode=true、label=`权限演示`、lib_name=`permissiondemo`，全部正确。出包 .so 已复核：`nm -D` 三个 `Java_*` 短名符号仍在（0x5b80/0x5b90/0x5ba0，静态注册保留无害）；新日志串在 .so 里（`registered native %s %s`、`register natives failed: %s` 等）；反汇编 `td_register_carrier_natives`（0x69a8）见两处 `ldr …, [#0x6b8]`（215×8=1720，RegisterNatives 槽位）各后跟 `blr`，且取表前均先解引用 env（D-INT-44 修法在场）；新 DEX 再验：native 方法恰好 3 个，签名与注册表逐字一致。另：`apksigner`/`aapt2` 须在 `LC_ALL=C.UTF-8` 下调用——POSIX locale 会把中文文件名 `权限演示.apk` 绞成 `????`（`FileNotFoundException`）。e2e 问候 APK 亦重建通过（49,833 字节，SHA-256 `55dd4df9b0ccf32ced05417cfab581e5492773db68ed4e5aee094f2a6b079191`）。
 - 真机待用户重验 V4–V7（W12，见下节）；**V3 已在第十二次重验通过**（2026-12-02 17:32–17:33，弹窗出现）；主机全绿不代替真机。
 
+## D-INT-46（真机第十三、十四次重验：RegisterNatives 全被跳过、广播接收器仍失败，已修）
+
+- 编号：D-INT-46（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 17:56 贴第十三次重验 logcat
+  `02_12-17-56-12_359_3_18p9.log`，PID 18013，全新安装目录；17:59
+  贴第十四次重验 logcat `02_12-17-59-54_787_4_1vm0.log`，PID
+  12176，同一 D-INT-45 包、用户按 revoke 命令撤销授权后重测）：
+  - 第十三次：启动瞬间（1796205352.853，全部 TieDirect 行同一
+    毫秒）：`jni vm captured`、缓存 8 行全 ok，随后
+    `register natives: nativeOnPermissionResult/nativeOnActivityResult/nativeOnBroadcast not declared, skipped` ×3、
+    `activity handle set`、`register receiver action=com.example.permissiondemo.PING`、
+    `W TieDirect: broadcast registerReceiver failed`、
+    `request permission android.permission.CAMERA code=1`、
+    `permission result android.permission.CAMERA granted=真 permanent=假`、
+    `event 2 dispatched to 示例.权限演示.权限演示`、
+    `权限结果 android.permission.CAMERA 真 假`。之后 Activity 正常
+    resume，前台约 11 秒后 pause/stop，全 log 无 FATAL、无
+    UnsatisfiedLinkError、无崩溃。用户说“这次又没弹窗了”。
+  - 第十四次：启动行与第十三次一字不差（3× skipped、
+    `broadcast registerReceiver failed`），但这次
+    `request permission ... code=1` 之后是
+    `permission request ... code=1`（请求真发给系统了）；约 1.4
+    秒后（1796205576.533）再次闪退，报错与第十二次一字不差：
+    `UnsatisfiedLinkError: No implementation found for ... TieDirectActivity.nativeOnPermissionResult(long, int, String[], int[])`，
+    调用链 `nativeOnPermissionResult` ←
+    `onRequestPermissionsResult` ←
+    `dispatchRequestPermissionsResult` ← `deliverResults`。
+- 结论（第十三次 + 第十四次共同证实）：
+  - 没弹窗是**预期行为**，不是回归：第十二次用户点了“允许”，授权已记进系统、重装后仍在；第十三次请求时权限已授予，系统直接回结果、不弹系统弹窗。V3 要复测须先撤销授权（`adb shell pm revoke com.example.permissiondemo android.permission.CAMERA` 或设置里关掉）。
+  - 第十三次的“V4 过”是**假过**：`权限结果 ... 真 假` 走的是 native 侧“已授予”快径（同毫秒内请求即回结果，从未调 `requestPermissions`、从未经过 Java 回调）。第十四次撤销授权后走真弹窗路径，点选后立刻复现第十二次的闪退——Java 回调路径一直是断的。
+  - 真 bug 两处（见下）。
+- 根因 1（一句话）：探查用的 `GetMethodID`（槽位 33）只解析实例方法，而 DEX 里的三个 carrier native 方法全是**静态**方法（access_flags 0x109 = public|static|native），ART 的 `GetMethodID` 对静态方法一律返回 NULL + `NoSuchMethodError`——三个探针全 miss，`RegisterNatives` 一次都没发生，D-INT-45 的修复在真机上等于没装。
+- 根因 1 的证据（主机上逐项核实）：
+  - 出包 DEX 实测（`stage2/permission-demo.apk` 的 `classes.dex`，按头部字段解析 map + class_data 差量编码）：三个 native 方法全在 direct methods 里，access_flags 均为 `0x109`；模板源头 `src/backend-dex/carrier_templates.cpp` 的 `make_native` 写死 `kAccPublic | kAccStatic | kAccNative`（0x109）。C 实现的第二参数也是 `clazz`（jclass）不是 jobject，与静态一致。
+  - 槽位核实（NDK `jni.h`）：JNINativeInterface 顺序里 GetMethodID 33（264/8，见 `td_runtime.c` 文件头注释）、GetStaticMethodID 113（904/8）。
+  - fake 共错：D-INT-45 的 fake 里 `fake_get_method_id` 对任何名字都返回 id（不分静态/实例），所以主机测试全绿、真机全跳——与 D-INT-30 的 opcode 表、D-INT-43 的 fake 同款教训（测试与代码共用错误的模型）。
+- 根因 2（一句话）：`td_register_receiver` 调的是 2 参数 `Context.registerReceiver(BroadcastReceiver, IntentFilter)`；Android 14+（本机 API 36、targetSdk 35）上，非系统广播用该重载注册会抛 `SecurityException`（须指定 `RECEIVER_EXPORTED` 或 `RECEIVER_NOT_EXPORTED`），所以接收器从未注册上，V7 永远触发不了。
+- 根因 2 的证据（主机上逐项核实）：
+  - 设计稿 §3.5 与 STAGE2-DESIGN.md:452/475 写的就是 2-arg 形态（设计时未考虑 API 34 的行为变更）；`android.jar`（API 35）`javap` 确认 3-arg 重载 `registerReceiver(BroadcastReceiver, IntentFilter, int)` 存在，`RECEIVER_EXPORTED = 2`、`RECEIVER_NOT_EXPORTED = 4`（`javap -constants`）。
+  - 失败点定位：第十三/十四次 log 里接收器类解析、`<init>`、mNativeHandle 写字段、全局引用、IntentFilter 诸步均无错误行（各有自己的 `td_jni_failed` 日志），唯一失败行是 `registerReceiver` 调用后的 `broadcast registerReceiver failed`——调用本身抛了异常，且旧代码只 `td_jni_check_exception` 不打原文，所以异常种类在 log 里看不见。
+  - 用 EXPORTED 不用 NOT_EXPORTED：V7 的触发是 `adb shell am broadcast`（shell UID 2000，从应用外发来），NOT_EXPORTED 的接收器收不到应用外广播；EXPORTED 才能收到。代价是任何应用都能发 PING 动作触发本接收器——处理块只打日志，演示接受，见下节设计偏差。
+- 与设计稿的偏差：STAGE2-DESIGN.md §3.5 / S2-N20 / :452 的 `registerReceiver(receiver, filter)` 2-arg 形态已被真机证据推翻（API 34+ 上对非系统广播抛 SecurityException）；改为优先 3-arg + `RECEIVER_EXPORTED`、API 34 以下回退 2-arg。设计稿待修订（见待办）。另：D-INT-45 报告里“DEX 里 native 方法 access 均为 0x109”当时已写明，但注册探查仍用了实例方法的 `GetMethodID`——0x109 的含义（static）在 D-INT-45 就该被读出来。
+- 修复（`src/runtime/td_runtime.c`）：
+  - 枚举加 `TD_JNI_IDX_GET_STATIC_METHOD_ID = 113`；新增 `td_jni_get_static_method_id()`（与 `td_jni_get_method_id` 同形，槽位 113）。
+  - `td_register_carrier_natives` 的三个探查全改 `GetStaticMethodID`（两 Activity 方法 + 广播方法）；探查 miss 时先 `td_jni_describe_exception` 打异常原文再清（第十三次 log 只写“not declared, skipped”而方法明明已声明——吞掉原文让 bug 藏了一整轮），随后 `td_set_last_jni_error(0)` 复位粘性标志——miss 对问候类应用仍是预期状态，不算 JNI 错误；日志仍为 info 级 skip。`RegisterNatives` 失败路径本就 describe，不变。
+  - 新增 `td_jni_call_object_method3()`（槽位 34 的三参数形态，与既有 `call_object_method`/`call_object_method1/2` 同款固定原型模式）。
+  - `td_register_receiver`：IntentFilter 建好后，先在缓存的 Context 类上 `GetMethodID` 惰性解析 3-arg 重载 `(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;I)Landroid/content/Intent;`；解析到就调 3-arg + `TD_RECEIVER_EXPORTED`（2）；解析不到（API 34 以下，该重载不存在）则清异常、回退缓存的 2-arg 方法。失败处改 `td_jni_check_exception_logged(env, "registerReceiver")`（打异常原文 + warn 行），不再只打 `broadcast registerReceiver failed`。成功日志带上实际走的重载（`broadcast receiver registered %s via registerReceiver 3-arg (flags=2)` / `2-arg`），下次真机日志可直接确认走的是哪条路。
+  - 新增常量 `TD_RECEIVER_EXPORTED = 2` / `TD_RECEIVER_NOT_EXPORTED = 4`（`android.content.Context`，API 34+）。
+  - 问候类应用行为不变：注册路径 `quiet_missing=1` 仍静默跳过接收器（不打 warn、不置粘性标志）；`td_register_receiver` 只在应用显式注册时才被调，问候应用不调它。
+- 回归测试（`tests/runtime/test_runtime.c`，runtime 391 → 438）：
+  - fake 按真实 ART 建模（D-INT-30/43/44 的教训：与代码共错的 fake 比没有 fake 更糟）：
+    - 新增 `kFakeStaticMethods` 表（(类，名，签名) 三元组，三个 carrier native 全是静态）；`fake_get_method_id` 对静态方法返回 NULL + 挂异常（GetMethodID 只解析实例方法）；新增 `fake_get_static_method_id`（槽位 113），只对 (类，名，签名) 全对的静态方法返回 id，其余（实例方法、错类探查）一律 NULL + 挂异常；两 fake 共用 null 名单（问候形态）；静态探查单独计数/记录（`g_get_static_method_*`，每测在 `setup_fake_jni` 里清零——数组只 16 项，跨测累积会把本测探针推出记录范围）。
+    - `fake_call_object_method` 扩为三参数形态（CallObjectMethod 本就是变参槽；只在 3-arg 分支读第三个参数，1/2-arg 调用永远不走到该分支）；新增 `registerReceiver` 重载模型：记录 2-arg/3-arg 两个 mid（`fake_get_method_id` 内捕获）；控制 `g_register_receiver_3arg_missing`（API 34 以下：3-arg 解析失败）与 `g_register_receiver_2arg_throws`（API 34+：2-arg 调用抛 SecurityException）；3-arg 分支 flags 缺 EXPORTED/NOT_EXPORTED 位时也抛（与 ART 规则一致）；默认即真机模型（API 34+：3-arg 在、2-arg 抛）。
+    - getData/toString 分支改按当前缓存 mid 匹配（`__td_jni_method_5/6`），不再写死首次填充的 0x3005/0x3006——缓存重填会重 mint id，旧写法让 activity-result 的 data 路径只在首次填充前有效。
+  - `test_register_carrier_natives` 新增 (4b) 与 (9)，既有 (2) 补记静态探查起点：
+    - (4b) Java 回调路径端到端：三个 native 不只注册，还要经 `fake_art_resolve` 解析出的指针分发到 C 实现——broadcast（事件 9，动作 `android.intent.action.BOOT_COMPLETED`）与 activity-result（事件 6，请求码 3、结果 -1、data `content://x/y`）与既有的 permission-result 分发并列；第十四次重验证明“只断言注册成功”不够——注册成功不等于回调通。
+    - (9) 探针模型断言：(9a) `GetMethodID` 对静态 native 返回 NULL + 挂异常（旧探查的精确失败）；(9b) `GetStaticMethodID` 对错类（Activity 类上探 `nativeOnBroadcast`）返回 NULL；(9c) 对正确的类返回 id；(9d) (2) 的三次探查确经 `GetStaticMethodID`、类/名/签名全对。
+    - (4)(4b) 的分发调用加 NULL 守卫：指针为 NULL 时只记 CHECK 失败、不直接调用——否则负向对照会在 NULL 函数指针上段错误，掩盖真正的失败行。
+  - 新增 `test_register_receiver_api34`：(a) API 34+：3-arg 被调、flags==2、2-arg 一次没调、注册成功且表项已提交；(b) API 34 以下（3-arg 缺失 + 2-arg 不抛）：回退 2-arg 成功；(c) API 34+ 上只走 2-arg（第十三/十四次失败的主机复现）：返回 0、describe 次数增加、表项未提交。main() 加 3 条日志断言（3-arg 成功行、`broadcast registerReceiver failed`、`jni exception in registerReceiver:`）。
+  - 连带更新两处既有断言（行为有意改变，计数仍钉死）：`test_input_init_vm` 与 `test_jni_env_deref` 的 GetMethodID +14 改为 +11（8 缓存 + 3 接收器类解析：getName/getClassLoader/loadClass），另断言 GetStaticMethodID +3（三次静态探查）。
+  - 负向对照已做（两次，均已恢复原代码、复跑全绿）：
+    - 探查改回 `GetMethodID`：runtime 测试多处变红（计数 +11/+3、`g_register_natives_count`、三方法解析、(4)(4b) 三路分发指针全 NULL）——证明 fake 能抓住旧错法；另 `test_device_loader_receiver_and_request` 的“全程无 describe”断言也红（旧探查 miss 时 describe 3 次）。
+    - 接收器强制走 2-arg：API-34 测试 (a) 变红（`g_reg_recv_3arg_used`、`g_reg_recv_flags`、注册返回），既有的两处接收器测试（`test_permission_builtins`、`test_device_loader_receiver_and_request`）也红（默认 fake 即 API 34+，2-arg 抛异常）——证明测试覆盖了 2-arg 死路。
+- 验证：全量 **2371/2371**（基线 2324 +47：runtime 391 → 438；其余计数不变：native 567、binding 83、cli 73、dex 826、hir 10、ir 35、lexer 7、manifest 109、packaging 179、parser 8、permission 5、sema 30、e2e 1），构建 0 警告。新演示 APK `stage2/permission-demo.apk`，**53,374 字节**，SHA-256 `a126c5eefaa350f8fe4ebbd2f85eaab3a49519e43762295625fad7bbb8dbcf50`（旧包 53,070 字节 `2172fd51…` 作废；体积 +304 字节是 .so 里多了静态探查、3-arg 注册路径与新日志串），两次独立构建逐字节一致。三重验证全过：tiecc verify-apk PASS（10 项）；apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）；aapt2：package、minSdk=26、targetSdk=35、CAMERA、hasCode=true、主 Activity、exported=true、configChanges=4000、launchMode=1、screenOrientation=-1、lib_name=`permissiondemo`、label=`权限演示`，全部正确；DEX native 方法恰好 3 个。出包 .so 已复核：新日志串在 .so 里（`registered native %s %s`、`registerReceiver 3-arg (flags=2)`、`jni exception in %s:`）；`nm -D` 三个 `Java_*` 短名符号仍在。e2e 问候 APK 亦重建通过（50,137 字节，SHA-256 `0e8fe0461bf5542774afdb4306b073cd7af858f63fce6f80bc1c4a3c8af4f653`）。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
   `com.example.permissiondemo`）后按 §8.3 逐项核：
   - **V3 已过**（用户 2026-12-02 17:32–17:33 第十二次重验：CAMERA 弹窗
-    出现）；**V1、V2 已过**（第八次重验）；V4–V7 待用新包（53,070 字节
-    `2172fd51…`，D-INT-45 修复版）重验。
+    出现）；**V1、V2 已过**（第八次重验）；V4–V7 待用新包（53,374 字节
+    `a126c5ef…`，D-INT-46 修复版）重验。
+  - **重验前必须先撤销授权**，否则 V3 测不到（系统已授予直接回
+    结果、不弹系统弹窗——第十三次的教训）：
+    `adb shell pm revoke com.example.permissiondemo android.permission.CAMERA`
+    （或设置里关掉 CAMERA 权限），再冷启应用。
+  - **第十三次的 V4“过”是假过**：那次 `权限结果 ... 真 假` 走的是
+    已授予快径（未调 `requestPermissions`、未经过 Java 回调）；第十
+    四次撤销授权后走真弹窗路径，点选后立刻复现第十二次的闪退。
+    V4 只有在“撤销授权→弹窗→点允许→`权限结果 ... 真 假`、无崩
+    溃”这条完整链路走通后才算过。
   - V1 安装：`adb install` 返回 `Success`，包名一致。
   - V2 启动：点图标 3 秒内出现主 Activity，无 ANR。
   - V3 权限弹窗：启动后出现 CAMERA 权限系统弹窗（截图确认）。
@@ -1922,5 +1996,20 @@
   `android_dlopen_ext` 加载，ART 按名解析搜不到已存在的 `Java_*`
   符号，`JNI_OnLoad` 又从不跑，须在 `td_input_init` 里显式
   `RegisterNatives`。真机 V4–V7 待用户用新包重验（W12）。
+- D-INT-46 已修（见上节；新演示 APK 53,374 字节 `a126c5ef…`，旧包
+  `2172fd51…` 作废；全量复验 2371/2371）。用户 2026-12-02 17:56 报
+  第十三次重验：没弹窗、但 `权限结果 ... 真 假` 出现无崩溃（V4
+  假过——已授予快径）；17:59 报第十四次重验（撤销授权后同一包
+  重测）：弹窗出现、点选后约 1.4 秒又闪退，与第十二次一字不差
+  的 `UnsatisfiedLinkError`；根因见 D-INT-46：(1) 注册探查用
+  `GetMethodID` 探静态 native 方法，三个全 miss、`RegisterNatives`
+  一次没发生；(2) 2-arg `registerReceiver` 在 API 34+ 上对非系统
+  广播抛 `SecurityException`，接收器从未注册上。真机 V3–V7 待用户
+  先撤销授权再用新包重验（W12）。
 - 设计稿 §2.3/S2-N4（维持静态注册）与 DECISIONS.md P2-4 已被
   D-INT-45 的真机证据推翻，待修订为 RegisterNatives。
+- 设计稿 §3.5/S2-N20（`registerReceiver` 2-arg 形态）已被 D-INT-46
+  的真机证据推翻，待修订为“优先 3-arg + `RECEIVER_EXPORTED`，API
+  34 以下回退 2-arg”；另 D-INT-45 报告已写明 native 方法 access
+  为 0x109（static），探查却仍用 `GetMethodID`——以后读 DEX
+  access_flags 时须把 static/instance 分清再写探查。

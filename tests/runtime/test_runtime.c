@@ -75,10 +75,13 @@ void* __td_jni_method_7 = NULL;
 // ExceptionClear 17, NewGlobalRef 21, DeleteLocalRef 23, NewObject 28, GetObjectClass 31,
 // GetMethodID 33, CallObjectMethod 34 (the varargs form — the runtime
 // calls it with no varargs for the no-arg getData/toString methods,
-// and with two varargs for registerReceiver), CallBoolean 37 (varargs
+// with two varargs for registerReceiver, and with three varargs for
+// the API 34+ registerReceiver overload, D-INT-46), CallBoolean 37 (varargs
 // form, one String vararg), CallIntMethod 49 (varargs form, one String
 // vararg), CallVoidMethod 61 (varargs form, String[] + int), GetFieldID
-// 94, SetLongField 110, NewStringUTF 167, GetStringUTFLength 168,
+// 94, SetLongField 110, GetStaticMethodID 113 (D-INT-46: resolves
+// static methods only; GetMethodID 33 resolves instance methods
+// only), NewStringUTF 167, GetStringUTFLength 168,
 // GetStringUTFChars 169, ReleaseStringUTFChars 170, GetArrayLength
 // 171, NewObjectArray 172, GetObjectArrayElement 173,
 // SetObjectArrayElement 174, GetIntArrayElements 187,
@@ -180,8 +183,48 @@ static int32_t g_register_natives_ret;  // 0 = success (JNI_OK)
 // D-INT-45: declaration-probe control. GetMethodID returns NULL with a
 // pending exception for these names, modelling a class that does not
 // declare the method (a plain NativeActivity app has no DEX carrier).
+// D-INT-46: the same list gates fake_get_static_method_id -- a
+// carrier-less app declares none of the three static natives either.
 static const char* g_get_method_id_null_names[8];
 static int g_get_method_id_null_count;
+// D-INT-46: ART's static/instance split, modelled. The carrier native
+// methods are static (DEX access_flags 0x109); GetMethodID resolves
+// instance methods only and GetStaticMethodID static methods only.
+// The D-INT-45 fake returned ids from GetMethodID for any name, which
+// hid the probe bug for a full round (13th/14th device logs: all
+// three "not declared, skipped" although the DEX declares them).
+typedef struct {
+  void* clazz;
+  const char* name;
+  const char* sig;
+} FakeStaticMethod;
+static const FakeStaticMethod kFakeStaticMethods[] = {
+    {FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
+     "(JI[Ljava/lang/String;[I)V"},
+    {FAKE_ACTIVITY_CLASS, "nativeOnActivityResult",
+     "(JIILandroid/content/Intent;)V"},
+    {FAKE_RECEIVER_CLASS, "nativeOnBroadcast", "(JLjava/lang/String;)V"},
+};
+static const char* g_get_static_method_names[16];
+static const char* g_get_static_method_sigs[16];
+static void* g_get_static_method_clazzes[16];
+static void* g_get_static_method_rets[16];
+static int g_get_static_method_count;
+// D-INT-46: registerReceiver overload model (API 34+). The 3-arg
+// overload (BroadcastReceiver, IntentFilter, int) exists only on API
+// 34+; when g_register_receiver_3arg_missing is set, GetMethodID
+// returns NULL for it, modelling an older device. The 2-arg overload
+// throws SecurityException for a non-system broadcast on API 34+;
+// when g_register_receiver_2arg_throws is set, the fake models that
+// (the 13th/14th device logs' "broadcast registerReceiver failed").
+static int g_register_receiver_3arg_missing;
+static int g_register_receiver_2arg_throws;
+static void* g_reg_recv_2arg_mid;  // method id of the 2-arg overload
+static void* g_reg_recv_3arg_mid;  // method id of the 3-arg overload
+static int g_reg_recv_2arg_used;
+static int g_reg_recv_3arg_used;
+static int32_t g_reg_recv_flags;  // flags arg of the 3-arg call
+static int32_t g_call_object_arg2;  // third vararg of CallObjectMethod
 static int g_delete_local_ref_count;
 static int g_call_object_count;
 static void* g_call_object_arg0;
@@ -311,6 +354,31 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
       break;
     }
   }
+  // D-INT-46: the 3-arg registerReceiver overload exists only on API
+  // 34+; when missing, the lookup fails, modelling an older device.
+  if (!blocked && g_register_receiver_3arg_missing &&
+      strcmp(name, "registerReceiver") == 0 &&
+      strcmp(sig,
+             "(Landroid/content/BroadcastReceiver;Landroid/content/"
+             "IntentFilter;I)Landroid/content/Intent;") == 0) {
+    blocked = 1;
+  }
+  // D-INT-46: GetMethodID resolves instance methods only. A static
+  // method (the three carrier natives) returns NULL with a pending
+  // exception, exactly like NoSuchMethodError on device -- the old
+  // probe's failure, which this fake used to hide by returning an id
+  // for any name.
+  if (!blocked) {
+    for (size_t i = 0;
+         i < sizeof(kFakeStaticMethods) / sizeof(kFakeStaticMethods[0]);
+         ++i) {
+      if (strcmp(name, kFakeStaticMethods[i].name) == 0 &&
+          strcmp(sig, kFakeStaticMethods[i].sig) == 0) {
+        blocked = 1;
+        break;
+      }
+    }
+  }
   void* r;
   if (blocked) {
     r = NULL;
@@ -327,8 +395,61 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
     if (strcmp(name, "getName") == 0) g_getname_mid = r;
     if (strcmp(name, "getClassLoader") == 0) g_getclassloader_mid = r;
     if (strcmp(name, "loadClass") == 0) g_loadclass_mid = r;
+    // D-INT-46: remember the registerReceiver overloads so the call
+    // fake can tell the 2-arg and 3-arg calls apart.
+    if (strcmp(name, "registerReceiver") == 0) {
+      if (strcmp(sig,
+                 "(Landroid/content/BroadcastReceiver;Landroid/content/"
+                 "IntentFilter;)Landroid/content/Intent;") == 0)
+        g_reg_recv_2arg_mid = r;
+      else if (strcmp(sig,
+                      "(Landroid/content/BroadcastReceiver;Landroid/content/"
+                      "IntentFilter;I)Landroid/content/Intent;") == 0)
+        g_reg_recv_3arg_mid = r;
+    }
   }
   ++g_get_method_count;
+  return r;
+}
+
+// D-INT-46: GetStaticMethodID (slot 113) resolves static methods
+// only. Returns a method id only for a (class, name, signature) the
+// fake declares static (the three carrier natives); anything else --
+// an instance method, or a static method probed on the wrong class --
+// returns NULL with a pending exception, exactly like ART. Blocked
+// names (the null list) model a carrier-less app, as in
+// fake_get_method_id.
+static void* fake_get_static_method_id(void* env, void* clazz,
+                                       const char* name, const char* sig) {
+  (void)env;
+  int blocked = 0;
+  for (int i = 0; i < g_get_method_id_null_count; ++i) {
+    if (strcmp(name, g_get_method_id_null_names[i]) == 0) {
+      blocked = 1;
+      break;
+    }
+  }
+  void* r = NULL;
+  if (!blocked) {
+    for (size_t i = 0;
+         i < sizeof(kFakeStaticMethods) / sizeof(kFakeStaticMethods[0]);
+         ++i) {
+      if (clazz == kFakeStaticMethods[i].clazz &&
+          strcmp(name, kFakeStaticMethods[i].name) == 0 &&
+          strcmp(sig, kFakeStaticMethods[i].sig) == 0) {
+        r = (void*)(uintptr_t)(0x5000 + g_get_static_method_count);
+        break;
+      }
+    }
+  }
+  if (r == NULL) g_exception_pending = 1;
+  if (g_get_static_method_count < 16) {
+    g_get_static_method_clazzes[g_get_static_method_count] = clazz;
+    g_get_static_method_names[g_get_static_method_count] = name;
+    g_get_static_method_sigs[g_get_static_method_count] = sig;
+    g_get_static_method_rets[g_get_static_method_count] = r;
+  }
+  ++g_get_static_method_count;
   return r;
 }
 
@@ -469,12 +590,14 @@ static void fake_release_int_array_elements(void* env, void* array,
 }
 
 static void* fake_call_object_method(void* env, void* obj, void* method,
-                                     void* arg0, void* arg1) {
+                                     void* arg0, void* arg1,
+                                     int32_t arg2) {
   (void)env;
   (void)obj;
   ++g_call_object_count;
   g_call_object_arg0 = arg0;
   g_call_object_arg1 = arg1;
+  g_call_object_arg2 = arg2;
   // D-INT-42: the activity's ClassLoader path. These branches come
   // first: the mids are recorded pointers, so they win over the
   // hardcoded cache-slot ids below even if the numbers collide.
@@ -495,8 +618,38 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
     g_loadclass_name[n] = '\0';
     return FAKE_RECEIVER_CLASS;
   }
-  if (method == (void*)(uintptr_t)0x3005) return FAKE_URI;  // getData
-  if (method == (void*)(uintptr_t)0x3006) return FAKE_URI_STR;  // toString
+  // D-INT-46: registerReceiver overloads. The 3-arg call (API 34+)
+  // succeeds only with an exported-ness flag (RECEIVER_EXPORTED 2 or
+  // RECEIVER_NOT_EXPORTED 4); flags == 0 throws SecurityException on
+  // device, exactly like the 2-arg call. The 2-arg call throws
+  // SecurityException for a non-system broadcast on API 34+
+  // (g_register_receiver_2arg_throws) and succeeds on older devices.
+  // arg2 is read only on the 3-arg branch: the 1-arg and 2-arg
+  // callers never invoke this mid, so the extra register is garbage
+  // there and never read -- same as the real varargs JNI slot.
+  if (method != NULL && method == g_reg_recv_3arg_mid) {
+    g_reg_recv_3arg_used = 1;
+    g_reg_recv_flags = arg2;
+    if ((arg2 & (2 | 4)) == 0) {
+      g_exception_pending = 1;
+    }
+    return NULL;  // no sticky broadcast
+  }
+  if (method != NULL && method == g_reg_recv_2arg_mid) {
+    g_reg_recv_2arg_used = 1;
+    if (g_register_receiver_2arg_throws) {
+      g_exception_pending = 1;
+    }
+    return NULL;  // no sticky broadcast
+  }
+  // D-INT-46: match the CURRENT cached method ids, not the first
+  // fill's constants (0x3005/0x3006): a cache refill mints fresh ids,
+  // and the old constants made the activity-result data path work
+  // only before the first refill.
+  if (__td_jni_method_5 != NULL && method == __td_jni_method_5)
+    return FAKE_URI;  // Intent.getData
+  if (__td_jni_method_6 != NULL && method == __td_jni_method_6)
+    return FAKE_URI_STR;  // Uri.toString
   if (method != NULL && method == g_getname_mid)
     return FAKE_CLASS_NAME_JSTR;  // Class.getName
   return NULL;
@@ -654,6 +807,7 @@ static void setup_fake_jni(void) {
   g_env_table[61] = fake_call_void_method;
   g_env_table[94] = fake_get_field_id;
   g_env_table[110] = fake_set_long_field;
+  g_env_table[113] = fake_get_static_method_id;  // D-INT-46
   g_env_table[167] = fake_new_string_utf;
   g_env_table[168] = fake_get_string_utf_length;
   g_env_table[169] = fake_get_string_utf_chars;
@@ -677,6 +831,28 @@ static void setup_fake_jni(void) {
   g_attach_args = NULL;
   g_attach_args_version = 0;
   g_attach_args_name = NULL;
+  // D-INT-46: the static-probe recording is per test (reset here, not
+  // cumulative like the GetMethodID recording): the arrays hold 16
+  // entries and the tests scope their assertions with in-test
+  // before/after deltas, so entries from earlier tests must not push
+  // this test's probes past the array.
+  g_get_static_method_count = 0;
+  memset(g_get_static_method_names, 0,
+         sizeof(g_get_static_method_names));
+  memset(g_get_static_method_sigs, 0, sizeof(g_get_static_method_sigs));
+  memset(g_get_static_method_clazzes, 0,
+         sizeof(g_get_static_method_clazzes));
+  memset(g_get_static_method_rets, 0, sizeof(g_get_static_method_rets));
+  // D-INT-46: registerReceiver overload model -- default is the API
+  // 34+ device (3-arg overload present, 2-arg call throws).
+  g_register_receiver_3arg_missing = 0;
+  g_register_receiver_2arg_throws = 1;
+  g_reg_recv_2arg_mid = NULL;
+  g_reg_recv_3arg_mid = NULL;
+  g_reg_recv_2arg_used = 0;
+  g_reg_recv_3arg_used = 0;
+  g_reg_recv_flags = 0;
+  g_call_object_arg2 = 0;
 }
 
 // FindClass return value recorded for `name` (NULL when never looked
@@ -1444,14 +1620,17 @@ static void test_input_init_vm(void) {
   // request goes out with the permission and the request code.
   int find_before = g_find_class_count;
   int method_before = g_get_method_count;
+  int static_before = g_get_static_method_count;
   g_fake_activity.vm = &g_vm_obj;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
   CHECK(g_find_class_count == find_before + 8);
-  // D-INT-45: 8 cache fills + 6 registration probes (2 activity
-  // natives + getName/getClassLoader/loadClass for the receiver class
-  // + 1 broadcast native). Registration itself does no FindClass.
-  CHECK(g_get_method_count == method_before + 14);
+  // D-INT-45: 8 cache fills + 3 receiver-class resolutions
+  // (getName/getClassLoader/loadClass). D-INT-46: the 3 native-method
+  // probes moved from GetMethodID to GetStaticMethodID (the carrier
+  // natives are static), so they no longer count here.
+  CHECK(g_get_method_count == method_before + 11);
+  CHECK(g_get_static_method_count == static_before + 3);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -1570,9 +1749,10 @@ static void test_device_loader_receiver_and_request(void) {
 // reads NULL sentinels, FindClass returns NULL, and the request
 // never goes out (the cache-init path would panic instead). Runs
 // after test_forwarders: it refills the cache, and the fake mints
-// fresh method ids (0x3000 + counter) on every fill, while
-// test_forwarders matches the first fill's ids (0x3005/0x3006) — a
-// refill before it would break the activity-result sub-test.
+// fresh method ids (0x3000 + counter) on every fill; the getData /
+// toString branches match the current cached ids (D-INT-46), so a
+// refill before test_forwarders no longer breaks the activity-result
+// sub-test.
 static void test_jni_env_deref(void) {
   setup_fake_jni();
   td_test_reset_jni();
@@ -1591,12 +1771,16 @@ static void test_jni_env_deref(void) {
   // requestPermissions with the permission and the request code.
   int find_before = g_find_class_count;
   int method_before = g_get_method_count;
+  int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
   CHECK(g_find_class_count == find_before + 8);
-  // D-INT-45: 8 cache fills + 6 registration probes (see
-  // test_input_init_vm for the breakdown).
-  CHECK(g_get_method_count == method_before + 14);
+  // D-INT-45: 8 cache fills + 3 receiver-class resolutions
+  // (getName/getClassLoader/loadClass). D-INT-46: the 3 native-method
+  // probes moved from GetMethodID to GetStaticMethodID (the carrier
+  // natives are static), so they no longer count here.
+  CHECK(g_get_method_count == method_before + 11);
+  CHECK(g_get_static_method_count == static_before + 3);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -1777,6 +1961,7 @@ static void test_register_carrier_natives(void) {
   // registration path uses GetObjectClass only).
   int reg_before = g_register_natives_count;
   int find_before = g_find_class_count;
+  int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
   CHECK(g_register_natives_count == reg_before + 3);
@@ -1829,10 +2014,57 @@ static void test_register_carrier_natives(void) {
   CHECK(td_request_register(TD_REQUEST_PERMISSION, 7, h1, 5) == 1);
   g_grant_elems[0] = 0;  // PERMISSION_GRANTED
   g_h_calls = 0;
-  perm_fn(env, FAKE_ACTIVITY_CLASS, 0, 7, FAKE_CLASS_OBJ, FAKE_CLASS_OBJ);
-  CHECK(g_h_calls == 1);
-  CHECK(g_h_args[1] == 1);
-  CHECK(g_h_args[2] == 0);
+  if (perm_fn != NULL) {
+    perm_fn(env, FAKE_ACTIVITY_CLASS, 0, 7, FAKE_CLASS_OBJ, FAKE_CLASS_OBJ);
+    CHECK(g_h_calls == 1);
+    CHECK(g_h_args[1] == 1);
+    CHECK(g_h_args[2] == 0);
+  }
+
+  // (4b) D-INT-46: the Java callback path end to end -- dispatch the
+  // other two natives through the resolved pointers too, not just
+  // nativeOnPermissionResult. The 14th retest proved registration
+  // alone is not enough: the callback path must actually reach the C
+  // implementation (the 13th retest's "V4 pass" was only the
+  // already-granted fast path, which never touches the Java callback).
+  // Broadcast: fire (handle, event 9) with the action text.
+  CHECK(td_receiver_register(h1, 9,
+                             "android.intent.action.BOOT_COMPLETED") == 1);
+  td_event_register(h1, &cls, 9, (void*)handler_record);
+  typedef void (*BroadcastFn)(void*, void*, int64_t, void*);
+  BroadcastFn bc_fn = (BroadcastFn)fake_art_resolve(
+      FAKE_RECEIVER_CLASS, "nativeOnBroadcast", "(JLjava/lang/String;)V");
+  CHECK(bc_fn != NULL);
+  g_h_calls = 0;
+  if (bc_fn != NULL) {
+    bc_fn(env, FAKE_RECEIVER_CLASS, 0, FAKE_ACTION_JSTR);
+    CHECK(g_h_calls == 1);
+    TdString* bc_text = (TdString*)(uintptr_t)g_h_args[0];
+    CHECK(bc_text != NULL && bc_text->data != NULL &&
+          strcmp(bc_text->data,
+                 "android.intent.action.BOOT_COMPLETED") == 0);
+  }
+  // Activity result: fire (handle, event 6) with
+  // (request_code, result_code, data text from getData/toString).
+  td_event_register(h1, &cls, 6, (void*)handler_record);
+  CHECK(td_request_register(TD_REQUEST_ACTIVITY_RESULT, 3, h1, 6) == 1);
+  typedef void (*ActivityResultFn)(void*, void*, int64_t, int32_t, int32_t,
+                                   void*);
+  ActivityResultFn ar_fn = (ActivityResultFn)fake_art_resolve(
+      FAKE_ACTIVITY_CLASS, "nativeOnActivityResult",
+      "(JIILandroid/content/Intent;)V");
+  CHECK(ar_fn != NULL);
+  g_h_calls = 0;
+  if (ar_fn != NULL) {
+    ar_fn(env, FAKE_ACTIVITY_CLASS, 0, 3, -1, FAKE_INTENT);
+    CHECK(g_h_calls == 1);
+    CHECK(g_h_args[0] == 3);
+    CHECK(g_h_args[1] == -1);
+    TdString* ar_text = (TdString*)(uintptr_t)g_h_args[2];
+    CHECK(ar_text != NULL && ar_text->data != NULL &&
+          strcmp(ar_text->data, "content://x/y") == 0);
+  }
+  td_test_reset_receiver();
 
   // (5) A second init is idempotent: no further registrations.
   td_input_init(&g_fake_activity);
@@ -1885,6 +2117,130 @@ static void test_register_carrier_natives(void) {
   CHECK(td_last_jni_error() == 0);  // quiet miss, not a JNI error
   g_loadclass_fail = 0;
   g_find_class_fail_app_classes = 0;
+
+  // (9) D-INT-46: the fake models ART's static/instance split, so the
+  // old probe fails here and the new one succeeds. Reverting the
+  // runtime probe to GetMethodID makes (2) fail: the fake's
+  // GetMethodID returns NULL for the static natives, exactly like
+  // NoSuchMethodError on device.
+  // (9a) GetMethodID on a static native returns NULL with a pending
+  // exception -- the old probe's exact failure (13th/14th logs).
+  g_exception_pending = 0;
+  CHECK(fake_get_method_id(env, FAKE_ACTIVITY_CLASS,
+                           "nativeOnPermissionResult",
+                           "(JI[Ljava/lang/String;[I)V") == NULL);
+  CHECK(g_exception_pending == 1);
+  g_exception_pending = 0;
+  // (9b) GetStaticMethodID on the wrong class fails too: the
+  // broadcast native lives on the receiver class, not the activity.
+  CHECK(fake_get_static_method_id(env, FAKE_ACTIVITY_CLASS,
+                                  "nativeOnBroadcast",
+                                  "(JLjava/lang/String;)V") == NULL);
+  CHECK(g_exception_pending == 1);
+  g_exception_pending = 0;
+  // (9c) ... and on the right class it resolves.
+  CHECK(fake_get_static_method_id(env, FAKE_RECEIVER_CLASS,
+                                  "nativeOnBroadcast",
+                                  "(JLjava/lang/String;)V") != NULL);
+  // (9d) The (2) pass's probes went through GetStaticMethodID, on
+  // the right classes, with the exact DEX names/signatures.
+  CHECK(g_get_static_method_count >= static_before + 3);
+  CHECK(g_get_static_method_clazzes[static_before + 0] ==
+        FAKE_ACTIVITY_CLASS);
+  CHECK(g_get_static_method_names[static_before + 0] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 0],
+               "nativeOnPermissionResult") == 0);
+  CHECK(g_get_static_method_sigs[static_before + 0] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 0],
+               "(JI[Ljava/lang/String;[I)V") == 0);
+  CHECK(g_get_static_method_rets[static_before + 0] != NULL);
+  CHECK(g_get_static_method_clazzes[static_before + 1] ==
+        FAKE_ACTIVITY_CLASS);
+  CHECK(g_get_static_method_names[static_before + 1] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 1],
+               "nativeOnActivityResult") == 0);
+  CHECK(g_get_static_method_sigs[static_before + 1] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 1],
+               "(JIILandroid/content/Intent;)V") == 0);
+  CHECK(g_get_static_method_rets[static_before + 1] != NULL);
+  CHECK(g_get_static_method_clazzes[static_before + 2] ==
+        FAKE_RECEIVER_CLASS);
+  CHECK(g_get_static_method_names[static_before + 2] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 2],
+               "nativeOnBroadcast") == 0);
+  CHECK(g_get_static_method_sigs[static_before + 2] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 2],
+               "(JLjava/lang/String;)V") == 0);
+  CHECK(g_get_static_method_rets[static_before + 2] != NULL);
+}
+
+// D-INT-46: registerReceiver overloads. On API 34+ the 2-arg overload
+// throws SecurityException for a non-system broadcast (the 13th/14th
+// device logs' "broadcast registerReceiver failed" for the custom
+// PING action); the 3-arg overload with RECEIVER_EXPORTED is the
+// working form. On older devices the 3-arg overload does not exist
+// and the 2-arg form is correct. The fake models both worlds with
+// the g_register_receiver_3arg_missing / g_register_receiver_2arg_throws
+// controls (defaults: the API 34+ device).
+static void test_register_receiver_api34(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;  // device-loader model (D-INT-42)
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString action = make_td_string("com.example.demo.PING");
+  void* lookup_handle = NULL;
+  int32_t lookup_event = -1;
+
+  // Device sequence: init fills the cache and registers the natives.
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+
+  // (a) API 34+ device: the 3-arg overload is used with
+  // RECEIVER_EXPORTED (2); the 2-arg overload is never called.
+  g_reg_recv_2arg_used = 0;
+  g_reg_recv_3arg_used = 0;
+  CHECK(td_register_receiver(h1, &action, 9) == 1);
+  CHECK(g_reg_recv_3arg_used == 1);
+  CHECK(g_reg_recv_2arg_used == 0);
+  CHECK(g_reg_recv_flags == 2);  // RECEIVER_EXPORTED
+  CHECK(td_receiver_lookup(&lookup_handle, &lookup_event) == 1);
+  CHECK(lookup_handle == h1 && lookup_event == 9);
+  td_test_reset_receiver();
+
+  // (b) Older device (API < 34): the 3-arg overload does not exist,
+  // so the 2-arg form is used and succeeds.
+  g_register_receiver_3arg_missing = 1;
+  g_register_receiver_2arg_throws = 0;
+  g_reg_recv_2arg_used = 0;
+  g_reg_recv_3arg_used = 0;
+  CHECK(td_register_receiver(h1, &action, 9) == 1);
+  CHECK(g_reg_recv_3arg_used == 0);
+  CHECK(g_reg_recv_2arg_used == 1);
+  CHECK(td_receiver_lookup(&lookup_handle, &lookup_event) == 1);
+  td_test_reset_receiver();
+  g_register_receiver_3arg_missing = 0;
+  g_register_receiver_2arg_throws = 1;
+
+  // (c) 2-arg-only on API 34+ (the 13th/14th device failure,
+  // reproduced on host): the call throws SecurityException, the
+  // registration fails, the exception text is described, and no
+  // receiver entry is committed.
+  g_register_receiver_3arg_missing = 1;  // force the 2-arg path
+  int describe_before = g_exception_describe_count;
+  CHECK(td_register_receiver(h1, &action, 9) == 0);
+  CHECK(g_exception_describe_count > describe_before);
+  CHECK(td_receiver_lookup(&lookup_handle, &lookup_event) == 0);
+  g_register_receiver_3arg_missing = 0;
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_receiver();
 }
 
 // Request table: update-in-place, lookup, remove, full -> 0.
@@ -1924,6 +2280,7 @@ int main(void) {
   test_jni_env_deref();
   test_jni_env_attach();
   test_register_carrier_natives();
+  test_register_receiver_api34();
   test_request_table();
   fflush(stderr);
   if (errfd >= 0) {
@@ -1949,6 +2306,11 @@ int main(void) {
   CHECK(strstr(logbuf, "event 1 dispatched") != NULL);
   CHECK(strstr(logbuf, "register receiver action=") != NULL);
   CHECK(strstr(logbuf, "broadcast receiver registered") != NULL);
+  CHECK(strstr(logbuf,
+               "broadcast receiver registered com.example.demo.PING via "
+               "registerReceiver 3-arg (flags=2)") != NULL);
+  CHECK(strstr(logbuf, "broadcast registerReceiver failed") != NULL);
+  CHECK(strstr(logbuf, "jni exception in registerReceiver:") != NULL);
   CHECK(strstr(logbuf,
                "request permission android.permission.CAMERA code=43") !=
         NULL);
