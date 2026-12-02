@@ -269,6 +269,53 @@ static void test_misaligned_sections() {
   }
 }
 
+static void test_string_data_contiguity() {
+  // D-INT-35：正向——好 DEX 的 string_data 各项紧密排列，须通过。
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(bytes, diags), "好 DEX 的 string_data 须连续通过");
+  }
+  // 负向——在 string_data 项 0 与项 1 之间插 0x00 填充（D-INT-34 修
+  // 过头的错法），string_ids[1..]、map_off、data_size、file_size
+  // 相应修正、重算 checksum/signature：须由校验项 105（string_data
+  // 项不连续）抓住。
+  // 注意：插 4 个 0 字节而不是 1 个——插 1 个会把 map_off 移歪 1
+  // 字节而先触发 98（map_off 未对齐），掩盖了待测的 105；插 4 个
+  // 保持 map_off 对齐，失败唯一归因于 105。错法本质相同（项间出现
+  // 0x00 填充，ART 会把它当成长度 0 的字符串头）。
+  {
+    std::vector<uint8_t> bytes = good_carrier_dex();
+    uint32_t string_ids_off = dextest::rd32(bytes, 60);
+    uint32_t n = dextest::rd32(bytes, 56);
+    CHECK(n >= 2);
+    if (n < 2) return;
+    // 项 0 的末尾（NUL 之后）即插入点。
+    size_t pos = dextest::rd32(bytes, string_ids_off);
+    uint64_t utf16_size = 0;
+    CHECK(dextest::read_uleb(bytes, pos, utf16_size));
+    while (pos < bytes.size() && bytes[pos] != 0) ++pos;
+    CHECK(pos < bytes.size());
+    size_t ins = pos + 1;
+    std::vector<uint8_t> bad = bytes;
+    bad.insert(bad.begin() + static_cast<long>(ins), 4, 0x00);
+    for (uint32_t i = 1; i < n; ++i) {
+      uint32_t sdo = dextest::rd32(bad, string_ids_off + i * 4);
+      dextest::wr32(bad, string_ids_off + i * 4, sdo + 4);
+    }
+    dextest::wr32(bad, 52, dextest::rd32(bad, 52) + 4);   // map_off
+    dextest::wr32(bad, 104, dextest::rd32(bad, 104) + 4); // data_size
+    dextest::wr32(bad, 32, dextest::rd32(bad, 32) + 4);   // file_size
+    refix(bad);
+    Diagnostics diags;
+    CHECK_MSG(!verify_dex_bytes(bad, diags), "string_data 项间插 0 字节须被抓住");
+    CHECK_MSG(diags.has_errors() &&
+                  diags.first_error().message.find("string_data 项不连续") !=
+                      std::string::npos,
+              "须由校验项 105（string_data 不连续）抓住");
+  }
+}
+
 static void test_map_list_count_decremented() {
   std::vector<uint8_t> bytes = good_carrier_dex();
   uint32_t map_off = dextest::rd32(bytes, 52);
@@ -289,6 +336,7 @@ int main() {
   test_string_order_swapped();
   test_debug_info_corrupted();
   test_misaligned_sections();
+  test_string_data_contiguity();
   test_map_list_count_decremented();
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",

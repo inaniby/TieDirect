@@ -637,10 +637,11 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     off += static_cast<uint32_t>(tables.fields.size() * 8);
     off += static_cast<uint32_t>(tables.methods.size() * 8);
     off += static_cast<uint32_t>(sorted.classes.size() * 32);
-    // data：string_data（D-INT-32：变长项，逐项 4 字节对齐；前置
-    // 项结尾可能落在奇数偏移，未对齐会连累后段）。
+    // data：string_data（D-INT-35：变长项必须紧密排列，项间不留
+    // 填充——ART 按顺序逐项走 string_data 段，项间 0x00 会被当成
+    // 长度 0 的字符串头而报 "String longer than indicated size 0"。
+    // 4 字节对齐只做在段边界：下一段（type_list）写前再 align4）。
     for (size_t i = 0; i < string_data_items.size(); ++i) {
-      off = align4(off);
       string_data_offs[i] = off;
       off += static_cast<uint32_t>(string_data_items[i].size());
     }

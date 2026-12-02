@@ -921,6 +921,69 @@
   不变。构建 0 警告。
 - 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
 
+## D-INT-35（真机第二次重验又失败：string_data 项间填充被 ART 当成空串头，已修）
+
+- 编号：D-INT-35（提交前已核对，D-INT-32/33/34 均被占用，35 空闲）。
+- 现象（用户 2026-12-02 13:23 logcat）：第二次重验仍启动闪退，
+  `ClassNotFoundException: Didn't find class
+  "com.example.permissiondemo.TieDirectActivity"`；Suppressed 变了：
+  `Failure to verify dex file '.../base.apk': String longer than
+  indicated size 0`。对齐报错已没，说明 D-INT-34 的段对齐生效了；
+  这是 D-INT-34 修过头引入的新错。
+- 根因（逐字节核对 1,556 字节旧 DEX）：29 个 string_ids 全部正确
+  （size 与字节数一致，全 ASCII，都有 NUL 结尾）。问题在
+  string_data 段内部：D-INT-34 把每个 string_data 项都按 4 字节对
+  齐，项与项之间塞了 0x00 填充。例：字符串 [1] "I" 在 568，占 3 字
+  节到 571，填充字节在 571，下一个字符串 [2] "L" 在 572。ART 是按
+  顺序逐项走 string_data 段的：读到 571 的填充字节 0x00 就当成长度
+  0 的字符串头，紧接着看到 572 的 'L'（0x4C，非零）→ 报错。结论：
+  **string_data 项之间必须紧密排列、不留填充；4 字节对齐只做在段
+  与段之间**（最后一段字符串结束后的填充再接 type_list）。
+- 修复（发射器 `src/backend-dex/dex_emit.cpp`）：布局循环取消
+  string_data 项间 `align4`，改为紧密排列；type_list 写前 `align4`
+  保留（段边界对齐）；class_data / debug_info 项间 `align4` 保留
+  ——它们是按 class_def.class_data_off / code_item.debug_info_off
+  偏移访问的，不像 string_data 是顺序走的；W0 的 class_data 在
+  290（%4=2）真机照样过是实证。
+- 校验器（`src/backend-dex/dex_verify.cpp`，与发射器零共用）：新
+  增校验项 105，断言 string_data 各项目连续（下一项偏移 == 上一
+  项末尾 NUL 之后）且顺序与 string_ids 一致；保留 G14 的段级对齐
+  断言（98、99–104、106/107、110）。
+- 回归测试：
+  - `tests/dex/test_dex_emit.cpp`：`test_section_alignment` 去掉
+    逐项 %4==0 断言（已是错断言），改断言紧密排列（新增助手
+    `check_string_data_tight`）；新增 `test_string_data_tightly_packed`
+    ——方法名 a..e 五个 1 字符短串（每项 3 字节），断言至少 3 个
+    3 字节项且紧密排列 + 独立校验通过。
+  - `tests/dex/test_dex_verify.cpp`：新增
+    `test_string_data_contiguity`——正向好 DEX 通过；负向在项 0
+    与项 1 之间插 0 字节填充，须由 105 抓住。注：插 4 个 0 字节而
+    不是 1 个——插 1 个会把 map_off 移歪 1 字节而先触发 98（map_off
+    未对齐），掩盖待测的 105；插 4 个保持 map_off 对齐，失败唯一
+    归因于 105；错法本质相同（项间出现 0x00 填充）。
+  - 有效性验证：临时撤掉发射器修复（`git stash`）重跑，旧错法下
+    新测试全红（`string_data 项不连续` + 校验项 105 抓住旧发射器
+    输出，连既有 `verify_dex_bytes` 断言也红），撤回后全绿。
+- 新演示 APK：`stage2/permission-demo.apk`，**45,828 字节**，SHA-256
+  `baf3c915a0dc4f4dbfa76db7e83542d48eac84cece430c73852a235af0161f5e`
+  （旧包 45,860 字节 `c6f905e2…` 作废）；两次独立构建逐字节一致
+  （构建约 1.8 秒）；新 classes.dex 1,524 字节（少了 32 字节填充），
+  29 个字符串零间隙紧密排列，13 个段全部 %4==0（TYPE_LIST 1056、
+  CLASS_DATA 1120、map_list 1364）。
+- 三重验证（主机侧，最终二进制重验，全过）：
+  1. `tiecc verify-apk --verbose`：**PASS**，9 项全 ok。
+  2. Google `apksigner verify --verbose --min-sdk-version 26`：
+     **Verifies**，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）。
+  3. `aapt2 dump xmltree`：package、minSdk=26、targetSdk=35、
+     CAMERA、hasCode=true、主 Activity、exported=true、
+     configChanges=4000、launchMode=1、screenOrientation=-1，全部正确。
+- 全量复验：**TOTAL: 1981 passed, 0 failed, 0 skipped**（基线 1796
+  + dex 新增 185；native 566、binding 83、cli 73、dex 664、hir 10、
+  ir 35、lexer 7、manifest 109、packaging 136、parser 8、permission 4、
+  runtime 255、sema 30、e2e 1）。问候 APK 42,529 字节 `24caadd4…`
+  不变。构建 0 警告。
+- 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
@@ -959,4 +1022,7 @@
   用户在真机上执行，见上节“待用户真机做的事”）。
 - D-INT-34 已修并提交（见上节；新演示 APK 45,860 字节
   `c6f905e2…`，旧包 `9db71b0c…` 作废；全量复验 1796/1796）。真机
+  V1–V7 待用户用新包重验（W12）。
+- D-INT-35 已修（见上节；新演示 APK 45,828 字节
+  `baf3c915…`，旧包 `c6f905e2…` 作废；全量复验 1981/1981）。真机
   V1–V7 待用户用新包重验（W12）。

@@ -285,10 +285,31 @@ static void test_debug_info_encoder() {
   }
 }
 
+// D-INT-35：string_data 各项紧密排列——下一项偏移恰为上一项末尾
+// （uleb128 长度 + 内容 + NUL）。不要求逐项 %4==0（项间填充 0x00
+// 会被 ART 当成长度 0 的字符串头）。
+static void check_string_data_tight(const std::vector<uint8_t>& bytes) {
+  uint32_t string_ids_off = dextest::rd32(bytes, 60);
+  uint32_t n = dextest::rd32(bytes, 56);
+  uint32_t prev_end = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    uint32_t sdo = dextest::rd32(bytes, string_ids_off + i * 4);
+    if (i > 0) CHECK_MSG(sdo == prev_end, "string_data 项不连续");
+    size_t pos = sdo;
+    uint64_t utf16_size = 0;
+    CHECK(dextest::read_uleb(bytes, pos, utf16_size));
+    while (pos < bytes.size() && bytes[pos] != 0) ++pos;
+    CHECK(pos < bytes.size());
+    prev_end = static_cast<uint32_t>(pos + 1);
+  }
+}
+
 static void test_section_alignment() {
-  // D-INT-32 回归：所有段偏移一律 4 字节对齐。ART 校验 dex 时要求
+  // D-INT-32 回归：各段起始偏移一律 4 字节对齐。ART 校验 dex 时要求
   // map_list 登记的每个段偏移 %4==0；演示 DEX 曾因 TYPE_LIST 落在
   // 1053（%4=1）、CLASS_DATA 落在 1113（%4=1）被整包拒，启动闪退。
+  // 注意：string_data 只要求段首对齐，项间须紧密排列（D-INT-35），
+  // 不要求逐项 %4==0。
   auto check_aligned = [&](const std::vector<uint8_t>& bytes) {
     // map_list：每条 off %4==0。
     uint32_t map_off = dextest::rd32(bytes, 52);
@@ -305,12 +326,8 @@ static void test_section_alignment() {
       CHECK(m.code_off % 4 == 0);
       CHECK(m.debug_off % 4 == 0);
     }
-    // 每个 string_data 偏移亦然。
-    uint32_t string_ids_off = dextest::rd32(bytes, 60);
-    uint32_t n = dextest::rd32(bytes, 56);
-    for (uint32_t i = 0; i < n; ++i) {
-      CHECK(dextest::rd32(bytes, string_ids_off + i * 4) % 4 == 0);
-    }
+    // string_data：段首对齐已由 map_list 条目覆盖；各项紧密排列。
+    check_string_data_tight(bytes);
   };
   // 演示工程同规模：双载体类（含权限 + 广播事件）。
   {
@@ -350,6 +367,53 @@ static void test_section_alignment() {
     Diagnostics vdiags;
     CHECK(verify_dex_bytes(bytes, vdiags));
   }
+}
+
+static void test_string_data_tightly_packed() {
+  // D-INT-35：多个 1 字符短字符串（每项 3 字节：uleb128 长度 1 +
+  // 内容 1 + NUL 1）——D-INT-34 的逐项 align4 会在它们之间塞 0x00
+  // 填充，ART 按顺序走 string_data 段时会把填充当成长度 0 的字符
+  // 串头而报 "String longer than indicated size 0"。断言各项紧密
+  // 排列，且独立校验器通过。
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass cls;
+  cls.binary_name = "t/S";
+  cls.super_name = "java/lang/Object";
+  for (char c = 'a'; c <= 'e'; ++c) {
+    CarrierMethod m;
+    m.name = std::string(1, c);
+    m.descriptor = "()V";
+    m.access_flags = 0x1 | 0x8;  // PUBLIC|STATIC
+    m.code = {0x000e};           // return-void
+    m.registers_size = 0;
+    m.ins_size = 0;
+    m.outs_size = 0;
+    m.debug_line = 0;
+    cls.methods.push_back(m);
+  }
+  set.classes.push_back(cls);
+  Diagnostics diags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK_MSG(!diags.has_errors(), "短串合成集发射失败");
+  if (diags.has_errors()) return;
+  check_string_data_tight(bytes);
+  // 确认用例确实命中错法形状：至少 3 个 1 字符短串（3 字节项）。
+  uint32_t string_ids_off = dextest::rd32(bytes, 60);
+  uint32_t n = dextest::rd32(bytes, 56);
+  int short_items = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    uint32_t sdo = dextest::rd32(bytes, string_ids_off + i * 4);
+    size_t pos = sdo;
+    uint64_t sz = 0;
+    CHECK(dextest::read_uleb(bytes, pos, sz));
+    size_t start = pos;
+    while (pos < bytes.size() && bytes[pos] != 0) ++pos;
+    if (pos - start == 1) ++short_items;
+  }
+  CHECK_MSG(short_items >= 3, "短串用例须含至少 3 个 1 字符短串");
+  Diagnostics vdiags;
+  CHECK(verify_dex_bytes(bytes, vdiags));
 }
 
 static void test_dex_backend_driver() {
@@ -409,6 +473,7 @@ int main() {
   test_five_return_forms_exact_opcodes();
   test_carrier_debug_info_present();
   test_section_alignment();
+  test_string_data_tightly_packed();
   test_emit_errors();
   test_debug_info_encoder();
   test_dex_backend_driver();

@@ -251,6 +251,8 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   // -- 字符串：解码 + 排序 + 去重 --
   std::vector<std::string> strings(string_ids_size);
   std::vector<std::vector<uint16_t>> string_keys(string_ids_size);
+  // D-INT-35：上一项 string_data 的末尾（NUL 之后），供连续性断言用。
+  uint32_t prev_string_data_end = 0;
   for (uint32_t i = 0; i < string_ids_size; ++i) {
     uint32_t sdo = rd32(b, string_ids_off + i * 4);
     if (sdo == 0 || sdo >= b.size()) return fail(18, "string_data_off 非法");
@@ -291,6 +293,15 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     }
     strings[i] = s;
     string_keys[i] = key;
+    // D-INT-35：string_data 各项必须紧密排列——ART 按顺序逐项走
+    // string_data 段，项间填充 0x00 会被当成长度 0 的字符串头而报
+    // "String longer than indicated size 0"。下一项偏移必须恰为
+    // 上一项末尾（NUL 之后）；顺序与 string_ids 一致（本循环即按
+    // string_ids 顺序走）。
+    if (i > 0 && sdo != prev_string_data_end) {
+      return fail(105, "string_data 项不连续（D-INT-35）");
+    }
+    prev_string_data_end = static_cast<uint32_t>(pos + 1);
     if (i > 0) {
       if (string_keys[i - 1] == key) return fail(23, "string_ids 有重复");
       if (string_keys[i - 1] > key) return fail(24, "string_ids 未按 UTF-16 排序");
