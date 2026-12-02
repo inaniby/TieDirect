@@ -783,6 +783,100 @@
   5 个条目、只有 `.so`（无载体事件 → 无 DEX，行为与第 1 阶段一致），
   verify-apk PASS。构建 0 警告。
 
+## W10：权限演示端到端
+
+- 范围（设计 §9.1 W10）：`examples/permission-demo` + `tiecc new
+  --permission-demo` + `build-apk` + `verify-apk` 9 项。
+- 演示工程（新增）：`examples/permission-demo/`（包名
+  `com.example.permissiondemo`，label `权限演示`，minSdk 26 / targetSdk
+  35，arm64-v8a）。`src/main.t` 按 §8.1 形态写（类 `权限演示 : 活动`、
+  `@附加权限("android.permission.CAMERA")`、创建完毕内注册广播接收器 +
+  请求权限、申请权限完毕与获得广播两个处理块）。
+  - 与 §8.1 原形的一处偏差（语言限制，非设计改动）：§8.1 写的
+    `"权限结果 " + 权限名 + " " + 已授予 + " " + 永久拒绝` 编不过——
+    `+` 只接受文本 + 文本（TD-F-302），逻辑型不能直接拼串。改用
+    如果/否则分支拼三条固定串，logcat 文本与 §8.1/§8.3 的 V4/V5 口径逐
+    字一致（`权限结果 android.permission.CAMERA 真 假` / `假 假` /
+    `假 真`）。
+  - 注解位置：`@附加权限` 写在 `类` 行之前（解析器只接受声明前的注解，
+    设计 §8.1 的形状是“自写形状，非 .t 原文”，位置不限）。
+- 脚手架（`src/cli/cmd_new.cpp`）：新增 `--permission-demo` 模板开关。
+  含 `--apk` 的含义（演示只能是 APK 工程）；无工程名时默认
+  `permission-demo`（设计 §7.2 的字面形态）；广播动作随工程包名走
+  （`<包名>.PING`，与 V7 的 `adb shell am broadcast -a <包名>.PING`
+  对应）。`tiecc new --help` 已同步。
+- 演示 APK（主机侧）：`examples/permission-demo` 干净构建 **45,816 字节**，
+  SHA-256 `9db71b0c09897bc2177a609c930aaeaf23390b2cbddfadad5672edb0572dd86f`，
+  总耗时 1.90 秒（目标 < 5 秒）；两次独立构建逐字节一致。APK 含
+  `classes.dex` 1,512 字节（dex 038，方法 13/65536、字段 2/65536）与两
+  个载体类（`TieDirectActivity`、`TieDirectReceiver`）；`.so` 内含
+  `权限结果 `、`广播 `、`com.example.permissiondemo.PING`、
+  `android.permission.CAMERA` 四串。
+- 三重验证（主机侧，全过）：
+  1. `tiecc verify-apk --verbose`：**PASS**，9 项全 ok（含 Manifest 行
+     的权限 `android.permission.CAMERA` 与 DEX 载体类行）。
+  2. Google `apksigner verify --verbose --min-sdk-version 26`：
+     **Verifies**，v2 ✓、v3 ✓（v1 false 为自研签名既有形态，与第 1 阶段
+     一致；注：apksigner 对中文 APK 文件名会报
+     `FileNotFoundException`，须拷到 ASCII 路径再验——工具侧的编码问题，
+     与 APK 本身无关）。
+  3. `aapt2 dump xmltree`：package、minSdk=26、targetSdk=35、
+     uses-permission CAMERA、hasCode=true、主 Activity
+     `com.example.permissiondemo.TieDirectActivity`（P2-3 载体子类）、
+     exported=true、configChanges=4000、launchMode=1、
+     screenOrientation=-1、lib_name=权限演示，全部正确。
+  - 注：`/tmp/bt34`（apksigner/aapt2）在 VM 重启时被清掉过一次，本轮已
+    重下 build-tools r34（`bt34-full.zip` 在 /tmp，未入库）重装；
+    `/tmp` 易失，复验工具须现装。
+- 套件（新增 9 例）：`tests/permission/run_tests.py`（test-perm-*，4 例：
+  build-apk、verify-apk 9 项、DEX 存在 + 对齐 + hasCode、载体类自家
+  DEX 读者核对）**4/4**；CLI 套件新增 5 例（脚手架默认形态、内容、
+  具名形态、PING 动作随包名、脚手架工程能编出 APK），cli **73/73**。
+  全量复验：**TOTAL: 1535 passed, 0 failed, 0 skipped**（基线 1526 + 9；
+  native 566、binding 83、cli 73、dex 218、hir 10、ir 35、lexer 7、
+  manifest 109、packaging 136、parser 8、permission 4、runtime 255、
+  sema 30、e2e 1；问候 APK 42,529 字节 `24caadd4…` 不变）。
+- android.jar 有效 API 级别（W9 的证据本轮独立复核）：`javap`
+  `Build$VERSION_CODES` 含 `VANILLA_ICE_CREAM`（35）不含 `BAKLAVA`
+  （36），`ApplicationStartInfo`（35 新增）存在，`OnBackInvokedDispatcher`
+ （33+）存在——类证据把 jar 钉在 **API 35**；MANIFEST 仍只写
+  `Manifest-Version` 与 `Created-By: soong_zip`，形式上未声明级别。本轮
+  以 targetSdk 35 构建验证为准（设计 §8.1 的工程配置），与 jar 的 35
+  一致。
+- 调试手记（W10 实施时踩到，非编译器缺陷）：手动在仓库外跑
+  `tiecc build-apk` 时，`TIECC_STDLIB` 与 `TIEDIRECT_RUNTIME_C` 两个环境
+  变量都必须设（CLI 套件的 `run()` 固定设这两个；只设前者会走到
+  “运行时源文件缺失 PKG-433”，两个都不设时走 CWD 回退找 stdlib，找
+  不到就静默“只编工程源文件”，再报易误读的 TD-F-301）。复验一律用套件
+  或从仓库根目录跑。
+- 顺带修复（W10 调试时发现，一行）：`src/cli/options.cpp` 的多错提示
+  写“见 tiecc diagnose --format json”，但 diagnose 只接受 `--json`
+  （`--format` 会报 CLI-001），已改成 `--json`。
+- 未决（W10）：真机 V1–V7（W12）待用户在真机上执行（见下“待用户真机
+  做的事”）；W11 套件补齐（新增 ≥50、全量 ≥556）另行做。
+
+## 待用户真机做的事（W12，V1–V7，设计 §8.3）
+
+- 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
+  `com.example.permissiondemo`）后按 §8.3 逐项核：
+  - V1 安装：`adb install` 返回 `Success`，包名一致。
+  - V2 启动：点图标 3 秒内出现主 Activity，无 ANR。
+  - V3 权限弹窗：启动后出现 CAMERA 权限系统弹窗（截图确认）。
+  - V4 允许路径：弹窗点“允许”→ logcat（标签 `TieDirect`）出现
+    `权限结果 android.permission.CAMERA 真 假`，无崩溃。
+  - V5 拒绝路径：清数据后重进→点“拒绝”→ logcat 出现
+    `权限结果 android.permission.CAMERA 假 假`；再请求权限一次→点
+    “拒绝”→ logcat 出现 `权限结果 android.permission.CAMERA 假 真`
+    （永久拒绝，Android 11+ 两次拒绝语义）。
+  - V6 退出：返回键退出，无崩溃弹窗，logcat 无 `FATAL EXCEPTION`。
+  - V7 广播与复验：`adb shell am broadcast -a
+    com.example.permissiondemo.PING` 后 logcat 出现
+    `广播 com.example.permissiondemo.PING`；同一 APK 二次安装/启动，
+    V1–V6 结果一致。
+- **V1–V7 全过才算第 2 阶段通过**；任一失败即第 2 阶段未通过，不以
+  “主机全绿”代替。`#获得返回数据` 的真机触发待第 3 段（Intent API），
+  不在本表里。
+
 ## 待办（只列事实）
 
 - W0 已过（2026-12-02 09:47，用户真机 `W0: PASS hello() = TieDirect`），
@@ -792,8 +886,8 @@
 - W7/W8/W9 已实现并集成（全量 1519/1519），接线（`carrier_classes` 来源、
   C4/C5 输入、`--android-jar` 选项 B）已做，全量复验 1526/1526；待提交。
   下一步 W10（权限演示 APK）。
-- W10 依赖 W1–W9：`examples/permission-demo` + `tiecc new
-  --permission-demo` + `build-apk` + `verify-apk` 9 项；android.jar 的有效
-  API 级别仍未 pin（证据指向 35，MANIFEST 无声明），W10 以 targetSdk 35
-  构建验证为准。做到 W10 停下回报，不开 W12（真机验证 V1–V7 须用户在
-  真机上执行）。
+- W10 已实现（权限演示端到端，见上节；演示 APK 45,816 字节
+  `9db71b0c…`，三重验证全过；`tiecc new --permission-demo` 已接线；
+  新增套件 9 例：permission 4/4、cli 73/73；全量复验 1535/1535）。
+  下一步 W11（套件补齐：新增 ≥50、全量 ≥556）与 W12（真机 V1–V7，须
+  用户在真机上执行，见上节“待用户真机做的事”）。

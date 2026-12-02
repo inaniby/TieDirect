@@ -275,7 +275,7 @@ void printFirstError(const Diagnostics& diags, bool verbose) {
   size_t n = diags.error_count();
   if (n > 1) {
     std::cerr << "（共 " << n
-              << " 个错误，见 tiecc diagnose --format json）\n"
+              << " 个错误，见 tiecc diagnose --json）\n"
               << std::flush;
   }
 }

@@ -207,6 +207,47 @@ def main():
     check("new-language-fr",
           rc == 2 and "CLI-033" in err, f"rc={rc} err={err!r}")
 
+    # ---- new --permission-demo（W10，设计 §7.2/§8.1）----
+    # 无工程名时默认 permission-demo（含 --apk 的含义）。
+    rc, out, err = run(["new", "--permission-demo", "--no-git"], cwd=work)
+    demo = os.path.join(work, "permission-demo")
+    demo_proj = os.path.join(demo, "tiedirect.proj")
+    demo_main = os.path.join(demo, "src", "main.t")
+    check("new-permission-demo-default",
+          rc == 0 and os.path.isfile(demo_proj) and os.path.isfile(demo_main),
+          f"rc={rc} err={err!r}")
+    if os.path.isfile(demo_proj) and os.path.isfile(demo_main):
+        ptext = open(demo_proj, encoding="utf-8").read()
+        mtext = open(demo_main, encoding="utf-8").read()
+        check("new-permission-demo-content",
+              "package = com.example.permission_demo" in ptext
+              and "@附加权限(\"android.permission.CAMERA\")" in mtext
+              and "请求权限(\"android.permission.CAMERA\")" in mtext
+              and "注册广播接收器(\"com.example.permission_demo.PING\")"
+              in mtext
+              and "申请权限完毕" in mtext and "获得广播" in mtext
+              and "权限结果 " in mtext,
+              f"proj={ptext!r} main={mtext[:400]!r}")
+    # 具名形态：广播动作随工程包名走；脚手架工程能编出 APK。
+    rc, out, err = run(["new", "mydemo", "--permission-demo", "--apk",
+                        "--no-git"], cwd=work)
+    mydemo = os.path.join(work, "mydemo")
+    mydemo_main = os.path.join(mydemo, "src", "main.t")
+    check("new-permission-demo-named",
+          rc == 0 and os.path.isfile(mydemo_main),
+          f"rc={rc} err={err!r}")
+    if os.path.isfile(mydemo_main):
+        mtext = open(mydemo_main, encoding="utf-8").read()
+        check("new-permission-demo-ping-action",
+              "注册广播接收器(\"com.example.mydemo.PING\")" in mtext,
+              f"main={mtext[:400]!r}")
+    rc, out, err = run(["build-apk"], cwd=mydemo)
+    demo_apk = os.path.join(mydemo, "out", "mydemo.apk")
+    check("new-permission-demo-builds",
+          rc == 0 and os.path.isfile(demo_apk)
+          and os.path.getsize(demo_apk) > 0,
+          f"rc={rc} err={err!r}")
+
     # ---- build / build-apk 参数校验（在 myapp 工程内）----
     rc, out, err = run(["build", "--jobs", "2"], cwd=proj)
     check("build-jobs-gt-1",

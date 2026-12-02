@@ -174,6 +174,46 @@ std::string greetingMainT(const std::string& package_segment) {
          "结束 类\n";
 }
 
+// 权限演示骨架（设计 §8.1；W10）。广播动作取工程包名 + ".PING"
+// （S2-N21），与 V7 的 `adb shell am broadcast -a <包名>.PING` 对应。
+// 注意：设计 §8.1 的 `"权限结果 " + ... + 已授予 + ...` 形因 `+` 只接受
+// 文本 + 文本（TD-F-302）写不成，改用 如果/否则 分支拼三条固定串，
+// logcat 文本与 §8.1/§8.3 的 V4/V5 口径逐字一致。
+std::string permissionDemoMainT(const std::string& package_segment,
+                                const std::string& package) {
+  return "// tiedirect:language=zh\n"
+         "包名 示例." +
+         package_segment +
+         "\n"
+         "\n"
+         "导入 结绳.安卓\n"
+         "\n"
+         "@附加权限(\"android.permission.CAMERA\")\n"
+         "类 权限演示 : 活动\n"
+         "    事件 权限演示:创建完毕()\n"
+         "        注册广播接收器(\"" +
+         package +
+         ".PING\")\n"
+         "        请求权限(\"android.permission.CAMERA\")\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 权限演示:申请权限完毕(权限名: 文本, 已授予: 逻辑型, "
+         "永久拒绝: 逻辑型)\n"
+         "        如果 已授予 则\n"
+         "            文本.输出(\"权限结果 \" + 权限名 + \" 真 假\")\n"
+         "        否则 永久拒绝 则\n"
+         "            文本.输出(\"权限结果 \" + 权限名 + \" 假 真\")\n"
+         "        否则\n"
+         "            文本.输出(\"权限结果 \" + 权限名 + \" 假 假\")\n"
+         "        结束 如果\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 权限演示:获得广播(动作: 文本)\n"
+         "        文本.输出(\"广播 \" + 动作)\n"
+         "    结束 事件\n"
+         "结束 类\n";
+}
+
 }  // namespace
 
 bool ensureDebugKeystore(const std::string& project_dir, bool verbose,
@@ -238,10 +278,13 @@ bool ensureDebugKeystore(const std::string& project_dir, bool verbose,
 
 void printNewHelp() {
   std::cout
-      << "用法：tiecc new <工程名> [--apk] [--language zh|en] "
+      << "用法：tiecc new <工程名> [--apk] [--permission-demo] "
+         "[--language zh|en] "
          "[--path <目录>] [--no-git]\n"
       << "  <工程名>      必填；可含中文（包名按派生规则生成，label 保留原名）\n"
       << "  --apk         建 APK 工程（带 [android] 节与调试密钥生成）\n"
+      << "  --permission-demo  权限演示模板（设计 §8.1 的骨架；含 --apk 的\n"
+      << "                含义；无工程名时默认工程名 permission-demo）\n"
       << "  --language    工程默认语言；缺省 zh（第 1 阶段只支持 zh）\n"
       << "  --path <目录> 工程目录；缺省为当前目录下的 <工程名> 目录\n"
       << "  --no-git      不初始化 git 仓\n";
@@ -250,6 +293,7 @@ void printNewHelp() {
 int runNew(const std::vector<std::string>& args) {
   std::string name;
   bool apk = false;
+  bool permission_demo = false;
   bool no_git = false;
   std::string language = "zh";
   std::string path_arg;
@@ -261,6 +305,8 @@ int runNew(const std::vector<std::string>& args) {
     }
     if (a == "--apk") {
       apk = true;
+    } else if (a == "--permission-demo") {
+      permission_demo = true;
     } else if (a == "--no-git") {
       no_git = true;
     } else if (a == "--language") {
@@ -280,7 +326,8 @@ int runNew(const std::vector<std::string>& args) {
       d.code = "CLI-001";
       d.message = "未知参数 " + a;
       std::string sug = closestWord(
-          a, {"--apk", "--language", "--path", "--no-git", "--help"});
+          a, {"--apk", "--permission-demo", "--language", "--path",
+              "--no-git", "--help"});
       if (!sug.empty()) d.hint = "是否指 " + sug + "？";
       printDiagnostic(d, true);  // CLI-001 的“是否指”提示须默认可见（§7.1）
       return 2;
@@ -292,6 +339,10 @@ int runNew(const std::vector<std::string>& args) {
       return 2;
     }
   }
+  // --permission-demo 含 --apk 的含义（演示程序只能是 APK 工程）；
+  // 无工程名时默认 permission-demo（设计 §7.2 的字面形态）。
+  if (permission_demo) apk = true;
+  if (name.empty() && permission_demo) name = "permission-demo";
   if (name.empty()) {
     printCliError("CLI-001", "new 缺工程名", "用法：tiecc new <工程名> [--apk]");
     return 2;
@@ -360,8 +411,11 @@ int runNew(const std::vector<std::string>& args) {
   proj += "\n[files]\n\n[language]\ndefault = " + language + "\n";
 
   fs::create_directories(dir / "src", ec);
+  std::string main_t = permission_demo
+                           ? permissionDemoMainT(segment, package)
+                           : greetingMainT(segment);
   if (!writeTextFile(dir / "tiedirect.proj", proj) ||
-      !writeTextFile(dir / "src" / "main.t", greetingMainT(segment)) ||
+      !writeTextFile(dir / "src" / "main.t", main_t) ||
       !writeTextFile(dir / ".gitignore", "out/\n.tie/\n")) {
     printCliError("CLI-003", "无法写入工程文件（目录不可写）：" + dir.string());
     failCleanup();
