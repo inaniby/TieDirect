@@ -1280,6 +1280,83 @@
   configChanges=4000、launchMode=1、screenOrientation=-1，全部正确。
 - 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
 
+## D-INT-39（真机第六次重验又失败：ZIP 条目缺 UTF-8 标志，中文 .so 名被按 CP437 解码，已修）
+
+- 编号：D-INT-39（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 15:25 logcat）：第六次重验 DEX 已能加载、
+  类已能实例化（不再是 dex 校验错 / VerifyError），但启动仍闪退，
+  改成 NativeActivity.onCreate 里的错：
+  `java.lang.RuntimeException: Unable to start activity ...:
+  java.lang.IllegalArgumentException: Unable to find native library
+  权限演示`；`Caused by: ... at
+  android.app.NativeActivity.onCreate(NativeActivity.java:164)`——即
+  `System.loadLibrary("权限演示")` 找不到 `lib权限演示.so`。
+- 根因（逐字节核对新 APK）：APK 里 .so 条目的名字节是正确的
+  UTF-8：`lib/arm64-v8a/lib` + `e6 9d 83 e9 99 90 e6 bc 94 e7 a4 ba`
+  + `.so`（即 `lib权限演示.so`），method=0（STORED），在
+  `lib/arm64-v8a/` 下，ABI 目录是对的；清单里的
+  `android.app.lib_name` 也是 `权限演示`，与 .so 的意图名字一致。
+  但 local header 与 central directory 里该条目的 general purpose
+  flag 都是 **0x0000，UTF-8 标志位（bit 11，0x0800）没置**。按 ZIP
+  规范，bit 11 不置时文件名按 CP437 解码；Android 安装时按 CP437
+  解码，解出来的 .so 落盘名字是
+  `libµ¥âΘÖÉµ╝öτñ║.so`（CP437 误读再转 UTF-8），与
+  `lib权限演示.so` 对不上，loadLibrary 找不到。问候 APK 能过是因
+  为它的 .so 是 ASCII 名 `libgreeting.so`，不需要该标志——这是第一
+  个非 ASCII 的 .so 文件名，所以现在才爆。
+- 修复（打包器 `src/packaging/zip_writer.*`）：`assemble_zip` 写
+  local header 与 central directory 时 flags 一律置 0x0800
+  （`kZipFlagUtf8`，所有条目都置；ASCII 名两种解码结果相同，不受
+  影响）。v1 签名重建同样走 `assemble_zip`（`signer.cpp` 从条目名
+  + 数据重建 specs，不带 flags），故签名后包的标志也对；v2/v3 只
+  插签名块、改 EOCD 偏移，不动条目。改 flag 位不改条目数据，v1
+  签名（MANIFEST.MF 只含条目数据摘要）不受影响；包是打包时先写、
+  签名在后，顺序不变。`parse_zip_central` 新增 `local_flags` 字段
+  （读 local header +6 处），供校验器对照两处。
+- 校验器（`src/packaging/apk_verify.*`，与打包器零共用）：
+  - V-S4 zip 结构行：名字节含非 ASCII（任一字节 >= 0x80）的条目，
+    local header 与 central directory 的 bit 11 必须都置，否则
+    FAIL（指明缺在哪一处）。
+  - V-S5：`lib/arm64-v8a/lib<lib_name>.so` 须存在（原有）之外，若
+    lib_name 含非 ASCII 字节，该 .so 条目的两处 bit 11 也必须都置，
+    否则 FAIL（文案点明 CP437 解码后果与 loadLibrary）。
+  - 未动 `binding/zip_reader.cpp`（只读 AAR/JAR，不走安装路径；
+    只查 bit 0 加密位，bit 11 不影响它）。
+- 回归测试（`tests/packaging/test_packaging.cpp`，第 22 节，17 例）：
+  - `utf8flag: assemble` / `parse back` / `bit 11 set in local +
+    central of every entry` / `Chinese .so name bytes round-trip` /
+    `local header flags are 0x0800 on disk`（local flags 直接读字节，
+    不经解析器，与解析器不共用同一误读）。
+  - 全 APK：中文 so_name（`权限演示`）出包 + 自验通过；
+    `built .so entry has bit 11 in both headers`。
+  - 负向：清掉 bit 11（两处、只 local、只 central 各一例）须使
+    自验失败；两处都清时 V-S4 与 V-S5 都 FAIL，单清一处时 V-S4
+    FAIL。
+  - 撤掉打包器修复复验：新测试 4 处红（`bit 11 set ...`、
+    `local header flags ...`、`apk builds`、`apk available for
+    tamper`——build_apk 内含自验门禁，V-S4/V-S5 一 FAIL 构建即停，
+    故其余 9 例因无 APK 可验而跳过；负向对照以 22c 篡改字节用例为
+    准，与 D-INT-30 同款做法），恢复后全绿。
+- 全量复验：**TOTAL: 2160 passed, 0 failed, 0 skipped**（基线 2143
+  + packaging 新增 17；native 566、binding 83、cli 73、dex 826、hir
+  10、ir 35、lexer 7、manifest 109、packaging 136→153、parser 8、
+  permission 4、runtime 255、sema 30、e2e 1）。问候 APK 仍为 42,529
+  字节，但 e2e 重建后的 SHA 变了（`f492cd51…`，旧 `24caadd4…`）——
+  所有条目都多了 0x0800 标志位，字节变了是预期内的，体积不变。
+  构建 0 警告。
+- 新演示 APK：`stage2/permission-demo.apk`，**45,820 字节**，
+  SHA-256
+  `e432f013fee43b1eca491a3dc6dfb0d0466c2b198c5b81359a1b77319d5443f0`
+  （旧包同为 45,820 字节 `f3c51436…` 作废——体积不变是因只改了
+  flag 位）。两次独立构建逐字节一致（约 2.3 秒）。Python zipfile
+  复核：6 个条目 flag 均为 0800，`lib/arm64-v8a/lib权限演示.so` 在
+  名单内且能读出 33,384 字节 ELF。三重验证全过：tiecc verify-apk
+  PASS（9 项）；apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签
+  名既有形态）；aapt2：package、minSdk=26、targetSdk=35、CAMERA、
+  hasCode=true、主 Activity、exported=true、configChanges=4000、
+  launchMode=1、screenOrientation=-1，全部正确。
+- 真机待用户重验 V1–V7（W12，见下节）；主机全绿不代替真机。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
@@ -1330,4 +1407,7 @@
   V1–V7 待用户用新包重验（W12）。
 - D-INT-38 已修（见上节；新演示 APK 45,820 字节
   `f3c51436…`，旧包 `a75aa906…` 作废；全量复验 2143/2143）。真机
+  V1–V7 待用户用新包重验（W12）。
+- D-INT-39 已修（见上节；新演示 APK 45,820 字节
+  `e432f013…`，旧包 `f3c51436…` 作废；全量复验 2160/2160）。真机
   V1–V7 待用户用新包重验（W12）。

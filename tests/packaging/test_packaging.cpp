@@ -1101,6 +1101,176 @@ int main(int argc, char** argv) {
     }
   }
 
+  // 22. ZIP UTF-8 flag for non-ASCII entry names (D-INT-39): the
+  // permission-demo .so is lib权限演示.so; without general-purpose
+  // bit 11 the installer decodes the name as CP437 and
+  // System.loadLibrary cannot find it.
+  std::vector<uint8_t> cn_apk;
+  {
+    // 22a. assemble_zip sets bit 11 in the local header and the
+    // central directory of every entry (ASCII names decode the same
+    // either way, so all entries carry it).
+    std::vector<uint8_t> so_data(5000, 0x7F);
+    std::vector<ZipEntrySpec> entries = {
+        {"AndroidManifest.xml", {'<', 'm', '/', '>'}, 8, 1},
+        {"lib/arm64-v8a/lib权限演示.so", so_data, 0, 4096},
+        {"classes.dex", {'d', 'e', 'x'}, 0, 4},
+    };
+    std::vector<uint8_t> zip;
+    Diagnostics d;
+    Check(assemble_zip(entries, &zip, d), "utf8flag: assemble");
+    ZipCentralDirectory cd;
+    Diagnostics d2;
+    Check(parse_zip_central(zip, &cd, d2), "utf8flag: parse back");
+    bool all_utf8 = true;
+    bool name_ok = false;
+    for (const auto& e : cd.entries) {
+      if ((e.flags & 0x0800) == 0 || (e.local_flags & 0x0800) == 0)
+        all_utf8 = false;
+      if (e.name == "lib/arm64-v8a/lib权限演示.so") name_ok = true;
+    }
+    Check(all_utf8,
+          "utf8flag: bit 11 set in local + central of every entry");
+    Check(name_ok, "utf8flag: Chinese .so name bytes round-trip");
+    // Local-header flags read straight off the bytes (not via the
+    // parser): the writer and the parser must not share one misread.
+    bool lh_raw_ok = true;
+    for (const auto& e : cd.entries) {
+      size_t lh = e.local_header_offset;
+      uint16_t f =
+          static_cast<uint16_t>(zip[lh + 6] | (zip[lh + 7] << 8));
+      if (f != 0x0800) lh_raw_ok = false;
+    }
+    Check(lh_raw_ok, "utf8flag: local header flags are 0x0800 on disk");
+  }
+  {
+    // 22b. Full APK with a Chinese so_name: manifest lib_name is
+    // 权限演示, the .so entry is lib权限演示.so, self-verify passes.
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "权限演示";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "权限演示";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty() && !db.has_errors(),
+          "utf8flag: manifest generates");
+    SharedLibrary so;
+    so.bytes = seam_so;
+    Diagnostics dp;
+    Packaging packaging(so, decl, axml, dp);
+    SigningConfig signing;
+    signing.project_dir = tmp.string();
+    signing.key_bits = 1024;
+    packaging.set_signing_config(signing);
+    ApkFile apk = packaging.build_apk();
+    Check(!apk.bytes.empty() && !dp.has_errors(),
+          "utf8flag: apk builds");
+    if (!apk.bytes.empty()) {
+      cn_apk = apk.bytes;
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
+      Check(vr.ok && vr.items.size() == 7,
+            "utf8flag: self-verify passes");
+      Diagnostics dg;
+      ZipCentralDirectory cdg;
+      Check(parse_zip_central(apk.bytes, &cdg, dg),
+            "utf8flag: apk parses");
+      const ZipCentralEntry* so_entry = nullptr;
+      for (const auto& e : cdg.entries)
+        if (e.name == "lib/arm64-v8a/lib权限演示.so") so_entry = &e;
+      Check(so_entry != nullptr, "utf8flag: Chinese .so entry present");
+      if (so_entry != nullptr)
+        Check((so_entry->flags & 0x0800) != 0 &&
+                  (so_entry->local_flags & 0x0800) != 0,
+              "utf8flag: built .so entry has bit 11 in both headers");
+    }
+  }
+  {
+    // 22c. Clearing bit 11 must fail self-verify: both headers, and
+    // each header alone (the verifier requires both).
+    Check(!cn_apk.empty(), "utf8flag: apk available for tamper");
+    auto cd_record_offset = [&](const std::vector<uint8_t>& bytes,
+                                const std::string& name) {
+      Diagnostics dg;
+      ZipCentralDirectory cdg;
+      if (!parse_zip_central(bytes, &cdg, dg))
+        return static_cast<size_t>(-1);
+      size_t p = cdg.cd_offset;
+      for (const auto& e : cdg.entries) {
+        if (e.name == name) return p;
+        uint16_t nl = static_cast<uint16_t>(bytes[p + 28] |
+                                            (bytes[p + 29] << 8));
+        uint16_t xl = static_cast<uint16_t>(bytes[p + 30] |
+                                            (bytes[p + 31] << 8));
+        uint16_t cl = static_cast<uint16_t>(bytes[p + 32] |
+                                            (bytes[p + 33] << 8));
+        p += 46 + nl + xl + cl;
+      }
+      return static_cast<size_t>(-1);
+    };
+    // Clear bit 11 (0x0800: high flag byte &= 0xF7) in the chosen
+    // header(s) of the Chinese .so entry; returns a copy.
+    auto clear_utf8 = [&](std::vector<uint8_t> bytes, bool local,
+                          bool central) {
+      Diagnostics dg;
+      ZipCentralDirectory cdg;
+      if (!parse_zip_central(bytes, &cdg, dg)) return bytes;
+      for (const auto& e : cdg.entries) {
+        if (e.name != "lib/arm64-v8a/lib权限演示.so") continue;
+        if (local) bytes[e.local_header_offset + 7] &= 0xF7;
+        if (central) {
+          size_t rec = cd_record_offset(bytes, e.name);
+          if (rec != static_cast<size_t>(-1)) bytes[rec + 9] &= 0xF7;
+        }
+      }
+      return bytes;
+    };
+    auto item_failed = [&](const VerifyResult& vr,
+                           const std::string& id) {
+      for (const auto& item : vr.items)
+        if (item.id == id && !item.passed) return true;
+      return false;
+    };
+    if (!cn_apk.empty()) {
+      // Both headers cleared -> V-S4 and V-S5 fail.
+      {
+        std::vector<uint8_t> bad = clear_utf8(cn_apk, true, true);
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(bad, dv);
+        Check(!vr.ok, "utf8flag: both flags cleared fails self-verify");
+        Check(item_failed(vr, "V-S4"),
+              "utf8flag: both cleared fails V-S4");
+        Check(item_failed(vr, "V-S5"),
+              "utf8flag: both cleared fails V-S5");
+      }
+      // Local header only -> V-S4 fails (central alone is not enough).
+      {
+        std::vector<uint8_t> bad = clear_utf8(cn_apk, true, false);
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(bad, dv);
+        Check(!vr.ok && item_failed(vr, "V-S4"),
+              "utf8flag: local flag cleared fails V-S4");
+      }
+      // Central directory only -> V-S4 fails (local alone is not enough).
+      {
+        std::vector<uint8_t> bad = clear_utf8(cn_apk, false, true);
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(bad, dv);
+        Check(!vr.ok && item_failed(vr, "V-S4"),
+              "utf8flag: central flag cleared fails V-S4");
+      }
+    }
+  }
+
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }

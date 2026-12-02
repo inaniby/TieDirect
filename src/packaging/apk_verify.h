@@ -10,7 +10,10 @@
 // V-S4 -> "zip 结构" (detail) + ".so 对齐" (detail2); V-S7 ->
 // "dex 与 hasCode" (detail) + "DEX 载体类" (detail2). The second row's
 // status lives in `second_skipped` / `second_passed` so the wrapper
-// can print it without re-deriving anything.
+// can print it without re-deriving anything. V-S4's zip row also
+// checks the UTF-8 flag on non-ASCII entry names (D-INT-39, local
+// header + central directory); V-S5 also checks that the lib_name
+// .so entry carries the flag when lib_name is non-ASCII.
 #pragma once
 
 #include <cstdint>

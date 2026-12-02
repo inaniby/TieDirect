@@ -19,6 +19,13 @@ namespace tiedirect {
 inline constexpr uint16_t kZipFixedDosDate = 0x0021;
 inline constexpr uint16_t kZipFixedDosTime = 0x0000;
 
+// General-purpose bit 11: entry names are UTF-8 (APPNOTE §4.4.5).
+// D-INT-39: every entry carries it (ASCII names decode identically
+// either way). Without it a non-ASCII name (e.g. lib权限演示.so) is
+// decoded as CP437 by the installer and the installed file lands
+// under a different name, so System.loadLibrary cannot find it.
+inline constexpr uint16_t kZipFlagUtf8 = 0x0800;
+
 struct ZipEntrySpec {
   std::string name;
   std::vector<uint8_t> data;
@@ -64,7 +71,10 @@ struct ZipCentralEntry {
   uint32_t uncompressed_size = 0;
   uint32_t local_header_offset = 0;
   uint32_t data_offset = 0;  // offset of the entry payload
-  uint16_t flags = 0;
+  uint16_t flags = 0;        // central-directory general-purpose flags
+  uint16_t local_flags = 0;  // local-header general-purpose flags
+                             // (D-INT-39: the verifier checks both;
+                             // the two must agree on the UTF-8 bit)
 };
 
 // Parse the central directory of ZIP bytes. Also returns the EOCD

@@ -177,6 +177,17 @@ bool EndsWith(const std::string& s, const std::string& suffix) {
          s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+// D-INT-39: ZIP entry names are UTF-8 bytes here; any byte >= 0x80
+// means the name is non-ASCII, and general-purpose bit 11 (UTF-8,
+// kZipFlagUtf8) must then be set in both the local header and the
+// central directory. Without it the installer decodes the name as
+// CP437 and the installed file lands under a different name.
+bool HasNonAsciiBytes(const std::string& name) {
+  for (unsigned char c : name)
+    if (c >= 0x80) return true;
+  return false;
+}
+
 // Parse one signer from a v2/v3 block value.
 // `is_v3`: signer layout carries min/max SDK.
 struct SignerParsed {
@@ -932,6 +943,27 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
         ++skipped;
         continue;
       }
+      // D-INT-39: a non-ASCII entry name must carry the UTF-8 flag
+      // (bit 11) in BOTH the local header and the central directory.
+      // The name bytes alone cannot tell the installer the encoding.
+      if (HasNonAsciiBytes(e.name)) {
+        bool cd_utf8 = (e.flags & kZipFlagUtf8) != 0;
+        bool lh_utf8 = (e.local_flags & kZipFlagUtf8) != 0;
+        if (!cd_utf8 || !lh_utf8) {
+          std::string missing;
+          if (!lh_utf8) missing = "本地文件头";
+          if (!cd_utf8) {
+            if (!missing.empty()) missing += "、";
+            missing += "中央目录";
+          }
+          fail_detail = "条目 " + e.name + " 含非 ASCII 文件名但 " +
+                        missing +
+                        " 未置 UTF-8 标志（bit 11），Android 安装时会"
+                        "按 CP437 解码文件名，落盘名对不上";
+          zip_ok = false;
+          break;
+        }
+      }
       std::vector<uint8_t> raw;
       bool entry_skip = false;
       if (!ZipEntryRawData(apk, e, &raw, &entry_skip)) {
@@ -1088,9 +1120,22 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
               } else {
                 std::string so_path =
                     "lib/arm64-v8a/lib" + manifest_lib_name + ".so";
-                if (FindEntry(cd, so_path) == nullptr) {
+                const ZipCentralEntry* so_entry = FindEntry(cd, so_path);
+                if (so_entry == nullptr) {
                   detail = "android.app.lib_name 指向的 .so 不在包内：" +
                            so_path;
+                } else if (HasNonAsciiBytes(manifest_lib_name) &&
+                           ((so_entry->flags & kZipFlagUtf8) == 0 ||
+                            (so_entry->local_flags & kZipFlagUtf8) == 0)) {
+                  // D-INT-39: the entry bytes match lib_name, but the
+                  // installer decodes the name per the flag. Without
+                  // bit 11 a non-ASCII name is read as CP437, the
+                  // installed .so lands under another name, and
+                  // System.loadLibrary(lib_name) cannot find it.
+                  detail = "lib_name 为 " + manifest_lib_name +
+                           "（非 ASCII），但 .so 条目 " + so_path +
+                           " 未置 UTF-8 标志（bit 11），Android 安装时"
+                           "会按 CP437 解码文件名，loadLibrary 找不到库";
                 } else {
                   pass = true;
                   detail = "package=" + manifest_package;

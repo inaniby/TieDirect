@@ -202,7 +202,7 @@ bool assemble_zip(const std::vector<ZipEntrySpec>& entries,
     w.local_offset = static_cast<uint32_t>(buf.size());
     Put32(&buf, 0x04034b50u);  // local file header
     Put16(&buf, e.method == 8 ? 20 : 10);  // version needed
-    Put16(&buf, 0);                        // flags
+    Put16(&buf, kZipFlagUtf8);  // flags: UTF-8 entry names (D-INT-39)
     Put16(&buf, e.method);
     Put16(&buf, kZipFixedDosTime);
     Put16(&buf, kZipFixedDosDate);
@@ -225,7 +225,7 @@ bool assemble_zip(const std::vector<ZipEntrySpec>& entries,
     Put32(&buf, 0x02014b50u);  // central directory header
     Put16(&buf, 20);          // version made by
     Put16(&buf, w.spec.method == 8 ? 20 : 10);
-    Put16(&buf, 0);  // flags
+    Put16(&buf, kZipFlagUtf8);  // flags: UTF-8 entry names (D-INT-39)
     Put16(&buf, w.spec.method);
     Put16(&buf, kZipFixedDosTime);
     Put16(&buf, kZipFixedDosDate);
@@ -323,6 +323,7 @@ bool parse_zip_central(const std::vector<uint8_t>& bytes,
     }
     uint16_t lh_name = Rd16(bytes.data() + lh + 26);
     uint16_t lh_extra = Rd16(bytes.data() + lh + 28);
+    e.local_flags = Rd16(bytes.data() + lh + 6);
     e.data_offset = static_cast<uint32_t>(lh + 30 + lh_name + lh_extra);
     out->entries.push_back(std::move(e));
     p += 46 + name_len + extra_len + comment_len;
