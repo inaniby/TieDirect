@@ -1415,6 +1415,18 @@ class FunctionEmitter {
                inst.range);
         buf().udf();
         return;
+      case IrOp::Throw:
+      case IrOp::MoveException:
+        // No native exception unwinding (stage-3 W2): `throw` /
+        // try-catch belong to synthetic DEX methods (W4). A @code
+        // block with try/throw inside a native method cannot execute
+        // until W4 extracts it.
+        report(kErrUnsupported,
+               "异常指令（throw / move_exception）第 3 段 W4 交付：原生侧"
+               "无异常展开，须进合成 DEX 方法",
+               inst.range);
+        buf().udf();
+        return;
       case IrOp::Xor:
       case IrOp::Shl:
       case IrOp::Shr:

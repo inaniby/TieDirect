@@ -193,6 +193,47 @@ static std::vector<uint8_t> MakeMinimalClass(uint16_t major,
   return b;
 }
 
+static std::vector<uint8_t> MakeMinimalClassNamed(
+    const std::string& binary_name, const std::string& super_name,
+    const std::string& source_file) {
+  // Same pool shape as MakeMinimalClass, with parameterised this/super.
+  std::vector<uint8_t> b;
+  auto u16 = [&](uint16_t v) { Put16Be(&b, v); };
+  auto u32 = [&](uint32_t v) { Put32Be(&b, v); };
+  auto utf8 = [&](const std::string& s) {
+    b.push_back(1);
+    u16(static_cast<uint16_t>(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+  };
+  u32(0xCAFEBABEu);
+  u16(0);      // minor
+  u16(52);     // major
+  u16(8);      // constant_pool_count (7 entries)
+  utf8(binary_name);  // #1
+  b.push_back(7);
+  u16(1);  // #2 Class -> #1
+  utf8(super_name);  // #3
+  b.push_back(7);
+  u16(3);  // #4 Class -> #3
+  utf8("SourceFile");  // #5
+  utf8(source_file);   // #6
+  b.push_back(1);
+  u16(2);  // #7 CONSTANT_Utf8 "??" -- unused, keeps pool shape stable
+  b.push_back('?');
+  b.push_back('?');
+  u16(0x0021);  // access flags: public + super
+  u16(2);       // this_class
+  u16(4);       // super_class
+  u16(0);       // interfaces
+  u16(0);       // fields
+  u16(0);       // methods
+  u16(1);       // attributes
+  u16(5);       // attribute_name_index (SourceFile)
+  u32(2);       // attribute_length
+  u16(6);       // sourcefile_index
+  return b;
+}
+
 int main(int argc, char** argv) {
   std::string fixtures =
       argc > 1 ? argv[1]
@@ -872,6 +913,112 @@ int main(int argc, char** argv) {
     BindingTable t5 = BindingTable::load({}, d5);
     Check(!d5.has_errors() && t5.size() == 0,
           "dep1: BindingTable::load({}) unchanged (empty, no errors)");
+  }
+
+  // 13. @异常映射 (stage-3 W2): parse, validate (DT-226), lookup.
+  {
+    fs::path tmp = fs::temp_directory_path() / "tiedirect-test-excmap";
+    fs::create_directories(tmp);
+    std::string jar = (tmp / "exc.jar").string();
+    WriteFileBytes(jar, MakeZip({
+        {"java/lang/Exception.class",
+         MakeMinimalClassNamed("java/lang/Exception", "java/lang/Throwable",
+                               "Exception.java")},
+        {"java/io/IOException.class",
+         MakeMinimalClassNamed("java/io/IOException", "java/lang/Exception",
+                               "IOException.java")},
+        {"com/example/Foo.class",
+         MakeMinimalClassNamed("com/example/Foo", "java/lang/Object",
+                               "Foo.java")},
+    }));
+    Diagnostics d;
+    BindingTable t = BindingTable::load({jar}, d);
+    Check(!d.has_errors() && t.find_class("java/io/IOException") != nullptr,
+          "excmap: synthetic exception jar loads");
+    // Subtype / exception-type queries over the super chain.
+    Check(t.is_subtype_of("java/io/IOException", "java/lang/Exception"),
+          "excmap: IOException is subtype of Exception");
+    Check(t.is_subtype_of("java/io/IOException", "java/lang/Throwable"),
+          "excmap: IOException is subtype of Throwable");
+    Check(!t.is_subtype_of("java/io/IOException", "java/lang/Object"),
+          "excmap: IOException is not subtype of Object");
+    Check(t.is_exception_type("java/io/IOException"),
+          "excmap: IOException is an exception type");
+    Check(t.is_exception_type("java/lang/Exception"),
+          "excmap: Exception is an exception type");
+    Check(!t.is_exception_type("com/example/Foo"),
+          "excmap: Foo is not an exception type");
+    Check(!t.is_exception_type("java/lang/NotThere"),
+          "excmap: unknown class is not an exception type");
+    // Unmapped -> generic code 1.
+    Check(t.exception_error_code("java/io/IOException") == 1,
+          "excmap: unmapped exception -> generic code 1");
+    Check(!t.has_exception_mapping("java/io/IOException"),
+          "excmap: no mapping before declaration");
+    // Valid declaration (dotted name also accepted).
+    Diagnostics dv;
+    Check(validate_dt_text(
+              "@异常映射(\"java.io.IOException\", 2)\n", "exc.d.t", t, dv) &&
+              !dv.has_errors(),
+          "excmap: valid mapping validates");
+    Check(t.has_exception_mapping("java/io/IOException"),
+          "excmap: mapping committed to the table");
+    Check(t.exception_error_code("java/io/IOException") == 2,
+          "excmap: mapped code 2 returned");
+    Check(t.exception_error_code("java.io.IOException") == 2,
+          "excmap: dotted lookup matches slash mapping");
+    Check(t.exception_error_code("java/lang/Exception") == 1,
+          "excmap: sibling exception still generic");
+    // Cross-file duplicate -> DT-226.
+    Diagnostics dv2;
+    Check(!validate_dt_text(
+               "@异常映射(\"java/io/IOException\", 5)\n", "exc2.d.t", t,
+               dv2) &&
+              HasCode(dv2, "DT-226"),
+          "excmap: cross-file duplicate -> DT-226");
+    // Same-file duplicate -> DT-226.
+    Diagnostics dv3;
+    Check(!validate_dt_text(
+               "@异常映射(\"java/lang/Exception\", 2)\n"
+               "@异常映射(\"java/lang/Exception\", 3)\n",
+               "exc3.d.t", t, dv3) &&
+              HasCode(dv3, "DT-226"),
+          "excmap: same-file duplicate -> DT-226");
+    // Unknown class -> DT-226.
+    Diagnostics dv4;
+    Check(!validate_dt_text(
+               "@异常映射(\"java/io/NoSuchException\", 2)\n", "exc4.d.t",
+               t, dv4) &&
+              HasCode(dv4, "DT-226"),
+          "excmap: unknown exception class -> DT-226");
+    // Non-exception class -> DT-226.
+    Diagnostics dv5;
+    Check(!validate_dt_text(
+               "@异常映射(\"com/example/Foo\", 2)\n", "exc5.d.t", t, dv5) &&
+              HasCode(dv5, "DT-226"),
+          "excmap: non-exception class -> DT-226");
+    // Illegal binary name -> DT-226.
+    Diagnostics dv6;
+    Check(!validate_dt_text(
+               "@异常映射(\"java/io/IOException!\", 2)\n", "exc6.d.t", t,
+               dv6) &&
+              HasCode(dv6, "DT-226"),
+          "excmap: illegal binary name -> DT-226");
+    // Missing error code -> DT-220 (parse shape).
+    Diagnostics dv7;
+    Check(!validate_dt_text(
+               "@异常映射(\"java/lang/Exception\")\n", "exc7.d.t", t, dv7) &&
+              HasCode(dv7, "DT-220"),
+          "excmap: missing error code -> DT-220");
+    // Mapping code 0 is allowed (only 1 is the generic default).
+    Diagnostics dv8;
+    Check(validate_dt_text(
+              "@异常映射(\"java/lang/Exception\", 0)\n", "exc8.d.t", t,
+              dv8) &&
+              !dv8.has_errors() &&
+              t.exception_error_code("java/lang/Exception") == 0,
+          "excmap: code 0 maps (generic 1 is only the default)");
+    fs::remove_all(tmp);
   }
 
   printf("binding: %d/%d passed\n", g_checks - g_failures, g_checks);

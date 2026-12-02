@@ -36,6 +36,11 @@ struct LowerCtx {
   // Qualified name of the class being lowered (concrete name for clones).
   std::string class_qualified_name;
   const Type* return_type = nullptr;  // enclosing method return type
+  // @code Java catch 上下文（第 3 段 W2）：当前 catch 块的变量名与
+  // 异常类型（#错误<信息> 降为对该变量的 getMessage 调用时用；空 =
+  // 不在 catch 块内）。
+  std::string java_catch_var;
+  const Type* java_catch_type = nullptr;
 };
 
 class Desugar {
@@ -114,6 +119,22 @@ class Desugar {
   std::unique_ptr<HirStmt> desugar_code(const CodeStmt& code,
                                         const LowerCtx& ctx);
 
+  // @code Java 语句 -> HIR（第 3 段 W2）：try/throw/局部变量/表达式
+  // 语句/返回/if/for/while/do-while/break/continue。`lower_expr` /
+  // `lower_stmt` 为 HirBuilder 回调（HirBuilder 拥有遍历）。返回
+  // nullptr + TD-I-102 表示形态超出 W2 边界（W4 合成方法降法接手）。
+  std::unique_ptr<HirStmt> desugar_java_stmt(
+      const AstStmt* s, const LowerCtx& ctx,
+      const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt);
+  // @code Java 表达式 -> HIR（第 3 段 W2）：JavaRefExpr / JavaTernary /
+  // JavaNewExpr（对象创建；数组创建除字面量初始化外为 W4）/
+  // JavaLambdaExpr（W3）与共享节点（调用/字段/转换/二元/一元/下标）。
+  // Java 方法调用降为 is_binding 的 HirExpr::Call（接收者与实参照常
+  // 降低；IR 的 CallBinding 分支目前只传实参，接收者操作数是 W4 项）。
+  std::unique_ptr<HirExpr> desugar_java_expr(
+      const AstExpr* e, const LowerCtx& ctx,
+      const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt);
+
  private:
   // Parse a B-subset call fragment into receiver / method / arg texts.
   // Fragment shapes: "recv.method(a, b)", "recv.method()", "method()".
@@ -125,6 +146,35 @@ class Desugar {
   // Lower one # reference point to a value expression.
   std::unique_ptr<HirExpr> lower_code_ref(const CodeRef& ref,
                                           const LowerCtx& ctx);
+  // Java 类型名（基本类型 / 绑定类 / Tiecode 类）-> Tiecode 类型；
+  // 不可解析时返回 nullptr（调用方报 TD-I-102）。
+  const Type* java_type_from_name(const std::string& name);
+  // Java TypeRef（含数组 `T[]`）-> Tiecode 类型。
+  const Type* java_type_from_ref(const TypeRef* ref);
+  // Java 类型名 -> 绑定记录的二进制名；nullptr = 未在绑定表登记。
+  const ClassRecord* resolve_java_class(const std::string& name);
+  // JVM 描述符（字段类型 / 方法返回类型）-> Tiecode 类型。
+  const Type* descriptor_type(const std::string& desc);
+  // 方法描述符 -> FunctionSignature（参数 + 返回类型）。
+  FunctionSignature signature_from_descriptor(
+      const std::string& name, const std::string& descriptor);
+  // Tiecode 类型 -> JVM 描述符（重载决议用；nullptr 类型取
+  // "Ljava/lang/Object;" 作通配）。
+  std::string type_descriptor(const Type* t);
+  // Java 方法重载决议：先按实参类型拼描述符精确匹配，再按名+元数
+  // 取唯一候选；均无则返回 nullptr（W4 做完整重载决议）。
+  const MethodInfo* resolve_java_method(
+      const ClassRecord& cls, const std::string& name,
+      const std::vector<AstExpr*>& args);
+  // Java 赋值语句（`x = v` / `obj.f = v` / `arr[i] = v` / 复合赋值）
+  // -> Assign / StoreElem。
+  std::unique_ptr<HirStmt> lower_assign_java(
+      const BinaryExpr& bin, const LowerCtx& ctx,
+      const LowerExprFn& lower_expr);
+  // Java 方法调用（接收者为已绑定 Java 类）-> is_binding 的 Call。
+  std::unique_ptr<HirExpr> lower_java_call(
+      const CallExpr& call, const LowerCtx& ctx,
+      const LowerExprFn& lower_expr);
 
   SymbolTable& table_;
   TypeInterner& interner_;

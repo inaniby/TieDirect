@@ -144,7 +144,12 @@ enum class IrOp : uint16_t {
   CheckNull,     // operand[0] must not be null (traps: td_panic_null)
   CheckBounds,   // operand[0] index in range of operand[1] array
   CheckCast,     // operand[0] must be class_name (traps: td_panic_cast)
-  Box, Unbox     // reserved (value boxing, not used in stage 1)
+  Box, Unbox,    // reserved (value boxing, not used in stage 1)
+  Throw,         // terminator: operand[0] = exception value (object ref)
+                 // (stage-3 W2; the DEX backend turns the enclosing try
+                 // region into try_item + catch_handlers)
+  MoveException, // result = caught exception; must be the first
+                 // instruction of a handler block (stage-3 W2)
 };
 
 bool ir_op_is_terminator(IrOp op);
@@ -215,11 +220,32 @@ struct IrClass {
   std::vector<IrField> fields;
   std::vector<IrMethodInfo> methods;
   std::vector<IrEventInfo> events;
+  // Bound Java class (stage-3 W2): named by a `new` / throw / catch
+  // from @code, with no layout in this module (no fields/methods here).
+  // The verifier accepts Alloc of it (sema already proved the class
+  // exists in the binding table); native codegen still refuses it
+  // (no layout — kErrUnknownClass), and the DEX side (W4) is where a
+  // Java object is actually constructed.
+  bool is_external = false;
 };
 
 struct IrGlobal {
   std::string qualified_name;
   IrType type;
+};
+
+// One handler of a try region: a typed catch (type_desc is the JVM
+// descriptor, e.g. "Ljava/io/IOException;") or a catch-all (empty
+// type_desc, i.e. finally).
+struct IrTryHandler {
+  std::string type_desc;
+  uint32_t handler_bb = 0;
+};
+
+struct IrTryRegion {
+  uint32_t start_bb = 0;
+  uint32_t end_bb = 0;  // exclusive
+  std::vector<IrTryHandler> handlers;
 };
 
 struct IrFunction {
@@ -229,6 +255,12 @@ struct IrFunction {
   std::vector<IrParam> params;  // params[0] is `this` for instance methods
   std::vector<IrLocal> locals;  // declared locals (params excluded)
   std::vector<IrBasicBlock> blocks;  // blocks[0] is bb0 (entry)
+  // Try regions (stage-3 W2): a region covers the blocks of a try body
+  // (or of catch bodies, for the finally catch-all) by block id range
+  // [start_bb, end_bb) -- end_bb is the first block outside the range.
+  // Handlers are in source order; a catch-all (finally) handler, when
+  // present, is last and has an empty type_desc.
+  std::vector<IrTryRegion> tries;
   SourceRange range;
   bool is_event_handler = false;
   bool is_init = false;

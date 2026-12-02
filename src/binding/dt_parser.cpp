@@ -103,6 +103,27 @@ bool ParseAnnotation(const std::string& line, size_t* pos, DtAnnotation* out,
     ++p;  // closing quote
     out->value = val;
     while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+    // Optional second argument `, <integer>` (only @异常映射 uses it:
+    // the error code). Other annotations never write a comma form, so
+    // accepting it here changes no existing behaviour.
+    out->has_value2 = false;
+    out->value2.clear();
+    if (p < line.size() && line[p] == ',') {
+      ++p;
+      while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+      size_t num_start = p;
+      if (p < line.size() && (line[p] == '-' || line[p] == '+')) ++p;
+      while (p < line.size() && line[p] >= '0' && line[p] <= '9') ++p;
+      if (p == num_start ||
+          (p == num_start + 1 &&
+           (line[num_start] == '-' || line[num_start] == '+'))) {
+        *error = "注解第二个参数须为整数";
+        return false;
+      }
+      out->value2 = line.substr(num_start, p - num_start);
+      out->has_value2 = true;
+      while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+    }
     if (p >= line.size() || line[p] != ')') {
       *error = "注解缺少 ')'";
       return false;
@@ -133,6 +154,43 @@ bool SplitTypedName(const std::string& frag, std::string* name,
     *error = "名字或类型缺失";
     return false;
   }
+  return true;
+}
+
+// Parse an @异常映射 annotation into a mapping record. The exception
+// name is the string argument (dotted or slash-separated binary name);
+// the error code is the second (integer) argument. Returns false with
+// `error` set when the form is wrong.
+bool ExceptionMappingFromAnnotation(const DtAnnotation& ann,
+                                    DtExceptionMapping* out,
+                                    std::string* error) {
+  if (ann.value.empty()) {
+    *error = "异常类型名缺失";
+    return false;
+  }
+  if (!ann.has_value2) {
+    *error = "缺少错误码（写成 @异常映射(\"异常类型\", 错误码)）";
+    return false;
+  }
+  int64_t code = 0;
+  try {
+    size_t used = 0;
+    code = std::stoll(ann.value2, &used);
+    if (used != ann.value2.size()) {
+      *error = "错误码不是整数: " + ann.value2;
+      return false;
+    }
+  } catch (...) {
+    *error = "错误码超出范围: " + ann.value2;
+    return false;
+  }
+  if (code < 0 || code > 2147483647LL) {
+    *error = "错误码须在 0..2147483647 内: " + ann.value2;
+    return false;
+  }
+  out->exception_binary_name = ann.value;
+  out->error_code = static_cast<int32_t>(code);
+  out->line = ann.line;
   return true;
 }
 
@@ -174,6 +232,7 @@ bool ParseDtFile(const std::string& text, const std::string& path,
   out->path = path;
   out->imports_java.clear();
   out->classes.clear();
+  out->exception_mappings.clear();
   std::vector<DtAnnotation> pending;  // annotations awaiting a declaration
   DtClass* current = nullptr;
   size_t line_no = 0;
@@ -220,16 +279,23 @@ bool ParseDtFile(const std::string& text, const std::string& path,
       if (name.empty() || name.find(' ') != std::string::npos)
         return fail("DT-220", "类声明须为 `类 <中文名>`",
                     static_cast<uint32_t>(line_no));
-      // @导入Java seen before any class is file-level; anything else
-      // pending here belongs to the class.
+      // @导入Java / @异常映射 seen before any class are file-level;
+      // anything else pending here belongs to the class.
       DtClass cls;
       cls.chinese_name = name;
       cls.line = static_cast<uint32_t>(line_no);
       for (const auto& a : pending) {
-        if (a.name == "导入Java")
+        if (a.name == "导入Java") {
           out->imports_java.push_back(a);
-        else
+        } else if (a.name == "异常映射") {
+          DtExceptionMapping m;
+          std::string err;
+          if (!ExceptionMappingFromAnnotation(a, &m, &err))
+            return fail("DT-220", "@异常映射 形态错误: " + err, a.line);
+          out->exception_mappings.push_back(m);
+        } else {
           cls.annotations.push_back(a);
+        }
       }
       pending.clear();
       out->classes.push_back(std::move(cls));
@@ -237,13 +303,22 @@ bool ParseDtFile(const std::string& text, const std::string& path,
       continue;
     }
     if (current == nullptr) {
-      // Top-level: only @导入Java is allowed before the first class.
+      // Top-level: only @导入Java / @异常映射 are allowed before the
+      // first class.
       for (const auto& a : pending) {
-        if (a.name == "导入Java")
+        if (a.name == "导入Java") {
           out->imports_java.push_back(a);
-        else
-          return fail("DT-220", "类外只允许 @导入Java，出现 @" + a.name,
+        } else if (a.name == "异常映射") {
+          DtExceptionMapping m;
+          std::string err;
+          if (!ExceptionMappingFromAnnotation(a, &m, &err))
+            return fail("DT-220", "@异常映射 形态错误: " + err, a.line);
+          out->exception_mappings.push_back(m);
+        } else {
+          return fail("DT-220",
+                      "类外只允许 @导入Java / @异常映射，出现 @" + a.name,
                       static_cast<uint32_t>(line_no));
+        }
       }
       pending.clear();
       if (!rest.empty())
@@ -255,6 +330,11 @@ bool ParseDtFile(const std::string& text, const std::string& path,
       std::string body = Trim(rest.substr(6));  // "方法" is 6 bytes
       DtMethod m;
       m.line = static_cast<uint32_t>(line_no);
+      for (const auto& a : pending) {
+        if (a.name == "异常映射")
+          return fail("DT-220", "@异常映射 只许写在文件顶层，不许写在类内",
+                      a.line);
+      }
       m.annotations = pending;
       pending.clear();
       size_t lparen = body.find('(');
@@ -297,6 +377,11 @@ bool ParseDtFile(const std::string& text, const std::string& path,
       std::string body = Trim(rest.substr(6));  // "字段" is 6 bytes
       DtField f;
       f.line = static_cast<uint32_t>(line_no);
+      for (const auto& a : pending) {
+        if (a.name == "异常映射")
+          return fail("DT-220", "@异常映射 只许写在文件顶层，不许写在类内",
+                      a.line);
+      }
       f.annotations = pending;
       pending.clear();
       // Optional `= <value>` initializer is accepted and ignored.
@@ -312,6 +397,39 @@ bool ParseDtFile(const std::string& text, const std::string& path,
     }
     return fail("DT-220", "无法解析的声明行: " + rest,
                 static_cast<uint32_t>(line_no));
+  }
+  // EOF: flush annotation-only lines. Without this, a file ending in
+  // bare @异常映射 lines silently drops the mappings (stage-3 W2):
+  // the annotation-only `continue` above skips the file-level branch,
+  // which only runs when `rest` is non-empty — so a mapping-only file
+  // parsed to zero mappings with no error.
+  if (!pending.empty()) {
+    if (current == nullptr) {
+      for (const auto& a : pending) {
+        if (a.name == "导入Java") {
+          out->imports_java.push_back(a);
+        } else if (a.name == "异常映射") {
+          DtExceptionMapping m;
+          std::string err;
+          if (!ExceptionMappingFromAnnotation(a, &m, &err))
+            return fail("DT-220", "@异常映射 形态错误: " + err, a.line);
+          out->exception_mappings.push_back(m);
+        } else {
+          return fail("DT-220",
+                      "类外只允许 @导入Java / @异常映射，出现 @" + a.name,
+                      a.line);
+        }
+      }
+    } else {
+      for (const auto& a : pending) {
+        if (a.name == "异常映射")
+          return fail("DT-220", "@异常映射 只许写在文件顶层，不许写在类内",
+                      a.line);
+      }
+      // Other dangling annotations are dropped (pre-existing behaviour
+      // for annotation-only lines at EOF).
+    }
+    pending.clear();
   }
   return true;
 }

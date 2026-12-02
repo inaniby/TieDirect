@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 
 #include "binding/class_file.h"
 #include "binding/r_table.h"
@@ -292,6 +293,50 @@ std::string BindingTable::binding_id(const ClassRecord& cls,
       return "bind" + std::to_string(i) + ":" + member_name;
   }
   return "bind?:" + member_name;
+}
+
+// Normalise an exception name to slash-separated binary form.
+static std::string exception_binary_key(const std::string& name) {
+  std::string out = name;
+  std::replace(out.begin(), out.end(), '.', '/');
+  return out;
+}
+
+bool BindingTable::is_subtype_of(const std::string& binary_name,
+                                 const std::string& ancestor_binary_name) const {
+  std::string cur = exception_binary_key(binary_name);
+  std::string ancestor = exception_binary_key(ancestor_binary_name);
+  std::set<std::string> seen;
+  while (!cur.empty() && seen.insert(cur).second) {
+    if (cur == ancestor) return true;
+    const ClassRecord* rec = find_class(cur);
+    if (rec == nullptr) return false;  // chain breaks: cannot prove
+    cur = rec->super_name;
+  }
+  return false;
+}
+
+bool BindingTable::is_exception_type(const std::string& binary_name) const {
+  return is_subtype_of(binary_name, "java/lang/Throwable");
+}
+
+int32_t BindingTable::exception_error_code(
+    const std::string& binary_name) const {
+  std::string key = exception_binary_key(binary_name);
+  for (const ExceptionMapping& m : exception_mappings_) {
+    if (exception_binary_key(m.exception_binary_name) == key)
+      return m.error_code;
+  }
+  return kGenericExceptionErrorCode;
+}
+
+bool BindingTable::has_exception_mapping(
+    const std::string& binary_name) const {
+  std::string key = exception_binary_key(binary_name);
+  for (const ExceptionMapping& m : exception_mappings_) {
+    if (exception_binary_key(m.exception_binary_name) == key) return true;
+  }
+  return false;
 }
 
 BindingTable BindingTable::load(const std::vector<std::string>& archives,

@@ -154,7 +154,7 @@ bool parse_hash_ref(const std::vector<Token>& tokens, size_t& pos,
     return true;
   }
   if (name == "cls" || name == "ncls" || name == "mem" || name == "expr" ||
-      name == "get" || name == "set" || name == "sys") {
+      name == "get" || name == "set" || name == "sys" || name == "错误") {
     if (pos + 2 >= tokens.size() || tokens[pos + 2].kind != TokenKind::Less) {
       out.range.end = tokens[pos + 1].range.end;
       diags.report(Diagnostic::Level::Error, "TD-F-402",
@@ -249,6 +249,16 @@ bool parse_hash_ref(const std::vector<Token>& tokens, size_t& pos,
         diags.report(Diagnostic::Level::Error, "TD-F-402",
                      "#" + name + "<…> 内只能写属性名或字段访问", out.range,
                      "写成 #" + name + "<属性名>");
+        return false;
+      }
+    } else if (name == "错误") {
+      // #错误<码> / #错误<信息>（第 3 段 W2，设计 §3.5）：只许在 catch
+      // 块内（语义期由 resolve_error 检查上下文）；其他形态报 TD-F-402。
+      out.kind = CodeRefKind::Error;
+      if (inner_text != "码" && inner_text != "信息") {
+        diags.report(Diagnostic::Level::Error, "TD-F-402",
+                     "未知的 #错误<" + inner_text + ">", out.range,
+                     "#错误 只支持 码 / 信息");
         return false;
       }
     } else {  // sys

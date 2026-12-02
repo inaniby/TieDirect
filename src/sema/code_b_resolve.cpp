@@ -140,6 +140,7 @@ bool CodeBResolver::resolve_ref(CodeRef& ref, const CodeBContext& ctx) {
     case CodeRefKind::Get:
     case CodeRefKind::Set: return resolve_get_set(ref, ctx);
     case CodeRefKind::Sys: return resolve_sys(ref, ctx);
+    case CodeRefKind::Error: return resolve_error(ref, ctx);
   }
   return false;
 }
@@ -383,6 +384,58 @@ bool CodeBResolver::resolve_sys(CodeRef& ref, const CodeBContext& ctx) {
   diags_.error("TD-F-402", "未知的 #sys<" + key + ">", ref.range,
                ctx.file_path);
   return false;
+}
+
+bool CodeBResolver::resolve_error(CodeRef& ref, const CodeBContext& ctx) {
+  // #错误 only makes sense inside a catch block: there is no caught
+  // exception (and no error code) anywhere else.
+  if (ctx.catch_exception_binary.empty()) {
+    diags_.error("TD-F-402", "#错误 只许在 catch 块内使用", ref.range,
+                 ctx.file_path);
+    return false;
+  }
+  if (ref.text == "码") {
+    // Multi-catch `A | B e`: each type may map to a different code, so
+    // #错误<码> cannot fold to one constant (TD-F-402).
+    if (ctx.catch_is_multi) {
+      diags_.error("TD-F-402",
+                   "#错误<码> 在多类型 catch 中无法静态确定（各异常类型"
+                   "的错误码可能不同）",
+                   ref.range, ctx.file_path);
+      return false;
+    }
+    // The mapped code for the caught exception type (generic 1 when
+    // unmapped, BindingTable::kGenericExceptionErrorCode). Folded to a
+    // constant: the catch type is statically known.
+    int32_t code =
+        bindings_.exception_error_code(ctx.catch_exception_binary);
+    ref.const_value = std::to_string(code);
+    set_code_ref_type(ref, interner_.int32_type());
+    return true;
+  }
+  // ref.text == "信息": the caught exception's message, read at runtime
+  // via java/lang/Throwable.getMessage().
+  const ClassRecord* throwable =
+      bindings_.find_class("java/lang/Throwable");
+  if (throwable == nullptr) {
+    diags_.error("TD-F-402",
+                 "#错误<信息> 需要绑定表里的 java/lang/Throwable（绑定表"
+                 "未加载该类）",
+                 ref.range, ctx.file_path);
+    return false;
+  }
+  const MethodInfo* get_message = bindings_.find_method(
+      *throwable, "getMessage", "()Ljava/lang/String;");
+  if (get_message == nullptr) {
+    diags_.error("TD-F-402",
+                 "#错误<信息> 需要绑定表里的 "
+                 "java/lang/Throwable.getMessage()（绑定表无此方法）",
+                 ref.range, ctx.file_path);
+    return false;
+  }
+  ref.binding_id = bindings_.binding_id(*throwable, "getMessage");
+  set_code_ref_type(ref, interner_.text_type());
+  return true;
 }
 
 }  // namespace tiedirect

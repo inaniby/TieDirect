@@ -35,6 +35,24 @@ class IrBuilder {
     std::vector<std::map<std::string, uint32_t>> scopes;
     // Loop stack: {exit block, step block}.
     std::vector<std::pair<uint32_t, uint32_t>> loops;
+    // Try stack (stage-3 W2): one entry per enclosing try statement
+    // being lowered. `loop_depth` is st.loops.size() at try entry (a
+    // break/continue only runs the finallys of entries inside the
+    // target loop).
+    struct TryEntry {
+      const HirStmt* finally_stmt = nullptr;  // null = no finally
+      size_t loop_depth = 0;
+      uint32_t return_slot = 0;
+      uint32_t pending_exc_slot = 0;  // catch-all handler: pending exception
+    };
+    std::vector<TryEntry> tries;
+    // Finally blocks currently being inlined for an exit (stage-3 W2):
+    // an exit inside such a finally must not re-run the same finally
+    // (it still runs the outer ones). Keyed by the finally HirStmt*
+    // (each try has its own). A set, not a flag on TryEntry: lowering
+    // a finally may push/pop try entries (nested trys), which must not
+    // disturb the guard.
+    std::set<const HirStmt*> finallys_inlining;
     // Name -> slot for locals already allocated in this function.
     std::map<std::string, uint32_t> slot_by_name;
   };
@@ -46,6 +64,11 @@ class IrBuilder {
   std::map<std::string, const IrClass*> class_by_name_;
   std::vector<std::string> binding_refs_;
   std::set<std::string> binding_ref_seen_;
+  // Bound Java classes named by `new` during lowering (stage-3 W2):
+  // recorded here, added as external stubs at the end of build()
+  // (adding to module_->classes mid-lowering would invalidate the
+  // class_by_name_ pointers).
+  std::set<std::string> external_classes_;
 
   void error(const SourceRange& range, const std::string& message);
 
@@ -69,6 +92,22 @@ class IrBuilder {
   IrValue lower_expr(const HirExpr& e, FuncState& st);
   IrValue lower_call_expr(const HirExpr& e, FuncState& st);
   IrValue lower_code_call(const HirStmt& stmt, FuncState& st);
+  // Try-catch-finally lowering (stage-3 W2): records IrTryRegions on
+  // the function and inlines the finally block at each exit (normal
+  // fall-through, catch-body exit, return/break/continue via the try
+  // stack, and the catch-all handler for the exception path).
+  void lower_try_stmt(const HirStmt& stmt, FuncState& st);
+  // Run the finally blocks of enclosing try entries (innermost first)
+  // before an exit. `loop_depth` selects the entries: -1 runs all of
+  // them (return), otherwise only entries entered inside the target
+  // loop (break/continue, loop_depth == st.loops.size()).
+  void run_finallys_for_exit(FuncState& st, const SourceRange& range,
+                             int loop_depth);
+  // The innermost try entry's pending-return slot, allocated on demand
+  // (0 when the stack is empty or the function returns void).
+  uint32_t return_slot_for(FuncState& st, const SourceRange& range);
+  // JVM descriptor ("Ljava/io/IOException;", "[I", "I", ...) -> IrType.
+  IrType ir_type_from_descriptor(const std::string& desc);
 
   // Block helpers.
   uint32_t new_block(FuncState& st, const SourceRange& range);

@@ -129,6 +129,7 @@ std::string print_ir(const IrModule& module) {
   for (const IrClass& cls : module.classes) {
     out += "class " + cls.qualified_name;
     if (!cls.base_name.empty()) out += " : " + cls.base_name;
+    if (cls.is_external) out += " [外部]";
     out += " {\n";
     for (const IrField& f : cls.fields)
       out += "  field " + f.name + ": " + f.type.ir_name() +
@@ -154,6 +155,16 @@ std::string print_ir(const IrModule& module) {
     if (fn.is_event_handler) out += " [事件处理]";
     if (fn.is_init) out += " [init]";
     out += " " + at(fn.range) + "\n";
+    for (const IrTryRegion& region : fn.tries) {
+      out += "try bb" + std::to_string(region.start_bb) + "..bb" +
+             std::to_string(region.end_bb) + ":";
+      for (const IrTryHandler& h : region.handlers) {
+        out += " ";
+        out += h.type_desc.empty() ? "catch-all" : h.type_desc;
+        out += " -> bb" + std::to_string(h.handler_bb);
+      }
+      out += "\n";
+    }
     for (const IrBasicBlock& bb : fn.blocks) {
       out += "bb" + std::to_string(bb.id) + ": " + at(bb.range) + "\n";
       for (const IrInstruction& instr : bb.instructions)

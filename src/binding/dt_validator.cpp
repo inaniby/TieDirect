@@ -3,6 +3,7 @@
 #include "binding/dt_validator.h"
 
 #include <algorithm>
+#include <set>
 #include <unordered_map>
 
 namespace tiedirect {
@@ -180,6 +181,57 @@ bool validate_dt_text(const std::string& text, const std::string& path,
       Report(diags, "DT-224",
              "@导入Java 引入的类型不在绑定表里: " + imp.value, path,
              imp.line);
+  }
+
+  // @异常映射 (stage-3 W2, design §3.5, DT-226): exception binary name
+  // -> error code. Rules: the exception class must be in the binding
+  // table and be a Throwable (super-chain walk; an incomplete chain is
+  // allowed, only a complete non-Throwable chain fails); no duplicate
+  // exception within this file (cross-file duplicates are checked at
+  // commit time, below).
+  {
+    std::set<std::string> seen_in_file;
+    for (const auto& m : file.exception_mappings) {
+      std::string binary = DotsToSlashes(m.exception_binary_name);
+      auto is_valid_binary_name = [](const std::string& s) {
+        if (s.empty()) return false;
+        for (char c : s) {
+          bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '_' || c == '$' ||
+                    c == '/' || c == '.';
+          if (!ok) return false;
+        }
+        return true;
+      };
+      if (!is_valid_binary_name(binary)) {
+        Report(diags, "DT-226",
+               "@异常映射 的异常类型名非法: " + m.exception_binary_name,
+               path, m.line);
+        continue;
+      }
+      if (!seen_in_file.insert(binary).second) {
+        Report(diags, "DT-226",
+               "@异常映射 重复映射同一异常: " + binary, path, m.line);
+        continue;
+      }
+      const ClassRecord* rec = bindings.find_class(binary);
+      if (rec == nullptr) {
+        Report(diags, "DT-226",
+               "@异常映射 的异常类型不在绑定表里: " + binary, path, m.line);
+        continue;
+      }
+      // Throwable check (super-chain walk in the binding table). The
+      // chain must be complete in the table: a class whose ancestry
+      // cannot be verified is rejected (in practice android.jar is
+      // complete, so this only bites partial test tables).
+      if (!bindings.is_exception_type(binary)) {
+        Report(diags, "DT-226",
+               "@异常映射 的类型不是异常类型（须为 java/lang/Throwable "
+               "的子类）: " + binary,
+               path, m.line);
+        continue;
+      }
+    }
   }
 
   // Per-file pending index entries: only committed on full success.
@@ -522,6 +574,21 @@ bool validate_dt_text(const std::string& text, const std::string& path,
     bindings.by_chinese_class_name[p.first] = p.second;
   for (const auto& p : pending_member_names)
     bindings.by_chinese_member_name[p.first] = p.second;
+  // @异常映射 commit (stage-3 W2): cross-file duplicates are DT-226.
+  {
+    std::vector<BindingTable::ExceptionMapping> to_add;
+    for (const auto& m : file.exception_mappings) {
+      std::string binary = DotsToSlashes(m.exception_binary_name);
+      if (bindings.has_exception_mapping(binary)) {
+        Report(diags, "DT-226",
+               "@异常映射 与另一文件重复映射同一异常: " + binary, path,
+               m.line);
+        return false;
+      }
+      to_add.push_back({binary, m.error_code});
+    }
+    bindings.add_exception_mappings(to_add);
+  }
   return true;
 }
 

@@ -7,6 +7,9 @@
 #include <vector>
 
 #include "common/arena.h"
+#include "binding/binding_table.h"
+#include "binding/class_file.h"
+#include "binding/descriptor.h"
 #include "parser/ast.h"
 #include "sema/ast_util.h"
 #include "sema/code_b_resolve.h"
@@ -244,6 +247,120 @@ SemaResult run_sema(Builder& b, std::vector<SemaFile> files) {
 SemaResult run_sema1(Builder& b, AstCompilationUnit* cu,
                      const std::string& path = "主.t") {
   return run_sema(b, {{cu, path}});
+}
+
+SemaResult run_sema_with_bindings(Builder& b,
+                                  std::vector<SemaFile> files,
+                                  const BindingTable& bindings) {
+  SemaResult r;
+  r.unit = files.empty() ? nullptr : files[0].unit;
+  auto sema = std::make_unique<Sema>(files, b.arena, bindings, r.diags);
+  r.ok = sema->run();
+  r.sema = std::move(sema);
+  return r;
+}
+
+// Exception bindings for the stage-3 W2 Java-try tests: a Throwable
+// chain (Throwable.getMessage included: #错误<信息> needs it) plus a
+// non-exception class; IOException maps to error code 2.
+BindingTable make_exception_bindings() {
+  BindingTable t;
+  Diagnostics d;
+  BindingOptions opts;
+  auto add = [&](const std::string& name, const std::string& super,
+                 std::vector<ParsedMethod> methods = {}) {
+    ParsedClass pc;
+    pc.binary_name = name;
+    pc.super_name = super;
+    pc.access_flags = 0x0021;
+    pc.major = 52;
+    pc.methods = std::move(methods);
+    pc.sha256 = "test-" + name;
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = name + ".class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  };
+  ParsedMethod get_message;
+  get_message.name = "getMessage";
+  get_message.descriptor = "()Ljava/lang/String;";
+  get_message.access_flags = 0x0001;
+  JvmTypeRef str_ret;
+  str_ret.kind = JvmTypeRef::Kind::Object;
+  str_ret.binary_name = "java/lang/String";
+  get_message.return_type = str_ret;
+  add("java/lang/Throwable", "java/lang/Object", {get_message});
+  add("java/lang/Exception", "java/lang/Throwable");
+  add("java/io/IOException", "java/lang/Exception");
+  add("java/lang/NullPointerException", "java/lang/Exception");
+  add("com/example/Foo", "java/lang/Object");
+  t.add_exception_mappings({{"java/io/IOException", 2}});
+  return t;
+}
+
+// --- Java-try AST builders (stage-3 W2) -----------------------------------
+
+JavaNewExpr* java_new(Builder& b, const std::string& type) {
+  auto* e = b.mk<JavaNewExpr>();
+  e->type = b.tref(type);
+  return e;
+}
+
+JavaThrowStmt* java_throw(Builder& b, AstExpr* expr) {
+  auto* s = b.mk<JavaThrowStmt>();
+  s->expr = expr;
+  return s;
+}
+
+JavaTryStmt::CatchClause catch_clause(
+    Builder& b, std::vector<std::string> types, const std::string& var,
+    BlockStmt* block) {
+  JavaTryStmt::CatchClause c;
+  for (const auto& t : types) c.types.push_back(b.tref(t));
+  c.var_name = var;
+  c.block = block;
+  return c;
+}
+
+JavaTryStmt* java_try(
+    Builder& b, BlockStmt* try_block,
+    std::vector<JavaTryStmt::CatchClause> catches,
+    BlockStmt* finally_block = nullptr) {
+  auto* s = b.mk<JavaTryStmt>();
+  s->try_block = try_block;
+  s->catches = std::move(catches);
+  s->finally_block = finally_block;
+  return s;
+}
+
+JavaRefExpr* java_error_ref(Builder& b, const std::string& which) {
+  auto* e = b.mk<JavaRefExpr>();
+  e->ref.kind = CodeRefKind::Error;
+  e->ref.text = which;
+  return e;
+}
+
+JavaExprStmt* java_expr_stmt(Builder& b, AstExpr* e) {
+  auto* s = b.mk<JavaExprStmt>();
+  s->expr = e;
+  return s;
+}
+
+// Run sema on one method whose body holds the given Java statements.
+SemaResult run_java(Builder& b, std::vector<AstStmt*> stmts,
+                    BindingTable& bindings) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(stmts))));
+  cu->classes.push_back(c);
+  return run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+}
+
+JavaTryStmt* first_try_stmt(SemaResult& r) {
+  MethodDecl* m = method_at(r.unit, 0, 0);
+  return dynamic_cast<JavaTryStmt*>(body_of(m)->stmts[0]);
 }
 
 // --- tests ------------------------------------------------------------------
@@ -887,6 +1004,247 @@ void test_async_return_type_declared() {
 
 }  // namespace
 
+// --- Java try-catch-finally (stage-3 W2) -----------------------------------
+
+void test_java_try_single_catch_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(r.ok, "java_try_single_catch_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  JavaTryStmt* t = first_try_stmt(r);
+  check(t != nullptr && t->catches.size() == 1 &&
+            t->catches[0].type_binaries.size() == 1 &&
+            t->catches[0].type_binaries[0] == "java/io/IOException",
+        "java_try_catch_type_binaries_filled");
+}
+
+void test_java_try_multi_catch_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException", "NullPointerException"},
+                              "e", b.block({}))})},
+      bindings);
+  check(r.ok, "java_try_multi_catch_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  JavaTryStmt* t = first_try_stmt(r);
+  check(t != nullptr && t->catches.size() == 1 &&
+            t->catches[0].type_binaries.size() == 2 &&
+            t->catches[0].type_binaries[0] == "java/io/IOException" &&
+            t->catches[0].type_binaries[1] ==
+                "java/lang/NullPointerException",
+        "java_try_multi_catch_type_binaries_filled");
+}
+
+void test_java_try_finally_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException"}, "e", b.block({}))},
+                b.block({}))},
+      bindings);
+  check(r.ok, "java_try_finally_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_try_unreachable_subtype() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"Exception"}, "e", b.block({})),
+                 catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-513"),
+        "java_try_unreachable_subtype",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_try_unreachable_equal() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException"}, "e", b.block({})),
+                 catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-513"),
+        "java_try_unreachable_equal",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_try_multi_duplicate() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException", "IOException"}, "e",
+                              b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-513"),
+        "java_try_multi_duplicate",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_try_catch_unbound() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"NoSuchException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-514"),
+        "java_try_catch_unbound",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_try_catch_non_exception() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"Foo"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-514"),
+        "java_try_catch_non_exception",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_throw_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b, {java_try(b, b.block({java_throw(b, java_new(b, "IOException"))}),
+                   {catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(r.ok, "java_throw_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_throw_null_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  auto* null_lit = b.mk<NullLiteral>();
+  SemaResult r = run_java(
+      b, {java_try(b, b.block({java_throw(b, null_lit)}),
+                   {catch_clause(b, {"NullPointerException"}, "e",
+                                 b.block({}))})},
+      bindings);
+  check(r.ok, "java_throw_null_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_throw_non_exception() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b, {java_try(b, b.block({java_throw(b, java_new(b, "Foo"))}),
+                   {catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-514"),
+        "java_throw_non_exception",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_throw_unbound() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b, {java_try(b, b.block({java_throw(b, java_new(b, "NoSuch"))}),
+                   {catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-301") &&
+            !has_code(r.diags, "TD-F-514"),
+        "java_throw_unbound",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// #错误<码> folds to the mapped code (2); unmapped folds to generic 1.
+void test_java_error_code_mapped() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* ref = java_error_ref(b, "码");
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException"}, "e",
+                              b.block({java_expr_stmt(b, ref)}))})},
+      bindings);
+  check(r.ok && ref->ref.const_value == "2", "java_error_code_mapped",
+        r.ok ? ("const_value=" + ref->ref.const_value)
+             : dump_diags(r.diags));
+}
+
+void test_java_error_code_unmapped() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* ref = java_error_ref(b, "码");
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"NullPointerException"}, "e",
+                              b.block({java_expr_stmt(b, ref)}))})},
+      bindings);
+  check(r.ok && ref->ref.const_value == "1", "java_error_code_unmapped",
+        r.ok ? ("const_value=" + ref->ref.const_value)
+             : dump_diags(r.diags));
+}
+
+void test_java_error_code_multi() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* ref = java_error_ref(b, "码");
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException", "NullPointerException"},
+                              "e", b.block({java_expr_stmt(b, ref)}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-402"),
+        "java_error_code_multi",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_error_info_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* ref = java_error_ref(b, "信息");
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException"}, "e",
+                              b.block({java_expr_stmt(b, ref)}))})},
+      bindings);
+  check(r.ok && !ref->ref.binding_id.empty(), "java_error_info_ok",
+        r.ok ? ("binding_id=" + ref->ref.binding_id)
+             : dump_diags(r.diags));
+}
+
+void test_java_error_outside_catch() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* ref = java_error_ref(b, "码");
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({java_expr_stmt(b, ref)}),
+                {catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-402"),
+        "java_error_outside_catch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
 int main() {
   test_name_local_shadows_field();
   test_name_same_package();
@@ -917,6 +1275,23 @@ int main() {
   test_await_outside_async();
   test_async_return_value();
   test_async_return_type_declared();
+  test_java_try_single_catch_ok();
+  test_java_try_multi_catch_ok();
+  test_java_try_finally_ok();
+  test_java_try_unreachable_subtype();
+  test_java_try_unreachable_equal();
+  test_java_try_multi_duplicate();
+  test_java_try_catch_unbound();
+  test_java_try_catch_non_exception();
+  test_java_throw_ok();
+  test_java_throw_null_ok();
+  test_java_throw_non_exception();
+  test_java_throw_unbound();
+  test_java_error_code_mapped();
+  test_java_error_code_unmapped();
+  test_java_error_code_multi();
+  test_java_error_info_ok();
+  test_java_error_outside_catch();
   std::cout << "sema: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

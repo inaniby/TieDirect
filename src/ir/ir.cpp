@@ -102,7 +102,7 @@ std::string IrValue::to_string() const {
 
 bool ir_op_is_terminator(IrOp op) {
   return op == IrOp::Jump || op == IrOp::Branch || op == IrOp::Return ||
-         op == IrOp::Unreachable;
+         op == IrOp::Unreachable || op == IrOp::Throw;
 }
 
 const char* ir_op_name(IrOp op) {
@@ -156,6 +156,8 @@ const char* ir_op_name(IrOp op) {
     case IrOp::CheckCast: return "check_cast";
     case IrOp::Box: return "box";
     case IrOp::Unbox: return "unbox";
+    case IrOp::Throw: return "throw";
+    case IrOp::MoveException: return "move_exception";
   }
   return "nop";
 }

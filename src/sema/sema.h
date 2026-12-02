@@ -100,6 +100,17 @@ class Sema {
   void set_compile_time(const std::string& t) { compile_time_ = t; }
   const std::string& compile_time() const { return compile_time_; }
 
+  // ---- @code Java 子集（第 3 段 W2/W3）----
+  // Java 类型名（"a/b/C"、"a.b.C"、简单名 "C"、.d.t 中文名）解析为
+  // 绑定记录；不可解析时返回 nullptr（`ambiguous` 置真表示简单名
+  // 多义，java/lang/* 优先后仍多义）。调用方按语境报 TD-F-301/
+  // TD-F-514。
+  const ClassRecord* resolve_java_type_name(const std::string& name,
+                                            bool* ambiguous);
+  // 该 Java 类型名的静态类型（绑定类 → Class 类型；Tiecode 类名 →
+  // 其类类型；不可解析 → nullptr，不报错）。
+  const Type* java_type_from_name(const std::string& name);
+
  private:
   // -- Enter pass ------------------------------------------------------------
   void enter();
@@ -141,6 +152,12 @@ class Sema {
     int loop_depth = 0;
     Scope* scope = nullptr;  // innermost lexical scope (owned by caller)
     std::string file_path;
+    // @code Java 检查上下文（第 3 段 W2）：当前 catch 块的异常类型
+    // （二进制名；空 = 不在 catch 块内）与 catch 变量名；多类型
+    // catch 时 java_catch_multi 为真（#错误<码> 无法静态确定）。
+    std::string java_catch_exception;
+    std::string java_catch_var;
+    bool java_catch_multi = false;
   };
 
   // -- Attribute pass ---------------------------------------------------------
@@ -178,6 +195,17 @@ class Sema {
   const Type* check_field_access(FieldAccessExpr& e, Ctx& ctx);
   const Type* check_binary(BinaryExpr& e, Ctx& ctx);
   const Type* check_assign(BinaryExpr& e, Ctx& ctx);
+  // ---- @code Java 子集检查（第 3 段 W2：try/throw；W3：匿名类/lambda/
+  // 生命周期覆写）----
+  // Java 表达式检查（返回静态类型；不可确定时返回 nullptr，不报错——
+  // Java 调用/运算符的完整类型检查是 W4 合成方法降法的事，W2 只做
+  // 结构、#引用点与局部变量检查）。
+  const Type* check_java_expr(AstExpr* e, Ctx& ctx);
+  void check_java_try(JavaTryStmt& t, Ctx& ctx);
+  void check_java_throw(JavaThrowStmt& t, Ctx& ctx);
+  void check_java_var_decl(JavaVarDecl& d, Ctx& ctx);
+  // 为 Java 表达式构造 # 引用点的求解上下文（含当前 catch 信息）。
+  CodeBContext code_ctx_for(Ctx& ctx);
   // Deep-copy an expression subtree into the arena (default-arg cloning).
   AstExpr* clone_expr(const AstExpr* e);
   // Find the MethodDecl behind a method Symbol (for default exprs).

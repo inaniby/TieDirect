@@ -78,6 +78,18 @@ std::unique_ptr<IrModule> IrBuilder::build() {
   }
   if (failed_) return nullptr;
 
+  // Bound Java classes named by `new` (stage-3 W2): add external stubs
+  // so the verifier's Alloc check (class must be in the module table)
+  // accepts them. Added here, before the final sort, so class_by_name_
+  // pointers stay valid.
+  for (const std::string& name : external_classes_) {
+    if (class_by_name_.count(name) != 0) continue;
+    IrClass stub;
+    stub.qualified_name = name;
+    stub.is_external = true;
+    module_->classes.push_back(stub);
+  }
+
   std::sort(module_->classes.begin(), module_->classes.end(),
             [](const IrClass& a, const IrClass& b) {
               return a.qualified_name < b.qualified_name;
@@ -589,13 +601,36 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
       return;
     }
     case HirStmt::Kind::Return: {
+      // Evaluate the return value first, then run the finally blocks
+      // of enclosing try entries (innermost first) before returning
+      // (Java semantics). The value is parked in the innermost try's
+      // pending-return slot so the finally code cannot clobber it; a
+      // return inside a finally overwrites the same slot (finally's
+      // return wins) and closes the block, so the outer return below
+      // is skipped via current_closed.
       IrInstruction ret;
       ret.op = IrOp::Return;
       ret.range = stmt.range;
       if (stmt.expr != nullptr) {
         IrValue value = lower_expr(*stmt.expr, st);
         if (failed_) return;
+        if (!st.tries.empty()) {
+          uint32_t slot = return_slot_for(st, stmt.range);
+          if (failed_) return;
+          if (slot != 0) {
+            store_local(st, slot, value, stmt.range);
+            run_finallys_for_exit(st, stmt.range, -1);
+            if (current_closed(st)) return;
+            IrValue saved = load_local(st, slot, value.type, stmt.range);
+            ret.operands.push_back(saved);
+            emit(st, ret);
+            return;
+          }
+        }
         ret.operands.push_back(value);
+      } else if (!st.tries.empty()) {
+        run_finallys_for_exit(st, stmt.range, -1);
+        if (current_closed(st)) return;
       }
       emit(st, ret);
       return;
@@ -1081,7 +1116,14 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
         error(stmt.range, "内部错误：循环外出现退出循环（Sema 应已报错）");
         return;
       }
-      jump_to(st, st.loops.back().first, stmt.range);
+      uint32_t target = st.loops.back().first;
+      // A break only runs the finallys of try entries entered inside
+      // the target loop (loop_depth == current loop depth); a try
+      // outside the loop is not exited by the break.
+      run_finallys_for_exit(st, stmt.range,
+                            static_cast<int>(st.loops.size()));
+      if (current_closed(st)) return;
+      jump_to(st, target, stmt.range);
       return;
     }
     case HirStmt::Kind::Continue: {
@@ -1089,7 +1131,39 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
         error(stmt.range, "内部错误：循环外出现跳过循环（Sema 应已报错）");
         return;
       }
-      jump_to(st, st.loops.back().second, stmt.range);
+      uint32_t target = st.loops.back().second;
+      run_finallys_for_exit(st, stmt.range,
+                            static_cast<int>(st.loops.size()));
+      if (current_closed(st)) return;
+      jump_to(st, target, stmt.range);
+      return;
+    }
+    case HirStmt::Kind::Try:
+      lower_try_stmt(stmt, st);
+      return;
+    case HirStmt::Kind::Throw: {
+      // `throw <expr>`: the exception value is thrown as-is. The
+      // enclosing try regions (recorded by lower_try_stmt) route it to
+      // the matching catch handler; the finally is run by the DEX
+      // catch-all handler, not inlined here. `throw null` throws a
+      // null reference (Java semantics: the runtime turns it into a
+      // NullPointerException at the throw site).
+      IrValue value;
+      if (stmt.expr != nullptr) {
+        value = lower_expr(*stmt.expr, st);
+        if (failed_) return;
+      } else {
+        // `throw` with no expression (should not happen after Sema;
+        // `throw null` lowers its NullLit normally): a null object ref.
+        IrType obj;
+        obj.kind = IrTypeKind::Object;
+        value = zero_value(obj, stmt.range);
+      }
+      IrInstruction th;
+      th.op = IrOp::Throw;
+      th.range = stmt.range;
+      th.operands.push_back(value);
+      emit(st, th);
       return;
     }
     case HirStmt::Kind::Subscribe: {
@@ -1318,6 +1392,12 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       alloc.result = new_temp(st, ir_type_from(e.type), e.range);
       alloc.class_name = e.target_type->qualified_name;
       alloc.range = e.range;
+      // A `new` of a bound Java class (stage-3 W2): the class is not a
+      // Tiecode class in this module, so record it for the external
+      // stub added at the end of build(). Sema already proved the
+      // class exists in the binding table, so this cannot be a typo.
+      if (find_class(alloc.class_name) == nullptr)
+        external_classes_.insert(alloc.class_name);
       IrValue out = alloc.result;
       emit(st, alloc);
       return out;
@@ -1551,6 +1631,8 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
         case CodeRefKind::Expr:
         case CodeRefKind::Get:
         case CodeRefKind::Set:
+        case CodeRefKind::Error:
+          // #错误 应由 HIR 段的 Desugar 折叠为常量/调用，不应到达 IR。
           error(e.range,
                 "内部错误：该 # 引用不能作为值使用（应由 @code 调用消耗）");
           return IrValue{};
@@ -1772,6 +1854,288 @@ IrValue IrBuilder::lower_code_call(const HirStmt& stmt, FuncState& st) {
     store_local(st, slot, out, stmt.range);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Try-catch-finally lowering (stage-3 W2)
+// ---------------------------------------------------------------------------
+
+IrType IrBuilder::ir_type_from_descriptor(const std::string& desc) {
+  IrType t;
+  if (desc.empty()) return t;
+  switch (desc[0]) {
+    case 'V': t.kind = IrTypeKind::Void; return t;
+    case 'Z': t.kind = IrTypeKind::Bool; return t;
+    case 'B': t.kind = IrTypeKind::I8; return t;
+    case 'S': t.kind = IrTypeKind::I16; return t;
+    case 'C': t.kind = IrTypeKind::U16; return t;
+    case 'I': t.kind = IrTypeKind::I32; return t;
+    case 'J': t.kind = IrTypeKind::I64; return t;
+    case 'F': t.kind = IrTypeKind::F32; return t;
+    case 'D': t.kind = IrTypeKind::F64; return t;
+    case 'L': {
+      size_t semi = desc.find(';');
+      if (semi == std::string::npos) return t;
+      std::string binary = desc.substr(1, semi - 1);
+      if (binary == "java/lang/String") {
+        t.kind = IrTypeKind::Text;
+        return t;
+      }
+      t.kind = IrTypeKind::Class;
+      std::replace(binary.begin(), binary.end(), '/', '.');
+      t.qualified_name = binary;
+      return t;
+    }
+    case '[': {
+      t.kind = IrTypeKind::Array;
+      t.element = std::make_shared<IrType>(
+          ir_type_from_descriptor(desc.substr(1)));
+      return t;
+    }
+    default: return t;
+  }
+}
+
+uint32_t IrBuilder::return_slot_for(FuncState& st,
+                                    const SourceRange& range) {
+  if (st.tries.empty()) return 0;
+  if (is_void(st.ir->signature.return_type)) return 0;
+  FuncState::TryEntry& entry = st.tries.back();
+  if (entry.return_slot == 0) {
+    std::string name = "__try_ret#" +
+                       std::to_string(st.ir->locals.size());
+    entry.return_slot =
+        alloc_slot(st, name, st.ir->signature.return_type);
+  }
+  (void)range;
+  return entry.return_slot;
+}
+
+void IrBuilder::run_finallys_for_exit(FuncState& st,
+                                      const SourceRange& range,
+                                      int loop_depth) {
+  (void)range;  // finally blocks carry their own ranges
+  // Innermost first, by index (not iterators): lowering a finally may
+  // push/pop try entries for nested trys, which would invalidate an
+  // iterator; indices are stable because nested trys balance their
+  // push/pop. A finally is marked in `finallys_inlining` while it is
+  // inlined, so an exit inside it does not re-run the same finally
+  // (it still runs the outer ones). Stop when the block closes (a
+  // finally returned or threw -- the pending exit is discarded).
+  for (int i = static_cast<int>(st.tries.size()) - 1; i >= 0; --i) {
+    if (failed_ || current_closed(st)) return;
+    if (i >= static_cast<int>(st.tries.size())) continue;
+    const HirStmt* fin = st.tries[static_cast<size_t>(i)].finally_stmt;
+    if (loop_depth >= 0 &&
+        st.tries[static_cast<size_t>(i)].loop_depth !=
+            static_cast<size_t>(loop_depth))
+      continue;
+    if (fin == nullptr) continue;
+    if (st.finallys_inlining.count(fin) != 0) continue;
+    st.finallys_inlining.insert(fin);
+    lower_block(*fin, st);
+    st.finallys_inlining.erase(fin);
+  }
+}
+
+void IrBuilder::lower_try_stmt(const HirStmt& stmt, FuncState& st) {
+  const bool has_finally = stmt.finally_block != nullptr;
+  const bool has_catches = !stmt.catches.empty();
+  // A try with neither catches nor finally is just its body.
+  if (!has_finally && !has_catches) {
+    if (stmt.try_block != nullptr) lower_block(*stmt.try_block, st);
+    return;
+  }
+  // Fresh block for the try body: the region starts here (the current
+  // block may already hold earlier statements).
+  uint32_t try_bb = new_block(st, stmt.range);
+  fallthrough_to(st, try_bb, stmt.range);
+  st.current_block = try_bb;
+  uint32_t start_bb = try_bb;
+
+  // Push the try entry: exits inside the body/catch bodies run the
+  // finally through this entry (loop_depth recorded for break/continue).
+  FuncState::TryEntry entry;
+  entry.finally_stmt = stmt.finally_block.get();
+  entry.loop_depth = st.loops.size();
+  st.tries.push_back(entry);
+
+  // Try body.
+  if (stmt.try_block != nullptr) lower_block(*stmt.try_block, st);
+  if (failed_) {
+    st.tries.pop_back();
+    return;
+  }
+  // Continuation block after the try (first block outside region 1).
+  uint32_t after_bb = new_block(st, stmt.range);
+  // Normal exit of the try body: run the finally inline, then join.
+  if (!current_closed(st)) {
+    if (has_finally) lower_block(*stmt.finally_block, st);
+    fallthrough_to(st, after_bb, stmt.range);
+  }
+  if (failed_) {
+    st.tries.pop_back();
+    return;
+  }
+
+  // Catch handlers (in source order). Each handler block starts with
+  // MoveException; the caught exception is stored into the catch
+  // variable's slot, then the catch block runs in a scope where the
+  // variable is bound. The catch bodies are covered by region 2 (when
+  // a finally exists) with the catch-all handler.
+  std::vector<IrTryHandler> typed_handlers;
+  uint32_t first_catch_bb = 0;
+  for (const auto& c : stmt.catches) {
+    uint32_t handler_bb = new_block(st, stmt.range);
+    if (first_catch_bb == 0) first_catch_bb = handler_bb;
+    st.current_block = handler_bb;
+    // The catch variable's static type: the single catch type, or
+    // Throwable for a multi-catch (the common supertype; the first
+    // type would be wrong when a later type is not its subtype).
+    IrType catch_type;
+    if (c.type_descs.size() == 1) {
+      catch_type = ir_type_from_descriptor(c.type_descs[0]);
+    } else {
+      catch_type.kind = IrTypeKind::Class;
+      catch_type.qualified_name = "java.lang.Throwable";
+    }
+    IrInstruction mv;
+    mv.op = IrOp::MoveException;
+    mv.result = new_temp(st, catch_type, stmt.range);
+    mv.range = stmt.range;
+    IrValue caught = mv.result;
+    emit(st, mv);
+    // Catch variable slot (fresh per clause).
+    uint32_t var_slot = 0;
+    if (!c.var_name.empty()) {
+      std::string slot_name = c.var_name + "#" +
+                              std::to_string(st.ir->locals.size());
+      var_slot = alloc_slot(st, slot_name, catch_type);
+      store_local(st, var_slot, caught, stmt.range);
+    }
+    st.scopes.push_back({});
+    if (var_slot != 0) st.scopes.back()[c.var_name] = var_slot;
+    if (c.block != nullptr) lower_block(*c.block, st);
+    st.scopes.pop_back();
+    if (failed_) {
+      st.tries.pop_back();
+      return;
+    }
+    // Normal exit of the catch body: run the finally inline, then join.
+    if (!current_closed(st)) {
+      if (has_finally) lower_block(*stmt.finally_block, st);
+      fallthrough_to(st, after_bb, stmt.range);
+    }
+    if (failed_) {
+      st.tries.pop_back();
+      return;
+    }
+    for (const std::string& desc : c.type_descs) {
+      IrTryHandler h;
+      h.type_desc = desc;
+      h.handler_bb = handler_bb;
+      typed_handlers.push_back(h);
+    }
+  }
+  uint32_t catch_end_bb = st.next_block;
+
+  // Catch-all handler (finally) for the exception path, shared by
+  // region 1 (try body) and region 2 (catch bodies). MoveException ->
+  // pending slot -> inline finally -> rethrow the pending exception.
+  // The try entry is popped first, so a return/throw inside this
+  // finally does not re-trigger the same finally.
+  uint32_t finally_handler_bb = 0;
+  if (has_finally) {
+    st.tries.pop_back();
+    finally_handler_bb = new_block(st, stmt.range);
+    st.current_block = finally_handler_bb;
+    IrType obj;
+    obj.kind = IrTypeKind::Object;
+    IrInstruction mv;
+    mv.op = IrOp::MoveException;
+    mv.result = new_temp(st, obj, stmt.range);
+    mv.range = stmt.range;
+    IrValue pending = mv.result;
+    emit(st, mv);
+    std::string slot_name = "__try_pending#" +
+                            std::to_string(st.ir->locals.size());
+    uint32_t pending_slot = alloc_slot(st, slot_name, obj);
+    store_local(st, pending_slot, pending, stmt.range);
+    lower_block(*stmt.finally_block, st);
+    if (failed_) return;
+    if (!current_closed(st)) {
+      IrValue rethrow = load_local(st, pending_slot, obj, stmt.range);
+      IrInstruction th;
+      th.op = IrOp::Throw;
+      th.range = stmt.range;
+      th.operands.push_back(rethrow);
+      emit(st, th);
+    }
+  } else {
+    st.tries.pop_back();
+  }
+
+  // Record the regions (sorted by start_bb; the try-body region first).
+  // The join block is the region-1 end in the normal case. When every
+  // exit is closed (try body and all catch bodies end in return/throw),
+  // no exit jumps to the join block: it is empty and unreachable, so
+  // remove it (otherwise verify_ir flags it) and end region 1 at the
+  // first handler block instead. The current block is then left on a
+  // closed block, so the caller's dead-code check stops lowering
+  // further statements in this list (they are unreachable).
+  bool join_reachable = false;
+  for (const auto& b : st.ir->blocks) {
+    if (b.instructions.empty()) continue;
+    const IrInstruction& term = b.instructions.back();
+    if (term.op == IrOp::Jump && term.operands.size() == 1 &&
+        term.operands[0].kind == IrValue::Kind::ConstInt &&
+        static_cast<uint32_t>(term.operands[0].int_value) == after_bb)
+      join_reachable = true;
+  }
+  uint32_t region1_end = after_bb;
+  if (!join_reachable && block(st, after_bb).instructions.empty()) {
+    region1_end = has_catches ? first_catch_bb : finally_handler_bb;
+    auto& blocks = st.ir->blocks;
+    blocks.erase(std::remove_if(blocks.begin(), blocks.end(),
+                                [&](const IrBasicBlock& b) {
+                                  return b.id == after_bb;
+                                }),
+                 blocks.end());
+    // Leave the current block on a closed block (scan from the back
+    // for one ending in a terminator).
+    for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) {
+      if (!it->instructions.empty() &&
+          ir_op_is_terminator(it->instructions.back().op)) {
+        st.current_block = it->id;
+        break;
+      }
+    }
+  } else {
+    st.current_block = after_bb;
+  }
+  if (has_catches || has_finally) {
+    IrTryRegion region1;
+    region1.start_bb = start_bb;
+    region1.end_bb = region1_end;
+    region1.handlers = typed_handlers;
+    if (has_finally) {
+      IrTryHandler all;
+      all.type_desc = "";
+      all.handler_bb = finally_handler_bb;
+      region1.handlers.push_back(all);
+    }
+    st.ir->tries.push_back(region1);
+  }
+  if (has_finally && has_catches) {
+    IrTryRegion region2;
+    region2.start_bb = first_catch_bb;
+    region2.end_bb = catch_end_bb;
+    IrTryHandler all;
+    all.type_desc = "";
+    all.handler_bb = finally_handler_bb;
+    region2.handlers.push_back(all);
+    st.ir->tries.push_back(region2);
+  }
 }
 
 }  // namespace tiedirect

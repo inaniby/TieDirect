@@ -28,6 +28,14 @@ struct CodeBContext {
   std::string main_package;    // "" when the project declares no main pkg
   std::string source_path;     // project-relative path of this file
   std::string compile_time;    // fixed per compilation (for #sys<time>)
+  // Enclosing catch block (stage-3 W2, for #错误 resolution): the caught
+  // exception's binary name ("" when not inside a catch block) and the
+  // catch variable's name. catch_is_multi: a multi-catch `A | B e` --
+  // #错误<码> cannot fold to one constant there (each type may map to
+  // a different code).
+  std::string catch_exception_binary;
+  std::string catch_var_name;
+  bool catch_is_multi = false;
 };
 
 class CodeBResolver {
@@ -58,6 +66,10 @@ class CodeBResolver {
   bool resolve_expr(CodeRef& ref, const CodeBContext& ctx);
   bool resolve_get_set(CodeRef& ref, const CodeBContext& ctx);
   bool resolve_sys(CodeRef& ref, const CodeBContext& ctx);
+  // #错误<码|信息> (stage-3 W2): only inside a catch block; <码> folds
+  // to the mapped error code (generic 1 when unmapped), <信息> resolves
+  // to the java/lang/Throwable.getMessage binding.
+  bool resolve_error(CodeRef& ref, const CodeBContext& ctx);
   // Heuristic subset check on the raw Java fragment text.
   bool fragment_is_subset(const std::string& text, SourceRange range,
                           const std::string& file_path);

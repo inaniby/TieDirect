@@ -83,7 +83,9 @@ struct HirStmt {
     Continue, Subscribe, RegisterEvent, TriggerEvent, CodeCall,
     StoreField,  // object.field = value (used by create lowering)
     StoreElem,   // object[index] = value (array element store)
-    CallStmt     // a call executed for effect (init sequences)
+    CallStmt,    // a call executed for effect (init sequences)
+    Try,         // try-catch-finally (stage-3 W2, @code Java subset)
+    Throw        // throw <exception expr> (stage-3 W2; uses `expr`)
   };
   Kind kind = Kind::Block;
   SourceRange range;
@@ -157,6 +159,20 @@ struct HirStmt {
     const Type* result_type = nullptr;
   };
   std::unique_ptr<CodeCallData> code_call;
+
+  // Try: try-catch-finally (stage-3 W2). Each catch keeps its type
+  // descriptors (one per multi-catch type, JVM form e.g.
+  // "Ljava/io/IOException;") in source order, the catch variable name,
+  // and the catch block. A finally is a catch-all handler at the DEX
+  // layer; the HIR keeps it as its own block.
+  struct TryCatch {
+    std::vector<std::string> type_descs;
+    std::string var_name;
+    std::unique_ptr<HirStmt> block;
+  };
+  std::unique_ptr<HirStmt> try_block;
+  std::vector<TryCatch> catches;
+  std::unique_ptr<HirStmt> finally_block;
 };
 
 struct HirField {

@@ -1,6 +1,7 @@
 // desugar.cpp -- Desugaring rules.
 #include "desugar.h"
 
+#include <algorithm>
 #include <cctype>
 #include <utility>
 
@@ -563,6 +564,40 @@ std::unique_ptr<HirExpr> Desugar::lower_code_ref(const CodeRef& ref,
     }
     return out;
   }
+  if (ref.kind == CodeRefKind::Error) {
+    // #错误<码>: folded to the mapped error code constant by Sema
+    // (const_value). #错误<信息>: a binding call to
+    // Throwable.getMessage() on the catch variable (LowerCtx carries
+    // the catch variable name + type; set while lowering catch blocks).
+    if (!ref.const_value.empty()) {
+      out->kind = HirExpr::Kind::IntLit;
+      out->int_value = std::stoll(ref.const_value);
+      out->type = interner_.int32_type();
+      return out;
+    }
+    if (!ref.binding_id.empty() && !ctx.java_catch_var.empty()) {
+      auto recv = std::make_unique<HirExpr>();
+      recv->kind = HirExpr::Kind::Local;
+      recv->name = ctx.java_catch_var;
+      recv->range = ref.range;
+      recv->type = ctx.java_catch_type;
+      out->kind = HirExpr::Kind::Call;
+      out->name = "getMessage";
+      out->is_binding = true;
+      out->binding_id = ref.binding_id;
+      out->object = std::move(recv);
+      out->type = interner_.text_type();
+      FunctionSignature sig;
+      sig.name = "getMessage";
+      sig.return_type = interner_.text_type();
+      out->signature = sig;
+      return out;
+    }
+    diags_.error("TD-I-102",
+                 "#错误 脱糖失败（须在 catch 块内使用，Sema 应已报错）",
+                 ref.range, ctx.file_path);
+    return nullptr;
+  }
   if (ref.kind == CodeRefKind::This) {
     out->kind = HirExpr::Kind::Local;
     out->name = "本对象";
@@ -713,6 +748,991 @@ std::unique_ptr<HirStmt> Desugar::desugar_code(const CodeStmt& code,
   stmt->range = code.range;
   stmt->code_call = std::move(data);
   return stmt;
+}
+
+// ---------------------------------------------------------------------------
+// @code Java 子集脱糖（第 3 段 W2）
+// ---------------------------------------------------------------------------
+
+namespace {
+// Java primitive type name -> Tiecode type (mirrors sema's mapping:
+// byte/short/char have no dedicated Tiecode form; byte takes u8,
+// short/char take i32; String takes text).
+const Type* java_primitive_type(const std::string& name,
+                                TypeInterner& interner) {
+  if (name == "boolean") return interner.bool_type();
+  if (name == "byte") return interner.uint8_type();
+  if (name == "short" || name == "char" || name == "int")
+    return interner.int32_type();
+  if (name == "long") return interner.int64_type();
+  if (name == "float") return interner.float32_type();
+  if (name == "double") return interner.float64_type();
+  if (name == "void") return interner.void_type();
+  if (name == "String") return interner.text_type();
+  return nullptr;
+}
+// Unique synthetic local name per source site (ternary / do-while temps):
+// nested sites get different names, so the IR's per-declaration fresh
+// slot never collides (unlike the fixed "__obj" of desugar_create).
+std::string synth_name(const char* base, const SourceRange& range) {
+  return std::string("__") + base + "_" +
+         std::to_string(range.begin.line) + "_" +
+         std::to_string(range.begin.column);
+}
+}  // namespace
+
+const Type* Desugar::java_type_from_name(const std::string& name) {
+  if (const Type* prim = java_primitive_type(name, interner_)) return prim;
+  if (const ClassRecord* rec = resolve_java_class(name)) {
+    std::string dotted = rec->binary_name;
+    std::replace(dotted.begin(), dotted.end(), '/', '.');
+    return interner_.class_type(dotted);
+  }
+  if (const Symbol* cls = table_.lookup_class(name)) return cls->type;
+  return nullptr;
+}
+
+const Type* Desugar::java_type_from_ref(const TypeRef* ref) {
+  if (ref == nullptr) return nullptr;
+  if (ref->array_element != nullptr) {
+    const Type* elem = java_type_from_ref(ref->array_element);
+    if (elem == nullptr) return nullptr;
+    return interner_.array_of(elem);
+  }
+  if (ref->is_empty) return interner_.void_type();
+  return java_type_from_name(ref->name);
+}
+
+const ClassRecord* Desugar::resolve_java_class(const std::string& name) {
+  std::string slashed = name;
+  std::replace(slashed.begin(), slashed.end(), '.', '/');
+  if (const ClassRecord* rec = bindings_.find_class(slashed)) return rec;
+  // Simple name: scan by last segment; java/lang/* wins on ties.
+  std::string simple = name;
+  size_t slash = simple.rfind('/');
+  if (slash != std::string::npos) simple = simple.substr(slash + 1);
+  size_t dot = simple.rfind('.');
+  if (dot != std::string::npos) simple = simple.substr(dot + 1);
+  const ClassRecord* found = nullptr;
+  bool found_java_lang = false;
+  int count = 0;
+  for (const ClassRecord& rec : bindings_.classes()) {
+    std::string last = rec.binary_name;
+    size_t s = last.rfind('/');
+    if (s != std::string::npos) last = last.substr(s + 1);
+    if (last != simple) continue;
+    ++count;
+    bool is_java_lang = rec.binary_name.rfind("java/lang/", 0) == 0;
+    if (found == nullptr || (is_java_lang && !found_java_lang)) {
+      found = &rec;
+      found_java_lang = is_java_lang;
+    }
+  }
+  if (count == 0) return nullptr;
+  if (count > 1 && !found_java_lang) return nullptr;  // ambiguous
+  return found;
+}
+
+const Type* Desugar::descriptor_type(const std::string& desc) {
+  if (desc.empty()) return nullptr;
+  switch (desc[0]) {
+    case 'V': return interner_.void_type();
+    case 'Z': return interner_.bool_type();
+    case 'B': return interner_.uint8_type();
+    case 'S': case 'C': case 'I': return interner_.int32_type();
+    case 'J': return interner_.int64_type();
+    case 'F': return interner_.float32_type();
+    case 'D': return interner_.float64_type();
+    case 'L': {
+      size_t semi = desc.find(';');
+      if (semi == std::string::npos) return nullptr;
+      std::string binary = desc.substr(1, semi - 1);
+      if (binary == "java/lang/String") return interner_.text_type();
+      std::string dotted = binary;
+      std::replace(dotted.begin(), dotted.end(), '/', '.');
+      return interner_.class_type(dotted);
+    }
+    case '[': {
+      const Type* elem = descriptor_type(desc.substr(1));
+      return elem != nullptr ? interner_.array_of(elem) : nullptr;
+    }
+    default: return nullptr;
+  }
+}
+
+// Parse one field type out of a method descriptor at `pos`; returns the
+// type descriptor text and advances `pos` past it.
+static std::string parse_one_field_type(const std::string& desc, size_t& pos) {
+  if (pos >= desc.size()) return "";
+  size_t start = pos;
+  char c = desc[pos];
+  if (c == 'L') {
+    size_t semi = desc.find(';', pos);
+    if (semi == std::string::npos) return "";
+    pos = semi + 1;
+    return desc.substr(start, pos - start);
+  }
+  if (c == '[') {
+    ++pos;
+    std::string elem = parse_one_field_type(desc, pos);
+    if (elem.empty()) return "";
+    return desc.substr(start, pos - start);
+  }
+  ++pos;
+  return desc.substr(start, 1);
+}
+
+FunctionSignature Desugar::signature_from_descriptor(
+    const std::string& name, const std::string& descriptor) {
+  FunctionSignature sig;
+  sig.name = name;
+  size_t open = descriptor.find('(');
+  size_t close = descriptor.find(')');
+  if (open == std::string::npos || close == std::string::npos ||
+      close < open) {
+    sig.return_type = interner_.void_type();
+    return sig;
+  }
+  size_t pos = open + 1;
+  while (pos < close) {
+    std::string one = parse_one_field_type(descriptor, pos);
+    if (one.empty()) break;
+    ParamSig p;
+    p.type = descriptor_type(one);
+    sig.params.push_back(p);
+  }
+  sig.return_type = descriptor_type(descriptor.substr(close + 1));
+  if (sig.return_type == nullptr) sig.return_type = interner_.void_type();
+  return sig;
+}
+
+std::string Desugar::type_descriptor(const Type* t) {
+  if (t == nullptr) return "Ljava/lang/Object;";
+  switch (t->kind) {
+    case TypeKind::Bool: return "Z";
+    case TypeKind::Int8: case TypeKind::UInt8: return "B";
+    case TypeKind::Int16: return "S";
+    case TypeKind::Int32: return "I";
+    case TypeKind::Int64: return "J";
+    case TypeKind::Float32: return "F";
+    case TypeKind::Float64: return "D";
+    case TypeKind::Text: return "Ljava/lang/String;";
+    case TypeKind::Class: {
+      std::string binary = t->qualified_name;
+      std::replace(binary.begin(), binary.end(), '.', '/');
+      return "L" + binary + ";";
+    }
+    case TypeKind::Array: {
+      std::string elem = type_descriptor(t->element);
+      return "[" + elem;
+    }
+    default: return "Ljava/lang/Object;";
+  }
+}
+
+const MethodInfo* Desugar::resolve_java_method(
+    const ClassRecord& cls, const std::string& name,
+    const std::vector<AstExpr*>& args) {
+  // Exact descriptor match on the argument types first.
+  std::string desc = "(";
+  for (const AstExpr* arg : args) desc += type_descriptor(expr_type(arg));
+  desc += ")";
+  if (const MethodInfo* m = bindings_.find_method(cls, name, desc))
+    return m;
+  // Fall back to a unique candidate by name + arity (covers null
+  // arguments and numeric widening; full overload resolution is W4).
+  std::vector<const MethodInfo*> cands =
+      bindings_.find_methods_by_name(cls.binary_name, name);
+  const MethodInfo* found = nullptr;
+  for (const MethodInfo* m : cands) {
+    if (m == nullptr) continue;
+    // Count parameters from the descriptor (varargs `...` counts as one).
+    size_t open = m->descriptor.find('(');
+    size_t close = m->descriptor.find(')');
+    if (open == std::string::npos || close == std::string::npos) continue;
+    size_t pos = open + 1;
+    size_t nparams = 0;
+    while (pos < close) {
+      if (parse_one_field_type(m->descriptor, pos).empty()) break;
+      ++nparams;
+    }
+    if (nparams != args.size()) continue;
+    if (found != nullptr) return nullptr;  // ambiguous
+    found = m;
+  }
+  return found;
+}
+
+// Rewrite `continue` statements inside a classic for body: a continue
+// must run the update expressions first (Java semantics), but the IR's
+// Cond loop jumps straight to the condition on continue. The rewrite
+// runs on the LOWERED HIR tree: each Continue (that belongs to this
+// for, i.e. not inside a nested Loop and not inside a Try) becomes
+// Block{ <freshly lowered updates...>, Continue }. Updates are lowered
+// fresh per site (lower_stmt is pure over the AST). Continues inside a
+// Try are left as-is: a continue there must run the finally before the
+// updates, which needs W4 control-flow desugar -- such continues skip
+// the updates (recorded in the W2 report).
+static std::unique_ptr<HirStmt> rewrite_continues_in_hir(
+    std::unique_ptr<HirStmt> stmt, const LowerCtx& ctx,
+    const Desugar::LowerStmtFn& lower_stmt,
+    const std::vector<AstStmt*>& updates) {
+  if (stmt == nullptr) return nullptr;
+  switch (stmt->kind) {
+    case HirStmt::Kind::Continue: {
+      auto block = std::make_unique<HirStmt>();
+      block->kind = HirStmt::Kind::Block;
+      block->range = stmt->range;
+      for (const AstStmt* upd : updates) {
+        if (upd == nullptr) continue;
+        auto l = lower_stmt(upd, ctx);
+        if (l != nullptr) block->stmts.push_back(std::move(l));
+      }
+      block->stmts.push_back(std::move(stmt));
+      return block;
+    }
+    case HirStmt::Kind::Block: {
+      for (auto& sub : stmt->stmts)
+        sub = rewrite_continues_in_hir(std::move(sub), ctx, lower_stmt,
+                                       updates);
+      return stmt;
+    }
+    case HirStmt::Kind::If: {
+      if (stmt->then_block != nullptr)
+        stmt->then_block = rewrite_continues_in_hir(
+            std::move(stmt->then_block), ctx, lower_stmt, updates);
+      for (auto& ei : stmt->else_ifs)
+        if (ei.block != nullptr)
+          ei.block = rewrite_continues_in_hir(std::move(ei.block), ctx,
+                                              lower_stmt, updates);
+      if (stmt->else_block != nullptr)
+        stmt->else_block = rewrite_continues_in_hir(
+            std::move(stmt->else_block), ctx, lower_stmt, updates);
+      return stmt;
+    }
+    case HirStmt::Kind::Loop:
+    case HirStmt::Kind::Try:
+      // Inner loops own their continues; try blocks keep theirs
+      // (finally ordering, see above).
+      return stmt;
+    default:
+      return stmt;
+  }
+}
+
+std::unique_ptr<HirStmt> Desugar::desugar_java_stmt(
+    const AstStmt* s, const LowerCtx& ctx,
+    const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt) {
+  if (s == nullptr) return nullptr;
+  if (auto* jt = dynamic_cast<const JavaTryStmt*>(s)) {
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::Try;
+    out->range = s->range;
+    if (jt->try_block != nullptr)
+      out->try_block = lower_stmt(jt->try_block, ctx);
+    for (const auto& clause : jt->catches) {
+      HirStmt::TryCatch hc;
+      // Type descriptors from Sema's resolved binary names (parallel
+      // to clause.types); fall back to name resolution when Sema did
+      // not run (defensive; the pipeline always runs Sema first).
+      for (size_t i = 0; i < clause.types.size(); ++i) {
+        std::string binary;
+        if (i < clause.type_binaries.size() &&
+            !clause.type_binaries[i].empty()) {
+          binary = clause.type_binaries[i];
+        } else if (clause.types[i] != nullptr) {
+          if (const ClassRecord* rec =
+                  resolve_java_class(clause.types[i]->name))
+            binary = rec->binary_name;
+        }
+        if (binary.empty()) {
+          diags_.error("TD-I-102",
+                       "catch 类型无法解析（Sema 应已报错）", s->range,
+                       ctx.file_path);
+          return nullptr;
+        }
+        hc.type_descs.push_back("L" + binary + ";");
+      }
+      hc.var_name = clause.var_name;
+      LowerCtx catch_ctx = ctx;
+      catch_ctx.java_catch_var = clause.var_name;
+      if (!hc.type_descs.empty()) {
+        // The catch variable's static type is the first catch type
+        // (multi-catch: the common supertype is not computed in W2;
+        // getMessage is on Throwable, so the first type suffices).
+        std::string binary = hc.type_descs[0].substr(
+            1, hc.type_descs[0].size() - 2);
+        std::string dotted = binary;
+        std::replace(dotted.begin(), dotted.end(), '/', '.');
+        catch_ctx.java_catch_type = interner_.class_type(dotted);
+      }
+      if (clause.block != nullptr)
+        hc.block = lower_stmt(clause.block, catch_ctx);
+      out->catches.push_back(std::move(hc));
+    }
+    if (jt->finally_block != nullptr)
+      out->finally_block = lower_stmt(jt->finally_block, ctx);
+    return out;
+  }
+  if (auto* jth = dynamic_cast<const JavaThrowStmt*>(s)) {
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::Throw;
+    out->range = s->range;
+    if (jth->expr != nullptr) {
+      out->expr = lower_expr(jth->expr, ctx);
+      if (out->expr == nullptr) return nullptr;
+    }
+    return out;
+  }
+  if (auto* jvd = dynamic_cast<const JavaVarDecl*>(s)) {
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::VarDecl;
+    out->range = s->range;
+    out->name = jvd->name;
+    const Type* var_type = nullptr;
+    if (jvd->is_var) {
+      // `var`: Sema inferred the type from the initializer.
+      if (jvd->init != nullptr) var_type = expr_type(jvd->init);
+    } else if (jvd->type != nullptr) {
+      var_type = java_type_from_ref(jvd->type);
+    }
+    if (var_type == nullptr) {
+      diags_.error("TD-I-102",
+                   "Java 局部变量“" + jvd->name + "”类型无法解析（Sema "
+                   "应已报错）",
+                   s->range, ctx.file_path);
+      return nullptr;
+    }
+    out->declared_type = subst_type(var_type, ctx);
+    if (jvd->init != nullptr) {
+      out->init = lower_expr(jvd->init, ctx);
+      if (out->init == nullptr) return nullptr;
+    }
+    return out;
+  }
+  if (auto* jes = dynamic_cast<const JavaExprStmt*>(s)) {
+    if (jes->expr == nullptr) return nullptr;
+    // Assignment / compound-assignment statements lower to Assign /
+    // StoreElem (like the Tiecode path, via lower_assign_java).
+    if (auto* bin = dynamic_cast<BinaryExpr*>(jes->expr)) {
+      if (bin->op == BinaryOp::Assign || bin->op == BinaryOp::AddAssign ||
+          bin->op == BinaryOp::SubAssign ||
+          bin->op == BinaryOp::MulAssign ||
+          bin->op == BinaryOp::DivAssign ||
+          bin->op == BinaryOp::ModAssign ||
+          bin->op == BinaryOp::BitAndAssign ||
+          bin->op == BinaryOp::BitOrAssign ||
+          bin->op == BinaryOp::BitXorAssign) {
+        auto lowered = lower_assign_java(*bin, ctx, lower_expr);
+        if (lowered == nullptr) return nullptr;
+        return lowered;
+      }
+    }
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::ExprStmt;
+    out->range = s->range;
+    out->expr = lower_expr(jes->expr, ctx);
+    if (out->expr == nullptr) return nullptr;
+    return out;
+  }
+  if (auto* jrs = dynamic_cast<const JavaReturnStmt*>(s)) {
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::Return;
+    out->range = s->range;
+    if (jrs->expr != nullptr) {
+      out->expr = lower_expr(jrs->expr, ctx);
+      if (out->expr == nullptr) return nullptr;
+    }
+    return out;
+  }
+  if (auto* jis = dynamic_cast<const JavaIfStmt*>(s)) {
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::If;
+    out->range = s->range;
+    if (jis->cond != nullptr) out->cond = lower_expr(jis->cond, ctx);
+    if (jis->then_block != nullptr)
+      out->then_block = lower_stmt(jis->then_block, ctx);
+    for (const auto& ei : jis->else_ifs) {
+      HirStmt::ElseIf h;
+      if (ei.cond != nullptr) h.cond = lower_expr(ei.cond, ctx);
+      if (ei.block != nullptr) h.block = lower_stmt(ei.block, ctx);
+      out->else_ifs.push_back(std::move(h));
+    }
+    if (jis->else_block != nullptr)
+      out->else_block = lower_stmt(jis->else_block, ctx);
+    return out;
+  }
+  if (auto* jfs = dynamic_cast<const JavaForStmt*>(s)) {
+    if (jfs->is_enhanced) {
+      // Enhanced for over a Java array -> Iter (the IR's Iter kind
+      // handles arrays via ArrayLen). Over a Java Iterable the IR
+      // would call the Tiecode 长度() protocol -- W4.
+      const Type* src_type =
+          jfs->iterable != nullptr ? expr_type(jfs->iterable) : nullptr;
+      const Type* base =
+          src_type != nullptr && src_type->nullable
+              ? src_type->non_nullable(interner_)
+              : src_type;
+      if (base == nullptr || base->kind != TypeKind::Array) {
+        diags_.error("TD-I-102",
+                     "增强 for 目前只支持 Java 数组（Iterable 遍历是 W4）",
+                     s->range, ctx.file_path);
+        return nullptr;
+      }
+      auto out = std::make_unique<HirStmt>();
+      out->kind = HirStmt::Kind::Loop;
+      out->loop_kind = HirStmt::LoopKind::Iter;
+      out->range = s->range;
+      if (jfs->iterable != nullptr)
+        out->loop_source = lower_expr(jfs->iterable, ctx);
+      if (jfs->enhanced_var != nullptr)
+        out->loop_item = jfs->enhanced_var->name;
+      if (jfs->body != nullptr)
+        out->loop_body = lower_stmt(jfs->body, ctx);
+      return out;
+    }
+    // Classic for: Block{ inits..., Loop{Cond, cond, body=Block{
+    // body..., updates... }} } with continues rewritten to run the
+    // updates first (see lower_for_body_with_continue_rewrite).
+    auto block = std::make_unique<HirStmt>();
+    block->kind = HirStmt::Kind::Block;
+    block->range = s->range;
+    for (const AstStmt* init : jfs->inits) {
+      if (init == nullptr) continue;
+      auto l = lower_stmt(init, ctx);
+      if (l != nullptr) block->stmts.push_back(std::move(l));
+    }
+    auto loop = std::make_unique<HirStmt>();
+    loop->kind = HirStmt::Kind::Loop;
+    loop->loop_kind = HirStmt::LoopKind::Cond;
+    loop->range = s->range;
+    if (jfs->cond != nullptr) {
+      loop->loop_cond = lower_expr(jfs->cond, ctx);
+    } else {
+      auto t = std::make_unique<HirExpr>();
+      t->kind = HirExpr::Kind::BoolLit;
+      t->bool_value = true;
+      t->range = s->range;
+      t->type = interner_.bool_type();
+      loop->loop_cond = std::move(t);
+    }
+    auto body_block = std::make_unique<HirStmt>();
+    body_block->kind = HirStmt::Kind::Block;
+    body_block->range = s->range;
+    if (jfs->body != nullptr) {
+      auto lowered_body = lower_stmt(jfs->body, ctx);
+      if (lowered_body != nullptr) {
+        lowered_body = rewrite_continues_in_hir(std::move(lowered_body),
+                                                ctx, lower_stmt,
+                                                jfs->updates);
+        if (lowered_body->kind == HirStmt::Kind::Block) {
+          for (auto& st : lowered_body->stmts)
+            body_block->stmts.push_back(std::move(st));
+        } else {
+          body_block->stmts.push_back(std::move(lowered_body));
+        }
+      }
+    }
+    for (const AstStmt* upd : jfs->updates) {
+      if (upd == nullptr) continue;
+      auto l = lower_stmt(upd, ctx);
+      if (l != nullptr) body_block->stmts.push_back(std::move(l));
+    }
+    loop->loop_body = std::move(body_block);
+    block->stmts.push_back(std::move(loop));
+    return block;
+  }
+  if (auto* jws = dynamic_cast<const JavaWhileStmt*>(s)) {
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::Loop;
+    out->loop_kind = HirStmt::LoopKind::Cond;
+    out->range = s->range;
+    if (jws->cond != nullptr) out->loop_cond = lower_expr(jws->cond, ctx);
+    if (jws->body != nullptr)
+      out->loop_body = lower_stmt(jws->body, ctx);
+    return out;
+  }
+  if (auto* jdws = dynamic_cast<const JavaDoWhileStmt*>(s)) {
+    // do-while: the body runs once before the first condition check.
+    // Block{ __first = true; Loop{Cond, (__first || cond),
+    // body = Block{ __first = false; body... }} }. Continue jumps to
+    // the condition (correct); break exits (correct).
+    std::string first_name = synth_name("do_first", s->range);
+    auto block = std::make_unique<HirStmt>();
+    block->kind = HirStmt::Kind::Block;
+    block->range = s->range;
+    auto decl = std::make_unique<HirStmt>();
+    decl->kind = HirStmt::Kind::VarDecl;
+    decl->range = s->range;
+    decl->name = first_name;
+    decl->declared_type = interner_.bool_type();
+    auto true_lit = std::make_unique<HirExpr>();
+    true_lit->kind = HirExpr::Kind::BoolLit;
+    true_lit->bool_value = true;
+    true_lit->range = s->range;
+    true_lit->type = interner_.bool_type();
+    decl->init = std::move(true_lit);
+    block->stmts.push_back(std::move(decl));
+    auto loop = std::make_unique<HirStmt>();
+    loop->kind = HirStmt::Kind::Loop;
+    loop->loop_kind = HirStmt::LoopKind::Cond;
+    loop->range = s->range;
+    auto first_ref = std::make_unique<HirExpr>();
+    first_ref->kind = HirExpr::Kind::Local;
+    first_ref->name = first_name;
+    first_ref->range = s->range;
+    first_ref->type = interner_.bool_type();
+    if (jdws->cond != nullptr) {
+      auto cond = lower_expr(jdws->cond, ctx);
+      auto or_expr = std::make_unique<HirExpr>();
+      or_expr->kind = HirExpr::Kind::Binary;
+      or_expr->name = "||";
+      or_expr->range = s->range;
+      or_expr->object = std::move(first_ref);
+      or_expr->rhs = std::move(cond);
+      or_expr->type = interner_.bool_type();
+      loop->loop_cond = std::move(or_expr);
+    } else {
+      loop->loop_cond = std::move(first_ref);
+    }
+    auto body_block = std::make_unique<HirStmt>();
+    body_block->kind = HirStmt::Kind::Block;
+    body_block->range = s->range;
+    auto clear = std::make_unique<HirStmt>();
+    clear->kind = HirStmt::Kind::Assign;
+    clear->range = s->range;
+    auto target = std::make_unique<HirExpr>();
+    target->kind = HirExpr::Kind::Local;
+    target->name = first_name;
+    target->range = s->range;
+    target->type = interner_.bool_type();
+    clear->target = std::move(target);
+    auto false_lit = std::make_unique<HirExpr>();
+    false_lit->kind = HirExpr::Kind::BoolLit;
+    false_lit->bool_value = false;
+    false_lit->range = s->range;
+    false_lit->type = interner_.bool_type();
+    clear->expr = std::move(false_lit);
+    body_block->stmts.push_back(std::move(clear));
+    if (jdws->body != nullptr) {
+      auto lowered = lower_stmt(jdws->body, ctx);
+      if (lowered != nullptr) {
+        if (lowered->kind == HirStmt::Kind::Block) {
+          for (auto& st : lowered->stmts)
+            body_block->stmts.push_back(std::move(st));
+        } else {
+          body_block->stmts.push_back(std::move(lowered));
+        }
+      }
+    }
+    loop->loop_body = std::move(body_block);
+    block->stmts.push_back(std::move(loop));
+    return block;
+  }
+  if (dynamic_cast<const JavaBreakStmt*>(s) != nullptr) {
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::Break;
+    out->range = s->range;
+    return out;
+  }
+  if (dynamic_cast<const JavaContinueStmt*>(s) != nullptr) {
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::Continue;
+    out->range = s->range;
+    return out;
+  }
+  if (dynamic_cast<const JavaLifecycleMethod*>(s) != nullptr) {
+    // Lifecycle overrides are W3 (TD-F-511); W2 skips them.
+    return nullptr;
+  }
+  return nullptr;
+}
+
+std::unique_ptr<HirStmt> Desugar::lower_assign_java(
+    const BinaryExpr& bin, const LowerCtx& ctx,
+    const LowerExprFn& lower_expr) {
+  // Compound assignment `x op= v` desugars to `x = x op v` (the lhs is
+  // lowered twice; lower_expr is pure over the AST).
+  std::unique_ptr<HirExpr> value;
+  if (bin.op == BinaryOp::Assign) {
+    if (bin.rhs == nullptr) return nullptr;
+    value = lower_expr(bin.rhs, ctx);
+  } else {
+    // op= : build the binary operation from the lhs (read) + rhs.
+    std::string op;
+    switch (bin.op) {
+      case BinaryOp::AddAssign: op = "+"; break;
+      case BinaryOp::SubAssign: op = "-"; break;
+      case BinaryOp::MulAssign: op = "*"; break;
+      case BinaryOp::DivAssign: op = "/"; break;
+      case BinaryOp::ModAssign: op = "%"; break;
+      case BinaryOp::BitAndAssign: op = "&"; break;
+      case BinaryOp::BitOrAssign: op = "|"; break;
+      case BinaryOp::BitXorAssign: op = "^"; break;
+      default: return nullptr;
+    }
+    auto lhs_read = lower_expr(bin.lhs, ctx);
+    auto rhs = bin.rhs != nullptr ? lower_expr(bin.rhs, ctx) : nullptr;
+    if (lhs_read == nullptr || rhs == nullptr) return nullptr;
+    auto b = std::make_unique<HirExpr>();
+    b->kind = HirExpr::Kind::Binary;
+    b->name = op;
+    b->range = bin.range;
+    b->object = std::move(lhs_read);
+    b->rhs = std::move(rhs);
+    b->type = expr_type(bin.lhs);
+    value = std::move(b);
+  }
+  if (value == nullptr) return nullptr;
+  if (bin.lhs == nullptr) return nullptr;
+  // Array element store: `arr[i] = v` -> StoreElem.
+  if (auto* ix = dynamic_cast<const IndexExpr*>(bin.lhs)) {
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::StoreElem;
+    out->range = bin.range;
+    if (ix->object != nullptr)
+      out->target = lower_expr(ix->object, ctx);
+    if (ix->index != nullptr)
+      out->index = lower_expr(ix->index, ctx);
+    out->expr = std::move(value);
+    if (out->target == nullptr || out->index == nullptr) return nullptr;
+    return out;
+  }
+  auto out = std::make_unique<HirStmt>();
+  out->kind = HirStmt::Kind::Assign;
+  out->range = bin.range;
+  out->target = lower_expr(bin.lhs, ctx);
+  out->expr = std::move(value);
+  if (out->target == nullptr) return nullptr;
+  return out;
+}
+
+std::unique_ptr<HirExpr> Desugar::lower_java_call(
+    const CallExpr& call, const LowerCtx& ctx,
+    const LowerExprFn& lower_expr) {
+  // Receiver + method name. Bare calls (no receiver) are W4: the
+  // receiver (enclosing Activity / synthetic-method this) is not
+  // determined in W2.
+  std::string method_name;
+  const AstExpr* receiver_ast = nullptr;
+  bool is_static = false;
+  if (auto* fa = dynamic_cast<const FieldAccessExpr*>(call.callee)) {
+    method_name = fa->field;
+    receiver_ast = fa->object;
+    // Static call on a class name: `Math.max(...)`.
+    if (auto* id = dynamic_cast<const IdentifierExpr*>(fa->object)) {
+      if (const Symbol* sym = expr_symbol(fa->object)) {
+        if (sym->kind == SymbolKind::Class) {
+          is_static = true;
+          (void)id;
+        }
+      }
+    }
+  } else {
+    diags_.error("TD-I-102",
+                 "无接收者的 Java 方法调用是 W4（须确定接收者）",
+                 call.range, ctx.file_path);
+    return nullptr;
+  }
+  if (receiver_ast == nullptr) return nullptr;
+  const Type* receiver_type = expr_type(receiver_ast);
+  if (receiver_type == nullptr) {
+    diags_.error("TD-I-102", "Java 调用接收者类型未知（Sema 应已报错）",
+                 call.range, ctx.file_path);
+    return nullptr;
+  }
+  const Type* base =
+      receiver_type->nullable
+          ? receiver_type->non_nullable(interner_)
+          : receiver_type;
+  if (base->kind != TypeKind::Class) {
+    diags_.error("TD-I-102", "Java 调用接收者不是类类型", call.range,
+                 ctx.file_path);
+    return nullptr;
+  }
+  std::string binary = base->qualified_name;
+  std::replace(binary.begin(), binary.end(), '.', '/');
+  const ClassRecord* rec = bindings_.find_class(binary);
+  if (rec == nullptr) {
+    diags_.error("TD-I-102",
+                 "Java 调用接收者类“" + base->qualified_name +
+                     "”未在绑定表登记",
+                 call.range, ctx.file_path);
+    return nullptr;
+  }
+  const MethodInfo* method =
+      resolve_java_method(*rec, method_name, call.args);
+  if (method == nullptr) {
+    diags_.error("TD-I-102",
+                 "Java 方法“" + method_name +
+                     "”在类“" + base->qualified_name +
+                     "”中无匹配重载（W4 做完整重载决议）",
+                 call.range, ctx.file_path);
+    return nullptr;
+  }
+  auto out = std::make_unique<HirExpr>();
+  out->kind = HirExpr::Kind::Call;
+  out->range = call.range;
+  out->name = method_name;
+  out->is_binding = true;
+  out->binding_id = bindings_.binding_id(*rec, method_name);
+  out->is_static_call = method->is_static || is_static;
+  out->is_virtual = !out->is_static_call;
+  FunctionSignature sig =
+      signature_from_descriptor(method_name, method->descriptor);
+  sig.is_static = out->is_static_call;
+  sig.has_this = !out->is_static_call;
+  if (sig.has_this) sig.this_type = base;
+  out->signature = sig;
+  out->type = sig.return_type;
+  out->object = lower_expr(receiver_ast, ctx);
+  if (out->object == nullptr) return nullptr;
+  for (const AstExpr* arg : call.args) {
+    if (arg == nullptr) continue;
+    auto a = lower_expr(arg, ctx);
+    if (a == nullptr) return nullptr;
+    out->args.push_back(std::move(a));
+  }
+  return out;
+}
+
+std::unique_ptr<HirExpr> Desugar::desugar_java_expr(
+    const AstExpr* e, const LowerCtx& ctx,
+    const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt) {
+  if (e == nullptr) return nullptr;
+  // # 引用点：#错误 等由 lower_code_ref 处理。
+  if (auto* jr = dynamic_cast<const JavaRefExpr*>(e)) {
+    return lower_code_ref(jr->ref, ctx);
+  }
+  if (auto* tern = dynamic_cast<const JavaTernaryExpr*>(e)) {
+    // Ternary -> Seq{ __tern = <then>; If{cond, __tern = then,
+    // __tern = else}; __tern }. The temp name is unique per source
+    // site, so nested ternaries get different slots.
+    std::string tmp = synth_name("tern", e->range);
+    const Type* t = expr_type(e);
+    if (t == nullptr && tern->then_expr != nullptr)
+      t = expr_type(tern->then_expr);
+    if (t == nullptr) {
+      diags_.error("TD-I-102", "三元表达式类型未知（Sema 应已报错）",
+                   e->range, ctx.file_path);
+      return nullptr;
+    }
+    auto seq = std::make_unique<HirExpr>();
+    seq->kind = HirExpr::Kind::Seq;
+    seq->range = e->range;
+    seq->type = t;
+    auto decl = std::make_unique<HirStmt>();
+    decl->kind = HirStmt::Kind::VarDecl;
+    decl->range = e->range;
+    decl->name = tmp;
+    decl->declared_type = t;
+    if (tern->then_expr != nullptr) {
+      decl->init = lower_expr(tern->then_expr, ctx);
+      if (decl->init == nullptr) return nullptr;
+    }
+    seq->seq_stmts.push_back(std::move(decl));
+    auto if_stmt = std::make_unique<HirStmt>();
+    if_stmt->kind = HirStmt::Kind::If;
+    if_stmt->range = e->range;
+    if (tern->cond != nullptr) {
+      if_stmt->cond = lower_expr(tern->cond, ctx);
+      if (if_stmt->cond == nullptr) return nullptr;
+    }
+    auto then_block = std::make_unique<HirStmt>();
+    then_block->kind = HirStmt::Kind::Block;
+    then_block->range = e->range;
+    auto then_assign = std::make_unique<HirStmt>();
+    then_assign->kind = HirStmt::Kind::Assign;
+    then_assign->range = e->range;
+    auto then_target = std::make_unique<HirExpr>();
+    then_target->kind = HirExpr::Kind::Local;
+    then_target->name = tmp;
+    then_target->range = e->range;
+    then_target->type = t;
+    then_assign->target = std::move(then_target);
+    if (tern->then_expr != nullptr) {
+      then_assign->expr = lower_expr(tern->then_expr, ctx);
+      if (then_assign->expr == nullptr) return nullptr;
+    }
+    then_block->stmts.push_back(std::move(then_assign));
+    if_stmt->then_block = std::move(then_block);
+    auto else_block = std::make_unique<HirStmt>();
+    else_block->kind = HirStmt::Kind::Block;
+    else_block->range = e->range;
+    auto else_assign = std::make_unique<HirStmt>();
+    else_assign->kind = HirStmt::Kind::Assign;
+    else_assign->range = e->range;
+    auto else_target = std::make_unique<HirExpr>();
+    else_target->kind = HirExpr::Kind::Local;
+    else_target->name = tmp;
+    else_target->range = e->range;
+    else_target->type = t;
+    else_assign->target = std::move(else_target);
+    if (tern->else_expr != nullptr) {
+      else_assign->expr = lower_expr(tern->else_expr, ctx);
+      if (else_assign->expr == nullptr) return nullptr;
+    }
+    else_block->stmts.push_back(std::move(else_assign));
+    if_stmt->else_block = std::move(else_block);
+    seq->seq_stmts.push_back(std::move(if_stmt));
+    auto value = std::make_unique<HirExpr>();
+    value->kind = HirExpr::Kind::Local;
+    value->name = tmp;
+    value->range = e->range;
+    value->type = t;
+    seq->value = std::move(value);
+    return seq;
+  }
+  if (auto* nw = dynamic_cast<const JavaNewExpr*>(e)) {
+    if (nw->is_anonymous) {
+      diags_.error("TD-I-102", "匿名类降法是 W3", e->range,
+                   ctx.file_path);
+      return nullptr;
+    }
+    if (nw->is_array) {
+      if (nw->array_init != nullptr) {
+        // `new T[] {...}`: array literal -> ArrayCtor.
+        auto init = dynamic_cast<const ArrayLiteralExpr*>(nw->array_init);
+        if (init == nullptr) {
+          diags_.error("TD-I-102", "数组初始化形态超出脱糖范围", e->range,
+                       ctx.file_path);
+          return nullptr;
+        }
+        auto out = std::make_unique<HirExpr>();
+        out->kind = HirExpr::Kind::ArrayCtor;
+        out->range = e->range;
+        out->type = expr_type(e);
+        for (const AstExpr* el : init->elements) {
+          if (el == nullptr) continue;
+          auto v = lower_expr(el, ctx);
+          if (v == nullptr) return nullptr;
+          out->elements.push_back(std::move(v));
+        }
+        return out;
+      }
+      diags_.error("TD-I-102",
+                   "new T[n] 数组创建是 W4（须分配指定长度的数组）",
+                   e->range, ctx.file_path);
+      return nullptr;
+    }
+    // Object creation: Create (Alloc only). The <init> call is W4's
+    // synthetic-method work; the constructor arguments are lowered and
+    // kept on the node so W4 can consume them.
+    if (nw->type == nullptr) return nullptr;
+    const Type* t = java_type_from_name(nw->type->name);
+    if (t == nullptr) {
+      diags_.error("TD-I-102",
+                   "new 的类型“" + nw->type->name + "”无法解析（Sema "
+                   "应已报错）",
+                   e->range, ctx.file_path);
+      return nullptr;
+    }
+    auto out = std::make_unique<HirExpr>();
+    out->kind = HirExpr::Kind::Create;
+    out->range = e->range;
+    out->type = expr_type(e) != nullptr ? expr_type(e) : t;
+    out->target_type = t;
+    for (const AstExpr* arg : nw->args) {
+      if (arg == nullptr) continue;
+      auto a = lower_expr(arg, ctx);
+      if (a == nullptr) return nullptr;
+      out->args.push_back(std::move(a));
+    }
+    return out;
+  }
+  if (dynamic_cast<const JavaLambdaExpr*>(e) != nullptr) {
+    diags_.error("TD-I-102", "lambda 降法是 W3", e->range, ctx.file_path);
+    return nullptr;
+  }
+  if (auto* call = dynamic_cast<const CallExpr*>(e)) {
+    return lower_java_call(*call, ctx, lower_expr);
+  }
+  if (auto* un = dynamic_cast<const UnaryExpr*>(e)) {
+    // `++` / `--` have no IR form (the IR Unary case rejects them):
+    // desugar to an assignment. Prefix `++x` -> Seq{ x = x + 1; x };
+    // postfix `x++` -> Seq{ __post = x; x = x + 1; __post }. The
+    // operand is lowered fresh for each use (lower_expr is pure over
+    // the AST). Only `++`/`--` reach here from Java code; other unary
+    // operators fall through to the HirBuilder's generic path.
+    if (un->op == "++" || un->op == "--") {
+      if (un->operand == nullptr) return nullptr;
+      std::string op = un->op == "++" ? "+" : "-";
+      const Type* operand_type = expr_type(un->operand);
+      if (operand_type == nullptr) {
+        diags_.error("TD-I-102", "自增/自减操作数类型未知（Sema 应已报错）",
+                     e->range, ctx.file_path);
+        return nullptr;
+      }
+      auto one = std::make_unique<HirExpr>();
+      one->kind = HirExpr::Kind::IntLit;
+      one->int_value = 1;
+      one->range = e->range;
+      one->type = operand_type;
+      auto new_value = std::make_unique<HirExpr>();
+      new_value->kind = HirExpr::Kind::Binary;
+      new_value->name = op;
+      new_value->range = e->range;
+      new_value->object = lower_expr(un->operand, ctx);
+      new_value->rhs = std::move(one);
+      new_value->type = operand_type;
+      if (new_value->object == nullptr) return nullptr;
+      // Store statement: Assign for locals/fields, StoreElem for
+      // array elements.
+      std::unique_ptr<HirStmt> store;
+      if (auto* ix = dynamic_cast<const IndexExpr*>(un->operand)) {
+        store = std::make_unique<HirStmt>();
+        store->kind = HirStmt::Kind::StoreElem;
+        store->range = e->range;
+        if (ix->object != nullptr)
+          store->target = lower_expr(ix->object, ctx);
+        if (ix->index != nullptr)
+          store->index = lower_expr(ix->index, ctx);
+        store->expr = std::move(new_value);
+        if (store->target == nullptr || store->index == nullptr)
+          return nullptr;
+      } else {
+        store = std::make_unique<HirStmt>();
+        store->kind = HirStmt::Kind::Assign;
+        store->range = e->range;
+        store->target = lower_expr(un->operand, ctx);
+        store->expr = std::move(new_value);
+        if (store->target == nullptr) return nullptr;
+      }
+      auto seq = std::make_unique<HirExpr>();
+      seq->kind = HirExpr::Kind::Seq;
+      seq->range = e->range;
+      seq->type = operand_type;
+      if (un->is_postfix) {
+        std::string tmp = synth_name("post", e->range);
+        auto decl = std::make_unique<HirStmt>();
+        decl->kind = HirStmt::Kind::VarDecl;
+        decl->range = e->range;
+        decl->name = tmp;
+        decl->declared_type = operand_type;
+        decl->init = lower_expr(un->operand, ctx);
+        if (decl->init == nullptr) return nullptr;
+        seq->seq_stmts.push_back(std::move(decl));
+        seq->seq_stmts.push_back(std::move(store));
+        auto value = std::make_unique<HirExpr>();
+        value->kind = HirExpr::Kind::Local;
+        value->name = tmp;
+        value->range = e->range;
+        value->type = operand_type;
+        seq->value = std::move(value);
+      } else {
+        seq->seq_stmts.push_back(std::move(store));
+        seq->value = lower_expr(un->operand, ctx);
+        if (seq->value == nullptr) return nullptr;
+      }
+      return seq;
+    }
+  }
+  // Shared nodes (literals / identifiers / binary / unary / cast /
+  // belongs / index / field access): the HirBuilder's generic path.
+  // Note: lower_stmt is unused here; kept for the symmetric signature
+  // (lambda bodies need it in W3).
+  (void)lower_stmt;
+  return lower_expr(e, ctx);
 }
 
 }  // namespace tiedirect

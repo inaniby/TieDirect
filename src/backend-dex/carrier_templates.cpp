@@ -335,6 +335,10 @@ DexRefTables build_ref_tables(const CarrierSet& carriers, Diagnostics& diags) {
     }
     for (const CarrierMethod& m : cls.methods) {
       add_method(desc, m.name, m.descriptor);
+      // try 的 catch 类型须进类型表（第 3 段 W2）。
+      for (const DexTryItem& t : m.tries)
+        for (const DexTryHandler& h : t.handlers)
+          if (!h.type_desc.empty()) add_type(h.type_desc);
     }
     // 隐含引用（模板代码用，见头文件注释）。
     for (const CarrierMethod& m : cls.methods) {

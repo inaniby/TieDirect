@@ -1,0 +1,16 @@
+; module 测试
+; file 0 = 主.t
+class 示例.主窗口 {
+  func 示例.主窗口.创建完毕(本对象) -> 空 ; @0:1:1
+    try ; @0:1:1
+    {
+      throw 创建 java.io.IOException ; @0:1:1
+    }
+    catch (Ljava/io/IOException; e)
+    {
+      2 ; @0:1:1
+    }
+    finally
+    {
+    }
+}

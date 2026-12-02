@@ -59,6 +59,7 @@ enum class CodeRefKind : uint8_t {
   Get,          // #get<属性>
   Set,          // #set<属性>
   Sys,          // #sys<line|source|main_pkg|time>
+  Error,        // #错误<码|信息>（第 3 段 W2：只许在 catch 块内）
 };
 
 // 一个 # 引用点。resolved_symbol / resolved_type 由语义分析
@@ -589,6 +590,9 @@ struct JavaContinueStmt : AstStmt {};
 struct JavaTryStmt : AstStmt {
   struct CatchClause {
     std::vector<TypeRef*> types;  // 多 catch（A | B e）时多个；恒非空
+    // Sema 填：与 types 一一对应的已解析二进制名（"java/io/..."），
+    // HIR 段据此写 catch 类型描述符；解析失败时对应项为空。
+    std::vector<std::string> type_binaries;
     std::string var_name;
     BlockStmt* block = nullptr;
     SourceRange range;

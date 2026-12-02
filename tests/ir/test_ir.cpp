@@ -11,6 +11,9 @@
 #include <vector>
 
 #include "ast_builders.h"
+#include "binding/binding_table.h"
+#include "binding/class_file.h"
+#include "binding/descriptor.h"
 #include "hir/hir_builder.h"
 #include "ir/ir_builder.h"
 #include "ir/ir_printer.h"
@@ -599,6 +602,275 @@ void test_verify_branch_nonbool() {
   check(!verifies(m), "verify_rejects_branch_nonbool");
 }
 
+// --- Java try-catch-finally (stage-3 W2) -----------------------------------
+
+// Exception bindings (same table as the sema/hir tests).
+BindingTable make_exception_bindings() {
+  BindingTable t;
+  Diagnostics d;
+  BindingOptions opts;
+  auto add = [&](const std::string& name, const std::string& super,
+                 std::vector<ParsedMethod> methods = {}) {
+    ParsedClass pc;
+    pc.binary_name = name;
+    pc.super_name = super;
+    pc.access_flags = 0x0021;
+    pc.major = 52;
+    pc.methods = std::move(methods);
+    pc.sha256 = "test-" + name;
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = name + ".class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  };
+  ParsedMethod get_message;
+  get_message.name = "getMessage";
+  get_message.descriptor = "()Ljava/lang/String;";
+  get_message.access_flags = 0x0001;
+  JvmTypeRef str_ret;
+  str_ret.kind = JvmTypeRef::Kind::Object;
+  str_ret.binary_name = "java/lang/String";
+  get_message.return_type = str_ret;
+  add("java/lang/Throwable", "java/lang/Object", {get_message});
+  add("java/lang/Exception", "java/lang/Throwable");
+  add("java/io/IOException", "java/lang/Exception");
+  add("java/lang/NullPointerException", "java/lang/Exception");
+  add("com/example/Foo", "java/lang/Object");
+  t.add_exception_mappings({{"java/io/IOException", 2}});
+  return t;
+}
+
+JavaNewExpr* java_new(Builder& b, const std::string& type) {
+  auto* e = b.mk<JavaNewExpr>();
+  e->type = b.tref(type);
+  return e;
+}
+
+JavaThrowStmt* java_throw(Builder& b, AstExpr* expr) {
+  auto* s = b.mk<JavaThrowStmt>();
+  s->expr = expr;
+  return s;
+}
+
+JavaTryStmt::CatchClause catch_clause(
+    Builder& b, std::vector<std::string> types, const std::string& var,
+    BlockStmt* block) {
+  JavaTryStmt::CatchClause c;
+  for (const auto& t : types) c.types.push_back(b.tref(t));
+  c.var_name = var;
+  c.block = block;
+  return c;
+}
+
+JavaTryStmt* java_try(
+    Builder& b, BlockStmt* try_block,
+    std::vector<JavaTryStmt::CatchClause> catches,
+    BlockStmt* finally_block = nullptr) {
+  auto* s = b.mk<JavaTryStmt>();
+  s->try_block = try_block;
+  s->catches = std::move(catches);
+  s->finally_block = finally_block;
+  return s;
+}
+
+JavaRefExpr* java_error_ref(Builder& b, const std::string& which) {
+  auto* e = b.mk<JavaRefExpr>();
+  e->ref.kind = CodeRefKind::Error;
+  e->ref.text = which;
+  return e;
+}
+
+JavaExprStmt* java_expr_stmt(Builder& b, AstExpr* e) {
+  auto* s = b.mk<JavaExprStmt>();
+  s->expr = e;
+  return s;
+}
+
+void test_java_try_pipeline() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  JavaRefExpr* err_code = java_error_ref(b, "码");
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_try(
+          b,
+          b.block({java_throw(b, java_new(b, "IOException"))}),
+          {catch_clause(b, {"IOException"}, "e",
+                        b.block({java_expr_stmt(b, err_code)}))},
+          b.block({}))})));
+  cu->classes.push_back(c);
+  BindingTable bindings = make_exception_bindings();
+  Diagnostics diags;
+  std::vector<SemaFile> files{{cu, "主.t"}};
+  Sema sema(files, b.arena, bindings, diags);
+  if (!sema.run()) {
+    check(false, "java_try_pipeline_sema", diags.first_error().message);
+    return;
+  }
+  HirBuilder hb(files, sema.symbol_table_mut(),
+                sema.generic_instantiations(), bindings, diags, "测试");
+  std::unique_ptr<HirModule> hir = hb.build();
+  if (hir == nullptr) {
+    check(false, "java_try_pipeline_hir", diags.first_error().message);
+    return;
+  }
+  IrBuilder ib(hir.get(), diags);
+  std::unique_ptr<IrModule> ir = ib.build();
+  if (ir == nullptr) {
+    check(false, "java_try_pipeline_ir", diags.first_error().message);
+    return;
+  }
+  check(verifies(*ir), "java_try_pipeline_verify");
+  if (!verifies(*ir)) {
+    Diagnostics d2;
+    verify_ir(*ir, d2);
+    std::string detail;
+    for (const Diagnostic& d : d2.all())
+      detail += d.code + ": " + d.message + " | ";
+    check(false, "java_try_pipeline_verify_detail", detail);
+  }
+  check_golden("java_try", print_ir(*ir));
+}
+
+// --- try-region verifier mutations (stage-3 W2) ----------------------------
+
+// bb0 Jump bb1, bb1 Jump bb2, bb2 Return, bb3 MoveException + Return.
+// bb3 is only reachable as a try handler (a root for the verifier).
+IrModule make_try_module() {
+  IrModule m;
+  m.module_name = "测试";
+  m.files.push_back("主.t");
+  IrFunction fn;
+  fn.qualified_name = "示例.窗口.方法";
+  fn.class_name = "示例.窗口";
+  fn.signature.return_type = void_type();
+  fn.signature.has_this = true;
+  fn.signature.this_type = class_type("示例.窗口");
+  IrParam this_p{"本对象", class_type("示例.窗口"), 0};
+  fn.params = {this_p};
+  auto jump_to = [](uint32_t target) {
+    IrInstruction in;
+    in.op = IrOp::Jump;
+    IrValue v;
+    v.kind = IrValue::Kind::ConstInt;
+    v.type = i32_type();
+    v.int_value = target;
+    in.operands = {v};
+    return in;
+  };
+  IrBasicBlock bb0;
+  bb0.id = 0;
+  bb0.instructions.push_back(jump_to(1));
+  IrBasicBlock bb1;
+  bb1.id = 1;
+  bb1.instructions.push_back(jump_to(2));
+  IrBasicBlock bb2;
+  bb2.id = 2;
+  bb2.instructions.push_back(instr(IrOp::Return));
+  IrBasicBlock bb3;
+  bb3.id = 3;
+  bb3.instructions.push_back(instr(
+      IrOp::MoveException, temp(0, class_type("java/lang/Throwable"))));
+  bb3.instructions.push_back(instr(IrOp::Return));
+  fn.blocks = {bb0, bb1, bb2, bb3};
+  m.functions.push_back(fn);
+  return m;
+}
+
+IrTryRegion try_region(uint32_t start, uint32_t end,
+                       std::vector<IrTryHandler> handlers) {
+  IrTryRegion r;
+  r.start_bb = start;
+  r.end_bb = end;
+  r.handlers = std::move(handlers);
+  return r;
+}
+
+void test_verify_try_valid() {
+  IrModule m = make_try_module();
+  m.functions[0].tries.push_back(try_region(
+      0, 2, {{"Ljava/io/IOException;", 3}}));
+  check(verifies(m), "verify_accepts_try_region");
+}
+
+void test_verify_try_nested_contained() {
+  IrModule m = make_try_module();
+  m.functions[0].tries.push_back(
+      try_region(0, 2, {{"Ljava/io/IOException;", 3}}));
+  m.functions[0].tries.push_back(
+      try_region(1, 2, {{"Ljava/lang/Exception;", 3}}));
+  check(verifies(m), "verify_accepts_nested_try_regions");
+}
+
+void test_verify_try_partial_overlap() {
+  IrModule m = make_try_module();
+  m.functions[0].tries.push_back(
+      try_region(0, 2, {{"Ljava/io/IOException;", 3}}));
+  m.functions[0].tries.push_back(
+      try_region(1, 3, {{"Ljava/lang/Exception;", 3}}));
+  check(!verifies(m), "verify_rejects_try_partial_overlap");
+}
+
+void test_verify_try_no_handlers() {
+  IrModule m = make_try_module();
+  m.functions[0].tries.push_back(try_region(0, 2, {}));
+  check(!verifies(m), "verify_rejects_try_without_handlers");
+}
+
+void test_verify_try_bad_range() {
+  IrModule m = make_try_module();
+  m.functions[0].tries.push_back(
+      try_region(2, 1, {{"Ljava/io/IOException;", 3}}));
+  check(!verifies(m), "verify_rejects_try_bad_range");
+}
+
+void test_verify_try_handler_missing_move_exception() {
+  IrModule m = make_try_module();
+  // Handler block without a leading MoveException.
+  m.functions[0].blocks[3].instructions.erase(
+      m.functions[0].blocks[3].instructions.begin());
+  m.functions[0].tries.push_back(
+      try_region(0, 2, {{"Ljava/io/IOException;", 3}}));
+  check(!verifies(m), "verify_rejects_handler_without_move_exception");
+}
+
+void test_verify_try_move_exception_outside_handler() {
+  IrModule m = make_try_module();
+  m.functions[0].blocks[0].instructions.insert(
+      m.functions[0].blocks[0].instructions.begin(),
+      instr(IrOp::MoveException, temp(1, class_type("java/lang/Throwable"))));
+  m.functions[0].tries.push_back(
+      try_region(0, 2, {{"Ljava/io/IOException;", 3}}));
+  check(!verifies(m), "verify_rejects_move_exception_outside_handler");
+}
+
+void test_verify_try_catch_all_not_last() {
+  IrModule m = make_try_module();
+  m.functions[0].tries.push_back(try_region(
+      0, 2, {{"", 3}, {"Ljava/io/IOException;", 3}}));
+  check(!verifies(m), "verify_rejects_catch_all_not_last");
+}
+
+void test_verify_try_missing_handler_block() {
+  IrModule m = make_try_module();
+  m.functions[0].tries.push_back(
+      try_region(0, 2, {{"Ljava/io/IOException;", 99}}));
+  check(!verifies(m), "verify_rejects_try_missing_handler_block");
+}
+
+void test_verify_try_throw_needs_ref() {
+  IrModule m = make_try_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  bb.instructions.push_back(
+      instr(IrOp::Throw, IrValue{}, {const_int(1)}));
+  m.functions[0].tries.push_back(
+      try_region(0, 2, {{"Ljava/io/IOException;", 3}}));
+  check(!verifies(m), "verify_rejects_throw_non_reference");
+}
+
 void test_verify_return_type_mismatch() {
   IrModule m = make_valid_module();
   IrBasicBlock& bb = m.functions[0].blocks[0];
@@ -620,6 +892,17 @@ int main() {
   test_greeting_pipeline();
   test_permission_builtin_lowering();
   test_permission_builtin_binding_refs();
+  test_java_try_pipeline();
+  test_verify_try_valid();
+  test_verify_try_nested_contained();
+  test_verify_try_partial_overlap();
+  test_verify_try_no_handlers();
+  test_verify_try_bad_range();
+  test_verify_try_handler_missing_move_exception();
+  test_verify_try_move_exception_outside_handler();
+  test_verify_try_catch_all_not_last();
+  test_verify_try_missing_handler_block();
+  test_verify_try_throw_needs_ref();
   test_verify_accepts_valid();
   test_verify_temp_used_before_def();
   test_verify_temp_defined_twice();

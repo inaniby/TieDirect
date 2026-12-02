@@ -1374,6 +1374,124 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
     code_resolver_.resolve(*cs, cctx);
     return;
   }
+  // ---- @code Java 子集（第 3 段 W2/W3）----
+  // Java 语句在解析期已由 code_a 产出对应节点；sema 在此做结构与
+  // 类型检查（W2：try/throw/局部变量；W3：匿名类/lambda/生命周期）。
+  if (auto* jt = dynamic_cast<JavaTryStmt*>(&s)) {
+    check_java_try(*jt, ctx);
+    return;
+  }
+  if (auto* jth = dynamic_cast<JavaThrowStmt*>(&s)) {
+    check_java_throw(*jth, ctx);
+    return;
+  }
+  if (auto* jvd = dynamic_cast<JavaVarDecl*>(&s)) {
+    check_java_var_decl(*jvd, ctx);
+    return;
+  }
+  if (auto* jes = dynamic_cast<JavaExprStmt*>(&s)) {
+    if (jes->expr != nullptr) check_java_expr(jes->expr, ctx);
+    return;
+  }
+  if (auto* jrs = dynamic_cast<JavaReturnStmt*>(&s)) {
+    // @code 块的返回类型是合成方法的返回类型（W4），与外层结绳方法
+    // 的返回类型无关，故不做 TD-F-308 检查；只检查返回表达式。
+    if (jrs->expr != nullptr) check_java_expr(jrs->expr, ctx);
+    return;
+  }
+  if (auto* jis = dynamic_cast<JavaIfStmt*>(&s)) {
+    auto check_bool = [&](AstExpr* cond, const char* what) {
+      if (cond == nullptr) return;
+      const Type* t = check_java_expr(cond, ctx);
+      if (t != nullptr) {
+        const Type* base = t->nullable ? t->non_nullable(interner_) : t;
+        if (base->kind != TypeKind::Bool) {
+          diags_.error("TD-F-302", std::string(what) + "须为逻辑型",
+                       cond->range, ctx.file_path);
+        }
+      }
+    };
+    check_bool(jis->cond, "如果条件");
+    if (jis->then_block != nullptr) check_stmt(*jis->then_block, ctx);
+    for (auto& ei : jis->else_ifs) {
+      check_bool(ei.cond, "否则条件");
+      if (ei.block != nullptr) check_stmt(*ei.block, ctx);
+    }
+    if (jis->else_block != nullptr) check_stmt(*jis->else_block, ctx);
+    return;
+  }
+  if (auto* jfs = dynamic_cast<JavaForStmt*>(&s)) {
+    Scope loop_scope;
+    loop_scope.parent = ctx.scope;
+    Scope* saved = ctx.scope;
+    ctx.scope = &loop_scope;
+    ctx.loop_depth += 1;
+    if (jfs->is_enhanced) {
+      if (jfs->enhanced_var != nullptr)
+        check_java_var_decl(*jfs->enhanced_var, ctx);
+      if (jfs->iterable != nullptr) check_java_expr(jfs->iterable, ctx);
+    } else {
+      for (AstStmt* init : jfs->inits)
+        if (init != nullptr) check_stmt(*init, ctx);
+      if (jfs->cond != nullptr) {
+        const Type* t = check_java_expr(jfs->cond, ctx);
+        if (t != nullptr) {
+          const Type* base = t->nullable ? t->non_nullable(interner_) : t;
+          if (base->kind != TypeKind::Bool) {
+            diags_.error("TD-F-302", "循环条件须为逻辑型", jfs->cond->range,
+                         ctx.file_path);
+          }
+        }
+      }
+      for (AstStmt* upd : jfs->updates)
+        if (upd != nullptr) check_stmt(*upd, ctx);
+    }
+    if (jfs->body != nullptr) check_stmt(*jfs->body, ctx);
+    ctx.loop_depth -= 1;
+    ctx.scope = saved;
+    return;
+  }
+  if (auto* jws = dynamic_cast<JavaWhileStmt*>(&s)) {
+    if (jws->cond != nullptr) {
+      const Type* t = check_java_expr(jws->cond, ctx);
+      if (t != nullptr) {
+        const Type* base = t->nullable ? t->non_nullable(interner_) : t;
+        if (base->kind != TypeKind::Bool) {
+          diags_.error("TD-F-302", "循环条件须为逻辑型", jws->cond->range,
+                       ctx.file_path);
+        }
+      }
+    }
+    ctx.loop_depth += 1;
+    if (jws->body != nullptr) check_stmt(*jws->body, ctx);
+    ctx.loop_depth -= 1;
+    return;
+  }
+  if (auto* jdws = dynamic_cast<JavaDoWhileStmt*>(&s)) {
+    ctx.loop_depth += 1;
+    if (jdws->body != nullptr) check_stmt(*jdws->body, ctx);
+    ctx.loop_depth -= 1;
+    if (jdws->cond != nullptr) {
+      const Type* t = check_java_expr(jdws->cond, ctx);
+      if (t != nullptr) {
+        const Type* base = t->nullable ? t->non_nullable(interner_) : t;
+        if (base->kind != TypeKind::Bool) {
+          diags_.error("TD-F-302", "循环条件须为逻辑型", jdws->cond->range,
+                       ctx.file_path);
+        }
+      }
+    }
+    return;
+  }
+  if (dynamic_cast<JavaBreakStmt*>(&s) != nullptr ||
+      dynamic_cast<JavaContinueStmt*>(&s) != nullptr) {
+    // 循环内外由解析期按 loop_depth_ 判定（TD-F-201），sema 不重查。
+    return;
+  }
+  if (dynamic_cast<JavaLifecycleMethod*>(&s) != nullptr) {
+    // 生命周期覆写检查是 W3 的事（TD-F-511）；W2 只跳过。
+    return;
+  }
   if (dynamic_cast<EventBlockDecl*>(&s) != nullptr) {
     // Event block inside a method body (stage-2 §4 item 2, S2-N25):
     // a compile-time error, not a silent drop. A method returns and
@@ -1467,6 +1585,611 @@ void Sema::check_var_decl(AstStmt& s, Ctx& ctx, bool is_const) {
     vsym->is_const = is_const;
     ctx.scope->vars[name] = vsym;
   }
+}
+
+// ---------------------------------------------------------------------------
+// @code Java 子集检查（第 3 段 W2：try/throw/局部变量；W3：匿名类/lambda/
+// 生命周期覆写）
+// ---------------------------------------------------------------------------
+
+CodeBContext Sema::code_ctx_for(Ctx& ctx) {
+  CodeBContext cctx;
+  cctx.current_class = ctx.cls;
+  cctx.current_method = ctx.method;
+  cctx.in_static_method =
+      ctx.method != nullptr && ctx.method->is_static;
+  cctx.file_path = ctx.file_path;
+  cctx.main_package = main_package_;
+  cctx.source_path = ctx.file_path;
+  cctx.compile_time = compile_time_;
+  cctx.catch_exception_binary = ctx.java_catch_exception;
+  cctx.catch_var_name = ctx.java_catch_var;
+  cctx.catch_is_multi = ctx.java_catch_multi;
+  return cctx;
+}
+
+namespace {
+// Java primitive type name -> Tiecode type (design §3.2 数值提升：
+// Java byte/short/char 在 Tiecode 类型系里无独立形态，分别取最接近
+// 的 u8 / i32 / i32；String 取文本型）。
+const Type* java_primitive_type(const std::string& name,
+                                TypeInterner& interner) {
+  if (name == "boolean") return interner.bool_type();
+  if (name == "byte") return interner.uint8_type();
+  if (name == "short" || name == "char" || name == "int")
+    return interner.int32_type();
+  if (name == "long") return interner.int64_type();
+  if (name == "float") return interner.float32_type();
+  if (name == "double") return interner.float64_type();
+  if (name == "void") return interner.void_type();
+  if (name == "String") return interner.text_type();
+  return nullptr;
+}
+bool is_java_primitive_name(const std::string& name) {
+  return name == "boolean" || name == "byte" || name == "short" ||
+         name == "char" || name == "int" || name == "long" ||
+         name == "float" || name == "double" || name == "void" ||
+         name == "String";
+}
+// JVM descriptor (field type, or the return type of a method descriptor)
+// -> Tiecode type. Only the shapes the binding table carries.
+const Type* descriptor_type(const std::string& desc,
+                            TypeInterner& interner) {
+  if (desc.empty()) return nullptr;
+  switch (desc[0]) {
+    case 'V': return interner.void_type();
+    case 'Z': return interner.bool_type();
+    case 'B': return interner.uint8_type();
+    case 'S': case 'C': case 'I': return interner.int32_type();
+    case 'J': return interner.int64_type();
+    case 'F': return interner.float32_type();
+    case 'D': return interner.float64_type();
+    case 'L': {
+      size_t semi = desc.find(';');
+      if (semi == std::string::npos) return nullptr;
+      std::string binary = desc.substr(1, semi - 1);
+      if (binary == "java/lang/String") return interner.text_type();
+      std::string dotted = binary;
+      std::replace(dotted.begin(), dotted.end(), '/', '.');
+      return interner.class_type(dotted);
+    }
+    case '[': {
+      const Type* elem = descriptor_type(desc.substr(1), interner);
+      return elem != nullptr ? interner.array_of(elem) : nullptr;
+    }
+    default: return nullptr;
+  }
+}
+const Type* descriptor_return_type(const std::string& descriptor,
+                                   TypeInterner& interner) {
+  size_t close = descriptor.rfind(')');
+  if (close == std::string::npos || close + 1 >= descriptor.size())
+    return nullptr;
+  return descriptor_type(descriptor.substr(close + 1), interner);
+}
+}  // namespace
+
+const ClassRecord* Sema::resolve_java_type_name(const std::string& name,
+                                                bool* ambiguous) {
+  if (ambiguous != nullptr) *ambiguous = false;
+  // Binary ("a/b/C") or dotted ("a.b.C") name first; find_class also
+  // covers .d.t Chinese names through the reverse index.
+  std::string slashed = name;
+  std::replace(slashed.begin(), slashed.end(), '.', '/');
+  if (const ClassRecord* rec = bindings_.find_class(slashed)) return rec;
+  // Simple name: scan by last segment. java/lang/* wins on ties
+  // (Java's implicit java.lang import); other ties are ambiguous.
+  std::string simple = name;
+  size_t slash = simple.rfind('/');
+  if (slash != std::string::npos) simple = simple.substr(slash + 1);
+  size_t dot = simple.rfind('.');
+  if (dot != std::string::npos) simple = simple.substr(dot + 1);
+  const ClassRecord* found = nullptr;
+  bool found_java_lang = false;
+  int count = 0;
+  for (const ClassRecord& rec : bindings_.classes()) {
+    std::string last = rec.binary_name;
+    size_t s = last.rfind('/');
+    if (s != std::string::npos) last = last.substr(s + 1);
+    if (last != simple) continue;
+    ++count;
+    bool is_java_lang = rec.binary_name.rfind("java/lang/", 0) == 0;
+    if (found == nullptr || (is_java_lang && !found_java_lang)) {
+      found = &rec;
+      found_java_lang = is_java_lang;
+    }
+  }
+  if (count == 0) return nullptr;
+  if (count > 1 && !found_java_lang) {
+    if (ambiguous != nullptr) *ambiguous = true;
+    return nullptr;
+  }
+  return found;
+}
+
+const Type* Sema::java_type_from_name(const std::string& name) {
+  if (const Type* prim = java_primitive_type(name, interner_))
+    return prim;
+  if (const ClassRecord* rec = resolve_java_type_name(name, nullptr)) {
+    std::string dotted = rec->binary_name;
+    std::replace(dotted.begin(), dotted.end(), '/', '.');
+    return interner_.class_type(dotted);
+  }
+  if (const Symbol* cls = table_.lookup_class(name)) return cls->type;
+  return nullptr;
+}
+
+// Resolve a Java TypeRef (possibly an array: `T[]` / `T[N]`) to a
+// Tiecode type; nullptr when unresolvable (no diagnostic here).
+const Type* java_type_from_ref(Sema& sema, TypeInterner& interner,
+                               const TypeRef* ref) {
+  if (ref == nullptr) return nullptr;
+  if (ref->array_element != nullptr) {
+    const Type* elem = java_type_from_ref(sema, interner, ref->array_element);
+    if (elem == nullptr) return nullptr;
+    return interner.array_of(elem);
+  }
+  if (ref->is_empty) return interner.void_type();
+  return sema.java_type_from_name(ref->name);
+}
+
+void Sema::check_java_var_decl(JavaVarDecl& d, Ctx& ctx) {
+  const Type* init_type = nullptr;
+  if (d.init != nullptr) init_type = check_java_expr(d.init, ctx);
+  const Type* var_type = nullptr;
+  if (d.is_var) {
+    if (d.init == nullptr) {
+      // 解析期已报 TD-F-512；sema 不再重复报。
+      return;
+    }
+    if (init_type == nullptr) {
+      diags_.error("TD-F-512",
+                   "var 声明“" + d.name +
+                       "”无法从初始化表达式推断类型",
+                   d.range, ctx.file_path);
+      return;
+    }
+    var_type = init_type;
+  } else if (d.type != nullptr) {
+    var_type = java_type_from_ref(*this, interner_, d.type);
+    if (var_type == nullptr) {
+      // Fall back to the Tiecode type resolver (a @code local may be
+      // declared with a Tiecode type name).
+      NameContext nctx{ctx.unit, ctx.cls, ctx.scope, ctx.file_path};
+      var_type = checker_.resolve_type_ref(*d.type, nctx);
+    }
+    if (var_type == nullptr) {
+      diags_.error("TD-F-301", "未找到类型“" + d.type->name + "”", d.range,
+                   ctx.file_path);
+      return;
+    }
+    if (init_type != nullptr) {
+      checker_.check_assignable(init_type, var_type, d.init->range,
+                                ctx.file_path);
+    }
+  } else {
+    return;  // no type and not var: the parser rejects this shape.
+  }
+  if (ctx.scope != nullptr) {
+    if (ctx.scope->vars.count(d.name) != 0) {
+      diags_.error("TD-F-301", "重复定义“" + d.name + "”", d.range,
+                   ctx.file_path);
+      return;
+    }
+    Symbol* vsym = table_.add_local(d.name, SymbolKind::LocalVar, var_type,
+                                    d.range);
+    ctx.scope->vars[d.name] = vsym;
+  }
+}
+
+// Resolve one catch type name to its binary name; reports TD-F-514 on
+// failure (unresolvable / ambiguous / not an exception type).
+bool resolve_catch_type(Sema& sema, const BindingTable& bindings,
+                        const std::string& name, const SourceRange& range,
+                        const std::string& file_path, Diagnostics& diags,
+                        std::string* binary_out) {
+  bool ambiguous = false;
+  const ClassRecord* rec = sema.resolve_java_type_name(name, &ambiguous);
+  if (rec == nullptr) {
+    if (ambiguous) {
+      diags.error("TD-F-514",
+                  "catch 类型“" + name + "”歧义（多个类同名，请写全限定名）",
+                  range, file_path);
+    } else {
+      diags.error("TD-F-514",
+                  "catch 类型“" + name + "”未在绑定表登记", range, file_path);
+    }
+    return false;
+  }
+  if (!bindings.is_exception_type(rec->binary_name)) {
+    diags.error("TD-F-514",
+                "catch 类型“" + name + "”不是异常类型（须为 "
+                "java/lang/Throwable 的子类）",
+                range, file_path);
+    return false;
+  }
+  if (binary_out != nullptr) *binary_out = rec->binary_name;
+  return true;
+}
+
+void Sema::check_java_try(JavaTryStmt& t, Ctx& ctx) {
+  if (t.try_block != nullptr) check_stmt(*t.try_block, ctx);
+  // Earlier catch types, in source order (for the TD-F-513 check).
+  std::vector<std::string> earlier;
+  for (auto& clause : t.catches) {
+    std::vector<std::string> clause_binaries;
+    bool clause_ok = true;
+    for (TypeRef* type_ref : clause.types) {
+      if (type_ref == nullptr) continue;
+      std::string binary;
+      if (!resolve_catch_type(*this, bindings_, type_ref->name,
+                              type_ref->range, ctx.file_path, diags_,
+                              &binary)) {
+        clause_ok = false;
+        // Keep the parallel list aligned with clause.types (empty =
+        // unresolved; sema already reported, HIR never runs on error).
+        clause_binaries.push_back("");
+        continue;
+      }
+      clause_binaries.push_back(binary);
+    }
+    // Record the resolved binary names for HIR (parallel to
+    // clause.types); failed entries stay empty.
+    clause.type_binaries = clause_binaries;
+    if (clause_ok) {
+      // Duplicate type inside one multi-catch `A | A e` is an error in
+      // Java as well (a type cannot appear twice).
+      for (size_t i = 0; i < clause_binaries.size(); ++i) {
+        for (size_t j = i + 1; j < clause_binaries.size(); ++j) {
+          if (clause_binaries[i] == clause_binaries[j]) {
+            diags_.error("TD-F-513",
+                         "多类型 catch 中类型“" + clause_binaries[i] +
+                             "”重复出现",
+                         clause.range, ctx.file_path);
+          }
+        }
+      }
+      // Unreachable catch (TD-F-513): a catch type that is the same as,
+      // or a subtype of, an earlier catch type can never match (Java
+      // semantics: the first matching catch wins).
+      for (const std::string& binary : clause_binaries) {
+        for (const std::string& prev : earlier) {
+          if (binary == prev || bindings_.is_subtype_of(binary, prev)) {
+            diags_.error("TD-F-513",
+                         "不可达的 catch：类型“" + binary +
+                             "”是前面 catch 类型“" + prev +
+                             "”的子类型（首个匹配的 catch 胜出）",
+                         clause.range, ctx.file_path);
+            break;
+          }
+        }
+        // Within one multi-catch (A | B e): A subtype of B is equally
+        // unreachable in Java.
+        for (const std::string& other : clause_binaries) {
+          if (other != binary &&
+              bindings_.is_subtype_of(binary, other)) {
+            diags_.error("TD-F-513",
+                         "不可达的 catch 类型：多类型 catch 中“" + binary +
+                             "”是“" + other + "”的子类型",
+                         clause.range, ctx.file_path);
+            break;
+          }
+        }
+      }
+      for (const std::string& binary : clause_binaries)
+        earlier.push_back(binary);
+    }
+    // Check the catch block with the catch variable in scope and the
+    // #错误 context set. Multi-catch: #错误<码> cannot fold to one
+    // constant (each type may map to a different code); #错误<信息>
+    // still works (runtime getMessage).
+    if (clause.block != nullptr) {
+      Scope catch_scope;
+      catch_scope.parent = ctx.scope;
+      Scope* saved_scope = ctx.scope;
+      ctx.scope = &catch_scope;
+      std::string saved_exc = ctx.java_catch_exception;
+      std::string saved_var = ctx.java_catch_var;
+      bool saved_multi = ctx.java_catch_multi;
+      if (!clause_binaries.empty()) {
+        ctx.java_catch_exception = clause_binaries[0];
+        ctx.java_catch_multi = clause_binaries.size() > 1;
+      }
+      ctx.java_catch_var = clause.var_name;
+      if (!clause.var_name.empty()) {
+        if (ctx.scope->vars.count(clause.var_name) == 0 &&
+            saved_scope != nullptr &&
+            saved_scope->find_local(clause.var_name) == nullptr) {
+          const Type* var_type = nullptr;
+          if (!clause_binaries.empty()) {
+            std::string dotted = clause_binaries[0];
+            std::replace(dotted.begin(), dotted.end(), '/', '.');
+            var_type = interner_.class_type(dotted);
+          } else {
+            var_type = interner_.object_type();
+          }
+          Symbol* vsym = table_.add_local(clause.var_name,
+                                          SymbolKind::LocalVar, var_type,
+                                          clause.range);
+          catch_scope.vars[clause.var_name] = vsym;
+        } else {
+          diags_.error("TD-F-301",
+                       "catch 变量“" + clause.var_name +
+                           "”与外层同名变量冲突",
+                       clause.range, ctx.file_path);
+        }
+      }
+      for (AstStmt* s : clause.block->stmts)
+        if (s != nullptr) check_stmt(*s, ctx);
+      ctx.scope = saved_scope;
+      ctx.java_catch_exception = saved_exc;
+      ctx.java_catch_var = saved_var;
+      ctx.java_catch_multi = saved_multi;
+    }
+  }
+  if (t.finally_block != nullptr) {
+    // No caught exception in scope inside finally: #错误 is TD-F-402
+    // there (the catch context is empty by construction).
+    check_stmt(*t.finally_block, ctx);
+  }
+}
+
+void Sema::check_java_throw(JavaThrowStmt& t, Ctx& ctx) {
+  if (t.expr == nullptr) return;
+  // `throw null` is legal Java (throws NullPointerException at runtime).
+  if (dynamic_cast<NullLiteral*>(t.expr) != nullptr) return;
+  auto* nw = dynamic_cast<JavaNewExpr*>(t.expr);
+  if (nw == nullptr || nw->is_anonymous || nw->is_array ||
+      nw->type == nullptr) {
+    diags_.error("TD-F-514",
+                 "throw 的表达式须为已绑定异常类型的实例（写成 "
+                 "throw new <异常>(…)）",
+                 t.range, ctx.file_path);
+    return;
+  }
+  const Type* thrown = check_java_expr(t.expr, ctx);
+  if (thrown == nullptr) return;  // check_java_expr already reported
+  // The new-expression's type must be an exception type.
+  std::string name = nw->type->name;
+  bool ambiguous = false;
+  const ClassRecord* rec = resolve_java_type_name(name, &ambiguous);
+  if (rec == nullptr) {
+    diags_.error("TD-F-514",
+                 "throw 的异常类型“" + name + "”未在绑定表登记", t.range,
+                 ctx.file_path);
+    return;
+  }
+  if (!bindings_.is_exception_type(rec->binary_name)) {
+    diags_.error("TD-F-514",
+                 "throw 的类型“" + name + "”不是异常类型（须为 "
+                 "java/lang/Throwable 的子类）",
+                 t.range, ctx.file_path);
+    return;
+  }
+}
+
+const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
+  if (e == nullptr) return nullptr;
+  // # 引用点：按 B 的语义求解（含 #错误，须在 catch 上下文内）。
+  if (auto* jr = dynamic_cast<JavaRefExpr*>(e)) {
+    CodeBContext cctx = code_ctx_for(ctx);
+    if (!code_resolver_.resolve_ref(jr->ref, cctx)) return nullptr;
+    set_expr_type(e, code_ref_type(jr->ref));
+    return expr_type(e);
+  }
+  if (auto* tern = dynamic_cast<JavaTernaryExpr*>(e)) {
+    const Type* cond = check_java_expr(tern->cond, ctx);
+    if (cond != nullptr) {
+      const Type* base = cond->nullable ? cond->non_nullable(interner_) : cond;
+      if (base->kind != TypeKind::Bool) {
+        diags_.error("TD-F-302", "三元条件须为逻辑型", tern->cond->range,
+                     ctx.file_path);
+      }
+    }
+    const Type* then_t = check_java_expr(tern->then_expr, ctx);
+    const Type* else_t = check_java_expr(tern->else_expr, ctx);
+    // 两分支类型不一致：W4 合成方法返回类型检查时再定；此处只取
+    // then 分支的类型，不报错（W2 边界）。类型已 intern，指针比较
+    // 即结构比较。
+    set_expr_type(e, then_t);
+    (void)else_t;
+    return then_t;
+  }
+  // Java new：对象创建 / 数组创建 / 匿名类（W3 检查匿名类边界，
+  // 此处只检查参数与类型）。
+  if (auto* nw = dynamic_cast<JavaNewExpr*>(e)) {
+    for (AstExpr* arg : nw->args)
+      if (arg != nullptr) check_java_expr(arg, ctx);
+    for (AstExpr* size : nw->array_sizes)
+      if (size != nullptr) check_java_expr(size, ctx);
+    if (nw->array_init != nullptr) check_java_expr(nw->array_init, ctx);
+    if (nw->is_array) {
+      const Type* elem = nullptr;
+      if (nw->type != nullptr) elem = java_type_from_name(nw->type->name);
+      set_expr_type(e, elem != nullptr ? interner_.array_of(elem)
+                                       : interner_.array_of(
+                                             interner_.object_type()));
+      return expr_type(e);
+    }
+    if (nw->type == nullptr) return nullptr;
+    if (is_java_primitive_name(nw->type->name)) {
+      diags_.error("TD-F-301",
+                   "基本类型“" + nw->type->name + "”不可作 new 的目标",
+                   e->range, ctx.file_path);
+      return nullptr;
+    }
+    const Type* t = java_type_from_name(nw->type->name);
+    if (t == nullptr) {
+      diags_.error("TD-F-301", "未找到类型“" + nw->type->name + "”",
+                   e->range, ctx.file_path);
+      return nullptr;
+    }
+    set_expr_type(e, t);
+    return expr_type(e);
+  }
+  // lambda：W3 检查边界；W2 只递归检查体内的表达式（#引用点须求解）。
+  if (auto* lam = dynamic_cast<JavaLambdaExpr*>(e)) {
+    if (lam->body_expr != nullptr) check_java_expr(lam->body_expr, ctx);
+    if (lam->body_block != nullptr) check_stmt(*lam->body_block, ctx);
+    return nullptr;
+  }
+  // 共享表达式节点：标识符先查 @code 局部（遮挡规则 S3-N9），再走
+  // 结绳的 check_expr。
+  if (auto* id = dynamic_cast<IdentifierExpr*>(e)) {
+    if (ctx.scope != nullptr) {
+      if (const Symbol* local = ctx.scope->find_local(id->name)) {
+        set_expr_symbol(e, local);
+        set_expr_type(e, local->type);
+        return expr_type(e);
+      }
+    }
+    return check_expr(e, ctx);
+  }
+  if (auto* bin = dynamic_cast<BinaryExpr*>(e)) {
+    // 赋值（含复合赋值）：左值须为局部变量/字段/数组元素。
+    if (bin->op == BinaryOp::Assign || bin->op == BinaryOp::AddAssign ||
+        bin->op == BinaryOp::SubAssign || bin->op == BinaryOp::MulAssign ||
+        bin->op == BinaryOp::DivAssign || bin->op == BinaryOp::ModAssign ||
+        bin->op == BinaryOp::BitAndAssign ||
+        bin->op == BinaryOp::BitOrAssign ||
+        bin->op == BinaryOp::BitXorAssign) {
+      if (bin->lhs != nullptr) {
+        if (auto* lid = dynamic_cast<IdentifierExpr*>(bin->lhs)) {
+          // 赋值目标：@code 局部优先，否则走结绳名解析。
+          if (ctx.scope != nullptr &&
+              ctx.scope->find_local(lid->name) != nullptr) {
+            check_java_expr(bin->lhs, ctx);
+          } else {
+            check_expr(bin->lhs, ctx);
+          }
+        } else {
+          check_java_expr(bin->lhs, ctx);
+        }
+      }
+      const Type* rhs = nullptr;
+      if (bin->rhs != nullptr) rhs = check_java_expr(bin->rhs, ctx);
+      set_expr_type(e, rhs);
+      return rhs;
+    }
+    const Type* lhs = nullptr;
+    const Type* rhs = nullptr;
+    if (bin->lhs != nullptr) lhs = check_java_expr(bin->lhs, ctx);
+    if (bin->rhs != nullptr) rhs = check_java_expr(bin->rhs, ctx);
+    if (bin->op == BinaryOp::Eq || bin->op == BinaryOp::Ne ||
+        bin->op == BinaryOp::Lt || bin->op == BinaryOp::Le ||
+        bin->op == BinaryOp::Gt || bin->op == BinaryOp::Ge ||
+        bin->op == BinaryOp::And || bin->op == BinaryOp::Or) {
+      set_expr_type(e, interner_.bool_type());
+      return expr_type(e);
+    }
+    if (bin->op == BinaryOp::Add && rhs != nullptr &&
+        rhs->kind == TypeKind::Text) {
+      set_expr_type(e, interner_.text_type());
+      return expr_type(e);
+    }
+    set_expr_type(e, lhs);
+    return lhs;
+  }
+  if (auto* un = dynamic_cast<UnaryExpr*>(e)) {
+    const Type* operand = nullptr;
+    if (un->operand != nullptr) operand = check_java_expr(un->operand, ctx);
+    if (un->op == "!") {
+      set_expr_type(e, interner_.bool_type());
+      return expr_type(e);
+    }
+    set_expr_type(e, operand);
+    return operand;
+  }
+  if (auto* cast = dynamic_cast<CastExpr*>(e)) {
+    if (cast->expr != nullptr) check_java_expr(cast->expr, ctx);
+    const Type* target = nullptr;
+    if (cast->target != nullptr) {
+      target = java_type_from_ref(*this, interner_, cast->target);
+      if (target == nullptr) {
+        NameContext nctx{ctx.unit, ctx.cls, ctx.scope, ctx.file_path};
+        target = checker_.resolve_type_ref(*cast->target, nctx);
+      }
+    }
+    set_expr_type(e, target);
+    return target;
+  }
+  if (auto* bel = dynamic_cast<BelongsExpr*>(e)) {
+    if (bel->expr != nullptr) check_java_expr(bel->expr, ctx);
+    set_expr_type(e, interner_.bool_type());
+    return expr_type(e);
+  }
+  if (auto* idx = dynamic_cast<IndexExpr*>(e)) {
+    const Type* obj = nullptr;
+    if (idx->object != nullptr) obj = check_java_expr(idx->object, ctx);
+    if (idx->index != nullptr) check_java_expr(idx->index, ctx);
+    if (obj != nullptr && obj->kind == TypeKind::Array &&
+        obj->element != nullptr) {
+      set_expr_type(e, obj->element);
+      return expr_type(e);
+    }
+    return nullptr;
+  }
+  if (auto* fa = dynamic_cast<FieldAccessExpr*>(e)) {
+    const Type* obj = nullptr;
+    if (fa->object != nullptr) obj = check_java_expr(fa->object, ctx);
+    // Java 数组的 .length 是 int32（W2 边界：不走结绳字段决议）。
+    if (obj != nullptr && obj->kind == TypeKind::Array &&
+        fa->field == "length") {
+      set_expr_type(e, interner_.int32_type());
+      return expr_type(e);
+    }
+    if (obj != nullptr && obj->kind == TypeKind::Class) {
+      std::string binary = obj->qualified_name;
+      std::replace(binary.begin(), binary.end(), '.', '/');
+      if (const ClassRecord* rec = bindings_.find_class(binary)) {
+        if (const FieldInfo* f = bindings_.find_field(*rec, fa->field)) {
+          const Type* ft = descriptor_type(f->descriptor, interner_);
+          set_expr_type(e, ft);
+          return ft;
+        }
+      }
+      // 未知 Java 字段：W4 决议；W2 不报错。
+      return nullptr;
+    }
+    return check_field_access(*fa, ctx);
+  }
+  if (auto* call = dynamic_cast<CallExpr*>(e)) {
+    // Java 调用：检查接收者与实参；方法决议是 W4 合成方法降法的事
+    // （须按绑定表做重载决议），W2 只在接收者类型为已绑定 Java 类且
+    // 方法存在时回填返回类型，其余返回未知类型、不报错。
+    const Type* recv_type = nullptr;
+    std::string method_name;
+    if (call->callee != nullptr) {
+      if (auto* fa2 = dynamic_cast<FieldAccessExpr*>(call->callee)) {
+        method_name = fa2->field;
+        if (fa2->object != nullptr)
+          recv_type = check_java_expr(fa2->object, ctx);
+      } else if (auto* id2 = dynamic_cast<IdentifierExpr*>(call->callee)) {
+        method_name = id2->name;
+        check_java_expr(call->callee, ctx);
+      } else {
+        check_java_expr(call->callee, ctx);
+      }
+    }
+    for (AstExpr* arg : call->args)
+      if (arg != nullptr) check_java_expr(arg, ctx);
+    if (recv_type != nullptr && recv_type->kind == TypeKind::Class &&
+        !method_name.empty()) {
+      std::string binary = recv_type->qualified_name;
+      std::replace(binary.begin(), binary.end(), '.', '/');
+      if (const ClassRecord* rec = bindings_.find_class(binary)) {
+        if (const MethodInfo* m =
+                bindings_.find_method(*rec, method_name)) {
+          const Type* ret = descriptor_return_type(m->descriptor, interner_);
+          set_expr_type(e, ret);
+          return ret;
+        }
+      }
+    }
+    return nullptr;
+  }
+  // 其余共享节点（字面量、数组字面量等）走结绳检查。
+  return check_expr(e, ctx);
 }
 
 // ---------------------------------------------------------------------------

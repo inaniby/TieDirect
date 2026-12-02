@@ -24,6 +24,7 @@ int emit_opcode_units(uint8_t opcode) {
   switch (opcode) {
     case 0x00: return 1;  // nop
     case 0x0c: return 1;  // move-result-object
+    case 0x0d: return 1;  // move-exception（第 3 段 W2）
     case 0x0e: return 1;  // return-void
     case 0x0f: return 1;  // return
     case 0x10: return 1;  // return-wide
@@ -31,6 +32,11 @@ int emit_opcode_units(uint8_t opcode) {
     case 0x12: return 1;  // const/4
     case 0x17: return 2;  // const-wide/16
     case 0x1a: return 2;  // const-string
+    case 0x22: return 2;  // new-instance（第 3 段 W2）
+    case 0x27: return 1;  // throw（第 3 段 W2）
+    case 0x28: return 1;  // goto（第 3 段 W2）
+    case 0x29: return 2;  // goto/16（第 3 段 W2）
+    case 0x2a: return 3;  // goto/32（第 3 段 W2）
     case 0x53: return 2;  // iget-wide
     case 0x6e: return 3;  // invoke-virtual
     case 0x6f: return 3;  // invoke-super
@@ -65,6 +71,59 @@ uint8_t expected_return_opcode(char ret_first) {
     case '[': return 0x11;
     default: return 0x0f;
   }
+}
+
+// ---- code_item 的 try 段编码（第 3 段 W2，DEX 规范） ----
+// catch-all 不用 NO_INDEX 编码：encoded_catch_handler 的 size 字段是
+// sleb128，非正数表示其后跟一个 catch_all_addr（规范原文 "If
+// non-positive"；纯 catch-all 时 size 为 0。设计 §4.1 E-3 写
+// type_idx = NO_INDEX 是错的，规范里没有这个槽位；按规范实现）。
+// handler_off 是相对 code_item 首字节的偏移，指向
+// encoded_catch_handler_list 内的某一项。
+// 编码 encoded_catch_handler_list，返回字节；handler_offs[i] 为第 i
+// 条 try 的处理项在列表内的字节偏移（相对列表首字节）。每条 try 独
+// 占一项（不共享；规范允许多条 try 指向同一项，但不共享也合法）。
+std::vector<uint8_t> encode_catch_handlers(const CarrierMethod& m,
+                                           const DexRefTables& tables,
+                                           std::vector<uint32_t>& handler_offs) {
+  std::vector<uint8_t> out;
+  handler_offs.clear();
+  append_uleb128(out, m.tries.size());
+  for (const DexTryItem& t : m.tries) {
+    handler_offs.push_back(static_cast<uint32_t>(out.size()));
+    int typed = 0;
+    bool has_catch_all = false;
+    for (const DexTryHandler& h : t.handlers) {
+      if (h.type_desc.empty()) has_catch_all = true;
+      else ++typed;
+    }
+    int64_t size = has_catch_all ? -typed : typed;
+    append_sleb128(out, size);
+    for (const DexTryHandler& h : t.handlers) {
+      if (h.type_desc.empty()) continue;
+      append_uleb128(out,
+                     static_cast<uint64_t>(tables.type_index(h.type_desc)));
+      append_uleb128(out, h.handler_addr);
+    }
+    if (has_catch_all) {
+      for (const DexTryHandler& h : t.handlers)
+        if (h.type_desc.empty()) append_uleb128(out, h.handler_addr);
+    }
+  }
+  return out;
+}
+
+// code_item 总字节数（含 try 段）。insns_size 为奇数时 try_items 前
+// 补 2 字节填充（规范：try_items 须 4 字节对齐，code_item 首字节已
+// 4 字节对齐，16 字节头 + 奇数个码元后需填充）。
+size_t code_item_size(const CarrierMethod& m, const DexRefTables& tables) {
+  size_t size = 16 + m.code.size() * 2;
+  if (m.tries.empty()) return size;
+  if (m.code.size() % 2 != 0) size += 2;
+  size += m.tries.size() * 8;
+  std::vector<uint32_t> offs;
+  size += encode_catch_handlers(m, tables, offs).size();
+  return size;
 }
 
 // 描述符 "(params)ret" 要求的参数寄存器数：J/D 各占 2 个，其余 1 个；
@@ -385,6 +444,56 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
       size_t close = m.descriptor.find(')');
       ret = m.descriptor.substr(close + 1);
       uint8_t want_ret = expected_return_opcode(ret.empty() ? '?' : ret[0]);
+      // try 记录自验（第 3 段 W2，自验项 50+）。
+      std::set<size_t> handler_entries;
+      for (const DexTryItem& t : m.tries)
+        for (const DexTryHandler& h : t.handlers)
+          handler_entries.insert(h.handler_addr);
+      for (size_t i = 0; i < m.tries.size(); ++i) {
+        const DexTryItem& t = m.tries[i];
+        if (i > 0 && t.start_addr < m.tries[i - 1].start_addr)
+          return bad(50, "try_items 未按 start_addr 排序");
+        if (t.insn_count == 0 ||
+            static_cast<size_t>(t.start_addr) + t.insn_count >
+                m.code.size())
+          return bad(51, "try 范围为空或超出 insns");
+        if (t.handlers.empty()) return bad(52, "try 无处理块");
+        bool seen_catch_all = false;
+        for (size_t j = 0; j < t.handlers.size(); ++j) {
+          const DexTryHandler& h = t.handlers[j];
+          if (h.handler_addr >= m.code.size())
+            return bad(53, "处理块入口超出 insns");
+          if (h.type_desc.empty()) {
+            if (seen_catch_all) return bad(54, "try 有多个 catch-all");
+            if (j + 1 != t.handlers.size())
+              return bad(54, "catch-all 须为最后一个处理块");
+            seen_catch_all = true;
+          } else if (tables.type_index(h.type_desc) < 0) {
+            return bad(55, "catch 类型不在类型表");
+          }
+        }
+        // 范围只许包含（嵌套）、不许部分重叠：真实 Java 的嵌套 try
+        // 天然重叠，ART 按 innermost-first 解析；自验不得比 ART
+        // 更严（D-INT-34）。
+        for (size_t j = 0; j < m.tries.size(); ++j) {
+          if (j == i) continue;
+          const DexTryItem& o = m.tries[j];
+          bool overlap =
+              t.start_addr < o.start_addr + o.insn_count &&
+              o.start_addr < t.start_addr + t.insn_count;
+          if (!overlap) continue;
+          bool contains =
+              t.start_addr <= o.start_addr &&
+              o.start_addr + o.insn_count <=
+                  t.start_addr + t.insn_count;
+          bool contained =
+              o.start_addr <= t.start_addr &&
+              t.start_addr + t.insn_count <=
+                  o.start_addr + o.insn_count;
+          if (!contains && !contained)
+            return bad(56, "try 范围部分重叠（只许包含、不许交叉）");
+        }
+      }
       size_t pc = 0;
       bool prev_invoke = false;
       bool saw_return = false;
@@ -398,8 +507,49 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
         if (op == 0x0c && !prev_invoke) {
           return bad(31, "move-result* 未紧跟 invoke-kind");
         }
+        if (op == 0x0d && handler_entries.count(pc) == 0) {
+          return bad(57, "move-exception 不在处理块入口");
+        }
+        if (op == 0x22) {  // new-instance
+          uint16_t ref = m.code[pc + 1];
+          if (ref >= tables.types.size())
+            return bad(58, "new-instance 类型引用越界");
+        }
+        if (op == 0x27) {  // throw：须被 try 覆盖，或位于处理块内
+          // （处理块内的 throw 是重抛，沿调用链/ JNI 边界外传）。
+          // 模型约定：处理块代码排在正常代码之后，故“处理块内”等
+          // 价于 pc 不小于首个处理块入口。
+          bool covered = false;
+          for (const DexTryItem& t : m.tries) {
+            if (pc >= t.start_addr &&
+                pc < static_cast<size_t>(t.start_addr) + t.insn_count)
+              covered = true;
+          }
+          bool in_handler = !handler_entries.empty() &&
+                            pc >= *handler_entries.begin();
+          if (!covered && !in_handler)
+            return bad(59, "throw 未被 try 覆盖（载体方法异常不得漏出境）");
+        }
+        if (op == 0x28 || op == 0x29 || op == 0x2a) {  // goto 系列
+          int32_t off = 0;
+          if (op == 0x28) {
+            off = static_cast<int8_t>((m.code[pc] >> 8) & 0xFF);
+          } else if (op == 0x29) {
+            off = static_cast<int16_t>(m.code[pc + 1]);
+          } else {
+            off = static_cast<int32_t>(
+                static_cast<uint32_t>(m.code[pc + 1]) |
+                (static_cast<uint32_t>(m.code[pc + 2]) << 16));
+          }
+          int64_t target = static_cast<int64_t>(pc) + off;
+          if (target < 0 || target >= static_cast<int64_t>(m.code.size()))
+            return bad(60, "goto 目标超出 insns");
+        }
         if (emit_is_return(op)) {
-          if (pc + static_cast<size_t>(units) != m.code.size()) {
+          // 处理块入口处的 return 是合法出口（非唯一出口）：
+          // 正常代码的 return 后紧跟处理块代码。
+          if (pc + static_cast<size_t>(units) != m.code.size() &&
+              handler_entries.count(pc + static_cast<size_t>(units)) == 0) {
             return bad(32, "return 之后仍有指令（非唯一出口）");
           }
           if (op != want_ret) return bad(33, "return opcode 与 proto 返回类型不一致");
@@ -454,7 +604,7 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
           if (ref >= tables.strings.size()) return bad(36, "const-string 引用越界");
         }
         // 寄存器操作数不得超出 registers_size（只核 11x/22c 的 A/B 槽）。
-        if (op == 0x0c || emit_is_return(op)) {
+        if (op == 0x0c || op == 0x0d || op == 0x27 || emit_is_return(op)) {
           int reg = (m.code[pc] >> 8) & 0xF;
           if (op != 0x0e && reg >= m.registers_size) {
             return bad(37, "寄存器超出 registers_size");
@@ -552,6 +702,19 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
       if (!valid_type_descriptor("L" + iface + ";")) {
         diags.error("TD-D-107", "类型描述符非法：接口 " + iface, SourceRange{});
         return fail_empty();
+      }
+    }
+    // try 的 catch 类型描述符（第 3 段 W2）。
+    for (const CarrierMethod& m : cls.methods) {
+      for (const DexTryItem& t : m.tries) {
+        for (const DexTryHandler& h : t.handlers) {
+          if (!h.type_desc.empty() && !valid_type_descriptor(h.type_desc)) {
+            diags.error("TD-D-107",
+                        "类型描述符非法：catch 类型 " + h.type_desc,
+                        SourceRange{});
+            return fail_empty();
+          }
+        }
       }
     }
   }
@@ -758,7 +921,8 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
       class_data_offs[i] = off;
       off += static_cast<uint32_t>(class_datas[i].size());
     }
-    // data：code_item（4 字节对齐）。
+    // data：code_item（4 字节对齐；含 try 段时按 code_item_size 计，
+    // 第 3 段 W2）。
     std::vector<uint32_t> new_code_offs(method_flat, 0);
     {
       size_t flat = 0;
@@ -767,7 +931,7 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
           if (!m.code.empty()) {
             off = align4(off);
             new_code_offs[flat] = off;
-            off += 16 + static_cast<uint32_t>(m.code.size() * 2);
+            off += static_cast<uint32_t>(code_item_size(m, tables));
           }
           ++flat;
         }
@@ -964,11 +1128,34 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
           put_u16_at(bytes, base, m.registers_size);
           put_u16_at(bytes, base + 2, m.ins_size);
           put_u16_at(bytes, base + 4, m.outs_size);
-          put_u16_at(bytes, base + 6, 0);  // tries_size
+          put_u16_at(bytes, base + 6,
+                     static_cast<uint16_t>(m.tries.size()));
           put_u32_at(bytes, base + 8, debug_info_offs[flat]);
           put_u32_at(bytes, base + 12, static_cast<uint32_t>(m.code.size()));
           for (size_t j = 0; j < m.code.size(); ++j) {
             put_u16_at(bytes, base + 16 + j * 2, m.code[j]);
+          }
+          // try 段（第 3 段 W2）：填充（insns 奇数时）+ try_items +
+          // encoded_catch_handler_list。handler_off 相对 code_item
+          // 首字节；列表起始偏移由头 + insns + 填充 + 8*tries_size
+          // 推出（code_item 头内无 handlers_off 字段）。
+          if (!m.tries.empty()) {
+            size_t try_base = base + 16 + m.code.size() * 2;
+            if (m.code.size() % 2 != 0) try_base += 2;
+            size_t list_base = try_base + m.tries.size() * 8;
+            std::vector<uint32_t> handler_offs;
+            std::vector<uint8_t> handlers =
+                encode_catch_handlers(m, tables, handler_offs);
+            for (size_t i = 0; i < m.tries.size(); ++i) {
+              size_t tb = try_base + i * 8;
+              put_u16_at(bytes, tb, m.tries[i].start_addr);
+              put_u16_at(bytes, tb + 2, m.tries[i].insn_count);
+              put_u16_at(bytes, tb + 4,
+                         static_cast<uint16_t>(list_base - base +
+                                               handler_offs[i]));
+            }
+            std::memcpy(bytes.data() + list_base, handlers.data(),
+                        handlers.size());
           }
         }
         ++flat;

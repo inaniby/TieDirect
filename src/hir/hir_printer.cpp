@@ -391,6 +391,33 @@ struct Printer {
         line(text + " ; " + at(s.range));
         return;
       }
+      case HirStmt::Kind::Try: {
+        line("try ; " + at(s.range));
+        if (s.try_block != nullptr) print_stmt(*s.try_block);
+        for (const auto& c : s.catches) {
+          std::string types;
+          for (size_t i = 0; i < c.type_descs.size(); ++i) {
+            if (i != 0) types += " | ";
+            types += c.type_descs[i];
+          }
+          line("catch (" + types + " " + c.var_name + ")");
+          if (c.block != nullptr) print_stmt(*c.block);
+        }
+        if (s.finally_block != nullptr) {
+          line("finally");
+          print_stmt(*s.finally_block);
+        }
+        return;
+      }
+      case HirStmt::Kind::Throw: {
+        std::string saved = out;
+        out.clear();
+        if (s.expr != nullptr) print_expr(*s.expr);
+        std::string text = out;
+        out = saved;
+        line("throw " + text + " ; " + at(s.range));
+        return;
+      }
     }
   }
 };

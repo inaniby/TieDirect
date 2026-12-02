@@ -684,6 +684,254 @@ static void test_write_line_map() {
   CHECK(bdiags.first_error().code == "TD-D-113");
 }
 
+// --- try-catch-finally (stage-3 W2) -----------------------------------------
+// Synthetic CarrierSet with three try methods (no type-index dependent
+// opcodes in the bodies: throw / move-exception / goto / return only,
+// so the tests never hardcode a type index):
+//   demoTyped     throw v0; return; move-exception v0; return
+//                 try [0,1) -> IOException @2
+//   demoCatchAll  throw v0; return; move-exception v0; throw v0
+//                 try [0,1) -> catch-all @2 (finally rethrow)
+//   demoOdd       throw v0; move-exception v0; return (3 code units)
+//                 try [0,1) -> IOException @1 (odd insns: 2-byte pad)
+//   demoTwo       throw v0; return; move-exception v0; return;
+//                 move-exception v0; return (6 code units)
+//                 try [0,3) -> IOException @2, try [1,2) -> Exception @4
+//                 (nested: containment, not partial overlap)
+static CarrierSet try_carriers() {
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass cls;
+  cls.binary_name = "test/TryDemo";
+  cls.super_name = "java/lang/Object";
+  auto add = [&](const std::string& name, std::vector<uint16_t> code,
+                 std::vector<DexTryItem> tries) {
+    CarrierMethod m;
+    m.name = name;
+    m.descriptor = "()V";
+    m.access_flags = 0x1 | 0x8;  // PUBLIC|STATIC
+    m.code = code;
+    m.registers_size = 1;
+    m.ins_size = 0;
+    m.outs_size = 0;
+    m.debug_line = 0;
+    m.tries = std::move(tries);
+    cls.methods.push_back(m);
+  };
+  auto handler = [](const std::string& type, uint16_t addr) {
+    DexTryHandler h;
+    h.type_desc = type;
+    h.handler_addr = addr;
+    return h;
+  };
+  auto item = [](uint16_t start, uint16_t count,
+                 std::vector<DexTryHandler> hs) {
+    DexTryItem t;
+    t.start_addr = start;
+    t.insn_count = count;
+    t.handlers = std::move(hs);
+    return t;
+  };
+  // Code units carry the opcode in the LOW byte (as in the existing
+  // fixtures: 0x000e = return-void, 0x0170 = invoke-direct): throw v0
+  // is 0x0027, move-exception v0 is 0x000d.
+  add("demoTyped", {0x0027, 0x000e, 0x000d, 0x000e},
+      {item(0, 1, {handler("Ljava/io/IOException;", 2)})});
+  add("demoCatchAll", {0x0027, 0x000e, 0x000d, 0x0027},
+      {item(0, 1, {handler("", 2)})});
+  add("demoOdd", {0x0027, 0x000d, 0x000e},
+      {item(0, 1, {handler("Ljava/io/IOException;", 1)})});
+  add("demoTwo", {0x0027, 0x000e, 0x000d, 0x000e, 0x000d, 0x000e},
+      {item(0, 3,
+            {handler("Ljava/io/IOException;", 2)}),
+       item(1, 2,
+            {handler("Ljava/lang/Exception;", 4)})});
+  set.classes.push_back(cls);
+  return set;
+}
+
+static std::vector<uint8_t> try_dex() {
+  CarrierSet set = try_carriers();
+  Diagnostics diags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  if (diags.has_errors()) {
+    std::printf("try_dex emit failed: %s\n",
+                diags.first_error().message.c_str());
+  }
+  return bytes;
+}
+
+// Resolve a type index to its descriptor string.
+static std::string type_desc_at(const std::vector<uint8_t>& b,
+                                uint32_t idx) {
+  uint32_t type_ids_off = dextest::rd32(b, 68);
+  uint32_t string_ids_off = dextest::rd32(b, 60);
+  uint32_t sidx = dextest::rd32(b, type_ids_off + idx * 4);
+  uint32_t sdo = dextest::rd32(b, string_ids_off + sidx * 4);
+  size_t pos = sdo;
+  uint64_t n = 0;
+  dextest::read_uleb(b, pos, n);
+  std::string s;
+  while (pos < b.size() && b[pos] != 0)
+    s.push_back(static_cast<char>(b[pos++]));
+  return s;
+}
+
+static uint32_t type_ids_size_of(const std::vector<uint8_t>& b) {
+  return dextest::rd32(b, 64);
+}
+
+static const dextest::TestMethod* find_method(
+    const std::vector<dextest::TestMethod>& methods, const char* name) {
+  for (const auto& m : methods)
+    if (m.name == name) return &m;
+  return nullptr;
+}
+
+static void test_emit_try() {
+  std::vector<uint8_t> bytes = try_dex();
+  CHECK(!bytes.empty());
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(bytes, vdiags),
+            "try DEX must pass the independent verifier");
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  const dextest::TestMethod* typed = find_method(methods, "demoTyped");
+  const dextest::TestMethod* call = find_method(methods, "demoCatchAll");
+  const dextest::TestMethod* odd = find_method(methods, "demoOdd");
+  const dextest::TestMethod* two = find_method(methods, "demoTwo");
+  CHECK(typed != nullptr && call != nullptr && odd != nullptr &&
+        two != nullptr);
+  if (!typed || !call || !odd || !two) return;
+
+  // demoTyped: tries_size 1, try_item, handler list with the typed
+  // catch. code_off is 4-aligned; insns 4 (even) so no padding.
+  {
+    size_t base = typed->code_off;
+    CHECK(dextest::rd16(bytes, base + 6) == 1);  // tries_size
+    uint32_t insns = dextest::rd32(bytes, base + 12);
+    CHECK(insns == 4);
+    size_t try_base = base + 16 + insns * 2;
+    CHECK(dextest::rd16(bytes, try_base) == 0);      // start_addr
+    CHECK(dextest::rd16(bytes, try_base + 2) == 1);  // insn_count
+    uint16_t hoff = dextest::rd16(bytes, try_base + 4);
+    // handler_off points at the handler ENTRY (after the list's
+    // uleb128 count byte), so it is list_base + 1 here.
+    CHECK(hoff == 16 + 8 + 8 + 1);
+    size_t list = base + hoff;
+    CHECK(bytes[list - 1] == 0x01);  // handler list count
+    CHECK(bytes[list] == 0x01);      // size: 1 typed handler
+    uint8_t type_idx = bytes[list + 1];
+    CHECK(type_idx < type_ids_size_of(bytes));
+    CHECK(type_desc_at(bytes, type_idx) == "Ljava/io/IOException;");
+    CHECK(bytes[list + 2] == 0x02);  // handler addr
+  }
+  // demoCatchAll: pure catch-all encodes as size 0 (spec: non-positive
+  // means a catch-all follows; -0 == 0), then the catch-all address.
+  {
+    size_t base = call->code_off;
+    CHECK(dextest::rd16(bytes, base + 6) == 1);
+    uint32_t insns = dextest::rd32(bytes, base + 12);
+    size_t try_base = base + 16 + insns * 2;
+    uint16_t hoff = dextest::rd16(bytes, try_base + 4);
+    size_t list = base + hoff;
+    CHECK(bytes[list - 1] == 0x01);  // handler list count
+    CHECK(bytes[list] == 0x00);      // size 0 = pure catch-all
+    CHECK(bytes[list + 1] == 0x02);  // catch-all addr
+  }
+  // demoOdd: 3 insns (odd) -> 2 bytes of zero padding before the
+  // try_items, which must land 4-aligned.
+  {
+    size_t base = odd->code_off;
+    CHECK(dextest::rd16(bytes, base + 6) == 1);
+    uint32_t insns = dextest::rd32(bytes, base + 12);
+    CHECK(insns == 3);
+    CHECK(bytes[base + 16 + 6] == 0x00);
+    CHECK(bytes[base + 16 + 7] == 0x00);
+    size_t try_base = base + 16 + insns * 2 + 2;
+    CHECK((try_base % 4) == 0);
+    CHECK(dextest::rd16(bytes, try_base) == 0);
+    CHECK(dextest::rd16(bytes, try_base + 2) == 1);
+    uint16_t hoff = dextest::rd16(bytes, try_base + 4);
+    size_t list = base + hoff;
+    CHECK(bytes[list - 1] == 0x01);  // handler list count
+    CHECK(bytes[list] == 0x01);      // size: 1 typed handler
+    CHECK(type_desc_at(bytes, bytes[list + 1]) ==
+          "Ljava/io/IOException;");
+    CHECK(bytes[list + 2] == 0x01);  // handler addr
+  }
+  // demoTwo: two try_items, nested (containment), two handler entries.
+  {
+    size_t base = two->code_off;
+    CHECK(dextest::rd16(bytes, base + 6) == 2);
+    uint32_t insns = dextest::rd32(bytes, base + 12);
+    size_t try_base = base + 16 + insns * 2;
+    CHECK(dextest::rd16(bytes, try_base) == 0);
+    CHECK(dextest::rd16(bytes, try_base + 2) == 3);
+    CHECK(dextest::rd16(bytes, try_base + 8) == 1);
+    CHECK(dextest::rd16(bytes, try_base + 10) == 2);
+    uint16_t hoff0 = dextest::rd16(bytes, try_base + 4);
+    uint16_t hoff1 = dextest::rd16(bytes, try_base + 12);
+    CHECK(hoff1 > hoff0);  // second handler entry follows the first
+    size_t list0 = base + hoff0;
+    size_t list1 = base + hoff1;
+    CHECK(bytes[list0 - 1] == 0x02);  // handler list count
+    CHECK(bytes[list0] == 0x01);      // size: 1 typed handler
+    CHECK(type_desc_at(bytes, bytes[list0 + 1]) ==
+          "Ljava/io/IOException;");
+    CHECK(bytes[list0 + 2] == 0x02);  // handler addr
+    CHECK(bytes[list1] == 0x01);
+    CHECK(type_desc_at(bytes, bytes[list1 + 1]) ==
+          "Ljava/lang/Exception;");
+    CHECK(bytes[list1 + 2] == 0x04);
+  }
+  // Determinism: a second emission is byte-identical.
+  Diagnostics diags2;
+  std::vector<uint8_t> bytes2 =
+      emit_dex_bytes(try_carriers(), nullptr, diags2, nullptr);
+  CHECK(!diags2.has_errors());
+  CHECK(bytes == bytes2);
+}
+
+static void test_emit_try_self_check() {
+  // Partially overlapping try ranges are rejected by the emitter
+  // self-check (item 56), not silently emitted.
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass cls;
+  cls.binary_name = "test/TryBad";
+  cls.super_name = "java/lang/Object";
+  CarrierMethod m;
+  m.name = "demo";
+  m.descriptor = "()V";
+  m.access_flags = 0x1 | 0x8;
+  m.code = {0x0027, 0x000e, 0x000d, 0x000e, 0x000d, 0x000e};
+  m.registers_size = 1;
+  DexTryItem t0;
+  t0.start_addr = 0;
+  t0.insn_count = 3;
+  DexTryHandler h0;
+  h0.type_desc = "Ljava/io/IOException;";
+  h0.handler_addr = 2;
+  t0.handlers = {h0};
+  DexTryItem t1;
+  t1.start_addr = 2;
+  t1.insn_count = 3;
+  DexTryHandler h1;
+  h1.type_desc = "Ljava/lang/Exception;";
+  h1.handler_addr = 4;
+  t1.handlers = {h1};
+  m.tries = {t0, t1};
+  cls.methods.push_back(m);
+  set.classes.push_back(cls);
+  Diagnostics diags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK(bytes.empty());
+  CHECK(diags.has_errors());
+  CHECK(diags.first_error().code == "TD-D-114");
+  CHECK(diags.first_error().message.find("自验项 56") !=
+        std::string::npos);
+}
+
 int main() {
   test_emit_both_carriers();
   test_five_return_forms_exact_opcodes();
@@ -696,6 +944,8 @@ int main() {
   test_debug_info_encoder();
   test_dex_backend_driver();
   test_write_line_map();
+  test_emit_try();
+  test_emit_try_self_check();
   std::printf("dex_emit: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

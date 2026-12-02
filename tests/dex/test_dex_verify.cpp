@@ -898,6 +898,177 @@ static void test_invoke_arg_count_trap() {
   }
 }
 
+static bool verify_fails_item(const std::vector<uint8_t>& bytes,
+                              int item) {
+  Diagnostics diags;
+  bool ok = verify_dex_bytes(bytes, diags);
+  if (ok || !diags.has_errors()) return false;
+  if (diags.first_error().code != "TD-D-115") return false;
+  return diags.first_error().message.find("校验项 " +
+                                          std::to_string(item)) !=
+         std::string::npos;
+}
+
+// --- try-catch-finally (stage-3 W2) -----------------------------------------
+// Same four-method fixture as test_dex_emit.cpp (duplicated: the two
+// test binaries share no code, like the five-return-forms fixture).
+static std::vector<uint8_t> good_try_dex() {
+  Diagnostics diags;
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass cls;
+  cls.binary_name = "test/TryDemo";
+  cls.super_name = "java/lang/Object";
+  auto add = [&](const std::string& name, std::vector<uint16_t> code,
+                 std::vector<DexTryItem> tries) {
+    CarrierMethod m;
+    m.name = name;
+    m.descriptor = "()V";
+    m.access_flags = 0x1 | 0x8;
+    m.code = code;
+    m.registers_size = 1;
+    m.ins_size = 0;
+    m.outs_size = 0;
+    m.debug_line = 0;
+    m.tries = std::move(tries);
+    cls.methods.push_back(m);
+  };
+  auto handler = [](const std::string& type, uint16_t addr) {
+    DexTryHandler h;
+    h.type_desc = type;
+    h.handler_addr = addr;
+    return h;
+  };
+  auto item = [](uint16_t start, uint16_t count,
+                 std::vector<DexTryHandler> hs) {
+    DexTryItem t;
+    t.start_addr = start;
+    t.insn_count = count;
+    t.handlers = std::move(hs);
+    return t;
+  };
+  // Code units carry the opcode in the LOW byte (as in the existing
+  // fixtures: 0x000e = return-void): throw v0 is 0x0027,
+  // move-exception v0 is 0x000d.
+  add("demoTyped", {0x0027, 0x000e, 0x000d, 0x000e},
+      {item(0, 1, {handler("Ljava/io/IOException;", 2)})});
+  add("demoCatchAll", {0x0027, 0x000e, 0x000d, 0x0027},
+      {item(0, 1, {handler("", 2)})});
+  add("demoOdd", {0x0027, 0x000d, 0x000e},
+      {item(0, 1, {handler("Ljava/io/IOException;", 1)})});
+  add("demoTwo", {0x0027, 0x000e, 0x000d, 0x000e, 0x000d, 0x000e},
+      {item(0, 3, {handler("Ljava/io/IOException;", 2)}),
+       item(1, 2, {handler("Ljava/lang/Exception;", 4)})});
+  set.classes.push_back(cls);
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  if (diags.has_errors()) {
+    std::printf("good_try_dex emit failed: %s\n",
+                diags.first_error().message.c_str());
+  }
+  return bytes;
+}
+
+static void test_try_dex_passes() {
+  std::vector<uint8_t> bytes = good_try_dex();
+  CHECK(!bytes.empty());
+  Diagnostics diags;
+  CHECK_MSG(verify_dex_bytes(bytes, diags),
+            "try DEX (typed + catch-all + odd + nested) must verify");
+}
+
+static void test_try_assertions() {
+  std::vector<uint8_t> bytes = good_try_dex();
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  const dextest::TestMethod* typed = nullptr;
+  const dextest::TestMethod* two = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "demoTyped") typed = &m;
+    if (m.name == "demoTwo") two = &m;
+  }
+  CHECK(typed != nullptr && two != nullptr);
+  if (!typed || !two) return;
+  auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  };
+  auto put8 = [](std::vector<uint8_t>& b, size_t off, uint8_t v) {
+    b[off] = v;
+  };
+  // demoTyped: 4 insns, try_base = code_off + 16 + 8.
+  size_t typed_try = typed->code_off + 16 + 4 * 2;
+  // demoTwo: 6 insns, try_base = code_off + 16 + 12.
+  size_t two_try = two->code_off + 16 + 6 * 2;
+  {
+    // 122: try_items 未按 start_addr 排序（交换两条 try 的 start）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, two_try, 1);
+    put16(bad, two_try + 8, 0);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 122), "unsorted try_items -> 122");
+  }
+  {
+    // 123: try 范围超出 insns（count 1 -> 99）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, typed_try + 2, 99);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 123), "try range overflow -> 123");
+  }
+  {
+    // 124: try 范围部分重叠（第二条 [1,3) 改成 [2,4)，与 [0,3) 交叉）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, two_try + 8, 2);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 124), "partial overlap -> 124");
+  }
+  {
+    // 125: handler_off 未指向 handler 列表（改成 16，落进指令区）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, typed_try + 4, 16);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 125), "bad handler_off -> 125");
+  }
+  {
+    // 126: catch 类型索引越界（type_idx 改成 127）。
+    std::vector<uint8_t> bad = bytes;
+    uint16_t hoff = dextest::rd16(bytes, typed_try + 4);
+    put8(bad, typed->code_off + hoff + 1, 0x7F);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 126), "catch type oob -> 126");
+  }
+  {
+    // 127: move-exception 不在处理块入口（pc0 的 throw 改成
+    // move-exception v0 = 0x000d）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, typed->code_off + 16, 0x000d);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 127), "stray move-exception -> 127");
+  }
+  {
+    // 128: throw 未被 try 覆盖（try start 0 -> 1，pc0 的 throw 落到
+    // 范围外）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, typed_try, 1);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 128), "uncovered throw -> 128");
+  }
+  {
+    // 129: goto 目标超出 insns（pc1 的 return-void 改成 goto +127）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, typed->code_off + 16 + 2, 0x7f28);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 129), "goto oob -> 129");
+  }
+  {
+    // 130: new-instance 类型引用越界（pc1 改成 new-instance v0 =
+    // 0x0022，类型索引取自 pc2 的指令字，改成 0x7fff）。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, typed->code_off + 16 + 2, 0x0022);
+    put16(bad, typed->code_off + 16 + 4, 0x7fff);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 130), "new-instance oob -> 130");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_bad_magic();
@@ -914,6 +1085,8 @@ int main() {
   test_annotations_directory_indices();
   test_map_list_count_decremented();
   test_invoke_arg_count_trap();
+  test_try_dex_passes();
+  test_try_assertions();
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

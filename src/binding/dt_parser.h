@@ -6,6 +6,7 @@
 //
 //   // comment (whole line, or trailing after a declaration)
 //   @导入Java("android/app/Activity")        // file top level
+//   @异常映射("java/io/IOException", 2)       // file top level (stage-3 W2)
 //   @指代类("android/app/Activity")          // class header
 //   @TiecodeClass("活动")                    // class header (alt. form)
 //   @TiecodeAlias("android/app/Activity")    // class header
@@ -37,6 +38,11 @@ namespace tiedirect {
 struct DtAnnotation {
   std::string name;   // e.g. "指代类", "TiecodeMethod", "静态"
   std::string value;  // string argument, or empty
+  // Optional second argument: only @异常映射 uses it (an integer error
+  // code, kept as written; validated in dt_validator.cpp). Other
+  // annotations ignore it.
+  std::string value2;
+  bool has_value2 = false;
   uint32_t line = 0;
 };
 
@@ -68,10 +74,23 @@ struct DtClass {
   uint32_t line = 0;
 };
 
+// One @异常映射("java/io/IOException", 2) declaration (stage-3 W2,
+// design §3.5): exception binary name -> error code.
+struct DtExceptionMapping {
+  std::string exception_binary_name;  // e.g. "java/io/IOException"
+  int32_t error_code = 0;
+  uint32_t line = 0;
+};
+
 struct DtFile {
   std::string path;
   std::vector<DtAnnotation> imports_java;  // @导入Java at file top level
   std::vector<DtClass> classes;
+  // @异常映射 at file top level (stage-3 W2, design §3.5): exception
+  // binary name -> error code. Merged into BindingTable by the
+  // validator; unmapped exceptions use the generic code (1, see
+  // BindingTable::kGenericExceptionErrorCode).
+  std::vector<DtExceptionMapping> exception_mappings;
 };
 
 // Parse a .d.t file from its text. Syntax errors are DT-2xx

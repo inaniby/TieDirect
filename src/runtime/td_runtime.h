@@ -124,6 +124,31 @@ void td_panic_alloc(int32_t file_id, int32_t line);
 int32_t td_last_jni_error(void);
 void td_set_last_jni_error(int32_t code);
 
+// Generic error code for unmapped Java exceptions (stage-1 §4.5:
+// td_jni_check_exception / td_jni_describe_exception already store 1;
+// stage-3 W2 shares the value — an @异常映射 entry may map to any
+// code >= 0, including 1).
+#define TD_GENERIC_EXCEPTION_ERROR_CODE 1
+
+// One @异常映射 entry (stage-3 W2): exception binary name (slashes,
+// e.g. "java/io/IOException") -> error code. The table is built by
+// generated code from the .d.t declarations; the runtime only reads it.
+typedef struct TdExceptionMapping {
+  const char* binary_name;
+  int32_t code;
+} TdExceptionMapping;
+
+// Convert a pending Java exception to an error code (stage-3 W2,
+// catch boundary): describe the original text first (C-2: never
+// swallow a JNI failure without its original text), then clear it,
+// resolve the exception class name via Class.getName, and look the
+// binary name up in `mappings` (`count` entries); unmapped exceptions
+// use the generic code TD_GENERIC_EXCEPTION_ERROR_CODE. Returns 0
+// when no exception is pending (and leaves td_last_jni_error()
+// untouched). Records the code in td_last_jni_error() otherwise.
+int32_t td_jni_exception_code(void* env, const TdExceptionMapping* mappings,
+                              int32_t count);
+
 // JNI entry (stage-2, D-BE-12): saves the JavaVM*, fills the JNI
 // cache slots (td_jni_init_cache), returns JNI_VERSION_1_6
 // (0x00010006). On Android the real <jni.h> signature is used;

@@ -11,6 +11,9 @@
 #include <vector>
 
 #include "ast_builders.h"
+#include "binding/binding_table.h"
+#include "binding/class_file.h"
+#include "binding/descriptor.h"
 #include "hir/hir_builder.h"
 #include "hir/hir_printer.h"
 #include "sema/sema.h"
@@ -95,6 +98,119 @@ Pipeline run_pipeline(Builder& b, AstCompilationUnit* cu,
   r.dump = print_hir(*r.module);
   r.ok = true;
   return r;
+}
+
+Pipeline run_pipeline_with_bindings(Builder& b, AstCompilationUnit* cu,
+                                    const BindingTable& bindings,
+                                    const std::string& path = "主.t") {
+  Pipeline r;
+  std::vector<SemaFile> files{{cu, path}};
+  Sema sema(files, b.arena, bindings, r.diags);
+  if (!sema.run()) return r;
+  HirBuilder builder(files, sema.symbol_table_mut(),
+                     sema.generic_instantiations(), bindings, r.diags,
+                     "测试");
+  r.module = builder.build();
+  if (r.module == nullptr) return r;
+  r.dump = print_hir(*r.module);
+  r.ok = true;
+  return r;
+}
+
+// Exception bindings for the stage-3 W2 Java-try tests (same table as
+// the sema tests: Throwable.getMessage included, IOException -> 2).
+BindingTable make_exception_bindings() {
+  BindingTable t;
+  Diagnostics d;
+  BindingOptions opts;
+  auto add = [&](const std::string& name, const std::string& super,
+                 std::vector<ParsedMethod> methods = {}) {
+    ParsedClass pc;
+    pc.binary_name = name;
+    pc.super_name = super;
+    pc.access_flags = 0x0021;
+    pc.major = 52;
+    pc.methods = std::move(methods);
+    pc.sha256 = "test-" + name;
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = name + ".class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  };
+  ParsedMethod get_message;
+  get_message.name = "getMessage";
+  get_message.descriptor = "()Ljava/lang/String;";
+  get_message.access_flags = 0x0001;
+  JvmTypeRef str_ret;
+  str_ret.kind = JvmTypeRef::Kind::Object;
+  str_ret.binary_name = "java/lang/String";
+  get_message.return_type = str_ret;
+  add("java/lang/Throwable", "java/lang/Object", {get_message});
+  add("java/lang/Exception", "java/lang/Throwable");
+  add("java/io/IOException", "java/lang/Exception");
+  add("java/lang/NullPointerException", "java/lang/Exception");
+  add("com/example/Foo", "java/lang/Object");
+  t.add_exception_mappings({{"java/io/IOException", 2}});
+  return t;
+}
+
+// --- Java-try AST builders (stage-3 W2) -----------------------------------
+
+JavaNewExpr* java_new(Builder& b, const std::string& type) {
+  auto* e = b.mk<JavaNewExpr>();
+  e->type = b.tref(type);
+  return e;
+}
+
+JavaThrowStmt* java_throw(Builder& b, AstExpr* expr) {
+  auto* s = b.mk<JavaThrowStmt>();
+  s->expr = expr;
+  return s;
+}
+
+JavaTryStmt::CatchClause catch_clause(
+    Builder& b, std::vector<std::string> types, const std::string& var,
+    BlockStmt* block) {
+  JavaTryStmt::CatchClause c;
+  for (const auto& t : types) c.types.push_back(b.tref(t));
+  c.var_name = var;
+  c.block = block;
+  return c;
+}
+
+JavaTryStmt* java_try(
+    Builder& b, BlockStmt* try_block,
+    std::vector<JavaTryStmt::CatchClause> catches,
+    BlockStmt* finally_block = nullptr) {
+  auto* s = b.mk<JavaTryStmt>();
+  s->try_block = try_block;
+  s->catches = std::move(catches);
+  s->finally_block = finally_block;
+  return s;
+}
+
+JavaRefExpr* java_error_ref(Builder& b, const std::string& which) {
+  auto* e = b.mk<JavaRefExpr>();
+  e->ref.kind = CodeRefKind::Error;
+  e->ref.text = which;
+  return e;
+}
+
+JavaExprStmt* java_expr_stmt(Builder& b, AstExpr* e) {
+  auto* s = b.mk<JavaExprStmt>();
+  s->expr = e;
+  return s;
+}
+
+AstCompilationUnit* java_try_unit(Builder& b,
+                                  std::vector<AstStmt*> stmts) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(stmts))));
+  cu->classes.push_back(c);
+  return cu;
 }
 
 bool contains(const std::string& hay, const std::string& needle) {
@@ -354,6 +470,42 @@ void test_event_handler() {
         r.ok ? r.dump : r.diags.first_error().message);
 }
 
+// --- Java try-catch-finally (stage-3 W2) -----------------------------------
+
+void test_java_try_hir() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* err_code = java_error_ref(b, "码");
+  AstCompilationUnit* cu = java_try_unit(
+      b,
+      {java_try(b,
+                b.block({java_throw(b, java_new(b, "IOException"))}),
+                {catch_clause(b, {"IOException"}, "e",
+                              b.block({java_expr_stmt(b, err_code)}))},
+                b.block({}))});
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok, "java_try_hir",
+        r.ok ? "" : r.diags.first_error().message);
+  if (r.ok) check_golden("java_try", r.dump);
+}
+
+void test_java_try_multi_catch_hir() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  AstCompilationUnit* cu = java_try_unit(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException", "NullPointerException"},
+                              "e", b.block({}))})});
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = r.ok &&
+            contains(r.dump,
+                     "catch (Ljava/io/IOException; | "
+                     "Ljava/lang/NullPointerException; e)");
+  check(ok, "java_try_multi_catch_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
 }  // namespace
 
 int main() {
@@ -367,6 +519,8 @@ int main() {
   test_component_config();
   test_string_array();
   test_event_handler();
+  test_java_try_hir();
+  test_java_try_multi_catch_hir();
   std::cout << "hir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

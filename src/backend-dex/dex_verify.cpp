@@ -22,6 +22,7 @@ int verify_opcode_units(uint8_t opcode) {
   switch (opcode) {
     case 0x00: return 1;  // nop
     case 0x0c: return 1;  // move-result-object
+    case 0x0d: return 1;  // move-exception（第 3 段 W2）
     case 0x0e: return 1;  // return-void
     case 0x0f: return 1;  // return
     case 0x10: return 1;  // return-wide
@@ -29,6 +30,11 @@ int verify_opcode_units(uint8_t opcode) {
     case 0x12: return 1;  // const/4
     case 0x17: return 2;  // const-wide/16
     case 0x1a: return 2;  // const-string
+    case 0x22: return 2;  // new-instance（第 3 段 W2）
+    case 0x27: return 1;  // throw（第 3 段 W2）
+    case 0x28: return 1;  // goto（第 3 段 W2）
+    case 0x29: return 2;  // goto/16（第 3 段 W2）
+    case 0x2a: return 3;  // goto/32（第 3 段 W2）
     case 0x53: return 2;  // iget-wide
     case 0x6e: return 3;  // invoke-virtual
     case 0x6f: return 3;  // invoke-super
@@ -608,7 +614,6 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     uint16_t tries = rd16(b, base + 6);
     uint32_t debug_off = rd32(b, base + 8);
     uint32_t insns_size = rd32(b, base + 12);
-    if (tries != 0) return fail(56, "tries_size 非零（第 2 段无异常处理）");
     if (ins > registers) return fail(57, "ins_size 超出 registers_size");
     if (debug_off != 0) {
       if (debug_off >= b.size()) return fail(58, "debug_info_off 越界");
@@ -618,6 +623,89 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       return fail(59, "code_item 指令区截断");
     }
     (void)outs;
+    // try 段（第 3 段 W2，断言 122–126）：解析 try_items 与 handler
+    // 列表。handler_off 相对 code_item 首字节；列表位于 try_items
+    // 之后；catch-all 由负的 handler 个数编码（规范），不是 NO_INDEX。
+    struct TryRange {
+      uint16_t start = 0;
+      uint16_t count = 0;
+    };
+    std::vector<TryRange> try_ranges;
+    std::set<uint32_t> handler_entries;  // 处理块入口（码元地址）
+    if (tries != 0) {
+      // code_item 在本文件内的上界：下一个 code_item 或 map_list。
+      uint32_t code_end = map_off;
+      for (const CodeInfo& c : codes) {
+        if (c.off > base && c.off < code_end) code_end = c.off;
+      }
+      size_t try_base = 16 + static_cast<size_t>(insns_size) * 2 +
+                        (insns_size % 2 != 0 ? 2 : 0);
+      uint32_t list_base =
+          static_cast<uint32_t>(try_base + tries * 8);
+      if (base + list_base >= code_end)
+        return fail(122, "try_items/handler 列表超出 code_item");
+      size_t lpos = base + list_base;
+      uint64_t handler_count = 0;
+      if (!read_uleb(b, lpos, handler_count))
+        return fail(126, "catch handler 列表解码失败");
+      if (handler_count == 0 || handler_count > tries)
+        return fail(126, "catch handler 列表项数非法");
+      for (uint16_t ti = 0; ti < tries; ++ti) {
+        size_t tb = base + try_base + ti * 8;
+        if (tb + 8 > b.size()) return fail(122, "try_item 截断");
+        uint16_t tstart = rd16(b, tb);
+        uint16_t tcount = rd16(b, tb + 2);
+        uint16_t hoff = rd16(b, tb + 4);
+        if (ti > 0 && tstart < try_ranges.back().start)
+          return fail(122, "try_items 未按 start_addr 排序");
+        if (tcount == 0 ||
+            static_cast<uint32_t>(tstart) + tcount > insns_size)
+          return fail(123, "try 范围为空或超出 insns");
+        for (const TryRange& o : try_ranges) {
+          bool overlap = tstart < o.start + o.count &&
+                         o.start < tstart + tcount;
+          if (!overlap) continue;
+          bool contains = tstart <= o.start &&
+                          o.start + o.count <= tstart + tcount;
+          bool contained = o.start <= tstart &&
+                           tstart + tcount <= o.start + o.count;
+          if (!contains && !contained)
+            return fail(124, "try 范围部分重叠（只许包含、不许交叉）");
+        }
+        try_ranges.push_back({tstart, tcount});
+        if (hoff < list_base || base + hoff >= code_end)
+          return fail(125, "handler_off 未指向 catch handler 列表内");
+        size_t hpos = base + hoff;
+        int64_t hsize = 0;
+        if (!read_sleb(b, hpos, hsize))
+          return fail(126, "catch handler 解码失败");
+        int64_t typed = hsize < 0 ? -hsize : hsize;
+        // Spec: size is non-positive iff a catch-all follows (0 means
+        // a pure catch-all: 0 typed handlers + catch-all — a finally
+        // block's encoding; -0 == 0, so `< 0` would miss it).
+        for (int64_t k = 0; k < typed; ++k) {
+          uint64_t type_idx = 0, addr = 0;
+          if (!read_uleb(b, hpos, type_idx) ||
+              !read_uleb(b, hpos, addr))
+            return fail(126, "catch handler 解码失败");
+          if (type_idx >= type_ids_size)
+            return fail(126, "catch 类型索引越界");
+          if (addr >= insns_size)
+            return fail(126, "处理块入口超出 insns");
+          handler_entries.insert(static_cast<uint32_t>(addr));
+        }
+        if (hsize <= 0) {  // catch-all 地址在末尾（size 为 0 即纯 catch-all）
+          uint64_t addr = 0;
+          if (!read_uleb(b, hpos, addr))
+            return fail(126, "catch-all 解码失败");
+          if (addr >= insns_size)
+            return fail(126, "处理块入口超出 insns");
+          handler_entries.insert(static_cast<uint32_t>(addr));
+        }
+        if (hpos > code_end)
+          return fail(126, "catch handler 超出 code_item");
+      }
+    }
     // 逐指令走：长度、move-result 紧跟 invoke、末尾 return 与 proto 一致。
     size_t pc = 0;
     bool prev_invoke = false;
@@ -634,7 +722,12 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         return fail(62, "move-result* 未紧跟 invoke-kind");
       }
       if (op >= 0x0e && op <= 0x11) {
-        if (pc + static_cast<size_t>(units) != insns_size) {
+        // 处理块入口处的 return 是合法出口（第 3 段 W2）：正常代码
+        // 的 return 后紧跟处理块代码。
+        if (pc + static_cast<size_t>(units) != insns_size &&
+            handler_entries.count(
+                static_cast<uint32_t>(pc + static_cast<size_t>(units))) ==
+                0) {
           return fail(63, "return 之后仍有指令（非唯一出口）");
         }
         char ret_first = info.caller_ret.empty() ? '?' : info.caller_ret[0];
@@ -721,6 +814,39 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       if (op == 0x1a) {  // const-string
         uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
         if (ref >= string_ids_size) return fail(69, "const-string 引用越界");
+      }
+      if (op == 0x0d) {  // move-exception：只许在处理块入口
+        if (handler_entries.count(static_cast<uint32_t>(pc)) == 0)
+          return fail(127, "move-exception 不在处理块入口");
+      }
+      if (op == 0x22) {  // new-instance
+        uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
+        if (ref >= type_ids_size) return fail(130, "new-instance 类型引用越界");
+      }
+      if (op == 0x27) {  // throw：须被 try 覆盖，或位于处理块内
+        // （处理块内的 throw 是重抛，沿调用链 / JNI 边界外传；
+        // 模型约定处理块代码排在正常代码之后）。
+        bool covered = false;
+        for (const TryRange& t : try_ranges) {
+          if (pc >= t.start && pc < t.start + t.count) covered = true;
+        }
+        bool in_handler = !handler_entries.empty() &&
+                          pc >= *handler_entries.begin();
+        if (!covered && !in_handler)
+          return fail(128, "throw 未被 try 覆盖（载体方法异常不得漏出境）");
+      }
+      if (op == 0x28 || op == 0x29 || op == 0x2a) {  // goto 系列
+        int64_t off = 0;
+        if (op == 0x28) {
+          off = static_cast<int8_t>((unit >> 8) & 0xFF);
+        } else if (op == 0x29) {
+          off = static_cast<int16_t>(rd16(b, base + 16 + (pc + 1) * 2));
+        } else {
+          off = static_cast<int32_t>(rd32(b, base + 16 + (pc + 1) * 2));
+        }
+        int64_t target = static_cast<int64_t>(pc) + off;
+        if (target < 0 || target >= static_cast<int64_t>(insns_size))
+          return fail(129, "goto 目标超出 insns");
       }
       prev_invoke = (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78);
       pc += static_cast<size_t>(units);

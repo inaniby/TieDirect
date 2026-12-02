@@ -1,6 +1,7 @@
 // hir_builder.cpp -- Annotated AST -> HIR.
 #include "hir_builder.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "sema/ast_util.h"
@@ -716,6 +717,33 @@ std::unique_ptr<HirStmt> HirBuilder::lower_stmt(const AstStmt* s,
     if (lowered == nullptr) failed_ = true;
     return lowered;
   }
+  // ---- @code Java 子集（第 3 段 W2）----
+  // 生命周期覆写是 W3（TD-F-511）；W2 跳过（不报错、不产 HIR）。
+  if (dynamic_cast<const JavaLifecycleMethod*>(s) != nullptr) {
+    return nullptr;
+  }
+  if (dynamic_cast<const JavaTryStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaThrowStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaVarDecl*>(s) != nullptr ||
+      dynamic_cast<const JavaExprStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaReturnStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaIfStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaForStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaWhileStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaDoWhileStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaBreakStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaContinueStmt*>(s) != nullptr) {
+    auto lowered = desugar_.desugar_java_stmt(
+        s, ctx,
+        [this](const AstExpr* e, const LowerCtx& c) {
+          return lower_expr(e, c);
+        },
+        [this](const AstStmt* st, const LowerCtx& c) {
+          return lower_stmt(st, c);
+        });
+    if (lowered == nullptr) failed_ = true;
+    return lowered;
+  }
   // EventBlockDecl inside a method body never reaches HIR: sema
   // reports TD-F-312 (stage-2 §4 item 2, S2-N25). The old silent-drop
   // branch is deleted; an EventBlockDecl here is a lowering failure.
@@ -931,6 +959,39 @@ std::unique_ptr<HirStmt> HirBuilder::build_assign_stmt(
 std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
                                                 const LowerCtx& ctx) {
   if (e == nullptr) return nullptr;
+  // ---- @code Java 子集（第 3 段 W2）----
+  // Java 专属节点走 Desugar。`++` / `--` 只在 Java 子集出现（主语言
+  // 无此算符），同样走 Desugar 的自增脱糖。Java 方法调用（接收者为
+  // 已绑定 Java 类）在下面的 CallExpr 分支内拦截。
+  if (dynamic_cast<const JavaRefExpr*>(e) != nullptr ||
+      dynamic_cast<const JavaTernaryExpr*>(e) != nullptr ||
+      dynamic_cast<const JavaNewExpr*>(e) != nullptr ||
+      dynamic_cast<const JavaLambdaExpr*>(e) != nullptr) {
+    auto lowered = desugar_.desugar_java_expr(
+        e, ctx,
+        [this](const AstExpr* ex, const LowerCtx& c) {
+          return lower_expr(ex, c);
+        },
+        [this](const AstStmt* st, const LowerCtx& c) {
+          return lower_stmt(st, c);
+        });
+    if (lowered == nullptr) failed_ = true;
+    return lowered;
+  }
+  if (auto* un = dynamic_cast<const UnaryExpr*>(e)) {
+    if (un->op == "++" || un->op == "--") {
+      auto lowered = desugar_.desugar_java_expr(
+          e, ctx,
+          [this](const AstExpr* ex, const LowerCtx& c) {
+            return lower_expr(ex, c);
+          },
+          [this](const AstStmt* st, const LowerCtx& c) {
+            return lower_stmt(st, c);
+          });
+      if (lowered == nullptr) failed_ = true;
+      return lowered;
+    }
+  }
   if (auto* lit = dynamic_cast<const IntLiteral*>(e)) {
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::IntLit;
@@ -1014,6 +1075,31 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     return out;
   }
   if (auto* call_e = dynamic_cast<const CallExpr*>(e)) {
+    // Java binding call: no Tiecode callee resolved by Sema, and the
+    // receiver is a field access on a bound Java class -> Desugar's
+    // Java call path (is_binding Call). Other calls take the generic
+    // Tiecode path below.
+    if (expr_callee(e) == nullptr) {
+      if (auto* fa = dynamic_cast<const FieldAccessExpr*>(call_e->callee)) {
+        const Type* rt = expr_type(fa->object);
+        if (rt != nullptr && rt->kind == TypeKind::Class) {
+          std::string binary = rt->qualified_name;
+          std::replace(binary.begin(), binary.end(), '.', '/');
+          if (bindings_.find_class(binary) != nullptr) {
+            auto lowered = desugar_.desugar_java_expr(
+                e, ctx,
+                [this](const AstExpr* ex, const LowerCtx& c) {
+                  return lower_expr(ex, c);
+                },
+                [this](const AstStmt* st, const LowerCtx& c) {
+                  return lower_stmt(st, c);
+                });
+            if (lowered == nullptr) failed_ = true;
+            return lowered;
+          }
+        }
+      }
+    }
     // Receiver: bare Ident = implicit this; FieldAccess = its object.
     std::unique_ptr<HirExpr> receiver;
     const Type* receiver_type = nullptr;

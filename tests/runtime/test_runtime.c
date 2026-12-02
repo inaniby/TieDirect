@@ -147,6 +147,10 @@ static const char* g_get_method_sigs[16];
 static void* g_get_method_rets[16];
 static int g_get_method_count;
 static void* g_getname_mid;  // method id of Class.getName, if resolved
+// Stage-3 W2: the exception class name the fake reports for
+// Class.getName (NULL = default "com.example.demo.TieDirectActivity").
+// Lets td_jni_exception_code tests drive mapped/unmapped lookups.
+static const char* g_fake_class_name_override;
 // D-INT-47: unregisterReceiver probe recording (same pattern as
 // g_getname_mid): the destroy hook resolves it lazily, and the test
 // asserts the exact method id + signature the hook called with.
@@ -294,8 +298,11 @@ static const char* fake_string_for(void* jstr) {
   if (jstr == FAKE_PERM_JSTR) return "android.permission.CAMERA";
   if (jstr == FAKE_URI_STR) return "content://x/y";
   if (jstr == FAKE_ACTION_JSTR) return "android.intent.action.BOOT_COMPLETED";
-  if (jstr == FAKE_CLASS_NAME_JSTR)
+  if (jstr == FAKE_CLASS_NAME_JSTR) {
+    if (g_fake_class_name_override != NULL)
+      return g_fake_class_name_override;
     return "com.example.demo.TieDirectActivity";
+  }
   return "";
 }
 
@@ -870,6 +877,9 @@ static void setup_fake_jni(void) {
   // D-INT-46: registerReceiver overload model -- default is the API
   // 34+ device (3-arg overload present, 2-arg call throws).
   g_register_receiver_3arg_missing = 0;
+  // Stage-3 W2: exception class-name override (default activity name).
+  g_fake_class_name_override = NULL;
+  g_get_method_id_null_count = 0;
   g_register_receiver_2arg_throws = 1;
   g_reg_recv_2arg_mid = NULL;
   g_reg_recv_3arg_mid = NULL;
@@ -2374,6 +2384,74 @@ static void test_receiver_unregister_on_destroy(void) {
 }
 
 // Request table: update-in-place, lookup, remove, full -> 0.
+// ---------------------------------------------------------------------------
+// Exception -> error code (stage-3 W2, catch boundary).
+// ---------------------------------------------------------------------------
+static void test_exception_code(void) {
+  setup_fake_jni();
+  // The GetMethodID recording is cumulative across tests and only
+  // keeps 16 entries: reset the counter so this test's probes land
+  // inside the recording window (this test runs last in main).
+  g_get_method_count = 0;
+  g_getname_mid = NULL;
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  void* env = td_jni_env();
+  CHECK(env != NULL);
+  static const TdExceptionMapping kMappings[2] = {
+      {"java/io/IOException", 2},
+      {"java/lang/NullPointerException", 3},
+  };
+  td_set_last_jni_error(0);
+
+  // No exception pending -> 0, last error untouched, nothing described.
+  int described_before = g_exception_describe_count;
+  CHECK(td_jni_exception_code(env, kMappings, 2) == 0);
+  CHECK(td_last_jni_error() == 0);
+  CHECK(g_exception_describe_count == described_before);
+
+  // Mapped exception: describe first, clear, mapped code.
+  g_fake_class_name_override = "java.io.IOException";
+  g_exception_pending = 1;
+  int cleared_before = g_exception_clear_count;
+  CHECK(td_jni_exception_code(env, kMappings, 2) == 2);
+  CHECK(g_exception_pending == 0);
+  CHECK(g_exception_describe_count == described_before + 1);
+  CHECK(g_exception_clear_count == cleared_before + 1);
+  CHECK(td_last_jni_error() == 2);
+  // getName was resolved with the exact JNI signature.
+  CHECK(g_getname_mid != NULL);
+  CHECK(g_get_method_count > 0);
+  CHECK(strcmp(g_get_method_names[g_get_method_count - 1], "getName") ==
+        0);
+  CHECK(strcmp(g_get_method_sigs[g_get_method_count - 1],
+               "()Ljava/lang/String;") == 0);
+
+  // Unmapped exception -> generic code 1.
+  g_fake_class_name_override = "java.lang.IllegalStateException";
+  g_exception_pending = 1;
+  CHECK(td_jni_exception_code(env, kMappings, 2) == 1);
+  CHECK(g_exception_pending == 0);
+  CHECK(td_last_jni_error() == 1);
+
+  // Empty table -> generic code 1.
+  g_fake_class_name_override = "java.io.IOException";
+  g_exception_pending = 1;
+  CHECK(td_jni_exception_code(env, NULL, 0) == 1);
+  CHECK(td_last_jni_error() == 1);
+
+  // getName lookup fails (fresh NoSuchMethodError): still the generic
+  // code, and the fresh exception is cleared, not left pending.
+  g_get_method_id_null_names[0] = "getName";
+  g_get_method_id_null_count = 1;
+  g_fake_class_name_override = "java.io.IOException";
+  g_exception_pending = 1;
+  CHECK(td_jni_exception_code(env, kMappings, 2) == 1);
+  CHECK(g_exception_pending == 0);
+  CHECK(td_last_jni_error() == 1);
+  g_get_method_id_null_count = 0;
+  g_fake_class_name_override = NULL;
+}
+
 static void test_request_table(void) {
   static char h_obj;
   void* h = &h_obj;
@@ -2413,6 +2491,7 @@ int main(void) {
   test_register_receiver_api34();
   test_receiver_unregister_on_destroy();
   test_request_table();
+  test_exception_code();
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);

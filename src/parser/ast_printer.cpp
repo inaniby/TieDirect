@@ -25,6 +25,7 @@ const char* code_ref_kind_name(CodeRefKind kind) {
     case CodeRefKind::Get: return "get";
     case CodeRefKind::Set: return "set";
     case CodeRefKind::Sys: return "sys";
+    case CodeRefKind::Error: return "error";
   }
   return "?";
 }

@@ -816,6 +816,83 @@ static int td_jni_check_exception_logged(void* env, const char* what) {
   return 1;
 }
 
+// Compare a dotted class name ("java.io.IOException") with a binary
+// (slash) name ("java/io/IOException"): '.' and '/' are equivalent.
+static int td_dotted_equals_slashes(const char* dotted,
+                                    const char* slashed) {
+  if (dotted == NULL || slashed == NULL) return 0;
+  while (*dotted != '\0' && *slashed != '\0') {
+    char a = *dotted == '.' ? '/' : *dotted;
+    if (a != *slashed) return 0;
+    ++dotted;
+    ++slashed;
+  }
+  return *dotted == '\0' && *slashed == '\0';
+}
+
+int32_t td_jni_exception_code(void* env, const TdExceptionMapping* mappings,
+                              int32_t count) {
+  typedef void* (*OccFn)(void*);
+  typedef void (*DescFn)(void*);
+  typedef void (*ClearFn)(void*);
+  OccFn occ = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_OCCURRED, OccFn);
+  if (occ == NULL) return 0;
+  void* exc = occ(env);
+  if (exc == NULL) return 0;
+  // Original text first (C-2 / D-INT-29), then clear.
+  DescFn desc = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_DESCRIBE, DescFn);
+  if (desc != NULL) desc(env);
+  ClearFn clear = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_CLEAR, ClearFn);
+  if (clear != NULL) clear(env);
+  int32_t code = TD_GENERIC_EXCEPTION_ERROR_CODE;
+  // Resolve the class name: exc.getClass().getName().
+  typedef void* (*GetClassFn)(void*, void*);
+  typedef void* (*GetMethodFn)(void*, void*, const char*, const char*);
+  GetClassFn get_class =
+      TD_JNI_FN(env, TD_JNI_IDX_GET_OBJECT_CLASS, GetClassFn);
+  void* clazz = get_class != NULL ? get_class(env, exc) : NULL;
+  if (clazz != NULL) {
+    GetMethodFn get_mid =
+        TD_JNI_FN(env, TD_JNI_IDX_GET_METHOD_ID, GetMethodFn);
+    void* mid = get_mid != NULL
+                    ? get_mid(env, clazz, "getName",
+                              "()Ljava/lang/String;")
+                    : NULL;
+    if (mid != NULL) {
+      void* name_str = td_jni_call_object_method(env, exc, mid);
+      if (name_str != NULL) {
+        typedef const char* (*CharsFn)(void*, void*, unsigned char*);
+        typedef void (*RelFn)(void*, void*, const char*);
+        CharsFn get_chars =
+            TD_JNI_FN(env, TD_JNI_IDX_GET_STRING_UTF_CHARS, CharsFn);
+        if (get_chars != NULL) {
+          const char* chars = get_chars(env, name_str, NULL);
+          if (chars != NULL) {
+            for (int32_t i = 0; i < count; ++i) {
+              if (mappings[i].binary_name != NULL &&
+                  td_dotted_equals_slashes(chars,
+                                           mappings[i].binary_name)) {
+                code = mappings[i].code;
+                break;
+              }
+            }
+            RelFn rel = TD_JNI_FN(
+                env, TD_JNI_IDX_RELEASE_STRING_UTF_CHARS, RelFn);
+            if (rel != NULL) rel(env, name_str, chars);
+          }
+        }
+        td_jni_delete_local_ref(env, name_str);
+      }
+    } else {
+      // getName lookup failed: a fresh exception is pending; clear
+      // it silently (the original was already described above).
+      td_jni_clear_exception(env);
+    }
+  }
+  td_set_last_jni_error(code);
+  return code;
+}
+
 // Returns 1 when `value` is NULL or a Java exception is pending (in
 // which case the exception's original text is described and a warn
 // line naming `what` is logged). Use after JNI lookups/calls whose

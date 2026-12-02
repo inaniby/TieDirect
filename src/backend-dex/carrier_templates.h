@@ -27,6 +27,20 @@
 namespace tiedirect {
 
 // 载体类模型：DEX 发射器的输入（不是 IR；应用类不进 DEX，F2=A）。
+// try-catch 的 DEX 形态（第 3 段 W2）：一条 try 记录覆盖一段指令，
+// 处理块按源码顺序；type_desc 为空表示 catch-all（finally），只许
+// 为每条 try 的最后一个处理块。
+struct DexTryHandler {
+  std::string type_desc;  // JVM 描述符，如 "Ljava/lang/IOException;"；"" = catch-all
+  uint16_t handler_addr = 0;  // 处理块入口（码元地址，相对方法体首条指令）
+};
+
+struct DexTryItem {
+  uint16_t start_addr = 0;   // try 覆盖的首条指令（码元地址）
+  uint16_t insn_count = 0;   // 覆盖的指令数（码元数）
+  std::vector<DexTryHandler> handlers;  // 捕获类型按源码顺序；catch-all 在末尾
+};
+
 struct CarrierMethod {
   std::string name;            // 如 "onRequestPermissionsResult"
   std::string descriptor;      // 如 "(I[Ljava/lang/String;[I)V"
@@ -38,6 +52,9 @@ struct CarrierMethod {
   uint16_t ins_size = 0;
   uint16_t outs_size = 0;
   uint32_t debug_line = 0;     // 行号：对应 .t 事件声明行（§2.7）
+  // try 记录（第 3 段 W2）：按 start_addr 升序；范围可包含（嵌套）、
+  // 不可部分重叠。空表示无异常处理（第 2 段形态）。
+  std::vector<DexTryItem> tries;
 };
 
 struct CarrierField {

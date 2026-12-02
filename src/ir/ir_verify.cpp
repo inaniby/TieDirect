@@ -189,9 +189,15 @@ struct Checker {
             static_cast<uint32_t>(term.operands[2].int_value));
       }
     }
-    // Reachability from bb0.
+    // Reachability from bb0. Handler blocks are entry points too:
+    // they are entered by the exception mechanism, not by jumps, so
+    // seed them as roots (otherwise every catch handler reads as
+    // unreachable).
     std::set<uint32_t> reachable;
     std::vector<uint32_t> work{0};
+    for (const IrTryRegion& region : fn.tries)
+      for (const IrTryHandler& h : region.handlers)
+        work.push_back(h.handler_bb);
     while (!work.empty()) {
       uint32_t id = work.back();
       work.pop_back();
@@ -289,6 +295,99 @@ struct Checker {
         const IrInstruction& instr = bb.instructions[i];
         check_instruction(fn, bb, i, instr, defs, dominates, slot_types);
       }
+    }
+
+    // Try-region checks (stage-3 W2).
+    check_tries(fn, block_index);
+  }
+
+  void check_tries(const IrFunction& fn,
+                   const std::map<uint32_t, size_t>& block_index) {
+    // Handler blocks (for the MoveException-first check below).
+    std::set<uint32_t> handler_blocks;
+    for (const IrTryRegion& region : fn.tries)
+      for (const IrTryHandler& h : region.handlers)
+        handler_blocks.insert(h.handler_bb);
+    for (size_t i = 0; i < fn.tries.size(); ++i) {
+      const IrTryRegion& r = fn.tries[i];
+      // Range bounds exist and are ordered.
+      if (block_index.count(r.start_bb) == 0)
+        error(fn.range, kVerifyCode,
+              "try 区域起始块不存在: bb" + std::to_string(r.start_bb));
+      if (block_index.count(r.end_bb) == 0)
+        error(fn.range, kVerifyCode,
+              "try 区域结束块不存在: bb" + std::to_string(r.end_bb));
+      if (r.start_bb >= r.end_bb)
+        error(fn.range, kVerifyCode,
+              "try 区域为空或倒置: bb" + std::to_string(r.start_bb) +
+                  "..bb" + std::to_string(r.end_bb));
+      if (r.handlers.empty())
+        error(fn.range, kVerifyCode, "try 区域无处理块");
+      // Catch-all (empty type_desc) only as the last handler, at most
+      // one; typed handlers need a class descriptor.
+      bool seen_catch_all = false;
+      for (size_t j = 0; j < r.handlers.size(); ++j) {
+        const IrTryHandler& h = r.handlers[j];
+        if (block_index.count(h.handler_bb) == 0) {
+          error(fn.range, kVerifyCode,
+                "try 处理块不存在: bb" + std::to_string(h.handler_bb));
+          continue;
+        }
+        if (h.type_desc.empty()) {
+          if (seen_catch_all)
+            error(fn.range, kVerifyCode, "try 区域有多个 catch-all 处理块");
+          if (j + 1 != r.handlers.size())
+            error(fn.range, kVerifyCode, "catch-all 处理块须为最后一个");
+          seen_catch_all = true;
+        } else {
+          if (h.type_desc.size() < 3 || h.type_desc.front() != 'L' ||
+              h.type_desc.back() != ';')
+            error(fn.range, kVerifyCode,
+                  "catch 类型描述符非法: " + h.type_desc);
+          if (seen_catch_all)
+            error(fn.range, kVerifyCode, "catch-all 处理块须为最后一个");
+        }
+      }
+      // Partial overlap is rejected; containment (nesting) is allowed
+      // (ART resolves overlaps innermost-first; the verifier must not
+      // be stricter than ART, D-INT-34).
+      for (size_t j = 0; j < fn.tries.size(); ++j) {
+        if (j == i) continue;
+        const IrTryRegion& o = fn.tries[j];
+        bool overlap = r.start_bb < o.end_bb && o.start_bb < r.end_bb;
+        if (!overlap) continue;
+        bool r_contains_o = r.start_bb <= o.start_bb &&
+                            o.end_bb <= r.end_bb;
+        bool o_contains_r = o.start_bb <= r.start_bb &&
+                            r.end_bb <= o.end_bb;
+        if (!r_contains_o && !o_contains_r)
+          error(fn.range, kVerifyCode,
+                "try 区域部分重叠（只许包含、不许交叉）: bb" +
+                    std::to_string(r.start_bb) + "..bb" +
+                    std::to_string(r.end_bb) + " 与 bb" +
+                    std::to_string(o.start_bb) + "..bb" +
+                    std::to_string(o.end_bb));
+      }
+    }
+    // MoveException only as the first instruction of a handler block.
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (size_t i = 0; i < bb.instructions.size(); ++i) {
+        if (bb.instructions[i].op != IrOp::MoveException) continue;
+        if (i != 0 || handler_blocks.count(bb.id) == 0)
+          error(bb.instructions[i].range, kVerifyCode,
+                "move_exception 只许为处理块的第一条指令");
+      }
+    }
+    // Every handler block starts with MoveException.
+    for (uint32_t hbb : handler_blocks) {
+      auto it = block_index.find(hbb);
+      if (it == block_index.end()) continue;
+      const IrBasicBlock& bb = fn.blocks[it->second];
+      if (bb.instructions.empty() ||
+          bb.instructions.front().op != IrOp::MoveException)
+        error(bb.range, kVerifyCode,
+              "处理块 bb" + std::to_string(hbb) +
+                  " 须以 move_exception 开头");
     }
   }
 
@@ -566,6 +665,20 @@ struct Checker {
           error(instr.range, kTypeCode,
                 "返回值类型与函数签名不一致");
         }
+        break;
+      case IrOp::Throw:
+        if (instr.operands.size() != 1)
+          error(instr.range, kVerifyCode, "throw 须带一个异常值");
+        else if (!is_reference(instr.operands[0].type))
+          error(instr.range, kTypeCode, "throw 的操作数须为引用类型");
+        break;
+      case IrOp::MoveException:
+        // Must be the first instruction of a handler block; the
+        // try-region pass below checks that (it needs fn.tries).
+        if (!instr.result.has_value() ||
+            !is_reference(instr.result.type))
+          error(instr.range, kTypeCode,
+                "move_exception 结果须为引用类型");
         break;
       case IrOp::Unreachable:
         break;
