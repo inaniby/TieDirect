@@ -56,8 +56,10 @@ bool is_call_op(IrOp op) {
 }
 
 // JNI package escaping (§4.6): '.' and '/' become '_', '_' becomes
-// "_1". The carrier class/method names are ASCII, so they need no
-// escaping (Chinese method names never enter an export symbol).
+// "_1", one pass over the original (D-INT-33). Non-ASCII bytes pass
+// through verbatim: a JS interface method name may be Chinese, and
+// PKG-448 computes the expected export from the DEX native name with
+// this same rule, so the backend must produce the identical bytes.
 std::string jni_escape_package(const std::string& package) {
   std::string out;
   for (char c : package) {
@@ -70,6 +72,37 @@ std::string jni_escape_package(const std::string& package) {
     }
   }
   return out;
+}
+
+// JS trampoline export symbol (stage-3 W6, §4.3):
+// Java_<pkg>_<simple>_nativeJs_<method>, where <pkg> is the dotted app
+// package, <simple> the bridge class's simple name (last segment of
+// the Tie qualified name), and the method part is the DEX native name
+// "nativeJs_<method>" escaped as a whole -- so the '_' inside it
+// becomes "_1" ("nativeJs_greet" -> "nativeJs_1greet"), exactly what
+// the PKG-448 verifier computes from the DEX declaration. The
+// trampoline is emitted under this symbol (never mangle_name, which
+// would hex-escape the Chinese bytes the verifier expects verbatim).
+std::string js_trampoline_export_symbol(const std::string& package,
+                                        const std::string& class_name,
+                                        const std::string& method_name) {
+  std::string simple = class_name;
+  size_t dot = simple.rfind('.');
+  if (dot != std::string::npos) simple = simple.substr(dot + 1);
+  return "Java_" + jni_escape_package(package) + "_" +
+         jni_escape_package(simple) + "_" +
+         jni_escape_package("nativeJs_" + method_name);
+}
+
+// Dotted DEX class name of a JS bridge class: <pkg>.<simple> (the
+// runtime's td_register_natives_for_class takes the dotted form; the
+// DEX side builds the same class as <pkg>/<simple>).
+std::string js_bridge_dotted_name(const std::string& package,
+                                  const std::string& class_name) {
+  std::string simple = class_name;
+  size_t dot = simple.rfind('.');
+  if (dot != std::string::npos) simple = simple.substr(dot + 1);
+  return package + "." + simple;
 }
 
 }  // namespace
@@ -160,6 +193,37 @@ ObjectFile AArch64Backend::emit_object() {
     rodata_str.push_back(0);
   }
 
+  // JS trampolines (stage-3 W6): the __td_js_methods table entries
+  // point at NUL-terminated strings in .rodata.str; intern the class
+  // dotted name, the "nativeJs_<method>" name and the JNI signature
+  // here (deduped by content), recording their offsets. Only when the
+  // app package is known: without it neither the DEX class name nor
+  // the JNI export symbol can be formed (same rule as the stage-2
+  // carrier forwarders -- a package-less build has no WebView and no
+  // DEX bridge, so the trampolines stay ordinary mangled functions
+  // and no table is emitted; the runtime's weak table symbols make
+  // the missing table safe).
+  std::vector<const IrFunction*> js_trampolines;
+  std::unordered_map<std::string, uint32_t> js_string_offsets;
+  if (!app_package_.empty()) {
+    for (const IrFunction& fn : ir_.functions)
+      if (fn.is_js_trampoline) js_trampolines.push_back(&fn);
+    auto intern_js_string = [&](const std::string& s) {
+      auto it = js_string_offsets.find(s);
+      if (it != js_string_offsets.end()) return it->second;
+      uint32_t off = static_cast<uint32_t>(rodata_str.size());
+      rodata_str.insert(rodata_str.end(), s.begin(), s.end());
+      rodata_str.push_back(0);
+      js_string_offsets[s] = off;
+      return off;
+    };
+    for (const IrFunction* fn : js_trampolines) {
+      intern_js_string(js_bridge_dotted_name(app_package_, fn->class_name));
+      intern_js_string("nativeJs_" + fn->js_method_name);
+      intern_js_string(fn->js_jni_signature);
+    }
+  }
+
   // ---------------------------------------------------------- globals
   // The real IrGlobal carries no constant initializer, so every global
   // is a zero-initialized .bss object (§4.3: .data globals need a
@@ -242,7 +306,17 @@ ObjectFile AArch64Backend::emit_object() {
     FunctionCode code = select_function(fn, alloc, frame, ctx);
     EmittedFunction ef;
     ef.name = fn.qualified_name;
-    ef.symbol = mangle_name(fn.qualified_name);
+    // Stage-3 W6: a JS trampoline is emitted under its explicit JNI
+    // export symbol (Java_<pkg>_<simple>_nativeJs_<method>) when the
+    // app package is known, so the PKG-448 verifier finds it and
+    // RegisterNatives can bind it; without a package it falls back to
+    // the mangled name like any other function (and no table is
+    // emitted -- see the string-layout note above).
+    ef.symbol = fn.is_js_trampoline && !app_package_.empty()
+                    ? js_trampoline_export_symbol(app_package_,
+                                                  fn.class_name,
+                                                  fn.js_method_name)
+                    : mangle_name(fn.qualified_name);
     ef.section_name = ".text." + ef.symbol;
     ef.code_size = static_cast<uint32_t>(code.code.size_bytes());
     ef.is_external = true;  // no is_exported flag in the real IR: all global
@@ -435,6 +509,34 @@ ObjectFile AArch64Backend::emit_object() {
         {"TieDirectActivity", "nativeOnActivityResult",
          "td_on_activity_result"},
         {"TieDirectReceiver", "nativeOnBroadcast", "td_on_broadcast"},
+        // 第 3 段 W6：5 个模板载体类的 11 个 native 转发（与第 2 段
+        // 载体同形态：单指令尾分支到 td_on_* 运行时 helper）。W5 只
+        // 做了 RegisterNatives 注册，未发静态 Java_* 导出，导致任
+        // 何用到模板类的应用都在 V-S7 自验 PKG-448 失败（DEX 引用
+        // 的 native 在 .so 中缺失）——本轮 e2e 实测发现（见报告）。
+        // 与 Activity/Receiver 的 native 一样，静态导出与
+        // RegisterNatives 注册并存：ART 优先走注册表，静态导出是
+        // 备用解析路径与 V-S7 的核对依据。
+        {"TieDirectWebViewClient", "nativeOnPageFinished",
+         "td_on_page_finished"},
+        {"TieDirectWebViewClient", "nativeOnReceivedError",
+         "td_on_received_error"},
+        {"TieDirectWebViewClient", "nativeShouldOverrideUrlLoading",
+         "td_on_should_override_url_loading"},
+        {"TieDirectWebChromeClient", "nativeOnProgressChanged",
+         "td_on_progress_changed"},
+        {"TieDirectWebChromeClient", "nativeOnJsAlert", "td_on_js_alert"},
+        {"TieDirectWebChromeClient", "nativeOnJsConfirm",
+         "td_on_js_confirm"},
+        {"TieDirectTtsInitListener", "nativeOnTtsInit", "td_on_tts_init"},
+        {"TieDirectTtsProgressListener", "nativeOnTtsStart",
+         "td_on_tts_start"},
+        {"TieDirectTtsProgressListener", "nativeOnTtsDone",
+         "td_on_tts_done"},
+        {"TieDirectTtsProgressListener", "nativeOnTtsError",
+         "td_on_tts_error"},
+        {"TieDirectOverlayListener", "nativeOnOverlayTouch",
+         "td_on_overlay_touch"},
     };
     for (const Forwarder& fwd : kForwarders) {
       const std::string symbol = "Java_" + jni_pkg + "_" + fwd.carrier +
@@ -546,6 +648,58 @@ ObjectFile AArch64Backend::emit_object() {
                                 16 * count});
     defined_symbols.insert("__td_string_table_count");
     defined_symbols.insert("__td_string_table");
+  }
+
+  // JS interface method table (stage-3 W6, §4.3): __td_js_method_count
+  // (i64) followed by __td_js_methods (one 32-byte TdJsMethodEntry
+  // per trampoline: {class_name ptr, method_name ptr, signature ptr,
+  // fn_ptr}; string pointers via ABS64 reloc into .rodata.str, fn_ptr
+  // via ABS64 reloc against the trampoline's JNI export symbol).
+  // Same .data.rel.ro shape as __td_string_table (D-INT-24: ABS64
+  // relocs must not land in a read-only section). Only when the app
+  // package is known and the module has trampolines; the runtime
+  // declares both symbols weak, so an app without JS methods links
+  // with a NULL table (count == NULL -> 0 entries).
+  if (!js_trampolines.empty()) {
+    ElfSection jstab;
+    jstab.name = ".data.rel.ro.tdjsmethods";
+    jstab.type = kShtProgbits;
+    jstab.flags = kShfAlloc | kShfWrite;
+    jstab.align = 8;
+    const uint32_t count =
+        static_cast<uint32_t>(js_trampolines.size());
+    jstab.data.resize(8 + 32 * count, 0);
+    const uint64_t count_value = count;
+    std::memcpy(jstab.data.data(), &count_value, 8);
+    for (uint32_t i = 0; i < count; ++i) {
+      const IrFunction* fn = js_trampolines[i];
+      const uint32_t entry_off = 8 + 32 * i;
+      const std::string cls =
+          js_bridge_dotted_name(app_package_, fn->class_name);
+      const std::string method = "nativeJs_" + fn->js_method_name;
+      jstab.relocs.push_back(Reloc{entry_off, kRelocAbs64, "", ".rodata.str",
+                                   js_string_offsets[cls]});
+      jstab.relocs.push_back(Reloc{entry_off + 8, kRelocAbs64, "",
+                                   ".rodata.str",
+                                   js_string_offsets[method]});
+      jstab.relocs.push_back(Reloc{entry_off + 16, kRelocAbs64, "",
+                                   ".rodata.str",
+                                   js_string_offsets[fn->js_jni_signature]});
+      jstab.relocs.push_back(Reloc{
+          entry_off + 24, kRelocAbs64,
+          js_trampoline_export_symbol(app_package_, fn->class_name,
+                                      fn->js_method_name),
+          "", 0});
+    }
+    sections.push_back(std::move(jstab));
+    symbols.push_back(ElfSymbol{"__td_js_method_count", kStbGlobal,
+                                kSttObject, ".data.rel.ro.tdjsmethods", 0,
+                                8});
+    symbols.push_back(ElfSymbol{"__td_js_methods", kStbGlobal,
+                                kSttObject, ".data.rel.ro.tdjsmethods", 8,
+                                32 * count});
+    defined_symbols.insert("__td_js_method_count");
+    defined_symbols.insert("__td_js_methods");
   }
 
   // Vtables: one .data.rel.ro.<class>.vtable per class. Slots come from
@@ -727,6 +881,12 @@ ObjectFile AArch64Backend::emit_object() {
   for (const IrFunction& fn : ir_.functions) {
     // 第 3 段 W4：生命周期覆写原生侧不编译，故不导出（符号不存在）。
     if (fn.is_lifecycle_override) continue;
+    // Stage-3 W6: a trampoline emitted under its JNI export symbol
+    // has no mangled symbol to export; the Java_ symbol is added by
+    // the loop below (ef.symbol starts with "Java_"). Without a
+    // package the trampoline keeps its mangled name, exported here
+    // like any other function.
+    if (fn.is_js_trampoline && !app_package_.empty()) continue;
     out.exported_symbols.push_back(mangle_name(fn.qualified_name));
   }
   for (const EmittedFunction& ef : emitted) {

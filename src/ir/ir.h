@@ -302,6 +302,18 @@ struct IrFunction {
   // annotation; the DEX backend generates a carrier morph for its
   // class, while the method body itself stays a native method.
   bool is_js_interface = false;
+  // JS trampoline (stage-3 W6): a synthesized native forwarder for one
+  // JS interface method. The DEX side declares the native
+  // `nativeJs_<method>` on the bridge class; the native backend emits
+  // this function under the explicit JNI export symbol
+  // `Java_<包>_<类>_nativeJs_<方法>` (never mangle_name: the JNI name
+  // keeps Chinese bytes verbatim) and records it in the weak
+  // `__td_js_methods` table the runtime walks at td_input_init.
+  // js_method_name is the Tie method name; js_jni_signature is the
+  // full JNI descriptor, e.g. "(JLjava/lang/String;)V".
+  bool is_js_trampoline = false;
+  std::string js_method_name;
+  std::string js_jni_signature;
 };
 
 // Synthetic inner class (stage-3 W3): the lowering product of an

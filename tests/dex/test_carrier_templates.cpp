@@ -142,9 +142,9 @@ static void test_broadcast_event_builds_receiver() {
   CHECK(recv->descriptor == "(Landroid/content/Context;Landroid/content/Intent;)V");
   CHECK(recv->registers_size == 6);
   CHECK(recv->ins_size == 3);
-  CHECK(recv->outs_size == 3);
+  CHECK(recv->outs_size == 4);  // 第 3 段 W6：invoke-static 4 参
   CHECK(recv->debug_line == 42);
-  CHECK(nat->descriptor == "(JLjava/lang/String;)V");
+  CHECK(nat->descriptor == "(JLjava/lang/String;Landroid/content/Intent;)V");
   CHECK(nat->access_flags == 0x109);
   CHECK(nat->code.empty());
 }
@@ -175,6 +175,27 @@ static void test_binding_ref_triggers() {
     CHECK(set.classes.size() == 2);
     CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectActivity");
     CHECK(set.classes[1].binary_name == "com/example/demo/TieDirectReceiver");
+  }
+  {
+    // 第 3 段 W6：启动活动并等待返回的内置名同样触发 Activity 载体
+    // （needs_activity 的 start_activity_for_result 分支）。
+    Diagnostics diags;
+    IrModule ir =
+        make_ir({}, "com.example.demo", {"td_start_activity_for_result"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    CHECK(set.classes.size() == 1);
+    CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectActivity");
+  }
+  {
+    // 第 3 段 W6：只写 #获得返回数据 事件块（无内置调用）同样触发
+    // Activity 载体（needs_activity 的事件名分支）。
+    Diagnostics diags;
+    IrModule ir = make_ir({"获得返回数据"}, "com.example.demo");
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    CHECK(set.classes.size() == 1);
+    CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectActivity");
   }
 }
 
@@ -261,13 +282,13 @@ static void test_template_code_units() {
     int action_idx =
         t.method_index(intent_desc, "getAction", "()Ljava/lang/String;");
     int nat_idx = t.method_index(recv_desc, "nativeOnBroadcast",
-                                 "(JLjava/lang/String;)V");
+                                 "(JLjava/lang/String;Landroid/content/Intent;)V");
     CHECK(field_idx >= 0 && action_idx >= 0 && nat_idx >= 0);
     std::vector<uint16_t> want = {
         0x3053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v3
         0x106e, static_cast<uint16_t>(action_idx), 0x0005,  // invoke-virtual
         0x020c,                                      // move-result-object v2
-        0x3071, static_cast<uint16_t>(nat_idx), 0x0210,  // invoke-static
+        0x4071, static_cast<uint16_t>(nat_idx), 0x5210,  // invoke-static 4 参
         0x000e};                                      // return-void
     CHECK(on_recv->code == want);
     // onReceive 不调 super（BroadcastReceiver.onReceive 是抽象方法）。

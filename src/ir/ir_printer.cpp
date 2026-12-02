@@ -160,6 +160,9 @@ std::string print_ir(const IrModule& module) {
     if (fn.is_event_handler) out += " [事件处理]";
     if (fn.is_lifecycle_override) out += " [生命周期覆写]";
     if (fn.is_js_interface) out += " [JS 接口]";
+    if (fn.is_js_trampoline)
+      out += " [JS 跳板 " + fn.js_method_name + " " + fn.js_jni_signature +
+             "]";
     if (fn.is_init) out += " [init]";
     out += " " + at(fn.range) + "\n";
     for (const IrTryRegion& region : fn.tries) {

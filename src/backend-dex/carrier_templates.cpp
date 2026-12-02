@@ -805,23 +805,25 @@ CarrierMethod build_on_receive_method(const DexRefTables& t,
   m.access_flags = kAccPublic;
   m.registers_size = 6;
   m.ins_size = 3;
-  m.outs_size = 3;
+  m.outs_size = 4;  // 第 3 段 W6：invoke-static 4 参（+ Intent）
   m.debug_line = debug_line;
   int field_idx = t.field_index(receiver_desc, "mNativeHandle", "J");
   int get_action_idx = t.method_index(class_descriptor(kIntentClass), "getAction",
                                       "()Ljava/lang/String;");
   int native_idx = t.method_index(receiver_desc, "nativeOnBroadcast",
-                                  "(JLjava/lang/String;)V");
+                                  "(JLjava/lang/String;Landroid/content/Intent;)V");
   // iget-wide v0, v3；invoke-virtual {v5} getAction；
-  // move-result-object v2；invoke-static {v0,v1,v2}；return-void。
+  // move-result-object v2；invoke-static {v0,v1,v2,v5}；return-void。
+  // 第 3 段 W6：nativeOnBroadcast 加第 4 参 Intent（Extras 入事件
+  // 包末槽），v5 即 onReceive 的 Intent 入参；outs_size 3→4。
   // 注意：不调 super（BroadcastReceiver.onReceive 是抽象方法，设计 §2.2.3）。
   m.code = {field22c_unit0(kOpIgetWide, 0, 3),
             static_cast<uint16_t>(field_idx),
             invoke_unit0(kOpInvokeVirtual, 1, 0),
             static_cast<uint16_t>(get_action_idx), 0x0005,
             reg11x(kOpMoveResultObject, 2),
-            invoke_unit0(kOpInvokeStatic, 3, 0),
-            static_cast<uint16_t>(native_idx), invoke_unit2(0, 1, 2, 0),
+            invoke_unit0(kOpInvokeStatic, 4, 0),
+            static_cast<uint16_t>(native_idx), invoke_unit2(0, 1, 2, 5),
             kOpReturnVoid};
   return m;
 }
@@ -835,7 +837,9 @@ bool needs_activity(const IrModule& ir) {
   for (const std::string& b : ir.binding_refs) {
     if (b.find("request_permission") != std::string::npos ||
         b.find("check_permission") != std::string::npos ||
-        b.find("should_show_rationale") != std::string::npos) {
+        b.find("should_show_rationale") != std::string::npos ||
+        // 第 3 段 W6：启动活动并等待返回同样走 Activity 载体。
+        b.find("start_activity_for_result") != std::string::npos) {
       return true;
     }
   }
@@ -1247,14 +1251,15 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     cls.super_name = kReceiverSuper;
     cls.fields = {{"mNativeHandle", "J", kAccPrivate}};
     cls.methods = {make_init(0), CarrierMethod{},
-                   make_native("nativeOnBroadcast", "(JLjava/lang/String;)V")};
+                   make_native("nativeOnBroadcast",
+                               "(JLjava/lang/String;Landroid/content/Intent;)V")};
     cls.methods[1].name = "onReceive";
     cls.methods[1].descriptor =
         "(Landroid/content/Context;Landroid/content/Intent;)V";
     cls.methods[1].access_flags = kAccPublic;
     cls.methods[1].registers_size = 6;
     cls.methods[1].ins_size = 3;
-    cls.methods[1].outs_size = 3;
+    cls.methods[1].outs_size = 4;  // 第 3 段 W6：invoke-static 4 参
     cls.methods[1].debug_line =
         broadcast_loc.found ? broadcast_loc.line : 1;
     skeleton.classes.push_back(cls);

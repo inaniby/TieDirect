@@ -713,13 +713,17 @@ void test_text_output_static_stdlib() {
 }
 
 // W5/W6: 活动权限/广播方法决议为 CallBuiltin（设计 §3.1/§1.2.8）。
-// stdlib 活动.t 形态：@虚拟事件 创建完毕/申请权限完毕/获得返回数据/
-// 获得广播（声明顺序即事件号 1..4）+ 四个占位方法。
+// stdlib 活动.t 形态：@虚拟事件 18 个（声明顺序即事件号 1..18，
+// 设计 §7.1）+ 六个占位方法。Intent 替身：真实 stdlib 在 Intent.t
+// （包 android.content）声明；本夹具只用一个包，借同名空类使意图
+// 参数类型可决议。
 static AstCompilationUnit* permission_lib_unit(Builder& b) {
   AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  cu_lib->classes.push_back(b.klass("Intent"));
   ClassDecl* act = b.klass("活动");
-  auto virt = [&](const std::string& name, std::vector<Param> params) {
-    MethodDecl* m = b.method(name, std::move(params));
+  auto virt = [&](const std::string& name, std::vector<Param> params,
+                  TypeRef* ret = nullptr) {
+    MethodDecl* m = b.method(name, std::move(params), ret);
     m->annotations.push_back(b.annotation("虚拟事件"));
     m->is_placeholder = true;
     act->members.push_back(m);
@@ -732,12 +736,50 @@ static AstCompilationUnit* permission_lib_unit(Builder& b) {
   virt("获得返回数据",
        params_of(b.param("请求码", b.tref("整数")),
                  b.param("结果码", b.tref("整数")),
-                 b.param("数据", b.tref("文本"))));
-  virt("获得广播", params_of(b.param("动作", b.tref("文本"))));
+                 b.param("数据", b.tref("文本")),
+                 b.param("意图", b.tref("Intent"))));
+  virt("获得广播",
+       params_of(b.param("动作", b.tref("文本")),
+                 b.param("意图", b.tref("Intent"))));
+  virt("按键按下", params_of(b.param("按键码", b.tref("整数"))));
+  virt("按键抬起", params_of(b.param("按键码", b.tref("整数"))));
+  virt("触摸按下",
+       params_of(b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
+  virt("触摸移动",
+       params_of(b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
+  virt("触摸抬起",
+       params_of(b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
+  virt("网页加载完毕", params_of(b.param("网址", b.tref("文本"))));
+  virt("网页加载失败",
+       params_of(b.param("网址", b.tref("文本")),
+                 b.param("错误码", b.tref("整数")),
+                 b.param("描述", b.tref("文本"))));
+  virt("网页加载进度",
+       params_of(b.param("网址", b.tref("文本")),
+                 b.param("进度", b.tref("整数"))));
+  virt("网页脚本弹窗",
+       params_of(b.param("网址", b.tref("文本")),
+                 b.param("消息", b.tref("文本"))),
+       b.tref("逻辑型"));
+  virt("语音合成就绪", params_of(b.param("状态", b.tref("整数"))));
+  virt("语音朗读开始", params_of(b.param("话语编号", b.tref("文本"))));
+  virt("语音朗读完成", params_of(b.param("话语编号", b.tref("文本"))));
+  virt("语音朗读失败", params_of(b.param("话语编号", b.tref("文本"))));
+  virt("悬浮窗触摸",
+       params_of(b.param("动作", b.tref("整数")),
+                 b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
   auto perm_method = [&](const std::string& name) {
     MethodDecl* m = b.method(
-        name, params_of(b.param(name == "注册广播接收器" ? "动作" : "权限名",
-                                 b.tref("文本"))),
+        name,
+        params_of(b.param(
+            (name == "注册广播接收器" || name == "注销广播接收器")
+                ? "动作"
+                : "权限名",
+            b.tref("文本"))),
         b.tref("逻辑型"));
     m->is_placeholder = true;
     act->members.push_back(m);
@@ -746,6 +788,14 @@ static AstCompilationUnit* permission_lib_unit(Builder& b) {
   perm_method("权限已授予");
   perm_method("应显示权限说明");
   perm_method("注册广播接收器");
+  perm_method("注销广播接收器");
+  MethodDecl* start = b.method(
+      "启动活动并等待返回",
+      params_of(b.param("意图", b.tref("Intent")),
+                b.param("请求码", b.tref("整数"), b.lit(-1))),
+      b.tref("逻辑型"));
+  start->is_placeholder = true;
+  act->members.push_back(start);
   cu_lib->classes.push_back(act);
   return cu_lib;
 }
@@ -825,6 +875,219 @@ void test_permission_builtins_non_activity() {
   SemaResult r = run_sema1(b, cu);
   check(!r.ok && has_code(r.diags, "TD-F-301"),
         "permission_builtins_non_activity",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// 第 3 段 W6：18 个事件的事件号与运行时 TdActivityEvent 常量对照
+// （设计 §7.1 顺序，1..18；事件号 = 声明顺序，见 Sema
+// event_number_in_chain）。
+void test_w6_event_numbers() {
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  c->members.push_back(b.method("创建完毕", {}, nullptr, b.block({})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  bool ok = r.ok;
+  const SymbolTable& table = r.sema->symbol_table();
+  const Symbol* act = table.lookup_class("结绳.安卓.活动");
+  ok = ok && act != nullptr;
+  static const std::pair<const char*, int> kEvents[] = {
+      {"创建完毕", 1},     {"申请权限完毕", 2}, {"获得返回数据", 3},
+      {"获得广播", 4},     {"按键按下", 5},     {"按键抬起", 6},
+      {"触摸按下", 7},     {"触摸移动", 8},     {"触摸抬起", 9},
+      {"网页加载完毕", 10}, {"网页加载失败", 11}, {"网页加载进度", 12},
+      {"网页脚本弹窗", 13}, {"语音合成就绪", 14}, {"语音朗读开始", 15},
+      {"语音朗读完成", 16}, {"语音朗读失败", 17}, {"悬浮窗触摸", 18},
+  };
+  for (const auto& kv : kEvents) {
+    if (!ok) break;
+    int no = table.event_number_in_chain(act, kv.first);
+    if (no != kv.second) {
+      ok = false;
+      break;
+    }
+  }
+  // 派生类的事件号沿基链查找：主窗口继承活动，获得返回数据仍为 3。
+  if (ok) {
+    const Symbol* win = table.lookup_class("示例.演示.主窗口");
+    ok = win != nullptr &&
+         table.event_number_in_chain(win, "获得返回数据") == 3 &&
+         table.event_number_in_chain(win, "悬浮窗触摸") == 18;
+  }
+  check(ok, "w6_event_numbers",
+        r.ok ? "event number mismatch" : dump_diags(r.diags));
+}
+
+// 第 3 段 W6：启动活动并等待返回决议 + 请求码分配（设计 §7.2）：
+// 省略（默认 -1）按调用点顺序分配 1、2；显式码原样采用（含边界
+// 0 与 65535）；注销广播接收器决议且不带事件号/请求码。
+void test_start_activity_for_result_builtins() {
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "启动活动并等待返回", {b.ident("意图")})));
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "启动活动并等待返回", {b.ident("意图")})));
+  body.push_back(b.expr_stmt(b.call(nullptr, "启动活动并等待返回",
+                                    {b.ident("意图"), b.lit(7)})));
+  body.push_back(b.expr_stmt(b.call(nullptr, "启动活动并等待返回",
+                                    {b.ident("意图"), b.lit(65535)})));
+  body.push_back(b.expr_stmt(b.call(nullptr, "启动活动并等待返回",
+                                    {b.ident("意图"), b.lit(0)})));
+  body.push_back(b.expr_stmt(b.call(
+      nullptr, "注销广播接收器", {b.lit_str("com.example.demo.PING")})));
+  c->members.push_back(b.method(
+      "执行", params_of(b.param("意图", b.tref("Intent"))), nullptr,
+      b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  MethodDecl* m = method_at(cu, 0, 0);
+  auto call_at = [&](size_t i) {
+    auto* es = dynamic_cast<ExprStmt*>(body_of(m)->stmts[i]);
+    return es == nullptr ? nullptr
+                         : dynamic_cast<const CallExpr*>(es->expr);
+  };
+  const CallExpr* c0 = call_at(0);
+  const CallExpr* c1 = call_at(1);
+  const CallExpr* c2 = call_at(2);
+  const CallExpr* c3 = call_at(3);
+  const CallExpr* c4 = call_at(4);
+  const CallExpr* c5 = call_at(5);
+  bool ok = r.ok && c0 != nullptr && c1 != nullptr && c2 != nullptr &&
+            c3 != nullptr && c4 != nullptr && c5 != nullptr;
+  // 两次省略：按调用点分配 1、2；事件号 3（获得返回数据）。
+  // 请求码实参已由 builtin_request_code 承载并从 filled_args 弹出，
+  // 只剩意图一个实参。
+  for (const CallExpr* cc : {c0, c1, c2, c3, c4}) {
+    ok = ok && cc->is_builtin_call &&
+         cc->builtin_name == "td_start_activity_for_result" &&
+         cc->builtin_event_no == 3 && cc->filled_args.size() == 1;
+  }
+  ok = ok && c0->builtin_request_code == 1;
+  ok = ok && c1->builtin_request_code == 2;
+  ok = ok && c2->builtin_request_code == 7;
+  ok = ok && c3->builtin_request_code == 65535;
+  ok = ok && c4->builtin_request_code == 0;
+  ok = ok && c5->is_builtin_call &&
+       c5->builtin_name == "td_unregister_receiver_action" &&
+       c5->builtin_event_no == 0 && c5->builtin_request_code == 0;
+  check(ok, "start_activity_for_result_builtins",
+        r.ok ? "builtin resolution wrong" : dump_diags(r.diags));
+}
+
+// 第 3 段 W6：启动活动并等待返回的请求码越界/非字面量报 TD-F-516。
+void test_start_activity_for_result_bad_codes() {
+  auto run_case = [](const std::string& name, AstExpr* code_arg,
+                     const std::string& tag) {
+    Builder b;
+    AstCompilationUnit* cu_lib = permission_lib_unit(b);
+    AstCompilationUnit* cu = b.unit("示例.演示");
+    auto* imp = b.mk<ImportDecl>();
+    imp->target = "结绳.安卓";
+    imp->is_symbol = false;
+    cu->imports.push_back(imp);
+    ClassDecl* c = b.klass("主窗口");
+    c->base = b.tref("活动");
+    std::vector<Param> params;
+    params.push_back(b.param("意图", b.tref("Intent")));
+    if (name == "变量") params.push_back(b.param("码", b.tref("整数")));
+    std::vector<AstStmt*> body;
+    body.push_back(b.expr_stmt(b.call(nullptr, "启动活动并等待返回",
+                                      {b.ident("意图"), code_arg})));
+    c->members.push_back(b.method("执行", std::move(params), nullptr,
+                                  b.block(std::move(body))));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+    check(!r.ok && has_code(r.diags, "TD-F-516"), tag,
+          r.ok ? "no error" : dump_diags(r.diags));
+  };
+  {
+    Builder b;
+    run_case("越界", b.lit(65536), "start_activity_code_65536");
+  }
+  {
+    Builder b;
+    run_case("负值", b.lit(-2), "start_activity_code_minus2");
+  }
+  {
+    Builder b;
+    run_case("变量", b.ident("码"), "start_activity_code_variable");
+  }
+}
+
+// 第 3 段 W6：#网页脚本弹窗 事件块（返回 逻辑型）：带返回通过；
+  // 缺返回报 TD-F-308（与方法同码；运行时读处理块返回值作 JsResult
+  // 是否 confirm 的判定，缺返回会读到未定义值）。
+void test_w6_js_alert_event_block() {
+  auto build = [](bool with_return) {
+    Builder b;
+    AstCompilationUnit* cu_lib = permission_lib_unit(b);
+    AstCompilationUnit* cu = b.unit("示例.演示");
+    auto* imp = b.mk<ImportDecl>();
+    imp->target = "结绳.安卓";
+    imp->is_symbol = false;
+    cu->imports.push_back(imp);
+    ClassDecl* c = b.klass("主窗口");
+    c->base = b.tref("活动");
+    auto* eb = b.mk<EventBlockDecl>();
+    eb->target = b.this_expr();
+    eb->event_name = "网页脚本弹窗";
+    eb->params = params_of(b.param("网址", b.tref("文本")),
+                           b.param("消息", b.tref("文本")));
+    eb->return_type = b.tref("逻辑型");
+    std::vector<AstStmt*> ebody;
+    if (with_return) {
+      auto* t = b.mk<BoolLiteral>();
+      t->value = true;
+      ebody.push_back(b.ret(t));
+    }
+    eb->body = b.block(std::move(ebody));
+    c->members.push_back(eb);
+    cu->classes.push_back(c);
+    return run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  };
+  SemaResult ok_r = build(true);
+  check(ok_r.ok, "w6_js_alert_event_block_ok",
+        ok_r.ok ? "" : dump_diags(ok_r.diags));
+  SemaResult bad_r = build(false);
+  check(!bad_r.ok && has_code(bad_r.diags, "TD-F-308"),
+        "w6_js_alert_event_block_missing_return",
+        bad_r.ok ? "no error" : dump_diags(bad_r.diags));
+}
+
+// 第 3 段 W6：接收者不是活动时，启动活动并等待返回与注销广播接收器
+// 均不决议为内置（普通类上没有这两个方法，报 TD-F-301）。
+void test_w6_start_activity_non_activity() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  ClassDecl* c = b.klass("工具");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "启动活动并等待返回", {b.ident("意图")})));
+  body.push_back(b.expr_stmt(b.call(
+      nullptr, "注销广播接收器", {b.lit_str("com.example.demo.PING")})));
+  c->members.push_back(
+      b.method("执行", params_of(b.param("意图", b.tref("文本"))), nullptr,
+               b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "w6_start_activity_non_activity",
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
@@ -2335,6 +2598,11 @@ int main() {
   test_text_output_static_stdlib();
   test_permission_builtins_activity();
   test_permission_builtins_non_activity();
+  test_w6_event_numbers();
+  test_start_activity_for_result_builtins();
+  test_start_activity_for_result_bad_codes();
+  test_w6_start_activity_non_activity();
+  test_w6_js_alert_event_block();
   test_language_en();
   test_language_unknown();
   test_language_cli_wins();

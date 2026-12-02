@@ -1623,6 +1623,50 @@ void collect_code_block_returns(const AstStmt* s, const Type** first,
   }
 }
 
+// Stage-3 W6: collect the standalone `recv.addJavascriptInterface(
+// bridge, name)` calls in an extractable statement (the statement
+// itself, or a block of Java statements -- the whole body block is
+// commonly extracted as one $code method). Only top-level Java
+// expression statements are scanned; calls nested inside if/for/try
+// bodies are left unwrapped (documented W6 limitation: assign the
+// bridge to a local and call at the top level).
+void collect_add_js_interface_calls(
+    const AstStmt* s, std::vector<const CallExpr*>& out) {
+  if (auto* b = dynamic_cast<const BlockStmt*>(s)) {
+    for (const AstStmt* sub : b->stmts)
+      collect_add_js_interface_calls(sub, out);
+    return;
+  }
+  auto* js = dynamic_cast<const JavaExprStmt*>(s);
+  if (js == nullptr || js->expr == nullptr) return;
+  auto* call = dynamic_cast<const CallExpr*>(js->expr);
+  if (call == nullptr) return;
+  auto* fa = dynamic_cast<const FieldAccessExpr*>(call->callee);
+  if (fa == nullptr || fa->field != "addJavascriptInterface") return;
+  if (call->args.empty()) return;
+  out.push_back(call);
+}
+
+// Simple name of the JS bridge class for a Tie object type: the first
+// class up the base chain that declares an @JavascriptInterface
+// method (the DEX morph is generated per declaring class). "" when
+// the type is not such a class.
+std::string js_bridge_simple_name(const SymbolTable& table,
+                                  const Type* type) {
+  if (type == nullptr || type->kind != TypeKind::Class) return "";
+  const Symbol* cls = table.lookup_class(type->qualified_name);
+  for (const Symbol* c = cls; c != nullptr; c = c->base_class) {
+    for (const Symbol* m : c->members)
+      if (m->is_js_interface) {
+        size_t dot = c->qualified_name.rfind('.');
+        return dot == std::string::npos
+                   ? c->qualified_name
+                   : c->qualified_name.substr(dot + 1);
+      }
+  }
+  return "";
+}
+
 std::unique_ptr<HirStmt> HirBuilder::extract_code_block(const AstStmt* s,
                                                         const LowerCtx& ctx) {
   if (ctx.in_java_code) return nullptr;  // 已在合成方法/生命周期/匿名体内
@@ -1643,6 +1687,45 @@ std::unique_ptr<HirStmt> HirBuilder::extract_code_block(const AstStmt* s,
     return nullptr;
   }
   if (collector.has_enclosing_rebind) return nullptr;  // 内联降低
+  // Stage-3 W6: addJavascriptInterface with a Tie JS bridge argument.
+  // The bridge must cross into the $code DEX method as the real DEX
+  // shadow instance (java.lang.Object), not the raw Tie handle: the
+  // $code method's parameter for the bridge is retyped to Object here
+  // (its DEX descriptor becomes Ljava/lang/Object;, and the body's
+  // CallBinding takes a genuine Object), and the call-site argument
+  // is replaced with td_js_interface_wrap(bridge, <simple class
+  // name>) below. Only for a standalone call statement with a
+  // local/parameter bridge (the common shape); a field bridge has no
+  // call-site value to wrap (the body reads it via the receiver), so
+  // it keeps the old shape -- the pre-existing W4 hole for Tie
+  // objects in $code methods (see the report).
+  struct JsWrapInfo {
+    std::string simple;
+    const Type* bridge_type = nullptr;
+  };
+  std::map<std::string, JsWrapInfo> js_wrap_params;  // param name -> wrap
+  {
+    std::vector<const CallExpr*> js_calls;
+    collect_add_js_interface_calls(s, js_calls);
+    for (const CallExpr* js_call : js_calls) {
+      std::string simple =
+          js_bridge_simple_name(table_, expr_type(js_call->args[0]));
+      if (simple.empty()) continue;
+      for (auto& cp : collector.params) {
+        if (cp.source == CodeParamCollector::Param::Source::Ident &&
+            cp.expr == js_call->args[0]) {
+          // Class java.lang.Object, not object_type(): the binding
+          // signature (built from the Java descriptor) declares the
+          // parameter as a Class, and the IR verifier treats the
+          // Object kind as a different type from that Class.
+          cp.type = table_.interner().class_type("java.lang.Object");
+          js_wrap_params[cp.name] = JsWrapInfo{simple,
+                                                expr_type(js_call->args[0])};
+          break;
+        }
+      }
+    }
+  }
   // 返回类型：首个非 null return 表达式的类型（sema 已以 TD-F-515
   // 核对一致）；无 return 即 void；只 return null 即 Object。
   const Type* first_ret = nullptr;
@@ -1697,6 +1780,10 @@ std::unique_ptr<HirStmt> HirBuilder::extract_code_block(const AstStmt* s,
   body_ctx.in_java_code = true;
   body_ctx.return_type = ret_type;
   body_ctx.code_param_for_ref = collector.ref_to_param;
+  // Stage-3 W6: body identifiers take the (possibly retyped) $code
+  // parameter types (see code_param_types in desugar.h).
+  for (const auto& p : collector.params)
+    body_ctx.code_param_types[p.name] = desugar_.subst_type(p.type, ctx);
   auto lowered = lower_stmt(s, body_ctx);
   if (lowered == nullptr) {
     failed_ = true;
@@ -1719,7 +1806,44 @@ std::unique_ptr<HirStmt> HirBuilder::extract_code_block(const AstStmt* s,
   data->signature = code_sig;
   for (const auto& p : collector.params) {
     std::unique_ptr<HirExpr> arg;
-    if (p.source == CodeParamCollector::Param::Source::Receiver) {
+    auto js_wrap_it = js_wrap_params.find(p.name);
+    if (js_wrap_it != js_wrap_params.end() &&
+        p.source == CodeParamCollector::Param::Source::Ident) {
+      // Stage-3 W6 (see above): the bridge crosses as the wrapped DEX
+      // shadow instance. The wrap is a builtin call lowered in the
+      // enclosing native method; its result is a java.lang.Object.
+      auto bridge = lower_expr(p.expr, ctx);
+      if (bridge == nullptr) {
+        failed_ = true;
+        return nullptr;
+      }
+      auto name_lit = std::make_unique<HirExpr>();
+      name_lit->kind = HirExpr::Kind::StringLit;
+      name_lit->range = s->range;
+      name_lit->string_value = js_wrap_it->second.simple;
+      name_lit->string_id = module_->intern_string(js_wrap_it->second.simple);
+      name_lit->type = table_.interner().text_type();
+      auto wrap = std::make_unique<HirExpr>();
+      wrap->kind = HirExpr::Kind::Call;
+      wrap->range = s->range;
+      wrap->is_builtin = true;
+      wrap->builtin_name = "td_js_interface_wrap";
+      // Builtin calls take all operands from args (the HIR object is
+      // not an operand for CallBuiltin -- see ir_builder lower_call_expr).
+      wrap->args.push_back(std::move(bridge));
+      wrap->args.push_back(std::move(name_lit));
+      FunctionSignature wsig;
+      wsig.return_type = table_.interner().class_type("java.lang.Object");
+      ParamSig wp0;
+      wp0.type = js_wrap_it->second.bridge_type;
+      ParamSig wp1;
+      wp1.type = table_.interner().text_type();
+      wsig.params.push_back(wp0);
+      wsig.params.push_back(wp1);
+      wrap->signature = wsig;
+      wrap->type = table_.interner().class_type("java.lang.Object");
+      arg = std::move(wrap);
+    } else if (p.source == CodeParamCollector::Param::Source::Receiver) {
       arg = std::make_unique<HirExpr>();
       arg->kind = HirExpr::Kind::Local;
       arg->name = "本对象";
@@ -1894,6 +2018,12 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
                       : id->name;
     }
     out->type = desugar_.subst_type(expr_type(e), ctx);
+    // $code 合成方法体内：标识符若是收集器参数，取参数的改型后类型
+    // （W6：JS 桥参数改型为 Object；其余参数与 AST 类型一致）。
+    if (ctx.in_java_code) {
+      auto pit = ctx.code_param_types.find(id->name);
+      if (pit != ctx.code_param_types.end()) out->type = pit->second;
+    }
     return out;
   }
   if (auto* fa = dynamic_cast<const FieldAccessExpr*>(e)) {

@@ -208,7 +208,7 @@ std::string permissionDemoMainT(const std::string& package_segment,
          "        结束 如果\n"
          "    结束 事件\n"
          "\n"
-         "    事件 权限演示:获得广播(动作: 文本)\n"
+         "    事件 权限演示:获得广播(动作: 文本, 意图: Intent)\n"
          "        文本.输出(\"广播 \" + 动作)\n"
          "    结束 事件\n"
          "结束 类\n";

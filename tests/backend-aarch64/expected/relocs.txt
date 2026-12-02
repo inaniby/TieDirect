@@ -1,24 +1,24 @@
 
 Relocation section '.rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_88_9B_E5_BB_BA_E5_AE_8C_E6_AF_95' at offset 0xa48 contains 2 entries:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
-000000000000001c  000000590000011b R_AARCH64_CALL26       0000000000000000 td_string_from_utf8 + 0
-0000000000000028  000000580000011b R_AARCH64_CALL26       0000000000000000 td_print + 0
+000000000000001c  0000005d0000011b R_AARCH64_CALL26       0000000000000000 td_string_from_utf8 + 0
+0000000000000028  0000005c0000011b R_AARCH64_CALL26       0000000000000000 td_print + 0
 
 Relocation section '.rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_99_A4_E6_B3_95' at offset 0xa78 contains 1 entry:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
-000000000000004c  000000570000011b R_AARCH64_CALL26       0000000000000000 td_panic_div_zero + 0
+000000000000004c  0000005b0000011b R_AARCH64_CALL26       0000000000000000 td_panic_div_zero + 0
 
 Relocation section '.rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E6_A8_A1' at offset 0xa90 contains 1 entry:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
-0000000000000050  000000570000011b R_AARCH64_CALL26       0000000000000000 td_panic_div_zero + 0
+0000000000000050  0000005b0000011b R_AARCH64_CALL26       0000000000000000 td_panic_div_zero + 0
 
 Relocation section '.rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_95_B0_E7_BB_84_E9_A6_96_E5_85_83' at offset 0xaa8 contains 1 entry:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
-0000000000000034  000000560000011b R_AARCH64_CALL26       0000000000000000 td_panic_bounds + 0
+0000000000000034  0000005a0000011b R_AARCH64_CALL26       0000000000000000 td_panic_bounds + 0
 
 Relocation section '.rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_96_B0_E6_95_B0_E7_BB_84' at offset 0xac0 contains 1 entry:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
-0000000000000008  000000550000011b R_AARCH64_CALL26       0000000000000000 td_array_new + 0
+0000000000000008  000000590000011b R_AARCH64_CALL26       0000000000000000 td_array_new + 0
 
 Relocation section '.rela.text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3' at offset 0xad8 contains 2 entries:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
@@ -34,17 +34,17 @@ Relocation section '.rela.text.ANativeActivity_onCreate' at offset 0xb38 contain
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
 0000000000000010  0000000e00000113 R_AARCH64_ADR_PREL_PG_HI21 0000000000000000 .data.rel.ro.tdinputcbs + 0
 0000000000000014  0000000e00000115 R_AARCH64_ADD_ABS_LO12_NC 0000000000000000 .data.rel.ro.tdinputcbs + 0
-0000000000000030  000000540000011b R_AARCH64_CALL26       0000000000000000 td_input_init + 0
-0000000000000038  000000520000011b R_AARCH64_CALL26       0000000000000000 td_alloc + 0
+0000000000000030  000000580000011b R_AARCH64_CALL26       0000000000000000 td_input_init + 0
+0000000000000038  000000560000011b R_AARCH64_CALL26       0000000000000000 td_alloc + 0
 000000000000003c  0000001100000113 R_AARCH64_ADR_PREL_PG_HI21 0000000000000000 .data.rel.ro.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3.vtable + 0
 0000000000000040  0000001100000115 R_AARCH64_ADD_ABS_LO12_NC 0000000000000000 .data.rel.ro.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3.vtable + 0
-000000000000004c  000000530000011b R_AARCH64_CALL26       0000000000000000 td_set_activity_handle + 0
-0000000000000058  0000002c0000011b R_AARCH64_CALL26       0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_88_9B_E5_BB_BA_E5_AE_8C_E6_AF_95 + 0
+000000000000004c  000000570000011b R_AARCH64_CALL26       0000000000000000 td_set_activity_handle + 0
+0000000000000058  0000002e0000011b R_AARCH64_CALL26       0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_88_9B_E5_BB_BA_E5_AE_8C_E6_AF_95 + 0
 
 Relocation section '.rela.data.rel.ro.tdinputcbs' at offset 0xbf8 contains 2 entries:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
-0000000000000000  0000005100000101 R_AARCH64_ABS64        0000000000000000 td_on_input_queue_created + 0
-0000000000000008  0000005000000101 R_AARCH64_ABS64        0000000000000000 td_on_input_queue_destroyed + 0
+0000000000000000  0000005500000101 R_AARCH64_ABS64        0000000000000000 td_on_input_queue_created + 0
+0000000000000008  0000005400000101 R_AARCH64_ABS64        0000000000000000 td_on_input_queue_destroyed + 0
 
 Relocation section '.rela.data.rel.ro.tdstrtab' at offset 0xc28 contains 1 entry:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
@@ -52,12 +52,12 @@ Relocation section '.rela.data.rel.ro.tdstrtab' at offset 0xc28 contains 1 entry
 
 Relocation section '.rela.data.rel.ro.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3.vtable' at offset 0xc40 contains 6 entries:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
-0000000000000000  0000002c00000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_88_9B_E5_BB_BA_E5_AE_8C_E6_AF_95 + 0
-0000000000000008  0000002d00000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_8A_A0_E6_B3_95 + 0
-0000000000000010  0000002e00000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_99_A4_E6_B3_95 + 0
-0000000000000018  0000003000000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E8_AE_A1_E6_95_B0_E5_8A_A0_E4_B8_80 + 0
-0000000000000020  0000003100000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E8_B0_83_E7_94_A8_E5_8A_A0_E6_B3_95 + 0
-0000000000000028  0000002f00000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E6_A8_A1 + 0
+0000000000000000  0000002e00000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_88_9B_E5_BB_BA_E5_AE_8C_E6_AF_95 + 0
+0000000000000008  0000002f00000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_8A_A0_E6_B3_95 + 0
+0000000000000010  0000003000000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_99_A4_E6_B3_95 + 0
+0000000000000018  0000003200000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E8_AE_A1_E6_95_B0_E5_8A_A0_E4_B8_80 + 0
+0000000000000020  0000003300000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E8_B0_83_E7_94_A8_E5_8A_A0_E6_B3_95 + 0
+0000000000000028  0000003100000101 R_AARCH64_ABS64        0000000000000000 td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E6_A8_A1 + 0
 
 Relocation section '.rela.debug_line' at offset 0xcd0 contains 13 entries:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend

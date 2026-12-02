@@ -90,6 +90,32 @@ TdString* td_string_concat(const TdString* a, const TdString* b);
 // size/length or allocation failure.
 TdArray* td_array_new(int64_t elem_size, int64_t len);
 
+// 活动事件号（第 3 段 W6）：按 stdlib/活动.t 的声明顺序分配（第 1 阶段
+// 规则，类内从 1 顺序编号）。运行时按此硬编码（D-INT-42 的先例）；
+// sema 侧按声明顺序自动编号，跨套件对照测试
+// tests/sema/test_sema.cpp 的 activity_event_numbers 核对两者一致。
+// 新事件只可追加在末尾，不得插入或重排（事件号是 ABI）。
+enum TdActivityEvent {
+  TD_EVENT_CREATED = 1,           // 创建完毕
+  TD_EVENT_PERMISSION_RESULT = 2, // 申请权限完毕
+  TD_EVENT_ACTIVITY_RESULT = 3,   // 获得返回数据
+  TD_EVENT_BROADCAST = 4,         // 获得广播
+  TD_EVENT_KEY_DOWN = 5,          // 按键按下
+  TD_EVENT_KEY_UP = 6,            // 按键抬起
+  TD_EVENT_TOUCH_DOWN = 7,        // 触摸按下
+  TD_EVENT_TOUCH_MOVE = 8,        // 触摸移动
+  TD_EVENT_TOUCH_UP = 9,          // 触摸抬起
+  TD_EVENT_PAGE_FINISHED = 10,    // 网页加载完毕
+  TD_EVENT_PAGE_ERROR = 11,       // 网页加载失败
+  TD_EVENT_PAGE_PROGRESS = 12,    // 网页加载进度
+  TD_EVENT_JS_DIALOG = 13,        // 网页脚本弹窗（onJsAlert/onJsConfirm 共用）
+  TD_EVENT_TTS_READY = 14,        // 语音合成就绪
+  TD_EVENT_TTS_START = 15,        // 语音朗读开始
+  TD_EVENT_TTS_DONE = 16,         // 语音朗读完成
+  TD_EVENT_TTS_ERROR = 17,        // 语音朗读失败
+  TD_EVENT_OVERLAY_TOUCH = 18     // 悬浮窗触摸
+};
+
 // Event registration / firing (§4.7, §3.8 #2). Stage-2 real dispatch
 // (S2-N26/S2-N27): a fixed 256-entry registry keyed by
 // (handle, class_name, event_no) -> fn_ptr. td_event_register upserts
@@ -211,8 +237,14 @@ void* td_jni_load_app_class(const char* dotted_name);
 //     under NativeActivity, so the VM must come from the activity).
 //   td_on_input_queue_created/destroyed: looper attach/detach.
 //   td_on_input: ALooper callback (fd, events, data); BACK key down
-//     finishes the activity once (g_td_finished guard); everything
-//     else is finished unconsumed. Returns 1.
+//     finishes the activity once (g_td_finished guard, D-INT-26).
+//     Other KEY events fire #按键按下/#按键抬起 (keyCode, action
+//     DOWN/UP); MOTION events fire #触摸按下/#触摸移动/#触摸抬起
+//     (x, y in pixels, float truncated to int — the event pack carries
+//     int64 slots only). The finished(handled) flag is the handler's
+//     answer (true = consumed); unsubscribed events finish unconsumed
+//     (handled=0). Input callbacks run on the main thread (D-INT-43),
+//     so event blocks execute in-thread; no scheduler. Returns 1.
 //   td_set_activity_handle / td_activity_handle: the main window
 //     instance handle; the setter also best-effort writes the carrier
 //     Activity's mNativeHandle field via JNI (skipped when no JNIEnv*
@@ -233,9 +265,13 @@ void* td_activity_handle(void);
 //     permissions /* String[] */, grant_results /* int[] */)
 //   td_on_activity_result(env, clazz, handle, request_code,
 //     result_code, data /* Intent, may be NULL */)
-//   td_on_broadcast(env, clazz, handle, action /* String */)
+//   td_on_broadcast(env, clazz, handle, action /* String */,
+//     intent /* Intent, may be NULL */)
 // Each looks its request/receiver up in the tables below; an unknown
 // request code (or no receiver) is logged and dropped, never a crash.
+// The broadcast/activity-result events carry the Intent object in the
+// last pack slot (stage-3 W6 Extras: the handler reads extras through
+// binding calls on the 意图 parameter; NULL intent -> NULL slot).
 void td_on_permission_result(void* env, void* clazz, int64_t handle,
                              int32_t request_code, void* permissions,
                              void* grant_results);
@@ -243,15 +279,16 @@ void td_on_activity_result(void* env, void* clazz, int64_t handle,
                            int32_t request_code, int32_t result_code,
                            void* data);
 void td_on_broadcast(void* env, void* clazz, int64_t handle,
-                     void* action);
+                     void* action, void* intent);
 // Stage-3 W5 forwarders (design §4.2/§4.3): the five template carrier
-// classes' native methods. Same shape as the three above; W5 bodies
-// only log (the event dispatch is W6's -- there is no event registry
-// for these callbacks yet, and firing into a missing registry would
-// drop the event silently). Boolean forwarders return 0 (false: the
-// safe default -- do not consume the touch / do not override the URL /
-// do not dismiss the JS dialog; W6 replaces the body with the event
-// dispatch and returns the handler's answer).
+// classes' native methods. Same shape as the three above; W6 bodies
+// dispatch the matching 活动 event (event numbers TD_EVENT_* above);
+// unsubscribed events are dropped by td_event_fire (warn, return 0).
+// Boolean forwarders return the handler's answer (true = consumed /
+// override / dismiss); with no handler they return 0 (false: the safe
+// default -- do not consume the touch / do not override the URL / do
+// not dismiss the JS dialog). shouldOverrideUrlLoading has no event
+// (design §4.2: only forward, never intercept) and always returns 0.
 //   td_on_page_finished(env, clazz, handle, webview, url)
 //   td_on_received_error(env, clazz, handle, webview, code, desc, url)
 //   td_on_should_override_url_loading(env, clazz, handle, webview, url)
@@ -308,11 +345,22 @@ int td_request_lookup(int32_t kind, int32_t code, void** handle_out,
                       int32_t* event_no_out);
 // Drop a pending callback (after its result arrived).
 void td_request_remove(int32_t kind, int32_t code);
-// The (single, S2-N20) broadcast receiver: register / look up the
-// (handle, event_no) that #获得广播 fires to. Returns 1 on success.
+// The broadcast receiver (stage-2 §3.5, multi-action since stage-3
+// W6 §7.3): ONE receiver instance (one global ref, one IntentFilter)
+// serves many actions. td_receiver_register records one (handle,
+// event_no) per action string; registering the same action twice
+// returns 0 (S2-N20's duplicate rule, now per-action); different
+// actions share the instance. td_receiver_lookup finds the entry for
+// an action (the onReceive dispatch key). The destroy hook still
+// unregisters everything (C-8); td_unregister_receiver_action is the
+// USER api (注销广播接收器) that drops one action only (unknown action
+// -> returns 0, logs, no crash).
+#define TD_RECEIVER_MAX_ACTIONS 16
 int td_receiver_register(void* handle, int32_t event_no,
                          const char* action);
-int td_receiver_lookup(void** handle_out, int32_t* event_no_out);
+int td_receiver_lookup(const char* action, void** handle_out,
+                       int32_t* event_no_out);
+int td_receiver_action_count(void);
 
 // Permission / broadcast builtins (stage-2 §3, W5/W6). The compiler
 // resolves the 活动 methods 请求权限 / 权限已授予 / 应显示权限说明 /
@@ -362,8 +410,11 @@ typedef struct {
 //     class loader (td_jni_load_app_class), probes each method with
 //     GetStaticMethodID (miss = info-level skip, D-INT-46) and
 //     registers the declared ones. Returns the number registered, or
-//     -1 when the class itself cannot be loaded. The per-app call site
-//     (addJavascriptInterface path) is W6's.
+//     -1 when the class itself cannot be loaded. Called from
+//     td_input_init for every class in the backend-emitted
+//     __td_js_methods table (stage-3 W6), and from td_js_interface_wrap
+//     for classes registered after startup (none in W6: the table is
+//     complete at build time).
 void td_register_carrier_natives(void);
 int32_t td_register_natives_for_class(const char* dotted_name,
                                       const TdJNINativeMethod* methods,
@@ -382,12 +433,74 @@ int32_t td_js_interface_hold(void* instance);
 void td_js_interface_release_all(void);
 int32_t td_js_interface_hold_count(void);
 
+// JS interface method table (stage-3 W6, design §4.3): one entry per
+// @JavascriptInterface method, emitted by the AArch64 backend from the
+// IR (the trampoline is an IR-synthesized native function; see
+// ir_builder.cpp). td_input_init walks the table (after the carrier
+// natives) and registers each class's natives with
+// td_register_natives_for_class. Both symbols are weak: an app
+// without JS methods emits no table, and the walk is skipped
+// (count == NULL -> 0 entries).
+//   class_name: dotted DEX class name, e.g. "com.example.demo.JsBridge"
+//   method_name: the DEX native name, e.g. "nativeJs_问候"
+//   signature: JNI descriptor, e.g. "(JLjava/lang/String;)Ljava/lang/String;"
+//   fn_ptr: the trampoline's address (a compiled native function).
+typedef struct {
+  const char* class_name;
+  const char* method_name;
+  const char* signature;
+  void* fn_ptr;
+} TdJsMethodEntry;
+__attribute__((weak)) extern const TdJsMethodEntry __td_js_methods[];
+__attribute__((weak)) extern const int64_t __td_js_method_count;
+
+// JS trampoline helpers (stage-3 W6, design §4.3): String conversion
+// at the JNI boundary, called by the IR-synthesized trampolines.
+// td_js_arg_string(env, jstr): jstring -> TdString* (NULL on NULL
+// input or allocation failure; the Tie method then sees a NULL text).
+// td_js_result_string(env, text): TdString* -> jstring (NULL on NULL
+// input or failure; JS sees null). Both return local refs owned by
+// the caller's JNI frame.
+// td_js_interface_wrap(handle, simple_name): (W6 §4.3) build the DEX
+// shadow instance for a Tie bridge object: loads "<pkg>.<simple>"
+// (the package from the running Activity's class, D-INT-42 suffix
+// swap), news it with <init>(J)V passing the Tie handle, holds it
+// (td_js_interface_hold, C-8) and returns the jobject (a local ref)
+// for addJavascriptInterface. Returns NULL on any failure (the caller
+// must not pass the raw Tie handle to addJavascriptInterface).
+// simple_name is a TdString* (like every other runtime builtin's
+// text argument): the compiler passes a string literal, the runtime
+// reads its UTF-8 data. (W6 fix: the first version took a C string,
+// which the compiler cannot produce from a Tie 文本 without a helper.)
+// JS-interface methods run on the WebView JS thread, not the main
+// thread: their bodies must never touch UI directly (design §4.3).
+TdString* td_js_arg_string(void* env, void* jstr);
+void* td_js_result_string(void* env, const TdString* text);
+void* td_js_interface_wrap(void* handle, const TdString* simple_name);
+
+//   td_unregister_receiver_action(handle, action): (W6 §7.3) drops one
+//     action from the table and re-registers the instance with the
+//     remaining actions (or unregisters the instance when none are
+//     left). Unknown action -> 0 + warn log, no error. The destroy
+//     hook's full unregister (C-8) is untouched by this.
+//   td_start_activity_for_result(handle, intent, event_no,
+//     request_code): (W6 §7.2) registers the pending callback
+//     (TD_REQUEST_ACTIVITY_RESULT, full table -> 0, S2-N16) and issues
+//     Activity.startActivityForResult(intent, code). The result arrives
+//     through td_on_activity_result, which fires
+//     #获得返回数据(request_code, result_code, data_text, intent).
+//     Any JNI failure drops the entry again and returns 0.
 int32_t td_request_permission(void* handle, const TdString* permission,
                               int32_t event_no, int32_t request_code);
 int32_t td_check_permission(const TdString* permission);
 int32_t td_should_show_rationale(const TdString* permission);
 int32_t td_register_receiver(void* handle, const TdString* action,
                              int32_t event_no);
+int32_t td_unregister_receiver_action(void* handle,
+                                      const TdString* action);
+int32_t td_start_activity_for_result(void* handle, void* intent,
+                                     int32_t event_no,
+                                     int32_t request_code);
 
 // Test-only state reset: drop the single-receiver registration (table
 // entry + held global ref) so a later test in the same process can

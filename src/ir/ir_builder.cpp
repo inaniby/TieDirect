@@ -12,6 +12,39 @@ namespace {
 // Diagnostic code for HIR -> IR lowering failures.
 constexpr const char* kLowerCode = "TD-I-102";
 
+// Stage-3 W6: simple name of the JS bridge class for a Tie object
+// type -- the first class up the base chain (starting at the
+// argument's own class) that declares an @JavascriptInterface method.
+// "" when the type is not a Tie class with JS methods: a plain Java
+// object needs no wrap (it is already Java), and a Tie class without
+// JS methods is not a bridge. The declaring class supplies the name
+// because the DEX morph is generated per declaring class.
+std::string js_bridge_simple_name(const HirModule* hir, const Type* type) {
+  if (hir == nullptr || type == nullptr || type->kind != TypeKind::Class)
+    return "";
+  std::string qn = type->qualified_name;
+  std::vector<std::string> seen;
+  while (!qn.empty()) {
+    if (std::find(seen.begin(), seen.end(), qn) != seen.end())
+      return "";  // base cycle: fail closed
+    seen.push_back(qn);
+    const HirClass* hc = nullptr;
+    for (const auto& c : hir->classes)
+      if (c->qualified_name == qn) {
+        hc = c.get();
+        break;
+      }
+    if (hc == nullptr) return "";
+    for (const auto& m : hc->methods)
+      if (m->is_js_interface) {
+        size_t dot = qn.rfind('.');
+        return dot == std::string::npos ? qn : qn.substr(dot + 1);
+      }
+    qn = hc->base_name;
+  }
+  return "";
+}
+
 bool is_void(const IrType& t) { return t.kind == IrTypeKind::Void; }
 
 bool is_reference(const IrType& t) {
@@ -52,7 +85,10 @@ bool is_carrier_trigger_builtin(const std::string& name) {
   return name == "td_request_permission" ||
          name == "td_check_permission" ||
          name == "td_should_show_rationale" ||
-         name == "td_register_receiver";
+         name == "td_register_receiver" ||
+         // 第 3 段 W6：启动活动并等待返回也需要 Activity 载体（即使
+         // 用户未订阅 获得返回数据，运行时仍须 Activity 实例发请求）。
+         name == "td_start_activity_for_result";
 }
 
 }  // namespace
@@ -117,6 +153,25 @@ std::unique_ptr<IrModule> IrBuilder::build() {
     module_->classes.push_back(stub);
   }
 
+  // JS trampoline synthesis (stage-3 W6): one native forwarder per JS
+  // interface method, before the final sort (the trampolines sort with
+  // the rest by qualified_name). A trampoline is a plain native
+  // function -- never a DEX method, never a lifecycle override -- whose
+  // JNI parameters are (JNIEnv* env, jclass clazz, jlong handle, ...).
+  // Body (single block): store the incoming params into their slots
+  // (calls clobber the argument registers, so params are slot-backed,
+  // §3.4 rule 3), convert each Text argument from jstring via
+  // td_js_arg_string, call the Tie method with the handle as `this`
+  // (an i64 in x0 is the object pointer; the Call signature is built
+  // from the actual operand types, like the builtin path in
+  // lower_call_expr), and convert a Text result back via
+  // td_js_result_string. Non-Text values pass through unchanged
+  // (float/double keep their d registers; the layout is driven by the
+  // trampoline signature, so the types must match the JNI ABI:
+  // Text -> Ptr (jstring), everything else keeps its Tie type).
+  synthesize_js_trampolines();
+  if (failed_) return nullptr;
+
   std::sort(module_->classes.begin(), module_->classes.end(),
             [](const IrClass& a, const IrClass& b) {
               return a.qualified_name < b.qualified_name;
@@ -130,6 +185,237 @@ std::unique_ptr<IrModule> IrBuilder::build() {
   class_by_name_.clear();
   for (const auto& c : module_->classes) class_by_name_[c.qualified_name] = &c;
   return std::move(module_);
+}
+
+void IrBuilder::synthesize_js_trampolines() {
+  // Collect first: synthesis appends to module_->functions, which
+  // would invalidate the iteration.
+  std::vector<const IrFunction*> js_methods;
+  for (const IrFunction& fn : module_->functions)
+    if (fn.is_js_interface) js_methods.push_back(&fn);
+  if (js_methods.empty()) return;
+
+  IrType ptr_type;
+  ptr_type.kind = IrTypeKind::Ptr;
+  IrType i64_type;
+  i64_type.kind = IrTypeKind::I64;
+  IrType text_type;
+  text_type.kind = IrTypeKind::Text;
+
+  for (const IrFunction* fn : js_methods) {
+    // Sema (TD-D-116) already proved every JS parameter / return is a
+    // Java primitive, String, or void; ir_type_descriptor returns ""
+    // for anything else (Ptr/Task), which must never reach here.
+    std::string jni_sig = "(J";
+    for (const IrType& p : fn->signature.params) {
+      std::string d = ir_type_descriptor(p);
+      if (d.empty()) {
+        error(fn->range, "内部错误：JS 接口方法参数无 JNI 描述符（应由 "
+                         "TD-D-116 拦截）");
+        return;
+      }
+      jni_sig += d;
+    }
+    jni_sig += ")";
+    std::string ret_desc = ir_type_descriptor(fn->signature.return_type);
+    if (ret_desc.empty()) {
+      error(fn->range,
+            "内部错误：JS 接口方法返回值无 JNI 描述符（应由 TD-D-116 "
+            "拦截）");
+      return;
+    }
+    jni_sig += ret_desc;
+
+    IrFunction tramp;
+    tramp.qualified_name =
+        fn->class_name + ".__td_js_trampoline_" + fn->signature.name;
+    tramp.class_name = fn->class_name;
+    tramp.range = fn->range;
+    tramp.is_js_trampoline = true;
+    tramp.js_method_name = fn->signature.name;
+    tramp.js_jni_signature = jni_sig;
+
+    // Trampoline signature: (env, clazz, handle, mapped args...).
+    IrSignature sig;
+    sig.name = tramp.qualified_name;
+    sig.has_this = false;
+    sig.return_type = fn->signature.return_type.kind == IrTypeKind::Text
+                          ? ptr_type
+                          : fn->signature.return_type;
+    sig.params.push_back(ptr_type);  // JNIEnv*
+    sig.params.push_back(ptr_type);  // jclass
+    sig.params.push_back(i64_type);  // handle
+    for (const IrType& p : fn->signature.params)
+      sig.params.push_back(p.kind == IrTypeKind::Text ? ptr_type : p);
+    tramp.signature = sig;
+
+    // Params mirror the signature, slots 0..N (env 0, clazz 1, handle
+    // 2, mapped args 3+). Names after the handle come from the Tie
+    // method (its params[0] is `this`, so declared param i is at
+    // params[i+1]).
+    IrParam env_p;
+    env_p.name = "env";
+    env_p.type = ptr_type;
+    env_p.slot = 0;
+    tramp.params.push_back(env_p);
+    IrParam clazz_p;
+    clazz_p.name = "clazz";
+    clazz_p.type = ptr_type;
+    clazz_p.slot = 1;
+    tramp.params.push_back(clazz_p);
+    IrParam handle_p;
+    handle_p.name = "handle";
+    handle_p.type = i64_type;
+    handle_p.slot = 2;
+    tramp.params.push_back(handle_p);
+    for (size_t i = 1; i < fn->params.size(); ++i) {
+      IrParam p;
+      p.name = fn->params[i].name;
+      p.type = fn->params[i].type.kind == IrTypeKind::Text
+                   ? ptr_type
+                   : fn->params[i].type;
+      p.slot = static_cast<uint32_t>(i + 2);
+      tramp.params.push_back(p);
+    }
+
+    uint32_t next_temp = 0;
+    auto new_temp = [&]() { return next_temp++; };
+    auto temp_value = [](uint32_t id, const IrType& ty) {
+      IrValue v;
+      v.kind = IrValue::Kind::Temp;
+      v.id = id;
+      v.type = ty;
+      return v;
+    };
+    auto param_value = [](uint32_t slot, const IrType& ty) {
+      IrValue v;
+      v.kind = IrValue::Kind::Param;
+      v.id = slot;
+      v.type = ty;
+      return v;
+    };
+    auto load_local = [&](uint32_t slot, const IrType& ty) {
+      IrInstruction ld;
+      ld.op = IrOp::LoadLocal;
+      ld.slot = slot;
+      ld.result = temp_value(new_temp(), ty);
+      ld.range = fn->range;
+      return ld;
+    };
+
+    IrBasicBlock bb;
+    bb.id = 0;
+    bb.range = fn->range;
+    // Entry: copy incoming parameters into their slots.
+    for (const IrParam& p : tramp.params) {
+      IrInstruction st;
+      st.op = IrOp::StoreLocal;
+      st.slot = p.slot;
+      st.operands.push_back(param_value(p.slot, p.type));
+      st.range = fn->range;
+      bb.instructions.push_back(st);
+    }
+    // env is used by every conversion call: load it once (the temp
+    // stays live across the calls; the register allocator spills or
+    // keeps it in a callee-saved register).
+    IrInstruction env_ld = load_local(0, ptr_type);
+    IrValue env = env_ld.result;
+    bb.instructions.push_back(env_ld);
+    // handle is the receiver of the Tie call.
+    IrInstruction handle_ld = load_local(2, i64_type);
+    IrValue handle = handle_ld.result;
+    bb.instructions.push_back(handle_ld);
+
+    // Convert the arguments. Trampoline param slot for declared Tie
+    // param i (0-based) is 3 + i.
+    std::vector<IrValue> call_args;
+    call_args.push_back(handle);
+    std::vector<IrType> call_param_types;
+    call_param_types.push_back(i64_type);
+    for (size_t i = 0; i < fn->signature.params.size(); ++i) {
+      const IrType& tie_ty = fn->signature.params[i];
+      uint32_t slot = static_cast<uint32_t>(3 + i);
+      if (tie_ty.kind == IrTypeKind::Text) {
+        // jstring (Ptr) -> TdString* (Text).
+        IrInstruction jstr_ld = load_local(slot, ptr_type);
+        IrValue jstr = jstr_ld.result;
+        bb.instructions.push_back(jstr_ld);
+        IrInstruction conv;
+        conv.op = IrOp::CallNative;
+        conv.symbol = "td_js_arg_string";
+        IrSignature csig;
+        csig.name = "td_js_arg_string";
+        csig.return_type = text_type;
+        csig.params.push_back(ptr_type);
+        csig.params.push_back(ptr_type);
+        conv.signature = csig;
+        conv.has_signature = true;
+        conv.result = temp_value(new_temp(), text_type);
+        conv.operands.push_back(env);
+        conv.operands.push_back(jstr);
+        conv.range = fn->range;
+        call_args.push_back(conv.result);
+        call_param_types.push_back(text_type);
+        bb.instructions.push_back(conv);
+      } else {
+        IrInstruction ld = load_local(slot, tie_ty);
+        call_args.push_back(ld.result);
+        call_param_types.push_back(tie_ty);
+        bb.instructions.push_back(ld);
+      }
+    }
+
+    // Call the Tie method (direct Call; the handle is `this`).
+    IrInstruction call;
+    call.op = IrOp::Call;
+    call.symbol = fn->qualified_name;
+    IrSignature call_sig;
+    call_sig.name = fn->qualified_name;
+    call_sig.return_type = fn->signature.return_type;
+    call_sig.params = call_param_types;
+    call.signature = call_sig;
+    call.has_signature = true;
+    call.operands = call_args;
+    call.range = fn->range;
+    const bool is_void_ret =
+        fn->signature.return_type.kind == IrTypeKind::Void;
+    IrValue call_result;
+    if (!is_void_ret) {
+      call.result = temp_value(new_temp(), fn->signature.return_type);
+      call_result = call.result;
+    }
+    bb.instructions.push_back(call);
+
+    // Return: convert a Text result back to jstring; anything else
+    // passes through (float/double keep their d registers).
+    IrInstruction ret;
+    ret.op = IrOp::Return;
+    ret.range = fn->range;
+    if (fn->signature.return_type.kind == IrTypeKind::Text) {
+      IrInstruction conv;
+      conv.op = IrOp::CallNative;
+      conv.symbol = "td_js_result_string";
+      IrSignature csig;
+      csig.name = "td_js_result_string";
+      csig.return_type = ptr_type;
+      csig.params.push_back(ptr_type);
+      csig.params.push_back(text_type);
+      conv.signature = csig;
+      conv.has_signature = true;
+      conv.result = temp_value(new_temp(), ptr_type);
+      conv.operands.push_back(env);
+      conv.operands.push_back(call_result);
+      conv.range = fn->range;
+      ret.operands.push_back(conv.result);
+      bb.instructions.push_back(conv);
+    } else if (!is_void_ret) {
+      ret.operands.push_back(call_result);
+    }
+    bb.instructions.push_back(ret);
+
+    tramp.blocks.push_back(std::move(bb));
+    module_->functions.push_back(std::move(tramp));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1900,14 +2186,17 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
   call.has_signature = true;
   call.range = e.range;
 
-  // 权限/广播内置调用（W5/W6）：通用内置路径只传显式实参，但这两个
-  // 内置须另传接收者句柄与隐藏参数（事件号；请求权限另传请求码），
-  // 运行时靠它们查请求表/接收器表。操作数 = [接收者, 显式实参...,
-  // 事件号(, 请求码)]；签名按实际操作数类型现拼（ir_verify 要求
-  // 操作数与签名逐项一致，类型须逐项相等）。
+  // 权限/广播/活动返回内置调用（W5/W6）：通用内置路径只传显式实参，但这
+  // 些内置须另传接收者句柄与隐藏参数（事件号；请求权限/启动活动并等待
+  // 返回另传请求码），运行时靠它们查请求表/接收器表。操作数 = [接收者,
+  // 显式实参..., 事件号(, 请求码)]；签名按实际操作数类型现拼（ir_verify
+  // 要求操作数与签名逐项一致，类型须逐项相等）。启动活动并等待返回的
+  // 请求码已由 sema 决议进 builtin_request_code，filled_args 里的用户
+  // 实参已在 sema 去掉，这里只剩意图一个显式实参。
   if (e.is_builtin &&
       (e.builtin_name == "td_request_permission" ||
-       e.builtin_name == "td_register_receiver")) {
+       e.builtin_name == "td_register_receiver" ||
+       e.builtin_name == "td_start_activity_for_result")) {
     if (e.object == nullptr) {
       error(e.range, "内部错误：权限/广播内置调用缺少接收者");
       return IrValue{};
@@ -1932,7 +2221,8 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     }
     call.operands.push_back(
         const_int(e.builtin_event_no, i32_type(), e.range));
-    if (e.builtin_name == "td_request_permission")
+    if (e.builtin_name == "td_request_permission" ||
+        e.builtin_name == "td_start_activity_for_result")
       call.operands.push_back(
           const_int(e.builtin_request_code, i32_type(), e.range));
     IrSignature sig;
@@ -1945,6 +2235,28 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     IrValue out = call.result;
     emit(st, call);
     return out;
+  }
+
+  // Stage-3 W6: WebView.addJavascriptInterface(桥对象, 名字) with a
+  // Tie JS bridge object: the DEX side only holds a weak reference,
+  // so the raw Tie handle must never be passed. The first argument is
+  // replaced with td_js_interface_wrap(handle, <simple class name>)
+  // (CallBuiltin; the wrap builds the DEX shadow instance and holds
+  // it). A non-bridge first argument passes through unchanged. The
+  // wrap has no DEX form: the same call from a DEX method (lifecycle
+  // override / @code) fails here with TD-I-102 (the recorded §4.3
+  // boundary -- the DEX backend reports the same code for a builtin
+  // it cannot lower).
+  std::string js_wrap_simple;
+  if (e.is_binding && e.name == "addJavascriptInterface" &&
+      !e.args.empty() && e.args[0] != nullptr &&
+      e.args[0]->type != nullptr) {
+    js_wrap_simple = js_bridge_simple_name(hir_, e.args[0]->type);
+  }
+  if (!js_wrap_simple.empty() && st.is_dex) {
+    error(e.range, "addJavascriptInterface 的 JS 桥对象包装无 DEX 形态"
+                   "（须进原生函数）");
+    return IrValue{};
   }
 
   if (e.is_super_call) {
@@ -2017,10 +2329,46 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     call.slot = static_cast<uint32_t>(slot);
     call.operands.push_back(receiver);
   }
-  for (const auto& arg : e.args) {
-    IrValue v = lower_expr(*arg, st);
+  for (size_t i = 0; i < e.args.size(); ++i) {
+    IrValue v = lower_expr(*e.args[i], st);
     if (failed_) return IrValue{};
-    call.operands.push_back(v);
+    if (i == 0 && !js_wrap_simple.empty()) {
+      // Stage-3 W6 (see above): wrap the Tie bridge handle into the
+      // DEX shadow instance. The binding signature's arg0 slot
+      // (params[1], after the prepended receiver) now carries the
+      // jobject (Ptr), not the declared Object type -- the backend
+      // passes it to the JNI call as the object argument.
+      IrType ptr_type;
+      ptr_type.kind = IrTypeKind::Ptr;
+      IrType text_type;
+      text_type.kind = IrTypeKind::Text;
+      IrInstruction wrap;
+      wrap.op = IrOp::CallBuiltin;
+      wrap.symbol = "td_js_interface_wrap";
+      IrSignature wsig;
+      wsig.name = "td_js_interface_wrap";
+      wsig.return_type = ptr_type;
+      wsig.params.push_back(v.type);
+      wsig.params.push_back(text_type);
+      wrap.signature = wsig;
+      wrap.has_signature = true;
+      wrap.result = new_temp(st, ptr_type, e.range);
+      wrap.operands.push_back(v);
+      wrap.operands.push_back(
+          string_value(st, intern_string(js_wrap_simple), e.range));
+      wrap.range = e.range;
+      emit(st, wrap);
+      call.operands.push_back(wrap.result);
+      if (call.signature.params.size() > 1)
+        call.signature.params[1] = ptr_type;
+      else {
+        error(e.range, "内部错误：addJavascriptInterface 绑定签名无参数"
+                       "槽位（HIR 不一致）");
+        return IrValue{};
+      }
+    } else {
+      call.operands.push_back(v);
+    }
   }
   IrValue out = call.result;
   emit(st, call);

@@ -1066,6 +1066,13 @@ void Sema::attribute_method(SemaFile& file, ClassDecl& cls, MethodDecl& m) {
   if (compiled_out_.count(&m) != 0) return;
   if (decl_symbol(&m) == nullptr) return;  // Enter already reported
   if (m.is_placeholder) return;            // `= ...`: no body, no IR
+  // 第 3 段 W6：@虚拟事件是声明（空体仅为声明形态），不是实现——
+  // 其“体”不做 TD-F-308 缺返回值检查；实现是用户的事件块，在
+  // attribute_event_block_ctx 里按事件返回类型检查。否则带返回
+  // 类型的事件（如 #网页脚本弹窗 返回 逻辑型）在 stdlib 声明处
+  // 即报 TD-F-308，任何程序都编不过。
+  for (const Annotation* a : m.annotations)
+    if (a != nullptr && a->name == "虚拟事件") return;
   const Symbol* sym = decl_symbol(&m);
   Ctx ctx;
   ctx.unit = file.unit;
@@ -1184,7 +1191,11 @@ void Sema::attribute_event_block_ctx(
       table_.lookup_member(target_cls, eb.event_name);
   const Symbol* def = nullptr;
   for (const Symbol* d : defs)
-    if (d->kind == SymbolKind::Event) def = d;
+    // 第 3 段 W6：@虚拟事件的方法符号同样是定义事件（此前只认
+    // DefineEventDecl 的 Event 符号，导致 @虚拟事件块的参数/返回
+    // 兼容检查全跳过、ctx.return_type 为空——带返回值的事件块
+    // （如 #网页脚本弹窗）写了返回也报 TD-F-308，事件不可用）。
+    if (d->kind == SymbolKind::Event || d->is_virtual_event) def = d;
   if (def != nullptr) {
     if (eb.params.size() != def->signature.params.size()) {
       diags_.error("TD-F-302",
@@ -1223,6 +1234,18 @@ void Sema::attribute_event_block_ctx(
     scope.vars[p.name] = psym;
   }
   if (eb.body != nullptr) check_stmt(*eb.body, ctx);
+  // 第 3 段 W6：带返回类型的事件（如 #网页脚本弹窗 返回 逻辑型）
+  // 其事件块须有返回——运行时读处理块的返回值作判定（JsResult
+  // 是否 confirm），缺返回会读到未定义值。TD-F-308（与方法同码）。
+  // ctx.return_type 即上文的 eb_ret（定义事件存在时）；定义事件不
+  // 存在时为 null，不检查（该错已另报）。
+  if (eb.body != nullptr && ctx.return_type != nullptr &&
+      ctx.return_type != interner_.void_type() &&
+      !stmt_has_return(*eb.body)) {
+    diags_.error("TD-F-308",
+                 "事件块“" + eb.event_name + "”可能无返回值", eb.range,
+                 ctx.file_path);
+  }
   event_blocks_.push_back(EventBlockInfo{
       class_qualified_name, target_name, eb.event_name, number,
       eb.handler_qualified_name, eb.range});
@@ -3870,6 +3893,9 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
         {"权限已授予", "td_check_permission"},
         {"应显示权限说明", "td_should_show_rationale"},
         {"注册广播接收器", "td_register_receiver"},
+        // 第 3 段 W6：启动活动并等待返回 / 注销广播接收器。
+        {"启动活动并等待返回", "td_start_activity_for_result"},
+        {"注销广播接收器", "td_unregister_receiver_action"},
     };
     const char* builtin = nullptr;
     for (const auto& kv : kPermissionBuiltins)
@@ -3892,7 +3918,46 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
         } else if (method_name == "注册广播接收器") {
           e.builtin_event_no =
               table_.event_number_in_chain(recv_cls, "获得广播");
+        } else if (method_name == "启动活动并等待返回") {
+          e.builtin_event_no =
+              table_.event_number_in_chain(recv_cls, "获得返回数据");
+          // 请求码：filled_args[1]（省略时类型检查器已填入默认 -1）。
+          // -1 = 编译器按调用点确定性分配（S2-N22 同款规则）；显式码
+          // 须为 0–65535 的整数字面量，否则 TD-F-516（C-18：全仓核对
+          // TD-F-516 空闲，见 stage3/STAGE3-REPORT.md 的 W6 一节）。
+          // 变量/表达式不能作请求码：运行时按 (kind, code) 查表，码须
+          // 在编译期确定，否则结果事件无法路由。
+          int code = -1;
+          bool code_ok = false;
+          if (e.filled_args.size() > 1 && e.filled_args[1] != nullptr) {
+            if (const auto* lit =
+                    dynamic_cast<const IntLiteral*>(e.filled_args[1])) {
+              if (lit->value == -1) {
+                code = next_activity_request_code_++;
+                if (next_activity_request_code_ > 65535)
+                  next_activity_request_code_ = 1;
+                code_ok = true;
+              } else if (lit->value >= 0 && lit->value <= 65535) {
+                code = static_cast<int>(lit->value);
+                code_ok = true;
+              }
+            }
+          }
+          if (!code_ok) {
+            diags_.error(
+                "TD-F-516",
+                "启动活动并等待返回的请求码须为 0–65535 的整数字面量"
+                "（-1 表示由编译器分配）",
+                e.range, ctx.file_path);
+            return nullptr;
+          }
+          e.builtin_request_code = code;
+          // 请求码已由 builtin_request_code 承载：IR 的内置分支按
+          // [接收者, 显式实参..., 事件号, 请求码] 拼操作数，filled_args
+          // 里的用户实参须去掉，否则 IR 会把它当成第二个显式实参。
+          e.filled_args.pop_back();
         }
+        // 注销广播接收器不带事件号/请求码：运行时按动作名查表。
       }
     }
   }

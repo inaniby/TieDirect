@@ -64,6 +64,11 @@ struct LowerCtx {
   // lower_code_ref 查此表，把引用点改写为对参数的读（同时覆盖匿名
   // 类捕获在创建点求值的路径）。
   std::map<const CodeRef*, std::string> code_param_for_ref;
+  // @code 合成方法参数类型（第 3 段 W6）：参数名 -> 改型后类型
+  // （与合成方法签名一致；JS 桥参数改型为 Object）。只在合成方法
+  // 体内有效；HirBuilder::lower_expr 的 IdentifierExpr 分支消费此
+  // 表，使体内标识符的类型与参数类型一致。
+  std::map<std::string, const Type*> code_param_types;
 };
 
 class Desugar {

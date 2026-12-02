@@ -302,6 +302,11 @@ void test_permission_builtin_lowering() {
   auto* eb_perm = b.mk<EventBlockDecl>();
   eb_perm->target = b.this_expr();
   eb_perm->event_name = "申请权限完毕";
+  // 第 3 段 W6：事件块参数须与定义事件一致（TD-F-302；此前 @虚拟
+  // 事件的定义符号不决议，检查被跳过，夹具漏写参数也未报错）。
+  eb_perm->params = params_of(b.param("权限名", b.tref("文本")),
+                              b.param("已授予", b.tref("逻辑型")),
+                              b.param("永久拒绝", b.tref("逻辑型")));
   std::vector<AstStmt*> pbody;
   pbody.push_back(b.expr_stmt(
       b.call(b.ident("文本"), "输出", {b.lit_str("权限结果")})));
@@ -813,6 +818,10 @@ BindingTable make_java_bindings() {
   add("android/os/Bundle", "java/lang/Object");
   add("android/content/Intent", "java/lang/Object");
   add("android/content/res/Configuration", "java/lang/Object");
+  add("android/webkit/WebView", "java/lang/Object",
+      {meth("addJavascriptInterface",
+            "(Ljava/lang/Object;Ljava/lang/String;)V"),
+       meth("loadUrl", "(Ljava/lang/String;)V")});
   return t;
 }
 
@@ -896,11 +905,16 @@ JavaLifecycleMethod* java_lifecycle(
 }
 
 // stdlib 活动.t 形态（同 sema/hir W3 测试）。
+// W5/W6 共享夹具：与 tests/sema/test_sema.cpp 的 permission_lib_unit
+// 同形——stdlib 活动.t 的 18 个 @虚拟事件（声明顺序即事件号 1..18，
+// 设计 §7.1）+ 六个占位方法；Intent 替身见 sema 夹具注释。
 AstCompilationUnit* permission_lib_unit(Builder& b) {
   AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  cu_lib->classes.push_back(b.klass("Intent"));
   ClassDecl* act = b.klass("活动");
-  auto virt = [&](const std::string& name, std::vector<Param> params) {
-    MethodDecl* m = b.method(name, std::move(params));
+  auto virt = [&](const std::string& name, std::vector<Param> params,
+                  TypeRef* ret = nullptr) {
+    MethodDecl* m = b.method(name, std::move(params), ret);
     m->annotations.push_back(b.annotation("虚拟事件"));
     m->is_placeholder = true;
     act->members.push_back(m);
@@ -913,12 +927,50 @@ AstCompilationUnit* permission_lib_unit(Builder& b) {
   virt("获得返回数据",
        params_of(b.param("请求码", b.tref("整数")),
                  b.param("结果码", b.tref("整数")),
-                 b.param("数据", b.tref("文本"))));
-  virt("获得广播", params_of(b.param("动作", b.tref("文本"))));
+                 b.param("数据", b.tref("文本")),
+                 b.param("意图", b.tref("Intent"))));
+  virt("获得广播",
+       params_of(b.param("动作", b.tref("文本")),
+                 b.param("意图", b.tref("Intent"))));
+  virt("按键按下", params_of(b.param("按键码", b.tref("整数"))));
+  virt("按键抬起", params_of(b.param("按键码", b.tref("整数"))));
+  virt("触摸按下",
+       params_of(b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
+  virt("触摸移动",
+       params_of(b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
+  virt("触摸抬起",
+       params_of(b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
+  virt("网页加载完毕", params_of(b.param("网址", b.tref("文本"))));
+  virt("网页加载失败",
+       params_of(b.param("网址", b.tref("文本")),
+                 b.param("错误码", b.tref("整数")),
+                 b.param("描述", b.tref("文本"))));
+  virt("网页加载进度",
+       params_of(b.param("网址", b.tref("文本")),
+                 b.param("进度", b.tref("整数"))));
+  virt("网页脚本弹窗",
+       params_of(b.param("网址", b.tref("文本")),
+                 b.param("消息", b.tref("文本"))),
+       b.tref("逻辑型"));
+  virt("语音合成就绪", params_of(b.param("状态", b.tref("整数"))));
+  virt("语音朗读开始", params_of(b.param("话语编号", b.tref("文本"))));
+  virt("语音朗读完成", params_of(b.param("话语编号", b.tref("文本"))));
+  virt("语音朗读失败", params_of(b.param("话语编号", b.tref("文本"))));
+  virt("悬浮窗触摸",
+       params_of(b.param("动作", b.tref("整数")),
+                 b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
   auto perm_method = [&](const std::string& name) {
     MethodDecl* m = b.method(
-        name, params_of(b.param(name == "注册广播接收器" ? "动作" : "权限名",
-                                 b.tref("文本"))),
+        name,
+        params_of(b.param(
+            (name == "注册广播接收器" || name == "注销广播接收器")
+                ? "动作"
+                : "权限名",
+            b.tref("文本"))),
         b.tref("逻辑型"));
     m->is_placeholder = true;
     act->members.push_back(m);
@@ -927,6 +979,14 @@ AstCompilationUnit* permission_lib_unit(Builder& b) {
   perm_method("权限已授予");
   perm_method("应显示权限说明");
   perm_method("注册广播接收器");
+  perm_method("注销广播接收器");
+  MethodDecl* start = b.method(
+      "启动活动并等待返回",
+      params_of(b.param("意图", b.tref("Intent")),
+                b.param("请求码", b.tref("整数"), b.lit(-1))),
+      b.tref("逻辑型"));
+  start->is_placeholder = true;
+  act->members.push_back(start);
   cu_lib->classes.push_back(act);
   return cu_lib;
 }
@@ -937,6 +997,7 @@ struct IrPipeline {
   bool verified = false;
   std::string dump;
   std::string detail;
+  std::unique_ptr<IrModule> module;
 };
 
 IrPipeline run_ir_pipeline(Builder& b, std::vector<SemaFile> files,
@@ -968,6 +1029,7 @@ IrPipeline run_ir_pipeline(Builder& b, std::vector<SemaFile> files,
       r.detail += d.code + ": " + d.message + " | ";
   }
   r.dump = print_ir(*ir);
+  r.module = std::move(ir);
   r.ok = true;
   return r;
 }
@@ -1257,6 +1319,369 @@ void test_js_interface_ir_marker() {
   check(ok && count == 1, "js_interface_ir_marker", r.detail);
 }
 
+// 第 3 段 W6：每个 @JavascriptInterface 方法合成一个 JS 跳板原生函数
+// （__td_js_trampoline_<方法>）：JNI 参数 (env, clazz, handle, ...)；
+// Text 参数经 td_js_arg_string 转换、Text 返回值经 td_js_result_string
+// 转换，其余类型直通；跳板须通过 ir_verify（Call 签名按实际操作数
+// 类型现拼，handle 作 i64 接收者）；未标注的方法不合成跳板。
+void test_js_trampoline_synthesis() {
+  Builder b;
+  BindingTable bindings;
+  AstCompilationUnit* cu = b.unit("示例.桥接");
+  ClassDecl* c = b.klass("JsBridge");
+  // 问候(内容: 文本): 文本 -- Text 双向转换。
+  std::vector<AstStmt*> greet_body;
+  greet_body.push_back(b.ret(b.ident("内容")));
+  MethodDecl* greet = b.method(
+      "问候", params_of(b.param("内容", b.tref("文本"))), b.tref("文本"),
+      b.block(std::move(greet_body)));
+  greet->annotations.push_back(b.annotation("JavascriptInterface"));
+  c->members.push_back(greet);
+  // 加法(甲: 整数, 乙: 整数): 整数 -- 直通，无转换。
+  std::vector<AstStmt*> add_body;
+  add_body.push_back(b.ret(b.lit(42)));
+  MethodDecl* add = b.method(
+      "加法",
+      params_of(b.param("甲", b.tref("整数")),
+                b.param("乙", b.tref("整数"))),
+      b.tref("整数"), b.block(std::move(add_body)));
+  add->annotations.push_back(b.annotation("JavascriptInterface"));
+  c->members.push_back(add);
+  c->members.push_back(b.method("内部", {}, nullptr, b.block({})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "js_trampoline_pipeline_ok", r.detail);
+  if (!r.ok || r.module == nullptr) return;
+
+  auto find_fn = [&](const std::string& qn) -> const IrFunction* {
+    for (const IrFunction& fn : r.module->functions)
+      if (fn.qualified_name == qn) return &fn;
+    return nullptr;
+  };
+  const IrFunction* greet_tramp = find_fn(
+      "示例.桥接.JsBridge.__td_js_trampoline_问候");
+  const IrFunction* add_tramp =
+      find_fn("示例.桥接.JsBridge.__td_js_trampoline_加法");
+  check(greet_tramp != nullptr, "js_trampoline_greet_exists");
+  check(add_tramp != nullptr, "js_trampoline_add_exists");
+  check(find_fn("示例.桥接.JsBridge.__td_js_trampoline_内部") == nullptr,
+        "js_trampoline_none_for_plain");
+  if (greet_tramp == nullptr || add_tramp == nullptr) return;
+
+  // JNI 描述符：句柄 J + 结绳参数描述符；返回值同理。
+  check(greet_tramp->is_js_trampoline, "js_trampoline_greet_flag");
+  check(greet_tramp->js_method_name == "问候", "js_trampoline_greet_name");
+  check(greet_tramp->js_jni_signature ==
+            "(JLjava/lang/String;)Ljava/lang/String;",
+        "js_trampoline_greet_jni_sig",
+        greet_tramp->js_jni_signature);
+  check(add_tramp->js_jni_signature == "(JII)I",
+        "js_trampoline_add_jni_sig", add_tramp->js_jni_signature);
+
+  // 跳板签名：(env:Ptr, clazz:Ptr, handle:I64, 映射参数...)；
+  // Text 参数/返回值在跳板侧是 Ptr（jstring）。
+  auto check_sig = [&](const IrFunction* fn,
+                       const std::vector<IrTypeKind>& param_kinds,
+                       IrTypeKind ret_kind, const char* label) {
+    bool ok = fn->signature.params.size() == param_kinds.size() &&
+              fn->signature.return_type.kind == ret_kind &&
+              fn->params.size() == param_kinds.size() &&
+              !fn->signature.has_this;
+    for (size_t i = 0; ok && i < param_kinds.size(); ++i)
+      ok = fn->signature.params[i].kind == param_kinds[i] &&
+           fn->params[i].type.kind == param_kinds[i] &&
+           fn->params[i].slot == i;
+    check(ok, label);
+  };
+  check_sig(greet_tramp,
+            {IrTypeKind::Ptr, IrTypeKind::Ptr, IrTypeKind::I64,
+             IrTypeKind::Ptr},
+            IrTypeKind::Ptr, "js_trampoline_greet_sig");
+  check_sig(add_tramp,
+            {IrTypeKind::Ptr, IrTypeKind::Ptr, IrTypeKind::I64,
+             IrTypeKind::I32, IrTypeKind::I32},
+            IrTypeKind::I32, "js_trampoline_add_sig");
+
+  // 跳板体：单块；问候：4 存参 + 3 取参 + arg 转换 + Tie 调用 +
+  // result 转换 + 返回；加法：5 存参 + 4 取参 + Tie 调用 + 返回，
+  // 无转换调用。
+  auto count_op = [&](const IrFunction* fn, IrOp op,
+                      const std::string& symbol = "") {
+    int n = 0;
+    for (const IrBasicBlock& bb : fn->blocks)
+      for (const IrInstruction& in : bb.instructions)
+        if (in.op == op && (symbol.empty() || in.symbol == symbol)) ++n;
+    return n;
+  };
+  auto find_call = [&](const IrFunction* fn, IrOp op,
+                       const std::string& symbol) -> const IrInstruction* {
+    for (const IrBasicBlock& bb : fn->blocks)
+      for (const IrInstruction& in : bb.instructions)
+        if (in.op == op && in.symbol == symbol) return &in;
+    return nullptr;
+  };
+  check(greet_tramp->blocks.size() == 1, "js_trampoline_greet_one_block");
+  check(count_op(greet_tramp, IrOp::StoreLocal) == 4,
+        "js_trampoline_greet_stores");
+  check(count_op(greet_tramp, IrOp::LoadLocal) == 3,
+        "js_trampoline_greet_loads");
+  check(count_op(greet_tramp, IrOp::CallNative, "td_js_arg_string") == 1,
+        "js_trampoline_greet_arg_conv");
+  check(count_op(greet_tramp, IrOp::CallNative, "td_js_result_string") ==
+            1,
+        "js_trampoline_greet_result_conv");
+  check(add_tramp->blocks.size() == 1, "js_trampoline_add_one_block");
+  check(count_op(add_tramp, IrOp::StoreLocal) == 5,
+        "js_trampoline_add_stores");
+  check(count_op(add_tramp, IrOp::LoadLocal) == 4,
+        "js_trampoline_add_loads");
+  check(count_op(add_tramp, IrOp::CallNative) == 0,
+        "js_trampoline_add_no_conv");
+  const IrInstruction* greet_call =
+      find_call(greet_tramp, IrOp::Call, "示例.桥接.JsBridge.问候");
+  check(greet_call != nullptr, "js_trampoline_greet_tie_call");
+  if (greet_call != nullptr) {
+    check(greet_call->operands.size() == 2 &&
+              greet_call->operands[0].type.kind == IrTypeKind::I64 &&
+              greet_call->operands[1].type.kind == IrTypeKind::Text &&
+              greet_call->signature.params.size() == 2 &&
+              greet_call->signature.return_type.kind == IrTypeKind::Text,
+          "js_trampoline_greet_call_shape");
+  }
+  const IrInstruction* add_call =
+      find_call(add_tramp, IrOp::Call, "示例.桥接.JsBridge.加法");
+  check(add_call != nullptr, "js_trampoline_add_tie_call");
+  if (add_call != nullptr) {
+    check(add_call->operands.size() == 3 &&
+              add_call->operands[0].type.kind == IrTypeKind::I64 &&
+              add_call->signature.params.size() == 3 &&
+              add_call->signature.return_type.kind == IrTypeKind::I32,
+          "js_trampoline_add_call_shape");
+  }
+  // 打印标记：每跳板一行，含方法名与 JNI 描述符；未标注的方法无行。
+  size_t greet_marks = 0, add_marks = 0, pos = 0;
+  const std::string gm =
+      "[JS 跳板 问候 (JLjava/lang/String;)Ljava/lang/String;]";
+  const std::string am = "[JS 跳板 加法 (JII)I]";
+  while ((pos = r.dump.find(gm, pos)) != std::string::npos) {
+    ++greet_marks;
+    pos += gm.size();
+  }
+  pos = 0;
+  while ((pos = r.dump.find(am, pos)) != std::string::npos) {
+    ++add_marks;
+    pos += am.size();
+  }
+  check(greet_marks == 1 && add_marks == 1, "js_trampoline_dump_marks");
+  check(r.dump.find("__td_js_trampoline_内部") == std::string::npos,
+        "js_trampoline_dump_no_plain");
+}
+
+// 第 3 段 W6：WebView.addJavascriptInterface(桥对象, 名字) 在绑定调用
+// 处拦截：Tie JS 桥对象（其类含 @JavascriptInterface 方法）的实参被
+// td_js_interface_wrap(句柄, 类简名) 替换；普通 Java 对象直通。
+void test_js_wrap_interception() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu = b.unit("示例.桥接");
+  ClassDecl* bridge = b.klass("JsBridge");
+  std::vector<AstStmt*> greet_body;
+  greet_body.push_back(b.ret(b.ident("内容")));
+  MethodDecl* greet = b.method(
+      "问候", params_of(b.param("内容", b.tref("文本"))), b.tref("文本"),
+      b.block(std::move(greet_body)));
+  greet->annotations.push_back(b.annotation("JavascriptInterface"));
+  bridge->members.push_back(greet);
+  cu->classes.push_back(bridge);
+  ClassDecl* window = b.klass("主窗口");
+  // 安装桥接(桥: JsBridge)：先以桥对象调，再以一个普通 Java 对象调
+  // 同一方法。包装串取类简名 "JsBridge"，而非 JS 名 "bridge"。注意：
+  // Java 语句（JavaExprStmt）在原生方法内抽为 $code 合成方法（W4），
+  // 所以包装发生在 HIR 抽取处（见 hir_builder.cpp extract_code_block）：
+  // $code 方法的桥参数改型为 Object，调用点实参为包装调用；普通
+  // 结绳调用语句调不到绑定 Java 方法（sema TD-F-301）。
+  window->members.push_back(b.method(
+      "安装桥接", params_of(b.param("桥", b.tref("JsBridge"))), nullptr,
+      b.block({java_var_decl(b, "WebView", "webview"),
+               java_var_decl(b, "Object", "plain"),
+               java_expr_stmt(
+                   b, b.call(b.ident("webview"), "addJavascriptInterface",
+                             {b.ident("桥"), b.lit_str("bridge")})),
+               java_expr_stmt(
+                   b, b.call(b.ident("webview"), "addJavascriptInterface",
+                             {b.ident("plain"), b.lit_str("plain")}))})));
+  cu->classes.push_back(window);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "js_wrap_pipeline_ok", r.detail);
+  if (!r.ok || r.module == nullptr) return;
+  const IrFunction* installer = nullptr;
+  for (const IrFunction& fn : r.module->functions)
+    if (fn.qualified_name == "示例.桥接.主窗口.安装桥接") installer = &fn;
+  check(installer != nullptr, "js_wrap_installer_exists");
+  if (installer == nullptr) return;
+  // 原生方法内：恰一次包装调用；其串实参是类简名 "JsBridge"。
+  // 整个方法体块（含两条 Java 语句）抽为一个 $code 方法，所以
+  // 原生方法内只有一次 CallCode（一次调用，桥实参为包装结果）；
+  // 绑定调用在 $code 方法体内。
+  const IrInstruction* wrap = nullptr;
+  int wrap_count = 0;
+  std::vector<const IrInstruction*> code_calls;
+  int binding_in_installer = 0;
+  for (const IrBasicBlock& bb : installer->blocks)
+    for (const IrInstruction& in : bb.instructions) {
+      if (in.op == IrOp::CallBuiltin &&
+          in.symbol == "td_js_interface_wrap") {
+        ++wrap_count;
+        wrap = &in;
+      }
+      if (in.op == IrOp::CallCode) code_calls.push_back(&in);
+      if (in.op == IrOp::CallBinding) ++binding_in_installer;
+    }
+  check(wrap_count == 1, "js_wrap_once");
+  check(code_calls.size() == 1, "js_wrap_one_code_call");
+  check(binding_in_installer == 0, "js_wrap_no_binding_in_installer");
+  if (wrap == nullptr || code_calls.size() != 1) return;
+  // 包装实参：[桥句柄, "JsBridge" 串]；串经 td_string_from_utf8
+  // 取自模块串表。包装结果为 Class java.lang.Object（非 Object
+  // 种——见 hir_builder.cpp 抽取处的注释）。
+  check(wrap->operands.size() == 2 &&
+            wrap->operands[0].type.kind == IrTypeKind::Class &&
+            wrap->operands[0].type.qualified_name ==
+                "示例.桥接.JsBridge" &&
+            wrap->operands[1].type.kind == IrTypeKind::Text,
+        "js_wrap_operands");
+  check(wrap->result.has_value() &&
+            wrap->result.type.kind == IrTypeKind::Class &&
+            wrap->result.type.qualified_name == "java.lang.Object",
+        "js_wrap_result_object_class");
+  const IrInstruction* str_call = nullptr;
+  for (const IrBasicBlock& bb : installer->blocks)
+    for (const IrInstruction& in : bb.instructions)
+      if (in.op == IrOp::CallNative &&
+          in.symbol == "td_string_from_utf8" && in.result.has_value() &&
+          in.result.id == wrap->operands[1].id)
+        str_call = &in;
+  check(str_call != nullptr, "js_wrap_string_call");
+  if (str_call != nullptr) {
+    check(str_call->operands.size() == 1 &&
+              str_call->operands[0].kind == IrValue::Kind::ConstInt &&
+              str_call->operands[0].int_value >= 0 &&
+              static_cast<size_t>(str_call->operands[0].int_value) <
+                  r.module->string_table.size() &&
+              r.module->string_table[static_cast<size_t>(
+                  str_call->operands[0].int_value)] == "JsBridge",
+          "js_wrap_string_is_class_name");
+  }
+  // CallCode 的唯一实参是包装结果；其签名槽位为 Class
+  // java.lang.Object（桥参数在 HIR 抽取时已改型）。
+  const IrInstruction* code_call = code_calls[0];
+  check(code_call->operands.size() == 1 &&
+            code_call->operands[0].kind == IrValue::Kind::Temp &&
+            wrap->result.has_value() &&
+            code_call->operands[0].id == wrap->result.id,
+        "js_wrap_code_call_uses_wrap");
+  check(code_call->signature.params.size() == 1 &&
+            code_call->signature.params[0].kind == IrTypeKind::Class &&
+            code_call->signature.params[0].qualified_name ==
+                "java.lang.Object",
+        "js_wrap_code_call_sig_object_class");
+  // $code 合成方法：只有一个参数（桥，改型为 Class
+  // java.lang.Object）；webview 与 plain 是 $code 方法内的局部量，
+  // 不是参数。体内两次绑定调用的实参 1 均为 Class
+  // java.lang.Object（桥参数读 / plain 局部量读）；实参 2 为 DEX
+  // 串字面量（Class java.lang.String，W6 校验器接受为 Text）。
+  const IrFunction* code0 = nullptr;
+  for (const IrCodeHolder& holder : r.module->code_holders)
+    for (const IrFunction& fn : holder.methods)
+      if (fn.qualified_name == "示例.桥接.主窗口$Code.$code$0") code0 = &fn;
+  check(code0 != nullptr, "js_wrap_code0_exists");
+  if (code0 != nullptr) {
+    check(code0->signature.params.size() == 1 &&
+              code0->signature.params[0].kind == IrTypeKind::Class &&
+              code0->signature.params[0].qualified_name ==
+                  "java.lang.Object",
+          "js_wrap_code0_params_object_class");
+    std::vector<const IrInstruction*> binds;
+    for (const IrBasicBlock& bb : code0->blocks)
+      for (const IrInstruction& in : bb.instructions)
+        if (in.op == IrOp::CallBinding) binds.push_back(&in);
+    check(binds.size() == 2, "js_wrap_code0_two_bindings");
+    if (binds.size() == 2) {
+      for (size_t i = 0; i < binds.size(); ++i) {
+        check(binds[i]->operands.size() == 3 &&
+                  binds[i]->operands[1].type.kind == IrTypeKind::Class &&
+                  binds[i]->operands[1].type.qualified_name ==
+                      "java.lang.Object",
+              "js_wrap_code0_binding_operand_object_class");
+        check(binds[i]->operands[2].kind == IrValue::Kind::StringLit &&
+                  binds[i]->operands[2].type.kind == IrTypeKind::Class &&
+                  binds[i]->operands[2].type.qualified_name ==
+                      "java.lang.String",
+              "js_wrap_code0_binding_operand_string_class");
+        check(binds[i]->signature.params.size() == 3 &&
+                  binds[i]->signature.params[1].kind ==
+                      IrTypeKind::Class &&
+                  binds[i]->signature.params[1].qualified_name ==
+                      "java.lang.Object",
+              "js_wrap_code0_binding_sig_object_class");
+      }
+    }
+  }
+  // $code 方法的 DEX 描述符为真实的 (Ljava/lang/Object;)V。
+  check(r.dump.find("(Ljava/lang/Object;)V") != std::string::npos,
+        "js_wrap_code_descriptor_real_object");
+  size_t wrap_marks = 0;
+  size_t pos = 0;
+  while ((pos = r.dump.find("td_js_interface_wrap", pos)) !=
+         std::string::npos) {
+    ++wrap_marks;
+    pos += 20;
+  }
+  check(wrap_marks == 1, "js_wrap_dump_once");
+}
+
+// 第 3 段 W6：同一拦截在 DEX 方法（生命周期覆写）内无形态，须报
+// TD-I-102（§4.3 已记录的边界）。
+void test_js_wrap_dex_boundary() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* bridge = b.klass("JsBridge");
+  std::vector<AstStmt*> greet_body;
+  greet_body.push_back(b.ret(b.ident("内容")));
+  MethodDecl* greet = b.method(
+      "问候", params_of(b.param("内容", b.tref("文本"))), b.tref("文本"),
+      b.block(std::move(greet_body)));
+  greet->annotations.push_back(b.annotation("JavascriptInterface"));
+  bridge->members.push_back(greet);
+  cu->classes.push_back(bridge);
+  ClassDecl* window = b.klass("主窗口");
+  window->base = b.tref("活动");
+  VarDecl* bridge_field = b.var_decl("桥", b.tref("JsBridge"));
+  bridge_field->is_field = true;
+  window->members.push_back(bridge_field);
+  window->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_lifecycle(
+          b, "onCreate", {b.param("savedInstanceState", b.tref("Bundle"))},
+          b.block({java_var_decl(b, "WebView", "webview"),
+                   java_expr_stmt(
+                       b, b.call(b.ident("webview"),
+                                 "addJavascriptInterface",
+                                 {java_ref_name(b, "桥"),
+                                  b.lit_str("bridge")}))}))})));
+  cu->classes.push_back(window);
+  IrPipeline r =
+      run_ir_pipeline(b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(!r.ok && r.detail.find("无 DEX 形态") != std::string::npos,
+        "js_wrap_dex_boundary", r.detail);
+}
+
 }  // namespace
 
 // --- synthetic class / super-call verifier mutations (stage-3 W3) --------
@@ -1429,6 +1854,72 @@ void test_verify_call_super_wrong_arity() {
         "verify_rejects_call_super_wrong_arity", code);
 }
 
+// 第 3 段 W6：启动活动并等待返回的内置降低（设计 §7.2）：操作数
+// [接收者句柄, 意图对象, 事件号 3, 请求码]；省略请求码按调用点
+// 分配 1，显式码 7 原样采用；内置名记进 binding_refs（载体触发）。
+void test_start_activity_builtin_lowering() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "启动活动并等待返回", {b.ident("意图")})));
+  body.push_back(b.expr_stmt(b.call(nullptr, "启动活动并等待返回",
+                                    {b.ident("意图"), b.lit(7)})));
+  std::vector<Param> exec_params;
+  exec_params.push_back(b.param("意图", b.tref("Intent")));
+  c->members.push_back(b.method("执行", std::move(exec_params), nullptr,
+                                b.block(std::move(body))));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(
+      b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "start_activity_pipeline_ok", r.detail);
+  if (!r.ok || r.module == nullptr) return;
+  std::vector<const IrInstruction*> starts;
+  for (const IrFunction& fn : r.module->functions)
+    for (const IrBasicBlock& bb : fn.blocks)
+      for (const IrInstruction& in : bb.instructions)
+        if (in.op == IrOp::CallBuiltin &&
+            in.symbol == "td_start_activity_for_result")
+          starts.push_back(&in);
+  check(starts.size() == 2, "start_activity_two_calls");
+  if (starts.size() == 2) {
+    for (size_t i = 0; i < starts.size(); ++i) {
+      const IrInstruction* in = starts[i];
+      check(in->operands.size() == 4, "start_activity_operands");
+      if (in->operands.size() == 4) {
+        check(in->operands[0].type.kind == IrTypeKind::Class &&
+                  in->operands[0].type.qualified_name ==
+                      "示例.演示.主窗口",
+              "start_activity_receiver");
+        check(in->operands[1].type.kind == IrTypeKind::Class &&
+                  in->operands[1].type.qualified_name ==
+                      "结绳.安卓.Intent",
+              "start_activity_intent_operand");
+        check(in->operands[2].kind == IrValue::Kind::ConstInt &&
+                  in->operands[2].int_value == 3,
+              "start_activity_event_no");
+        check(in->operands[3].kind == IrValue::Kind::ConstInt &&
+                  in->operands[3].int_value == (i == 0 ? 1 : 7),
+              "start_activity_request_code");
+        check(in->signature.params.size() == 4,
+              "start_activity_signature");
+      }
+    }
+  }
+  bool has_ref = false;
+  for (const std::string& ref : r.module->binding_refs)
+    if (ref == "td_start_activity_for_result") has_ref = true;
+  check(has_ref, "start_activity_binding_ref");
+}
+
 int main() {
   test_greeting_pipeline();
   test_permission_builtin_lowering();
@@ -1440,6 +1931,12 @@ int main() {
   test_java_lifecycle_ir();
   // 第 3 段 W5：@JavascriptInterface。
   test_js_interface_ir_marker();
+  // 第 3 段 W6：JS 跳板合成。
+  test_js_trampoline_synthesis();
+  // 第 3 段 W6：addJavascriptInterface 桥对象包装拦截 + DEX 边界。
+  test_js_wrap_interception();
+  test_js_wrap_dex_boundary();
+  test_start_activity_builtin_lowering();
   test_verify_synth_new_valid();
   test_verify_synth_new_unknown_class();
   test_verify_synth_new_wrong_arity();

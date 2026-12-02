@@ -7,6 +7,8 @@ class 示例.演示.主窗口 : 结绳.安卓.活动 {
   method 创建完毕 (this: 示例.演示.主窗口) -> 空 [vtable 0]
   method onCreate (this: 示例.演示.主窗口, android.os.Bundle) -> 空 [vtable 1]
 }
+class 结绳.安卓.Intent {
+}
 class 结绳.安卓.活动 {
 }
 func 示例.演示.主窗口.onCreate(本对象: 示例.演示.主窗口, savedInstanceState: android.os.Bundle) -> void [生命周期覆写] ; @0:1:1

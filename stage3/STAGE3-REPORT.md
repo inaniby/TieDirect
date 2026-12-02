@@ -1090,3 +1090,396 @@
   在 try 区内的局限、DEX 绑定调用重载决议的近似、B 形态实参求
   值顺序（均见 W4 一节）。
 
+## W6：事件与运行时（输入泵 + 14 新事件 + 启动活动并等待返回 + Extras + 多动作接收器 + JS per-app 接线）
+
+### 交付
+
+- 全量套件 **3668/3668**（W5 基线 3173，+495）：native 825（内部
+  782 + external 43）、binding 105、cli 73、dex 1257（+6：载体触
+  发 `td_start_activity_for_result` / `#获得返回数据` 事件名）、
+  hir 33、ir 132（+63）、lexer 7、manifest 109、packaging 179、
+  parser 9、permission 5、runtime 805（+186）、sema 128（+8）、
+  e2e 1。完整输出见 `~/workspace/w6-full-run.log`。
+- 14 个新事件全部落地（§7.1 清单为准，见偏差 1）：事件号按第 1 阶
+  段规则（每类自 1 起按声明顺序；`event_number_in_chain` 沿基链
+  查找），`stdlib/活动.t` 的声明顺序即事件号；运行时
+  `TdActivityEvent` 常量 1–18（ABI，只追加）与 sema 侧 18 项对照
+  测试一一对应。订阅沿用 P2-5（窗口/组件容器/自定义组件自动插
+  入 `订阅事件()`，其余须显式写，否则 TD-F-311）。
+
+| 号 | 事件 | 参数 |
+|---|---|---|
+| 5 | 按键按下 | 按键码：整数 |
+| 6 | 按键抬起 | 按键码：整数 |
+| 7 | 触摸按下 | x：整数，y：整数 |
+| 8 | 触摸移动 | x：整数，y：整数 |
+| 9 | 触摸抬起 | x：整数，y：整数 |
+| 10 | 网页加载完毕 | 网址：文本 |
+| 11 | 网页加载失败 | 网址：文本，错误码：整数，描述：文本 |
+| 12 | 网页加载进度 | 网址：文本，进度：整数 |
+| 13 | 网页脚本弹窗 | 网址：文本，消息：文本；返回 逻辑型 |
+| 14 | 语音合成就绪 | 状态：整数（onInit status，SUCCESS=0） |
+| 15 | 语音朗读开始 | 话语编号：文本 |
+| 16 | 语音朗读完成 | 话语编号：文本 |
+| 17 | 语音朗读失败 | 话语编号：文本 |
+| 18 | 悬浮窗触摸 | 动作：整数，x：整数，y：整数 |
+
+- 输入泵（§7.1）：`td_on_input` 做实。BACK 按下退出不变
+  （D-INT-26，V6 形态不变）；其余 KEY 按动作分发 DOWN(0)→
+  #按键按下、UP(1)→#按键抬起，包 [keyCode]；MOTION（type 2）按
+  `AMotionEvent_getAction()` 低字节（高字节是指针序号）分发
+  DOWN→#触摸按下、MOVE(2)→#触摸移动、UP→#触摸抬起，包 [x, y]
+  （NDK `AMotionEvent_getX/getY(ev,0)` 浮点截断为整数像素；事
+  件包只有 int64 槽，浮点参数不支持——`td_event_fire` 既有结论）。
+  `finishEvent` 的 handled = 1 当且仅当 `td_event_fire` 返回非
+  0，否则 0（无订阅 → 0）。输入回调跑在主线程（D-INT-43 的实
+  测结论）；事件块执行不跨线程，不引入调度器。wrapper 接线仍是
+  第 2 段形态（`ANativeActivity_onCreate` 设
+  `onInputQueueCreated/Destroyed` + 调 `td_input_init`），本轮
+  无 wrapper 代码改动。
+- 11 个 W5 转发器接线到新事件 10–18（`td_runtime.c` 的 W5 转发
+  器；事件 5–9 走本轮输入泵，见上）：page_finished→10、received_error→11、
+  should_override 不发事件恒返回 0、progress_changed→12（平台
+  签名无 URL，运行时懒读 `WebView.getUrl()`，读不到为空串，事
+  件照发）、js_alert/js_confirm→13（返回 true = 接受并静默调
+  `JsResult.confirm()`——只返回 true 不 confirm 会挂住 JS 调用；
+  返回 false = WebView 弹默认对话框）、tts_init→14、
+  tts_start→15/done→16/error→17、overlay_touch→18（x/y 经浮
+  点 JNI `CallFloatMethod` 槽位 55 取，失败为 0，事件照发）。
+  手势（滑动/长按/多指）不做（P3-7 (b) 已定）。
+- `启动活动并等待返回` + Extras（§7.2）：用户 API
+  `启动活动并等待返回(意图: Intent, 请求码: 整数 = -1): 逻辑型`
+  （`活动.t` 占位方法；接收者须派生自 活动，否则不决议，
+  TD-F-301）。sema 内置 `td_start_activity_for_result`；请求码
+  按调用点确定性分配（S2-N22 的 16 位规则：省略/-1 → 每调用点
+  依次分配，自 1 起，超 65535 绕回 1；显式码须为 0–65535 的整数
+  字面量，否则新诊断 **TD-F-516**；变量/表达式不能作请求码——
+  运行时按 (kind, code) 查表，码须编译期确定）。IR 内置分支操
+  作数 [接收者句柄， 意图对象， 事件号， 请求码]，记进
+  `binding_refs_` 作载体触发（`needs_activity` 亦匹配该内置名；
+  只写 `#获得返回数据` 事件块同样触发 Activity 载体）。运行时
+  `td_start_activity_for_result` 经 JNI 缓存槽位 9
+  `Activity.startActivityForResult`（槽数 9→10），先在 16 槽请
+  求表登记（满 → 假，S2-N16 同款），JNI 异常时撤登记返假。
+  `#获得返回数据` 的真实触发路径仍是既有 `td_on_activity_result`
+  + 同一请求表（`TD_REQUEST_ACTIVITY_RESULT`）；主机套件覆盖，
+  真机触发路径待 W12 验收 V15。
+- Extras/Bundle（§7.2，S2-N19“Extras 忽略并记 debug 日志”退
+  役）：`onReceive`/`onActivityResult` 收到的 Intent 对象原样
+  放进事件包的末槽（无则 NULL；jobject 只在当前 JNI 帧内有效，
+  跨帧持有须 `NewGlobalRef`）。取/放 extra 与结果码常量
+  （`RESULT_OK` 等）一律走绑定声明（`Intent.getStringExtra` /
+  `getIntExtra` / `getBooleanExtra` / `putExtra`、
+  `code #mem<android.app.Activity.RESULT_OK>`；签名须在绑定表
+  里可查，否则 BND-134；编译器不硬编码常量值）；取不到的 extra
+  按 Java 语义返回 null/默认值，不报错。新 stdlib
+  `stdlib/Intent.t`：`包名 android.content` +
+  `@指代类("android/content/Intent") 类 Intent`（无字段/方法/
+  构造器；方法走绑定声明），使 @code 里
+  `#意图.getStringExtra("键")` 经 `lower_java_call` 的限定名查
+  找可决议；纯结绳调用仍走既有绑定调用通道（见偏差 2）。
+  permission-demo 的 获得广播 块已改 2 参数（动作 + 意图）。
+- 多动作接收器 + 用户注销（§7.3）：同一接收器实例挂最多 16
+  个动作的表（动作串 → (handle, event_no)）；同一动作重复注册
+  返回假，不同动作成功（第 2 段“同/不同动作重复注册都失败”
+  已废止）。`td_on_broadcast` 按动作查表分发，未知动作记警告
+  后丢弃。系统在注册时复制 IntentFilter，故每次增/删都重建
+  Filter（`<init>` 首动作 + `addAction` 其余）并用同一实例重
+  新注册；表项只在系统调用成功后提交。动态注册仍优先 3-arg +
+  `RECEIVER_EXPORTED`（flag 2），API 34 以下回退 2-arg（C-7，
+  D-INT-46）。新用户 API `注销广播接收器(动作: 文本): 逻辑型`
+  → sema 内置 `td_unregister_receiver_action`：未知动作返回假
+  并记 logcat 警告，不报错、不崩溃；还有剩余动作时重建 Filter
+  重注册后删表项；无剩余时 `unregisterReceiver` + 删两个全局引
+  用；JNI 失败时表项保留（可重试）。销毁钩子仍自动注销全部
+  （C-8，D-INT-47）；用户注销与自动注销是两回事，不得互相替
+  代。多动作不增加实例数（Filter 与接收器实例同走 `.bss` 全局
+  引用防 GC）。
+- JS 接口 per-app 接线（§4.3，W5 遗留关闭）：三件。
+  (1) IR 为每个 `is_js_interface` 方法合成一条跳板
+  `IrFunction.is_js_trampoline`（`<类>.__td_js_trampoline_<方法>`，
+  单基本块：String 入参经 CallNative `td_js_arg_string` 转
+  Text、调结绳方法（句柄作接收者）、String 返回经 CallNative
+  `td_js_result_string` 转回；其余类型直通；void 直接返回；
+  JNI 签名按结绳方法签名算，`(J<参数>)<返回>`）。跳板对 DEX 不
+  可见（DEX 后端只遍历 `is_lifecycle_override` /
+  `is_js_interface` / 合成 / `$code` 持有方法）。
+  (2) 原生后端发 `.data.rel.ro.tdjsmethods` 表（`__td_js_methods`
+  / `__td_js_method_count`，每项 32 字节 {类点分名， 方法名，
+  JNI 签名， 函数指针}；字符串进 `.rodata.str` 去重；指针经
+  ABS64 重定位；跳板符号用 JNI 导出名
+  `Java_<包>_<类>_nativeJs_<方法>`（`_`→`_1` 单遍转义，中文原
+  样——PKG-448 的 `JniExportName` 同规则），不用 `mangle_name`；
+  无包名时跳板仍为普通混淆函数、不发表（运行时弱符号兜底）。
+  (3) 运行时 `td_register_js_methods()` 在 `td_input_init` 里
+  （`td_register_carrier_natives()` 之后）按表逐方法
+  `RegisterNatives`，配 `td_js_arg_string` /
+  `td_js_result_string` / `td_js_interface_wrap`（桥对象 →
+  DEX 影子实例，NewGlobalRef + 持有表；JS 线程约束见下）。
+  JS 调用 → native 方法 → 结绳方法体、返回值沿 JNI 回 JS 的通
+  路至此接通；JS 线程约束（WebView 的 JS 线程非主线程，方法体
+  内不得直接碰 UI）已写进运行时头注释、演示工程注释与本节。
+  拦截点见偏差 3。
+- 第 1 阶段设计 JNI_OnLoad 前提复核（S3-N28，清单见下；只出清
+  单，不改第 1 阶段设计文档本身——设计文档的订正是 W13 的事）。
+
+### 新诊断码定稿（全仓核对空闲，C-18）
+
+- **TD-F-516**：`启动活动并等待返回` 的请求码须为 0–65535 的整
+  数字面量（-1 表示由编译器分配）。核对：TD-F-501–515 已占，
+  516 全仓零命中；TD-D-118/119/120 是 W7 multidex 预留，未动。
+  触发三例：65536、-2、变量（各一测例）。
+- 其余皆复用既有码：TD-F-301（非活动接收者调内置方法；普通结
+  绳调用调不到绑定 Java 方法——见偏差 3）、TD-F-302（事件块参
+  数/返回类型与定义事件不兼容；本轮起对 @虚拟事件块也生效，见
+  偏差 4）、TD-F-308（缺返回值；本轮起对带返回类型的事件块也
+  生效，见偏差 4）、TD-F-311（未订阅事件）、TD-I-102（内置调
+  用无 DEX 形态；`addJavascriptInterface` 在 DEX 方法内报此码，
+  见偏差 3）、TD-I-103（调用实参类型与签名不一致；本轮校验器
+  放宽一项，见偏差 5）、BND-134（绑定签名不在绑定表）。
+
+### JNI_OnLoad 前提复核清单（S3-N28）
+
+第 1 阶段“运行时在 `JNI_OnLoad` 里保存 `JavaVM*`”的前提已被
+D-INT-41 真机证伪：NativeActivity 经 `android_dlopen_ext` 加载
+`.so`，VM 从不调 `JNI_OnLoad`；活路是 `td_input_init` 从
+`ANativeActivity->vm` 取 `JavaVM*`，`JNI_OnLoad` 只剩备份路径
+（函数体本身保留）。仍写旧前提处逐条如下（只列清单，不改设计
+文档本身；代码逻辑已无按旧前提写的分支）。
+
+设计文档（W13 订正，清单到此为止）：
+
+- `stage1/STAGE1-DESIGN.md:1418`：“运行时在 `JNI_OnLoad` 里保
+  存 `JavaVM*`”——改为“运行时在 `td_input_init` 里从
+  `ANativeActivity->vm` 取 `JavaVM*`（D-INT-41；`JNI_OnLoad`
+  是备份路径）”。
+- `stage1/STAGE1-DESIGN.md:1470`：表行“`JNI_OnLoad` | JNI 入口：
+  保存 `JavaVM*`、调 `__td_init_all`”——改为只写“返回 JNI 版本
+  `JNI_VERSION_1_6`（备份路径）；`JavaVM*` 由 `td_input_init`
+  保存，`__td_init_all` 只由 `ANativeActivity_onCreate` 调”。
+- `stage1/STAGE1-DESIGN.md:1471`：`__td_init_all`“由 `JNI_OnLoad`
+  与 `ANativeActivity_onCreate` 两路调用”——改为只由
+  `ANativeActivity_onCreate` 调（`JNI_OnLoad` 路已死）。
+- `stage1/STAGE1-DESIGN.md:2371`：C-N43 根集本身仍准，但“初始
+  化顺序”一节经 `JNI_OnLoad` 的说法已死，改为经
+  `td_input_init`。
+- `stage1/STAGE1-DESIGN.md:2457`：第 39 项选项 (b)“`JNI_OnLoad`
+  里按表注册”是历史提案文字；第 2 段已定 `td_input_init` 内
+  `RegisterNatives`（D-INT-45），改为提案已否决、注明现行做法。
+- `stage1/drafts/C-ir-backend.md:620, 676, 677, 766（部分）, 816`：
+  与设计稿同款旧 wording（草案源），按上改；`:696`（动态符号
+  三类）仍准——`JNI_OnLoad` 仍作为备份路径导出。
+- `stage1/drafts/A-modules.md:673`（N21 根集）、
+  `stage1/drafts/D-binding-cli-test.md:831`（gc-sections 根集）、
+  `docs/TIEC-DIRECT-COMPILER-DESIGN.md:401`（管线链接根）：
+  `JNI_OnLoad` 只作链接根列出，仍准，无需改。
+
+代码注释（清单到此为止，本轮未改——与设计文档同批 W13 处理，
+以免注释与文档再次脱节）：
+
+- `src/runtime/td_jni_cache.h:4`：“fills them at JNI_OnLoad”——
+  改为“fills them at JNI_OnLoad (backup path) or from
+  td_input_init (D-INT-41, the live path)”。
+- `src/backend-aarch64/aarch64_backend.cpp:745`：“filled eagerly
+  by td_jni_init_cache at JNI_OnLoad”——改为“filled eagerly by
+  td_jni_init_cache (called from td_input_init, D-INT-41;
+  JNI_OnLoad is only the backup path)”。
+
+已准、无需改：`stage2/STAGE2-DESIGN.md`（:159, :160, :164,
+:233, :329, :363, :461, :891, :913, :999, :1000 均带“W13 订正
+（D-INT-41）”）、`stage3/STAGE3-DESIGN.md`（C-1，S3-N28）、
+`stage3/DECISIONS.md:43`、`stage2/STAGE2-REPORT.md`（D-INT-41
+一节）、`src/runtime/td_runtime.c:168, 463, 1174, 1381-1388,
+2561` 与 `td_runtime.h:210, 355, 399`（双路径 / D-INT-41）、
+`td_runtime.c:930-937` 的 `JNI_OnLoad` 函数本身（仅备份路径，
+stage2 §2.3）、`tests/runtime/test_runtime.c`（宿主侧以
+JNI_OnLoad 作测试 setup 路径，注释准确）、
+`tests/backend-aarch64/CONTRACT.md:156, 211` 与
+`DEVIATIONS.md:168`（“no JNI_OnLoad synthesis”是后端范围陈述，
+准确）、`stage2/w3-w4-NOTES.md:37`（描述函数本身，准确；可补
+“仅备份路径”，非必需）。
+### 设计偏差（逐条）
+
+1. **§9 W6 行“新事件 13 个”是设计文本笔误**：§7.1 列出 14 个
+   （本节表），以 §7.1 为准，全部 14 个已落地。另：§7.1 的事件
+   号按第 1 阶段规则分配，须全仓核对空闲——事件号是每类内顺序
+   号，无全局空闲问题；新增的唯一诊断码 TD-F-516 已全仓核对
+   （见上）。
+2. **获得广播 / 获得返回数据签名扩展（设计未言明 Intent 如何到
+   用户代码）**：设计 §7.2 只写事件名与“Extras 可取”，没写
+   Intent 对象以什么形态进事件块。实现定为事件签名末位加意图
+   参数：`获得广播(动作: 文本, 意图: android.content.Intent)`、
+   `获得返回数据(请求码: 整数, 结果码: 整数, 数据: 文本, 意图:
+   android.content.Intent)`；新 stdlib `Intent.t` 供 @code 里的
+   绑定调用决议。纯结绳调用（如 `意图.getStringExtra(...)` 写
+   成结绳调用语句）仍失败——绑定 Java 方法只能走 @code / Java
+   子集调用（见偏差 3 的 TD-F-301 成因），演示工程与本节已写明。
+3. **JS 桥包装的拦截点不在设计写的位置（设计 §4.3 的方向性修
+   正）**：设计说“desugar lower_java_call 或 IR CallBinding
+   lowering 处拦截”。实测：用户写的绑定调用是 Java 语句
+   （JavaExprStmt），在原生方法内先被抽为 `$code` 合成方法
+   （W4），根本到不了原生 FuncState 下的 `lower_call_expr`；
+   而普通结绳调用语句调不到绑定 Java 方法（sema 在符号表里查
+   不到绑定类的方法，报 TD-F-301）——所以设计假定的“结绳调用
+   点”不存在。实现改为两处互补拦截：(a) HIR
+   `extract_code_block`——抽取时把桥参数改型为 Class
+   `java.lang.Object`（`$code` 方法的 DEX 描述符随之成为真实
+   的 `Ljava/lang/Object;`，体内 CallBinding 取到真 Object），
+   调用点实参换成 `td_js_interface_wrap(桥, <类简名>)`（CallBuiltin，
+   在原生方法内降——无 DEX 形态的问题不存在）；(b)
+   `lower_call_expr` 保留拦截作安全网与 DEX 守卫：内联（未抽
+   取）路径照常包装，DEX 方法内遇桥实参报 TD-I-102。另两个
+   落点：(i) 体内标识符的类型取自 AST（`expr_type`），不是改型
+   后的 `$code` 参数类型——为此给 LowerCtx 加了
+   `code_param_types`（参数名 → 改型后类型），体内标识符改取参
+   数类型（其余参数与 AST 类型一致，无行为变化）；(ii) 改型必
+   须用 Class `java.lang.Object` 而非 `object_type()`——绑定签
+   名（按 Java 描述符建）把该槽位声明为 Class，校验器认为
+   Object 种与 Class 是两种类型（见偏差 5 的同源问题）。局限：
+   字段作桥对象时无调用点值可包装（体内经接收者读），保持旧形
+   态——W4 已有的“`$code` 方法内 Tie 对象”缺口， workaround 是
+   先赋给局部量；嵌在 if/for/try 体内的
+   `addJavascriptInterface` 调用不拦截（只扫顶层 Java 表达式
+   语句），同理。
+4. **@虚拟事件块的定义决议与缺返回检查（设计未言明，W6 实施中
+   发现的两处既有缺口）**：(a) `attribute_event_block_ctx` 找定
+   义事件时只认 `kind == SymbolKind::Event`（DefineEventDecl），
+   @虚拟事件的方法符号从不命中——于是全部 @虚拟事件块的参数/
+   返回兼容检查（TD-F-302）被跳过，且 `ctx.return_type` 为空，
+   事件块里写 `返回 <值>` 反而报 TD-F-308“无返回类型的方法内
+   出现带值返回”。后果：#网页脚本弹窗 的处理块根本写不出返回
+   值，事件 13 不可用。本轮改过滤条件为“Event 符号或
+   `is_virtual_event` 方法符号”，TD-F-302 自此对 @虚拟事件块
+   也生效（IR 夹具 `eb_perm` 漏写 3 参数随之现形，已补）。
+   (b) 同一函数此前也不做缺返回检查（检查只在
+   `attribute_callable_body`）。本轮补：带返回类型的事件块缺
+   返回报 TD-F-308（与方法同码）——运行时读处理块返回值作
+   JsResult 判定，缺返回会读到未定义值。(c) 另一面：@虚拟事件
+   的 stdlib 声明本身（空体 + 非 void 返回）也被 TD-F-308 拦住
+   （`attribute_callable_body` 不区分声明与实现），导致任何程序
+   都编不过——本轮在 `attribute_method` 里对带 `@虚拟事件` 注
+   解的方法提前返回（与 `= ...` 占位方法同理：声明而已，实现是
+   用户的事件块）。
+5. **校验器放宽一项（潜伏的 W4 缺口）**：DEX 方法内字符串字面
+   量是 Class `java.lang.String`（`string_value` 的 DEX 分支），
+   而绑定签名（按 Java 描述符建）把 `Ljava/lang/String;` 声明
+   为 Tie Text——校验器认为两者不兼容，任何 `$code` 绑定调用带
+   字符串实参都报 TD-I-103（W4 黄金用例里没有带串实参的绑定调
+   用，故一直潜伏；本轮 `addJavascriptInterface` 的名字实参首
+   次撞上）。本轮在 `types_compatible` 里接受“Class
+   `java.lang.String` 值进 Text 槽位”（同一运行时值：Java
+   String 对象；只单向放宽，Text 值进 Class String 槽位的形态
+   不存在——绑定签名永不声明 Class String）。
+6. **TD-F-308 之外，`td_runtime.c:1343` 的原生广播描述符是旧的
+   （本轮发现的真 bug）**：`kBroadcastNative` 表仍写旧描述符
+   `"(JLjava/lang/String;)V"`（:1212 的注释已改，表没改），
+   RegisterNatives 探查会因描述符不符跳过 DEX 声明的方法，广播
+   静默失效。已改 `"(JLjava/lang/String;Landroid/content/Intent;)V"`；
+   运行时测试同步更新（BroadcastFn 5 参 + 描述符断言）。
+7. **JS 注册缺 once 守卫**：`td_register_js_methods()` 原无
+   once 守卫（与 `td_register_carrier_natives` 的
+   `g_td_carrier_natives_registered` 不同），每次 `td_input_init`
+   都会重注册。本轮加 `g_td_js_methods_registered`，整表走完
+   一遍后置位，`td_test_reset_jni()` 里与载体守卫一起清。
+8. **`td_js_interface_wrap` 签名改 C 串 → `TdString*`**：初版取
+   `const char* simple_name`，编译器无法从结绳 文本 直接给出；
+   改为与其它运行时内置一致的 `const TdString*`（头注释已更新）。
+9. **模板 native 缺静态 `Java_*` 导出（W5 潜伏缺口，本轮真实
+   jar 端到端校验发现）**：W5 的 5 类模板 native 只做了
+   RegisterNatives 注册，未发静态导出；V-S7 自验 PKG-448 要求
+   DEX 引用的每个 native 在主 `.so` 里有 `Java_*` 导出——于是
+   任何用到模板类的应用都在打包自验失败（W5 的问候/权限演示
+   都不触发模板类，故未发现）。本轮按第 2 段载体同形态补 11 个
+   单指令尾分支转发器（`Java_<包>_<模板类>_nativeOn*` →
+   `td_on_*`，见实现决策）；静态导出与 RegisterNatives 注册并
+   存（ART 优先走注册表）。真实 jar 端到端校验随之通过（见下）。
+10. **其余小处**：`td_on_progress_changed` 的 URL 懒读（设计未
+    写平台签名无 URL 时怎么办——运行时调 `WebView.getUrl()`，
+    读不到为空串，事件照发）；`网页脚本弹窗` 返回 true 时静默
+    confirm（设计只写“不替用户弹框”，没写只返 true 不 confirm
+    会挂住 JS 调用）；悬浮窗 x/y 经浮点 JNI 取（设计未写取法）；
+    FindClass 记录数组每测重置（测试桩只留前 16 次调用，原是跨
+    测累积，W6 的 JS 走查把它顶满了）。
+
+### 实现决策（补充设计未定处）
+
+- **JS 跳板签名**：跳板签名按结绳方法签名逐项映射（Text→Ptr，
+  其余同型），`has_this=false`，参数槽位 env 0 / clazz 1 /
+  handle 2 / 实参 3+；入口处 StoreLocal 全部参数（调用会破坏实
+  参寄存器，§3.4 规则 3），env 与 handle 只 LoadLocal 一次复
+  用；Call 的签名按实际操作数类型现拼（与 `lower_call_expr`
+  的内置路径同款），校验器接受。跳板不进 DEX（见上），故不改
+  `ir_to_dalvik`。
+- **模板转发器寄存器约定**：与第 2 段载体转发器同款——JNI 实参
+  已在 x0..x5，与 helper 的 AAPCS64 形参顺序一致，单指令 `b`
+  即全体；bool 返回的 helper 返回 C int（0/1），w0 直通即 JNI
+  boolean。转发器无包名时不发（与第 2 段同规则）；golden 程序
+  无包名，故 golden 无变化。
+- **接收器 Filter 重建**：`td_build_intent_filter` /
+  `td_system_register_receiver` /
+  `td_system_unregister_receiver` 三个静态 helper 供注册/注销/
+  销毁三路共用；Filter 与接收器实例同为 `.bss` 全局引用
+  （`g_td_receiver_filter_obj` / `g_td_receiver_obj`），重注册
+  时传 Filter 全局引用（合法 jobject）；`registerReceiver`
+  调用的日志 `"broadcast receiver registered %s via %s"` 恢复
+  （W5 形态）。
+- **请求码计数器**：`next_activity_request_code_`（sema，初值
+  1）与 `next_permission_request_code_` 同款；每 Sema 实例独立，
+  套件内确定性为 1、2……；显式码不占计数器。
+- **事件包形态**：沿用第 2 段 `(handle, args_ptr)` 调用约定；
+  获得广播 / 获得返回数据的 Intent 槽位是包的末槽（第 4/第 5
+  个 int64 槽之后无其它槽——包共 7 槽，零初始化后按事件专属形
+  态填充）。
+
+### 真实 android.jar 端到端平台校验（W5 遗留，本轮关闭）
+
+- 驱动：`/tmp/w6-jar-check` 临时工程（不入库；触发 5 类模板
+  的事件块 10–18 全写），
+  `tiecc build-apk --android-jar
+  ~/workspace/aster-tiecode-plugin/tools/android.jar`，
+  构建成功、自验通过，APK 88,274 字节，SHA-256
+  `a0fc187b45b4edf4a11b07d9182918b74a2eefd13166f4b6e60638267f1359b7`；
+  DEX 6 类（Activity + 5 模板），`.so` 含 14 个 `Java_*` 导出
+  （3 载体 + 11 模板），**0 个 BND-134**（W5 经 javap 核对的
+  11 个方法全在 jar 内，驱动层亦然）。
+- 校验中先撞上偏差 9（PKG-448），修后再过；另 permission-demo
+  以新 stdlib 重建通过（81,666 字节，SHA-256
+  `9daed1b8ae272a72e368479fe2fcb2846dd18b462195147d7ffa1773752ef459`）。
+- 仍待 W12 真机：模板回调的真机触发（V15 形态）与本节全部事
+  件的真机验收。
+
+### 套件（新增断言数）
+
+- runtime 805/805（+186；输入泵 5 测例、11 转发器逐事件断言、
+  多动作接收器 3 测例、start-activity 4 测例、JS 转换/包装/表
+  走查、缓存槽 9→10 与注册数 14→16 的计数更新、FindClass 记
+  录每测重置）。
+- ir 132/132（+63；JS 跳板合成 25、包装拦截 22、DEX 边界 1、
+  启动活动内置降低 15）。
+- sema 128/128（+8；18 事件号对照、启动活动决议与 TD-F-516
+  三例、非活动接收者、#网页脚本弹窗 事件块带/缺返回两例）。
+- dex 1257/1257（+6；`td_start_activity_for_result` 触发 Activity
+  载体、`#获得返回数据` 事件名触发 Activity 载体）。
+- native 825/825（内部 782 + external 43；JS 跳板发射 +74、14
+  转发器逐项对照 +132；golden 仅槽位 9 的两节 `.bss` 增量，
+  symbols 90→94、sections 61→63，relocs 仅索引重编号——golden
+  程序无包名，故 14 转发器不进 golden）。
+- 其余套件数不变：binding 105、cli 73、hir 33、lexer 7、
+  manifest 109、packaging 179、parser 9、permission 5、e2e 1。
+
+### 已知遗留（W7 接管 / 本轮发现的缺口，不修）
+
+- **真机验收**：14 事件、输入泵分发、启动活动返回触发、Extras
+  取值、多动作接收器、JS 桥真机调用——主机/套件通过，真机待
+  W12（V15 形态）；`#获得返回数据` 的真机触发路径已在主机套
+  件覆盖，设备侧仍待验。
+- **字段桥对象与嵌套调用不包装**（见偏差 3）：字段作桥、if/for/
+  try 体内的 `addJavascriptInterface` 调用保持旧形态（W4 的
+  `$code` 方法内 Tie 对象缺口的同款）；workaround 是先赋给局
+  部量、顶层调用。
+- **A 形态 @code 调 `addJavascriptInterface` 报 TD-I-102**：
+  CallNative/CallBuiltin 无 DEX 形态，设计 §4.3 已记录的边界，
+  本轮以测试固化（`test_js_wrap_dex_boundary`）。
+- **W5 遗留已关闭**：JS per-app 接线（本轮）、真实 jar 端到端
+  平台校验（本轮，见上）。仍遗留：E-6 恰 65,536 成功发射未验
+  证（W7）、W4 遗留未动（见 W5 一节末）。

@@ -322,6 +322,9 @@ class Sema {
   // 权限请求码分配器（W5，S2-N22）：按调用点确定性分配，检查顺序即源码
   // 顺序，一次 Sema::run() 内单调递增；超 65535 后绕回 1。
   int next_permission_request_code_ = 1;
+  // 活动返回请求码分配器（第 3 段 W6，§7.2）：同款规则，专供
+  // 启动活动并等待返回 的 -1（自动分配）分支；显式码不走此计数器。
+  int next_activity_request_code_ = 1;
   // 生命周期覆写登记（第 3 段 W3，TD-F-511 重复覆写检查）：每类已见的
   // 生命周期方法名（类内各 @code 块累计，检查顺序即源码顺序）。
   std::map<const Symbol*, std::set<std::string>> lifecycle_seen_;

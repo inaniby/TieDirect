@@ -71,6 +71,17 @@ bool types_compatible(const IrValue& value, const IrType& target) {
   if (value.kind == IrValue::Kind::ConstNull &&
       (is_reference(target) || target.nullable))
     return true;
+  // Stage-3 W6 (latent W4 gap): in DEX methods a string literal is a
+  // java.lang.String Class value, while binding signatures (built from
+  // the Java descriptor) declare the parameter as Tie Text. Both are
+  // the same runtime value -- a Java String object -- so accept the
+  // Class form where Text is expected. Without this, any $code binding
+  // call with a string argument (including every real
+  // addJavascriptInterface call) fails TD-I-103.
+  if (value.type.kind == IrTypeKind::Class &&
+      value.type.qualified_name == "java.lang.String" &&
+      target.kind == IrTypeKind::Text)
+    return true;
   return false;
 }
 

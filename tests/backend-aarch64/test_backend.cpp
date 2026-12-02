@@ -1411,7 +1411,8 @@ void test_stage2_native_wiring() {
     }
   }
 
-  // Java_* forwarders with a package: three one-word B stubs, each
+  // Java_* forwarders with a package: fourteen one-word B stubs
+  // (3 stage-2 carriers + 11 stage-3 W6 template carriers), each
   // with a single JUMP26 reloc to its td_on_* helper, all exported.
   {
     IrModule mod3 = make_greeting_module();
@@ -1423,16 +1424,43 @@ void test_stage2_native_wiring() {
     ElfFile e3;
     CHECK(e3.parse(o3.bytes));
     std::vector<ElfSymbolInfo> s3 = read_symbols(e3);
-    const char* kJava[3] = {
+    const char* kJava[14] = {
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnPermissionResult",
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnActivityResult",
         "Java_com_example_permissiondemo_TieDirectReceiver_"
-        "nativeOnBroadcast"};
-    const char* kHelpers[3] = {"td_on_permission_result",
-                               "td_on_activity_result", "td_on_broadcast"};
-    for (int i = 0; i < 3; ++i) {
+        "nativeOnBroadcast",
+        "Java_com_example_permissiondemo_TieDirectWebViewClient_"
+        "nativeOnPageFinished",
+        "Java_com_example_permissiondemo_TieDirectWebViewClient_"
+        "nativeOnReceivedError",
+        "Java_com_example_permissiondemo_TieDirectWebViewClient_"
+        "nativeShouldOverrideUrlLoading",
+        "Java_com_example_permissiondemo_TieDirectWebChromeClient_"
+        "nativeOnProgressChanged",
+        "Java_com_example_permissiondemo_TieDirectWebChromeClient_"
+        "nativeOnJsAlert",
+        "Java_com_example_permissiondemo_TieDirectWebChromeClient_"
+        "nativeOnJsConfirm",
+        "Java_com_example_permissiondemo_TieDirectTtsInitListener_"
+        "nativeOnTtsInit",
+        "Java_com_example_permissiondemo_TieDirectTtsProgressListener_"
+        "nativeOnTtsStart",
+        "Java_com_example_permissiondemo_TieDirectTtsProgressListener_"
+        "nativeOnTtsDone",
+        "Java_com_example_permissiondemo_TieDirectTtsProgressListener_"
+        "nativeOnTtsError",
+        "Java_com_example_permissiondemo_TieDirectOverlayListener_"
+        "nativeOnOverlayTouch"};
+    const char* kHelpers[14] = {
+        "td_on_permission_result", "td_on_activity_result",
+        "td_on_broadcast", "td_on_page_finished",
+        "td_on_received_error", "td_on_should_override_url_loading",
+        "td_on_progress_changed", "td_on_js_alert", "td_on_js_confirm",
+        "td_on_tts_init", "td_on_tts_start", "td_on_tts_done",
+        "td_on_tts_error", "td_on_overlay_touch"};
+    for (int i = 0; i < 14; ++i) {
       CHECK(vec_contains(o3.exported_symbols, kJava[i]));
       const ElfSectionInfo* sec = e3.find(std::string(".text.") + kJava[i]);
       CHECK(sec != nullptr);
@@ -1578,6 +1606,248 @@ void test_permission_builtin_emit() {
   }
 }
 
+void test_js_trampoline_emit() {
+  // W6: a JS trampoline is emitted under its explicit JNI export symbol
+  // (never the mangled name) when the app package is known, and the
+  // backend records it in the weak __td_js_methods table the runtime
+  // walks at td_input_init. The expected export is exactly what the
+  // PKG-448 verifier computes from the DEX native declaration
+  // (JniExportName("com/example/demo/JsBridge", "nativeJs_问候")):
+  // "Java_com_example_demo_JsBridge_nativeJs_1问候" -- the '_' inside
+  // "nativeJs_问候" becomes "_1", the Chinese bytes stay verbatim.
+  const std::string kBridge = "示例.桥接.JsBridge";
+  const std::string kGreet = kBridge + ".问候";
+  const std::string kTramp = kBridge + ".__td_js_trampoline_问候";
+  const std::string kJniSym =
+      "Java_com_example_demo_JsBridge_nativeJs_1问候";
+  const SourceRange loc = range(0, 12);
+  const IrType bridge_ty = class_ty(kBridge);
+
+  auto make_module = [&]() {
+    IrModule mod = make_greeting_module();
+    // Tie method: 问候(内容: 文本): 文本 -- returns its argument.
+    IrFunction greet;
+    greet.qualified_name = kGreet;
+    greet.class_name = kBridge;
+    greet.signature = sig(ty(IrTypeKind::Text), {ty(IrTypeKind::Text)},
+                          true, bridge_ty);
+    greet.signature.name = "问候";
+    greet.signature.qualified_name = kGreet;
+    greet.params = {IrParam{"本对象", bridge_ty, 0},
+                    IrParam{"内容", ty(IrTypeKind::Text), 1}};
+    greet.range = loc;
+    std::vector<IrInstruction> ginsts = entry_stores(greet);
+    IrInstruction gld =
+        with_result(instr(IrOp::LoadLocal, loc), 0, ty(IrTypeKind::Text));
+    gld.slot = 1;
+    ginsts.push_back(gld);
+    IrInstruction gret = instr(IrOp::Return, loc);
+    gret.operands = {temp(0, ty(IrTypeKind::Text))};
+    ginsts.push_back(gret);
+    greet.blocks = {block(0, ginsts)};
+    mod.functions.push_back(greet);
+    // Trampoline, mirroring ir_builder::synthesize_js_trampolines.
+    IrFunction tramp;
+    tramp.qualified_name = kTramp;
+    tramp.class_name = kBridge;
+    tramp.signature = sig(ty(IrTypeKind::Ptr),
+                          {ty(IrTypeKind::Ptr), ty(IrTypeKind::Ptr),
+                           ty(IrTypeKind::I64), ty(IrTypeKind::Ptr)});
+    tramp.signature.name = kTramp;
+    tramp.signature.qualified_name = kTramp;
+    tramp.params = {IrParam{"env", ty(IrTypeKind::Ptr), 0},
+                    IrParam{"clazz", ty(IrTypeKind::Ptr), 1},
+                    IrParam{"handle", ty(IrTypeKind::I64), 2},
+                    IrParam{"内容", ty(IrTypeKind::Ptr), 3}};
+    tramp.range = loc;
+    tramp.is_js_trampoline = true;
+    tramp.js_method_name = "问候";
+    tramp.js_jni_signature = "(JLjava/lang/String;)Ljava/lang/String;";
+    std::vector<IrInstruction> tinsts = entry_stores(tramp);
+    IrInstruction env_ld =
+        with_result(instr(IrOp::LoadLocal, loc), 0, ty(IrTypeKind::Ptr));
+    env_ld.slot = 0;
+    tinsts.push_back(env_ld);
+    IrInstruction h_ld =
+        with_result(instr(IrOp::LoadLocal, loc), 1, ty(IrTypeKind::I64));
+    h_ld.slot = 2;
+    tinsts.push_back(h_ld);
+    IrInstruction j_ld =
+        with_result(instr(IrOp::LoadLocal, loc), 2, ty(IrTypeKind::Ptr));
+    j_ld.slot = 3;
+    tinsts.push_back(j_ld);
+    IrInstruction arg_conv = with_result(instr(IrOp::CallNative, loc), 3,
+                                         ty(IrTypeKind::Text));
+    arg_conv.symbol = "td_js_arg_string";
+    arg_conv.signature = sig(ty(IrTypeKind::Text),
+                             {ty(IrTypeKind::Ptr), ty(IrTypeKind::Ptr)});
+    arg_conv.has_signature = true;
+    arg_conv.operands = {temp(0, ty(IrTypeKind::Ptr)),
+                         temp(2, ty(IrTypeKind::Ptr))};
+    tinsts.push_back(arg_conv);
+    IrInstruction call = with_result(instr(IrOp::Call, loc), 4,
+                                     ty(IrTypeKind::Text));
+    call.symbol = kGreet;
+    call.signature = sig(ty(IrTypeKind::Text),
+                         {ty(IrTypeKind::I64), ty(IrTypeKind::Text)});
+    call.has_signature = true;
+    call.operands = {temp(1, ty(IrTypeKind::I64)),
+                     temp(3, ty(IrTypeKind::Text))};
+    tinsts.push_back(call);
+    IrInstruction res_conv = with_result(instr(IrOp::CallNative, loc), 5,
+                                         ty(IrTypeKind::Ptr));
+    res_conv.symbol = "td_js_result_string";
+    res_conv.signature = sig(ty(IrTypeKind::Ptr),
+                             {ty(IrTypeKind::Ptr), ty(IrTypeKind::Text)});
+    res_conv.has_signature = true;
+    res_conv.operands = {temp(0, ty(IrTypeKind::Ptr)),
+                         temp(4, ty(IrTypeKind::Text))};
+    tinsts.push_back(res_conv);
+    IrInstruction tret = instr(IrOp::Return, loc);
+    tret.operands = {temp(5, ty(IrTypeKind::Ptr))};
+    tinsts.push_back(tret);
+    tramp.blocks = {block(0, tinsts)};
+    mod.functions.push_back(tramp);
+    return mod;
+  };
+
+  auto find_sym = [](const std::vector<ElfSymbolInfo>& syms,
+                     const std::string& name) -> const ElfSymbolInfo* {
+    for (const ElfSymbolInfo& s : syms)
+      if (s.name == name) return &s;
+    return nullptr;
+  };
+  auto str_offset = [](const std::vector<uint8_t>& hay,
+                       const std::string& needle) -> int64_t {
+    if (needle.empty() || hay.size() < needle.size()) return -1;
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i)
+      if (std::memcmp(hay.data() + i, needle.data(), needle.size()) == 0)
+        return static_cast<int64_t>(i);
+    return -1;
+  };
+
+  // With a package: JNI symbol + table.
+  {
+    IrModule mod = make_module();
+    Diagnostics diags;
+    AArch64Backend backend(mod, nullptr, diags);
+    backend.set_app_package("com.example.demo");
+    ObjectFile obj = backend.emit_object();
+    CHECK(!diags.has_errors());
+    CHECK(!obj.bytes.empty());
+    ElfFile elf;
+    CHECK(elf.parse(obj.bytes));
+    std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+    // The trampoline is a global FUNC under the JNI name, and nowhere
+    // under its mangled name.
+    const ElfSymbolInfo* jni = find_sym(syms, kJniSym);
+    CHECK(jni != nullptr);
+    if (jni != nullptr) {
+      CHECK(jni->bind == 1);  // STB_GLOBAL
+      CHECK(jni->type == 2);  // STT_FUNC
+    }
+    CHECK(find_sym(syms, mangle_name(kTramp)) == nullptr);
+    CHECK(elf.find(".text." + kJniSym) != nullptr);
+    CHECK(elf.find(".text." + mangle_name(kTramp)) == nullptr);
+    // Exported for --gc-sections keep-roots; no phantom mangled name.
+    CHECK(vec_contains(obj.exported_symbols, kJniSym));
+    CHECK(!vec_contains(obj.exported_symbols, mangle_name(kTramp)));
+    // The table: count + one 32-byte entry.
+    const ElfSectionInfo* tab = elf.find(".data.rel.ro.tdjsmethods");
+    CHECK(tab != nullptr);
+    if (tab != nullptr) {
+      CHECK(tab->size == 8 + 32);
+      std::vector<uint8_t> data = elf.section_bytes(*tab);
+      CHECK(data.size() == 40);
+      if (data.size() == 40) CHECK(read_u64(data, 0) == 1);
+    }
+    const ElfSymbolInfo* methods_sym = find_sym(syms, "__td_js_methods");
+    const ElfSymbolInfo* count_sym =
+        find_sym(syms, "__td_js_method_count");
+    CHECK(methods_sym != nullptr);
+    CHECK(count_sym != nullptr);
+    if (methods_sym != nullptr) {
+      CHECK(methods_sym->bind == 1);
+      CHECK(methods_sym->type == 1);  // STT_OBJECT
+      CHECK(methods_sym->size == 32);
+    }
+    if (count_sym != nullptr) {
+      CHECK(count_sym->bind == 1);
+      CHECK(count_sym->type == 1);  // STT_OBJECT
+      CHECK(count_sym->size == 8);
+    }
+    // Table relocs: three string pointers into .rodata.str plus the
+    // fn_ptr against the JNI export symbol.
+    const ElfSectionInfo* rodata = elf.find(".rodata.str");
+    CHECK(rodata != nullptr);
+    std::vector<ElfReloc> relocs =
+        read_relocs(elf, ".rela.data.rel.ro.tdjsmethods");
+    CHECK(relocs.size() == 4);
+    if (relocs.size() == 4 && rodata != nullptr) {
+      std::vector<uint8_t> ro = elf.section_bytes(*rodata);
+      // Index of .rodata.str in the section table (relocs against a
+      // section point at its nameless STT_SECTION symbol, by shndx).
+      size_t rodata_index = 0;
+      for (size_t i = 0; i < elf.sections.size(); ++i)
+        if (elf.sections[i].name == ".rodata.str") rodata_index = i;
+      const char* kStrs[3] = {"com.example.demo.JsBridge",
+                              "nativeJs_问候",
+                              "(JLjava/lang/String;)Ljava/lang/String;"};
+      for (int i = 0; i < 3; ++i) {
+        CHECK(relocs[i].offset == static_cast<uint64_t>(8 + 8 * i));
+        CHECK(relocs[i].type == 257);  // R_AARCH64_ABS64
+        CHECK(relocs[i].sym < syms.size());
+        if (relocs[i].sym < syms.size()) {
+          CHECK(syms[relocs[i].sym].type == 3);  // STT_SECTION
+          CHECK(syms[relocs[i].sym].shndx == rodata_index);
+        }
+        CHECK(relocs[i].addend == str_offset(ro, kStrs[i]));
+      }
+      CHECK(relocs[3].offset == 32);
+      CHECK(relocs[3].type == 257);  // R_AARCH64_ABS64
+      CHECK(relocs[3].sym < syms.size());
+      if (relocs[3].sym < syms.size())
+        CHECK(syms[relocs[3].sym].name == kJniSym);
+      CHECK(relocs[3].addend == 0);
+    }
+    // The trampoline body calls both string converters (CALL26).
+    std::vector<ElfReloc> trelocs =
+        read_relocs(elf, ".rela.text." + kJniSym);
+    bool saw_arg = false, saw_res = false;
+    for (const ElfReloc& r : trelocs) {
+      if (r.type == 283 /* R_AARCH64_CALL26 */ && r.sym < syms.size()) {
+        if (syms[r.sym].name == "td_js_arg_string") saw_arg = true;
+        if (syms[r.sym].name == "td_js_result_string") saw_res = true;
+      }
+    }
+    CHECK(saw_arg);
+    CHECK(saw_res);
+  }
+
+  // Without a package: mangled name, no table, no Java_ symbol.
+  {
+    IrModule mod = make_module();
+    Diagnostics diags;
+    AArch64Backend backend(mod, nullptr, diags);
+    ObjectFile obj = backend.emit_object();
+    CHECK(!diags.has_errors());
+    CHECK(!obj.bytes.empty());
+    ElfFile elf;
+    CHECK(elf.parse(obj.bytes));
+    std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+    const ElfSymbolInfo* mangled = find_sym(syms, mangle_name(kTramp));
+    CHECK(mangled != nullptr);
+    if (mangled != nullptr) CHECK(mangled->type == 2);  // STT_FUNC
+    CHECK(find_sym(syms, kJniSym) == nullptr);
+    CHECK(elf.find(".data.rel.ro.tdjsmethods") == nullptr);
+    CHECK(find_sym(syms, "__td_js_methods") == nullptr);
+    CHECK(find_sym(syms, "__td_js_method_count") == nullptr);
+    for (const std::string& s : obj.exported_symbols) {
+      CHECK(s.rfind("Java_", 0) != 0);
+    }
+  }
+}
+
 
 }  // namespace
 
@@ -1596,6 +1866,7 @@ int main(int argc, char** argv) {
   test_jni();
   test_stage2_native_wiring();
   test_permission_builtin_emit();
+  test_js_trampoline_emit();
   std::cout << "backend-aarch64: " << g_pass << " passed, " << g_fail
             << " failed\n";
   return g_fail == 0 ? 0 : 1;

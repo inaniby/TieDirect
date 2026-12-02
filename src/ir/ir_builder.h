@@ -96,6 +96,9 @@ class IrBuilder {
   // `out` (when non-null) receives the lowered function instead of
   // module_->functions — used for synthetic-class methods (stage-3 W3).
   void lower_function(const HirFunction& fn, IrFunction* out = nullptr);
+  // JS trampoline synthesis (stage-3 W6): one native forwarder per JS
+  // interface method; called from build() before the final sort.
+  void synthesize_js_trampolines();
   IrSyntheticClass build_synthetic_class(const HirSyntheticClass& sc);
   void lower_stmt_list(const std::vector<std::unique_ptr<HirStmt>>& stmts,
                        FuncState& st);

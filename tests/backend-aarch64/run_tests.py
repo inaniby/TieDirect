@@ -49,6 +49,15 @@ ALLOWED_UNDEFINED = {
     "AInputQueue_finishEvent", "AInputEvent_getType",
     "AKeyEvent_getAction", "AKeyEvent_getKeyCode",
     "ANativeActivity_finish",
+    # Stage 3 W6: the input pump dispatches touch by action/coords
+    # (AMotionEvent_getAction/getX/getY, weak in td_runtime.c, null-
+    # checked before use like the AKeyEvent calls above); the JS
+    # method table (__td_js_methods/__td_js_method_count) is a weak
+    # extern in td_runtime.h -- a program without JS methods emits no
+    # table, so the reference stays weak-undefined and the runtime
+    # walk is skipped (count == NULL -> 0 entries).
+    "AMotionEvent_getAction", "AMotionEvent_getX", "AMotionEvent_getY",
+    "__td_js_methods", "__td_js_method_count",
 }
 
 PASS = 0
