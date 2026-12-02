@@ -1743,6 +1743,33 @@
   `jni vm captured`（新包身份标识），再看弹窗是否出现；若仍无弹窗，
   把含上述日志行的完整 log 贴回，按行号即可定位断点。
 
+## D-INT-43（真机第十次重验：观测日志定位到“no JNIEnv”——JavaVM* 少一次解引用，已修）
+
+- 编号：D-INT-43（提交前已核对，全仓无撞号）。
+- 现象（用户 2026-12-02 16:52 贴 logcat `02_12-16-52-10_770_2_h0up.log`）：新包 `4ba0d964…` 已确认在跑（身份标识行出现）；`.so` 加载 ok、TieDirectActivity 正常 launch/start/resume、前台停留约 22 秒；全 log 无 FATAL。首次出现 TieDirect 标签行（启动瞬间，TID 16903 = PID，即主线程）：
+  - `I TieDirect: jni vm captured`（VM 取到了）
+  - `W TieDirect: jni cache init skipped: no JNIEnv`
+  - `W TieDirect: activity handle: no JNIEnv, mNativeHandle not written`
+  - `I TieDirect: register receiver action=com.example.permissiondemo.PING`
+  - `W TieDirect: register receiver: no JNIEnv`
+  - `I TieDirect: request permission android.permission.CAMERA code=1`
+  - `W TieDirect: request permission android.permission.CAMERA: no JNIEnv`
+  - 结论：VM 已捕获，但 `td_jni_env()` 拿不到 JNIEnv，缓存初始化、mNativeHandle 写入、接收器注册、权限请求四步全因此失败，弹窗发不出去。
+- 根因：`td_jni_env()` 取 JavaVM 函数表时少一次解引用。NDK `jni.h` 定 `typedef const struct JNIInvokeInterface* JavaVM`，即 `JavaVM*` 是指向函数表指针的指针，正确调用是 `(*vm)->GetEnv(vm, ...)`；旧代码把 `JavaVM*` 当成表本身直接取 `[6]`（GetEnv）/`[4]`（AttachCurrentThread），读到的是 JavaVM 对象之后 32/48 字节处的无关字（两个函数指针全错），两路都“失败”——主线程明明已 attach（TID == PID），却处处报 no JNIEnv。任务书的“回调跑在未 attach 的线程上”假设已被 log 证伪（TID == PID，且 `ANativeActivity_onCreate` 由 `NativeActivity.onCreate` 经 `loadNativeCode` 在主线程调用，wrapper 以 x0 = activity 调 `td_input_init`）。
+  - 为什么主机测试没抓住：fake JNI 把函数表本身当 `JavaVM*` 传（`JNI_OnLoad(g_vm_table, …)`、`g_fake_activity.vm = g_vm_table`），与旧代码的错误模型互相印证——与 D-INT-30 的 opcode 表同款教训（检查与实现共用同一张错表）。`JNIEnv*` 的表访问没有这个问题（`JNIEnv` 本身就是指向 `JNINativeInterface` 的单指针）。
+  - 附带核实：JNIInvokeInterface 的槽位索引本身没错（NDK `jni.h`：reserved0–2、DestroyJavaVM 3、AttachCurrentThread 4、DetachCurrentThread 5、GetEnv 6），错的只是到达这张表之前的解引用层数；`act->vm` 取值（+8 偏移，D-INT-41）与 wrapper 传参（x0 = activity）都已核对无误。
+- 修复（`src/runtime/td_runtime.c` + `td_runtime.h`）：
+  - `td_jni_env()` 先 `void** vm_table = *(void***)g_td_java_vm;` 再取槽位；表指针为 NULL 时打日志返回 NULL。GetEnv 仍优先；返回非 OK 时打 `jni GetEnv failed: <code>`（-2 = JNI_EDETACHED，-3 = JNI_EVERSION，两者可区分）；随后 AttachCurrentThread 改传 `JavaVMAttachArgs {JNI_VERSION_1_6, "TieDirect", NULL}`（旧代码传 NULL），成功打 `jni thread attached`、失败打 `jni attach failed <code>`；成功后记线程局部 `g_td_env_attached = 1`。
+  - 新增 `td_jni_detach_current_thread()`：仅当本线程是 `td_jni_env` attach 上来的才调 `DetachCurrentThread`（槽位 5）并清掉缓存的 env；主线程与 Java 发起的线程（env 来自 GetEnv）绝不 detach。第 2 阶段不产生运行时自有线程，故暂无调用点——为以后运行时自有线程退出时调用而设；`td_test_reset_jni` 同步清该标志。
+  - `JNI_OnLoad` 保留为第二路径（同样走已修复的 `td_jni_env`）。
+- 回归测试（`tests/runtime/test_runtime.c`，runtime 303 → 330）：
+  - fake JNI 改按真实 ABI 建模：新增 `g_vm_obj`（== `g_vm_table`），`JavaVM*` 一律传 `&g_vm_obj`（`JNI_OnLoad` 与两处 `g_fake_activity.vm` 均已改）；`g_vm_table[5]` 补 `fake_detach`；`fake_get_env`/`fake_attach` 的返回值可控（`g_get_env_ret`/`g_attach_ret`），并记录 attach 参数（版本与线程名）。
+  - 新增 `test_jni_env_attach`：① GetEnv 报 JNI_EDETACHED、attach 成功——env 非空、attach 参数版本 0x00010006、线程名 `TieDirect`、缓存填满、权限请求发到 `requestPermissions`（请求码 43）；② detach 只 detach 本次 attach 的线程，之后 `td_jni_env` 重新 attach；③ attach 失败——`td_jni_env()` 为 NULL、请求返回 0 且无 JNI 调用；④ 主线程路径——GetEnv 直接成功、attach 零次调用、detach 是空操作。main 的 log 断言新增 `jni thread attached`、`jni attach failed`、`jni GetEnv failed: -2`。
+  - 负向对照：把运行时解引用临时改回旧写法重跑，runtime 套件多处红（`test_jni_cache` 的 `g_get_env_count == 1` 与 8 项缓存断言全灭），恢复后全绿——证明新 fake 能抓住旧错法。
+- 验证：全量 2263/2263（基线 2236 +27：runtime 303 → 330；其余计数不变），构建 0 警告。新演示 APK `stage2/permission-demo.apk`，49,278 字节，SHA-256 `53e7f8e6510537daa453f7f866d6eb2d2c109123ca6a9173364b4893aaa7ab56`（旧包 49,254 字节 `4ba0d964…` 作废；体积 +24 字节是 .so 里多了 attach 参数与 detach 路径），两次独立构建逐字节一致。三重验证全过：tiecc verify-apk PASS（10 项）；apksigner Verifies，v2 ✓、v3 ✓（v1 false 为自研签名既有形态）；aapt2：package、minSdk=26、targetSdk=35、CAMERA、hasCode=true、主 Activity、exported=true、configChanges=4000、launchMode=1、screenOrientation=-1、lib_name=`permissiondemo`、label=`权限演示`，全部正确。出包 .so 已复核含新日志串（`jni thread attached`、`jni attach failed`、`jni GetEnv failed`）。
+- 本次新增/变化的日志行（供用户下次贴 log 时对照）：`jni thread attached`（attach 成功时出现，主线程上不应出现——GetEnv 直接成功）；`jni attach failed <code>`；`jni GetEnv failed: <code>`（-2 = 线程未 attach，-3 = 版本被拒）。其余 D-INT-42 的日志行不动。
+- 真机待用户重验 V3（W12，见下节）；主机全绿不代替真机。
+
 ## 待用户真机做的事（W12，V1–V7，设计 §8.3）
 
 - 安装演示 APK（`examples/permission-demo` 的出包，主机验证已过；包名
@@ -1812,3 +1839,10 @@
   FindClass 真机必失败（V7 断），另第九次 log 很可能测的是旧包
   （本轮已加观测日志作新包身份标识）。真机 V3–V7 待用户用新包重
   验（W12）。
+- D-INT-43 已修（见上节；新演示 APK 49,278 字节
+  `53e7f8e6…`，旧包 `4ba0d964…` 作废；全量复验 2263/2263）。用户
+  2026-12-02 16:52 贴第十次重验 logcat：观测日志定位到“no JNIEnv”
+  （VM 已捕获、JNIEnv 拿不到，四步全失败）；根因见 D-INT-43：取
+  JavaVM 函数表时少一次解引用（`JavaVM*` 是指向表指针的指针），
+  任务书的“回调跑在未 attach 的线程上”假设已被 log 证伪
+  （TID == PID）。真机 V3–V7 待用户用新包重验（W12）。

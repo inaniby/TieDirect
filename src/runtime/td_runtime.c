@@ -14,8 +14,15 @@
 // NewObjectA 240, CallObjectMethodA 288, CallBooleanMethodA 312,
 // CallIntMethod 392, CallVoidMethod 488, CallVoidMethodA 504,
 // NewObjectArray 1376, SetObjectArrayElement 1392;
-// JavaVM GetEnv 48, AttachCurrentThread 32). The fake-JNI runtime
-// tests assert the same offsets.
+// JavaVM: the table is JNIInvokeInterface (GetEnv slot 6 = byte 48,
+// AttachCurrentThread slot 4 = byte 32, DetachCurrentThread slot 5),
+// reached by ONE dereference of the JavaVM* first — JavaVM* is a
+// pointer to the table pointer (NDK jni.h: typedef const struct
+// JNIInvokeInterface* JavaVM), so the call is (*vm)->GetEnv(vm, ...).
+// Indexing the table straight off the JavaVM* reads garbage past the
+// JavaVM object (D-INT-43). The fake-JNI runtime tests assert the
+// same offsets, with the fake JavaVM* modelled as a pointer to the
+// table pointer, exactly like the real ABI.
 #include "td_runtime.h"
 #include "td_jni_cache.h"
 
@@ -114,14 +121,27 @@ enum {
   TD_JNI_IDX_GET_INT_ARRAY_ELEMENTS = 187,
   TD_JNI_IDX_RELEASE_INT_ARRAY_ELEMENTS = 195,
 };
-// JavaVM* function-table slot indices.
+// JavaVM* function-table slot indices (JNIInvokeInterface, NDK
+// jni.h: reserved0..2, DestroyJavaVM 3, AttachCurrentThread 4,
+// DetachCurrentThread 5, GetEnv 6, AttachCurrentThreadAsDaemon 7).
+// These are indices WITHIN the interface struct: a JavaVM* is a
+// pointer TO the struct (typedef const struct JNIInvokeInterface*
+// JavaVM), so the call is (*vm)->GetEnv(vm, ...) — one dereference
+// first. D-INT-43: the old td_jni_env indexed the table straight off
+// the JavaVM* (missing that dereference) and read garbage 32/48
+// bytes past the JavaVM object, so GetEnv and AttachCurrentThread
+// both "failed" on device even though the main thread is attached
+// (10th device log: TID == PID, yet "no JNIEnv" on every path).
 enum {
   TD_JVM_IDX_ATTACH_CURRENT_THREAD = 4,
+  TD_JVM_IDX_DETACH_CURRENT_THREAD = 5,
   TD_JVM_IDX_GET_ENV = 6,
 };
 
 #define TD_JNI_VERSION_1_6 0x00010006
 #define TD_JNI_OK 0
+#define TD_JNI_EDETACHED (-2)
+#define TD_JNI_EVERSION (-3)
 #define TD_JNI_ABORT 2
 
 static _Thread_local int32_t g_last_jni_error = 0;
@@ -738,27 +758,83 @@ int32_t JNI_OnLoad(void* vm, void* reserved) {
 }
 #endif
 
+// JavaVMAttachArgs (NDK jni.h: version, name, group). Used when
+// td_jni_env attaches a thread that GetEnv reports as detached.
+typedef struct {
+  int32_t version;
+  const char* name;
+  void* group;
+} TdJavaVMAttachArgs;
+
+// Set when td_jni_env attached THIS thread (thread-local): only such
+// a thread may be detached again (td_jni_detach_current_thread). The
+// main thread and any Java-originated thread get their env from
+// GetEnv and are never detached.
+static _Thread_local int g_td_env_attached = 0;
+
 void* td_jni_env(void) {
   if (g_td_env != NULL) return g_td_env;
   if (g_td_java_vm == NULL) return NULL;
-  void** vm_table = (void**)g_td_java_vm;
+  // JavaVM* is a pointer to the JNIInvokeInterface* (see the enum
+  // comment above): dereference once to reach the table, then index.
+  void** vm_table = *(void***)g_td_java_vm;
+  if (vm_table == NULL) {
+    td_log(1, "jni vm table is NULL");
+    return NULL;
+  }
   typedef int32_t (*GetEnvFn)(void*, void**, int32_t);
   typedef int32_t (*AttachFn)(void*, void**, void*);
   GetEnvFn get_env = (GetEnvFn)vm_table[TD_JVM_IDX_GET_ENV];
   void* env = NULL;
-  if (get_env != NULL &&
-      get_env(g_td_java_vm, &env, TD_JNI_VERSION_1_6) == TD_JNI_OK &&
-      env != NULL) {
-    g_td_env = env;
-    return env;
+  if (get_env != NULL) {
+    int32_t rc = get_env(g_td_java_vm, &env, TD_JNI_VERSION_1_6);
+    if (rc == TD_JNI_OK && env != NULL) {
+      g_td_env = env;
+      return env;
+    }
+    // Expected on a thread the VM has not attached yet (JNI_EDETACHED
+    // -2); unexpected for any other code (JNI_EVERSION -3 means the
+    // version itself was refused). Either way the attach below is the
+    // next step, and the code is logged so the device log tells the
+    // two apart.
+    td_log(1, "jni GetEnv failed: %d", (int)rc);
   }
   AttachFn attach = (AttachFn)vm_table[TD_JVM_IDX_ATTACH_CURRENT_THREAD];
-  if (attach != NULL && attach(g_td_java_vm, &env, NULL) == TD_JNI_OK &&
-      env != NULL) {
-    g_td_env = env;
-    return env;
+  if (attach != NULL) {
+    TdJavaVMAttachArgs args;
+    args.version = TD_JNI_VERSION_1_6;
+    args.name = "TieDirect";
+    args.group = NULL;
+    void* attached_env = NULL;
+    int32_t rc = attach(g_td_java_vm, &attached_env, &args);
+    if (rc == TD_JNI_OK && attached_env != NULL) {
+      g_td_env = attached_env;
+      g_td_env_attached = 1;
+      td_log(0, "jni thread attached");
+      return attached_env;
+    }
+    td_log(1, "jni attach failed %d", (int)rc);
   }
   return NULL;
+}
+
+// Detach this thread from the VM, but only when td_jni_env attached
+// it (g_td_env_attached). The main thread and Java-originated threads
+// are never detached: their env came from GetEnv. Stage 2 spawns no
+// runtime-owned threads, so nothing calls this yet; it exists for
+// runtime-owned threads added later, which must call it before they
+// exit (an attached thread that exits without detaching leaks its
+// JNIEnv*).
+void td_jni_detach_current_thread(void) {
+  if (!g_td_env_attached || g_td_java_vm == NULL) return;
+  void** vm_table = *(void***)g_td_java_vm;
+  if (vm_table == NULL) return;
+  typedef int32_t (*DetachFn)(void*);
+  DetachFn detach =
+      (DetachFn)vm_table[TD_JVM_IDX_DETACH_CURRENT_THREAD];
+  if (detach != NULL) detach(g_td_java_vm);
+  g_td_env = NULL;
+  g_td_env_attached = 0;
 }
 
 // File scope (not function-static) so td_test_reset_jni can forget a
@@ -1595,6 +1671,7 @@ void td_test_reset_receiver(void) {
 void td_test_reset_jni(void) {
   g_td_java_vm = NULL;
   g_td_env = NULL;
+  g_td_env_attached = 0;
   g_td_jni_cache_ready = 0;
   for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
     *kTdJniClassSlots[n] = NULL;

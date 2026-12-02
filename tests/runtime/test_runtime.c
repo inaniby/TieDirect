@@ -4,6 +4,10 @@
 // -std=c17 -Wall -Wextra -Werror and runs the binary. The runtime is
 // tested against a fake JNI (JavaVM/JNIEnv tables at exactly the slot
 // indices td_runtime.c reads — verified against the host JDK jni.h),
+// and the fake JavaVM* is a pointer to the table pointer, exactly
+// like the real ABI (NDK jni.h: typedef const struct JNIInvokeInterface*
+// JavaVM) — passing the table itself hid the missing dereference
+// until the 10th device log (D-INT-43).
 // strong libandroid stubs (the runtime declares them weak on the
 // host), and the 16 backend-emitted __td_jni_* .bss globals, which
 // this file defines (a real backend object would define them).
@@ -78,7 +82,16 @@ void* __td_jni_method_7 = NULL;
 // GetEnv 6.
 // ---------------------------------------------------------------------------
 static void* g_env_table[200];
+// The fake JavaVM function table (JNIInvokeInterface). The fake
+// JavaVM* is &g_vm_obj, NOT g_vm_table: the real ABI is a pointer to
+// the table pointer (NDK jni.h: typedef const struct JNIInvokeInterface*
+// JavaVM), so the runtime dereferences once before indexing. D-INT-43:
+// the old fake passed the table itself as the JavaVM*, which matched
+// the old runtime's missing dereference — test and code shared the
+// wrong model, and the 10th device log proved it (TID == PID, yet
+// "no JNIEnv" on every path).
 static void* g_vm_table[8];
+static void* g_vm_obj;  // == g_vm_table; the fake JavaVM* is &g_vm_obj
 
 static char g_fake_class_obj;
 static char g_fake_perm_jstr;
@@ -143,6 +156,16 @@ static int g_release_int_array_count;
 static int32_t g_release_int_array_mode = -1;
 static int g_get_env_count;
 static int g_attach_count;
+// D-INT-43: controllable GetEnv/Attach outcomes for the attach-path
+// tests (0 = JNI_OK; -2 = JNI_EDETACHED for GetEnv, failure for
+// AttachCurrentThread), plus the recorded attach arguments and the
+// DetachCurrentThread call count.
+static int32_t g_get_env_ret = 0;
+static int32_t g_attach_ret = 0;
+static void* g_attach_args = NULL;
+static int32_t g_attach_args_version = 0;
+static const char* g_attach_args_name = NULL;
+static int g_jni_detach_count;
 static void* g_set_long_field_obj;
 static void* g_set_long_field_id;
 static int64_t g_set_long_field_value;
@@ -461,15 +484,36 @@ static int32_t fake_get_env(void* vm, void** env, int32_t version) {
   (void)vm;
   (void)version;
   ++g_get_env_count;
+  if (g_get_env_ret != 0) return g_get_env_ret;
   *env = g_env_table;
   return 0;  // JNI_OK
 }
 
+// JavaVMAttachArgs layout (NDK jni.h): {jint version, const char*
+// name, jobject group} — version at 0, name at 8, group at 16.
+typedef struct {
+  int32_t version;
+  const char* name;
+  void* group;
+} FakeAttachArgs;
+
 static int32_t fake_attach(void* vm, void** env, void* args) {
   (void)vm;
-  (void)args;
   ++g_attach_count;
+  g_attach_args = args;
+  if (args != NULL) {
+    const FakeAttachArgs* a = (const FakeAttachArgs*)args;
+    g_attach_args_version = a->version;
+    g_attach_args_name = a->name;
+  }
+  if (g_attach_ret != 0) return g_attach_ret;
   *env = g_env_table;
+  return 0;
+}
+
+static int32_t fake_detach(void* vm) {
+  (void)vm;
+  ++g_jni_detach_count;
   return 0;
 }
 
@@ -502,7 +546,14 @@ static void setup_fake_jni(void) {
   g_env_table[195] = fake_release_int_array_elements;
   memset(g_vm_table, 0, sizeof(g_vm_table));
   g_vm_table[4] = fake_attach;
+  g_vm_table[5] = fake_detach;
   g_vm_table[6] = fake_get_env;
+  g_vm_obj = g_vm_table;
+  g_get_env_ret = 0;
+  g_attach_ret = 0;
+  g_attach_args = NULL;
+  g_attach_args_version = 0;
+  g_attach_args_name = NULL;
 }
 
 // FindClass return value recorded for `name` (NULL when never looked
@@ -795,7 +846,7 @@ static void test_dispatcher(void) {
 // ---------------------------------------------------------------------------
 static void test_jni_cache(void) {
   setup_fake_jni();
-  CHECK(JNI_OnLoad(g_vm_table, NULL) == 0x00010006);
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
   CHECK(g_get_env_count == 1);
   CHECK(g_attach_count == 0);  // GetEnv succeeded; no attach needed
 
@@ -1270,7 +1321,7 @@ static void test_input_init_vm(void) {
   // request goes out with the permission and the request code.
   int find_before = g_find_class_count;
   int method_before = g_get_method_count;
-  g_fake_activity.vm = g_vm_table;
+  g_fake_activity.vm = &g_vm_obj;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
   CHECK(g_find_class_count == find_before + 8);
@@ -1334,7 +1385,7 @@ static void test_device_loader_receiver_and_request(void) {
   memset(&g_fake_activity, 0, sizeof(g_fake_activity));
   g_fake_activity.callbacks = &g_fake_callbacks;
   g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
-  g_fake_activity.vm = g_vm_table;
+  g_fake_activity.vm = &g_vm_obj;
   static char h1_obj;
   void* h1 = &h1_obj;
   TdString cls = make_class_name("示例.应用.主窗口");
@@ -1381,6 +1432,95 @@ static void test_device_loader_receiver_and_request(void) {
   td_test_reset_receiver();
 }
 
+// D-INT-43: JNIEnv acquisition on a detached thread, and the real
+// JavaVM* shape. The fake JavaVM* is &g_vm_obj (a pointer to the
+// table pointer, exactly like the NDK ABI); the old code indexed the
+// table straight off the JavaVM* and read garbage past the JavaVM
+// object, so GetEnv and AttachCurrentThread both "failed" on device
+// even on the main thread (10th device log: TID == PID, yet
+// "no JNIEnv" on every path). Reverting the runtime dereference
+// makes this test fail: with the real-ABI fake, the old indexing
+// reads past g_vm_obj into zeroed statics, so no env is ever
+// returned (and test_jni_cache fails the same way).
+static void test_jni_env_attach(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  g_exception_pending = 0;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString perm = make_td_string("android.permission.CAMERA");
+
+  // Detached thread: GetEnv reports JNI_EDETACHED, attach succeeds.
+  // The env comes from AttachCurrentThread with JavaVMAttachArgs
+  // {1.6, "TieDirect", NULL}; the cache then fills and the request
+  // goes out.
+  g_get_env_count = 0;
+  g_attach_count = 0;
+  g_jni_detach_count = 0;
+  g_get_env_ret = -2;  // JNI_EDETACHED
+  g_attach_ret = 0;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(g_get_env_count == 1);
+  CHECK(g_attach_count == 1);
+  CHECK(g_attach_args != NULL);
+  CHECK(g_attach_args_version == 0x00010006);
+  CHECK(g_attach_args_name != NULL &&
+        strcmp(g_attach_args_name, "TieDirect") == 0);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
+  g_call_int_ret = -1;  // not granted -> dialog path
+  g_call_void_count = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 43) == 1);
+  CHECK(g_call_void_count == 1);
+  CHECK(g_call_void_arg1 == 43);
+  td_request_remove(TD_REQUEST_PERMISSION, 43);
+
+  // Detach: only a thread attached here is detached, and the cached
+  // env is forgotten, so the next td_jni_env re-attaches.
+  td_jni_detach_current_thread();
+  CHECK(g_jni_detach_count == 1);
+  CHECK(td_jni_env() != NULL);
+  CHECK(g_attach_count == 2);
+  CHECK(g_get_env_count == 2);
+
+  // Attach failure: no env, the request fails without any JNI call.
+  td_test_reset_jni();
+  g_get_env_count = 0;
+  g_attach_count = 0;
+  g_jni_detach_count = 0;
+  g_get_env_ret = -2;
+  g_attach_ret = -1;
+  td_input_init(&g_fake_activity);
+  CHECK(g_get_env_count == 1);
+  CHECK(g_attach_count == 1);
+  CHECK(td_jni_env() == NULL);
+  CHECK(g_attach_count == 2);
+  g_call_void_count = 0;
+  CHECK(td_request_permission(h1, &perm, 5, 43) == 0);
+  CHECK(g_call_void_count == 0);
+
+  // Main thread: GetEnv succeeds, attach is never called, detach is
+  // a no-op (the main thread must never be detached).
+  td_test_reset_jni();
+  g_get_env_count = 0;
+  g_attach_count = 0;
+  g_jni_detach_count = 0;
+  g_get_env_ret = 0;
+  g_attach_ret = 0;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(g_get_env_count == 1);
+  CHECK(g_attach_count == 0);
+  td_jni_detach_current_thread();
+  CHECK(g_jni_detach_count == 0);
+}
+
 // Request table: update-in-place, lookup, remove, full -> 0.
 static void test_request_table(void) {
   static char h_obj;
@@ -1415,6 +1555,7 @@ int main(void) {
   test_permission_builtins();
   test_input_init_vm();
   test_device_loader_receiver_and_request();
+  test_jni_env_attach();
   test_request_table();
   fflush(stderr);
   if (errfd >= 0) {
@@ -1446,6 +1587,9 @@ int main(void) {
   CHECK(strstr(logbuf,
                "permission request android.permission.CAMERA code=43") !=
         NULL);
+  CHECK(strstr(logbuf, "jni thread attached") != NULL);
+  CHECK(strstr(logbuf, "jni attach failed") != NULL);
+  CHECK(strstr(logbuf, "jni GetEnv failed: -2") != NULL);
   printf("runtime: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

@@ -138,8 +138,20 @@ int32_t JNI_OnLoad(void* vm, void* reserved);
 
 // JNIEnv* for the current thread (NULL when no VM was saved or the
 // thread cannot be attached). The pointer is cached thread-locally
-// (a global JNIEnv* would be wrong under multiple threads).
+// (a global JNIEnv* would be wrong under multiple threads). The VM is
+// reached as (*vm)->GetEnv(vm, ...) — JavaVM* is a pointer to the
+// JNIInvokeInterface* (NDK jni.h), not to the table itself (D-INT-43).
+// GetEnv first; when it reports the thread detached (JNI_EDETACHED),
+// AttachCurrentThread with JavaVMAttachArgs {JNI_VERSION_1_6,
+// "TieDirect", NULL} ("jni thread attached" on success,
+// "jni attach failed <code>" on failure). A thread attached here is
+// detached only by td_jni_detach_current_thread, never implicitly.
+// Detach this thread from the VM, but only when td_jni_env attached
+// it: a no-op for the main thread and Java-originated threads (their
+// env came from GetEnv). Runtime-owned threads must call it before
+// they exit; stage 2 spawns none, so nothing calls it yet.
 void* td_jni_env(void);
+void td_jni_detach_current_thread(void);
 
 // Fill the backend-emitted .bss JNI cache slots
 // (__td_jni_class_<n> / __td_jni_method_<n>, n < TD_JNI_CACHE_COUNT):
