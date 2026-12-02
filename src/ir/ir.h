@@ -150,6 +150,13 @@ enum class IrOp : uint16_t {
                  // region into try_item + catch_handlers)
   MoveException, // result = caught exception; must be the first
                  // instruction of a handler block (stage-3 W2)
+  CallSuper,     // super.<方法>(…): like CallVirtual but non-virtual
+                 // (invoke-super, stage-3 W3); symbol = method name,
+                 // operands = [receiver, args...], signature.params =
+                 // args only (receiver excluded, as with CallVirtual)
+  SynthNew,      // result = new instance of a synthetic inner class;
+                 // class_name = synthetic class (dotted), operands =
+                 // [super ctor args..., captured values...] (stage-3 W3)
 };
 
 bool ir_op_is_terminator(IrOp op);
@@ -264,6 +271,30 @@ struct IrFunction {
   SourceRange range;
   bool is_event_handler = false;
   bool is_init = false;
+  // Lifecycle override (stage-3 W3): lowered from a @code lifecycle
+  // method declaration; the DEX backend emits it directly into the
+  // carrier Activity subclass (TieDirectActivity), not into a
+  // synthetic method.
+  bool is_lifecycle_override = false;
+};
+
+// Synthetic inner class (stage-3 W3): the lowering product of an
+// anonymous class / lambda. Mirrors HirSyntheticClass; the DEX backend
+// (W3) builds the carrier class from this, including the <init>
+// template (super ctor args first, then captured values) and the
+// functional-method stub body (W4 fills real codegen). No constructor
+// function is stored here — W3's <init> is a template, not a lowered
+// function (see the W3 report).
+struct IrSyntheticClass {
+  std::string qualified_name;  // dotted, e.g. "示例.主窗口$1"
+  std::string super_name;      // dotted (interface base -> "java.lang.Object")
+  std::vector<std::string> interfaces;  // dotted
+  std::vector<IrField> captured_fields;  // final, ctor-param order
+  // Leading operand count of SynthNew that are super-ctor args (the
+  // rest are captured values, in captured_fields order); lambda = 0.
+  uint32_t super_ctor_arg_count = 0;
+  std::vector<IrFunction> methods;  // the functional method(s)
+  SourceRange range;
 };
 
 struct IrModule {
@@ -276,6 +307,10 @@ struct IrModule {
   std::vector<std::string> binding_refs;  // binding ids used, first-use order
   // （另含载体触发内置名：权限/广播内置调用也记于此，D-INT-31）
   std::vector<std::string> files;         // file id -> path
+  // Synthetic inner classes (stage-3 W3), in HIR lowering (source)
+  // order — not sorted, so the DEX backend emits them deterministically
+  // in the same order.
+  std::vector<IrSyntheticClass> synthetic_classes;
 };
 
 }  // namespace tiedirect

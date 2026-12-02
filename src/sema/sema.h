@@ -27,6 +27,10 @@
 
 namespace tiedirect {
 
+// @code Java 匿名类/lambda 捕获跟踪器（第 3 段 W3；定义见 sema.cpp）。
+// 方法体/生命周期体检查时由调用方创建，挂在 Ctx::java_captures 上。
+struct JavaCaptureTracker;
+
 struct EventInfo {
   std::string class_name;
   std::string name;
@@ -158,6 +162,10 @@ class Sema {
     std::string java_catch_exception;
     std::string java_catch_var;
     bool java_catch_multi = false;
+    // @code Java 匿名类/lambda 检查上下文（第 3 段 W3）。
+    JavaCaptureTracker* java_captures = nullptr;  // 调用方创建；空 = 不跟踪
+    int java_anon_depth = 0;  // 当前匿名类/lambda 嵌套层数（最深 2 层）
+    bool in_lifecycle_body = false;  // super 调用只许在生命周期体内
   };
 
   // -- Attribute pass ---------------------------------------------------------
@@ -204,6 +212,37 @@ class Sema {
   void check_java_try(JavaTryStmt& t, Ctx& ctx);
   void check_java_throw(JavaThrowStmt& t, Ctx& ctx);
   void check_java_var_decl(JavaVarDecl& d, Ctx& ctx);
+  // 生命周期覆写检查（TD-F-511）：归属（主 Activity 类）、签名（参数/
+  // 返回/可见性，不得缩小）、重复覆写；通过后检查方法体。
+  void check_java_lifecycle(JavaLifecycleMethod& m, Ctx& ctx);
+  // `super.<方法>(...)`（TD-F-511）：只许在生命周期体内、只许调 13
+  // 个生命周期方法；返回 void 类型。
+  const Type* check_java_super_call(CallExpr& call,
+                                    const std::string& method_name, Ctx& ctx);
+  // 匿名类边界检查（TD-F-510）：方法数、嵌套层数、基类型、覆写签名、
+  // 捕获（写回/effectively-final）；通过后写回 anon_* 字段。
+  // `base` 为已解析的基类型绑定记录（空 = 基类型未在绑定表登记，如
+  // 结绳类；此时匿名类越界）。
+  void check_java_anon(JavaNewExpr& nw, Ctx& ctx, const ClassRecord* base);
+  // lambda 边界检查（TD-F-510）：目标接口推断（target 为调用方给出的
+  // 目标接口类型；空 = 无目标，即报 TD-F-510）、参数与接口方法匹配、
+  // 捕获；通过后写回 lambda_* 字段并返回接口类型。
+  const Type* check_java_lambda(JavaLambdaExpr& lam, Ctx& ctx,
+                                const Type* target_type);
+  // 捕获跟踪记录（tracker 为空时均为空操作；定义见 sema.cpp）。
+  // 记录时同时在引用节点上标注捕获（is_java_capture + 字段名/类型，
+  // 取最内层匿名体的合成字段，HIR 改写用）。
+  void java_capture_record_ident(AstExpr* node, const std::string& name,
+                                 const Type* type, SourceRange range,
+                                 Ctx& ctx);
+  void java_capture_record_ref(AstExpr* node, const CodeRef& ref,
+                               const Type* type, Ctx& ctx);
+  void java_capture_record_assign(const std::string& name, SourceRange range,
+                                  Ctx& ctx);
+  // 匿名类/lambda 体检查结束：写回捕获 + 体内写回检查（TD-F-510）。
+  void java_capture_pop_anon(AstNode* node, Ctx& ctx);
+  // 方法体/生命周期体检查结束：写回全部捕获 + effectively-final 检查。
+  void java_capture_finish(Ctx& ctx);
   // 为 Java 表达式构造 # 引用点的求解上下文（含当前 catch 信息）。
   CodeBContext code_ctx_for(Ctx& ctx);
   // Deep-copy an expression subtree into the arena (default-arg cloning).
@@ -246,6 +285,9 @@ class Sema {
   // 权限请求码分配器（W5，S2-N22）：按调用点确定性分配，检查顺序即源码
   // 顺序，一次 Sema::run() 内单调递增；超 65535 后绕回 1。
   int next_permission_request_code_ = 1;
+  // 生命周期覆写登记（第 3 段 W3，TD-F-511 重复覆写检查）：每类已见的
+  // 生命周期方法名（类内各 @code 块累计，检查顺序即源码顺序）。
+  std::map<const Symbol*, std::set<std::string>> lifecycle_seen_;
 };
 
 }  // namespace tiedirect

@@ -8,6 +8,7 @@ add_library(tiedirect_backend_dex STATIC
   dex_verify.cpp
   dex_debug.cpp
   carrier_templates.cpp
+  synth_classes.cpp
 )
 
 target_include_directories(tiedirect_backend_dex PUBLIC

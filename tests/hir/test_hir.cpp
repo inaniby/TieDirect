@@ -100,11 +100,11 @@ Pipeline run_pipeline(Builder& b, AstCompilationUnit* cu,
   return r;
 }
 
-Pipeline run_pipeline_with_bindings(Builder& b, AstCompilationUnit* cu,
-                                    const BindingTable& bindings,
-                                    const std::string& path = "主.t") {
+Pipeline run_pipeline_files(Builder& b, std::vector<SemaFile> files,
+                            const BindingTable& bindings,
+                            const std::string& path = "主.t") {
+  (void)path;
   Pipeline r;
-  std::vector<SemaFile> files{{cu, path}};
   Sema sema(files, b.arena, bindings, r.diags);
   if (!sema.run()) return r;
   HirBuilder builder(files, sema.symbol_table_mut(),
@@ -115,6 +115,12 @@ Pipeline run_pipeline_with_bindings(Builder& b, AstCompilationUnit* cu,
   r.dump = print_hir(*r.module);
   r.ok = true;
   return r;
+}
+
+Pipeline run_pipeline_with_bindings(Builder& b, AstCompilationUnit* cu,
+                                    const BindingTable& bindings,
+                                    const std::string& path = "主.t") {
+  return run_pipeline_files(b, {{cu, path}}, bindings);
 }
 
 // Exception bindings for the stage-3 W2 Java-try tests (same table as
@@ -215,6 +221,228 @@ AstCompilationUnit* java_try_unit(Builder& b,
 
 bool contains(const std::string& hay, const std::string& needle) {
   return hay.find(needle) != std::string::npos;
+}
+
+// --- anonymous class / lambda / lifecycle (stage-3 W3) ---------------------
+// Builders and bindings copied from the sema W3 tests (same table);
+// IntSupplier is added here only (expression-body lambda needs a
+// non-void single-method interface).
+
+template <typename... Ps>
+std::vector<Param> params_of(Ps&&... ps) {
+  std::vector<Param> v;
+  (v.push_back(std::move(ps)), ...);
+  return v;
+}
+
+BindingTable make_java_bindings() {
+  BindingTable t;
+  Diagnostics d;
+  BindingOptions opts;
+  auto add = [&](const std::string& name, const std::string& super,
+                 std::vector<ParsedMethod> methods = {},
+                 uint16_t flags = 0x0021) {
+    ParsedClass pc;
+    pc.binary_name = name;
+    pc.super_name = super;
+    pc.access_flags = flags;
+    pc.major = 52;
+    pc.methods = std::move(methods);
+    pc.sha256 = "test-" + name;
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = name + ".class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  };
+  auto meth = [&](const std::string& name, const std::string& desc,
+                  uint16_t flags = 0x0001) {
+    ParsedMethod m;
+    m.name = name;
+    m.descriptor = desc;
+    m.access_flags = flags;
+    std::vector<JvmTypeRef> params;
+    JvmTypeRef ret;
+    std::string err;
+    if (!ParseMethodDescriptor(desc, &params, &ret, &err)) {
+      std::cerr << "bad test descriptor " << desc << "\n";
+      std::abort();
+    }
+    m.param_types = std::move(params);
+    m.return_type = ret;
+    return m;
+  };
+  add("java/lang/Object", "");
+  add("java/lang/Runnable", "java/lang/Object",
+      {meth("run", "()V", 0x0401)}, 0x0601);
+  add("android/view/View$OnClickListener", "java/lang/Object",
+      {meth("onClick", "(Landroid/view/View;)V", 0x0401)}, 0x0601);
+  add("android/view/View", "java/lang/Object",
+      {meth("setOnClickListener",
+            "(Landroid/view/View$OnClickListener;)V")});
+  add("com/example/Worker", "java/lang/Object",
+      {meth("<init>", "()V"),
+       meth("<init>", "(Ljava/lang/Runnable;)V"),
+       meth("work", "()V"),
+       meth("work", "(I)V"),
+       meth("stop", "()V", 0x0011),    // public + final
+       meth("helper", "()V", 0x0009),  // public + static
+       meth("takeTwo", "(Lcom/example/TwoMethod;)V")});
+  add("com/example/TwoMethod", "java/lang/Object",
+      {meth("a", "()V", 0x0401), meth("b", "()V", 0x0401)}, 0x0601);
+  add("com/example/FinalBox", "java/lang/Object", {}, 0x0031);
+  add("com/example/IntSupplier", "java/lang/Object",
+      {meth("get", "()I", 0x0401)}, 0x0601);
+  add("android/os/Bundle", "java/lang/Object");
+  add("android/content/Intent", "java/lang/Object");
+  add("android/content/res/Configuration", "java/lang/Object");
+  return t;
+}
+
+JavaVarDecl* java_var_decl(Builder& b, const std::string& type,
+                           const std::string& name, AstExpr* init = nullptr) {
+  auto* d = b.mk<JavaVarDecl>();
+  d->type = b.tref(type);
+  d->name = name;
+  d->init = init;
+  return d;
+}
+
+BinaryExpr* java_binary(Builder& b, BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+  auto* e = b.mk<BinaryExpr>();
+  e->op = op;
+  e->lhs = lhs;
+  e->rhs = rhs;
+  return e;
+}
+
+JavaAnonMethod* java_anon_method(Builder& b, const std::string& name,
+                                 std::vector<Param> params,
+                                 BlockStmt* body,
+                                 const std::string& ret = "void") {
+  auto* m = b.mk<JavaAnonMethod>();
+  m->modifiers = {"public"};
+  m->return_type = b.tref(ret);
+  m->name = name;
+  m->params = std::move(params);
+  m->body = body;
+  return m;
+}
+
+JavaNewExpr* java_anon_new(Builder& b, const std::string& type,
+                           std::vector<JavaAnonMethod*> methods,
+                           std::vector<AstExpr*> args = {}) {
+  auto* e = b.mk<JavaNewExpr>();
+  e->type = b.tref(type);
+  e->args = std::move(args);
+  e->is_anonymous = true;
+  e->anon_methods = std::move(methods);
+  return e;
+}
+
+JavaLambdaExpr::LambdaParam lambda_param(Builder& b, const std::string& name,
+                                        const std::string& type = "") {
+  JavaLambdaExpr::LambdaParam p;
+  p.name = name;
+  p.type = type.empty() ? nullptr : b.tref(type);
+  return p;
+}
+
+JavaLambdaExpr* java_lambda_expr(
+    Builder& b, std::vector<JavaLambdaExpr::LambdaParam> params,
+    AstExpr* body_expr) {
+  auto* e = b.mk<JavaLambdaExpr>();
+  e->params = std::move(params);
+  e->body_expr = body_expr;
+  return e;
+}
+
+JavaLambdaExpr* java_lambda_block(
+    Builder& b, std::vector<JavaLambdaExpr::LambdaParam> params,
+    BlockStmt* body_block) {
+  auto* e = b.mk<JavaLambdaExpr>();
+  e->params = std::move(params);
+  e->body_block = body_block;
+  return e;
+}
+
+JavaRefExpr* java_ref_name(Builder& b, const std::string& name) {
+  auto* e = b.mk<JavaRefExpr>();
+  e->ref.kind = CodeRefKind::Name;
+  e->ref.text = name;
+  return e;
+}
+
+JavaLifecycleMethod* java_lifecycle(
+    Builder& b, const std::string& name, std::vector<Param> params,
+    BlockStmt* body, std::vector<std::string> modifiers = {"protected"},
+    const std::string& ret = "void") {
+  auto* m = b.mk<JavaLifecycleMethod>();
+  m->modifiers = std::move(modifiers);
+  m->return_type = b.tref(ret);
+  m->name = name;
+  m->params = std::move(params);
+  m->body = body;
+  return m;
+}
+
+// stdlib 活动.t 形态（同 sema W5/W6 测试）：@虚拟事件 创建完毕/
+// 申请权限完毕/获得返回数据/获得广播 + 四个占位方法。
+AstCompilationUnit* permission_lib_unit(Builder& b) {
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  auto virt = [&](const std::string& name, std::vector<Param> params) {
+    MethodDecl* m = b.method(name, std::move(params));
+    m->annotations.push_back(b.annotation("虚拟事件"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  virt("创建完毕", {});
+  virt("申请权限完毕",
+       params_of(b.param("权限名", b.tref("文本")),
+                 b.param("已授予", b.tref("逻辑型")),
+                 b.param("永久拒绝", b.tref("逻辑型"))));
+  virt("获得返回数据",
+       params_of(b.param("请求码", b.tref("整数")),
+                 b.param("结果码", b.tref("整数")),
+                 b.param("数据", b.tref("文本"))));
+  virt("获得广播", params_of(b.param("动作", b.tref("文本"))));
+  auto perm_method = [&](const std::string& name) {
+    MethodDecl* m = b.method(
+        name, params_of(b.param(name == "注册广播接收器" ? "动作" : "权限名",
+                                 b.tref("文本"))),
+        b.tref("逻辑型"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  perm_method("请求权限");
+  perm_method("权限已授予");
+  perm_method("应显示权限说明");
+  perm_method("注册广播接收器");
+  cu_lib->classes.push_back(act);
+  return cu_lib;
+}
+
+// Activity 派生类（带 标题 字段）+ 方法体 @code 块内的生命周期声明。
+AstCompilationUnit* lifecycle_unit(Builder& b,
+                                   std::vector<AstStmt*> method_body_stmts,
+                                   AstCompilationUnit** lib_out) {
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  if (lib_out != nullptr) *lib_out = cu_lib;
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method("创建完毕", {}, nullptr,
+                                b.block(std::move(method_body_stmts))));
+  cu->classes.push_back(c);
+  return cu;
 }
 
 // --- tests ------------------------------------------------------------------
@@ -506,6 +734,172 @@ void test_java_try_multi_catch_hir() {
         r.ok ? r.dump : r.diags.first_error().message);
 }
 
+// --- anonymous class / lambda / lifecycle (stage-3 W3) ---------------------
+
+void test_java_anon_runnable_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(b, "run", {}, b.block({}))});
+  AstCompilationUnit* cu =
+      java_try_unit(b, {java_expr_stmt(b, nw)});
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok, "java_anon_runnable_hir",
+        r.ok ? "" : r.diags.first_error().message);
+  if (r.ok) check_golden("java_anon_runnable", r.dump);
+}
+
+void test_java_anon_onclick_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 语料主形态：View.OnClickListener + 捕获（@code 局部 n 只读、
+  // #引用点 #标题），经 view.setOnClickListener 传入。
+  JavaNewExpr* nw = java_anon_new(
+      b, "View.OnClickListener",
+      {java_anon_method(b, "onClick", {b.param("v", b.tref("View"))},
+                        b.block({java_expr_stmt(b, java_ref_name(b, "标题")),
+                                 java_expr_stmt(b, b.ident("n"))}))});
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "int", "n", b.lit(3)),
+               java_var_decl(b, "View", "view"),
+               java_expr_stmt(
+                   b, b.call(b.ident("view"), "setOnClickListener", {nw}))})));
+  cu->classes.push_back(c);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok, "java_anon_onclick_hir",
+        r.ok ? "" : r.diags.first_error().message);
+  if (r.ok) check_golden("java_anon_onclick", r.dump);
+}
+
+void test_java_anon_class_base_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Worker",
+      {java_anon_method(b, "work", {}, b.block({}))});
+  AstCompilationUnit* cu = java_try_unit(b, {java_expr_stmt(b, nw)});
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = r.ok &&
+            contains(r.dump,
+                     "synthetic class 示例.主窗口$1 : com.example.Worker") &&
+            contains(r.dump, "合成创建 示例.主窗口$1()");
+  check(ok, "java_anon_class_base_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
+void test_java_lambda_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 块体 lambda（Runnable，void）+ 表达式体 lambda（IntSupplier，
+  // 返回整数）+ 带类型参数的调用实参 lambda（OnClickListener）。
+  AstCompilationUnit* cu = java_try_unit(
+      b,
+      {java_var_decl(b, "Runnable", "r",
+                     java_lambda_block(b, {}, b.block({}))),
+       java_var_decl(b, "IntSupplier", "s",
+                     java_lambda_expr(b, {}, b.lit(42))),
+       java_var_decl(b, "View", "view"),
+       java_expr_stmt(b, b.call(b.ident("view"), "setOnClickListener",
+                                {java_lambda_block(
+                                    b, {lambda_param(b, "v", "View")},
+                                    b.block({java_expr_stmt(
+                                        b, b.ident("v"))}))}))});
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok, "java_lambda_hir",
+        r.ok ? "" : r.diags.first_error().message);
+  if (r.ok) check_golden("java_lambda", r.dump);
+}
+
+void test_java_lambda_capture_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu = java_try_unit(
+      b,
+      {java_var_decl(b, "int", "n", b.lit(3)),
+       java_var_decl(b, "Runnable", "r",
+                     java_lambda_block(
+                         b, {},
+                         b.block({java_expr_stmt(
+                             b, java_binary(b, BinaryOp::Add, b.ident("n"),
+                                            b.lit(1)))})))});
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = r.ok && contains(r.dump, "field __cap_n: 整数 [final]") &&
+            contains(r.dump, "合成创建 示例.主窗口$1(n)") &&
+            contains(r.dump, "本对象.__cap_n");
+  check(ok, "java_lambda_capture_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
+void test_java_anon_this_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(b, "run", {},
+                        b.block({java_expr_stmt(b, b.ident("this"))}))});
+  AstCompilationUnit* cu = java_try_unit(b, {java_expr_stmt(b, nw)});
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  bool ok = r.ok && contains(r.dump, "func 示例.主窗口$1.run(本对象)");
+  check(ok, "java_anon_this_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
+void test_java_lifecycle_oncreate_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* lib = nullptr;
+  AstCompilationUnit* cu = lifecycle_unit(
+      b,
+      {java_lifecycle(b, "onCreate",
+                      {b.param("savedInstanceState", b.tref("Bundle"))},
+                      b.block({java_expr_stmt(
+                                   b, b.call(b.ident("super"), "onCreate",
+                                             {b.ident("savedInstanceState")})),
+                               java_expr_stmt(b, java_ref_name(b, "标题"))}))},
+      &lib);
+  Pipeline r =
+      run_pipeline_files(b, {{lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(r.ok, "java_lifecycle_oncreate_hir",
+        r.ok ? "" : r.diags.first_error().message);
+  if (r.ok) check_golden("java_lifecycle", r.dump);
+}
+
+void test_java_lifecycle_class_member_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(java_lifecycle(
+      b, "onResume", {}, b.block({java_expr_stmt(b, java_ref_name(b, "标题"))})));
+  c->members.push_back(b.method("创建完毕", {}, nullptr, b.block({})));
+  cu->classes.push_back(c);
+  Pipeline r =
+      run_pipeline_files(b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  // 类体 @code 形态：覆写函数须出现在类的 methods 中（带标志），体
+  // 内 #引用点仍按 §3.4 求解。
+  bool ok = r.ok &&
+            contains(r.dump, "func 示例.演示.主窗口.onResume(本对象) -> 空 "
+                             "[生命周期覆写]");
+  check(ok, "java_lifecycle_class_member_hir",
+        r.ok ? r.dump : r.diags.first_error().message);
+}
+
 }  // namespace
 
 int main() {
@@ -521,6 +915,14 @@ int main() {
   test_event_handler();
   test_java_try_hir();
   test_java_try_multi_catch_hir();
+  test_java_anon_runnable_hir();
+  test_java_anon_onclick_hir();
+  test_java_anon_class_base_hir();
+  test_java_lambda_hir();
+  test_java_lambda_capture_hir();
+  test_java_anon_this_hir();
+  test_java_lifecycle_oncreate_hir();
+  test_java_lifecycle_class_member_hir();
   std::cout << "hir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

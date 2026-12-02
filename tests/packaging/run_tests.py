@@ -43,7 +43,7 @@ PACKAGING = [
 # reads carrier templates, which reference IrModule (build_carriers),
 # so ir.cpp comes along; leb128 is header-only.
 DEX = ["dex_emit.cpp", "dex_verify.cpp", "dex_debug.cpp",
-       "carrier_templates.cpp"]
+       "carrier_templates.cpp", "synth_classes.cpp"]
 IR = ["ir.cpp"]
 # D-INT-40 §23c: deriveAsciiSoName lives in cli/options.cpp (it only
 # needs the project-config helpers; capabilities.cpp is already in

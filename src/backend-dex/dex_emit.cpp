@@ -38,6 +38,13 @@ int emit_opcode_units(uint8_t opcode) {
     case 0x29: return 2;  // goto/16（第 3 段 W2）
     case 0x2a: return 3;  // goto/32（第 3 段 W2）
     case 0x53: return 2;  // iget-wide
+    case 0x59:           // iput（第 3 段 W3：合成 <init> 存捕获字段）
+    case 0x5a:           // iput-wide
+    case 0x5b:           // iput-object
+    case 0x5c:           // iput-boolean
+    case 0x5d:           // iput-byte
+    case 0x5e:           // iput-char
+    case 0x5f: return 2;  // iput-short（22c；AOSP Dalvik 表 52..5f 行）
     case 0x6e: return 3;  // invoke-virtual
     case 0x6f: return 3;  // invoke-super
     case 0x70: return 3;  // invoke-direct
@@ -598,6 +605,10 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
         if (op == 0x53) {  // iget-wide
           uint16_t ref = m.code[pc + 1];
           if (ref >= tables.fields.size()) return bad(35, "iget 字段引用越界");
+        }
+        if (op >= 0x59 && op <= 0x5f) {  // iput*（第 3 段 W3）
+          uint16_t ref = m.code[pc + 1];
+          if (ref >= tables.fields.size()) return bad(61, "iput 字段引用越界");
         }
         if (op == 0x1a) {  // const-string
           uint16_t ref = m.code[pc + 1];

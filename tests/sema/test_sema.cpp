@@ -1245,6 +1245,903 @@ void test_java_error_outside_catch() {
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
+// --- Java 匿名类/lambda/生命周期覆写 (stage-3 W3) -------------------------
+
+// Java 匿名类/lambda/生命周期覆写绑定：Runnable 与 OnClickListener
+// （单方法接口）、View（setOnClickListener）、Worker（类基：work 重载
+// + final/static 方法 + 两个构造器）、TwoMethod（双方法接口，负向）、
+// FinalBox（final 类，负向）、Bundle/Intent/Configuration（生命周期
+// 参数类型）。
+BindingTable make_java_bindings() {
+  BindingTable t;
+  Diagnostics d;
+  BindingOptions opts;
+  auto add = [&](const std::string& name, const std::string& super,
+                 std::vector<ParsedMethod> methods = {},
+                 uint16_t flags = 0x0021) {
+    ParsedClass pc;
+    pc.binary_name = name;
+    pc.super_name = super;
+    pc.access_flags = flags;
+    pc.major = 52;
+    pc.methods = std::move(methods);
+    pc.sha256 = "test-" + name;
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = name + ".class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  };
+  auto meth = [&](const std::string& name, const std::string& desc,
+                  uint16_t flags = 0x0001) {
+    ParsedMethod m;
+    m.name = name;
+    m.descriptor = desc;
+    m.access_flags = flags;
+    std::vector<JvmTypeRef> params;
+    JvmTypeRef ret;
+    std::string err;
+    if (!ParseMethodDescriptor(desc, &params, &ret, &err)) {
+      std::cerr << "bad test descriptor " << desc << "\n";
+      std::abort();
+    }
+    m.param_types = std::move(params);
+    m.return_type = ret;
+    return m;
+  };
+  add("java/lang/Object", "");
+  add("java/lang/Runnable", "java/lang/Object",
+      {meth("run", "()V", 0x0401)}, 0x0601);
+  add("android/view/View$OnClickListener", "java/lang/Object",
+      {meth("onClick", "(Landroid/view/View;)V", 0x0401)}, 0x0601);
+  add("android/view/View", "java/lang/Object",
+      {meth("setOnClickListener",
+            "(Landroid/view/View$OnClickListener;)V")});
+  add("com/example/Worker", "java/lang/Object",
+      {meth("<init>", "()V"),
+       meth("<init>", "(Ljava/lang/Runnable;)V"),
+       meth("work", "()V"),
+       meth("work", "(I)V"),
+       meth("stop", "()V", 0x0011),    // public + final
+       meth("helper", "()V", 0x0009),  // public + static
+       meth("takeTwo", "(Lcom/example/TwoMethod;)V")});
+  add("com/example/TwoMethod", "java/lang/Object",
+      {meth("a", "()V", 0x0401), meth("b", "()V", 0x0401)}, 0x0601);
+  add("com/example/FinalBox", "java/lang/Object", {}, 0x0031);
+  add("android/os/Bundle", "java/lang/Object");
+  add("android/content/Intent", "java/lang/Object");
+  add("android/content/res/Configuration", "java/lang/Object");
+  return t;
+}
+
+JavaVarDecl* java_var_decl(Builder& b, const std::string& type,
+                           const std::string& name, AstExpr* init = nullptr) {
+  auto* d = b.mk<JavaVarDecl>();
+  d->type = b.tref(type);
+  d->name = name;
+  d->init = init;
+  return d;
+}
+
+BinaryExpr* java_binary(Builder& b, BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+  auto* e = b.mk<BinaryExpr>();
+  e->op = op;
+  e->lhs = lhs;
+  e->rhs = rhs;
+  return e;
+}
+
+JavaAnonMethod* java_anon_method(Builder& b, const std::string& name,
+                                 std::vector<Param> params,
+                                 BlockStmt* body,
+                                 const std::string& ret = "void") {
+  auto* m = b.mk<JavaAnonMethod>();
+  m->modifiers = {"public"};
+  m->return_type = b.tref(ret);
+  m->name = name;
+  m->params = std::move(params);
+  m->body = body;
+  return m;
+}
+
+JavaNewExpr* java_anon_new(Builder& b, const std::string& type,
+                           std::vector<JavaAnonMethod*> methods,
+                           std::vector<AstExpr*> args = {}) {
+  auto* e = b.mk<JavaNewExpr>();
+  e->type = b.tref(type);
+  e->args = std::move(args);
+  e->is_anonymous = true;
+  e->anon_methods = std::move(methods);
+  return e;
+}
+
+JavaLambdaExpr::LambdaParam lambda_param(Builder& b, const std::string& name,
+                                        const std::string& type = "") {
+  JavaLambdaExpr::LambdaParam p;
+  p.name = name;
+  p.type = type.empty() ? nullptr : b.tref(type);
+  return p;
+}
+
+JavaLambdaExpr* java_lambda_expr(
+    Builder& b, std::vector<JavaLambdaExpr::LambdaParam> params,
+    AstExpr* body_expr) {
+  auto* e = b.mk<JavaLambdaExpr>();
+  e->params = std::move(params);
+  e->body_expr = body_expr;
+  return e;
+}
+
+JavaLambdaExpr* java_lambda_block(
+    Builder& b, std::vector<JavaLambdaExpr::LambdaParam> params,
+    BlockStmt* body_block) {
+  auto* e = b.mk<JavaLambdaExpr>();
+  e->params = std::move(params);
+  e->body_block = body_block;
+  return e;
+}
+
+JavaRefExpr* java_ref_name(Builder& b, const std::string& name) {
+  auto* e = b.mk<JavaRefExpr>();
+  e->ref.kind = CodeRefKind::Name;
+  e->ref.text = name;
+  return e;
+}
+
+JavaLifecycleMethod* java_lifecycle(
+    Builder& b, const std::string& name, std::vector<Param> params,
+    BlockStmt* body, std::vector<std::string> modifiers = {"protected"},
+    const std::string& ret = "void") {
+  auto* m = b.mk<JavaLifecycleMethod>();
+  m->modifiers = std::move(modifiers);
+  m->return_type = b.tref(ret);
+  m->name = name;
+  m->params = std::move(params);
+  m->body = body;
+  return m;
+}
+
+// run_java 的变体：类带一个文本字段（#引用点捕获测试用）。
+SemaResult run_java_field(Builder& b, std::vector<AstStmt*> stmts,
+                          BindingTable& bindings) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(stmts))));
+  cu->classes.push_back(c);
+  return run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+}
+
+// 在 Activity 派生类的方法体 @code 块内跑生命周期声明（方法体形态）。
+SemaResult run_lifecycle_body(Builder& b, std::vector<AstStmt*> stmts,
+                              BindingTable& bindings,
+                              bool with_title_field = false) {
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  if (with_title_field) {
+    VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+    field_decl->is_field = true;
+    c->members.push_back(field_decl);
+  }
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(stmts))));
+  cu->classes.push_back(c);
+  return run_sema_with_bindings(b, {{cu_lib, "活动.t"}, {cu, "主.t"}},
+                                bindings);
+}
+
+// 在 Activity 派生类的类体 @code 块内跑生命周期声明（类体形态）。
+SemaResult run_lifecycle_class(Builder& b, std::vector<AstStmt*> members,
+                               BindingTable& bindings) {
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  for (AstStmt* m : members) c->members.push_back(m);
+  cu->classes.push_back(c);
+  return run_sema_with_bindings(b, {{cu_lib, "活动.t"}, {cu, "主.t"}},
+                                bindings);
+}
+
+void test_java_anon_runnable_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable", {java_anon_method(b, "run", {}, b.block({}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_runnable_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_base_binary == "java/lang/Runnable" &&
+            nw->anon_method_name == "run" &&
+            nw->anon_method_descriptor == "()V" &&
+            nw->anon_captures.empty(),
+        "java_anon_runnable_writeback",
+        nw->anon_base_binary + "/" + nw->anon_method_name + "/" +
+            nw->anon_method_descriptor);
+}
+
+void test_java_anon_onclick_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 语料主形态：内部类用点号拼写（View.OnClickListener），须经
+  // simple_name 解析（resolve_java_type_name 的 W3 修复）。
+  JavaNewExpr* nw = java_anon_new(
+      b, "View.OnClickListener",
+      {java_anon_method(b, "onClick",
+                        params_of(b.param("v", b.tref("View"))),
+                        b.block({}))});
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "View", "view", java_new(b, "View")),
+       java_expr_stmt(
+           b, b.call(b.ident("view"), "setOnClickListener", {nw}))},
+      bindings);
+  check(r.ok, "java_anon_onclick_ok", r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_base_binary == "android/view/View$OnClickListener" &&
+            nw->anon_method_name == "onClick" &&
+            nw->anon_method_descriptor == "(Landroid/view/View;)V",
+        "java_anon_onclick_writeback",
+        nw->anon_base_binary + "/" + nw->anon_method_name + "/" +
+            nw->anon_method_descriptor);
+}
+
+void test_java_anon_multi_method_count() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "TwoMethod",
+                            {java_anon_method(b, "a", {}, b.block({})),
+                             java_anon_method(b, "b", {}, b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_multi_method_count",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_multi_method_interface() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "TwoMethod",
+                            {java_anon_method(b, "a", {}, b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_multi_method_interface",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_signature_mismatch_name() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "Runnable",
+                            {java_anon_method(b, "execute", {},
+                                             b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_signature_mismatch_name",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_signature_mismatch_params() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "Runnable",
+                            {java_anon_method(
+                                b, "run",
+                                params_of(b.param("x", b.tref("int"))),
+                                b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_signature_mismatch_params",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_final_base() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "FinalBox",
+                            {java_anon_method(b, "run", {}, b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_final_base",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_class_base_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Worker", {java_anon_method(b, "work", {}, b.block({}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_class_base_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_base_binary == "com/example/Worker" &&
+            nw->anon_method_name == "work" &&
+            nw->anon_method_descriptor == "()V",
+        "java_anon_class_base_writeback",
+        nw->anon_base_binary + "/" + nw->anon_method_name + "/" +
+            nw->anon_method_descriptor);
+}
+
+void test_java_anon_class_base_overload_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Worker",
+      {java_anon_method(b, "work", params_of(b.param("x", b.tref("int"))),
+                        b.block({}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_class_base_overload_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_method_name == "work" &&
+            nw->anon_method_descriptor == "(I)V",
+        "java_anon_class_base_overload_writeback",
+        nw->anon_method_descriptor);
+}
+
+void test_java_anon_class_base_no_such_method() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "Worker",
+                            {java_anon_method(b, "nope", {}, b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_class_base_no_such_method",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_class_base_final_method() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "Worker",
+                            {java_anon_method(b, "stop", {}, b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_class_base_final_method",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_class_base_static_method() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "Worker",
+                            {java_anon_method(b, "helper", {},
+                                             b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_class_base_static_method",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_nesting_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* inner = java_anon_new(
+      b, "Runnable", {java_anon_method(b, "run", {}, b.block({}))});
+  JavaNewExpr* outer = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(b, "run", {}, b.block({java_expr_stmt(b, inner)}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, outer)}, bindings);
+  check(r.ok, "java_anon_nesting_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_anon_nesting_too_deep() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* inner = java_anon_new(
+      b, "Runnable", {java_anon_method(b, "run", {}, b.block({}))});
+  JavaNewExpr* mid = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(b, "run", {}, b.block({java_expr_stmt(b, inner)}))});
+  JavaNewExpr* outer = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(b, "run", {}, b.block({java_expr_stmt(b, mid)}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, outer)}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_nesting_too_deep",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_capture_readonly_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {},
+          b.block({java_var_decl(b, "int", "y",
+                                 java_binary(b, BinaryOp::Add, b.ident("x"),
+                                             b.lit(1)))}))});
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)), java_expr_stmt(b, nw)},
+      bindings);
+  check(r.ok, "java_anon_capture_readonly_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_captures.size() == 1 &&
+            !nw->anon_captures[0].is_ref &&
+            nw->anon_captures[0].name == "x" &&
+            nw->anon_captures[0].field_name == "__cap_x",
+        "java_anon_capture_readonly_writeback",
+        "captures=" + std::to_string(nw->anon_captures.size()));
+}
+
+void test_java_anon_capture_none_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {}, b.block({java_var_decl(b, "int", "y", b.lit(1))}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_capture_none_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_captures.empty(), "java_anon_capture_none_writeback",
+        "captures=" + std::to_string(nw->anon_captures.size()));
+}
+
+void test_java_anon_capture_ref_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {}, b.block({java_expr_stmt(b, java_ref_name(b, "标题"))}))});
+  SemaResult r = run_java_field(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_capture_ref_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_captures.size() == 1 &&
+            nw->anon_captures[0].is_ref &&
+            nw->anon_captures[0].field_name == "__capref_0",
+        "java_anon_capture_ref_writeback",
+        "captures=" + std::to_string(nw->anon_captures.size()));
+}
+
+void test_java_anon_capture_local_shadow() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {},
+          b.block({java_var_decl(b, "int", "x", b.lit(1)),
+                   java_var_decl(b, "int", "y", b.ident("x"))}))});
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)), java_expr_stmt(b, nw)},
+      bindings);
+  check(r.ok, "java_anon_capture_local_shadow",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_captures.empty(), "java_anon_capture_local_shadow_writeback",
+        "captures=" + std::to_string(nw->anon_captures.size()));
+}
+
+void test_java_anon_capture_writeback() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {},
+          b.block({java_expr_stmt(
+              b, java_binary(b, BinaryOp::Assign, b.ident("x"), b.lit(6)))}))});
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)), java_expr_stmt(b, nw)},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_capture_writeback",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_capture_post_assign() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {},
+          b.block({java_var_decl(b, "int", "y", b.ident("x"))}))});
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)), java_expr_stmt(b, nw),
+       java_expr_stmt(
+           b, java_binary(b, BinaryOp::Assign, b.ident("x"), b.lit(6)))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_capture_post_assign",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_this_in_anon_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {}, b.block({java_expr_stmt(b, b.ident("this"))}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_this_in_anon_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_super_as_value() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b, {java_var_decl(b, "Object", "o", b.ident("super"))}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-301"), "java_super_as_value",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_call_arg_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(
+      b, {lambda_param(b, "v", "View")}, b.ident("v"));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "View", "view", java_new(b, "View")),
+       java_expr_stmt(
+           b, b.call(b.ident("view"), "setOnClickListener", {lam}))},
+      bindings);
+  check(r.ok, "java_lambda_call_arg_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(lam->lambda_target_binary == "android/view/View$OnClickListener" &&
+            lam->lambda_method_name == "onClick" &&
+            lam->lambda_method_descriptor == "(Landroid/view/View;)V",
+        "java_lambda_call_arg_writeback",
+        lam->lambda_target_binary + "/" + lam->lambda_method_name + "/" +
+            lam->lambda_method_descriptor);
+}
+
+void test_java_lambda_call_arg_untyped_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  IdentifierExpr* body_ident = b.ident("v");
+  JavaLambdaExpr* lam =
+      java_lambda_expr(b, {lambda_param(b, "v")}, body_ident);
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "View", "view", java_new(b, "View")),
+       java_expr_stmt(
+           b, b.call(b.ident("view"), "setOnClickListener", {lam}))},
+      bindings);
+  const Symbol* sym = expr_symbol(body_ident);
+  check(r.ok && sym != nullptr && sym->type != nullptr &&
+            sym->type->qualified_name == "android.view.View",
+        "java_lambda_call_arg_untyped_ok",
+        r.ok ? "param type not inferred from interface"
+             : dump_diags(r.diags));
+}
+
+void test_java_lambda_var_init_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(b, {}, b.lit(1));
+  SemaResult r = run_java(
+      b, {java_var_decl(b, "Runnable", "r", lam)}, bindings);
+  check(r.ok, "java_lambda_var_init_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(lam->lambda_target_binary == "java/lang/Runnable" &&
+            lam->lambda_method_name == "run" &&
+            lam->lambda_method_descriptor == "()V",
+        "java_lambda_var_init_writeback",
+        lam->lambda_target_binary + "/" + lam->lambda_method_name);
+}
+
+void test_java_lambda_block_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_block(
+      b, {}, b.block({java_var_decl(b, "int", "y", b.lit(1))}));
+  SemaResult r = run_java(
+      b, {java_var_decl(b, "Runnable", "r", lam)}, bindings);
+  check(r.ok, "java_lambda_block_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lambda_unknown_target() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(b, {}, b.lit(1));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "y",
+                     java_binary(b, BinaryOp::Add, b.lit(1), lam))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_lambda_unknown_target",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_param_count_mismatch() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(
+      b,
+      {lambda_param(b, "v", "View"), lambda_param(b, "i", "int")},
+      b.ident("v"));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "View", "view", java_new(b, "View")),
+       java_expr_stmt(
+           b, b.call(b.ident("view"), "setOnClickListener", {lam}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_lambda_param_count_mismatch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_param_type_mismatch() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam =
+      java_lambda_expr(b, {lambda_param(b, "v", "int")}, b.ident("v"));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "View", "view", java_new(b, "View")),
+       java_expr_stmt(
+           b, b.call(b.ident("view"), "setOnClickListener", {lam}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_lambda_param_type_mismatch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_multi_method_target() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(b, {lambda_param(b, "x")}, b.ident("x"));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "Worker", "w", java_new(b, "Worker")),
+       java_expr_stmt(b, b.call(b.ident("w"), "takeTwo", {lam}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_lambda_multi_method_target",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_capture_readonly_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(
+      b, {},
+      java_binary(b, BinaryOp::Add, b.ident("x"), b.lit(1)));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)),
+       java_var_decl(b, "Runnable", "r", lam)},
+      bindings);
+  check(r.ok, "java_lambda_capture_readonly_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(lam->lambda_captures.size() == 1 &&
+            !lam->lambda_captures[0].is_ref &&
+            lam->lambda_captures[0].name == "x" &&
+            lam->lambda_captures[0].field_name == "__cap_x",
+        "java_lambda_capture_readonly_writeback",
+        "captures=" + std::to_string(lam->lambda_captures.size()));
+}
+
+void test_java_lambda_capture_writeback() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_block(
+      b, {},
+      b.block({java_expr_stmt(
+          b, java_binary(b, BinaryOp::Assign, b.ident("x"), b.lit(6)))}));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)),
+       java_var_decl(b, "Runnable", "r", lam)},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_lambda_capture_writeback",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_ctor_arg_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(b, {}, b.lit(1));
+  JavaNewExpr* nw = b.mk<JavaNewExpr>();
+  nw->type = b.tref("Worker");
+  nw->args = {lam};
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_lambda_ctor_arg_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(lam->lambda_target_binary == "java/lang/Runnable" &&
+            lam->lambda_method_name == "run",
+        "java_lambda_ctor_arg_writeback", lam->lambda_target_binary);
+}
+
+void test_java_lifecycle_oncreate_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("savedInstanceState", b.tref("Bundle"))),
+      b.block({}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(r.ok, "java_lifecycle_oncreate_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_super_call_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  CallExpr* super_call = b.call(b.ident("super"), "onCreate",
+                                {b.ident("savedInstanceState")});
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("savedInstanceState", b.tref("Bundle"))),
+      b.block({java_expr_stmt(b, super_call)}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(r.ok, "java_lifecycle_super_call_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_ref_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("savedInstanceState", b.tref("Bundle"))),
+      b.block({java_expr_stmt(b, java_ref_name(b, "标题"))}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings, true);
+  check(r.ok, "java_lifecycle_ref_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_class_member_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("savedInstanceState", b.tref("Bundle"))),
+      b.block({}));
+  SemaResult r = run_lifecycle_class(b, {lm}, bindings);
+  check(r.ok, "java_lifecycle_class_member_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_param_type_mismatch() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("x", b.tref("int"))), b.block({}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_param_type_mismatch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_two_param() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate",
+      params_of(b.param("b", b.tref("Bundle")),
+                b.param("p", b.tref("PersistableBundle"))),
+      b.block({}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_two_param",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_non_void_return() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}),
+      {"protected"}, "int");
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_non_void_return",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_narrowed_visibility() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}),
+      {"private"});
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_narrowed_visibility",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_public_widening_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}),
+      {"public"});
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(r.ok, "java_lifecycle_public_widening_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_duplicate() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm1 = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}));
+  JavaLifecycleMethod* lm2 = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}));
+  SemaResult r = run_lifecycle_class(b, {b.block({lm1, lm2})}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_duplicate",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_non_activity() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}));
+  SemaResult r = run_java(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_non_activity",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_super_outside() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  CallExpr* super_call =
+      b.call(b.ident("super"), "onCreate", {b.ident("x")});
+  SemaResult r = run_java(b, {java_expr_stmt(b, super_call)}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_super_outside",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_super_wrong_arity() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  CallExpr* super_call = b.call(b.ident("super"), "onCreate", {});
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))),
+      b.block({java_expr_stmt(b, super_call)}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_super_wrong_arity",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
 int main() {
   test_name_local_shadows_field();
   test_name_same_package();
@@ -1292,6 +2189,52 @@ int main() {
   test_java_error_code_multi();
   test_java_error_info_ok();
   test_java_error_outside_catch();
+  test_java_anon_runnable_ok();
+  test_java_anon_onclick_ok();
+  test_java_anon_multi_method_count();
+  test_java_anon_multi_method_interface();
+  test_java_anon_signature_mismatch_name();
+  test_java_anon_signature_mismatch_params();
+  test_java_anon_final_base();
+  test_java_anon_class_base_ok();
+  test_java_anon_class_base_overload_ok();
+  test_java_anon_class_base_no_such_method();
+  test_java_anon_class_base_final_method();
+  test_java_anon_class_base_static_method();
+  test_java_anon_nesting_ok();
+  test_java_anon_nesting_too_deep();
+  test_java_anon_capture_readonly_ok();
+  test_java_anon_capture_none_ok();
+  test_java_anon_capture_ref_ok();
+  test_java_anon_capture_local_shadow();
+  test_java_anon_capture_writeback();
+  test_java_anon_capture_post_assign();
+  test_java_this_in_anon_ok();
+  test_java_super_as_value();
+  test_java_lambda_call_arg_ok();
+  test_java_lambda_call_arg_untyped_ok();
+  test_java_lambda_var_init_ok();
+  test_java_lambda_block_ok();
+  test_java_lambda_unknown_target();
+  test_java_lambda_param_count_mismatch();
+  test_java_lambda_param_type_mismatch();
+  test_java_lambda_multi_method_target();
+  test_java_lambda_capture_readonly_ok();
+  test_java_lambda_capture_writeback();
+  test_java_lambda_ctor_arg_ok();
+  test_java_lifecycle_oncreate_ok();
+  test_java_lifecycle_super_call_ok();
+  test_java_lifecycle_ref_ok();
+  test_java_lifecycle_class_member_ok();
+  test_java_lifecycle_param_type_mismatch();
+  test_java_lifecycle_two_param();
+  test_java_lifecycle_non_void_return();
+  test_java_lifecycle_narrowed_visibility();
+  test_java_lifecycle_public_widening_ok();
+  test_java_lifecycle_duplicate();
+  test_java_lifecycle_non_activity();
+  test_java_lifecycle_super_outside();
+  test_java_lifecycle_super_wrong_arity();
   std::cout << "sema: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

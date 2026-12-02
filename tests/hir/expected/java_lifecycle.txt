@@ -1,0 +1,12 @@
+; module 测试
+; file 0 = 活动.t
+; file 1 = 主.t
+class 结绳.安卓.活动 {
+}
+class 示例.演示.主窗口 : 结绳.安卓.活动 {
+  field 标题: 文本
+  func 示例.演示.主窗口.创建完毕(本对象) -> 空 ; @0:1:1
+  func 示例.演示.主窗口.onCreate(本对象: android.os.Bundle, savedInstanceState) -> 空 [生命周期覆写] ; @0:1:1
+    super.onCreate(savedInstanceState) ; @0:1:1
+    本对象.标题 ; @0:1:1
+}

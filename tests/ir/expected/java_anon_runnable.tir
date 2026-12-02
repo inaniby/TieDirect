@@ -1,0 +1,18 @@
+; module 测试
+; ir_version 1
+; file 0 = 主.t
+class 示例.主窗口 {
+  method 创建完毕 (this: 示例.主窗口) -> 空 [vtable 0]
+}
+func 示例.主窗口.创建完毕(本对象: 示例.主窗口) -> void ; @0:1:1
+bb0: ; @0:1:1
+  store_local slot0:本对象 = param0 ; @0:1:1
+  %t0: 示例.主窗口$1 = synth_new 示例.主窗口$1 ; @0:1:1
+  return ; @0:1:1
+synthetic class 示例.主窗口$1 : java.lang.Object implements java.lang.Runnable {
+  ; super_ctor_args 0
+}
+func 示例.主窗口$1.run(本对象: 示例.主窗口$1) -> void ; @0:1:1
+bb0: ; @0:1:1
+  store_local slot0:本对象 = param0 ; @0:1:1
+  return ; @0:1:1

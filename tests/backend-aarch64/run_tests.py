@@ -96,6 +96,18 @@ def main():
         os.path.join(REPO, "src", "backend-dex", "dex_verify.cpp"),
         os.path.join(REPO, "src", "backend-dex", "dex_debug.cpp"),
         os.path.join(REPO, "src", "backend-dex", "carrier_templates.cpp"),
+        os.path.join(REPO, "src", "backend-dex", "synth_classes.cpp"),
+        # Stage-3 W3: synth_classes.cpp calls BindingTable::find_class
+        # (TD-D-121); the binding sources are self-contained (no sema).
+        os.path.join(REPO, "src", "binding", "binding_table.cpp"),
+        os.path.join(REPO, "src", "binding", "class_file.cpp"),
+        os.path.join(REPO, "src", "binding", "descriptor.cpp"),
+        os.path.join(REPO, "src", "binding", "r_table.cpp"),
+        os.path.join(REPO, "src", "binding", "zip_reader.cpp"),
+        os.path.join(REPO, "src", "binding", "hash_util.cpp"),
+        os.path.join(REPO, "src", "binding", "dt_parser.cpp"),
+        os.path.join(REPO, "src", "binding", "dt_validator.cpp"),
+        os.path.join(REPO, "src", "binding", "dependency.cpp"),
         # Integration: the real Diagnostics lives in common (the
         # provisional sema/ast.h it replaced was header-only).
         os.path.join(common_dir, "diagnostics.cpp"),

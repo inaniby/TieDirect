@@ -6,6 +6,7 @@
 #include <set>
 
 #include "backend-dex/dex_debug.h"
+#include "backend-dex/synth_classes.h"
 #include "common/utf8.h"
 
 namespace tiedirect {
@@ -545,6 +546,13 @@ bool needs_activity(const IrModule& ir) {
       return true;
     }
   }
+  // Stage-3 W3: synthetic classes / lifecycle overrides imply the
+  // Activity (the app entry and the class-loader host); without it a
+  // program using only anon classes / lifecycle overrides would get
+  // no DEX at all.
+  if (!ir.synthetic_classes.empty()) return true;
+  for (const IrFunction& fn : ir.functions)
+    if (fn.is_lifecycle_override) return true;
   return false;
 }
 
@@ -564,7 +572,8 @@ bool needs_receiver(const IrModule& ir) {
 
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                           const BindingTable* bindings, Diagnostics& diags) {
-  (void)bindings;  // 第 3 段父类核对（TD-D-111）用；第 2 段不消费。
+  // 第 3 段 W3：bindings 供 attach_synthetic_classes 作 TD-D-121 类名
+  // 冲突核对；第 3 段父类核对（TD-D-111）仍待 W4。
   CarrierSet set;
   bool want_activity = needs_activity(ir);
   bool want_receiver = needs_receiver(ir);
@@ -631,6 +640,11 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     skeleton.classes.push_back(cls);
   }
 
+  // 第 3 段 W3：合成内部类与生命周期覆写进骨架（<init> 体留空，待排
+  // 表后由 fill_synthetic_methods 填索引；其余方法在 attach 时已完整）。
+  if (!attach_synthetic_classes(ir, skeleton, bindings, diags))
+    return CarrierSet{};
+
   DexRefTables tables = build_ref_tables(skeleton, diags);
   if (diags.has_errors()) return CarrierSet{};
   auto check_idx = [&diags](int idx, const std::string& what) {
@@ -640,8 +654,18 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     }
   };
 
-  // 填方法体（索引此时已确定）。
+  // 填方法体（索引此时已确定）。合成类由 fill_synthetic_methods 填
+  // <init>（其余方法在 attach 时已完整），现有循环跳过合成类。
+  auto is_synthetic_class = [&ir](const std::string& binary_name) {
+    for (const IrSyntheticClass& sc : ir.synthetic_classes)
+      if (synthetic_binary_name(sc.qualified_name) == binary_name)
+        return true;
+    return false;
+  };
+  if (!fill_synthetic_methods(skeleton, ir, tables, diags))
+    return CarrierSet{};
   for (CarrierClass& cls : skeleton.classes) {
+    if (is_synthetic_class(cls.binary_name)) continue;
     std::string desc = class_descriptor(cls.binary_name);
     std::string super_desc = class_descriptor(cls.super_name);
     for (CarrierMethod& m : cls.methods) {

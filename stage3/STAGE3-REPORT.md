@@ -336,3 +336,191 @@
 - 校验器 `handler_entries` 的“处理块内”判定用“pc ≥ 首个处理块入口”
   近似（处理块代码排在正常代码之后）；仅对 throw 指令断言，不对
   invoke 断言（框架调用可能抛异常）。
+
+## W3：匿名类/lambda → 合成内部类 + 生命周期覆写（sema → HIR → IR → DEX）
+
+### 交付
+
+- 全量套件 **2709/2709**（W2 基线 2539，+170）：sema 107（+58）、
+  hir 25（+12）、ir 68（+21）、dex 964（+79：carrier 150（+51）、
+  emit 707（+21）、verify 107（+7））；其余与 W2 一致：native 567、
+  binding 105、cli 73、lexer 7、manifest 109、packaging 179、parser 9、
+  permission 5、runtime 490、e2e 1。
+- 链路：sema（`check_java_anon` / `check_java_lambda` /
+  `check_java_lifecycle` / `check_java_super_call` + 捕获跟踪器）→
+  HIR（`HirSyntheticClass` / `SyntheticNew` / `is_super_call` /
+  `is_lifecycle_override`）→ IR（`IrOp::SynthNew` /
+  `IrOp::CallSuper`，`IrSyntheticClass`，`is_lifecycle_override`）→
+  DEX（`synth_classes.*` attach + fill，`<init>` 模板 + 功能方法桩体
+  + 生命周期覆写桩体，发射器自验项 61、校验器断言 131）。
+- 形态覆盖：单方法接口匿名类（Runnable、View.OnClickListener 点号
+  形态）、类基匿名类（Worker）、lambda 表达式体/块体/带类型参数、
+  捕获（@code 局部只读、#引用点、无捕获、`this`）、生命周期覆写
+  （方法体 @code 形态 + 类体 @code 形态、super 调用、#引用点）。
+
+### 新诊断码定稿（全仓核对空闲，C-18）
+
+- **TD-D-121**：合成内部类 `Enclosing$N` 与用户自有类重名（绑定表
+  类或骨架已有类），不静默改名。核对：此前全仓仅设计稿 §3.4/§3.6、
+  附录 A 与 W2 报告暂定清单提到，无代码/测试使用；现为 W3 定稿。
+- **TD-F-510**（匿名类/lambda 超边界）、**TD-F-511**（生命周期覆写
+  错误）——W1 已定，W3 启用；设计 §3.6/§3.7 写的 TD-F-507/508 已被
+  占用，W1 已改用 510/511。
+- **TD-D-109**（引用缺失）：复用既有码——带参父类构造（W3 不决议）
+  与生命周期覆写无载体 Activity 时报此码。
+- **TD-D-107**（类型描述符非法）：复用——合成字段/方法签名无 DEX
+  描述符（Task/Ptr 等结绳专有类型）。
+- **TD-I-102**：复用——HIR 降法失败（sema 写回缺失、非生命周期
+  super 调用、裸 Java 调用、Java 语法调结绳方法等）。
+- **TD-I-101 / TD-I-103**：复用——IR 校验器（SynthNew 目标不在合成
+  类表 → 101；实参数量/捕获类型/CallSuper 接收者 → 103）。
+- **TD-D-114**（发射器自验失败，新增自验项 61：iput 字段引用越界）、
+  **TD-D-115**（校验器失败，新增校验项 131：iput 字段引用越界）。
+
+### 设计偏差（逐条）
+
+1. **捕获字段命名（`__capref_<N>`，防碰撞）**：设计未定 #引用点捕获
+   字段的命名。初版 `__cap_ref<N>` 会与名为 `ref0` 的标识符捕获
+   `__cap_ref0` 碰撞；现改为 `__capref_<N>`（第 6 字符为 'r'，与
+   `__cap_<名>` 的 '_' 区分，构造上无碰撞）。
+2. **节点精确的捕获改写（sema 标注，取代按名改写）**：设计未定 HIR
+   如何把体内的捕获引用改写为字段读。按名查表有遮挡漏洞（体内同名
+   局部会误改）。现 sema 在引用节点上标注（`AstExpr.is_java_capture`
+   / `java_capture_field` / `java_capture_type`，取最内层匿名体的字
+   段），HIR 按节点标注改写；创建点取值仍按名/引用点查包围体的改写表
+   （嵌套情形：捕获值本身是包围体的捕获时读包围合成实例字段）。
+3. **effectively-final 与“捕获后赋值不影响已捕获值”的张力**：设计
+   §3.6 说捕获后原变量再赋值不影响已捕获的值（拷贝语义），任务书要求
+   包围方法内捕获局部在初始化后再赋值即报 TD-F-510。按任务书（更严）
+   实现：`JavaCaptureTracker` 在同一体/跟踪器生命期内记录全部赋值点，
+   体外赋值 → TD-F-510（`finish`），体内写回 → TD-F-510（`pop_anon`）。
+   拷贝语义本身仍成立（SyntheticNew 在创建点取值）。
+4. **合成类无构造器 HirFunction（W3 形态）**：设计 §3.4 预期合成类含
+   构造器函数；W3 的 HIR/IR 合成类只含功能方法，不含构造器函数——
+   `<init>` 是 DEX 模板（无参 super 构造 + iput 捕获字段），不由
+   HirFunction 降法产生。构造器决议与带参父类构造是 W4 的事（带参时
+   DEX 报 TD-D-109）。
+5. **功能方法访问标志一律 public**：HIR 不携带匿名方法的可见性；接
+   口实现本就须 public，类基覆写放宽可见性亦合法，故 DEX 侧功能方法
+   统一 ACC_PUBLIC。W4 如需精确还原父类可见性再补。
+6. **生命周期覆写体在 W3 是桩体**：IR 已完整降法（含 CallSuper 与
+   #引用点），但 DEX 侧只发 return-void 桩体（W4 把 IR 体真正编译为
+   Dalvik 码后替换）。任务书“DEX 侧直接发射”在 W3 指方法本身（签名/
+   标志/归属）直接发射，不进合成方法；方法体代码生成是 W4 的合成方法
+   工作。
+7. **`this` 在匿名体内的类型**：sema 把 Java `this` 定为包围类类型，
+   但合成方法运行时的接收者是合成实例。IR 侧 `load_local` 改走
+   `this_value`（按函数所属类取类型），使 `this` 裸值形态通过校验；
+   `this` 作 Java 调用接收者或作实参传入时仍按包围类类型核对（语义
+   上角是 W4 议题：合成实例不是包围类实例）。
+8. **校验器子类型兼容**：IR 校验器原先要求实参/槽位/返回值/字段值类
+   型严格相等，合成实例（类型 `Enclosing$N`）无法流入接口类型槽位。
+   现 `value_compatible` 接受子类型：合成类实现接口/继承父类、普通类
+   走基链（直接匹配；接口的超接口与 Java 超链多步须绑定表，校验器没
+   有，W4 再议）。StoreElem 与 SynthNew 捕获值仍严格相等（数组元素型
+   不变、捕获值须与字段型逐项一致）。
+
+### 实现决策（补充设计未定处）
+
+- **捕获跟踪器**：`JavaCaptureTracker`（sema.cpp）：栈式匿名体入口
+  （节点、体作用域、捕获标识符/#引用点、体内赋值）+ 方法级赋值表；
+  `attribute_callable_body` / `check_java_lifecycle` /
+  `attribute_event_block_ctx` 三处建/收跟踪器（保存恢复式）。捕获按
+  首次引用源码顺序定字段序；标识符捕获 `__cap_<名>`，#引用点捕获
+  `__capref_<N>`（N 为该体序号）。
+- **内类解析修复（既有 bug，W3 必需）**：`resolve_java_type_name`
+  的简单名扫描只比二进制末段（`View$OnClickListener`），从不比
+  `ClassRecord.simple_name`（绑定表已算好，剥 `$` 前缀得
+  `OnClickListener`），于是语料主形态 `new View.OnClickListener()`
+  报 TD-F-301。已修：扫描亦比 simple_name（sema 测试
+  `java_anon_onclick_ok` 改用真实点号形态验证）。
+- **HIR 捕获改写表保留**：`LowerCtx.java_captured_names/refs` 仍用于
+  `capture_value_expr` 的创建点取值（嵌套匿名类的捕获值本身是包围体
+  捕获时读包围字段）；体内的引用改写走节点标注（见偏差 2）。
+- **CallExpr Java 拦截放宽**：原先只拦截接收者为已绑定 Java 类的调
+  用；`this.foo()` 会漏进结绳通用路径产出无 callee 的残 Call。现
+  `expr_callee == nullptr` 且 callee 为字段访问时一律走 Desugar Java
+  路径（内置调用有 expr_callee，不受影响；未绑定接收者在
+  `lower_java_call` 内报 TD-I-102）。
+- **生命周期收集**：`lower_class` 末尾收集类体 @code（直接声明或含它
+  的 BlockStmt）与方法体/属性体 @code 内的声明（递归进 If/循环/
+  Match/Java if/for/while/try），经 `desugar_lifecycle_override` 降为
+  带标志的 HirFunction；`lower_stmt` 内仍跳过（不产方法体 HIR）。
+- **IR 合成类形态**：`IrSyntheticClass`（点分名、父类、接口、捕获字
+  段、`super_ctor_arg_count`、功能方法）；`IrModule.synthetic_classes`
+  按 HIR 顺序（不排序，DEX 同序发射）。
+  `IrFunction.is_lifecycle_override` 随方法进 `module.functions`（虚
+  表照常编号）。
+- **DEX `<init>` 模板**：invoke-direct super `<init>()V`（无参；带参
+  → TD-D-109）+ 每捕获字段一条 iput（宽类型占双寄存器，寄存器布局按
+  宽计）+ return-void；`registers_size = ins_size = 1 + 捕获宽和`，
+  `outs_size = 1`。iput 操作码按 AOSP Dalvik 表（0x59 int、0x5a
+  wide、0x5b object、0x5c boolean、0x5d byte、0x5f short；char 无
+  IrType 形态，I16 一律 short）。
+- **DEX 桩体返回**：void → return-void；引用 → const/4 v0,#0 +
+  return-object；int/bool/byte/short/float → const/4 + return；
+  long/double → const-wide/16 v0,#0 + return-wide（避用 const-wide
+  0x18，两表均未收该 opcode）。
+- **iput 进两表**：发射器 `emit_opcode_units` 与校验器
+  `verify_opcode_units` 均新增 0x59–0x5f（22c，2 码元，三份独立拼写，
+  D-INT-30）；字段引用越界检查：发射器自验项 61、校验器断言 131（此
+  前两表只认 iget-wide 0x53）。
+- **TD-D-121 核对点**：`attach_synthetic_classes` 内对绑定表
+  （`find_class` 按二进制名）与骨架已有类双查；`needs_activity` 扩
+  展：合成类或生命周期覆写即建 Activity（应用入口与类加载宿主）。
+- **attach/fill 分工与指针失效教训**：attach 在排表前把合成类
+  （`<init>` 留空）与生命周期覆写桩体写进骨架，fill 在排表后填
+  `<init>` 索引；现有填表循环跳过合成类（按 IR 合成名识别）。实现中
+  曾把 Activity 指针取在 push_back 之前，vector 重分配后指针悬空、
+  覆写方法悄悄丢失（测试抓获）；现 lookup 移到全部 push_back 之后。
+- **测试基建**：DEX 套件新增绑定源编译（`binding_table.cpp` 等 9 个，
+  `tests/dex/run_tests.py` 的 BINDING 表）；packaging 与
+  backend-aarch64 套件补 `synth_classes.cpp` 进编译列表
+  （backend-aarch64 另补绑定源，因 `find_class` 需链接）。
+
+### 套件（新增断言数）
+
+- sema 107/107（+58；45 个新测试函数：匿名类 Runnable/OnClickListener
+  点号形态/多方法计数/多方法接口/签名名不符/签名参数不符/final 基类/
+  类基正常/类基重载/类基无此方法/类基 final 方法/类基 static 方法/嵌
+  套一层正常/嵌套超层/捕获只读/无捕获/捕获 #引用点/捕获局部遮挡/捕获
+  写回/捕获后赋值/`this`/super 作值；lambda 调用实参/无类型参数/变量
+  初始化/块体/未知目标/参数个数不符/参数类型不符/多方法目标/捕获只读/
+  捕获写回/构造器实参；生命周期 onCreate/super 调用/#引用点/类体形态/
+  参数类型不符/2 参/非 void 返回/缩小可见性/public 放宽/重复覆写/非
+  Activity 类/生命周期体外 super/super 参数个数不符；暴露内类解析
+  bug，已修）。
+- hir 25/25（+12；4 个新黄金：`java_anon_runnable`（合成类 +
+  `合成创建`）、`java_anon_onclick`（捕获字段 `__capref_0`/`__cap_n`
+  + 创建点取值 `本对象.标题, n` + binding 调用）、`java_lambda`
+  （$1/$2/$3 三合成类，表达式体 `返回 42`）、`java_lifecycle`
+  （`[生命周期覆写]` + `super.onCreate` + `本对象.标题`）；类基匿名
+  类、lambda 捕获、`this`、类体生命周期覆写子串断言）。
+- ir 68/68（+21；4 个新黄金 `*.tir`（SynthNew/call_super/合成类节）；
+  9 个校验变异：SynthNew 合法/未知类 → TD-I-101/实参数量 → TD-I-103/
+  捕获类型 → TD-I-103/合成字段读未知字段 → TD-I-101；CallSuper 合法/
+  接收者错类 → TD-I-103/无接收者 → TD-I-101/实参数量 → TD-I-103；暴
+  露校验器子类型兼容缺口，已补 `value_compatible`）。
+- dex 964/964（+79）：carrier 150/150（+51；合成类骨架精确码元
+  （`<init>` 8 码元：invoke-direct + iput + iput-object + return-void）、
+  字段标志 0x12、功能方法桩体、生命周期覆写标志/描述符/行号、仅合成
+  类亦建 Activity、TD-D-121 绑定分支/骨架分支、带参父类构造 →
+  TD-D-109）；emit 707/707（+21；合成 DEX 过独立校验器、`<init>`/run/
+  onCreate 精确码元与寄存器数、两次发射逐字节一致、iput 越界 →
+  TD-D-114 自验项 61）；verify 107/107（+7；合成 DEX 好例通过、iput
+  越界 → 校验项 131、iput 改未知 opcode → 校验项 60）。
+- 其余套件数不变：native 567、binding 105、cli 73、lexer 7、manifest
+  109、packaging 179、parser 9、permission 5、runtime 490、e2e 1。
+
+### 已知遗留（W4 接管，不修）
+
+- 合成方法体代码生成：功能方法与生命周期覆写在 DEX 侧现为桩体；W4
+  把 IR 体编译为 Dalvik 码（合成方法归属、两后端接线）。
+- IR `CallBinding` 仍丢 receiver 操作数（W2 遗留）；Java `new T(args)`
+  的 `<init>` 调用仍是 W4（W3 只把实参留在 SyntheticNew 操作数里，
+  `super_ctor_arg_count` 拆分供 W4 用）。
+- 捕获 effectively-final 只在同一体/跟踪器生命期内核对：生命周期体
+  的跟踪器看不到包围结绳方法在 @code 块之后的赋值（跨方法缺口）。
+- 捕获字段类型无 DEX 形态（Task/Ptr）→ TD-D-107；校验器子类型只认直
+  接接口/父类与普通类基链，接口超接口与 Java 超链多步不认。
+- 字段初始器等非方法上下文无跟踪器，捕获检查在彼处跳过（边界）。

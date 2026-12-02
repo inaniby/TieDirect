@@ -97,6 +97,64 @@ bool HirBuilder::class_has_init(const std::string& qualified_name) const {
   return classes_with_init_.count(qualified_name) != 0;
 }
 
+// 收集语句树内的生命周期覆写声明（第 3 段 W3）：方法体 @code 块内
+// 的声明是方法体的直接子语句（或含它的 BlockStmt 的子语句）；为稳
+// 妥起见递归进复合语句（If/循环/Match/Java if/for/while/try）。
+void collect_lifecycle_methods(
+    const AstStmt* s, std::vector<const JavaLifecycleMethod*>* out) {
+  if (s == nullptr) return;
+  if (auto* lm = dynamic_cast<const JavaLifecycleMethod*>(s)) {
+    out->push_back(lm);
+    return;
+  }
+  if (auto* b = dynamic_cast<const BlockStmt*>(s)) {
+    for (const AstStmt* sub : b->stmts) collect_lifecycle_methods(sub, out);
+    return;
+  }
+  if (auto* is = dynamic_cast<const IfStmt*>(s)) {
+    collect_lifecycle_methods(is->then_block, out);
+    for (const auto& ei : is->else_ifs)
+      collect_lifecycle_methods(ei.block, out);
+    collect_lifecycle_methods(is->else_block, out);
+    return;
+  }
+  if (auto* l = dynamic_cast<const LoopStmt*>(s)) {
+    collect_lifecycle_methods(l->body, out);
+    return;
+  }
+  if (auto* m = dynamic_cast<const MatchStmt*>(s)) {
+    for (const auto& arm : m->arms)
+      collect_lifecycle_methods(arm.block, out);
+    collect_lifecycle_methods(m->else_block, out);
+    return;
+  }
+  if (auto* jis = dynamic_cast<const JavaIfStmt*>(s)) {
+    collect_lifecycle_methods(jis->then_block, out);
+    for (const auto& ei : jis->else_ifs)
+      collect_lifecycle_methods(ei.block, out);
+    collect_lifecycle_methods(jis->else_block, out);
+    return;
+  }
+  if (auto* jf = dynamic_cast<const JavaForStmt*>(s)) {
+    collect_lifecycle_methods(jf->body, out);
+    return;
+  }
+  if (auto* jw = dynamic_cast<const JavaWhileStmt*>(s)) {
+    collect_lifecycle_methods(jw->body, out);
+    return;
+  }
+  if (auto* jdw = dynamic_cast<const JavaDoWhileStmt*>(s)) {
+    collect_lifecycle_methods(jdw->body, out);
+    return;
+  }
+  if (auto* jt = dynamic_cast<const JavaTryStmt*>(s)) {
+    collect_lifecycle_methods(jt->try_block, out);
+    for (const auto& c : jt->catches) collect_lifecycle_methods(c.block, out);
+    collect_lifecycle_methods(jt->finally_block, out);
+    return;
+  }
+}
+
 std::unique_ptr<HirClass> HirBuilder::lower_class(
     const ClassDecl& cls, const AstCompilationUnit& unit,
     const std::string& file_path, const std::string& concrete_name,
@@ -368,6 +426,39 @@ std::unique_ptr<HirClass> HirBuilder::lower_class(
     fn->signature.this_type =
         table_.interner().class_type(hc->qualified_name);
     hc->methods.push_back(std::move(fn));
+  }
+  // 生命周期覆写方法（第 3 段 W3）：类体 @code 块（直接的
+  // JavaLifecycleMethod 成员，或含它的 BlockStmt 成员）与方法体 @code
+  // 块内的声明，降为带 is_lifecycle_override 标志的同名方法（DEX 侧
+  // 直接发射到 TieDirectActivity，不进合成方法）。Sema 已核对归属与
+  // 签名（TD-F-511）；此处失败即 TD-I-102。
+  {
+    std::vector<const JavaLifecycleMethod*> lifecycle_methods;
+    for (AstNode* member : cls.members) {
+      if (auto* lm = dynamic_cast<JavaLifecycleMethod*>(member)) {
+        lifecycle_methods.push_back(lm);
+      } else if (auto* b = dynamic_cast<BlockStmt*>(member)) {
+        collect_lifecycle_methods(b, &lifecycle_methods);
+      } else if (auto* m = dynamic_cast<MethodDecl*>(member)) {
+        collect_lifecycle_methods(m->body, &lifecycle_methods);
+      } else if (auto* pr = dynamic_cast<PropertyReadDecl*>(member)) {
+        collect_lifecycle_methods(pr->body, &lifecycle_methods);
+      } else if (auto* pw = dynamic_cast<PropertyWriteDecl*>(member)) {
+        collect_lifecycle_methods(pw->body, &lifecycle_methods);
+      }
+    }
+    for (const JavaLifecycleMethod* lm : lifecycle_methods) {
+      auto fn = desugar_.desugar_lifecycle_override(
+          *lm, ctx,
+          [this](const AstStmt* s, const LowerCtx& c) {
+            return lower_stmt(s, c);
+          });
+      if (fn == nullptr) {
+        failed_ = true;
+        continue;
+      }
+      hc->methods.push_back(std::move(fn));
+    }
   }
   if (failed_) return nullptr;
   return hc;
@@ -718,7 +809,9 @@ std::unique_ptr<HirStmt> HirBuilder::lower_stmt(const AstStmt* s,
     return lowered;
   }
   // ---- @code Java 子集（第 3 段 W2）----
-  // 生命周期覆写是 W3（TD-F-511）；W2 跳过（不报错、不产 HIR）。
+  // 生命周期覆写（W3）：方法体 @code 块内的声明不在此方法的 HIR 体
+  // 内（它是类的一个方法）；lower_class 收集方法体与类体中的声明并
+  // 降为带 is_lifecycle_override 标志的 HirFunction。此处跳过。
   if (dynamic_cast<const JavaLifecycleMethod*>(s) != nullptr) {
     return nullptr;
   }
@@ -1044,10 +1137,32 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     return out;
   }
   if (auto* id = dynamic_cast<const IdentifierExpr*>(e)) {
+    // 匿名体内的捕获变量（sema 已在节点上标注，节点精确——同名局部
+    // 遮挡不误改）改写为对合成实例字段的读（W3）。
+    if (id->is_java_capture) {
+      auto out = std::make_unique<HirExpr>();
+      out->kind = HirExpr::Kind::FieldRead;
+      out->range = e->range;
+      out->name = id->java_capture_field;
+      out->type = desugar_.subst_type(
+          static_cast<const Type*>(id->java_capture_type), ctx);
+      auto recv = std::make_unique<HirExpr>();
+      recv->kind = HirExpr::Kind::Local;
+      recv->name = "本对象";
+      recv->range = e->range;
+      // 接收者类型取合成类（IR 按它找字段）；不在匿名体内时取包围类。
+      recv->type = !ctx.java_synthetic_class.empty()
+                       ? table_.interner().class_type(
+                             ctx.java_synthetic_class)
+                       : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
+      out->object = std::move(recv);
+      return out;
+    }
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::Local;
     out->range = e->range;
-    if (id->name == "本对象") {
+    // `this` 与 `本对象` 同为本对象（W3：Java `this` 解析为包围类类型）。
+    if (id->name == "本对象" || id->name == "this") {
       out->name = "本对象";
     } else {
       const Symbol* sym = expr_symbol(e);
@@ -1075,29 +1190,24 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     return out;
   }
   if (auto* call_e = dynamic_cast<const CallExpr*>(e)) {
-    // Java binding call: no Tiecode callee resolved by Sema, and the
-    // receiver is a field access on a bound Java class -> Desugar's
-    // Java call path (is_binding Call). Other calls take the generic
-    // Tiecode path below.
+    // Java 调用：Sema 未决议为结绳调用（expr_callee 为空）且接收者为
+    // 字段访问时，一律走 Desugar 的 Java 路径——绑定调用（接收者为已
+    // 绑定 Java 类）、super 调用（生命周期体内）、其余未绑定接收者
+    // （this./结绳类等）在 lower_java_call 内报 TD-I-102（W4 接手）。
+    // 只按已绑定类拦截会把 this.foo() 漏进下面的结绳通用路径，产出
+    // 无 callee 的残 Call（W3 修）。
     if (expr_callee(e) == nullptr) {
-      if (auto* fa = dynamic_cast<const FieldAccessExpr*>(call_e->callee)) {
-        const Type* rt = expr_type(fa->object);
-        if (rt != nullptr && rt->kind == TypeKind::Class) {
-          std::string binary = rt->qualified_name;
-          std::replace(binary.begin(), binary.end(), '.', '/');
-          if (bindings_.find_class(binary) != nullptr) {
-            auto lowered = desugar_.desugar_java_expr(
-                e, ctx,
-                [this](const AstExpr* ex, const LowerCtx& c) {
-                  return lower_expr(ex, c);
-                },
-                [this](const AstStmt* st, const LowerCtx& c) {
-                  return lower_stmt(st, c);
-                });
-            if (lowered == nullptr) failed_ = true;
-            return lowered;
-          }
-        }
+      if (dynamic_cast<const FieldAccessExpr*>(call_e->callee) != nullptr) {
+        auto lowered = desugar_.desugar_java_expr(
+            e, ctx,
+            [this](const AstExpr* ex, const LowerCtx& c) {
+              return lower_expr(ex, c);
+            },
+            [this](const AstStmt* st, const LowerCtx& c) {
+              return lower_stmt(st, c);
+            });
+        if (lowered == nullptr) failed_ = true;
+        return lowered;
       }
     }
     // Receiver: bare Ident = implicit this; FieldAccess = its object.

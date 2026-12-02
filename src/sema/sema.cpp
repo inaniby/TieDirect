@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "ast_util.h"
+#include "common/lifecycle_table.h"
 
 namespace tiedirect {
 
@@ -91,6 +92,44 @@ bool stmt_has_subscribe(const AstStmt& s) {
   return false;
 }
 }  // namespace
+
+// @code Java 匿名类/lambda 捕获跟踪器（第 3 段 W3；声明见 sema.h）。
+// 方法体/生命周期体检查时由调用方在栈上创建，挂在 Ctx::java_captures
+// 上；方法体检查结束时 java_capture_finish() 评 effectively-final。
+struct JavaCaptureTracker {
+  struct IdentCapture {
+    std::string name;
+    const Type* type = nullptr;
+    SourceRange range;  // 首次引用位置
+    uint64_t seq = 0;   // 引用顺序号（写回时与 #引用点按源序合并）
+  };
+  struct RefCapture {
+    CodeRefKind kind = CodeRefKind::Name;
+    std::string text;
+    const Type* type = nullptr;
+    SourceRange range;  // 首次引用位置
+    uint64_t seq = 0;
+    const CodeRef* ref = nullptr;
+  };
+  struct AnonEntry {
+    AstNode* node = nullptr;  // JavaNewExpr 或 JavaLambdaExpr（非 const：
+    // 体检查结束时写回捕获）
+    SourceRange range;
+    // 该匿名体绑参数的作用域（仅体检查期间有效；pop 时置空）。
+    const Scope* body_scope = nullptr;
+    std::vector<IdentCapture> captured_idents;  // 首次引用顺序
+    std::vector<RefCapture> captured_refs;      // 首次引用顺序
+    // 体内给捕获变量赋值的点（名 -> 首次赋值位置）。
+    std::vector<std::pair<std::string, SourceRange>> assigned_inside;
+  };
+  std::vector<AnonEntry> anons;
+  std::vector<AstNode*> stack;  // 正在检查的匿名节点（最内层在尾）
+  // @code 局部变量在包围方法体内的全部赋值点：名 -> (位置，所在匿名
+  // 节点或空 = 匿名体外）。声明自身的初始化器不是赋值，不记。
+  std::map<std::string, std::vector<std::pair<SourceRange, AstNode*>>>
+      assignments;
+  uint64_t next_seq = 1;
+};
 
 void Sema::set_debug_build(bool debug_build) {
   debug_build_ = debug_build;
@@ -725,6 +764,42 @@ void Sema::attribute_class(SemaFile& file, ClassDecl& cls) {
       attribute_property_write(file, cls, *pw);
     } else if (auto* eb = dynamic_cast<EventBlockDecl*>(member)) {
       attribute_event_block(file, cls, *eb);
+    } else if (auto* lm = dynamic_cast<JavaLifecycleMethod*>(member)) {
+      // 类体 @code 块只含一个生命周期方法声明时，parse_statements_top
+      // 直接返回该方法节点（非 BlockStmt）。
+      Ctx ctx;
+      ctx.unit = file.unit;
+      ctx.cls = cls_sym;
+      ctx.file_path = file.file_path;
+      check_java_lifecycle(*lm, ctx);
+    } else if (auto* b = dynamic_cast<BlockStmt*>(member)) {
+      // 类体 @code 块：只许含生命周期覆写方法声明；其余 Java 语句在
+      // 类体无处可挂，报 TD-F-504（A 子集外形态）。
+      Ctx ctx;
+      ctx.unit = file.unit;
+      ctx.cls = cls_sym;
+      ctx.file_path = file.file_path;
+      for (AstStmt* s : b->stmts) {
+        if (s == nullptr) continue;
+        if (auto* lm = dynamic_cast<JavaLifecycleMethod*>(s)) {
+          check_java_lifecycle(*lm, ctx);
+        } else if (dynamic_cast<JavaTryStmt*>(s) != nullptr ||
+                   dynamic_cast<JavaThrowStmt*>(s) != nullptr ||
+                   dynamic_cast<JavaVarDecl*>(s) != nullptr ||
+                   dynamic_cast<JavaExprStmt*>(s) != nullptr ||
+                   dynamic_cast<JavaReturnStmt*>(s) != nullptr ||
+                   dynamic_cast<JavaIfStmt*>(s) != nullptr ||
+                   dynamic_cast<JavaForStmt*>(s) != nullptr ||
+                   dynamic_cast<JavaWhileStmt*>(s) != nullptr ||
+                   dynamic_cast<JavaDoWhileStmt*>(s) != nullptr ||
+                   dynamic_cast<JavaBreakStmt*>(s) != nullptr ||
+                   dynamic_cast<JavaContinueStmt*>(s) != nullptr) {
+          diags_.error("TD-F-504",
+                       "类体 @code 块内只许写生命周期覆写方法声明",
+                       s->range, file.file_path);
+        }
+        // 其余形态（B 的 CodeStmt 等）沿用既有处理：不由本分支检查。
+      }
     }
     // CodeStmt members: resolved in check paths that contain them.
   }
@@ -897,7 +972,14 @@ void Sema::attribute_callable_body(SemaFile& file, const Symbol* sym,
     return;
   }
   if (body == nullptr) return;
+  // @code 匿名类/lambda 捕获跟踪（第 3 段 W3）：体检查期间挂在 ctx 上，
+  // 结束时评 effectively-final（TD-F-510）。
+  JavaCaptureTracker captures;
+  JavaCaptureTracker* saved_captures = ctx.java_captures;
+  ctx.java_captures = &captures;
   check_stmt(*body, ctx);
+  java_capture_finish(ctx);
+  ctx.java_captures = saved_captures;
   // Missing-return check (design §2.7.2): a method with a return type
   // whose body contains no `返回` at all may fall off the end.
   if (ctx.return_type != nullptr &&
@@ -1074,7 +1156,13 @@ void Sema::attribute_event_block_ctx(
       class_qualified_name, target_name, eb.event_name, number,
       eb.handler_qualified_name, eb.range});
   };
+  // @code 匿名类/lambda 捕获跟踪（第 3 段 W3，与方法体同例）。
+  JavaCaptureTracker captures;
+  JavaCaptureTracker* saved_captures = ctx.java_captures;
+  ctx.java_captures = &captures;
   run();
+  java_capture_finish(ctx);
+  ctx.java_captures = saved_captures;
   ctx.scope = saved;
 }
 
@@ -1488,8 +1576,10 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
     // 循环内外由解析期按 loop_depth_ 判定（TD-F-201），sema 不重查。
     return;
   }
-  if (dynamic_cast<JavaLifecycleMethod*>(&s) != nullptr) {
-    // 生命周期覆写检查是 W3 的事（TD-F-511）；W2 只跳过。
+  if (auto* lm = dynamic_cast<JavaLifecycleMethod*>(&s)) {
+    // 方法体 @code 块内的生命周期方法（第 3 段 W3）：归属看类不看位置
+    // （parser 金例即此形态）；类体 @code 块由 attribute_class 处理。
+    check_java_lifecycle(*lm, ctx);
     return;
   }
   if (dynamic_cast<EventBlockDecl*>(&s) != nullptr) {
@@ -1691,7 +1781,11 @@ const ClassRecord* Sema::resolve_java_type_name(const std::string& name,
     std::string last = rec.binary_name;
     size_t s = last.rfind('/');
     if (s != std::string::npos) last = last.substr(s + 1);
-    if (last != simple) continue;
+    // Inner classes: the binary last segment is "Outer$Inner" but the
+    // simple name is "Inner" (the binding table strips the '$' prefix);
+    // both spellings must match, so `new View.OnClickListener()` (the
+    // corpus's dominant anon-class form) resolves (第 3 段 W3).
+    if (last != simple && rec.simple_name != simple) continue;
     ++count;
     bool is_java_lang = rec.binary_name.rfind("java/lang/", 0) == 0;
     if (found == nullptr || (is_java_lang && !found_java_lang)) {
@@ -1734,23 +1828,10 @@ const Type* java_type_from_ref(Sema& sema, TypeInterner& interner,
 }
 
 void Sema::check_java_var_decl(JavaVarDecl& d, Ctx& ctx) {
-  const Type* init_type = nullptr;
-  if (d.init != nullptr) init_type = check_java_expr(d.init, ctx);
+  // The declared type is resolved first: a lambda initializer needs it
+  // as its target interface (第 3 段 W3).
   const Type* var_type = nullptr;
-  if (d.is_var) {
-    if (d.init == nullptr) {
-      // 解析期已报 TD-F-512；sema 不再重复报。
-      return;
-    }
-    if (init_type == nullptr) {
-      diags_.error("TD-F-512",
-                   "var 声明“" + d.name +
-                       "”无法从初始化表达式推断类型",
-                   d.range, ctx.file_path);
-      return;
-    }
-    var_type = init_type;
-  } else if (d.type != nullptr) {
+  if (!d.is_var && d.type != nullptr) {
     var_type = java_type_from_ref(*this, interner_, d.type);
     if (var_type == nullptr) {
       // Fall back to the Tiecode type resolver (a @code local may be
@@ -1761,8 +1842,37 @@ void Sema::check_java_var_decl(JavaVarDecl& d, Ctx& ctx) {
     if (var_type == nullptr) {
       diags_.error("TD-F-301", "未找到类型“" + d.type->name + "”", d.range,
                    ctx.file_path);
+      // Still check the init (for #ref resolution) with no lambda target.
+      if (d.init != nullptr) (void)check_java_expr(d.init, ctx);
       return;
     }
+  }
+  const Type* init_type = nullptr;
+  if (d.init != nullptr) {
+    if (auto* lam = dynamic_cast<JavaLambdaExpr*>(d.init)) {
+      init_type = check_java_lambda(*lam, ctx, var_type);
+    } else {
+      init_type = check_java_expr(d.init, ctx);
+    }
+  }
+  if (d.is_var) {
+    if (d.init == nullptr) {
+      // 解析期已报 TD-F-512；sema 不再重复报。
+      return;
+    }
+    if (init_type == nullptr) {
+      // A lambda init already reported TD-F-510 (no target to infer
+      // from); do not add a second error (TD-F-512) for the same failure.
+      if (dynamic_cast<JavaLambdaExpr*>(d.init) == nullptr) {
+        diags_.error("TD-F-512",
+                     "var 声明“" + d.name +
+                         "”无法从初始化表达式推断类型",
+                     d.range, ctx.file_path);
+      }
+      return;
+    }
+    var_type = init_type;
+  } else if (d.type != nullptr) {
     if (init_type != nullptr) {
       checker_.check_assignable(init_type, var_type, d.init->range,
                                 ctx.file_path);
@@ -1968,6 +2078,723 @@ void Sema::check_java_throw(JavaThrowStmt& t, Ctx& ctx) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// @code Java 匿名类/lambda/生命周期覆写（第 3 段 W3）
+// ---------------------------------------------------------------------------
+
+// Java TypeRef -> JVM 描述符（泛型擦除；失败时返回空串，不报诊断）。
+std::string java_type_ref_descriptor(Sema& sema, const TypeRef* ref) {
+  if (ref == nullptr) return "";
+  if (ref->array_element != nullptr) {
+    std::string elem = java_type_ref_descriptor(sema, ref->array_element);
+    if (elem.empty()) return "";
+    return "[" + elem;
+  }
+  if (ref->is_empty) return "V";
+  static const std::pair<const char*, const char*> kPrim[] = {
+      {"void", "V"}, {"boolean", "Z"}, {"byte", "B"}, {"short", "S"},
+      {"char", "C"}, {"int", "I"}, {"long", "J"}, {"float", "F"},
+      {"double", "D"}, {"String", "Ljava/lang/String;"}};
+  for (const auto& kv : kPrim)
+    if (ref->name == kv.first) return kv.second;
+  const ClassRecord* rec = sema.resolve_java_type_name(ref->name, nullptr);
+  if (rec == nullptr) return "";
+  return "L" + rec->binary_name + ";";
+}
+
+// 方法描述符的参数个数（扫描 '(' 与 ')' 之间：对象以 ';' 结尾，数组
+// 以 '[' 开头，基本类型各占 1 字符）。
+size_t count_descriptor_params(const std::string& descriptor) {
+  size_t open = descriptor.find('(');
+  size_t close = descriptor.find(')', open);
+  if (open == std::string::npos || close == std::string::npos) return 0;
+  size_t count = 0;
+  for (size_t i = open + 1; i < close;) {
+    char c = descriptor[i];
+    if (c == 'L') {
+      size_t semi = descriptor.find(';', i);
+      if (semi == std::string::npos) return count;
+      i = semi + 1;
+    } else if (c == '[') {
+      ++i;  // 数组维数：继续扫元素类型
+    } else {
+      ++i;
+    }
+    ++count;
+  }
+  return count;
+}
+
+// 收集接口的全部抽象方法（含继承的接口；同名同描述符去重）。
+void collect_abstract_methods(const BindingTable& bindings,
+                              const ClassRecord& iface,
+                              std::vector<const MethodInfo*>* out,
+                              std::set<std::string>* seen) {
+  for (const MethodInfo& m : iface.methods) {
+    if (!m.is_abstract) continue;
+    if (seen->insert(m.name + m.descriptor).second) out->push_back(&m);
+  }
+  for (const std::string& parent : iface.interfaces) {
+    if (const ClassRecord* rec = bindings.find_class(parent))
+      collect_abstract_methods(bindings, *rec, out, seen);
+  }
+}
+
+// Tiecode 类类型 -> 绑定表记录；非类类型/未绑定时返回空。
+const ClassRecord* java_class_record_of(const Type* type,
+                                        const BindingTable& bindings) {
+  if (type == nullptr || type->kind != TypeKind::Class) return nullptr;
+  std::string binary = type->qualified_name;
+  std::replace(binary.begin(), binary.end(), '.', '/');
+  return bindings.find_class(binary);
+}
+
+// 沿超类链找指定签名的方法（含本类；接口默认方法不在链上）。
+const MethodInfo* find_method_on_chain(const BindingTable& bindings,
+                                       const ClassRecord& start,
+                                       const std::string& name,
+                                       const std::string& descriptor) {
+  const ClassRecord* cur = &start;
+  while (cur != nullptr) {
+    for (const MethodInfo& m : cur->methods)
+      if (m.name == name && m.descriptor == descriptor) return &m;
+    if (cur->super_name.empty()) return nullptr;
+    cur = bindings.find_class(cur->super_name);
+  }
+  return nullptr;
+}
+
+// 捕获跟踪：按节点找登记项（线性查找；方法体内匿名节点数极少）。
+JavaCaptureTracker::AnonEntry* find_capture_entry(JavaCaptureTracker* tr,
+                                                  AstNode* node) {
+  if (tr == nullptr) return nullptr;
+  for (auto& entry : tr->anons)
+    if (entry.node == node) return &entry;
+  return nullptr;
+}
+
+// 登记项的捕获按首次引用源码顺序合并（标识符捕获与 #引用点捕获交错）。
+// #引用点字段名取 "__capref_<N>"（第 6 字符为 'r'，与标识符捕获的
+// "__cap_<名>"（第 6 字符为 '_'）永不重合——ast.h 原注的 "__cap_ref<N>"
+// 与名为 ref0/ref1…… 的局部变量重合，已改；见 W3 报告偏差 7）。
+std::vector<JavaCapture> capture_list_of(
+    const JavaCaptureTracker::AnonEntry& entry) {
+  std::vector<std::pair<uint64_t, JavaCapture>> all;
+  for (const auto& c : entry.captured_idents) {
+    JavaCapture jc;
+    jc.name = c.name;
+    jc.type = c.type;
+    jc.is_ref = false;
+    jc.ref = nullptr;
+    jc.field_name = "__cap_" + c.name;
+    all.push_back({c.seq, jc});
+  }
+  for (size_t i = 0; i < entry.captured_refs.size(); ++i) {
+    const auto& c = entry.captured_refs[i];
+    JavaCapture jc;
+    jc.name = "";
+    jc.type = c.type;
+    jc.is_ref = true;
+    jc.ref = c.ref;
+    jc.field_name = "__capref_" + std::to_string(i);
+    all.push_back({c.seq, jc});
+  }
+  std::sort(all.begin(), all.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::vector<JavaCapture> out;
+  out.reserve(all.size());
+  for (auto& p : all) out.push_back(p.second);
+  return out;
+}
+
+void Sema::java_capture_record_ident(AstExpr* node, const std::string& name,
+                                     const Type* type, SourceRange range,
+                                     Ctx& ctx) {
+  JavaCaptureTracker* tr = ctx.java_captures;
+  if (tr == nullptr || tr->stack.empty()) return;
+  // 找定义作用域：沿作用域链向上。
+  const Scope* def_scope = nullptr;
+  for (const Scope* s = ctx.scope; s != nullptr; s = s->parent) {
+    if (s->vars.count(name) != 0) {
+      def_scope = s;
+      break;
+    }
+  }
+  if (def_scope == nullptr) return;  // 不是 @code 局部（结绳名等）
+  // 由内向外登记：每层匿名体（定义在其体作用域外的）都记一笔；节点
+  // 标注取最内层（首个命中）的合成字段（"__cap_<名>"）。
+  bool annotated = false;
+  for (size_t i = tr->stack.size(); i-- > 0;) {
+    JavaCaptureTracker::AnonEntry* entry =
+        find_capture_entry(tr, tr->stack[i]);
+    if (entry == nullptr || entry->body_scope == nullptr) continue;
+    // 定义在该匿名体作用域内（参数/体局部）即不是该体的捕获：沿作用
+    // 域链向上，先遇到定义作用域还是体作用域定胜负（定义作用域与体
+    // 作用域为同一作用域时是参数，也不是捕获）。
+    bool defined_inside = false;
+    for (const Scope* s = ctx.scope; s != nullptr; s = s->parent) {
+      if (s == def_scope) {
+        defined_inside = true;
+        break;
+      }
+      if (s == entry->body_scope) {
+        defined_inside = false;
+        break;
+      }
+    }
+    if (defined_inside) continue;
+    bool seen = false;
+    for (const auto& c : entry->captured_idents)
+      if (c.name == name) {
+        seen = true;
+        break;
+      }
+    if (!seen) {
+      entry->captured_idents.push_back(JavaCaptureTracker::IdentCapture{
+          name, type, range, tr->next_seq++});
+    }
+    if (!annotated && node != nullptr) {
+      node->is_java_capture = true;
+      node->java_capture_field = "__cap_" + name;
+      node->java_capture_type = type;
+      annotated = true;
+    }
+  }
+}
+
+void Sema::java_capture_record_ref(AstExpr* node, const CodeRef& ref,
+                                   const Type* type, Ctx& ctx) {
+  JavaCaptureTracker* tr = ctx.java_captures;
+  if (tr == nullptr || tr->stack.empty()) return;
+  // 由内向外登记：每层匿名体都记一笔；节点标注取最内层（首个命中）
+  // 的合成字段（"__capref_<N>"，N 为该体捕获 #引用点的序号）。
+  bool annotated = false;
+  for (size_t i = tr->stack.size(); i-- > 0;) {
+    JavaCaptureTracker::AnonEntry* entry =
+        find_capture_entry(tr, tr->stack[i]);
+    if (entry == nullptr) continue;
+    size_t index = entry->captured_refs.size();
+    bool seen = false;
+    for (size_t j = 0; j < entry->captured_refs.size(); ++j) {
+      if (entry->captured_refs[j].kind == ref.kind &&
+          entry->captured_refs[j].text == ref.text) {
+        seen = true;
+        index = j;
+        break;
+      }
+    }
+    if (!seen) {
+      entry->captured_refs.push_back(JavaCaptureTracker::RefCapture{
+          ref.kind, ref.text, type, ref.range, tr->next_seq++, &ref});
+    }
+    if (!annotated && node != nullptr) {
+      node->is_java_capture = true;
+      node->java_capture_field = "__capref_" + std::to_string(index);
+      node->java_capture_type = type;
+      annotated = true;
+    }
+  }
+}
+
+void Sema::java_capture_record_assign(const std::string& name,
+                                      SourceRange range, Ctx& ctx) {
+  JavaCaptureTracker* tr = ctx.java_captures;
+  if (tr == nullptr) return;
+  AstNode* inside = tr->stack.empty() ? nullptr : tr->stack.back();
+  tr->assignments[name].push_back({range, inside});
+  if (inside == nullptr) return;
+  JavaCaptureTracker::AnonEntry* entry = find_capture_entry(tr, inside);
+  if (entry == nullptr) return;
+  for (const auto& a : entry->assigned_inside)
+    if (a.first == name) return;
+  entry->assigned_inside.push_back({name, range});
+}
+
+void Sema::java_capture_pop_anon(AstNode* node, Ctx& ctx) {
+  JavaCaptureTracker* tr = ctx.java_captures;
+  if (tr != nullptr && !tr->stack.empty() && tr->stack.back() == node)
+    tr->stack.pop_back();
+  if (tr == nullptr) return;
+  JavaCaptureTracker::AnonEntry* entry = find_capture_entry(tr, node);
+  if (entry == nullptr) return;
+  // 体内给捕获变量赋值（TD-F-510，Java effectively-final 规则）。
+  for (const auto& cap : entry->captured_idents) {
+    for (const auto& as : entry->assigned_inside) {
+      if (as.first == cap.name) {
+        diags_.error("TD-F-510",
+                     "匿名类/lambda 内给捕获变量“" + cap.name +
+                         "”赋值（Java effectively-final 规则）",
+                     as.second, ctx.file_path);
+      }
+    }
+  }
+  // 写回捕获（首次引用顺序；HIR 建合成字段与构造参数用）。
+  if (auto* nw = dynamic_cast<JavaNewExpr*>(node)) {
+    nw->anon_captures = capture_list_of(*entry);
+  } else if (auto* lam = dynamic_cast<JavaLambdaExpr*>(node)) {
+    lam->lambda_captures = capture_list_of(*entry);
+  }
+  entry->body_scope = nullptr;  // 体检查结束：指针失效，不再用
+}
+
+void Sema::java_capture_finish(Ctx& ctx) {
+  JavaCaptureTracker* tr = ctx.java_captures;
+  if (tr == nullptr) return;
+  // effectively-final：捕获变量在包围方法体内（匿名体外）被再次赋值。
+  for (const auto& entry : tr->anons) {
+    for (const auto& cap : entry.captured_idents) {
+      auto it = tr->assignments.find(cap.name);
+      if (it == tr->assignments.end()) continue;
+      for (const auto& site : it->second) {
+        if (site.second == entry.node) continue;  // 体内：已作写回检查
+        diags_.error("TD-F-510",
+                     "捕获变量“" + cap.name +
+                         "”在方法内被再次赋值，不满足 effectively-final"
+                         "（Java 规则）",
+                     site.first, ctx.file_path);
+      }
+    }
+  }
+}
+
+const Type* Sema::check_java_super_call(CallExpr& call,
+                                        const std::string& method_name,
+                                        Ctx& ctx) {
+  if (!ctx.in_lifecycle_body) {
+    diags_.error("TD-F-511",
+                 "super.<方法>(…) 只许在生命周期覆写方法体内使用",
+                 call.range, ctx.file_path);
+    return nullptr;
+  }
+  const LifecycleMethodInfo* lc = find_lifecycle_method(method_name);
+  if (lc == nullptr) {
+    diags_.error("TD-F-511",
+                 "super 调用只许调父类生命周期方法（“" + method_name +
+                     "”不在 13 个生命周期方法清单内）",
+                 call.range, ctx.file_path);
+    return nullptr;
+  }
+  for (AstExpr* arg : call.args)
+    if (arg != nullptr) check_java_expr(arg, ctx);
+  if (call.args.size() != count_descriptor_params(lc->descriptor)) {
+    diags_.error("TD-F-511",
+                 "super." + method_name + " 参数个数须为 " +
+                     std::to_string(
+                         count_descriptor_params(lc->descriptor)) +
+                     "（1 参形态）",
+                 call.range, ctx.file_path);
+    return nullptr;
+  }
+  set_expr_type(&call, interner_.void_type());
+  return expr_type(&call);
+}
+
+void Sema::check_java_lifecycle(JavaLifecycleMethod& m, Ctx& ctx) {
+  const LifecycleMethodInfo* lc = find_lifecycle_method(m.name);
+  if (lc == nullptr) {
+    // 解析期只接受 13 个名；直接构造的 AST 才到得了这里。
+    diags_.error("TD-F-511",
+                 "生命周期覆写只许用 13 个生命周期方法名（“" + m.name +
+                     "”不在清单内）",
+                 m.range, ctx.file_path);
+    return;
+  }
+  // 归属：只许在应用主 Activity 类内。主 Activity 类 = 派生自
+  // 结绳.安卓.活动（回退名“活动”）的类；位置不限（方法体 @code 块内
+  // 的声明同样归属其类，parser 金例即此形态）。
+  bool in_activity = false;
+  if (ctx.cls != nullptr) {
+    const Symbol* activity = table_.lookup_class("结绳.安卓.活动");
+    if (activity == nullptr) activity = table_.lookup_class("活动");
+    if (activity != nullptr) {
+      if (ctx.cls == activity || table_.is_derived_from(ctx.cls, activity))
+        in_activity = true;
+    }
+  }
+  if (!in_activity) {
+    diags_.error("TD-F-511",
+                 "生命周期覆写“" + m.name +
+                     "”只许出现在应用主 Activity 类的 @code 块内",
+                 m.range, ctx.file_path);
+    return;
+  }
+  // 重复覆写（同一类内各 @code 块累计）。
+  if (!lifecycle_seen_[ctx.cls].insert(m.name).second) {
+    diags_.error("TD-F-511",
+                 "生命周期方法“" + m.name + "”在同一类内重复覆写",
+                 m.range, ctx.file_path);
+    return;
+  }
+  // 修饰符：static/abstract 不许（final 允许）。
+  for (const std::string& mod : m.modifiers) {
+    if (mod == "static" || mod == "abstract") {
+      diags_.error("TD-F-511",
+                   "生命周期覆写方法“" + m.name + "”不得为 " + mod,
+                   m.range, ctx.file_path);
+      return;
+    }
+  }
+  // 签名：返回须为 void（缺失返回类型亦为签名不一致）。
+  if (m.return_type == nullptr) {
+    diags_.error("TD-F-511",
+                 "生命周期方法“" + m.name + "”缺少返回类型（须为 void）",
+                 m.range, ctx.file_path);
+    return;
+  }
+  if (java_type_ref_descriptor(*this, m.return_type) != "V") {
+    diags_.error("TD-F-511",
+                 "生命周期方法“" + m.name + "”返回类型须为 void",
+                 m.range, ctx.file_path);
+    return;
+  }
+  std::string param_descs;
+  bool params_ok = true;
+  for (const Param& p : m.params) {
+    std::string d =
+        p.type != nullptr ? java_type_ref_descriptor(*this, p.type) : "";
+    if (d.empty()) {
+      params_ok = false;
+      break;
+    }
+    param_descs += d;
+  }
+  if (!params_ok || "(" + param_descs + ")V" != lc->descriptor) {
+    diags_.error("TD-F-511",
+                 "生命周期方法“" + m.name + "”签名与父类不一致（须为 " +
+                     std::string(lc->descriptor) + "）",
+                 m.range, ctx.file_path);
+    return;
+  }
+  // 可见性：不得缩小（private 0 < 包内 1 < protected 2 < public 3；
+  // 缺省修饰符按包内可见计）。
+  int rank = 1;
+  for (const std::string& mod : m.modifiers) {
+    if (mod == "private") rank = 0;
+    if (mod == "protected") rank = 2;
+    if (mod == "public") rank = 3;
+  }
+  int parent_rank = lc->access == LifecycleAccess::kPublic ? 3 : 2;
+  if (rank < parent_rank) {
+    diags_.error("TD-F-511",
+                 "生命周期方法“" + m.name +
+                     "”可见性不得比父类窄（父类为 " +
+                     (lc->access == LifecycleAccess::kPublic ? "public"
+                                                             : "protected") +
+                     "）",
+                 m.range, ctx.file_path);
+    return;
+  }
+  // 体检查：参数绑入子作用域（作用域链沿用包围上下文——@code 块在词法
+  // 上位于包围方法内）；返回类型按 void；super 调用只许在体内。
+  Scope body_scope;
+  body_scope.parent = ctx.scope;
+  Scope* saved_scope = ctx.scope;
+  ctx.scope = &body_scope;
+  for (const Param& p : m.params) {
+    const Type* t = nullptr;
+    if (p.type != nullptr) t = java_type_from_ref(*this, interner_, p.type);
+    Symbol* psym = table_.add_local(p.name, SymbolKind::Param, t, p.range);
+    body_scope.vars[p.name] = psym;
+  }
+  const Type* saved_return = ctx.return_type;
+  ctx.return_type = interner_.void_type();
+  bool saved_in_lifecycle = ctx.in_lifecycle_body;
+  ctx.in_lifecycle_body = true;
+  JavaCaptureTracker captures;
+  JavaCaptureTracker* saved_captures = ctx.java_captures;
+  ctx.java_captures = &captures;
+  if (m.body != nullptr) check_stmt(*m.body, ctx);
+  java_capture_finish(ctx);
+  ctx.java_captures = saved_captures;
+  ctx.in_lifecycle_body = saved_in_lifecycle;
+  ctx.return_type = saved_return;
+  ctx.scope = saved_scope;
+}
+
+void Sema::check_java_anon(JavaNewExpr& nw, Ctx& ctx,
+                           const ClassRecord* base) {
+  if (ctx.java_anon_depth >= 2) {
+    diags_.error("TD-F-510", "匿名类/lambda 嵌套超过一层（最深 2 层）",
+                 nw.range, ctx.file_path);
+    return;
+  }
+  if (nw.anon_methods.size() != 1) {
+    diags_.error("TD-F-510",
+                 "匿名类须恰含一个方法声明（当前 " +
+                     std::to_string(nw.anon_methods.size()) + " 个）",
+                 nw.range, ctx.file_path);
+    return;
+  }
+  if (base == nullptr) {
+    diags_.error("TD-F-510",
+                 "匿名类基类型“" +
+                     (nw.type != nullptr ? nw.type->name : std::string("")) +
+                     "”未在绑定表登记（须为已绑定 Java 接口或类）",
+                 nw.range, ctx.file_path);
+    return;
+  }
+  if (base->is_final) {
+    diags_.error("TD-F-510",
+                 "匿名类基类型“" + base->binary_name +
+                     "”为 final 类，不可继承",
+                 nw.range, ctx.file_path);
+    return;
+  }
+  if (base->is_enum || base->is_annotation) {
+    diags_.error("TD-F-510",
+                 "匿名类基类型“" + base->binary_name +
+                     "”为枚举/注解，不可作匿名类基类型",
+                 nw.range, ctx.file_path);
+    return;
+  }
+  JavaAnonMethod* method = nw.anon_methods[0];
+  for (const std::string& mod : method->modifiers) {
+    if (mod == "static" || mod == "abstract") {
+      diags_.error("TD-F-510",
+                   "匿名类方法“" + method->name + "”不得为 " + mod,
+                   method->range, ctx.file_path);
+      return;
+    }
+  }
+  // 覆写目标签名：接口基取唯一抽象方法；类基沿超类链找同签名方法。
+  std::string method_name;
+  std::string method_descriptor;
+  const MethodInfo* target = nullptr;
+  if (base->is_interface) {
+    std::vector<const MethodInfo*> abstracts;
+    std::set<std::string> seen;
+    collect_abstract_methods(bindings_, *base, &abstracts, &seen);
+    if (abstracts.size() != 1) {
+      diags_.error("TD-F-510",
+                   "匿名类接口基“" + base->binary_name + "”含 " +
+                       std::to_string(abstracts.size()) +
+                       " 个抽象方法，不是单方法接口",
+                   nw.range, ctx.file_path);
+      return;
+    }
+    target = abstracts[0];
+    method_name = target->name;
+    method_descriptor = target->descriptor;
+    // 匿名方法签名须与接口抽象方法一致（名 + 描述符）。
+    std::string param_descs;
+    bool params_ok = true;
+    for (const Param& p : method->params) {
+      std::string d =
+          p.type != nullptr ? java_type_ref_descriptor(*this, p.type) : "";
+      if (d.empty()) {
+        params_ok = false;
+        break;
+      }
+      param_descs += d;
+    }
+    std::string ret_desc =
+        method->return_type != nullptr
+            ? java_type_ref_descriptor(*this, method->return_type)
+            : "";
+    if (!params_ok || ret_desc.empty() ||
+        method->name != method_name ||
+        "(" + param_descs + ")" + ret_desc != method_descriptor) {
+      diags_.error("TD-F-510",
+                   "匿名类方法“" + method->name +
+                       "”签名与接口抽象方法“" + method_name +
+                       method_descriptor + "”不一致",
+                   method->range, ctx.file_path);
+      return;
+    }
+  } else {
+    // 类基：先由匿名方法自身的签名定目标（参数/返回须可解析），再沿
+    // 超类链找同签名方法。
+    std::string param_descs;
+    bool params_ok = true;
+    for (const Param& p : method->params) {
+      std::string d =
+          p.type != nullptr ? java_type_ref_descriptor(*this, p.type) : "";
+      if (d.empty()) {
+        params_ok = false;
+        break;
+      }
+      param_descs += d;
+    }
+    std::string ret_desc =
+        method->return_type != nullptr
+            ? java_type_ref_descriptor(*this, method->return_type)
+            : "";
+    if (!params_ok || ret_desc.empty()) {
+      diags_.error("TD-F-510",
+                   "匿名类方法“" + method->name +
+                       "”的参数或返回类型未在绑定表登记",
+                   method->range, ctx.file_path);
+      return;
+    }
+    method_name = method->name;
+    method_descriptor = "(" + param_descs + ")" + ret_desc;
+    target = find_method_on_chain(bindings_, *base, method_name,
+                                  method_descriptor);
+    if (target == nullptr) {
+      diags_.error("TD-F-510",
+                   "匿名类方法“" + method_name + method_descriptor +
+                       "”在基类“" + base->binary_name +
+                       "”及其超类中无同签名方法",
+                   method->range, ctx.file_path);
+      return;
+    }
+    if (target->is_static) {
+      diags_.error("TD-F-510",
+                   "匿名类方法“" + method_name +
+                       "”覆写的是静态方法，不可覆写",
+                   method->range, ctx.file_path);
+      return;
+    }
+    if ((target->access_flags & 0x0010) != 0) {  // ACC_FINAL
+      diags_.error("TD-F-510",
+                   "匿名类方法“" + method_name + "”覆写的是 final 方法",
+                   method->range, ctx.file_path);
+      return;
+    }
+  }
+  // 写回：基类型 + 覆写目标（HIR 建合成内部类用）。
+  nw.anon_base_binary = base->binary_name;
+  nw.anon_method_name = method_name;
+  nw.anon_method_descriptor = method_descriptor;
+  // 体检查：参数绑入子作用域（参数类型取目标方法描述符的解析结果，
+  // 与匿名方法声明的类型一致时等价；不一致时上一步已报错返回）。
+  Scope body_scope;
+  body_scope.parent = ctx.scope;
+  Scope* saved_scope = ctx.scope;
+  ctx.scope = &body_scope;
+  {
+    std::vector<JvmTypeRef> param_types;
+    JvmTypeRef ret;
+    std::string err;
+    if (ParseMethodDescriptor(method_descriptor, &param_types, &ret, &err)) {
+      for (size_t i = 0; i < method->params.size() &&
+                         i < param_types.size();
+           ++i) {
+        const Type* t =
+            descriptor_type(param_types[i].ToDescriptor(), interner_);
+        Symbol* psym = table_.add_local(method->params[i].name,
+                                        SymbolKind::Param, t,
+                                        method->params[i].range);
+        body_scope.vars[method->params[i].name] = psym;
+      }
+    } else {
+      for (const Param& p : method->params) {
+        const Type* t =
+            p.type != nullptr ? java_type_from_ref(*this, interner_, p.type)
+                              : nullptr;
+        Symbol* psym =
+            table_.add_local(p.name, SymbolKind::Param, t, p.range);
+        body_scope.vars[p.name] = psym;
+      }
+    }
+  }
+  JavaCaptureTracker* tr = ctx.java_captures;
+  if (tr != nullptr) {
+    JavaCaptureTracker::AnonEntry entry;
+    entry.node = &nw;
+    entry.range = nw.range;
+    entry.body_scope = &body_scope;
+    tr->anons.push_back(entry);
+    tr->stack.push_back(&nw);
+  }
+  ++ctx.java_anon_depth;
+  if (method->body != nullptr) check_stmt(*method->body, ctx);
+  --ctx.java_anon_depth;
+  if (tr != nullptr) java_capture_pop_anon(&nw, ctx);
+  ctx.scope = saved_scope;
+}
+
+const Type* Sema::check_java_lambda(JavaLambdaExpr& lam, Ctx& ctx,
+                                    const Type* target_type) {
+  if (ctx.java_anon_depth >= 2) {
+    diags_.error("TD-F-510", "匿名类/lambda 嵌套超过一层（最深 2 层）",
+                 lam.range, ctx.file_path);
+    return nullptr;
+  }
+  if (target_type == nullptr) {
+    diags_.error("TD-F-510",
+                 "lambda 目标接口未知（须出现在变量声明、方法/构造参数"
+                 "等可推断目标类型的位置）",
+                 lam.range, ctx.file_path);
+    return nullptr;
+  }
+  const ClassRecord* rec = java_class_record_of(target_type, bindings_);
+  if (rec == nullptr || !rec->is_interface) {
+    diags_.error("TD-F-510",
+                 "lambda 目标类型不是已绑定接口（须为单方法接口）",
+                 lam.range, ctx.file_path);
+    return nullptr;
+  }
+  std::vector<const MethodInfo*> abstracts;
+  std::set<std::string> seen;
+  collect_abstract_methods(bindings_, *rec, &abstracts, &seen);
+  if (abstracts.size() != 1) {
+    diags_.error("TD-F-510",
+                 "lambda 目标接口“" + rec->binary_name + "”含 " +
+                     std::to_string(abstracts.size()) +
+                     " 个抽象方法，不是单方法接口",
+                 lam.range, ctx.file_path);
+    return nullptr;
+  }
+  const MethodInfo* method = abstracts[0];
+  if (lam.params.size() != method->param_types.size()) {
+    diags_.error("TD-F-510",
+                 "lambda 参数个数（" +
+                     std::to_string(lam.params.size()) + "）与目标接口方法“" +
+                     method->name + method->descriptor + "”的参数个数（" +
+                     std::to_string(method->param_types.size()) +
+                     "）不一致",
+                 lam.range, ctx.file_path);
+    return nullptr;
+  }
+  for (size_t i = 0; i < lam.params.size(); ++i) {
+    if (lam.params[i].type == nullptr) continue;  // 无标注：取接口参数类型
+    std::string want = method->param_types[i].ToDescriptor();
+    std::string got = java_type_ref_descriptor(*this, lam.params[i].type);
+    if (got != want) {
+      diags_.error("TD-F-510",
+                   "lambda 参数“" + lam.params[i].name + "”类型与目标接口"
+                   "方法不一致（须为 " +
+                       want + "）",
+                   lam.params[i].range, ctx.file_path);
+      return nullptr;
+    }
+  }
+  // 写回：目标接口 + 接口唯一抽象方法（HIR 建合成内部类用）。
+  lam.lambda_target_binary = rec->binary_name;
+  lam.lambda_method_name = method->name;
+  lam.lambda_method_descriptor = method->descriptor;
+  set_expr_type(&lam, target_type);
+  // 体检查：参数绑入子作用域（类型取接口方法参数；有标注的已核对过）。
+  Scope body_scope;
+  body_scope.parent = ctx.scope;
+  Scope* saved_scope = ctx.scope;
+  ctx.scope = &body_scope;
+  for (size_t i = 0; i < lam.params.size(); ++i) {
+    const Type* t =
+        descriptor_type(method->param_types[i].ToDescriptor(), interner_);
+    Symbol* psym = table_.add_local(lam.params[i].name, SymbolKind::Param, t,
+                                    lam.params[i].range);
+    body_scope.vars[lam.params[i].name] = psym;
+  }
+  JavaCaptureTracker* tr = ctx.java_captures;
+  if (tr != nullptr) {
+    JavaCaptureTracker::AnonEntry entry;
+    entry.node = &lam;
+    entry.range = lam.range;
+    entry.body_scope = &body_scope;
+    tr->anons.push_back(entry);
+    tr->stack.push_back(&lam);
+  }
+  ++ctx.java_anon_depth;
+  if (lam.body_expr != nullptr) check_java_expr(lam.body_expr, ctx);
+  if (lam.body_block != nullptr) check_stmt(*lam.body_block, ctx);
+  --ctx.java_anon_depth;
+  if (tr != nullptr) java_capture_pop_anon(&lam, ctx);
+  ctx.scope = saved_scope;
+  return target_type;
+}
+
 const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
   if (e == nullptr) return nullptr;
   // # 引用点：按 B 的语义求解（含 #错误，须在 catch 上下文内）。
@@ -1975,6 +2802,9 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
     CodeBContext cctx = code_ctx_for(ctx);
     if (!code_resolver_.resolve_ref(jr->ref, cctx)) return nullptr;
     set_expr_type(e, code_ref_type(jr->ref));
+    // 捕获跟踪（W3）：#引用点被匿名类/lambda 体引用时记为捕获（节点
+    // 标注取最内层匿名体的合成字段，HIR 改写用）。
+    java_capture_record_ref(e, jr->ref, expr_type(e), ctx);
     return expr_type(e);
   }
   if (auto* tern = dynamic_cast<JavaTernaryExpr*>(e)) {
@@ -1995,15 +2825,12 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
     (void)else_t;
     return then_t;
   }
-  // Java new：对象创建 / 数组创建 / 匿名类（W3 检查匿名类边界，
-  // 此处只检查参数与类型）。
+  // Java new：对象创建 / 数组创建 / 匿名类（W3 检查匿名类边界与捕获）。
   if (auto* nw = dynamic_cast<JavaNewExpr*>(e)) {
-    for (AstExpr* arg : nw->args)
-      if (arg != nullptr) check_java_expr(arg, ctx);
-    for (AstExpr* size : nw->array_sizes)
-      if (size != nullptr) check_java_expr(size, ctx);
-    if (nw->array_init != nullptr) check_java_expr(nw->array_init, ctx);
     if (nw->is_array) {
+      for (AstExpr* size : nw->array_sizes)
+        if (size != nullptr) check_java_expr(size, ctx);
+      if (nw->array_init != nullptr) check_java_expr(nw->array_init, ctx);
       const Type* elem = nullptr;
       if (nw->type != nullptr) elem = java_type_from_name(nw->type->name);
       set_expr_type(e, elem != nullptr ? interner_.array_of(elem)
@@ -2024,22 +2851,69 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
                    e->range, ctx.file_path);
       return nullptr;
     }
+    // 绑定表记录（结绳类无记录：匿名类基须为已绑定 Java 类型，见
+    // check_java_anon；普通 new 沿用 W2 的接受口径）。
+    const ClassRecord* rec = resolve_java_type_name(nw->type->name, nullptr);
+    // 构造器参数类型（唯一候选）：lambda 实参的目标接口。
+    const MethodInfo* ctor = nullptr;
+    if (rec != nullptr) {
+      auto ctors = bindings_.find_methods_by_name(rec->binary_name, "<init>");
+      for (const MethodInfo* m : ctors) {
+        if (m->param_types.size() != nw->args.size()) continue;
+        if (ctor != nullptr) {
+          ctor = nullptr;  // 歧义：无唯一目标
+          break;
+        }
+        ctor = m;
+      }
+    }
+    for (size_t i = 0; i < nw->args.size(); ++i) {
+      AstExpr* arg = nw->args[i];
+      if (arg == nullptr) continue;
+      if (auto* lam = dynamic_cast<JavaLambdaExpr*>(arg)) {
+        const Type* target = nullptr;
+        if (ctor != nullptr && i < ctor->param_types.size())
+          target =
+              descriptor_type(ctor->param_types[i].ToDescriptor(), interner_);
+        (void)check_java_lambda(*lam, ctx, target);
+      } else {
+        check_java_expr(arg, ctx);
+      }
+    }
     set_expr_type(e, t);
+    if (nw->is_anonymous) check_java_anon(*nw, ctx, rec);
     return expr_type(e);
   }
-  // lambda：W3 检查边界；W2 只递归检查体内的表达式（#引用点须求解）。
+  // lambda：目标接口由调用方传入（无目标时报 TD-F-510）；无目标的
+  // 独立 lambda（返回位/三元分支等）不在接受边界内。
   if (auto* lam = dynamic_cast<JavaLambdaExpr*>(e)) {
-    if (lam->body_expr != nullptr) check_java_expr(lam->body_expr, ctx);
-    if (lam->body_block != nullptr) check_stmt(*lam->body_block, ctx);
+    (void)check_java_lambda(*lam, ctx, nullptr);
     return nullptr;
   }
   // 共享表达式节点：标识符先查 @code 局部（遮挡规则 S3-N9），再走
-  // 结绳的 check_expr。
+  // 结绳的 check_expr。`this` 解析为包围类类型；`super` 不能作值。
   if (auto* id = dynamic_cast<IdentifierExpr*>(e)) {
+    if (id->name == "this") {
+      if (ctx.cls == nullptr) {
+        diags_.error("TD-F-301", "this 只能在类方法内使用", e->range,
+                     ctx.file_path);
+        return nullptr;
+      }
+      set_expr_type(e, ctx.cls->type);
+      return expr_type(e);
+    }
+    if (id->name == "super") {
+      diags_.error("TD-F-301", "super 不能作值（只许 super.<方法>(…) 调用）",
+                   e->range, ctx.file_path);
+      return nullptr;
+    }
     if (ctx.scope != nullptr) {
       if (const Symbol* local = ctx.scope->find_local(id->name)) {
         set_expr_symbol(e, local);
         set_expr_type(e, local->type);
+        // 捕获跟踪（W3）：@code 局部在匿名体内的引用记为捕获（节点标
+        // 注取最内层匿名体的合成字段，HIR 改写用）。
+        java_capture_record_ident(e, id->name, local->type, e->range, ctx);
         return expr_type(e);
       }
     }
@@ -2059,6 +2933,9 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
           if (ctx.scope != nullptr &&
               ctx.scope->find_local(lid->name) != nullptr) {
             check_java_expr(bin->lhs, ctx);
+            // 捕获跟踪（W3）：@code 局部被赋值记为赋值点（effectively-
+            // final 检查用；声明自身的初始化器不是赋值，不记）。
+            java_capture_record_assign(lid->name, bin->lhs->range, ctx);
           } else {
             check_expr(bin->lhs, ctx);
           }
@@ -2096,6 +2973,15 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
     if (un->op == "!") {
       set_expr_type(e, interner_.bool_type());
       return expr_type(e);
+    }
+    // ++/-- 是对操作数的赋值（W3：effectively-final 检查用）。
+    if ((un->op == "++" || un->op == "--") && un->operand != nullptr) {
+      if (auto* oid = dynamic_cast<IdentifierExpr*>(un->operand)) {
+        if (ctx.scope != nullptr &&
+            ctx.scope->find_local(oid->name) != nullptr) {
+          java_capture_record_assign(oid->name, un->operand->range, ctx);
+        }
+      }
     }
     set_expr_type(e, operand);
     return operand;
@@ -2154,9 +3040,21 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
     return check_field_access(*fa, ctx);
   }
   if (auto* call = dynamic_cast<CallExpr*>(e)) {
-    // Java 调用：检查接收者与实参；方法决议是 W4 合成方法降法的事
-    // （须按绑定表做重载决议），W2 只在接收者类型为已绑定 Java 类且
-    // 方法存在时回填返回类型，其余返回未知类型、不报错。
+    // `super.<方法>(...)`：只许在生命周期体内（TD-F-511），不走通用
+    // 调用路径（`super` 不能作值）。
+    if (call->callee != nullptr) {
+      if (auto* fa2 = dynamic_cast<FieldAccessExpr*>(call->callee)) {
+        if (auto* id2 = dynamic_cast<IdentifierExpr*>(fa2->object)) {
+          if (id2->name == "super") {
+            return check_java_super_call(*call, fa2->field, ctx);
+          }
+        }
+      }
+    }
+    // Java 调用：先解析接收者 + 方法候选（实参 lambda 须据此定目标），
+    // 再检查实参；方法决议是 W4 合成方法降法的事（须按绑定表做重载
+    // 决议），W2/W3 只在接收者类型为已绑定 Java 类且方法存在时回填
+    // 返回类型，其余返回未知类型、不报错。
     const Type* recv_type = nullptr;
     std::string method_name;
     if (call->callee != nullptr) {
@@ -2171,19 +3069,51 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
         check_java_expr(call->callee, ctx);
       }
     }
-    for (AstExpr* arg : call->args)
-      if (arg != nullptr) check_java_expr(arg, ctx);
+    // 唯一的参数个数匹配候选：lambda 实参的目标接口来源。
+    const MethodInfo* unique_method = nullptr;
+    const ClassRecord* recv_rec = nullptr;
     if (recv_type != nullptr && recv_type->kind == TypeKind::Class &&
         !method_name.empty()) {
       std::string binary = recv_type->qualified_name;
       std::replace(binary.begin(), binary.end(), '.', '/');
-      if (const ClassRecord* rec = bindings_.find_class(binary)) {
-        if (const MethodInfo* m =
-                bindings_.find_method(*rec, method_name)) {
-          const Type* ret = descriptor_return_type(m->descriptor, interner_);
-          set_expr_type(e, ret);
-          return ret;
+      recv_rec = bindings_.find_class(binary);
+      if (recv_rec != nullptr) {
+        auto cands = bindings_.find_methods_by_name(binary, method_name);
+        for (const MethodInfo* m : cands) {
+          if (m->param_types.size() != call->args.size()) continue;
+          if (unique_method != nullptr) {
+            unique_method = nullptr;  // 歧义：无唯一目标
+            break;
+          }
+          unique_method = m;
         }
+      }
+    }
+    for (size_t i = 0; i < call->args.size(); ++i) {
+      AstExpr* arg = call->args[i];
+      if (arg == nullptr) continue;
+      if (auto* lam = dynamic_cast<JavaLambdaExpr*>(arg)) {
+        const Type* target = nullptr;
+        if (unique_method != nullptr && i < unique_method->param_types.size())
+          target = descriptor_type(
+              unique_method->param_types[i].ToDescriptor(), interner_);
+        (void)check_java_lambda(*lam, ctx, target);
+      } else {
+        check_java_expr(arg, ctx);
+      }
+    }
+    if (unique_method != nullptr) {
+      const Type* ret =
+          descriptor_return_type(unique_method->descriptor, interner_);
+      set_expr_type(e, ret);
+      return ret;
+    }
+    if (recv_rec != nullptr && !method_name.empty()) {
+      if (const MethodInfo* m =
+              bindings_.find_method(*recv_rec, method_name)) {
+        const Type* ret = descriptor_return_type(m->descriptor, interner_);
+        set_expr_type(e, ret);
+        return ret;
       }
     }
     return nullptr;

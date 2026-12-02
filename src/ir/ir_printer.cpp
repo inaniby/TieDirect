@@ -45,7 +45,8 @@ void print_instruction(std::string& out, const IrInstruction& instr,
   bool is_call = instr.op == IrOp::Call || instr.op == IrOp::CallVirtual ||
                  instr.op == IrOp::CallBuiltin ||
                  instr.op == IrOp::CallBinding ||
-                 instr.op == IrOp::CallNative;
+                 instr.op == IrOp::CallNative ||
+                 instr.op == IrOp::CallSuper;
   if (instr.result.has_value()) {
     out += instr.result.to_string() + ": " + instr.result.type.ir_name() +
            " = ";
@@ -71,7 +72,9 @@ void print_instruction(std::string& out, const IrInstruction& instr,
       if (!instr.class_name.empty()) out += " ; " + instr.class_name;
       break;
     case IrOp::Alloc:
+    case IrOp::SynthNew:
       out += " " + instr.class_name;
+      if (!instr.operands.empty()) out += " " + operands_str(instr, fn);
       break;
     case IrOp::NewArray:
       out += " " + instr.result.type.ir_name();
@@ -90,6 +93,7 @@ void print_instruction(std::string& out, const IrInstruction& instr,
     case IrOp::CallBuiltin:
     case IrOp::CallBinding:
     case IrOp::CallNative:
+    case IrOp::CallSuper:
       out += " " + instr.symbol;
       if (!instr.operands.empty()) out += " " + operands_str(instr, fn);
       break;
@@ -153,6 +157,7 @@ std::string print_ir(const IrModule& module) {
     }
     out += ") -> " + fn.signature.return_type.ir_name();
     if (fn.is_event_handler) out += " [事件处理]";
+    if (fn.is_lifecycle_override) out += " [生命周期覆写]";
     if (fn.is_init) out += " [init]";
     out += " " + at(fn.range) + "\n";
     for (const IrTryRegion& region : fn.tries) {
@@ -169,6 +174,33 @@ std::string print_ir(const IrModule& module) {
       out += "bb" + std::to_string(bb.id) + ": " + at(bb.range) + "\n";
       for (const IrInstruction& instr : bb.instructions)
         print_instruction(out, instr, fn);
+    }
+  }
+  // Synthetic inner classes (stage-3 W3).
+  for (const IrSyntheticClass& sc : module.synthetic_classes) {
+    out += "synthetic class " + sc.qualified_name;
+    if (!sc.super_name.empty()) out += " : " + sc.super_name;
+    for (const std::string& iface : sc.interfaces)
+      out += " implements " + iface;
+    out += " {\n";
+    for (const IrField& f : sc.captured_fields)
+      out += "  field " + f.name + ": " + f.type.ir_name() + " [final]\n";
+    out += "  ; super_ctor_args " + std::to_string(sc.super_ctor_arg_count) +
+           "\n";
+    out += "}\n";
+    for (const IrFunction& fn : sc.methods) {
+      out += "func " + fn.qualified_name + "(";
+      for (size_t i = 0; i < fn.params.size(); ++i) {
+        if (i != 0) out += ", ";
+        out += fn.params[i].name + ": " + fn.params[i].type.ir_name();
+      }
+      out += ") -> " + fn.signature.return_type.ir_name();
+      out += " " + at(fn.range) + "\n";
+      for (const IrBasicBlock& bb : fn.blocks) {
+        out += "bb" + std::to_string(bb.id) + ": " + at(bb.range) + "\n";
+        for (const IrInstruction& instr : bb.instructions)
+          print_instruction(out, instr, fn);
+      }
     }
   }
   return out;

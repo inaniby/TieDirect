@@ -35,7 +35,11 @@ struct HirExpr {
     Binary, Unary,
     IndexRead,   // array element read (IR: load_elem); [] overloads are Calls
     Tuple,       // tuple value (only as a call/assign argument)
-    CodeRefValue // a resolved #... reference point as a value
+    CodeRefValue, // a resolved #... reference point as a value
+    SyntheticNew // `new` 匿名类 / lambda 降成的合成内部类构造调用（W3）：
+    // name = 合成类限定名（点分隔，如 "示例.主窗口$1"）；args = 捕获值
+    // （按合成字段顺序；匿名类时构造实参在前、捕获值在后，见
+    // Desugar::lower_java_anon）
   };
   Kind kind = Kind::NullLit;
   SourceRange range;
@@ -58,6 +62,8 @@ struct HirExpr {
   FunctionSignature signature;  // full signature, carried (design §3.1 #3)
   bool is_virtual = false;      // call_virt (instance method)
   bool is_static_call = false;
+  bool is_super_call = false;   // super.<方法>(...)（W3 生命周期体内）：
+  // 接收者为本对象，IR 降为 CallSuper（invoke-super），非虚调用
   bool is_builtin = false;      // CallBuiltin, e.g. td_print
   std::string builtin_name;
   // 权限/广播内置调用的隐藏参数（W5/W6）：sema 在 CallExpr 上填好后
@@ -201,6 +207,32 @@ struct HirFunction {
   bool is_event_handler = false;
   bool is_init = false;  // class init function <Class>.__td_init
   bool is_static = false;
+  // 生命周期覆写方法（第 3 段 W3）：体降自 JavaLifecycleMethod，DEX
+  // 侧直接发射到 TieDirectActivity，不进合成方法。
+  bool is_lifecycle_override = false;
+  SourceRange range;
+};
+
+// 合成内部类（第 3 段 W3）：匿名类/lambda 降法产物。name 为合成类
+// 限定名（点分隔，如 "示例.主窗口$1"）；super_name 为基类型限定名
+// （接口基时为 "java.lang.Object"）；interfaces 为基接口限定名
+// （接口基时一个，类基时空）；captured_fields 为捕获字段（final
+// 语义，顺序 = 构造参数顺序）；methods 为合成类的方法（匿名方法或
+// lambda 体方法 + 构造器占位，W4 填 <init> 体）。
+struct HirSyntheticClass {
+  std::string name;
+  std::string super_name;
+  std::vector<std::string> interfaces;
+  struct CapturedField {
+    std::string name;  // 合成字段名（"__cap_<名>" / "__capref_<N>"）
+    const Type* type = nullptr;
+  };
+  std::vector<CapturedField> captured_fields;
+  // SyntheticNew 实参中打头的父类构造实参数量（其余为捕获值，顺序与
+  // captured_fields 一致）；lambda 为 0。DEX 侧据此拆分（W3：父类
+  // 构造只接受无参形态，带参由 W4 接手）。
+  uint32_t super_ctor_arg_count = 0;
+  std::vector<std::unique_ptr<HirFunction>> methods;
   SourceRange range;
 };
 
@@ -219,6 +251,8 @@ struct HirClass {
 struct HirModule {
   std::string module_name;
   std::vector<std::unique_ptr<HirClass>> classes;
+  // 合成内部类（第 3 段 W3）：按 HIR 降低顺序（即源码顺序）排列。
+  std::vector<std::unique_ptr<HirSyntheticClass>> synthetic_classes;
   std::vector<std::string> string_table;  // deduped, first-use order
   std::vector<std::string> files;         // file_id -> relative path
   // Intern a string literal; returns its table id.

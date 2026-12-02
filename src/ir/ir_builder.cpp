@@ -76,6 +76,18 @@ std::unique_ptr<IrModule> IrBuilder::build() {
       lower_function(*cls->init_function);
     for (const auto& fn : cls->methods) lower_function(*fn);
   }
+  // Synthetic inner classes (stage-3 W3): lower each functional method
+  // into the synthetic class's own methods list (not module_->functions).
+  for (const auto& sc : hir_->synthetic_classes) {
+    IrSyntheticClass ir_sc = build_synthetic_class(*sc);
+    for (const auto& fn : sc->methods) {
+      IrFunction irfn;
+      lower_function(*fn, &irfn);
+      if (failed_) return nullptr;
+      ir_sc.methods.push_back(std::move(irfn));
+    }
+    module_->synthetic_classes.push_back(std::move(ir_sc));
+  }
   if (failed_) return nullptr;
 
   // Bound Java classes named by `new` (stage-3 W2): add external stubs
@@ -442,7 +454,25 @@ void IrBuilder::check_null(FuncState& st, const IrValue& value,
 // Function lowering
 // ---------------------------------------------------------------------------
 
-void IrBuilder::lower_function(const HirFunction& fn) {
+IrSyntheticClass IrBuilder::build_synthetic_class(
+    const HirSyntheticClass& sc) {
+  IrSyntheticClass out;
+  out.qualified_name = sc.name;
+  out.super_name = sc.super_name;
+  out.interfaces = sc.interfaces;
+  for (const HirSyntheticClass::CapturedField& f : sc.captured_fields) {
+    IrField nf;
+    nf.name = f.name;
+    nf.type = ir_type_from(f.type);
+    nf.is_static = false;
+    out.captured_fields.push_back(nf);
+  }
+  out.super_ctor_arg_count = sc.super_ctor_arg_count;
+  out.range = sc.range;
+  return out;
+}
+
+void IrBuilder::lower_function(const HirFunction& fn, IrFunction* out) {
   FuncState st;
   st.fn = &fn;
   IrFunction irfn;
@@ -452,6 +482,7 @@ void IrBuilder::lower_function(const HirFunction& fn) {
   irfn.range = fn.range;
   irfn.is_event_handler = fn.is_event_handler;
   irfn.is_init = fn.is_init;
+  irfn.is_lifecycle_override = fn.is_lifecycle_override;
   // Slots: parameters first. HIR convention: for instance methods
   // (signature.has_this) param_names[0] is `本对象` and the signature's
   // params list excludes it, so the i-th real parameter is
@@ -518,7 +549,10 @@ void IrBuilder::lower_function(const HirFunction& fn) {
     }
   }
   if (failed_) return;
-  module_->functions.push_back(std::move(irfn));
+  if (out != nullptr)
+    *out = std::move(irfn);
+  else
+    module_->functions.push_back(std::move(irfn));
 }
 
 void IrBuilder::lower_stmt_list(
@@ -1365,6 +1399,12 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       return arr;
     }
     case HirExpr::Kind::Local: {
+      // `本对象`（含 Java `this`，第 3 段 W3 降为它）：按函数所属类取
+      // 值（this_value）——Sema 把 Java `this` 定为包围类类型，但合
+      // 成方法内运行时的接收者是合成实例（0 号槽的类型）；用槽位类
+      // 型加载，校验器的 load_local 检查（结果类型 == 槽位类型）才
+      // 成立。普通方法内两者相同，无变化。
+      if (e.name == "本对象") return this_value(st, e.range);
       uint32_t slot = lookup_slot(st, e.name, e.range);
       if (failed_) return IrValue{};
       return load_local(st, slot, ir_type_from(e.type), e.range);
@@ -1400,6 +1440,28 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
         external_classes_.insert(alloc.class_name);
       IrValue out = alloc.result;
       emit(st, alloc);
+      return out;
+    }
+    case HirExpr::Kind::SyntheticNew: {
+      // Stage-3 W3: instantiation of a synthetic inner class (anon
+      // class / lambda). Operands = [super ctor args..., captured
+      // values...]; the DEX backend (W3) splits them by the synthetic
+      // class's super_ctor_arg_count. The class is NOT in the module
+      // class table (it lives in module_->synthetic_classes), so no
+      // external-stub recording here — the verifier checks SynthNew
+      // against synthetic_classes instead.
+      IrInstruction nw;
+      nw.op = IrOp::SynthNew;
+      nw.result = new_temp(st, ir_type_from(e.type), e.range);
+      nw.class_name = e.name;
+      nw.range = e.range;
+      for (const auto& arg : e.args) {
+        IrValue v = lower_expr(*arg, st);
+        if (failed_) return IrValue{};
+        nw.operands.push_back(v);
+      }
+      IrValue out = nw.result;
+      emit(st, nw);
       return out;
     }
     case HirExpr::Kind::Seq: {
@@ -1699,7 +1761,23 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     return out;
   }
 
-  if (e.is_builtin) {
+  if (e.is_super_call) {
+    // Stage-3 W3: super.<生命周期方法>(…) inside a lifecycle override
+    // body -> CallSuper (invoke-super, non-virtual). Sema already
+    // proved the method is one of the 13 lifecycle methods (TD-F-511);
+    // the DEX backend resolves the target against the carrier's direct
+    // superclass (NativeActivity -> Activity chain).
+    if (e.object == nullptr) {
+      error(e.range, "内部错误：super 调用缺少接收者");
+      return IrValue{};
+    }
+    call.op = IrOp::CallSuper;
+    call.symbol = e.name;
+    IrValue receiver = lower_expr(*e.object, st);
+    if (failed_) return IrValue{};
+    check_null(st, receiver, e.range);
+    call.operands.push_back(receiver);
+  } else if (e.is_builtin) {
     call.op = IrOp::CallBuiltin;
     call.symbol = e.builtin_name;
     // D-INT-31：载体触发内置名记进 binding_refs_（见上）。

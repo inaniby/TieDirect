@@ -158,6 +158,8 @@ const char* ir_op_name(IrOp op) {
     case IrOp::Unbox: return "unbox";
     case IrOp::Throw: return "throw";
     case IrOp::MoveException: return "move_exception";
+    case IrOp::CallSuper: return "call_super";
+    case IrOp::SynthNew: return "synth_new";
   }
   return "nop";
 }

@@ -1069,6 +1069,113 @@ static void test_try_assertions() {
   }
 }
 
+// --- synthetic inner classes (stage-3 W3) -----------------------------------
+// Same IR shape as the emit tests (duplicated fixture): synthetic class
+// 示例.主窗口$1 (Runnable, int + text captures) + onCreate override.
+static IrType w3_i32_type() {
+  IrType t;
+  t.kind = IrTypeKind::I32;
+  return t;
+}
+static IrType w3_text_type() {
+  IrType t;
+  t.kind = IrTypeKind::Text;
+  return t;
+}
+static IrType w3_void_type() { return IrType{}; }
+static IrType w3_class_type(const std::string& name) {
+  IrType t;
+  t.kind = IrTypeKind::Class;
+  t.qualified_name = name;
+  return t;
+}
+
+static std::vector<uint8_t> good_synth_dex() {
+  Diagnostics diags;
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"主.t"};
+  IrSyntheticClass sc;
+  sc.qualified_name = "示例.主窗口$1";
+  sc.super_name = "java.lang.Object";
+  sc.interfaces = {"java.lang.Runnable"};
+  IrField cap_n;
+  cap_n.name = "__cap_n";
+  cap_n.type = w3_i32_type();
+  IrField cap_t;
+  cap_t.name = "__capref_0";
+  cap_t.type = w3_text_type();
+  sc.captured_fields = {cap_n, cap_t};
+  IrFunction run;
+  run.qualified_name = "示例.主窗口$1.run";
+  run.class_name = "示例.主窗口$1";
+  run.signature.return_type = w3_void_type();
+  run.signature.has_this = true;
+  run.signature.this_type = w3_class_type("示例.主窗口$1");
+  run.signature.name = "run";
+  run.signature.qualified_name = "示例.主窗口$1.run";
+  run.params = {IrParam{"本对象", w3_class_type("示例.主窗口$1"), 0}};
+  run.range = make_range(0, 10, 1);
+  sc.methods.push_back(run);
+  ir.synthetic_classes.push_back(sc);
+  IrFunction on_create;
+  on_create.qualified_name = "示例.演示.主窗口.onCreate";
+  on_create.class_name = "示例.演示.主窗口";
+  on_create.is_lifecycle_override = true;
+  on_create.signature.return_type = w3_void_type();
+  on_create.signature.has_this = true;
+  on_create.signature.this_type = w3_class_type("示例.演示.主窗口");
+  on_create.signature.params = {w3_class_type("android/os/Bundle")};
+  on_create.signature.name = "onCreate";
+  on_create.signature.qualified_name = "示例.演示.主窗口.onCreate";
+  on_create.params = {
+      IrParam{"本对象", w3_class_type("示例.演示.主窗口"), 0},
+      IrParam{"savedInstanceState", w3_class_type("android/os/Bundle"), 1}};
+  on_create.range = make_range(0, 20, 1);
+  ir.functions.push_back(on_create);
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  if (diags.has_errors()) return {};
+  return emit_dex_bytes(set, nullptr, diags, nullptr);
+}
+
+static void test_synth_dex_passes() {
+  std::vector<uint8_t> bytes = good_synth_dex();
+  CHECK(!bytes.empty());
+  Diagnostics diags;
+  CHECK_MSG(verify_dex_bytes(bytes, diags),
+            "synthetic DEX must pass the independent verifier");
+}
+
+static void test_synth_iput_assertions() {
+  std::vector<uint8_t> bytes = good_synth_dex();
+  CHECK(!bytes.empty());
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  const dextest::TestMethod* init = nullptr;
+  for (const auto& m : methods)
+    if (m.class_desc == "L示例/主窗口$1;" && m.name == "<init>") init = &m;
+  CHECK(init != nullptr);
+  if (init == nullptr) return;
+  CHECK(init->code.size() == 8);
+  // <init> code: invoke-direct, iput, iput-object, return-void.
+  // The first iput's field index sits at code_off + 16 + 4*2.
+  size_t iput_ref = init->code_off + 16 + 4 * 2;
+  {
+    // 131: iput 字段引用越界（改成 0xFFFF）。
+    std::vector<uint8_t> bad = bytes;
+    bad[iput_ref] = 0xFF;
+    bad[iput_ref + 1] = 0xFF;
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 131), "iput bad field ref -> 131");
+  }
+  {
+    // 60: iput 被改成未知 opcode（0x5f -> 0x3e 未用区）须被抓住。
+    std::vector<uint8_t> bad = bytes;
+    bad[init->code_off + 16 + 3 * 2] = 0x3e;
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 60), "iput unknown opcode -> 60");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_bad_magic();
@@ -1087,6 +1194,8 @@ int main() {
   test_invoke_arg_count_trap();
   test_try_dex_passes();
   test_try_assertions();
+  test_synth_dex_passes();
+  test_synth_iput_assertions();
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

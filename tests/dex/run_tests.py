@@ -19,7 +19,10 @@ BUILD = HERE / "build"
 
 COMMON = ["diagnostics.cpp", "source_table.cpp", "crypto.cpp", "utf8.cpp"]
 BACKEND_DEX = ["dex_backend.cpp", "dex_emit.cpp", "dex_verify.cpp",
-               "dex_debug.cpp", "carrier_templates.cpp"]
+               "dex_debug.cpp", "carrier_templates.cpp", "synth_classes.cpp"]
+BINDING = ["binding_table.cpp", "class_file.cpp", "descriptor.cpp",
+           "r_table.cpp", "zip_reader.cpp", "hash_util.cpp",
+           "dt_parser.cpp", "dt_validator.cpp", "dependency.cpp"]
 IR = ["ir.cpp"]
 
 TESTS = ["test_carrier_templates", "test_dex_emit", "test_dex_verify"]
@@ -30,6 +33,7 @@ def build_one(name: str) -> Path:
     sources = [str(HERE / (name + ".cpp"))]
     sources += [str(SRC / "common" / f) for f in COMMON]
     sources += [str(SRC / "backend-dex" / f) for f in BACKEND_DEX]
+    sources += [str(SRC / "binding" / f) for f in BINDING]
     sources += [str(SRC / "ir" / f) for f in IR]
     cmd = [
         "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",

@@ -932,6 +932,149 @@ static void test_emit_try_self_check() {
         std::string::npos);
 }
 
+// --- synthetic inner classes / lifecycle overrides (stage-3 W3) ---------
+// Hand-built IR mirroring the pipeline output (same shape as the
+// carrier-template tests): synthetic class 示例.主窗口$1 (Runnable,
+// int + text captures) + onCreate lifecycle override.
+static IrType w3_i32_type() {
+  IrType t;
+  t.kind = IrTypeKind::I32;
+  return t;
+}
+static IrType w3_text_type() {
+  IrType t;
+  t.kind = IrTypeKind::Text;
+  return t;
+}
+static IrType w3_void_type() { return IrType{}; }
+static IrType w3_class_type(const std::string& name) {
+  IrType t;
+  t.kind = IrTypeKind::Class;
+  t.qualified_name = name;
+  return t;
+}
+
+static IrModule make_synth_ir() {
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"主.t"};
+  IrSyntheticClass sc;
+  sc.qualified_name = "示例.主窗口$1";
+  sc.super_name = "java.lang.Object";
+  sc.interfaces = {"java.lang.Runnable"};
+  IrField cap_n;
+  cap_n.name = "__cap_n";
+  cap_n.type = w3_i32_type();
+  IrField cap_t;
+  cap_t.name = "__capref_0";
+  cap_t.type = w3_text_type();
+  sc.captured_fields = {cap_n, cap_t};
+  IrFunction run;
+  run.qualified_name = "示例.主窗口$1.run";
+  run.class_name = "示例.主窗口$1";
+  run.signature.return_type = w3_void_type();
+  run.signature.has_this = true;
+  run.signature.this_type = w3_class_type("示例.主窗口$1");
+  run.signature.name = "run";
+  run.signature.qualified_name = "示例.主窗口$1.run";
+  run.params = {IrParam{"本对象", w3_class_type("示例.主窗口$1"), 0}};
+  run.range = make_range(0, 10, 1);
+  sc.methods.push_back(run);
+  ir.synthetic_classes.push_back(sc);
+  IrFunction on_create;
+  on_create.qualified_name = "示例.演示.主窗口.onCreate";
+  on_create.class_name = "示例.演示.主窗口";
+  on_create.is_lifecycle_override = true;
+  on_create.signature.return_type = w3_void_type();
+  on_create.signature.has_this = true;
+  on_create.signature.this_type = w3_class_type("示例.演示.主窗口");
+  on_create.signature.params = {w3_class_type("android/os/Bundle")};
+  on_create.signature.name = "onCreate";
+  on_create.signature.qualified_name = "示例.演示.主窗口.onCreate";
+  on_create.params = {
+      IrParam{"本对象", w3_class_type("示例.演示.主窗口"), 0},
+      IrParam{"savedInstanceState", w3_class_type("android/os/Bundle"), 1}};
+  on_create.range = make_range(0, 20, 1);
+  ir.functions.push_back(on_create);
+  return ir;
+}
+
+static const dextest::TestMethod* find_class_method(
+    const std::vector<dextest::TestMethod>& methods,
+    const std::string& class_desc, const std::string& name) {
+  for (const auto& m : methods)
+    if (m.class_desc == class_desc && m.name == name) return &m;
+  return nullptr;
+}
+
+static std::vector<uint8_t> synth_dex() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();
+  DexBackend backend(ir, nullptr, diags);
+  DexFile dex = backend.emit_dex();
+  if (diags.has_errors()) {
+    std::printf("synth_dex build failed: %s\n",
+                diags.first_error().message.c_str());
+    return {};
+  }
+  return dex.bytes;
+}
+
+static void test_emit_synthetic_classes() {
+  std::vector<uint8_t> bytes = synth_dex();
+  CHECK(!bytes.empty());
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(bytes, vdiags),
+            "synthetic DEX must pass the independent verifier");
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  const dextest::TestMethod* init = find_class_method(
+      methods, "L示例/主窗口$1;", "<init>");
+  const dextest::TestMethod* run =
+      find_class_method(methods, "L示例/主窗口$1;", "run");
+  const dextest::TestMethod* on_create = find_class_method(
+      methods, "Lcom/example/demo/TieDirectActivity;", "onCreate");
+  CHECK(init != nullptr && run != nullptr && on_create != nullptr);
+  if (!init || !run || !on_create) return;
+  CHECK(init->descriptor == "(ILjava/lang/String;)V");
+  CHECK(init->registers == 3);
+  CHECK(init->code.size() == 8);
+  if (init->code.size() == 8) {
+    CHECK(init->code[0] == 0x1070);  // invoke-direct {v0}, 1 arg
+    CHECK((init->code[3] & 0xFF) == 0x59);  // iput v1, v0
+    CHECK((init->code[5] & 0xFF) == 0x5b);  // iput-object v2, v0
+    CHECK(init->code[7] == 0x000e);         // return-void
+  }
+  CHECK(run->descriptor == "()V");
+  CHECK(run->code == std::vector<uint16_t>{0x000e});  // stub
+  CHECK(on_create->descriptor == "(Landroid/os/Bundle;)V");
+  CHECK(on_create->registers == 2);
+  CHECK(on_create->code == std::vector<uint16_t>{0x000e});  // stub
+  // Determinism: emit twice, byte-identical.
+  std::vector<uint8_t> bytes2 = synth_dex();
+  CHECK(bytes == bytes2);
+}
+
+static void test_emit_iput_self_check() {
+  // <init> 的 iput 字段索引越界 → 发射器自验项 61（TD-D-114）。
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  for (CarrierClass& cls : set.classes) {
+    if (cls.binary_name != "示例/主窗口$1") continue;
+    for (CarrierMethod& m : cls.methods) {
+      if (m.name == "<init>" && m.code.size() == 8) m.code[4] = 9999;
+    }
+  }
+  Diagnostics ediags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, ediags, nullptr);
+  CHECK(bytes.empty());
+  CHECK(ediags.has_errors());
+  CHECK(ediags.first_error().code == "TD-D-114");
+  CHECK(ediags.first_error().message.find("自验项 61") !=
+        std::string::npos);
+}
+
 int main() {
   test_emit_both_carriers();
   test_five_return_forms_exact_opcodes();
@@ -946,6 +1089,8 @@ int main() {
   test_write_line_map();
   test_emit_try();
   test_emit_try_self_check();
+  test_emit_synthetic_classes();
+  test_emit_iput_self_check();
   std::printf("dex_emit: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

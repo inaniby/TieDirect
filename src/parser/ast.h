@@ -35,6 +35,15 @@ struct AstExpr : AstNode {
   const void* converter_symbol = nullptr;
   // is_property_call：调用的是属性读/写（而非普通方法）。
   bool is_property_call = false;
+  // is_java_capture / java_capture_field / java_capture_type（第 3 段
+  // W3）：本节点引用的是匿名类/lambda 体外的捕获变量（标识符）或
+  // #引用点时为真；HIR 将其改写为对合成实例字段的读（字段名与类型见
+  // 此）。字段名取最内层匿名体的合成字段（"__cap_<名>" /
+  // "__capref_<N>"）；类型为 const Type*（void* 存放，与 resolved_type
+  // 同例）。
+  bool is_java_capture = false;
+  std::string java_capture_field;
+  const void* java_capture_type = nullptr;
   // is_builtin_call / builtin_name：调用内置函数（文本.输出等）。
   bool is_builtin_call = false;
   std::string builtin_name;
@@ -500,13 +509,29 @@ struct JavaTernaryExpr : AstExpr {
   AstExpr* else_expr = nullptr;
 };
 
-// 匿名类内的方法声明（只许覆写；签名一致性由 W2 的 TD-F-510 检查）。
+// 匿名类/lambda 方法声明（只许覆写；签名一致性由 W3 的 TD-F-510 检查）。
 struct JavaAnonMethod : AstNode {
   std::vector<std::string> modifiers;  // public/private/protected/static/final/abstract
   TypeRef* return_type = nullptr;      // 恒非空：void 也记为 TypeRef{"void"}
   std::string name;
   std::vector<Param> params;
   BlockStmt* body = nullptr;  // Java 语句块
+};
+
+// 匿名类/lambda 捕获的一项（第 3 段 W3，sema 写回、HIR 消费）：
+// 捕获的变量提升为合成内部类的合成字段（final 语义，捕获时拷贝值）。
+// field_name 为合成字段名（标识符捕获 "__cap_<名>"、#引用点捕获
+// "__capref_<N>"——第 6 字符为 'r'，与标识符捕获的 "__cap_<名>"（第 6
+// 字符为 '_'）永不重合）；type 为捕获值的语义类型（const Type*，void*
+// 存放，与 AstExpr::resolved_type 同例）；is_ref 为真时 ref 指向体内引
+// 用点的 CodeRef（即 JavaRefExpr::ref，供 HIR 在创建点求值与在体内改
+// 写为字段读）。captures 按首次引用源码顺序排列（确定性字段顺序）。
+struct JavaCapture {
+  std::string name;          // 标识符捕获：变量名；#引用点捕获：空
+  const void* type = nullptr;  // 捕获值的语义类型（const Type*）
+  bool is_ref = false;
+  const CodeRef* ref = nullptr;  // is_ref 时有效
+  std::string field_name;
 };
 
 // new 表达式：对象创建 / 数组创建 / 匿名类。
@@ -518,6 +543,11 @@ struct JavaNewExpr : AstExpr {
   AstExpr* array_init = nullptr;  // new T[] {…} 的 ArrayLiteralExpr，可空
   bool is_anonymous = false;
   std::vector<JavaAnonMethod*> anon_methods;  // 匿名类体方法（恰一个才合法）
+  // ---- W3 sema 写回（匿名类边界检查通过后填；HIR 据此建合成内部类）----
+  std::string anon_base_binary;        // 匿名类基类型（二进制名，斜杠分隔）
+  std::string anon_method_name;        // 覆写的方法名
+  std::string anon_method_descriptor;  // 覆写的方法描述符（如 "()V"）
+  std::vector<JavaCapture> anon_captures;  // 捕获（首次引用顺序）
 };
 
 // lambda 表达式：(参数) -> 表达式 或 (参数) -> { 语句 }。
@@ -530,6 +560,11 @@ struct JavaLambdaExpr : AstExpr {
   std::vector<LambdaParam> params;
   AstExpr* body_expr = nullptr;     // 单表达式体；与 body_block 二选一
   BlockStmt* body_block = nullptr;  // 单块体
+  // ---- W3 sema 写回（目标接口推断与边界检查通过后填）----
+  std::string lambda_target_binary;      // 目标函数式接口（二进制名）
+  std::string lambda_method_name;        // 接口唯一抽象方法名
+  std::string lambda_method_descriptor;  // 接口唯一抽象方法描述符
+  std::vector<JavaCapture> lambda_captures;  // 捕获（首次引用顺序）
 };
 
 // Java 局部变量声明：[final] Type name [= init] (, name2 [= init2])*
@@ -608,7 +643,7 @@ struct JavaThrowStmt : AstStmt {
 };
 
 // 生命周期覆写方法声明（@code 块内唯一允许的方法声明；
-// 签名/重复/归属检查由 W2 的 TD-F-511 做，解析层只做形态接受）。
+// 签名/重复/归属检查由 W3 的 TD-F-511 做，解析层只做形态接受）。
 // 继承 AstStmt（与 EventBlockDecl 同例）：@code 块以 BlockStmt 承载，
 // 声明须能放进语句序列。
 struct JavaLifecycleMethod : AstStmt {

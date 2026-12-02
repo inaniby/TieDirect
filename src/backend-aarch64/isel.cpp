@@ -1415,6 +1415,18 @@ class FunctionEmitter {
                inst.range);
         buf().udf();
         return;
+      case IrOp::CallSuper:
+      case IrOp::SynthNew:
+        // No native lowering (stage-3 W3): super calls and synthetic
+        // instantiation belong to synthetic DEX methods / the carrier
+        // Activity (W4 wires them; W3 only lowers them to IR + DEX
+        // templates).
+        report(kErrUnsupported,
+               "super 调用 / 合成类实例化（call_super / synth_new）第 3 段 "
+               "W4 交付：原生侧无对应形态，须进合成 DEX 方法",
+               inst.range);
+        buf().udf();
+        return;
       case IrOp::Throw:
       case IrOp::MoveException:
         // No native exception unwinding (stage-3 W2): `throw` /

@@ -84,10 +84,22 @@ struct Printer {
           out += "builtin " + e.builtin_name + "(";
         } else if (e.is_binding) {
           out += "binding " + e.binding_id + "(";
+        } else if (e.is_super_call) {
+          // super.<方法>(…)：接收者是本对象（W3 生命周期体内）。
+          out += "super." + e.name + "(";
         } else {
           if (e.object != nullptr) print_expr(*e.object);
           out += "." + e.name + "(";
         }
+        for (size_t i = 0; i < e.args.size(); ++i) {
+          if (i != 0) out += ", ";
+          print_expr(*e.args[i]);
+        }
+        out += ")";
+        return;
+      }
+      case HirExpr::Kind::SyntheticNew: {
+        out += "合成创建 " + e.name + "(";
         for (size_t i = 0; i < e.args.size(); ++i) {
           if (i != 0) out += ", ";
           print_expr(*e.args[i]);
@@ -465,7 +477,41 @@ std::string print_hir(const HirModule& module) {
       sig += ") -> ";
       sig += type_str(fn->signature.return_type);
       if (fn->is_event_handler) sig += " [事件处理]";
+      if (fn->is_lifecycle_override) sig += " [生命周期覆写]";
       if (fn->is_static) sig += " [静态]";
+      sig += " ; " + at(fn->range);
+      p.line(sig);
+      p.indent += 1;
+      for (const auto& st : fn->body) p.print_stmt(*st);
+      p.indent -= 1;
+    }
+    p.indent -= 1;
+    p.line("}");
+  }
+  // 合成内部类（第 3 段 W3：匿名类/lambda 降法产物）。
+  for (const auto& sc_ptr : module.synthetic_classes) {
+    const HirSyntheticClass& sc = *sc_ptr;
+    std::string header = "synthetic class " + sc.name;
+    if (!sc.super_name.empty()) header += " : " + sc.super_name;
+    for (const auto& iface : sc.interfaces) header += " implements " + iface;
+    p.line(header + " {");
+    p.indent += 1;
+    for (const HirSyntheticClass::CapturedField& f : sc.captured_fields) {
+      p.line("field " + f.name + ": " + type_str(f.type) + " [final]");
+    }
+    for (const auto& fn : sc.methods) {
+      std::string sig = "func " + fn->qualified_name + "(";
+      for (size_t i = 0; i < fn->param_names.size(); ++i) {
+        if (i != 0) sig += ", ";
+        sig += fn->param_names[i];
+        if (i < fn->signature.params.size() &&
+            fn->signature.params[i].type != nullptr) {
+          sig += ": ";
+          sig += type_str(fn->signature.params[i].type);
+        }
+      }
+      sig += ") -> ";
+      sig += type_str(fn->signature.return_type);
       sig += " ; " + at(fn->range);
       p.line(sig);
       p.indent += 1;

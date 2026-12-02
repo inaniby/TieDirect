@@ -41,6 +41,19 @@ struct LowerCtx {
   // 不在 catch 块内）。
   std::string java_catch_var;
   const Type* java_catch_type = nullptr;
+  // @code Java 匿名类/lambda 体内（第 3 段 W3）：捕获改写表——体内引用
+  // 捕获变量/引用点时改写为对本对象（合成实例）合成字段的读。空 =
+  // 不在匿名体内。HirBuilder::lower_expr 的 IdentifierExpr 分支与
+  // Desugar::desugar_java_expr 的 JavaRefExpr 分支消费此表。
+  // java_synthetic_class 为体内本对象（合成实例）的类限定名（空 =
+  // 不在匿名体内；FieldRead 接收者类型取此值，IR 按它找字段）。
+  struct JavaCapturedField {
+    std::string field_name;
+    const Type* type = nullptr;
+  };
+  std::map<std::string, JavaCapturedField> java_captured_names;
+  std::map<const CodeRef*, JavaCapturedField> java_captured_refs;
+  std::string java_synthetic_class;
 };
 
 class Desugar {
@@ -119,6 +132,13 @@ class Desugar {
   std::unique_ptr<HirStmt> desugar_code(const CodeStmt& code,
                                         const LowerCtx& ctx);
 
+  // 生命周期覆写方法（第 3 段 W3）：JavaLifecycleMethod -> 带
+  // is_lifecycle_override 标志的同名 HirFunction（签名取共用生命周
+  // 期表，参数名为声明名；体经 lower_stmt 降低）。Sema 已核对签名
+  // （TD-F-511）；此处签名不一致时报 TD-I-102。返回 nullptr 表示失败。
+  std::unique_ptr<HirFunction> desugar_lifecycle_override(
+      const JavaLifecycleMethod& lm, const LowerCtx& ctx,
+      const LowerStmtFn& lower_stmt);
   // @code Java 语句 -> HIR（第 3 段 W2）：try/throw/局部变量/表达式
   // 语句/返回/if/for/while/do-while/break/continue。`lower_expr` /
   // `lower_stmt` 为 HirBuilder 回调（HirBuilder 拥有遍历）。返回
@@ -175,12 +195,41 @@ class Desugar {
   std::unique_ptr<HirExpr> lower_java_call(
       const CallExpr& call, const LowerCtx& ctx,
       const LowerExprFn& lower_expr);
+  // `super.<方法>(...)`（第 3 段 W3，生命周期体内）-> is_super_call
+  // 的 Call（接收者为本对象，IR 降为 CallSuper / invoke-super）。
+  std::unique_ptr<HirExpr> lower_java_super_call(
+      const CallExpr& call, const std::string& method_name,
+      const LowerCtx& ctx, const LowerExprFn& lower_expr);
+  // 匿名类（第 3 段 W3）：建合成内部类（挂 module_.synthetic_classes）
+  // + 返回 SyntheticNew（构造实参在前、捕获值在后）。Sema 已核对
+  // （TD-F-510）并写回 anon_* 字段；写回缺失时报 TD-I-102。
+  std::unique_ptr<HirExpr> lower_java_anon(
+      const JavaNewExpr& nw, const LowerCtx& ctx,
+      const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt);
+  // lambda（第 3 段 W3）：与匿名类同一合成类形态（目标接口为基接口，
+  // 构造参数只含捕获值）；体为表达式时按接口方法返回类型决定降为
+  // 返回语句或表达式语句。
+  std::unique_ptr<HirExpr> lower_java_lambda(
+      const JavaLambdaExpr& lam, const LowerCtx& ctx,
+      const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt);
+  // 捕获值表达式（创建点求值）：标识符捕获 -> 同名 Local；#引用点
+  // 捕获 -> lower_code_ref（在创建点求值，拷贝语义）。
+  std::unique_ptr<HirExpr> capture_value_expr(const JavaCapture& cap,
+                                              const LowerCtx& ctx,
+                                              SourceRange range);
+  // 合成类名：包围类限定名 + "$" + N（N 按包围类确定性递增，从 1 起；
+  // 顺序 = HIR 降低顺序，即源码顺序）。
+  std::string next_synthetic_name(const std::string& enclosing);
+  // 二进制名（斜杠分隔）-> 点分隔限定名。
+  static std::string dotted_name(const std::string& binary_name);
 
   SymbolTable& table_;
   TypeInterner& interner_;
   const BindingTable& bindings_;
   HirModule& module_;
   Diagnostics& diags_;
+  // 合成内部类序号（第 3 段 W3）：包围类限定名 -> 已发序号。
+  std::map<std::string, int> synthetic_counters_;
 };
 
 }  // namespace tiedirect

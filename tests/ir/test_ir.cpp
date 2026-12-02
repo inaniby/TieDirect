@@ -734,6 +734,343 @@ void test_java_try_pipeline() {
   check_golden("java_try", print_ir(*ir));
 }
 
+// --- anonymous class / lambda / lifecycle (stage-3 W3) ---------------------
+// Builders and bindings copied from the sema/hir W3 tests (same table);
+// IntSupplier is added here only (expression-body lambda needs a
+// non-void single-method interface).
+
+template <typename... Ps>
+std::vector<Param> params_of(Ps&&... ps) {
+  std::vector<Param> v;
+  (v.push_back(std::move(ps)), ...);
+  return v;
+}
+
+BindingTable make_java_bindings() {
+  BindingTable t;
+  Diagnostics d;
+  BindingOptions opts;
+  auto add = [&](const std::string& name, const std::string& super,
+                 std::vector<ParsedMethod> methods = {},
+                 uint16_t flags = 0x0021) {
+    ParsedClass pc;
+    pc.binary_name = name;
+    pc.super_name = super;
+    pc.access_flags = flags;
+    pc.major = 52;
+    pc.methods = std::move(methods);
+    pc.sha256 = "test-" + name;
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = name + ".class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  };
+  auto meth = [&](const std::string& name, const std::string& desc,
+                  uint16_t flags = 0x0001) {
+    ParsedMethod m;
+    m.name = name;
+    m.descriptor = desc;
+    m.access_flags = flags;
+    std::vector<JvmTypeRef> params;
+    JvmTypeRef ret;
+    std::string err;
+    if (!ParseMethodDescriptor(desc, &params, &ret, &err)) {
+      std::cerr << "bad test descriptor " << desc << "\n";
+      std::abort();
+    }
+    m.param_types = std::move(params);
+    m.return_type = ret;
+    return m;
+  };
+  add("java/lang/Object", "");
+  add("java/lang/Runnable", "java/lang/Object",
+      {meth("run", "()V", 0x0401)}, 0x0601);
+  add("android/view/View$OnClickListener", "java/lang/Object",
+      {meth("onClick", "(Landroid/view/View;)V", 0x0401)}, 0x0601);
+  add("android/view/View", "java/lang/Object",
+      {meth("setOnClickListener",
+            "(Landroid/view/View$OnClickListener;)V")});
+  add("com/example/Worker", "java/lang/Object",
+      {meth("<init>", "()V"),
+       meth("<init>", "(Ljava/lang/Runnable;)V"),
+       meth("work", "()V"),
+       meth("work", "(I)V"),
+       meth("stop", "()V", 0x0011),    // public + final
+       meth("helper", "()V", 0x0009),  // public + static
+       meth("takeTwo", "(Lcom/example/TwoMethod;)V")});
+  add("com/example/TwoMethod", "java/lang/Object",
+      {meth("a", "()V", 0x0401), meth("b", "()V", 0x0401)}, 0x0601);
+  add("com/example/FinalBox", "java/lang/Object", {}, 0x0031);
+  add("com/example/IntSupplier", "java/lang/Object",
+      {meth("get", "()I", 0x0401)}, 0x0601);
+  add("android/os/Bundle", "java/lang/Object");
+  add("android/content/Intent", "java/lang/Object");
+  add("android/content/res/Configuration", "java/lang/Object");
+  return t;
+}
+
+JavaVarDecl* java_var_decl(Builder& b, const std::string& type,
+                           const std::string& name, AstExpr* init = nullptr) {
+  auto* d = b.mk<JavaVarDecl>();
+  d->type = b.tref(type);
+  d->name = name;
+  d->init = init;
+  return d;
+}
+
+JavaAnonMethod* java_anon_method(Builder& b, const std::string& name,
+                                 std::vector<Param> params,
+                                 BlockStmt* body,
+                                 const std::string& ret = "void") {
+  auto* m = b.mk<JavaAnonMethod>();
+  m->modifiers = {"public"};
+  m->return_type = b.tref(ret);
+  m->name = name;
+  m->params = std::move(params);
+  m->body = body;
+  return m;
+}
+
+JavaNewExpr* java_anon_new(Builder& b, const std::string& type,
+                           std::vector<JavaAnonMethod*> methods,
+                           std::vector<AstExpr*> args = {}) {
+  auto* e = b.mk<JavaNewExpr>();
+  e->type = b.tref(type);
+  e->args = std::move(args);
+  e->is_anonymous = true;
+  e->anon_methods = std::move(methods);
+  return e;
+}
+
+JavaLambdaExpr::LambdaParam lambda_param(Builder& b, const std::string& name,
+                                        const std::string& type = "") {
+  JavaLambdaExpr::LambdaParam p;
+  p.name = name;
+  p.type = type.empty() ? nullptr : b.tref(type);
+  return p;
+}
+
+JavaLambdaExpr* java_lambda_expr(
+    Builder& b, std::vector<JavaLambdaExpr::LambdaParam> params,
+    AstExpr* body_expr) {
+  auto* e = b.mk<JavaLambdaExpr>();
+  e->params = std::move(params);
+  e->body_expr = body_expr;
+  return e;
+}
+
+JavaLambdaExpr* java_lambda_block(
+    Builder& b, std::vector<JavaLambdaExpr::LambdaParam> params,
+    BlockStmt* body_block) {
+  auto* e = b.mk<JavaLambdaExpr>();
+  e->params = std::move(params);
+  e->body_block = body_block;
+  return e;
+}
+
+JavaRefExpr* java_ref_name(Builder& b, const std::string& name) {
+  auto* e = b.mk<JavaRefExpr>();
+  e->ref.kind = CodeRefKind::Name;
+  e->ref.text = name;
+  return e;
+}
+
+JavaLifecycleMethod* java_lifecycle(
+    Builder& b, const std::string& name, std::vector<Param> params,
+    BlockStmt* body, std::vector<std::string> modifiers = {"protected"},
+    const std::string& ret = "void") {
+  auto* m = b.mk<JavaLifecycleMethod>();
+  m->modifiers = std::move(modifiers);
+  m->return_type = b.tref(ret);
+  m->name = name;
+  m->params = std::move(params);
+  m->body = body;
+  return m;
+}
+
+// stdlib 活动.t 形态（同 sema/hir W3 测试）。
+AstCompilationUnit* permission_lib_unit(Builder& b) {
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  auto virt = [&](const std::string& name, std::vector<Param> params) {
+    MethodDecl* m = b.method(name, std::move(params));
+    m->annotations.push_back(b.annotation("虚拟事件"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  virt("创建完毕", {});
+  virt("申请权限完毕",
+       params_of(b.param("权限名", b.tref("文本")),
+                 b.param("已授予", b.tref("逻辑型")),
+                 b.param("永久拒绝", b.tref("逻辑型"))));
+  virt("获得返回数据",
+       params_of(b.param("请求码", b.tref("整数")),
+                 b.param("结果码", b.tref("整数")),
+                 b.param("数据", b.tref("文本"))));
+  virt("获得广播", params_of(b.param("动作", b.tref("文本"))));
+  auto perm_method = [&](const std::string& name) {
+    MethodDecl* m = b.method(
+        name, params_of(b.param(name == "注册广播接收器" ? "动作" : "权限名",
+                                 b.tref("文本"))),
+        b.tref("逻辑型"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  perm_method("请求权限");
+  perm_method("权限已授予");
+  perm_method("应显示权限说明");
+  perm_method("注册广播接收器");
+  cu_lib->classes.push_back(act);
+  return cu_lib;
+}
+
+// Full pipeline Sema -> HIR -> IR (+ verify). Returns the IR dump.
+struct IrPipeline {
+  bool ok = false;
+  bool verified = false;
+  std::string dump;
+  std::string detail;
+};
+
+IrPipeline run_ir_pipeline(Builder& b, std::vector<SemaFile> files,
+                           const BindingTable& bindings) {
+  IrPipeline r;
+  Diagnostics diags;
+  Sema sema(files, b.arena, bindings, diags);
+  if (!sema.run()) {
+    r.detail = "sema: " + diags.first_error().message;
+    return r;
+  }
+  HirBuilder hb(files, sema.symbol_table_mut(),
+                sema.generic_instantiations(), bindings, diags, "测试");
+  std::unique_ptr<HirModule> hir = hb.build();
+  if (hir == nullptr) {
+    r.detail = "hir: " + diags.first_error().message;
+    return r;
+  }
+  IrBuilder ib(hir.get(), diags);
+  std::unique_ptr<IrModule> ir = ib.build();
+  if (ir == nullptr) {
+    r.detail = "ir: " + diags.first_error().message;
+    return r;
+  }
+  Diagnostics d2;
+  r.verified = verify_ir(*ir, d2);
+  if (!r.verified) {
+    for (const Diagnostic& d : d2.all())
+      r.detail += d.code + ": " + d.message + " | ";
+  }
+  r.dump = print_ir(*ir);
+  r.ok = true;
+  return r;
+}
+
+void test_java_anon_runnable_ir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(b, "run", {}, b.block({}))});
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block({java_expr_stmt(b, nw)})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok, "java_anon_runnable_ir", r.detail);
+  if (r.ok) {
+    check(r.verified, "java_anon_runnable_ir_verify", r.detail);
+    check_golden("java_anon_runnable", r.dump);
+  }
+}
+
+void test_java_anon_onclick_ir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "View.OnClickListener",
+      {java_anon_method(b, "onClick", {b.param("v", b.tref("View"))},
+                        b.block({java_expr_stmt(b, java_ref_name(b, "标题")),
+                                 java_expr_stmt(b, b.ident("n"))}))});
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "int", "n", b.lit(3)),
+               java_var_decl(b, "View", "view"),
+               java_expr_stmt(
+                   b, b.call(b.ident("view"), "setOnClickListener", {nw}))})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok, "java_anon_onclick_ir", r.detail);
+  if (r.ok) {
+    check(r.verified, "java_anon_onclick_ir_verify", r.detail);
+    check_golden("java_anon_onclick", r.dump);
+  }
+}
+
+void test_java_lambda_ir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "Runnable", "r",
+                             java_lambda_block(b, {}, b.block({}))),
+               java_var_decl(b, "IntSupplier", "s",
+                             java_lambda_expr(b, {}, b.lit(42))),
+               java_var_decl(b, "View", "view"),
+               java_expr_stmt(b, b.call(b.ident("view"), "setOnClickListener",
+                                        {java_lambda_block(
+                                            b, {lambda_param(b, "v", "View")},
+                                            b.block({java_expr_stmt(
+                                                b, b.ident("v"))}))}))})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok, "java_lambda_ir", r.detail);
+  if (r.ok) {
+    check(r.verified, "java_lambda_ir_verify", r.detail);
+    check_golden("java_lambda", r.dump);
+  }
+}
+
+void test_java_lifecycle_ir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_lifecycle(
+          b, "onCreate", {b.param("savedInstanceState", b.tref("Bundle"))},
+          b.block({java_expr_stmt(
+                       b, b.call(b.ident("super"), "onCreate",
+                                 {b.ident("savedInstanceState")})),
+                   java_expr_stmt(b, java_ref_name(b, "标题"))}))})));
+  cu->classes.push_back(c);
+  IrPipeline r =
+      run_ir_pipeline(b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(r.ok, "java_lifecycle_ir", r.detail);
+  if (r.ok) {
+    check(r.verified, "java_lifecycle_ir_verify", r.detail);
+    check_golden("java_lifecycle", r.dump);
+  }
+}
+
 // --- try-region verifier mutations (stage-3 W2) ----------------------------
 
 // bb0 Jump bb1, bb1 Jump bb2, bb2 Return, bb3 MoveException + Return.
@@ -888,11 +1225,194 @@ void test_verify_bad_file_id() {
 
 }  // namespace
 
+// --- synthetic class / super-call verifier mutations (stage-3 W3) --------
+
+// Module with a synthetic class 示例.主窗口$1 (Runnable, one captured
+// int field __cap_n) whose run() reads the captured field, plus an
+// enclosing function that instantiates it with SynthNew.
+IrModule make_synth_module() {
+  IrModule m;
+  m.module_name = "测试";
+  m.files.push_back("主.t");
+  IrSyntheticClass sc;
+  sc.qualified_name = "示例.主窗口$1";
+  sc.super_name = "java.lang.Object";
+  sc.interfaces = {"java.lang.Runnable"};
+  IrField cap;
+  cap.name = "__cap_n";
+  cap.type = i32_type();
+  sc.captured_fields.push_back(cap);
+  IrFunction run;
+  run.qualified_name = "示例.主窗口$1.run";
+  run.class_name = "示例.主窗口$1";
+  run.signature.return_type = void_type();
+  run.signature.has_this = true;
+  run.signature.this_type = class_type("示例.主窗口$1");
+  run.params = {IrParam{"本对象", class_type("示例.主窗口$1"), 0}};
+  IrBasicBlock run_bb;
+  run_bb.id = 0;
+  IrInstruction ld_local =
+      instr(IrOp::LoadLocal, temp(0, class_type("示例.主窗口$1")));
+  ld_local.slot = 0;
+  run_bb.instructions.push_back(ld_local);
+  IrInstruction ld_field =
+      instr(IrOp::LoadField, temp(1, i32_type()), {temp(0, class_type("示例.主窗口$1"))});
+  ld_field.field_name = "__cap_n";
+  ld_field.class_name = "示例.主窗口$1";
+  run_bb.instructions.push_back(ld_field);
+  run_bb.instructions.push_back(instr(IrOp::Return));
+  run.blocks.push_back(run_bb);
+  sc.methods.push_back(run);
+  m.synthetic_classes.push_back(sc);
+
+  IrFunction fn;
+  fn.qualified_name = "示例.主窗口.创建完毕";
+  fn.class_name = "示例.主窗口";
+  fn.signature.return_type = void_type();
+  fn.signature.has_this = true;
+  fn.signature.this_type = class_type("示例.主窗口");
+  fn.params = {IrParam{"本对象", class_type("示例.主窗口"), 0}};
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction nw =
+      instr(IrOp::SynthNew, temp(0, class_type("示例.主窗口$1")),
+            {const_int(3)});
+  nw.class_name = "示例.主窗口$1";
+  bb.instructions.push_back(nw);
+  bb.instructions.push_back(instr(IrOp::Return));
+  fn.blocks.push_back(bb);
+  m.functions.push_back(fn);
+  return m;
+}
+
+void test_verify_synth_new_valid() {
+  check(verifies(make_synth_module()), "verify_accepts_synth_new");
+}
+
+void test_verify_synth_new_unknown_class() {
+  IrModule m = make_synth_module();
+  for (IrInstruction& in : m.functions[0].blocks[0].instructions)
+    if (in.op == IrOp::SynthNew) in.class_name = "示例.主窗口$9";
+  std::string code;
+  check(!verifies(m, &code) && code == "TD-I-101",
+        "verify_rejects_synth_new_unknown_class", code);
+}
+
+void test_verify_synth_new_wrong_arity() {
+  IrModule m = make_synth_module();
+  for (IrInstruction& in : m.functions[0].blocks[0].instructions)
+    if (in.op == IrOp::SynthNew) in.operands.clear();
+  std::string code;
+  check(!verifies(m, &code) && code == "TD-I-103",
+        "verify_rejects_synth_new_wrong_arity", code);
+}
+
+void test_verify_synth_new_wrong_capture_type() {
+  IrModule m = make_synth_module();
+  IrValue bool_val;
+  bool_val.kind = IrValue::Kind::ConstBool;
+  bool_val.type.kind = IrTypeKind::Bool;
+  bool_val.bool_value = true;
+  for (IrInstruction& in : m.functions[0].blocks[0].instructions)
+    if (in.op == IrOp::SynthNew) in.operands[0] = bool_val;
+  std::string code;
+  check(!verifies(m, &code) && code == "TD-I-103",
+        "verify_rejects_synth_new_wrong_capture_type", code);
+}
+
+void test_verify_synth_load_field_unknown() {
+  IrModule m = make_synth_module();
+  for (IrInstruction& in : m.synthetic_classes[0].methods[0].blocks[0]
+                               .instructions)
+    if (in.op == IrOp::LoadField) in.field_name = "__cap_x";
+  std::string code;
+  check(!verifies(m, &code) && code == "TD-I-101",
+        "verify_rejects_synth_load_field_unknown", code);
+}
+
+// A lifecycle override body calling super.onCreate(savedInstanceState).
+IrModule make_super_call_module() {
+  IrModule m;
+  m.module_name = "测试";
+  m.files.push_back("主.t");
+  IrFunction fn;
+  fn.qualified_name = "示例.演示.主窗口.onCreate";
+  fn.class_name = "示例.演示.主窗口";
+  fn.is_lifecycle_override = true;
+  fn.signature.return_type = void_type();
+  fn.signature.has_this = true;
+  fn.signature.this_type = class_type("示例.演示.主窗口");
+  fn.signature.params = {class_type("android/os/Bundle")};
+  fn.params = {IrParam{"本对象", class_type("示例.演示.主窗口"), 0},
+               IrParam{"savedInstanceState", class_type("android/os/Bundle"),
+                       1}};
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction call;
+  call.op = IrOp::CallSuper;
+  call.symbol = "onCreate";
+  call.has_signature = true;
+  call.signature.return_type = void_type();
+  call.signature.params = {class_type("android/os/Bundle")};
+  call.signature.name = "onCreate";
+  call.operands = {param(0, class_type("示例.演示.主窗口")),
+                   param(1, class_type("android/os/Bundle"))};
+  bb.instructions.push_back(call);
+  bb.instructions.push_back(instr(IrOp::Return));
+  fn.blocks.push_back(bb);
+  m.functions.push_back(fn);
+  return m;
+}
+
+void test_verify_call_super_valid() {
+  check(verifies(make_super_call_module()), "verify_accepts_call_super");
+}
+
+void test_verify_call_super_wrong_receiver_class() {
+  IrModule m = make_super_call_module();
+  IrInstruction& call = m.functions[0].blocks[0].instructions[0];
+  call.operands[0] = param(0, class_type("示例.窗口"));
+  std::string code;
+  check(!verifies(m, &code) && code == "TD-I-103",
+        "verify_rejects_call_super_wrong_receiver", code);
+}
+
+void test_verify_call_super_no_receiver() {
+  IrModule m = make_super_call_module();
+  IrInstruction& call = m.functions[0].blocks[0].instructions[0];
+  call.operands.clear();
+  std::string code;
+  check(!verifies(m, &code) && code == "TD-I-101",
+        "verify_rejects_call_super_no_receiver", code);
+}
+
+void test_verify_call_super_wrong_arity() {
+  IrModule m = make_super_call_module();
+  IrInstruction& call = m.functions[0].blocks[0].instructions[0];
+  call.operands.pop_back();
+  std::string code;
+  check(!verifies(m, &code) && code == "TD-I-103",
+        "verify_rejects_call_super_wrong_arity", code);
+}
+
 int main() {
   test_greeting_pipeline();
   test_permission_builtin_lowering();
   test_permission_builtin_binding_refs();
   test_java_try_pipeline();
+  test_java_anon_runnable_ir();
+  test_java_anon_onclick_ir();
+  test_java_lambda_ir();
+  test_java_lifecycle_ir();
+  test_verify_synth_new_valid();
+  test_verify_synth_new_unknown_class();
+  test_verify_synth_new_wrong_arity();
+  test_verify_synth_new_wrong_capture_type();
+  test_verify_synth_load_field_unknown();
+  test_verify_call_super_valid();
+  test_verify_call_super_wrong_receiver_class();
+  test_verify_call_super_no_receiver();
+  test_verify_call_super_wrong_arity();
   test_verify_try_valid();
   test_verify_try_nested_contained();
   test_verify_try_partial_overlap();

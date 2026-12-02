@@ -5,7 +5,8 @@
 #include <cctype>
 #include <utility>
 
-#include "sema/ast_util.h" 
+#include "common/lifecycle_table.h"
+#include "sema/ast_util.h"
 
 namespace tiedirect {
 
@@ -1496,12 +1497,350 @@ std::unique_ptr<HirExpr> Desugar::lower_java_call(
   return out;
 }
 
+std::string Desugar::dotted_name(const std::string& binary_name) {
+  std::string out = binary_name;
+  std::replace(out.begin(), out.end(), '/', '.');
+  return out;
+}
+
+std::string Desugar::next_synthetic_name(const std::string& enclosing) {
+  int n = ++synthetic_counters_[enclosing];
+  return enclosing + "$" + std::to_string(n);
+}
+
+std::unique_ptr<HirExpr> Desugar::capture_value_expr(const JavaCapture& cap,
+                                                     const LowerCtx& ctx,
+                                                     SourceRange range) {
+  // 嵌套情形：创建点位于包围匿名体内，且捕获值本身是包围体的捕获——
+  // 此时须读包围合成实例的同名捕获字段（LowerCtx 改写表），而非重
+  // 新求值/读局部。按名查（标识符）与按引用点指针查（#引用点）。
+  if (cap.is_ref) {
+    auto it = ctx.java_captured_refs.find(cap.ref);
+    if (it != ctx.java_captured_refs.end()) {
+      auto out = std::make_unique<HirExpr>();
+      out->kind = HirExpr::Kind::FieldRead;
+      out->range = range;
+      out->name = it->second.field_name;
+      out->type = it->second.type;
+      auto recv = std::make_unique<HirExpr>();
+      recv->kind = HirExpr::Kind::Local;
+      recv->name = "本对象";
+      recv->range = range;
+      recv->type = !ctx.java_synthetic_class.empty()
+                       ? interner_.class_type(ctx.java_synthetic_class)
+                       : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
+      out->object = std::move(recv);
+      return out;
+    }
+    // #引用点捕获：在创建点求值（拷贝语义）。
+    return lower_code_ref(*cap.ref, ctx);
+  }
+  auto cap_it = ctx.java_captured_names.find(cap.name);
+  if (cap_it != ctx.java_captured_names.end()) {
+    auto out = std::make_unique<HirExpr>();
+    out->kind = HirExpr::Kind::FieldRead;
+    out->range = range;
+    out->name = cap_it->second.field_name;
+    out->type = cap_it->second.type;
+    auto recv = std::make_unique<HirExpr>();
+    recv->kind = HirExpr::Kind::Local;
+    recv->name = "本对象";
+    recv->range = range;
+    recv->type = !ctx.java_synthetic_class.empty()
+                     ? interner_.class_type(ctx.java_synthetic_class)
+                     : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
+    out->object = std::move(recv);
+    return out;
+  }
+  auto out = std::make_unique<HirExpr>();
+  out->kind = HirExpr::Kind::Local;
+  out->name = cap.name;
+  out->range = range;
+  out->type = static_cast<const Type*>(cap.type);
+  return out;
+}
+
+// 匿名体降低用的子上下文：捕获改写表（体内引用捕获变量/引用点时改
+// 写为对合成实例字段的读）+ 返回类型 + 合成类名（FieldRead 接收者类型）。
+LowerCtx body_ctx_with_captures(
+    const LowerCtx& ctx, const std::vector<JavaCapture>& captures,
+    const Type* return_type, const std::string& synthetic_class) {
+  LowerCtx body_ctx = ctx;
+  body_ctx.return_type = return_type;
+  body_ctx.java_synthetic_class = synthetic_class;
+  for (const JavaCapture& cap : captures) {
+    LowerCtx::JavaCapturedField cf{cap.field_name,
+                                   static_cast<const Type*>(cap.type)};
+    if (cap.is_ref) {
+      body_ctx.java_captured_refs[cap.ref] = cf;
+    } else {
+      body_ctx.java_captured_names[cap.name] = cf;
+    }
+  }
+  return body_ctx;
+}
+
+// BlockStmt 体降入 HirFunction::body（Block 的子语句直接成为函数体）。
+bool lower_block_into(const BlockStmt* body, HirFunction* fn,
+                      const LowerCtx& body_ctx,
+                      const Desugar::LowerStmtFn& lower_stmt) {
+  if (body == nullptr) return true;
+  auto lowered = lower_stmt(body, body_ctx);
+  if (lowered == nullptr) return false;
+  if (lowered->kind == HirStmt::Kind::Block) {
+    fn->body = std::move(lowered->stmts);
+  } else {
+    fn->body.push_back(std::move(lowered));
+  }
+  return true;
+}
+
+std::unique_ptr<HirExpr> Desugar::lower_java_super_call(
+    const CallExpr& call, const std::string& method_name,
+    const LowerCtx& ctx, const LowerExprFn& lower_expr) {
+  const LifecycleMethodInfo* lc = find_lifecycle_method(method_name);
+  if (lc == nullptr) {
+    // Sema 已核对（TD-F-511）；到这里即 Sema 漏报，属脱糖失败。
+    diags_.error("TD-I-102",
+                 "super 调用“" + method_name +
+                     "”不在生命周期方法清单内（Sema 应已报错）",
+                 call.range, ctx.file_path);
+    return nullptr;
+  }
+  auto out = std::make_unique<HirExpr>();
+  out->kind = HirExpr::Kind::Call;
+  out->range = call.range;
+  out->name = method_name;
+  out->is_super_call = true;
+  out->signature = signature_from_descriptor(method_name, lc->descriptor);
+  out->signature.has_this = true;
+  out->signature.this_type =
+      ctx.cls != nullptr ? ctx.cls->type : nullptr;
+  out->type = interner_.void_type();
+  auto recv = std::make_unique<HirExpr>();
+  recv->kind = HirExpr::Kind::Local;
+  recv->name = "本对象";
+  recv->range = call.range;
+  recv->type = ctx.cls != nullptr ? ctx.cls->type : nullptr;
+  out->object = std::move(recv);
+  for (const AstExpr* arg : call.args) {
+    if (arg == nullptr) continue;
+    auto a = lower_expr(arg, ctx);
+    if (a == nullptr) return nullptr;
+    out->args.push_back(std::move(a));
+  }
+  return out;
+}
+
+std::unique_ptr<HirExpr> Desugar::lower_java_anon(
+    const JavaNewExpr& nw, const LowerCtx& ctx,
+    const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt) {
+  if (nw.anon_base_binary.empty() || nw.anon_method_name.empty() ||
+      nw.anon_methods.size() != 1) {
+    diags_.error("TD-I-102", "匿名类 sema 写回缺失（Sema 应已报错）",
+                 nw.range, ctx.file_path);
+    return nullptr;
+  }
+  const JavaAnonMethod* method = nw.anon_methods[0];
+  const ClassRecord* base_rec =
+      bindings_.find_class(nw.anon_base_binary);
+  if (base_rec == nullptr) {
+    diags_.error("TD-I-102",
+                 "匿名类基类型“" + nw.anon_base_binary +
+                     "”未在绑定表登记（Sema 应已报错）",
+                 nw.range, ctx.file_path);
+    return nullptr;
+  }
+  std::string synth_name = next_synthetic_name(ctx.class_qualified_name);
+  auto synth = std::make_unique<HirSyntheticClass>();
+  synth->name = synth_name;
+  synth->range = nw.range;
+  // 打头的 SyntheticNew 实参是父类构造实参（个数 = new 表达式的实
+  // 参数量）；其余为捕获值。DEX 侧据此拆分（W3 只接受无参父类构造）。
+  synth->super_ctor_arg_count = static_cast<uint32_t>(nw.args.size());
+  if (base_rec->is_interface) {
+    synth->super_name = "java.lang.Object";
+    synth->interfaces.push_back(dotted_name(nw.anon_base_binary));
+  } else {
+    synth->super_name = dotted_name(nw.anon_base_binary);
+  }
+  for (const JavaCapture& cap : nw.anon_captures) {
+    HirSyntheticClass::CapturedField f;
+    f.name = cap.field_name;
+    f.type = static_cast<const Type*>(cap.type);
+    synth->captured_fields.push_back(f);
+  }
+  auto fn = std::make_unique<HirFunction>();
+  fn->qualified_name = synth_name + "." + nw.anon_method_name;
+  fn->class_name = synth_name;
+  fn->signature = signature_from_descriptor(nw.anon_method_name,
+                                            nw.anon_method_descriptor);
+  fn->signature.has_this = true;
+  fn->signature.this_type = interner_.class_type(synth_name);
+  fn->param_names.push_back("本对象");
+  for (const Param& p : method->params) fn->param_names.push_back(p.name);
+  for (size_t i = 0; i < fn->signature.params.size() &&
+                     i < method->params.size();
+       ++i) {
+    fn->signature.params[i].name = method->params[i].name;
+  }
+  fn->range = method->range;
+  LowerCtx body_ctx = body_ctx_with_captures(ctx, nw.anon_captures,
+                                             fn->signature.return_type,
+                                             synth_name);
+  if (!lower_block_into(method->body, fn.get(), body_ctx, lower_stmt))
+    return nullptr;
+  synth->methods.push_back(std::move(fn));
+  module_.synthetic_classes.push_back(std::move(synth));
+  // 构造调用：super 构造实参在前、捕获值在后（与 <init> 参数顺序一致）。
+  auto out = std::make_unique<HirExpr>();
+  out->kind = HirExpr::Kind::SyntheticNew;
+  out->range = nw.range;
+  out->type = interner_.class_type(synth_name);
+  out->name = synth_name;
+  for (const AstExpr* arg : nw.args) {
+    if (arg == nullptr) continue;
+    auto a = lower_expr(arg, ctx);
+    if (a == nullptr) return nullptr;
+    out->args.push_back(std::move(a));
+  }
+  for (const JavaCapture& cap : nw.anon_captures) {
+    auto v = capture_value_expr(cap, ctx, nw.range);
+    if (v == nullptr) return nullptr;
+    out->args.push_back(std::move(v));
+  }
+  return out;
+}
+
+std::unique_ptr<HirExpr> Desugar::lower_java_lambda(
+    const JavaLambdaExpr& lam, const LowerCtx& ctx,
+    const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt) {
+  if (lam.lambda_target_binary.empty() || lam.lambda_method_name.empty()) {
+    diags_.error("TD-I-102", "lambda sema 写回缺失（Sema 应已报错）",
+                 lam.range, ctx.file_path);
+    return nullptr;
+  }
+  std::string synth_name = next_synthetic_name(ctx.class_qualified_name);
+  auto synth = std::make_unique<HirSyntheticClass>();
+  synth->name = synth_name;
+  synth->range = lam.range;
+  synth->super_name = "java.lang.Object";
+  synth->interfaces.push_back(dotted_name(lam.lambda_target_binary));
+  for (const JavaCapture& cap : lam.lambda_captures) {
+    HirSyntheticClass::CapturedField f;
+    f.name = cap.field_name;
+    f.type = static_cast<const Type*>(cap.type);
+    synth->captured_fields.push_back(f);
+  }
+  auto fn = std::make_unique<HirFunction>();
+  fn->qualified_name = synth_name + "." + lam.lambda_method_name;
+  fn->class_name = synth_name;
+  fn->signature = signature_from_descriptor(lam.lambda_method_name,
+                                            lam.lambda_method_descriptor);
+  fn->signature.has_this = true;
+  fn->signature.this_type = interner_.class_type(synth_name);
+  fn->param_names.push_back("本对象");
+  for (const auto& p : lam.params) fn->param_names.push_back(p.name);
+  for (size_t i = 0; i < fn->signature.params.size() && i < lam.params.size();
+       ++i) {
+    fn->signature.params[i].name = lam.params[i].name;
+  }
+  fn->range = lam.range;
+  LowerCtx body_ctx = body_ctx_with_captures(ctx, lam.lambda_captures,
+                                             fn->signature.return_type,
+                                             synth_name);
+  if (lam.body_expr != nullptr) {
+    // 单表达式体：接口方法返回非 void 时表达式即返回值；void 时为
+    // 表达式语句（W3 宽松：不核对 Java 的 statement-expression 规则）。
+    auto v = lower_expr(lam.body_expr, body_ctx);
+    if (v == nullptr) return nullptr;
+    auto stmt = std::make_unique<HirStmt>();
+    stmt->range = lam.range;
+    if (fn->signature.return_type == interner_.void_type()) {
+      stmt->kind = HirStmt::Kind::ExprStmt;
+      stmt->expr = std::move(v);
+    } else {
+      stmt->kind = HirStmt::Kind::Return;
+      stmt->expr = std::move(v);
+    }
+    fn->body.push_back(std::move(stmt));
+  } else if (!lower_block_into(lam.body_block, fn.get(), body_ctx,
+                               lower_stmt)) {
+    return nullptr;
+  }
+  synth->methods.push_back(std::move(fn));
+  module_.synthetic_classes.push_back(std::move(synth));
+  // 构造调用：参数只含捕获值。
+  auto out = std::make_unique<HirExpr>();
+  out->kind = HirExpr::Kind::SyntheticNew;
+  out->range = lam.range;
+  out->type = interner_.class_type(synth_name);
+  out->name = synth_name;
+  for (const JavaCapture& cap : lam.lambda_captures) {
+    auto v = capture_value_expr(cap, ctx, lam.range);
+    if (v == nullptr) return nullptr;
+    out->args.push_back(std::move(v));
+  }
+  return out;
+}
+
+std::unique_ptr<HirFunction> Desugar::desugar_lifecycle_override(
+    const JavaLifecycleMethod& lm, const LowerCtx& ctx,
+    const LowerStmtFn& lower_stmt) {
+  const LifecycleMethodInfo* lc = find_lifecycle_method(lm.name);
+  if (lc == nullptr) {
+    diags_.error("TD-I-102",
+                 "生命周期方法“" + lm.name +
+                     "”不在 13 个方法清单内（Sema 应已报错）",
+                 lm.range, ctx.file_path);
+    return nullptr;
+  }
+  auto fn = std::make_unique<HirFunction>();
+  fn->qualified_name = ctx.class_qualified_name + "." + lm.name;
+  fn->class_name = ctx.class_qualified_name;
+  fn->signature = signature_from_descriptor(lm.name, lc->descriptor);
+  fn->signature.has_this = true;
+  fn->signature.this_type =
+      interner_.class_type(ctx.class_qualified_name);
+  fn->param_names.push_back("本对象");
+  for (const Param& p : lm.params) fn->param_names.push_back(p.name);
+  for (size_t i = 0; i < fn->signature.params.size() && i < lm.params.size();
+       ++i) {
+    fn->signature.params[i].name = lm.params[i].name;
+  }
+  fn->is_lifecycle_override = true;
+  fn->range = lm.range;
+  LowerCtx body_ctx = ctx;
+  body_ctx.return_type = interner_.void_type();
+  if (!lower_block_into(lm.body, fn.get(), body_ctx, lower_stmt))
+    return nullptr;
+  return fn;
+}
+
 std::unique_ptr<HirExpr> Desugar::desugar_java_expr(
     const AstExpr* e, const LowerCtx& ctx,
     const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt) {
   if (e == nullptr) return nullptr;
-  // # 引用点：#错误 等由 lower_code_ref 处理。
+  // # 引用点：匿名体内的捕获引用点（sema 已在节点上标注）改写为对
+  // 合成实例字段的读（W3）；其余（#错误 等）由 lower_code_ref 处理。
   if (auto* jr = dynamic_cast<const JavaRefExpr*>(e)) {
+    if (jr->is_java_capture) {
+      auto out = std::make_unique<HirExpr>();
+      out->kind = HirExpr::Kind::FieldRead;
+      out->range = e->range;
+      out->name = jr->java_capture_field;
+      out->type = static_cast<const Type*>(jr->java_capture_type);
+      auto recv = std::make_unique<HirExpr>();
+      recv->kind = HirExpr::Kind::Local;
+      recv->name = "本对象";
+      recv->range = e->range;
+      // 接收者类型取合成类（IR 按它找字段）；不在匿名体内时取包围类。
+      recv->type = !ctx.java_synthetic_class.empty()
+                       ? interner_.class_type(ctx.java_synthetic_class)
+                       : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
+      out->object = std::move(recv);
+      return out;
+    }
     return lower_code_ref(jr->ref, ctx);
   }
   if (auto* tern = dynamic_cast<const JavaTernaryExpr*>(e)) {
@@ -1585,9 +1924,7 @@ std::unique_ptr<HirExpr> Desugar::desugar_java_expr(
   }
   if (auto* nw = dynamic_cast<const JavaNewExpr*>(e)) {
     if (nw->is_anonymous) {
-      diags_.error("TD-I-102", "匿名类降法是 W3", e->range,
-                   ctx.file_path);
-      return nullptr;
+      return lower_java_anon(*nw, ctx, lower_expr, lower_stmt);
     }
     if (nw->is_array) {
       if (nw->array_init != nullptr) {
@@ -1640,11 +1977,21 @@ std::unique_ptr<HirExpr> Desugar::desugar_java_expr(
     }
     return out;
   }
-  if (dynamic_cast<const JavaLambdaExpr*>(e) != nullptr) {
-    diags_.error("TD-I-102", "lambda 降法是 W3", e->range, ctx.file_path);
-    return nullptr;
+  if (auto* lam = dynamic_cast<const JavaLambdaExpr*>(e)) {
+    return lower_java_lambda(*lam, ctx, lower_expr, lower_stmt);
   }
   if (auto* call = dynamic_cast<const CallExpr*>(e)) {
+    // `super.<方法>(...)`（W3 生命周期体内）：Sema 已核对（TD-F-511），
+    // 降为 is_super_call 的 Call；其余走 lower_java_call。
+    if (call->callee != nullptr) {
+      if (auto* fa = dynamic_cast<const FieldAccessExpr*>(call->callee)) {
+        if (auto* id = dynamic_cast<const IdentifierExpr*>(fa->object)) {
+          if (id->name == "super") {
+            return lower_java_super_call(*call, fa->field, ctx, lower_expr);
+          }
+        }
+      }
+    }
     return lower_java_call(*call, ctx, lower_expr);
   }
   if (auto* un = dynamic_cast<const UnaryExpr*>(e)) {
