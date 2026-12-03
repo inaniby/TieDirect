@@ -424,6 +424,14 @@ int Compilation::runPipeline(bool apk) {
   if (!sema.run() || diags_.has_errors()) return 1;
   ManifestDecl manifest_decl = sema.manifest_decl();
 
+  // Stage 3 (W9, §7.3): statically-declared receivers (from @附加清单
+  // fragments / raw_nodes) need TieDirectReceiver in the DEX even when
+  // the source never subscribes #获得广播 — collect them before DEX
+  // emission (manifest_decl.package_name is filled below from
+  // cfg.package, so pass the config package explicitly).
+  std::vector<StaticReceiverInfo> static_receivers =
+      collect_static_receivers(manifest_decl, cfg.package);
+
   // ---- HIR → IR → verify → 后端：整个程序一个模块（D-INT-1） ----
   HirBuilder hir(sema_files, sema.symbol_table_mut(),
                  sema.generic_instantiations(), bindings, diags_, cfg.name);
@@ -497,6 +505,7 @@ int Compilation::runPipeline(bool apk) {
   // classes2.dex……；--no-multidex 时仍报 TD-D-102/103。
   DexBackend dex_backend(*ir_module, &bindings, diags_);
   dex_backend.set_package(cfg.package);
+  dex_backend.set_static_receiver(!static_receivers.empty());
   {
     MultidexOptions mdx;
     mdx.no_multidex = bo.no_multidex;
@@ -582,6 +591,23 @@ int Compilation::runPipeline(bool apk) {
       generate_manifest_axml(manifest_decl, bindings, diags_);
   if (diags_.has_errors()) return 1;
   summary_.manifest_bytes = manifest_axml.size();
+  // Stage 3 (W9, §7.3): one --verbose line per static receiver
+  // (collected before DEX emission; generation has now accepted them,
+  // so exported/actions are the validated values). A static receiver
+  // and a dynamic registration for the same action both receive the
+  // broadcast (Android semantics, no dedup) — the line names the
+  // static half; the dynamic half is the 注册广播接收器() call.
+  if (bo.verbose) {
+    for (const auto& recv : static_receivers) {
+      std::cout << "manifest: static receiver " << recv.name
+                << " exported=" << recv.exported << " actions=";
+      for (size_t i = 0; i < recv.actions.size(); ++i) {
+        if (i != 0) std::cout << ",";
+        std::cout << recv.actions[i];
+      }
+      std::cout << std::endl;
+    }
+  }
   // Stage 2 (W7 integration): AAR-merge verbose line. The flag is only
   // set when merge_aar_manifests ran (pipeline wiring deferred with
   // DEP-1), so this never prints in stage 2.

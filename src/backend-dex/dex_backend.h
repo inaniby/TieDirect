@@ -49,6 +49,11 @@ class DexBackend {
   // single source; when unset, emit_dex() falls back to
   // IrModule.module_name (first file's package).
   void set_package(const std::string& package) { package_ = package; }
+  // Stage 3 (W9, §7.3): a statically-declared receiver (see
+  // collect_static_receivers in manifest_gen.h) needs TieDirectReceiver
+  // in the DEX even when the IR never asks for it. The driver sets
+  // this before emit_dex()/emit_dexes(); default false.
+  void set_static_receiver(bool v) { static_receiver_ = v; }
   // CarrierSet built by the last emit_dex() call (empty before it).
   const CarrierSet& carriers() const { return carriers_; }
   // Last multidex partition (empty before emit_dexes(), single entry
@@ -62,6 +67,7 @@ class DexBackend {
   const BindingTable* bindings_;
   Diagnostics& diags_;
   std::string package_;
+  bool static_receiver_ = false;  // stage 3 (W9): static <receiver>
   CarrierSet carriers_;
   MultidexOptions multidex_opts_;
   std::string cache_dir_;

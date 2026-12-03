@@ -579,20 +579,50 @@ ManifestCheckResult run_manifest_checks(const ManifestCheckInput& in,
     return false;
   };
   if (in.bindings != nullptr) {
+    // Stage 3 (W9): component names may be package-relative (a
+    // leading '.'); resolve before the existence lookup so
+    // ".TieDirectReceiver" matches the carrier class.
+    auto resolve_name = [&](const std::string& name) {
+      return resolve_component_name(name, decl.package_name);
+    };
     for (const auto& node : decl.raw_nodes) {
       if (node.name != "activity" && node.name != "service" &&
           node.name != "receiver" && node.name != "provider")
         continue;
       for (const auto& kv : node.attributes) {
         if (kv.first != "android:name") continue;
-        if (!class_exists(kv.second))
+        if (!class_exists(resolve_name(kv.second)))
+          ReportError(diags, "MFT-341",
+                      "@附加清单 组件指向不存在的类: " + kv.second);
+      }
+    }
+    // Stage 3 (W9): C5 previously only saw raw_nodes/components —
+    // @附加清单 fragments (the real driver path) escaped the
+    // class-existence check entirely, so a fragment naming a
+    // nonexistent class generated a manifest the installer rejects.
+    // Parse each fragment best-effort (a malformed one is already
+    // reported by generation with MFT-303; skip it here, do not
+    // double-report) and check its component class the same way.
+    for (const auto& frag : decl.fragments) {
+      std::string mount = frag.node.empty() ? "application" : frag.node;
+      ManifestNode node;
+      Diagnostics tmp;
+      if (!parse_manifest_fragment(frag.content, mount, &node, tmp,
+                                   frag.file_path))
+        continue;
+      if (node.name != "activity" && node.name != "service" &&
+          node.name != "receiver" && node.name != "provider")
+        continue;
+      for (const auto& kv : node.attributes) {
+        if (kv.first != "android:name") continue;
+        if (!class_exists(resolve_name(kv.second)))
           ReportError(diags, "MFT-341",
                       "@附加清单 组件指向不存在的类: " + kv.second);
       }
     }
     for (const auto& comp : decl.components) {
       if (comp.name == "android.app.NativeActivity") continue;
-      if (!class_exists(comp.name))
+      if (!class_exists(resolve_name(comp.name)))
         ReportError(diags, "MFT-341",
                     "@附加清单 组件指向不存在的类: " + comp.name);
     }

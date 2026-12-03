@@ -1922,6 +1922,193 @@ int main(int argc, char** argv) {
     }
   }
 
+  // 26. 静态 <receiver> 的 verify-apk 检查（第 3 段 W9，设计 §7.3）：
+  // V-S7 row9：命名编译器生成类（<包>.TieDirectReceiver）的 receiver
+  // 须带 android:exported + intent-filter（缺一即 MFT-345），且类须
+  // 在 DEX 里（缺失即 MFT-341）。坏清单无法经 generate_manifest_axml
+  // 产出（生成期已拒），故负向用例按 17b 的手法：先生成好清单，再
+  // 改树、重序列化、重组包重签名（签名覆盖改后清单，V-S1..V-S4 仍过）。
+  {
+    auto make_receiver_dex = [&](bool include_receiver) {
+      CarrierSet carriers;
+      auto hello = []() {
+        CarrierMethod m;
+        m.name = "hello";
+        m.descriptor = "()V";
+        m.access_flags = 0x0009;  // ACC_PUBLIC | ACC_STATIC
+        m.code = {0x000e};        // return-void
+        m.registers_size = 0;
+        m.ins_size = 0;
+        m.outs_size = 0;
+        return m;
+      };
+      CarrierClass act;
+      act.binary_name = "com/example/test/TieDirectActivity";
+      act.super_name = "android/app/NativeActivity";
+      act.methods = {hello()};
+      carriers.classes.push_back(act);
+      if (include_receiver) {
+        CarrierClass recv;
+        recv.binary_name = "com/example/test/TieDirectReceiver";
+        recv.super_name = "android/content/BroadcastReceiver";
+        recv.methods = {hello()};
+        carriers.classes.push_back(recv);
+      }
+      Diagnostics d;
+      return emit_dex_bytes(carriers, nullptr, d);
+    };
+    auto recv_decl = []() {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      decl.has_code = true;
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<receiver android:name=\"com.example.test.TieDirectReceiver\" "
+          "android:exported=\"true\">"
+          "<intent-filter><action "
+          "android:name=\"com.example.test.PING\" />"
+          "</intent-filter></receiver>";
+      decl.fragments.push_back(frag);
+      return decl;
+    };
+    auto assemble_signed = [&](const std::vector<uint8_t>& axml,
+                               const std::vector<uint8_t>& dex) {
+      Diagnostics d;
+      std::vector<ZipEntrySpec> entries = {
+          {"AndroidManifest.xml", axml, 8, 1},
+          {"lib/arm64-v8a/libapp.so", seam_so, 0, 4096},
+          {"classes.dex", dex, 0, 4},
+      };
+      std::vector<uint8_t> unsigned_zip;
+      if (!assemble_zip(entries, &unsigned_zip, d))
+        return std::vector<uint8_t>{};
+      Diagnostics d2;
+      return sign_apk(unsigned_zip, key1024, d2);
+    };
+    auto vs7_fail_code = [](const std::vector<uint8_t>& apk) {
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(apk, dv);
+      for (const auto& item : vr.items)
+        if (item.id == "V-S7") return item.fail_code;
+      return std::string("");
+    };
+    auto vs7_passed = [](const std::vector<uint8_t>& apk) {
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(apk, dv);
+      for (const auto& item : vr.items)
+        if (item.id == "V-S7") return item.passed;
+      return false;
+    };
+    std::vector<uint8_t> both_dex = make_receiver_dex(true);
+    Check(!both_dex.empty(), "vs7recv: activity+receiver DEX emits");
+    std::vector<uint8_t> act_only_dex = make_receiver_dex(false);
+    Check(!act_only_dex.empty(), "vs7recv: activity-only DEX emits");
+    // Positive: good manifest + DEX with the receiver -> V-S7 passes
+    // (and the whole self-verify passes).
+    {
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(recv_decl(), empty_bindings, db);
+      Check(!axml.empty() && !db.has_errors(),
+            "vs7recv: static receiver manifest generates");
+      Diagnostics dp;
+      SharedLibrary so;
+      so.bytes = seam_so;
+      Packaging packaging(so, recv_decl(), axml, dp);
+      SigningConfig signing;
+      signing.project_dir = tmp.string();
+      signing.key_bits = 1024;
+      packaging.set_signing_config(signing);
+      packaging.set_dex_bytes(both_dex);
+      ApkFile apk = packaging.build_apk();
+      Check(!apk.bytes.empty() && !dp.has_errors(),
+            "vs7recv: static receiver APK builds");
+      if (!apk.bytes.empty()) {
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
+        Check(vr.ok && vs7_passed(apk.bytes),
+              "vs7recv: static receiver APK self-verifies (V-S7 pass)");
+      }
+    }
+    // Negative 1/2/3: tamper the manifest (drop exported / drop the
+    // intent-filter) or the DEX (drop the receiver class) and V-S7
+    // must fail with the matching code.
+    auto tampered_apk = [&](bool drop_exported, bool drop_filter,
+                           bool drop_receiver_class) {
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(recv_decl(), empty_bindings, db);
+      if (axml.empty()) return std::vector<uint8_t>{};
+      AxmlElement root;
+      Diagnostics dr;
+      if (!read_axml(axml, &root, dr)) return std::vector<uint8_t>{};
+      for (auto& app : root.children) {
+        if (app.name != "application") continue;
+        for (auto& recv : app.children) {
+          if (recv.name != "receiver") continue;
+          if (drop_exported) {
+            recv.attrs.erase(
+                std::remove_if(recv.attrs.begin(), recv.attrs.end(),
+                               [](const AxmlAttribute& a) {
+                                 return a.name == "exported";
+                               }),
+                recv.attrs.end());
+          }
+          if (drop_filter) {
+            recv.children.erase(
+                std::remove_if(recv.children.begin(), recv.children.end(),
+                               [](const AxmlElement& c) {
+                                 return c.name == "intent-filter";
+                               }),
+                recv.children.end());
+          }
+        }
+      }
+      std::vector<uint8_t> tampered;
+      Diagnostics dw;
+      if (!write_axml(root, &tampered, dw)) return std::vector<uint8_t>{};
+      return assemble_signed(
+          tampered, drop_receiver_class ? act_only_dex : both_dex);
+    };
+    {
+      std::vector<uint8_t> bad = tampered_apk(true, false, false);
+      Check(!bad.empty(), "vs7recv: no-exported apk assembles");
+      if (!bad.empty())
+        Check(vs7_fail_code(bad) == "MFT-345",
+              "vs7recv: receiver no exported -> V-S7 MFT-345");
+    }
+    {
+      std::vector<uint8_t> bad = tampered_apk(false, true, false);
+      Check(!bad.empty(), "vs7recv: no-filter apk assembles");
+      if (!bad.empty())
+        Check(vs7_fail_code(bad) == "MFT-345",
+              "vs7recv: receiver no intent-filter -> V-S7 MFT-345");
+    }
+    {
+      std::vector<uint8_t> bad = tampered_apk(false, false, true);
+      Check(!bad.empty(), "vs7recv: no-receiver-class apk assembles");
+      if (!bad.empty())
+        Check(vs7_fail_code(bad) == "MFT-341",
+              "vs7recv: receiver class not in DEX -> V-S7 MFT-341");
+    }
+  }
+
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }

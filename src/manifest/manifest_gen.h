@@ -40,4 +40,27 @@ bool parse_manifest_fragment(const std::string& content,
 bool is_valid_permission_name(const std::string& name);
 bool is_valid_package_name(const std::string& name);
 
+// Stage 3 (W9, §7.3): the app's statically-declared receivers, collected
+// from @附加清单 fragments + raw_nodes (application mount only).
+// `name` is resolved to the absolute dotted form (a leading '.' is
+// expanded with `package_name`, the Android relative-name rule).
+// `exported` is "" when the attribute is absent; `actions` are the
+// intent-filter action names in order. Only receivers whose resolved
+// class is <package>.TieDirectReceiver are returned (any other receiver
+// name is rejected at generation time with MFT-346, so it never reaches
+// the DEX/carrier or --verbose paths).
+struct StaticReceiverInfo {
+  std::string name;
+  std::string exported;
+  std::vector<std::string> actions;
+};
+std::vector<StaticReceiverInfo> collect_static_receivers(
+    const ManifestDecl& decl, const std::string& package_name);
+
+// Resolve an Android component class name: a leading '.' is the
+// package-relative shorthand (developer.android.com, <provider> /
+// <receiver> element docs); any other form is already absolute.
+std::string resolve_component_name(const std::string& name,
+                                   const std::string& package_name);
+
 }  // namespace tiedirect

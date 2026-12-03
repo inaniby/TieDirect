@@ -3233,6 +3233,82 @@ static void test_receiver_multi_action(void) {
   td_test_reset_receiver();
 }
 
+// Count occurrences of `needle` in the captured td_log file
+// (/tmp/td_runtime_test.log, stderr redirected there by main).
+static int count_log_occurrences(const char* needle) {
+  fflush(stderr);
+  FILE* f = fopen("/tmp/td_runtime_test.log", "r");
+  if (f == NULL) return -1;
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (size < 0) {
+    fclose(f);
+    return -1;
+  }
+  char* buf = (char*)malloc((size_t)size + 1);
+  if (buf == NULL) {
+    fclose(f);
+    return -1;
+  }
+  size_t n = fread(buf, 1, (size_t)size, f);
+  fclose(f);
+  buf[n] = '\0';
+  int count = 0;
+  size_t len = strlen(needle);
+  const char* p = buf;
+  while ((p = strstr(p, needle)) != NULL) {
+    ++count;
+    p += len;
+  }
+  free(buf);
+  return count;
+}
+
+// 第 3 段 W9：静态 receiver 与动态注册的同一动作两路分发（设计
+// §7.3）。Android 为静态声明与动态注册各建一个接收器实例，两路都
+// 走同一个 TieDirectReceiver.onReceive → nativeOnBroadcast →
+// td_on_broadcast，不去重：同一广播到达两次，#获得广播 事件块执行
+// 两次，logcat 出现两行 "broadcast received <动作>"。本测试在主机
+// 侧模拟两路的两次调用（静态实例的调用与动态实例的调用在运行时
+// 看不出区别——同一查表、同一 fire）。
+static void test_receiver_static_and_dynamic_both_fire(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  void* env = g_fake_jni_env_obj;
+  TdString cls = make_class_name("示例.应用.主窗口");
+  TdString action_a = make_td_string("com.example.demo.PING");
+
+  td_input_init(&g_fake_activity);
+  CHECK(td_register_receiver(h1, &action_a, 9) == 1);
+  td_event_register(h1, &cls, 9, (void*)handler_record);
+  int before =
+      count_log_occurrences("broadcast received com.example.demo.PING");
+  CHECK(before >= 0);
+  g_h_calls = 0;
+  // Route 1: the dynamically-registered instance delivers.
+  td_on_broadcast(env, NULL, 0, FAKE_PING_JSTR, NULL);
+  // Route 2: the statically-declared instance delivers the same
+  // broadcast (a separate TieDirectReceiver instance; the runtime
+  // has no static/dynamic distinction — same lookup, same fire).
+  td_on_broadcast(env, NULL, 0, FAKE_PING_JSTR, NULL);
+  CHECK(g_h_calls == 2);
+  int after =
+      count_log_occurrences("broadcast received com.example.demo.PING");
+  CHECK(after - before == 2);
+  td_test_reset_receiver();
+}
+
 // 第 3 段 W6：启动活动并等待返回（设计 §7.2）。请求表登记 +
 // Activity.startActivityForResult（缓存槽 9）；表满、异常、无
 // JNIEnv 均返回假（异常时撤登记）。
@@ -3476,6 +3552,7 @@ int main(void) {
   test_register_receiver_api34();
   test_receiver_unregister_on_destroy();
   test_receiver_multi_action();  // 第 3 段 W6：多动作接收器
+  test_receiver_static_and_dynamic_both_fire();  // 第 3 段 W9：静态+动态两路
   test_start_activity_for_result();  // 第 3 段 W6
   test_js_w6();  // 第 3 段 W6：JS per-app 接线
   test_request_table();

@@ -116,8 +116,14 @@ struct CarrierSet {
 // binding_table 保留给第 3 段的父类核对（TD-D-111），第 2 段不消费，
 // 可传 nullptr。
 class BindingTable;  // 前置声明（见 dex_backend.h，D-BE-5）
+// Stage 3 (W9, §7.3): static_receiver=true 时也生成 TieDirectReceiver
+// —— @附加清单 声明了静态 receiver 的程序即使源码里从未订阅
+// #获得广播/调 注册广播接收器()，清单指向的类也必须在 DEX 里存在，
+// 否则 C5（MFT-341）会让构建失败。驱动层经 collect_static_receivers
+// 算出该标志（manifest_gen.h）；直接调本函数时默认 false（只看 IR）。
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
-                          const BindingTable* bindings, Diagnostics& diags);
+                          const BindingTable* bindings, Diagnostics& diags,
+                          bool static_receiver = false);
 // ManifestDecl 重载：包名取 decl.package_name，其余与上同。
 CarrierSet build_carriers(const IrModule& ir, const ManifestDecl& decl,
                           const BindingTable* bindings, Diagnostics& diags);

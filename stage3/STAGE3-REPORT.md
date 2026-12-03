@@ -2136,3 +2136,164 @@ JNI_OnLoad 作测试 setup 路径，注释准确）、
 - **BND-118 既有局限**：见偏差 9，属第 2 段遗留。
 - **W6/W7 遗留未动**：见 W5、W6、W7 各节末（W4 code-a-demo、W6
   权限演示重建等均未在本轮重验）。
+
+## W9：Manifest 收尾（静态 `<receiver>` + MFT-301 移除 + 组件模型补齐 + MFT-345）
+
+### 交付
+
+- 全量套件 **4135/4135**（W8 基线 4090，+45）：native 825、binding
+  147、cli 86（+5）、dex 1579（+7）、hir 33、ir 132、lexer 7、
+  manifest 127（+18）、packaging 233（+11）、parser 9、permission 5、
+  runtime 809（+4）、sema 142、e2e 1。完整输出见
+  `~/workspace/runall-w9-rest.log`（其余套件）与各套件小结。注：本
+  机单核编译慢，dex 套件单跑约 11 分钟，`tests/run_all.py` 的
+  600 秒单套件超时容不下 dex（基线在 W8 时同样超时，见
+  `~/workspace/runall-w9-baseline.log` 的 `TimeoutExpired`），故全
+  量数由各套件分跑汇总，非一次 `run_all.py` 直出；套件内容与计数
+  口径不变。
+- 静态 `<receiver>`（§7.3，S3-N22）：`@附加清单` 写 receiver 节点
+  即生成静态声明。`android:exported` 与 `intent-filter` 必填，缺一
+  报 **MFT-345**（新码，全仓核对空闲：实现前除设计稿附录 A.4 与
+  DECISIONS 的预留提及外无任何代码占用）；类须为编译器生成的
+  `TieDirectReceiver`，否则报 **MFT-346**（新码，实现前全仓零命
+  中）；第 2 段 §3.5 的 MFT-301 临时报错“静态 receiver 第 3 阶段交
+  付，请用 `注册广播接收器()` 动态注册”退役——该分支删除，旧测试
+  改为断言 MFT-345 且无“第 3 阶段交付”字样；**MFT-301 码本身保留**
+  （C-18：只加不改，旧码不复用、不删除），仍用于白名单外节点、
+  intent-filter/queries/provider 子元素越界、权限名非法。
+- `onReceive` 走同一事件分发：第 2 段 §3.1 的映射表不变——载体
+  `TieDirectReceiver.onReceive` 转发 `nativeOnBroadcast`，
+  `td_on_broadcast` 按 action 查表 fire（`#获得广播`）。静态
+  receiver 与动态注册的同一动作同时存在时，Android 为两路各建
+  一个接收器实例，两路都会收到广播，**不去重**（实现注释、
+  `driver.cpp` 的 `--verbose` 行注释与本节均写明）。日志形态：
+  同一广播到达两次，logcat 出现两行 `broadcast received <动作>`，
+  `#获得广播` 事件块执行两次——主机套件
+  `test_receiver_static_and_dynamic_both_fire` 覆盖（动态注册后
+  两次调 `td_on_broadcast`，`g_h_calls == 2` 且日志行数 +2）。
+- 载体触发补线：只声明静态 receiver、源码既不订阅 `#获得广播` 也
+  不调 `注册广播接收器()` 的程序，以前不会生成 `TieDirectReceiver`
+  （`needs_receiver` 只看 IR），清单将指向 DEX 里不存在的类、C5
+  以 MFT-341 让构建失败。现驱动层在 DEX 发射前经
+  `collect_static_receivers`（`manifest_gen.h`，扫 fragments +
+  raw_nodes，只认生成类）算出标志，经 `DexBackend::set_static_receiver`
+  传进 `build_carriers(..., static_receiver=true)`；接收器触发同
+  样补 Activity 锚点（W5 既有规则）。CLI 端到端 `recv-build-apk`
+  即此形态（静态声明-only），构建成功即证明触发链通。
+- `--verbose` 静态 receiver 行（第 2 段无此行，新增）：每静态
+  receiver 一行，形态 `manifest: static receiver <类名>
+  exported=<true/false> actions=<动作1,动作2,...>`。
+- verify-apk：V-S7 row9 扩展——命名 `<包>.TieDirectReceiver` 的
+  receiver 节点须带 exported + intent-filter（缺一即 MFT-345），
+  类须在 DEX 里（缺失即 MFT-341）；其它类名的 receiver 不归本检查
+  （库组件的类存在性是 C5 的构建期事项）。正/负向各进 packaging
+  套件（负向按 17b 手法：生成好清单后改树、重序列化、重组包重签名）。
+
+### 组件模型补齐清单（逐项：缺什么、补了什么）
+
+以第 2 段设计 §3.5、§6.2/§6.3 对照 `src/manifest/*` 现状逐项核对：
+
+| # | 缺口 | 补齐 | 码 |
+|---|---|---|---|
+| 1 | 静态 receiver 被 MFT-301 一刀拒绝，无生成语义 | 删除临时报错分支；receiver 节点正常生成 | MFT-301 退役（码保留） |
+| 2 | receiver 的 exported/intent-filter 无必填规则（MFT-343 只在带 filter 缺 exported 时触发，无 filter 的 receiver 静默通过） | 两者必填，缺一即报 | MFT-345（新） |
+| 3 | receiver 类名无约束（任意不存在/用户自写类都进清单） | 只许生成类（绝对名或相对 `.TieDirectReceiver`），其余拒绝 | MFT-346（新） |
+| 4 | MFT-343 的 exported 规则漏了 provider（activity/service/receiver 有，provider 无） | provider 加入 MFT-343（fragment 路径与 AAR 合并路径原已覆盖） | MFT-343（既有） |
+| 5 | provider 子元素全无校验（任意子元素静默通过） | 白名单 meta-data/intent-filter/grant-uri-permission/path-permission/property，越界报 MFT-301 | MFT-301（既有） |
+| 6 | provider 缺 `android:authorities` 无校验（平台无默认值、至少须一个 authority，见 `<provider>` 官方文档） | 缺/空即报；fragment 路径与合并组件路径同查 | MFT-347（新） |
+| 7 | 嵌在组件里的 intent-filter 从不校验（只有根 intent-filter 走校验；action/category 缺 `android:name` 的空条目静默进清单） | 抽 `check_intent_filter` lambda，根与嵌套同走；action/category 缺名即报 | MFT-306（既有） |
+| 8 | 组件的 `android:exported` 取值无校验（`exported="yes"` 静默进清单） | 只许 `"true"`/`"false"` | MFT-348（新） |
+| 9 | C5 类存在性检查只看 raw_nodes/components，`@附加清单` fragments（驱动真实路径）完全逃过 | `run_manifest_checks` 内解析 fragments 逐项查类（解析失败跳过不重复报，生成期已报 MFT-303） | MFT-341（既有） |
+| 10 | 组件类名不支持相对形态（`.Foo` 在 C5 与生成时都按字面比对，必失败） | 生成前统一按包名展开（fragment + raw_nodes），C5 同规则解析；接收器相对名 `.TieDirectReceiver` 同样接受 | 无新码（Android 相对名规则） |
+| 11 | fragment 属性全按字符串写 AXML（见下“布尔类型”条） | 见下 | — |
+
+- **布尔类型（第 11 项的根因，第 2 段 W7 潜伏缺口）**：fragment
+  属性经 `ToAxmlAttr` 全写 TYPE_STRING，但 Android
+  `TypedArray.getBoolean` 只认 TYPE_INT_BOOLEAN，非布尔/整数值
+  经 `Integer.decode(String)` 强制转换、失败回默认值（官方文档），
+  故 fragment 里 `android:exported="true"` 在设备上读回是 false
+  （`hasValue` 为真、安装不报错，值却静默变 false）——MFT-345
+  要求的 exported=true 若无此修复即形同虚设。本轮在 `ToAxmlAttr`
+  把已知布尔型 `android:` 属性（exported、enabled、debuggable、
+  hasCode、persistent、multiprocess、grantUriPermissions、
+  allowBackup、largeHeap、supportsRtl、extractNativeLibs、
+  usesCleartextTraffic、resizeableActivity、directBootAware、
+  requestLegacyExternalStorage、required）的值 `"true"`/`"false"`
+  写成真正布尔（0x12），与主 Activity 的既有写法（D-INT-23）
+  一致；其余值仍走字符串（exported 的非法值由 MFT-348 在校验期
+  拦截）。套件断言重解析后 exported 的 kind 为 Bool。
+- **未补的**：重复声明同一组件（两个 fragment 写同一 activity 名）
+  仍只报 MFT-394 警告且两个节点都进清单（第 2 段既有行为；安装器
+  对重复组件的反应未经核实，不在本轮改）；`activity-alias` 未进
+  白名单（第 2 段形态不变）；provider 的 authorities 只查非空，
+  不校验点分形态（单段 authority 合法性的官方口径未核实，不误报）；
+  service/provider 的运行时接线不在第 3 段（只做清单声明与校验，
+  不发运行时代码——已守住）。
+
+### 套件覆盖（正/负向数）
+
+- manifest 127（+18）：静态 receiver 黄金正向 2（完整节点进
+  AXML：布尔 exported + action；相对名展开）；MFT-345 负向 2
+  （缺 exported、缺 intent-filter）；MFT-346 负向 2（绝对/相对
+  外来类名）；MFT-301 退役 1（同 fragment 改断言 MFT-345 且无旧文
+  案）；`collect_static_receivers` 1（只收生成类、actions 顺序）；
+  provider 4（MFT-343、grant-uri-permission 正向、junk 子元素
+  MFT-301、MFT-347）；MFT-306 嵌套 action 缺名 1；MFT-348 1；布尔
+  类型 1（fragment exported=true 重解析为 Bool）；C5 fragment 覆
+  盖 2（未知类 MFT-341、生成类在 carrier_classes 通过）。
+- dex 1579（+7）：`test_static_receiver_flag_builds_receiver`（标
+  志开 → receiver + Activity 锚点；标志关且无 IR 需求 → 无载体）。
+- runtime 809（+4）：`test_receiver_static_and_dynamic_both_fire`
+  （两路调用 → 事件执行两次 + 日志行 +2）。
+- packaging 233（+11）：V-S7 receiver 正向 3（DEX 双类、清单生成、
+  APK 构建+自验通过）与负向 3（缺 exported → MFT-345、缺
+  intent-filter → MFT-345、DEX 缺接收器类 → MFT-341），另 5 个为
+  夹具断言（DEX 发出、APK 组装）。
+- cli 86（+5）：`recv-new`、`recv-build-apk`（静态声明-only 形态，
+  触发链端到端证明）、`recv-verbose-line`、`recv-verify-apk`、
+  `recv-missing-exported`（缺 exported → MFT-345，rc=1）。
+- 其余套件数不变：native 825、binding 147、hir 33、ir 132、lexer 7、
+  parser 9、permission 5、sema 142、e2e 1。
+
+### 与设计有偏差的地方（逐条）
+
+1. **静态 receiver 的类须为 `TieDirectReceiver`“或其子类”（§7.3），
+   本轮只认生成类本身**：第 3 段不存在编译器生成的接收器子类，
+   且用户自写子类的形态是第 4 段标准库迁移的事；清单层也拿不到
+   IR 类的继承链，无法验证“某类是 TieDirectReceiver 的子类”。
+   故 MFT-346 按精确名执行（绝对名与相对名），子类名出现时同样
+   报 MFT-346。待第 4 段用户自写接收器类形态定稿后放宽。
+2. **静态 receiver 在应用进程未启动时收到广播（V14 前半）的冷
+   启动路径不在本轮**：本轮保证的是清单声明、DEX 类存在、同一
+   事件分发（进程已在运行时，静态实例的 `onReceive` 经已注册的
+   native 到达 `#获得广播`）。进程未启动时系统只会实例化接收器
+   类，`.so` 从不加载（`NativeActivity.onCreate` 才
+   `System.loadLibrary`；`td_register_carrier_natives` 只在
+   `td_input_init` 里跑）——`nativeOnBroadcast` 无注册实现，且
+   即使加载了 `.so`，事件表与窗口句柄也未初始化，`#获得广播` 的
+   事件块无从执行。V14 前半要通过，须另立冷启动设计（接收器侧
+   加载库 + 运行时冷初始化 + 事件订阅重建），属 W10/W12 的待定
+   项，不在本轮擅自改载体模板方向。W12 验收 V14 时以此为准。
+3. **空 intent-filter 只查存在、不查至少一个 action**：设计
+   §7.3 只写“intent-filter 必填”；无 action 的 filter 永不匹配，
+   但属无用而非非法，本轮不加码。
+4. **MFT-345/346/347/348 四个新码**：设计附录 A.4 只列 MFT-345；
+   MFT-346（外来接收器类）、MFT-347（provider 缺 authorities）、
+   MFT-348（exported 非布尔值）是补齐清单新增的，均按 S3-N30
+   的 MFT-345+ 区间取号、实现前全仓核对空闲（MFT-346/347/348
+   实现前零命中；MFT-345 实现前仅设计稿预留）。设计稿附录 A.4
+   须补三行（W13 文档订正时带）。
+5. **v2/v3 验签与演示工程未动**：W10 的事（范围锁死）；service/
+   provider 运行时接线未进第 3 段（只做声明与校验）。
+
+### 已知遗留（W10 接管 / 本轮发现的缺口，不修）
+
+- **V14 冷启动**：见偏差 2。真机验收时先验进程内静态分发（应用
+  运行时发广播，两路日志），冷启动单独立项。
+- **重复组件声明**：见补齐清单“未补的”第 1 条（MFT-394 警告 +
+  双节点进清单，第 2 段既有行为）。
+- **E-6 仍遗留**：恰 65,536 个引用的单 dex 成功发射仍不在套件内
+  覆盖（`tests/dex/test_dex_emit.cpp:1285` 明文），W7、W8 均未补。
+- **mipmap/raw/font 不进白名单**：见 W8 遗留。
+- **`android_` 数组成员取 0**：见 W8 遗留。
+- **BND-118 既有局限**：见 W8 偏差 9，属第 2 段遗留。

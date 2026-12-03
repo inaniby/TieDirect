@@ -479,6 +479,59 @@ def main():
         check("res-missing-ref",
               rc == 1 and "TD-F-517" in err, f"rc={rc} err={err!r}")
 
+    # ---- 静态 receiver 端到端（第 3 段 W9，设计 §7.3）----
+    # 正向：只声明静态 receiver（生成类 + exported + filter），源码
+    # 里既不订阅 #获得广播 也不调 注册广播接收器() —— 构建仍须成功，
+    # 这才证明静态声明本身触发了 TieDirectReceiver 进 DEX（否则 C5
+    # MFT-341 会让构建失败）；--verbose 有 static receiver 行；
+    # verify-apk 通过（含 V-S7 的 receiver 检查）。负向：缺 exported
+    # → 构建失败报 MFT-345。
+    recvproj = os.path.join(work, "recvapp")
+    rc, out, err = run(["new", "recvapp", "--apk", "--no-git"], cwd=work)
+    check("recv-new", rc == 0 and os.path.isfile(
+        os.path.join(recvproj, "src", "main.t")), f"rc={rc} err={err!r}")
+    if rc == 0:
+        proj_text = open(os.path.join(recvproj, "tiedirect.proj"),
+                         encoding="utf-8").read()
+        m = re.search(r"package = (\S+)", proj_text)
+        pkg = m.group(1) if m else "com.example.recvapp"
+        main_t = os.path.join(recvproj, "src", "main.t")
+        text = open(main_t, encoding="utf-8").read()
+        frag = ("@附加清单(\"<receiver android:name='.TieDirectReceiver' "
+                "android:exported='true'><intent-filter><action "
+                f"android:name='{pkg}.PING' /></intent-filter></receiver>\", "
+                "节点=\"application\")\n")
+        text = text.replace("类 主窗口: 活动", frag + "类 主窗口: 活动")
+        open(main_t, "w", encoding="utf-8").write(text)
+        rc, out, err = run(["build-apk", "--verbose"], cwd=recvproj)
+        recv_apk = os.path.join(recvproj, "out", "recvapp.apk")
+        check("recv-build-apk",
+              rc == 0 and os.path.isfile(recv_apk),
+              f"rc={rc} out={out!r} err={err!r}")
+        check("recv-verbose-line",
+              f"manifest: static receiver {pkg}.TieDirectReceiver "
+              f"exported=true actions={pkg}.PING" in out,
+              f"out={out!r}")
+        if os.path.isfile(recv_apk):
+            rc, out, err = run(["verify-apk", recv_apk, "--verbose"])
+            check("recv-verify-apk",
+                  rc == 0 and "verify-apk: PASS" in out,
+                  f"rc={rc} out={out!r}")
+    recvbad = os.path.join(work, "recvbad")
+    rc, out, err = run(["new", "recvbad", "--apk", "--no-git"], cwd=work)
+    if rc == 0:
+        main_t = os.path.join(recvbad, "src", "main.t")
+        text = open(main_t, encoding="utf-8").read()
+        frag = ("@附加清单(\"<receiver android:name='.TieDirectReceiver'>"
+                "<intent-filter><action "
+                "android:name='com.example.recvbad.PING' />"
+                "</intent-filter></receiver>\", 节点=\"application\")\n")
+        text = text.replace("类 主窗口: 活动", frag + "类 主窗口: 活动")
+        open(main_t, "w", encoding="utf-8").write(text)
+        rc, out, err = run(["build-apk"], cwd=recvbad)
+        check("recv-missing-exported",
+              rc == 1 and "MFT-345" in err, f"rc={rc} err={err!r}")
+
     # ---- diagnose ----
     rc, out, err = run(["diagnose", GREETING])
     check("diagnose-greeting",

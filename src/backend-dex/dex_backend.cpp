@@ -89,7 +89,8 @@ DexBackend::DexBackend(const IrModule& ir, const BindingTable* bindings,
 
 DexFile DexBackend::emit_dex() {
   CarrierSet carriers = build_carriers(
-      ir_, package_.empty() ? ir_.module_name : package_, bindings_, diags_);
+      ir_, package_.empty() ? ir_.module_name : package_, bindings_, diags_,
+      static_receiver_);
   // W8：资源 R 类（须在空检查前追加：只有资源、无载体的程序也产 DEX）。
   append_resource_carriers(&carriers, bindings_);
   carriers_ = carriers;
@@ -109,7 +110,8 @@ DexFile DexBackend::emit_dex() {
 
 std::vector<DexFile> DexBackend::emit_dexes() {
   CarrierSet carriers = build_carriers(
-      ir_, package_.empty() ? ir_.module_name : package_, bindings_, diags_);
+      ir_, package_.empty() ? ir_.module_name : package_, bindings_, diags_,
+      static_receiver_);
   // W8：资源 R 类（须在空检查前追加：只有资源、无载体的程序也产 DEX）。
   append_resource_carriers(&carriers, bindings_);
   carriers_ = carriers;

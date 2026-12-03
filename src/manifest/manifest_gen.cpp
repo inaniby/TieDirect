@@ -111,6 +111,35 @@ std::string AttrNs(const std::string& raw, std::string* bare_name) {
 AxmlAttribute ToAxmlAttr(const std::pair<std::string, std::string>& kv) {
   std::string bare;
   std::string ns = AttrNs(kv.first, &bare);
+  // Stage 3 (W9): fragment attributes are plain text, but Android reads
+  // boolean attributes through TypedArray.getBoolean, which only honors
+  // TYPE_INT_BOOLEAN (0x12) — a TYPE_STRING "true"/"false" is coerced
+  // via Integer.decode and falls back to the default, so a fragment
+  // `android:exported="true"` would silently read as false on device
+  // (developer.android.com, TypedArray.getBoolean). Emit the boolean
+  // type for the known boolean android: attributes when the value is
+  // literally "true"/"false" (any other value stays a string; the
+  // fragment validator rejects non-boolean `exported` with MFT-348).
+  // The main activity already uses Boolean (D-INT-23); this makes
+  // fragment-declared components behave the same.
+  if (ns == kAndroidNamespace) {
+    static const char* kBoolAttrs[] = {
+        "exported", "enabled", "debuggable", "hasCode", "persistent",
+        "multiprocess", "grantUriPermissions", "allowBackup", "largeHeap",
+        "supportsRtl", "extractNativeLibs", "usesCleartextTraffic",
+        "resizeableActivity", "directBootAware",
+        "requestLegacyExternalStorage", "required",
+    };
+    for (const char* b : kBoolAttrs) {
+      if (bare == b) {
+        if (kv.second == "true")
+          return AxmlAttribute::Boolean(ns, bare, true);
+        if (kv.second == "false")
+          return AxmlAttribute::Boolean(ns, bare, false);
+        break;
+      }
+    }
+  }
   return AxmlAttribute::String(ns, bare, kv.second);
 }
 
@@ -333,7 +362,8 @@ struct XmlParser {
 
 bool CheckFragmentNode(const ManifestNode& node, const std::string& mount,
                        Diagnostics& diags, const std::string& file_path,
-                       const std::string& main_activity) {
+                       const std::string& main_activity,
+                       const std::string& package_name) {
   auto err = [&](const std::string& code, const std::string& msg) {
     ReportError(diags, code, msg, file_path);
     return false;
@@ -370,6 +400,26 @@ bool CheckFragmentNode(const ManifestNode& node, const std::string& mount,
        node.name == "receiver" || node.name == "provider") &&
       FindAttr(node, "android:name") == nullptr)
     return err("MFT-306", node.name + " 须带 android:name 属性");
+  // Stage 3 (W9): android:exported is install-critical (Android 12+
+  // rule) and is emitted as a real boolean (see ToAxmlAttr), so a
+  // non-boolean value is a compile-time error, not a silent default.
+  if (node.name == "activity" || node.name == "service" ||
+      node.name == "receiver" || node.name == "provider") {
+    const auto* exported = FindAttr(node, "android:exported");
+    if (exported != nullptr && exported->second != "true" &&
+        exported->second != "false")
+      return err("MFT-348", node.name +
+                                " 的 android:exported 只许 \"true\"/\"false\"，出现 " +
+                                exported->second);
+  }
+  // Stage 3 (W9): a <provider> without authorities is unusable —
+  // the platform has no default and requires at least one authority
+  // (developer.android.com, <provider> element docs).
+  if (node.name == "provider") {
+    const auto* authorities = FindAttr(node, "android:authorities");
+    if (authorities == nullptr || authorities->second.empty())
+      return err("MFT-347", "provider 须带 android:authorities 属性（至少一个 authority）");
+  }
   if (node.name == "uses-feature" &&
       FindAttr(node, "android:name") == nullptr &&
       FindAttr(node, "android:glEsVersion") == nullptr)
@@ -390,17 +440,57 @@ bool CheckFragmentNode(const ManifestNode& node, const std::string& mount,
     if (mount == "activity" && FindAttr(node, "android:configChanges") != nullptr)
       return err("MFT-309", "不得在 @附加清单 里改主 Activity 的 configChanges");
   }
-  // Stage 2 (§6.2, W7): static <receiver> is not supported yet —
-  // broadcast receivers are registered dynamically with
-  // 注册广播接收器() (stage 3 delivers static receivers).
-  if (node.name == "receiver" && mount == "application")
-    return err("MFT-301",
-               "静态 receiver 第 3 阶段交付，请用 注册广播接收器() 动态注册");
+  // Stage 3 (W9, §7.3, S3-N22): static <receiver> is delivered —
+  // the stage-2 MFT-301 "第 3 阶段交付" refusal is retired (the code
+  // MFT-301 itself is kept, C-18: old codes are never reused or
+  // deleted; it still covers the other shape errors above and below).
+  // A static receiver must declare android:exported AND carry an
+  // intent-filter (either missing is MFT-345), and its class must be
+  // the compiler-generated TieDirectReceiver (MFT-346 otherwise — a
+  // user-written receiver class is stage-4 stdlib-migration work, not
+  // stage 3; no compiler-generated subclass exists yet, so the check
+  // is exact-name, relative ".TieDirectReceiver" included).
+  // onReceive goes through the same dispatch as dynamic registration
+  // (#获得广播, stage-2 §3.1 mapping unchanged): the carrier
+  // TieDirectReceiver.onReceive forwards to nativeOnBroadcast, and
+  // td_on_broadcast fires by action lookup — so a static receiver and
+  // a dynamic registration for the same action BOTH receive the
+  // broadcast (Android semantics, no dedup).
+  if (node.name == "receiver" && mount == "application") {
+    const auto* name_attr = FindAttr(node, "android:name");
+    bool has_exported = FindAttr(node, "android:exported") != nullptr;
+    bool has_filter = false;
+    for (const auto& child : node.children)
+      if (child.name == "intent-filter") has_filter = true;
+    if (!has_exported || !has_filter) {
+      std::string missing;
+      if (!has_exported) missing = "android:exported";
+      if (!has_filter) {
+        if (!missing.empty()) missing += " 与 ";
+        missing += "intent-filter";
+      }
+      return err("MFT-345", "静态 receiver 缺 " + missing +
+                                "（两者必填）");
+    }
+    if (name_attr != nullptr) {
+      std::string resolved =
+          resolve_component_name(name_attr->second, package_name);
+      if (resolved != package_name + ".TieDirectReceiver")
+        return err("MFT-346",
+                   "静态 receiver 的类须为编译器生成的 TieDirectReceiver（" +
+                       package_name +
+                       ".TieDirectReceiver），用户自写接收器类第 4 段再支持： " +
+                       name_attr->second);
+    }
+  }
   // Stage 2 (§1.2.4, W7): a component with an intent-filter must
   // explicitly declare android:exported (Android 12+ install rule;
   // stage 1 only enforced it for the main Activity, D-INT-23).
+  // Stage 3 (W9): provider joins the rule (it was missing — a
+  // provider with an intent-filter and no exported failed install the
+  // same way); receiver is covered by the stricter MFT-345 above.
   if ((node.name == "activity" || node.name == "service" ||
-       node.name == "receiver") &&
+       node.name == "provider") &&
       FindAttr(node, "android:exported") == nullptr) {
     for (const auto& child : node.children) {
       if (child.name == "intent-filter")
@@ -408,13 +498,29 @@ bool CheckFragmentNode(const ManifestNode& node, const std::string& mount,
                                   " 带 intent-filter 但缺 android:exported");
     }
   }
-  if (node.name == "intent-filter") {
-    for (const auto& child : node.children) {
+  // An intent-filter only carries action/category/data, and an
+  // action/category without android:name matches nothing. Used both
+  // for a root intent-filter (activity mount) and for one nested
+  // inside a component (the recursion below).
+  auto check_intent_filter = [&](const ManifestNode& filter) {
+    for (const auto& child : filter.children) {
       if (child.name != "action" && child.name != "category" &&
           child.name != "data")
         return err("MFT-301", "intent-filter 的子元素只许 action/category/data，出现 " +
                                   child.name);
+      // Stage 3 (W9): an action/category without android:name is a
+      // no-op entry (the platform matches on the name); reject it
+      // with the same "must carry android:name" code as components.
+      if ((child.name == "action" || child.name == "category") &&
+          FindAttr(child, "android:name") == nullptr)
+        return err("MFT-306",
+                   "intent-filter 的 " + child.name +
+                       " 须带 android:name 属性");
     }
+    return true;
+  };
+  if (node.name == "intent-filter") {
+    if (!check_intent_filter(node)) return false;
   }
   if (node.name == "queries") {
     for (const auto& child : node.children) {
@@ -425,14 +531,30 @@ bool CheckFragmentNode(const ManifestNode& node, const std::string& mount,
                        child.name);
     }
   }
-  // Recurse: children of application-mounted activity fragments etc.
+  // Recurse: children of application-mounted component fragments.
+  // Stage 3 (W9): provider was missing here — any child passed
+  // unchecked. Its allowed set is the platform's (<provider> docs):
+  // meta-data, intent-filter, grant-uri-permission, path-permission,
+  // property. A nested intent-filter gets the same validation as a
+  // root one (action/category/data + android:name).
   for (const auto& child : node.children) {
     if (node.name == "activity" || node.name == "service" ||
         node.name == "receiver") {
       if (child.name != "meta-data" && child.name != "intent-filter")
         return err("MFT-301", node.name + " 的子元素只许 meta-data/intent-filter，出现 " +
                                  child.name);
+    } else if (node.name == "provider") {
+      if (child.name != "meta-data" && child.name != "intent-filter" &&
+          child.name != "grant-uri-permission" &&
+          child.name != "path-permission" && child.name != "property")
+        return err("MFT-301",
+                   "provider 的子元素只许 meta-data/intent-filter/"
+                   "grant-uri-permission/path-permission/property，出现 " +
+                       child.name);
     }
+    if (child.name == "intent-filter" &&
+        !check_intent_filter(child))
+      return false;
   }
   return true;
 }
@@ -483,6 +605,52 @@ bool is_valid_permission_name(const std::string& name) {
 
 bool is_valid_package_name(const std::string& name) {
   return CheckDotted(name, 2);
+}
+
+std::string resolve_component_name(const std::string& name,
+                                   const std::string& package_name) {
+  if (!name.empty() && name[0] == '.') return package_name + name;
+  return name;
+}
+
+std::vector<StaticReceiverInfo> collect_static_receivers(
+    const ManifestDecl& decl, const std::string& package_name) {
+  std::vector<StaticReceiverInfo> out;
+  std::string generated = package_name + ".TieDirectReceiver";
+  auto collect_node = [&](const ManifestNode& node,
+                          const std::string& mount) {
+    if (mount != "application" || node.name != "receiver") return;
+    const auto* name_attr = FindAttr(node, "android:name");
+    if (name_attr == nullptr) return;
+    if (resolve_component_name(name_attr->second, package_name) !=
+        generated)
+      return;
+    StaticReceiverInfo info;
+    info.name = generated;
+    const auto* exported = FindAttr(node, "android:exported");
+    if (exported != nullptr) info.exported = exported->second;
+    for (const auto& child : node.children) {
+      if (child.name != "intent-filter") continue;
+      for (const auto& item : child.children) {
+        if (item.name != "action") continue;
+        const auto* action = FindAttr(item, "android:name");
+        if (action != nullptr) info.actions.push_back(action->second);
+      }
+    }
+    out.push_back(std::move(info));
+  };
+  for (const auto& frag : decl.fragments) {
+    std::string mount = frag.node.empty() ? "application" : frag.node;
+    ManifestNode node;
+    Diagnostics tmp;  // Best-effort: generation reports bad fragments.
+    if (!parse_manifest_fragment(frag.content, mount, &node, tmp,
+                                 frag.file_path))
+      continue;
+    collect_node(node, mount);
+  }
+  for (const auto& node : decl.raw_nodes)
+    collect_node(node, node.mount);
+  return out;
 }
 
 bool parse_manifest_fragment(const std::string& content,
@@ -627,8 +795,19 @@ std::vector<uint8_t> generate_manifest_axml(
     if (!parse_manifest_fragment(substituted, mount, &node, diags,
                                  frag.file_path))
       return false;
+    // Stage 3 (W9): Android relative component names (a leading '.')
+    // expand with the package; normalize before validation so the
+    // MFT-345/346/347 checks and the C5 class lookup all see the
+    // absolute form, and the emitted AXML carries it too.
+    if (node.name == "activity" || node.name == "service" ||
+        node.name == "receiver" || node.name == "provider") {
+      for (auto& kv : node.attributes) {
+        if (kv.first == "android:name")
+          kv.second = resolve_component_name(kv.second, decl.package_name);
+      }
+    }
     if (!CheckFragmentNode(node, mount, diags, frag.file_path,
-                           main_activity))
+                           main_activity, decl.package_name))
       return false;
     if (node.name == "activity") {
       const auto* name_attr = FindAttr(node, "android:name");
@@ -649,9 +828,20 @@ std::vector<uint8_t> generate_manifest_axml(
   };
   for (const auto& frag : decl.fragments)
     if (!handle_fragment(frag)) return {};
-  for (const auto& node : decl.raw_nodes) {
+  for (const auto& raw : decl.raw_nodes) {
     // raw_nodes are already-structured; validate + sort by mount.
-    if (!CheckFragmentNode(node, node.mount, diags, "", main_activity))
+    // Stage 3 (W9): relative component names expand with the package
+    // (same normalization as fragments, above).
+    ManifestNode node = raw;
+    if (node.name == "activity" || node.name == "service" ||
+        node.name == "receiver" || node.name == "provider") {
+      for (auto& kv : node.attributes) {
+        if (kv.first == "android:name")
+          kv.second = resolve_component_name(kv.second, decl.package_name);
+      }
+    }
+    if (!CheckFragmentNode(node, node.mount, diags, "", main_activity,
+                           decl.package_name))
       return {};
     if (node.mount == "manifest") manifest_nodes.push_back(node);
     else if (node.mount == "application") application_nodes.push_back(node);
@@ -846,6 +1036,20 @@ std::vector<uint8_t> generate_manifest_axml(
       if (!has_exported) {
         ReportError(diags, "MFT-343",
                     comp.kind + " 带 intent-filter 但缺 android:exported: " +
+                        comp.name);
+        return {};
+      }
+    }
+    // Stage 3 (W9): merged providers need authorities too (MFT-347);
+    // the fragment path checks this in CheckFragmentNode.
+    if (comp.kind == "provider") {
+      bool has_authorities = false;
+      for (const auto& kv : comp.attributes)
+        if (kv.first == "android:authorities" && !kv.second.empty())
+          has_authorities = true;
+      if (!has_authorities) {
+        ReportError(diags, "MFT-347",
+                    "provider 须带 android:authorities 属性（至少一个 authority）: " +
                         comp.name);
         return {};
       }

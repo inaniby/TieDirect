@@ -1250,13 +1250,14 @@ bool verify_carrier_platform(CarrierSet& skeleton, const IrModule& ir,
 }  // namespace
 
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
-                          const BindingTable* bindings, Diagnostics& diags) {
+                          const BindingTable* bindings, Diagnostics& diags,
+                          bool static_receiver) {
   // 第 3 段 W3：bindings 供 attach_synthetic_classes 作 TD-D-121 类名
   // 冲突核对；第 3 段 W5：bindings 另供 verify_carrier_platform 作
   // 父类/接口存在（TD-D-111）与平台方法签名（BND-134/TD-D-117）核对。
   CarrierSet set;
   bool want_activity = needs_activity(ir);
-  bool want_receiver = needs_receiver(ir);
+  bool want_receiver = needs_receiver(ir) || static_receiver;
   // 第 3 段 W5：新增模板类（设计 §4.2）。任一载体类都须 TieDirect-
   // Activity 作锚点：运行时经 Activity 运行时类名派生各载体类的
   // 点分名，再经其类加载器 loadClass（D-INT-42 的派生形态）；无

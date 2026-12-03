@@ -317,6 +317,19 @@ struct DexInfo {
 uint16_t DexU16(const std::vector<uint8_t>& b, size_t off) {
   return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
 }
+
+// Stage 3 (W9, §7.3): one <receiver> node as seen in the built
+// manifest, for the V-S7 static-receiver check. `name` is the raw
+// android:name (a leading '.' is package-relative, resolved by the
+// caller); `exported` is true when the attribute is present at all
+// (the value kind is already boolean for compiler-built APKs, see
+// manifest_gen ToAxmlAttr).
+struct ManifestReceiver {
+  std::string name;
+  bool exported = false;
+  bool has_intent_filter = false;
+};
+
 uint32_t DexU32(const std::vector<uint8_t>& b, size_t off) {
   return static_cast<uint32_t>(b[off]) |
          (static_cast<uint32_t>(b[off + 1]) << 8) |
@@ -1197,6 +1210,9 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
   bool manifest_has_code = true;
   std::string main_activity_name;
   std::string manifest_lib_name;
+  // Stage 3 (W9, §7.3): static receivers, collected in V-S5 and
+  // checked against the DEX in V-S7 (row 9).
+  std::vector<ManifestReceiver> manifest_receivers;
   {
     bool pass = false;
     std::string detail;
@@ -1235,6 +1251,20 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
               const AxmlAttribute* hc =
                   app->find_attr(kAndroidNamespace, "hasCode");
               if (hc != nullptr) manifest_has_code = hc->int_value != 0;
+              // Stage 3 (W9, §7.3): collect <receiver> nodes for the
+              // V-S7 check (exported + intent-filter + class in DEX).
+              for (const auto& comp : app->children) {
+                if (comp.name != "receiver") continue;
+                ManifestReceiver recv;
+                recv.name = comp.attr_value(kAndroidNamespace, "name");
+                recv.exported =
+                    comp.find_attr(kAndroidNamespace, "exported") !=
+                    nullptr;
+                for (const auto& child : comp.children)
+                  if (child.name == "intent-filter")
+                    recv.has_intent_filter = true;
+                manifest_receivers.push_back(std::move(recv));
+              }
               bool has_main = false;
               for (const auto& act : app->children) {
                 if (act.name != "activity") continue;
@@ -1600,6 +1630,48 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
             row9_pass = false;
             row9_detail = "DEX 载体类缺失：主 dex 内无 " + want_binary;
             row9_code = "MFT-341";
+          }
+        }
+        if (row9_pass) {
+          // Stage 3 (W9, §7.3): a static receiver naming the
+          // compiler-generated class must carry android:exported +
+          // an intent-filter (MFT-345, the same rule as generation)
+          // and the class must exist in the DEX (MFT-341). Receivers
+          // naming any other class are library components, not this
+          // check's business (their class existence is a C5
+          // build-time matter, not a verify-apk one).
+          std::string want_receiver =
+              manifest_package + ".TieDirectReceiver";
+          std::string want_receiver_binary = want_receiver;
+          for (char& c : want_receiver_binary)
+            if (c == '.') c = '/';
+          for (const auto& recv : manifest_receivers) {
+            std::string resolved = recv.name;
+            if (!resolved.empty() && resolved[0] == '.')
+              resolved = manifest_package + resolved;
+            if (resolved != want_receiver) continue;
+            if (!recv.exported || !recv.has_intent_filter) {
+              std::string missing;
+              if (!recv.exported) missing = "android:exported";
+              if (!recv.has_intent_filter) {
+                if (!missing.empty()) missing += " 与 ";
+                missing += "intent-filter";
+              }
+              row9_pass = false;
+              row9_detail = "静态 receiver 缺 " + missing + "： " + resolved;
+              row9_code = "MFT-345";
+              break;
+            }
+            bool found = false;
+            for (const auto& cls : all_classes)
+              if (cls == want_receiver_binary) found = true;
+            if (!found) {
+              row9_pass = false;
+              row9_detail =
+                  "静态 receiver 的类在 DEX 里缺失： " + want_receiver_binary;
+              row9_code = "MFT-341";
+              break;
+            }
           }
         }
         if (row9_pass) {

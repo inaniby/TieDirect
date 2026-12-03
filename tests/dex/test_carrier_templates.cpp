@@ -157,6 +157,34 @@ static void test_both_events_two_classes() {
   CHECK(set.classes.size() == 2);
 }
 
+// Stage 3 (W9, §7.3): a statically-declared receiver forces
+// TieDirectReceiver even when the IR never asks for it (no #获得广播
+// event, no register_receiver call) — otherwise the manifest would
+// point at a class the DEX does not contain (C5 MFT-341). The
+// Activity anchor is still added (same rule as the event trigger).
+static void test_static_receiver_flag_builds_receiver() {
+  {
+    Diagnostics diags;
+    IrModule ir = make_ir({});
+    CarrierSet set =
+        build_carriers(ir, ir.module_name, nullptr, diags, true);
+    CHECK(!diags.has_errors());
+    CHECK(set.classes.size() == 2);
+    CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectActivity");
+    CHECK(set.classes[1].binary_name == "com/example/demo/TieDirectReceiver");
+    CHECK(set.classes[1].super_name == "android/content/BroadcastReceiver");
+  }
+  {
+    // Flag off + no IR need: still no carriers (greeting shape).
+    Diagnostics diags;
+    IrModule ir = make_ir({});
+    CarrierSet set =
+        build_carriers(ir, ir.module_name, nullptr, diags, false);
+    CHECK(!diags.has_errors());
+    CHECK(set.classes.empty());
+  }
+}
+
 static void test_binding_ref_triggers() {
   {
     Diagnostics diags;
@@ -1339,6 +1367,7 @@ int main() {
   test_permission_event_builds_activity();
   test_broadcast_event_builds_receiver();
   test_both_events_two_classes();
+  test_static_receiver_flag_builds_receiver();  // 第 3 段 W9
   test_binding_ref_triggers();
   test_empty_package_reports_td_d_101();
   test_template_code_units();
