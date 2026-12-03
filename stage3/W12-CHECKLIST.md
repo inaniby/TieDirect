@@ -9,17 +9,17 @@
 > 标签，`文本.输出` 与事件行都在此标签下）。截图用 V8、V11 两处。
 > 安装统一用 `adb install -r <apk>`（已装过则覆盖安装）。
 
-## 待验包（`stage3/`，D-INT-58 重打，D-INT-58 提交 `8c641e9` 与 tts 演示修复 `3a42de9` 之后）
+## 待验包（`stage3/`，D-INT-59 重打，D-INT-59 提交之后）
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 90,837 | `4059c4cb5a233bcb…` | `com.example.webviewdemo` |
-| `tts-demo.apk` | 87,054 | `ecf1bf12489ca5ba…` | `com.example.ttsdemo` |
-| `overlay-demo.apk` | 84,650 | `35b114fe290f00eb…` | `com.example.overlaydemo` |
-| `permission-demo.apk` | 84,042 | `dd35917b23ba8f90…` | `com.example.permissiondemo` |
-| `code-a-demo.apk` | 84,997 | `c7a1b7164bbb385f…` | `com.example.codeademo` |
-| `res-e2e.apk` | 82,420 | `49b0b3a843a96a111…` | `com.example.resapp` |
-| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,837 | `b228c3b8cb16fbe8…` | `com.example.webviewdemo` |
+| `webview-demo.apk` | 91,245 | `bdb2a947578ba796…` | `com.example.webviewdemo` |
+| `tts-demo.apk` | 87,478 | `33c5d643e7c6fe59…` | `com.example.ttsdemo` |
+| `overlay-demo.apk` | 85,042 | `c21d951469c58fcc…` | `com.example.overlaydemo` |
+| `permission-demo.apk` | 84,434 | `bd873612b399006d…` | `com.example.permissiondemo` |
+| `code-a-demo.apk` | 85,405 | `c8b2d1391329c6d8…` | `com.example.codeademo` |
+| `res-e2e.apk` | 82,812 | `f024f5f19858256d…` | `com.example.resapp` |
+| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 91,245 | `85aeae57c356262f…` | `com.example.webviewdemo` |
 
 说明：
 
@@ -39,6 +39,7 @@
 - D-INT-56 重打：六包 + 篡改包全部变了——(a) DEX：webview/tts/code-a/res-e2e 的载体 Activity 新增活动字段（webview DEX 5,016→5,020 字节、tts 2,736、code-a 2,212、res-e2e 1,760→1,824 字节，resapp 脚手架活动类自带 `问候框` 字段亦被物化）；overlay/permission 的 DEX 与 D-INT-55 逐字节同（无活动字段）；(b) .so：全部六包的原生侧 $code 调用首参改走 td_activity_jobject（overlay/permission/res-e2e 的 DEX 未变但 .so 变了；permission 无 $code 调用，.so 变只因运行时新导出 td_activity_jobject 符号）。D-INT-55 的 `bb0cd915…` / `ed7713e0…` / `361c2e44…` / `8b4cd5e0…` 作废。另：扩展扫查器 FIELD-ERROR（字段声明类可解析断言）六包 0 处（D-INT-55 包上为 webview 3、tts 3、code-a 7）；overlay 的 4 处 UNDEF-MOVE（D-INT-57）未动，见下轮。
 - D-INT-57 重打：只有 `overlay-demo.apk` 变了——`$code$0` 内 4 条纯写目标寄存器的预读 move 被去掉（DEX 2,656→2,640 字节，SHA `d40e7441…`→`45272ba0…`，正好少 4 条 move/from16 的 16 字节）；其余 5 个包的 classes.dex 与 D-INT-56 版逐字节一致（它们的 $code 方法里没有落在 ≥16 寄存器的纯写目标；webview/tts/permission/code-a 的 APK SHA 与 D-INT-56 完全一致）。`res-e2e.apk` 的 APK SHA 变只因重建脚手架生成了新调试密钥（DEX 1,824 字节 SHA `2a44e8e5…` 与 D-INT-56 逐字节同）。D-INT-56 的 `2cee82eb…`（overlay）/`4552d3f3…`（res-e2e）作废；`tampered-v2.apk` 由未变的 webview-demo 派生，SHA 与 D-INT-56 完全一致（`3dda1c7c1…` 未变）。另：扩展扫查器六包 0 super-errors、0 undef-move（overlay 的 4 处清零）、0 invoke 实参错配、0 field-errors，见 D-INT-57 节。
 - D-INT-58 重打：`webview-demo.apk`（90,901→90,837 字节）与 `code-a-demo.apk`（85,045→84,997 字节）变了——两包是仅有的含 `onCreate` 生命周期覆写的演示，虚表覆写槽位不再发指向无原生定义的 `td_` 的重定位（改留空指针）；`tts-demo.apk`（86,942→87,054 字节）变了——演示侧修复：`语音合成就绪` 处理按 onInit 状态分流（见下）；`overlay-demo.apk`（`35b114fe…`）与 `permission-demo.apk`（`dd35917b…`）未变（无生命周期覆写、无演示改动）。`res-e2e.apk` 的 APK SHA 变只因重建脚手架生成了新调试密钥（DEX 1,824 字节 SHA `2a44e8e5…` 与 D-INT-57 逐字节同）；`tampered-v2.apk` 由新 webview-demo 派生。D-INT-57 的 `426dc9af…` / `d7e00e9a…` / `c0963cb2…` / `cd74ec44…` / `3dda1c7c1…` 作废。新校验 V-S10（.so 强未定义符号须可解析，PKG-454）六包全过；旧 webview .so（22:53 包）在新 V-S10 下复验为 FAIL（`td_` 无法解析），负向对照成立。另：tts 演示的 `-1` 与 overlay 的 addView 失败已定性，见 D-INT-58 节末两段诊断（手机侧原因，非编译器 bug）。
+- D-INT-59 重打：六包 + 篡改包全部变了——原生侧创建完毕改到 onStart 回调分发（`ANativeActivity_onCreate` 不再直调 handler，改接 `callbacks->onStart` 到新函数 `td_on_start_dispatch_created`，一次标志 `.bss.__td_created_dispatched`；接线失败时回退为直接调 dispatch 函数），且 `emit_jni_call` 的 post-call 异常块补 `ExceptionDescribe`（异常不再静默吞掉）。六包的 classes.dex 与 D-INT-58 版逐字节一致（尺寸 5,020 / 2,736 / 2,640 / 1,520 / 2,212 / 1,824 未变，改动只在原生 .so）；APK 体积各涨约 400 字节（新 dispatch 函数 + .bss 标志 + 指针表第三项）。`tampered-v2.apk` 由新 webview-demo 派生，SHA `85aeae57…`（旧配方 `80352bc7…` 作废——该 SHA 是旧 webview-demo 派生的，见 V18 节）。D-INT-58 的 `4059c4cb…` / `ecf1bf12…` / `35b114fe…` / `dd35917b…` / `c7a1b716…` / `49b0b3a8…` 作废。扩展扫查器六包 0 errors。
 - `res-e2e.apk` 体积与 W10 相同（82,268），SHA 变了——重建时脚手架生成了新的调试密钥（签名不同），内容一致；W10 的 `17d81b92…`、D-INT-48 的 `82180eed…` 作废。
 - 全部 6 个正常包三重验证已过（`tiecc verify-apk` PASS、
   `apksigner verify` 通过、`aapt2 dump xmltree` 正常；apksigner

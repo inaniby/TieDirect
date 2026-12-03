@@ -1719,38 +1719,49 @@ void test_stage2_native_wiring() {
       CHECK(found);
     }
   }
-  // Input-pump pointer table: 16 bytes, two ABS64 relocs to the
-  // runtime queue callbacks, in order.
+  // Input-pump pointer table: 24 bytes, three ABS64 relocs: the two
+  // runtime queue callbacks, in order, then (D-INT-59) the onStart
+  // dispatch function td_on_start_dispatch_created at offset 16.
   const ElfSectionInfo* cbs = elf.find(".data.rel.ro.tdinputcbs");
   CHECK(cbs != nullptr);
   if (cbs != nullptr) {
-    CHECK(cbs->size == 16);
+    CHECK(cbs->size == 24);
     std::vector<ElfReloc> relocs = read_relocs(elf, ".rela" + cbs->name);
-    CHECK(relocs.size() == 2);
-    if (relocs.size() == 2) {
+    CHECK(relocs.size() == 3);
+    if (relocs.size() == 3) {
       CHECK(relocs[0].type == 257);  // R_AARCH64_ABS64
       CHECK(relocs[0].offset == 0);
       CHECK(relocs[1].type == 257);
       CHECK(relocs[1].offset == 8);
+      CHECK(relocs[2].type == 257);
+      CHECK(relocs[2].offset == 16);
       if (relocs[0].sym < syms.size()) {
         CHECK(syms[relocs[0].sym].name == "td_on_input_queue_created");
       }
       if (relocs[1].sym < syms.size()) {
         CHECK(syms[relocs[1].sym].name == "td_on_input_queue_destroyed");
       }
+      if (relocs[2].sym < syms.size()) {
+        CHECK(syms[relocs[2].sym].name == "td_on_start_dispatch_created");
+      }
     }
   }
   // Wrapper: CALL26 to td_input_init and td_set_activity_handle, an
   // adrp to the callback table, the 16-byte spill (sub/add sp,#16),
-  // a CALL26 to the 创建完毕 handler (D-INT-41: the entry dispatch),
-  // and no __td_init call (this module has none).
+  // and (D-INT-59) a CALL26 to td_on_start_dispatch_created — the
+  // fallback dispatch when onStart could not be wired (e.g. the
+  // qemu harness, activity == 0). The 创建完毕 handler is NOT called
+  // directly from the wrapper any more: in the normal case it runs
+  // from the onStart callback (td_on_start_dispatch_created), after
+  // the carrier's onCreate override body. The dispatch function
+  // itself calls the handler (checked below).
   const ElfSectionInfo* wrap = elf.find(".text.ANativeActivity_onCreate");
   CHECK(wrap != nullptr);
   if (wrap != nullptr) {
     std::vector<ElfReloc> relocs =
         read_relocs(elf, ".rela.text.ANativeActivity_onCreate");
     bool saw_input_init = false, saw_set_handle = false, saw_init = false;
-    bool saw_handler = false;
+    bool saw_dispatch = false;
     bool saw_cb_table = false;
     size_t cbs_index = 0;
     for (size_t i = 0; i < elf.sections.size(); ++i) {
@@ -1766,9 +1777,8 @@ void test_stage2_native_wiring() {
             mangle_name(std::string(kWindow) + ".__td_init")) {
           saw_init = true;
         }
-        if (syms[r.sym].name ==
-            mangle_name(std::string(kWindow) + ".创建完毕")) {
-          saw_handler = true;
+        if (syms[r.sym].name == "td_on_start_dispatch_created") {
+          saw_dispatch = true;
         }
       }
       if (r.type == 275 &&  // ADR_PREL_PG_HI21, section symbol
@@ -1781,7 +1791,7 @@ void test_stage2_native_wiring() {
     CHECK(saw_input_init);
     CHECK(saw_set_handle);
     CHECK(!saw_init);
-    CHECK(saw_handler);
+    CHECK(saw_dispatch);
     CHECK(saw_cb_table);
     std::vector<uint8_t> code = elf.section_bytes(*wrap);
     std::vector<uint32_t> words;
@@ -1795,6 +1805,45 @@ void test_stage2_native_wiring() {
     }
     CHECK(saw_sub16);
     CHECK(saw_add16);
+  }
+
+  // D-INT-59: the onStart dispatch function exists, calls
+  // td_activity_handle and then the 创建完毕 handler (CALL26), and
+  // the once-flag section .bss.__td_created_dispatched exists (8
+  // bytes, STT_OBJECT, global).
+  {
+    const ElfSectionInfo* disp =
+        elf.find(".text.td_on_start_dispatch_created");
+    CHECK(disp != nullptr);
+    if (disp != nullptr) {
+      std::vector<ElfReloc> relocs = read_relocs(
+          elf, ".rela.text.td_on_start_dispatch_created");
+      bool saw_handle = false, saw_handler = false;
+      for (const ElfReloc& r : relocs) {
+        if (r.type == 283 && r.sym < syms.size()) {  // CALL26
+          if (syms[r.sym].name == "td_activity_handle") saw_handle = true;
+          if (syms[r.sym].name ==
+              mangle_name(std::string(kWindow) + ".创建完毕")) {
+            saw_handler = true;
+          }
+        }
+      }
+      CHECK(saw_handle);
+      CHECK(saw_handler);
+    }
+    const ElfSectionInfo* flag = elf.find(".bss.__td_created_dispatched");
+    CHECK(flag != nullptr);
+    if (flag != nullptr) CHECK(flag->size == 8);
+    bool found_flag_sym = false;
+    for (const ElfSymbolInfo& s : syms) {
+      if (s.name == "__td_created_dispatched") {
+        found_flag_sym = true;
+        CHECK(s.bind == 1);  // STB_GLOBAL
+        CHECK(s.type == 1);  // STT_OBJECT
+        CHECK(s.size == 8);
+      }
+    }
+    CHECK(found_flag_sym);
   }
 
   // Wrapper with a __td_init function: the wrapper calls it.

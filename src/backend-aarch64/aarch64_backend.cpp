@@ -421,16 +421,20 @@ ObjectFile AArch64Backend::emit_object() {
   // pointer (kept across the __td_init / td_set_activity_handle
   // calls), exactly the isel prologue shape (sub sp right after mov
   // fp), so the .eh_frame CFA program stays exact.
-  wrapper.frame_size = handler->signature.has_this ? 16 : 0;
+  // D-INT-59: the 16 bytes are always allocated (not only when the
+  // handler has `this`): [sp, 0] is the instance (when there is
+  // one), [sp, 8] is the "deferred" flag (1 = onStart was wired,
+  // 创建完毕 will run from onStart; 0 = wiring was skipped, the
+  // handler must be dispatched here). The frame is 16-byte aligned
+  // either way, so the CFA offset (16 + frame_size) stays exact.
+  wrapper.frame_size = 16;
   wrapper.range = handler->range;
   {
     CodeBuffer& buf = wrapper.code;
     buf.set_next_label(0);
     buf.push_fp_lr();
     buf.mov_reg(kFramePointerReg, kStackPointerReg, true);
-    if (handler->signature.has_this) {
-      buf.sub_imm(kStackPointerReg, kStackPointerReg, 16, true);
-    }
+    buf.sub_imm(kStackPointerReg, kStackPointerReg, 16, true);
     // Stage 2 input-pump wiring (§5.2 step 1): activity->callbacks->
     // onInputQueueCreated/Destroyed = td_on_input_queue_created/
     // destroyed. ANativeActivityCallbacks layout (NDK
@@ -441,16 +445,38 @@ ObjectFile AArch64Backend::emit_object() {
     // adrp+add, there is no GOT load in the encoder). Guarded: the
     // qemu harness calls the wrapper with activity == 0, and a null
     // callbacks table must not fault.
+    // D-INT-59: also wire activity->callbacks->onStart (offset 0) to
+    // td_on_start_dispatch_created (third table entry, offset 16).
+    // 创建完毕 must NOT run here: this wrapper runs inside
+    // super.onCreate (NativeActivity.onCreate -> loadNativeCode ->
+    // ANativeActivity_onCreate), i.e. before the carrier's onCreate
+    // (DEX) override body — so any field the override writes (e.g.
+    // the WebView the onCreate @code creates) is still null when
+    // 创建完毕 / $code reads it, and the resulting NPE is silently
+    // cleared by emit_jni_call (black screen, no log). Dispatching
+    // 创建完毕 from onStart (framework calls NativeActivity.onStart
+    // after the whole onCreate returns) makes the override's field
+    // writes visible first. The dispatch function guards itself to
+    // run exactly once (onStart may repeat on restart).
     {
       const uint32_t skip_wiring = buf.alloc_label();
+      // Deferred flag ([sp, 8]) starts at 0 (not deferred: dispatch
+      // the handler here). Set to 1 only when onStart is wired.
+      buf.mov_const64(9, 0);
+      buf.str_imm(9, kStackPointerReg, 8, ir_type(IrTypeKind::I64));
       buf.cbz_label(0, skip_wiring, true);  // cbz x0, skip
       buf.adrp_add(9, ".data.rel.ro.tdinputcbs", 0);
       buf.ldr_imm(10, 9, 0, ir_type(IrTypeKind::Ptr));
       buf.ldr_imm(11, 9, 8, ir_type(IrTypeKind::Ptr));
+      buf.ldr_imm(13, 9, 16, ir_type(IrTypeKind::Ptr));
       buf.ldr_imm(12, 0, 0, ir_type(IrTypeKind::Ptr));
       buf.cbz_label(12, skip_wiring, true);  // cbz x12, skip
       buf.str_imm(10, 12, 88, ir_type(IrTypeKind::Ptr));
       buf.str_imm(11, 12, 96, ir_type(IrTypeKind::Ptr));
+      buf.str_imm(13, 12, 0, ir_type(IrTypeKind::Ptr));
+      // Wiring succeeded: defer 创建完毕 to onStart.
+      buf.mov_const64(9, 1);
+      buf.str_imm(9, kStackPointerReg, 8, ir_type(IrTypeKind::I64));
       buf.bind_label(skip_wiring);
     }
     // td_input_init(activity): remember the activity for
@@ -484,9 +510,28 @@ ObjectFile AArch64Backend::emit_object() {
       }
       buf.bl_symbol("td_set_activity_handle");
       buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));
-      buf.add_imm(kStackPointerReg, kStackPointerReg, 16, true);
     }
-    buf.bl_symbol(mangle_name(handler->qualified_name));
+    // D-INT-59: do NOT call the 创建完毕 handler here when onStart
+    // was wired (deferred flag [sp, 8] == 1). This wrapper runs
+    // inside super.onCreate, before the carrier's onCreate override
+    // body; the handler now runs from the onStart callback
+    // (td_on_start_dispatch_created), after onCreate returns, so the
+    // override's field writes are visible. The instance handle is
+    // already published, so the dispatch function can find it via
+    // td_activity_handle.
+    // If wiring was skipped (flag == 0: activity/callbacks null,
+    // e.g. the qemu harness, where onStart will never fire),
+    // dispatch here via td_on_start_dispatch_created so the handler
+    // still runs exactly once (its once-flag guards the later
+    // onStart, if any).
+    {
+      buf.ldr_imm(9, kStackPointerReg, 8, ir_type(IrTypeKind::I64));
+      const uint32_t skip_dispatch = buf.alloc_label();
+      buf.cbnz_label(9, skip_dispatch, true);
+      buf.bl_symbol("td_on_start_dispatch_created");
+      buf.bind_label(skip_dispatch);
+    }
+    buf.add_imm(kStackPointerReg, kStackPointerReg, 16, true);
     buf.pop_fp_lr();
     buf.ret();
     buf.resolve_branches();
@@ -496,6 +541,62 @@ ObjectFile AArch64Backend::emit_object() {
   }
   defined_symbols.insert(wrapper.symbol);
   emitted.push_back(std::move(wrapper));
+
+  // ---------------------------------------------------------- onStart dispatch
+  // D-INT-59: td_on_start_dispatch_created — the ANativeActivity
+  // onStart callback (wired by the wrapper above, callbacks+0).
+  // Dispatches the 创建完毕 handler exactly once, on the first
+  // onStart. At that point the carrier's onCreate (DEX) override
+  // has run to completion, so the fields it writes (e.g. the
+  // WebView the onCreate @code creates) are visible to 创建完毕 /
+  // $code. The handler takes the instance (this) in x0, obtained
+  // via td_activity_handle (published by the wrapper). Guarded
+  // against a null handle (defensive: onStart always follows
+  // onCreate, but a null handle must never reach the handler).
+  // The wrapper also calls this function directly when onStart
+  // could not be wired (activity/callbacks null, e.g. the qemu
+  // harness): the once-flag then makes the later onStart (if any)
+  // a no-op, so the handler still runs exactly once.
+  {
+    EmittedFunction dispatch;
+    dispatch.name = "td_on_start_dispatch_created";
+    dispatch.symbol = "td_on_start_dispatch_created";
+    dispatch.section_name = ".text.td_on_start_dispatch_created";
+    dispatch.is_external = true;
+    dispatch.has_frame = true;
+    dispatch.frame_size = 0;
+    dispatch.range = handler->range;
+    CodeBuffer& buf = dispatch.code;
+    buf.set_next_label(0);
+    buf.push_fp_lr();
+    buf.mov_reg(kFramePointerReg, kStackPointerReg, true);
+    // Once-flag (.bss.__td_created_dispatched, zero-initialised):
+    // if already dispatched, return.
+    buf.adrp_add(9, ".bss.__td_created_dispatched", 0);
+    buf.ldr_imm(10, 9, 0, ir_type(IrTypeKind::I64));
+    const uint32_t done = buf.alloc_label();
+    buf.cbnz_label(10, done, true);
+    buf.mov_const64(10, 1);
+    buf.str_imm(10, 9, 0, ir_type(IrTypeKind::I64));
+    if (handler->signature.has_this) {
+      // x0 = td_activity_handle(); if null, skip the handler.
+      buf.bl_symbol("td_activity_handle");
+      buf.cbz_label(0, done, true);
+      buf.bl_symbol(mangle_name(handler->qualified_name));
+    } else {
+      // No `this`: the handler takes no instance; call it directly.
+      buf.bl_symbol(mangle_name(handler->qualified_name));
+    }
+    buf.bind_label(done);
+    buf.pop_fp_lr();
+    buf.ret();
+    buf.resolve_branches();
+    buf.resolve_pools();
+    dispatch.code_size = static_cast<uint32_t>(buf.size_bytes());
+    dispatch.lines.push_back(LineRow{0, handler->range});
+    defined_symbols.insert(dispatch.symbol);
+    emitted.push_back(std::move(dispatch));
+  }
 
   // ---------------------------------------------------------- Java_* forwarders
   // Stage 2 (§2.3): the DEX carrier classes' native methods, as
@@ -600,11 +701,17 @@ ObjectFile AArch64Backend::emit_object() {
     cbs.type = kShtProgbits;
     cbs.flags = kShfAlloc | kShfWrite;
     cbs.align = 8;
-    cbs.data.resize(16, 0);
+    cbs.data.resize(24, 0);
     cbs.relocs.push_back(
         Reloc{0, kRelocAbs64, "td_on_input_queue_created", "", 0});
     cbs.relocs.push_back(
         Reloc{8, kRelocAbs64, "td_on_input_queue_destroyed", "", 0});
+    // D-INT-59: third entry (offset 16) is td_on_start_dispatch_
+    // created, the onStart callback that dispatches 创建完毕. It is
+    // defined in this same object (generated above), so this ABS64
+    // reloc resolves at link time, not against td_runtime.o.
+    cbs.relocs.push_back(Reloc{16, kRelocAbs64,
+                               "td_on_start_dispatch_created", "", 0});
     sections.push_back(std::move(cbs));
     undefined_symbols.insert("td_on_input_queue_created");
     undefined_symbols.insert("td_on_input_queue_destroyed");
@@ -823,6 +930,27 @@ ObjectFile AArch64Backend::emit_object() {
       defined_symbols.insert(jni_class_slot_symbol(id));
       defined_symbols.insert(jni_method_slot_symbol(id));
     }
+  }
+
+  // D-INT-59: once-flag for the onStart 创建完毕 dispatch
+  // (.bss.__td_created_dispatched, 8 bytes, zero-initialised).
+  // td_on_start_dispatch_created reads it via adrp_add and sets it
+  // to 1 on the first dispatch, so a later onStart (activity
+  // restart) does not re-run 创建完毕. A single shared section (not
+  // one per app) — there is exactly one flag per module.
+  {
+    ElfSection bss;
+    bss.name = ".bss.__td_created_dispatched";
+    bss.type = kShtNobits;
+    bss.flags = kShfAlloc | kShfWrite;
+    bss.align = 8;
+    bss.is_nobits = true;
+    bss.nobits_size = 8;
+    sections.push_back(std::move(bss));
+    symbols.push_back(ElfSymbol{"__td_created_dispatched", kStbGlobal,
+                                kSttObject, ".bss.__td_created_dispatched",
+                                0, 8});
+    defined_symbols.insert("__td_created_dispatched");
   }
 
   // DWARF.

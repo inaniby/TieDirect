@@ -100,6 +100,7 @@ void td_set_last_jni_error(int code) { g_last_jni_error = code; }
 // Entry-wrapper stubs (never called by this harness).
 void td_input_init(void) {}
 void td_set_activity_handle(void) {}
+void* td_activity_handle(void) { return NULL; }
 void* td_alloc(long size) {
   (void)size;
   return malloc(64);

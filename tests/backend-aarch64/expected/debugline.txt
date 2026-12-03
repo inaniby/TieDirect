@@ -122,3 +122,8 @@ File name                        Line number    Starting address    View    Stmt
 主窗口.t                                -                   0
 
 
+./主窗口.t:[++]
+主窗口.t                               12                   0               x
+主窗口.t                                -                   0
+
+

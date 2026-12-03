@@ -332,6 +332,16 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   load_jni_function(buf, 0, jni_function_offset("ExceptionOccurred"));
   buf.blr(kScratchReg1);
   buf.cbz_label(0, noexc_label, true);
+  // D-INT-59: describe the pending exception BEFORE clearing it
+  // (same as the D-INT-49 mid_fail block below). Previously this
+  // block only cleared, so a JNI call that threw (e.g. the
+  // NullPointerException from a $code setWebViewClient on a null
+  // field) left no trace in logcat at all — the app failed silently
+  // (webview-demo black screen, no 网页加载完毕/失败, no log). Now
+  // the ART exception text is printed, then cleared.
+  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+  load_jni_function(buf, 0, jni_function_offset("ExceptionDescribe"));
+  buf.blr(kScratchReg1);
   // ExceptionClear(env).
   buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
   load_jni_function(buf, 0, jni_function_offset("ExceptionClear"));
