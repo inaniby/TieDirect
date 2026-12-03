@@ -259,6 +259,13 @@ tiecc build-apk --verbose   # 预期有 manifest: static receiver … exported=t
 在 W12 现场按此形态定**（无现成演示工程）；若系统选择器不可用，换
 任一可返回数据的系统 Activity，判定标准不变。
 
+已构造（2026-12-04，待真机验证）：
+
+- 工程 `stage3/actresult-demo/`（包名 `com.example.actresultapp`）：字段 `意图对象: Intent` + @code 里 `#意图对象 = new android.content.Intent("android.intent.action.PICK");` + 调用 `启动活动并等待返回(本对象.意图对象, 7)` + `获得返回数据(请求码, 结果码, 数据, 意图)` 事件。
+- 构建输出：`dex[1]: methods=10/65536 fields=3/65536 classes=2`；主机 `tiecc verify-apk` PASS、apksigner 验过、aapt2 包名 `com.example.actresultapp`。
+- 包 `stage3/actresult-demo.apk`：83,796 字节，SHA-256 `7f568f9c9b8f0a6849fc94d888d4bfc3baccaf88dd37303d175ca99c1f337494`。
+- 口径说明：清单的 `# 意图对象 = new...` 是注释口径、非字面语法（`#` 在结绳源码里是事件触发）；构造中定型：裸字段名作实参报 TD-I-102，须写 `本对象.意图对象`；内联降低路径 `new` 报 TD-N-201、行内 `code` 表达式报 TD-F-504，故 Intent 构造走 @code 块。判定不变。
+
 ## V16 — 按键/触摸分发（无现成演示工程，现场构造）
 
 判定：非 BACK 按键（音量键）与触摸点按分发到 `#事件`（logcat 有
