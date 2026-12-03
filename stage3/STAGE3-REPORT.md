@@ -2928,6 +2928,52 @@ onDrawerClosed（均属 DrawerListener 接口）。
   放行；未擅自拓宽。
 - 单方法类基对抽象类的部分实现仍按旧规则接受（已知局限，见上）。
 
+## ItemClickListener 名字白名单（用户 2026-12-03 定）
+
+### 背景与定稿
+
+P3-3 拓宽后 17 处中 16 处被接受，唯一例外是 ItemClickListener：它是
+具体自定义类（高级列表框.t:63，`public class ItemClickListener extends
+RecyclerView.SimpleOnItemTouchListener`），onItemClick / onItemLongClick
+是它自身的具体钩子方法，不在任何回调接口内；结构上与 View /
+LinearSmoothScroller 的自身方法覆写无法区分，结构规则不能接受它。
+用户 2026-12-03 点“ItemClickListener 也接受，加名字白名单”：按名放行，
+结构规则不动。
+
+### 机制（`src/sema/sema.cpp::is_anon_class_name_whitelisted`）
+
+- 白名单是 `check_java_anon` 旁的静态表，仅含 `ItemClickListener`
+  一个条目；新增条目须用户定。
+- 按**简单名**匹配（binary_name 最后一个 '/' 后的段）：该类是结绳
+  基本库自定义类，真实二进制名取决于 .t 包名、未在 TieDirect 记录中
+  定稿，夹具用 `com/example/ItemClickListener` 作替身；按简单名匹配
+  可覆盖真实名。代价：同名类在任意包下都会被放行——但白名单只取消
+  “须属回调接口”这一条，方法仍须是链上真实可覆写方法（非静态、非
+  final），不在链上的方法仍报 TD-F-510，故不会放行凭空捏造的方法。
+- 接入点：仅具体类基多方法分支（`check_java_anon` 的 else 分支）。
+  白名单命中时跳过接口闭包收集，逐方法在链上找同签名可覆写方法；
+  未命中时原判定不变。单方法路径沿用旧规则（链上找方法），不受白名
+  单影响；接口基与抽象类基分支也不受影响。
+
+### 测试（套件只涨不掉）
+
+- `test_java_anon_itemclicklistener_reject` 改为
+  `test_java_anon_itemclicklistener_ok`（onItemClick + onItemLongClick
+  接受，targets 写回 2 个）。
+- 新增 `test_java_anon_itemclicklistener_non_chain_reject`
+  （onItemClick + 不在链上的 foo → TD-F-510），覆盖白名单不放行
+  凭空方法的边界。
+- 拒收对照不变：PlainBox 多方法、ActionModeLike、SimpleOnGestureListener
+  覆写非接口方法 foo 仍报 TD-F-510。
+- 全量：基线 4393/4393 → 4395/4395（sema 192→194，+2；其余套件数不变，0 失败）。
+
+### 与设计的偏差
+
+- 设计 §3.6 与 DECISIONS.md 的 P3-3 条已同步写明白名单机制与条目，
+  写明用户 2026-12-03 定。
+- 17/17 全接受；白名单按简单名匹配是已知取舍（见上），真实二进制名
+  待将来 .t 类绑定表定稿后可收紧为全名匹配。
+
 ## D-INT-48：DEX map 的 annotation_set 类型码 0x2007 写错（ART 拒载整个 dex，webview-demo 启动闪退）
 
 ### 真机证据

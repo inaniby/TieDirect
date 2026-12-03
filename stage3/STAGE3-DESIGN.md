@@ -441,6 +441,12 @@ FPListener、ActivityLifecycleCallbacks、SeekBar.OnSeekBarChangeListener）
 拓宽后 17 处中 16 处被接受；唯一例外是 ItemClickListener（具体自定义类，
 其 onItemClick / onItemLongClick 是自身的具体钩子方法，不在任何回调接口内，
 结构上与 View.onDraw 等无法区分，故仍报 TD-F-510，须用户另行定是否按名放行）。
+**名字白名单（用户 2026-12-03 定）**：ItemClickListener 按名放行——白名单仅含
+该一个条目（`src/sema/sema.cpp::is_anon_class_name_whitelisted`），按简单名匹配
+（该类是结绳基本库自定义类，真实二进制名取决于 .t 包名、未在 TieDirect 记录中
+定稿；按简单名匹配可覆盖真实名）。白名单只取消“须属回调接口”这一条：方法仍须
+是链上真实可覆写方法（非静态、非 final），不在链上的方法仍报 TD-F-510。白名单
+外的类仍按结构规则判定；新增条目须用户定。拓宽后 17/17 全接受。
 非回调的匿名类仍报 TD-F-510，边界仍在，只拓宽到回调接口 / 抽象类为止。
 诊断码说明：本节原写的 TD-F-507 是设计稿暂定码，实现时 TD-F-510 已占用
 该触发条件（见 STAGE3-REPORT.md W3 一节），以 TD-F-510 为准。

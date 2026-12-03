@@ -2423,14 +2423,14 @@ void test_java_anon_simpleongesture_non_interface_reject() {
       "java_anon_simpleongesture_non_interface_reject");
 }
 
-void test_java_anon_itemclicklistener_reject() {
+void test_java_anon_itemclicklistener_ok() {
   Builder b;
   BindingTable bindings = make_java_bindings();
-  // 17 处中唯一例外（见报告 P3-3 拓宽一节）：ItemClickListener 是
-  // 具体自定义类，onItemClick/onItemLongClick 是它自身的具体钩子方法，
-  // 不在任何回调接口内；结构上与 View.onDraw 等无法区分，故仍报
-  // TD-F-510。接受它须用户另行定（按名放行或再拓宽到具体类多方法）。
-  expect_anon_reject(
+  // 名字白名单（用户 2026-12-03 定）：ItemClickListener 是具体自定义类，
+  // onItemClick/onItemLongClick 是它自身的具体钩子方法，不在任何回调
+  // 接口内；结构上与 View.onDraw 等无法区分，结构规则仍拒，白名单按
+  // 简单名放行（见 sema.cpp is_anon_class_name_whitelisted）。
+  expect_anon_ok(
       b, bindings, "ItemClickListener",
       {java_anon_method(b, "onItemClick",
                         params_of(b.param("v", b.tref("View")),
@@ -2440,7 +2440,22 @@ void test_java_anon_itemclicklistener_reject() {
                         params_of(b.param("v", b.tref("View")),
                                   b.param("p", b.tref("int"))),
                         b.block({}))},
-      "java_anon_itemclicklistener_reject");
+      "java_anon_itemclicklistener_ok");
+}
+
+void test_java_anon_itemclicklistener_non_chain_reject() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 白名单只取消“须属回调接口”这一条：不在链上的方法仍报 TD-F-510
+  // （白名单不会放行凭空捏造的方法）。
+  expect_anon_reject(
+      b, bindings, "ItemClickListener",
+      {java_anon_method(b, "onItemClick",
+                        params_of(b.param("v", b.tref("View")),
+                                  b.param("p", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "foo", {}, b.block({}))},
+      "java_anon_itemclicklistener_non_chain_reject");
 }
 
 void test_java_anon_multi_method_interface() {
@@ -3747,7 +3762,8 @@ int main() {
   test_java_anon_plainbox_multi_reject();
   test_java_anon_actionmodelike_multi_reject();
   test_java_anon_simpleongesture_non_interface_reject();
-  test_java_anon_itemclicklistener_reject();
+  test_java_anon_itemclicklistener_ok();
+  test_java_anon_itemclicklistener_non_chain_reject();
   test_java_anon_signature_mismatch_name();
   test_java_anon_signature_mismatch_params();
   test_java_anon_final_base();

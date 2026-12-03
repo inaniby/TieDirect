@@ -2402,6 +2402,26 @@ const MethodInfo* find_method_on_chain(const BindingTable& bindings,
   return nullptr;
 }
 
+// 匿名类名字白名单（用户 2026-12-03 定）：结构规则无法区分的回调类，
+// 按简单名放行。仅含 ItemClickListener 一个条目；新增条目须用户定。
+// 按简单名（binary_name 最后一个 '/' 后的段）匹配：ItemClickListener
+// 是结绳基本库自定义类（高级列表框.t:63），真实二进制名取决于 .t
+// 包名、未在 TieDirect 记录中定稿，夹具用 com/example/ItemClickListener
+// 作替身；按简单名匹配可覆盖真实名。代价：同名类在任意包下都会被放
+// 行——但白名单只取消“须属回调接口”这一条，方法仍须是链上真实可覆
+// 写方法（非静态、非 final），故不会放行凭空捏造的方法。
+bool is_anon_class_name_whitelisted(const std::string& binary_name) {
+  static const std::set<std::string> kWhitelistedAnonClassNames = {
+      "ItemClickListener",
+  };
+  const size_t slash = binary_name.rfind('/');
+  const std::string simple =
+      slash == std::string::npos
+          ? binary_name
+          : binary_name.substr(slash + 1);
+  return kWhitelistedAnonClassNames.count(simple) != 0;
+}
+
 // 捕获跟踪：按节点找登记项（线性查找；方法体内匿名节点数极少）。
 JavaCaptureTracker::AnonEntry* find_capture_entry(JavaCaptureTracker* tr,
                                                   AstNode* node) {
@@ -2958,17 +2978,48 @@ void Sema::check_java_anon(JavaNewExpr& nw, Ctx& ctx,
     // （如 SimpleOnGestureListener 的 onScroll 等）；基类自身方法的
     // 多方法覆写（View.onDraw 等）仍报 TD-F-510。基类已实现全部接口
     // 方法，匿名类只覆写关心的部分，不要求覆盖全部接口方法。
+    // 名字白名单（用户 2026-12-03 定）：白名单内的类按名放行——方法
+    // 只须是链上真实可覆写方法（非静态、非 final），不要求属于回调
+    // 接口；白名单外的类仍按接口闭包判定。
+    const bool whitelisted =
+        is_anon_class_name_whitelisted(base->binary_name);
     std::vector<const MethodInfo*> closure_methods;
     std::set<std::string> closure_seen;
-    collect_interface_closure_methods(bindings_, *base, &closure_methods,
-                                      &closure_seen);
     std::set<std::string> allowed;
-    for (const MethodInfo* m : closure_methods)
-      allowed.insert(m->name + m->descriptor);
+    if (!whitelisted) {
+      collect_interface_closure_methods(bindings_, *base, &closure_methods,
+                                        &closure_seen);
+      for (const MethodInfo* m : closure_methods)
+        allowed.insert(m->name + m->descriptor);
+    }
     std::set<std::string> matched;
     for (size_t i = 0; i < targets.size(); ++i) {
       const std::string sig = targets[i].first + targets[i].second;
-      if (allowed.count(sig) == 0) {
+      if (whitelisted) {
+        const MethodInfo* target = find_method_on_chain(
+            bindings_, *base, targets[i].first, targets[i].second);
+        if (target == nullptr) {
+          diags_.error("TD-F-510",
+                       "匿名类方法“" + targets[i].first + targets[i].second +
+                           "”在基类“" + base->binary_name +
+                           "”及其超类中无同签名方法",
+                       nw.anon_methods[i]->range, ctx.file_path);
+          return;
+        }
+        if (target->is_static) {
+          diags_.error("TD-F-510",
+                       "匿名类方法“" + targets[i].first +
+                           "”覆写的是静态方法，不可覆写",
+                       nw.anon_methods[i]->range, ctx.file_path);
+          return;
+        }
+        if ((target->access_flags & 0x0010) != 0) {  // ACC_FINAL
+          diags_.error("TD-F-510",
+                       "匿名类方法“" + targets[i].first + "”覆写的是 final 方法",
+                       nw.anon_methods[i]->range, ctx.file_path);
+          return;
+        }
+      } else if (allowed.count(sig) == 0) {
         diags_.error("TD-F-510",
                      "匿名类方法“" + targets[i].first + targets[i].second +
                          "”不是基类“" + base->binary_name +
