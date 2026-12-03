@@ -290,6 +290,12 @@ tiecc build-apk --verbose   # 预期有 manifest: static receiver … exported=t
 
 通过：三项全有。**无现成演示工程**，现场按此形态构造。
 
+已构造（2026-12-04，待真机验证）：
+
+- 工程 `stage3/keytouch-demo/`（问候工程拷贝，包名 `com.example.keytouch`、label `按键触摸`；[project] name 仍为 `greeting`，故产物名 `greeting.apk`，已拷为 `keytouch-demo.apk`）：问候工程 + `按键按下(按键码)` 与 `触摸按下(x, y)` 两个事件。
+- 构建输出：`dex: none`（无 @code，故无 `dex[1]:` 行，属正常）；主机 `tiecc verify-apk` PASS、apksigner 验过、aapt2 包名 `com.example.keytouch`。
+- 包 `stage3/keytouch-demo.apk`：81,597 字节，SHA-256 `0aba0da42798bee10e7d677c726712bb93e2f21c5299fc6dc8527dfbf4a21c7d`。
+
 ## V17 — @code A（`code-a-demo.apk` 抽样）
 
 判定：含 try-catch/匿名类/生命周期覆写的 @code 程序真机运行
