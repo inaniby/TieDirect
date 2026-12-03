@@ -2806,3 +2806,9 @@ JNI_OnLoad 作测试 setup 路径，注释准确）、
 - **校验器对 move 不做寄存器类型追踪**：已知弱项（见偏差 5），不修。
 - **V8–V19 真机验收仍在 W12**：本轮全部为住机套件/自验通过，
   未作真机验证；W4/W6 的 APK 只作主机端到端证据，未发用户上机。
+
+### W11 收尾（总协调独立复验，HEAD `1eb3af2`）
+
+- **独立复验**：总协调从 HEAD 重新 configure + 构建（`tiecc 0.0.1-dev (IR v1, 1eb3af2)`），逐套件分跑（`run_all.py` 的 600 秒单套件超时容不下 dex，沿用 W9–W11 的分跑做法；日志 `~/workspace/runall-coord-final-*.log`），**全量 4317/4317，0 失败**，14 套件全部 exit=0：lexer 7、parser 9、sema 154、hir 45、ir 151、backend-aarch64 794+43=837、binding 164（105 + carrier 17 + resources 42——carrier 二进制的汇总行是 `17 checks, 0 failures`，与另两行格式不同，核对时须数 `^PASS ` 行）、manifest 138、packaging 251、cli 100、permission 5、runtime 814、dex 1641、e2e 1。合计 4317，与 W11 的数一致。
+- **W12 包重打**：W11 修了 4 处编译器 bug（`build_carriers` 锚点、`emit_move` 宽寄存器截断、Belongs 空 guard、校验器上限差一），W10 的包已过期。总协调从 HEAD 重打 7 个包进 `stage3/`（`tiecc build-apk --android-jar <真实 jar>`；res-e2e 按 W8/CLI 测试的配方重建，`tiecc new resapp --apk` + 合成 test.aar；tampered-v2 按 packaging 测试的方法翻转 v2 签名记录一字节），三重验证全过（6 个正常包 `tiecc verify-apk` PASS + apksigner `Verifies` + aapt2 包名正确；tampered-v2 的 V-S2 FAIL（PKG-453）、apksigner `DOES NOT VERIFY`（v2 RSA 签名失败），与 V18 负向预期一致）。新 SHA 见 `stage3/W12-CHECKLIST.md`（已同步刷新）：webview-demo 90,737 字节 `4db6d129…`、tts-demo 86,674 `0438a345…`（与 W10 一致）、overlay-demo 84,450 `cc1bbe9f…`、permission-demo 83,946 `6b971e42…`（与 W10 一致）、code-a-demo 84,793 `adfc6a8f…`、res-e2e 82,268 `82180eed…`（体积与 W10 相同，SHA 变只因重建脚手架生成了新调试密钥）、tampered-v2 90,737 `a7374560…`。W10 的旧 SHA（`c78b3385…` / `b201e78b…` / `68ce0831…` / `17d81b92…` / `f749342d…`）全部作废。
+- **W12 状态**：W0–W11 全部完成；V8–V19 待用户真机执行（清单 `stage3/W12-CHECKLIST.md`）；V14 冷启动缺口仍为已知风险（标红）。

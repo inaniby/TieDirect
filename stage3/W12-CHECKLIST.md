@@ -9,27 +9,22 @@
 > 标签，`文本.输出` 与事件行都在此标签下）。截图用 V8、V11 两处。
 > 安装统一用 `adb install -r <apk>`（已装过则覆盖安装）。
 
-## 待验包（`stage3/`，W10 重打）
+## 待验包（`stage3/`，W11 收尾重打，HEAD `1eb3af2`）
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 90,729 | `c78b3385c628b075…` | `com.example.webviewdemo` |
+| `webview-demo.apk` | 90,737 | `4db6d1297afe07c0…` | `com.example.webviewdemo` |
 | `tts-demo.apk` | 86,674 | `0438a345a473f363…` | `com.example.ttsdemo` |
-| `overlay-demo.apk` | 84,386 | `b201e78be14886d9…` | `com.example.overlaydemo` |
+| `overlay-demo.apk` | 84,450 | `cc1bbe9f94dc942d…` | `com.example.overlaydemo` |
 | `permission-demo.apk` | 83,946 | `6b971e4297287604…` | `com.example.permissiondemo` |
-| `code-a-demo.apk` | 84,665 | `68ce0831f32de02e…` | `com.example.codeademo` |
-| `res-e2e.apk` | 82,268 | `17d81b924f3ac508…` | `com.example.resapp` |
-| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,729 | `f749342dd8c41e2b…` | `com.example.webviewdemo` |
+| `code-a-demo.apk` | 84,793 | `adfc6a8f8abb2623…` | `com.example.codeademo` |
+| `res-e2e.apk` | 82,268 | `82180eed6de934a4…` | `com.example.resapp` |
+| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,737 | `a7374560b13bc474…` | `com.example.webviewdemo` |
 
 说明：
 
-- `permission-demo.apk` 不再是第 2 段的 54,510 字节 / `53295861…`
-  包——编译器/运行时自第 2 段改动很大（W5–W9），体积与 SHA 变化是
-  预期内的；V19 的锚点是**行为**（V3/V4/V6/V7 的表现），不是旧 SHA。
-- `code-a-demo.apk` 也不再是 W4 的 57,545 字节 / `7945c3af…` 包，
-  同理（W4 之后编译器/运行时/标准库均有改动）；锚点是 logcat
-  “计数 11”。
-- `res-e2e.apk` 不再是 W8 的 82,156 字节 / `8f1b1e2e…` 包，同理。
+- `permission-demo.apk`、`tts-demo.apk` 与 W10 的包逐字节一致（SHA 不变）；`webview-demo.apk`、`overlay-demo.apk`、`code-a-demo.apk` 因 W11 的修补（`emit_move` 宽寄存器截断、`build_carriers` 锚点缺口）字节有变，是预期内的——W10 的旧包（`c78b3385…` / `b201e78b…` / `68ce0831…`）已作废，以本表为准。
+- `res-e2e.apk` 体积与 W10 相同（82,268），SHA 变了——重建时脚手架生成了新的调试密钥（签名不同），内容一致；W10 的 `17d81b92…` 作废。
 - 全部 6 个正常包三重验证已过（`tiecc verify-apk` PASS、
   `apksigner verify` 通过、`aapt2 dump xmltree` 正常；apksigner
   另报 v1 JAR 形式 `false`、v2/v3 `true`——签名器自第 2 段就是此
