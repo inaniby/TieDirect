@@ -52,7 +52,16 @@ void report_diag(Diagnostics& diags, const IrModule& module,
 bool is_call_op(IrOp op) {
   return op == IrOp::Call || op == IrOp::CallVirtual ||
          op == IrOp::CallBuiltin || op == IrOp::CallNative ||
-         op == IrOp::CallBinding;
+         op == IrOp::CallBinding ||
+         // D-INT-49: CallCode lowers to BLs (td_jni_env +
+         // emit_jni_call), LoadClass to a BL (td_jni_load_app_class),
+         // NewArray to a BL (td_array_new), Alloc to a BL
+         // (td_alloc). A function whose only call is one of these
+         // used to be treated as a leaf (no frame, x30 unsaved), so
+         // the first BL clobbered the return address and ret looped
+         // forever (found by the D-INT-49 qemu test).
+         op == IrOp::CallCode || op == IrOp::LoadClass ||
+         op == IrOp::NewArray || op == IrOp::Alloc;
 }
 
 // JNI package escaping (§4.6): '.' and '/' become '_', '_' becomes

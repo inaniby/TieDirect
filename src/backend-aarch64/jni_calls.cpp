@@ -234,6 +234,14 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   // call and return the type's zero value (the helper already
   // described + cleared the exception and set the last error).
   const uint32_t load_fail_label = buf.alloc_label();
+  // D-INT-49: the method probe (GetStaticMethodID / GetMethodID) may
+  // return NULL, and NewGlobalRef may return NULL too. Either NULL
+  // used to be cached and called through, and ART aborts the process
+  // (mid == null in CallStaticVoidMethodA -- tts/overlay-demo, the
+  // $code$0 probe). A NULL probe jumps here instead: describe the
+  // pending exception, clear it, set the last error, and take the
+  // same fail path as a class-load failure.
+  const uint32_t mid_fail_label = buf.alloc_label();
   buf.adrp_add(kScratchReg0, ".bss." + method_slot, 0);
   buf.ldr_imm(kScratchReg0, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
   buf.cbnz_label(kScratchReg0, call_label, true);
@@ -259,6 +267,10 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
   load_jni_function(buf, 0, jni_function_offset("NewGlobalRef"));
   buf.blr(kScratchReg1);
+  // D-INT-49: NewGlobalRef returns NULL on failure (OOM, or a NULL
+  // clazz from the FindClass branch). Never cache a NULL class ref
+  // and never let it reach GetStaticMethodID.
+  buf.cbz_label(0, mid_fail_label, true);
   // Cache the global class ref (x0).
   buf.adrp_add(kScratchReg0, ".bss." + class_slot, 0);
   buf.str_imm(0, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
@@ -275,6 +287,13 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   // Cache the method ID (x0).
   buf.adrp_add(kScratchReg0, ".bss." + method_slot, 0);
   buf.str_imm(0, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
+  // D-INT-49: GetStaticMethodID / GetMethodID returns NULL when the
+  // method is not found (NoSuchMethodError pending). The old code
+  // cached the NULL and fell through to the call, and ART aborted
+  // the process (mid == null in CallStaticVoidMethodA). A NULL probe
+  // takes the probe-failure path instead; the slot stays 0, so the
+  // next call retries the probe.
+  buf.cbz_label(0, mid_fail_label, true);
 
   // --- the call ---
   buf.bind_label(call_label);
@@ -320,6 +339,26 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   // td_set_last_jni_error(1): generic code (no mapping table in S1).
   buf.movz(0, 1, 0, false);
   buf.bl_symbol("td_set_last_jni_error");
+  // Skip over the probe-failure block below (it is only reached by
+  // the cbz jumps in the init sequence).
+  buf.b_label(load_fail_label);
+  // D-INT-49: probe-failure block (NULL global ref or NULL method ID).
+  // Describe the pending exception first (this prints the ART
+  // NoSuchMethodError with class + name + signature, i.e. the exact
+  // probe that failed), then clear it, set the last error, and take
+  // the same fail path as a class-load failure (zero result, return).
+  buf.bind_label(mid_fail_label);
+  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+  load_jni_function(buf, 0, jni_function_offset("ExceptionDescribe"));
+  buf.blr(kScratchReg1);
+  // ExceptionClear(env).
+  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+  load_jni_function(buf, 0, jni_function_offset("ExceptionClear"));
+  buf.blr(kScratchReg1);
+  // td_set_last_jni_error(1).
+  buf.movz(0, 1, 0, false);
+  buf.bl_symbol("td_set_last_jni_error");
+  buf.b_label(load_fail_label);
   // Stage-3 W4: an app-class load failure jumps here directly (the
   // helper already set the last error); both paths zero the result
   // and fall through to noexc_label, which loads it.

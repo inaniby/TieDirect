@@ -96,11 +96,11 @@ File name                        Line number    Starting address    View    Stmt
 
 
 ./主窗口.t:[++]
-主窗口.t                               12                   0               x
-主窗口.t                               12                 0x4               x
-主窗口.t                               12                 0x9               x
-主窗口.t                               12                 0xd               x
-主窗口.t                                -                 0xd
+主窗口.t                               12                 0x2               x
+主窗口.t                               12                 0x6               x
+主窗口.t                               12                 0xb               x
+主窗口.t                               12                 0xf               x
+主窗口.t                                -                 0xf
 
 
 ./主窗口.t:[++]

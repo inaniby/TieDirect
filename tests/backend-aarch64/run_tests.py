@@ -263,6 +263,25 @@ def main():
         if "你好 TieDirect" not in r.stdout:
             print(f"  stdout was: {r.stdout!r} stderr: {r.stderr!r}")
 
+    print("== qemu execution: D-INT-49 null method ID ==")
+    jni_o = os.path.join(BUILD_DIR, "jni_null_mid.o")
+    check(os.path.exists(jni_o), "jni_null_mid.o written (D-INT-49)")
+    fake_c = os.path.join(TEST_DIR, "fake_jni_null_mid.c")
+    harness2 = os.path.join(BUILD_DIR, "harness_jni_null_mid")
+    r = run(["aarch64-linux-gnu-gcc", "-O2", "-static", fake_c, jni_o,
+             "-o", harness2])
+    check(r.returncode == 0, "null-mid harness links (static)")
+    if r.returncode != 0:
+        print(r.stderr[:4000])
+    else:
+        r = run(["qemu-aarch64", harness2])
+        check(r.returncode == 0,
+              "null-mid harness exits 0 (no abort on NULL probe)")
+        check("D-INT-49 PASS" in r.stdout,
+              "null-mid harness: probe fails cleanly, call never made")
+        if "D-INT-49 PASS" not in r.stdout:
+            print(f"  stdout was: {r.stdout!r} stderr: {r.stderr!r}")
+
     print("== golden files ==")
     goldens = {
         "symbols.txt": ["aarch64-linux-gnu-readelf", "-sW", greeting_o],

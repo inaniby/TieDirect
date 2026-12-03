@@ -9,23 +9,29 @@
 > 标签，`文本.输出` 与事件行都在此标签下）。截图用 V8、V11 两处。
 > 安装统一用 `adb install -r <apk>`（已装过则覆盖安装）。
 
-## 待验包（`stage3/`，D-INT-48 重打，P3-3 提交 `bf016a4` 之后）
+## 待验包（`stage3/`，D-INT-49 重打，D-INT-48 提交 `3d8af3d` 之后）
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 90,737 | `40671945dbbaefc7…` | `com.example.webviewdemo` |
-| `tts-demo.apk` | 86,674 | `0438a345a473f363…` | `com.example.ttsdemo` |
-| `overlay-demo.apk` | 84,450 | `cc1bbe9f94dc942d…` | `com.example.overlaydemo` |
+| `webview-demo.apk` | 90,785 | `5d19f09f2483a04e…` | `com.example.webviewdemo` |
+| `tts-demo.apk` | 86,770 | `2f2d46482c55fb89…` | `com.example.ttsdemo` |
+| `overlay-demo.apk` | 84,498 | `650b8b63681c6f13…` | `com.example.overlaydemo` |
 | `permission-demo.apk` | 83,946 | `6b971e4297287604…` | `com.example.permissiondemo` |
-| `code-a-demo.apk` | 84,793 | `adfc6a8f8abb2623…` | `com.example.codeademo` |
-| `res-e2e.apk` | 82,268 | `82180eed6de934a4…` | `com.example.resapp` |
-| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,737 | `d43691ecd3f658f2…` | `com.example.webviewdemo` |
+| `code-a-demo.apk` | 84,905 | `fba12e02f7b474a2…` | `com.example.codeademo` |
+| `res-e2e.apk` | 82,268 | `03a05223f00d5884…` | `com.example.resapp` |
+| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,785 | `3a0c62941b831acb…` | `com.example.webviewdemo` |
 
 说明：
 
-- `permission-demo.apk`、`tts-demo.apk` 与 W10 的包逐字节一致（SHA 不变）；`webview-demo.apk`、`overlay-demo.apk`、`code-a-demo.apk` 因 W11 的修补（`emit_move` 宽寄存器截断、`build_carriers` 锚点缺口）字节有变，是预期内的——W10 的旧包（`c78b3385…` / `b201e78b…` / `68ce0831…`）已作废，以本表为准。
+- `permission-demo.apk` 与 W10 的包逐字节一致（SHA 不变）；
+  `webview-demo.apk`、`overlay-demo.apk`、`code-a-demo.apk` 因 W11
+  的修补（`emit_move` 宽寄存器截断、`build_carriers` 锚点缺口）
+  字节有变，是预期内的——W10 的旧包（`c78b3385…` / `b201e78b…` /
+  `68ce0831…`）已作废，以本表为准。`tts-demo.apk` 在 D-INT-49
+  也变了（见下），不再与 W10 一致。
 - D-INT-48 重打：只有 `webview-demo.apk`（DEX map 的 annotation_set 类型码 0x2007→0x1003）与由它派生的 `tampered-v2.apk` 变了；其余 5 个包 SHA 与 W11 完全一致（它们的 DEX 里没有 annotation_set，错常量从未被触发）。W11 的 `4db6d129…` / `a7374560…` 作废。
-- `res-e2e.apk` 体积与 W10 相同（82,268），SHA 变了——重建时脚手架生成了新的调试密钥（签名不同），内容一致；W10 的 `17d81b92…` 作废。
+- D-INT-49 重打：`webview-demo`、`tts-demo`、`overlay-demo`、`code-a-demo` 四个包变了——$code 调用序列加了 NULL 探查保护（`emit_jni_call`），且只含 $code/Alloc/NewArray 调用的函数现在建帧（`is_call_op` 补全）；`permission-demo` 无 $code 调用、SHA 与 W11/D-INT-48 完全一致（`6b971e42…` 未变）。D-INT-48 的 `40671945…` / `d43691ec…` 作废。
+- `res-e2e.apk` 体积与 W10 相同（82,268），SHA 变了——重建时脚手架生成了新的调试密钥（签名不同），内容一致；W10 的 `17d81b92…`、D-INT-48 的 `82180eed…` 作废。
 - 全部 6 个正常包三重验证已过（`tiecc verify-apk` PASS、
   `apksigner verify` 通过、`aapt2 dump xmltree` 正常；apksigner
   另报 v1 JAR 形式 `false`、v2/v3 `true`——签名器自第 2 段就是此

@@ -3007,3 +3007,198 @@ static_values 占用（webview-demo 的 map 里 0x2005 条目就是它），
   与由它派生的 tampered-v2（90,737 字节，SHA `d43691ec…`）；其余
   5 个包 SHA 与 W11 完全一致。清单 `stage3/W12-CHECKLIST.md` 已刷新。
 - V14 冷启动已知风险未动。
+
+## D-INT-49：$code 探查返回 NULL 后未检查就调用，ART 直接 abort（tts/overlay-demo 启动 1 秒闪退）
+
+### 真机证据
+
+用户 2026-12-03 14:47–14:48 贴两份 tombstone，同一故障模式：
+
+- **tts-demo**（14:46:36，PID 24648，`com.example.ttsdemo`）与
+  **overlay-demo**（14:47:34，PID 958，`com.example.overlaydemo`）——
+  启动 1 秒即闪退：`signal 6 (SIGABRT), code -1 (SI_QUEUE)`；
+  `Abort message: 'JNI DETECTED ERROR IN APPLICATION: mid == null in
+  call to CallStaticVoidMethodA from long
+  android.app.NativeActivity.loadNativeCode(...)'`。
+- 崩点帧：tts 是 `libttsdemo.so` 内
+  `td__真传__话需求真__话需求真__话需求真__分建实例+212`；overlay
+  是 `liboverlaydemo.so` 内同款中文生成符号
+  `td__真传__授测求真__授测求真__授测求真__分建实例+212`。
+- 与 D-INT-48 的区别：这两份没有 dex 校验失败、没有
+  ClassNotFoundException——DEX 已加载，.so 已跑起来，是原生侧在
+  `loadNativeCode`（即 `ANativeActivity_onCreate` →
+  `td_input_init` 链路）里用空方法 ID 调了静态方法，ART 直接 abort。
+
+### 崩点定位（出包 .so 反汇编为准）
+
+- 用 `tiecc build-apk --no-strip` 重建 tts-demo 得未 strip 的 .so
+  （242 个符号；符号名是 hex 转义 UTF-8，如 `E7_A4_BA_E4_BE_8B` =
+  真传）。崩点符号
+  `td__真传__语音演示__语音演示__语音演示__分建实例` 在 0x8cf0；
+  +212 = **0x8dc4**，正是 `ldr x17, [x16, #0x478]`
+  （CallStaticVoidMethodA 槽位，1144）后的 `blr x17`，与 tombstone
+  的 +212 完全吻合。该函数是 `创建完毕` 事件的原生实现，内含一次
+  $code 合成方法调用（JNI 调用点 site 10000）。
+- **出包 .so 与重建 .so 的 .text 逐指令相同**（8,859 条，0 差异；
+  段布局也相同），所以 +212 的映射可直接沿用到出包 .so。
+- 调用点数据（已从 `.rodata.str` 读出，出包与重建逐字节相同）：
+  类名 `示例.语音演示.语音演示$Code`（点分形，`loadClass` 用）、
+  方法名 `$code$0`、描述符 `(L示例/语音演示/语音演示;)V`。
+- DEX 侧核实：tts-demo 的 classes.dex 含 `$code$0`（method_idx 24）
+  与 `$code$1`（idx 25），均为 public|static（access 0x09），proto
+  12 逐字节等于 `(L示例/语音演示/语音演示;)V`。overlay-demo 的
+  `$code$0` 同形（`(L示例/悬浮演示/悬浮演示;)V`），code-a-demo 的
+  `$code$0`/`$code$1` 同形。**permission-demo 的 DEX 里没有任何
+  `$code` 方法**（其 `examples/permission-demo/src/main.t` 里没有
+  `@code` 块）——这是它没爆的更深层原因，不只是“不走 TTS/悬浮窗
+  载体路径”。
+
+### 缺陷形态
+
+`src/backend-aarch64/jni_calls.cpp::emit_jni_call` 的惰性初始化
+序列（反汇编 0x8d30–0x8d98 与源码一致）：
+
+- `td_jni_load_app_class` 返回 NULL 时有 `cbz → load_fail_label`
+  保护（W4 已有）；
+- 但 `NewGlobalRef` 的结果**不检查**就存进类槽位；
+- `GetStaticMethodID`（表偏移 904，槽位 113）的结果**不检查**
+  就存进方法槽位，随即落到调用路径调
+  `CallStaticVoidMethodA`（表偏移 1144）。
+
+即：类加载失败有失败路径，方法探查失败没有。这是与 D-INT-42
+同类的“失败必须先处理再往下走”违规，只不过出在探查这一步。
+运行时 `td_jni_load_app_class`（`src/runtime/td_runtime.c:2572`）
+本身没问题：取 Activity 的 ClassLoader 调 `loadClass(点分名)`，
+失败会描述 + 清异常并返回 NULL。
+
+### 逐项核对：探查输入全部正确，NULL 不是名字/签名写错
+
+- 类名 / 方法名 / 描述符：出包 .so 字符串逐字节核对无误
+  （类名在 0x478a，`$code$0` 在 0x47b0，描述符在 0x47b8，与
+  反汇编的 adrp 目标一致）。
+- DEX 方法记录：`$code$0`/`$code$1` 存在，public|static，
+  proto 12、shorty `VL` 全部正确。
+- class_data 差量：直接方法与虚方法在**规范的延续读法**下
+  （virtual 的 method_idx_diff 相对最后一个 direct 方法）全部
+  解出正确的方法名（onActivityResult / onRequestPermissionsResult /
+  onInit / onDone / onError / onStart / onTouch / run）。**纠正**：
+  本轮诊断初期的“virtual diff 相对 0 起算”说法是误解码，现已
+  证伪——发射器写的是规范延续差量，无须修。
+- JNI 缓存槽位无共用：`$code` 槽是 `10000+N`，与 `bind<N>` 槽
+  （`TD_JNI_CACHE_COUNT+N`）基址不同；`$code$0` 与 `$code$1`
+  分属不同 site（10000 / 10001），不共用槽位。
+- ART 侧：`FindMethodID`（AOSP `runtime/jni_internal.cc`）先调
+  `EnsureInitialized` 再调 `FindDirectMethod`；签名比较是
+  `Signature::operator==(std::string_view)`
+  （`libdexfile/dex/signature.cc`），**纯字符串比对，不解析参数
+  类型**——名字与签名都对得上时查找“应当”命中。
+- W11 的 `emit_move` 宽寄存器截断已排除：崩点附近的 move
+  （`mov x16, x0` 等）反汇编解码正确；出包 .so 与 W11 修复后
+  重建的 .so 的 .text 零差异，若截断仍在必有差异。
+
+### 为什么探查返回 NULL（未完全证实，记为假说）
+
+以上核对排除了名字、签名、类加载器、槽位、DEX 记录、shorty、
+class_data 全部静态输入。真机上 `GetStaticMethodID` 仍返回 NULL
+（随后 ART 抛 NoSuchMethodError 待处理），其确切 ART 内部触发
+点在主机侧无法复现。唯一的结构差异是：**$code 方法是全应用
+唯一一组 JNI 探查目标，其签名与方法体引用了 DEX 里只有 type
+记录、没有 class_def 的纯原生类**——参数类型
+`L示例/语音演示/语音演示;`，且 `$code$0`/`$code$1` 方法体里有
+`iget-object` 访问该类的字段 `语音`（`TextToSpeech` 类型）。
+其余所有 JNI 探查（框架类方法、载体 native 方法）只用框架类型，
+全部可解析；permission-demo 没有 $code 调用，从不触发；
+webview-demo 死在更早的 D-INT-48，修完后也会走到同一点。
+最可能的剩余解释是 `EnsureInitialized` 环节（类初始化/校验）
+因该不可解析类型失败——主机上无法区分“查找 miss”与“初始化
+失败”，须真机实验确认（例如把 $code 方法签名改成只用框架类型
+或无参数，看 mid 是否还为 NULL）。
+
+**更深的开放问题（本次不修，须另定设计）**：即使探查成功，
+$code 方法体里的 `iget-object` 也无法在 ART 里执行——它访问的
+是原生 Tiecode 对象的字段，而该类在 DEX 里没有 class_def，
+运行时解析字段必报 NoClassDefFoundError。$code 方法以 DEX
+字段访问形态触碰原生对象状态，在现有机制下原则上跑不通；
+$code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）须另
+立设计决策。本次 D-INT-49 只修“NULL mid 不得调用 + 失败路径”，
+不改 $code 机制。
+
+### 修复
+
+- `src/backend-aarch64/jni_calls.cpp::emit_jni_call`：
+  - `NewGlobalRef` 返回后加 `cbz → mid_fail_label`（同时覆盖
+    FindClass 分支返回 NULL 的情形——`NewGlobalRef(NULL)`
+    返回 NULL）；
+  - `GetStaticMethodID`/`GetMethodID` 返回并存槽后加
+    `cbz → mid_fail_label`（槽位保持 0，下次调用重试探查）；
+  - 新增 `mid_fail_label` 块：`ExceptionDescribe`（打异常原文，
+    ART 的 NoSuchMethodError 含类名 + 方法名 + 签名）→
+    `ExceptionClear` → `td_set_last_jni_error(1)` →
+    跳到已有的 `load_fail_label`（结果置零、返回）。调用后异常
+    检查路径末尾加一跳，跳过该块。
+- `src/backend-aarch64/aarch64_backend.cpp` 与 `regalloc.cpp`
+  的 `is_call_op`：补上 `CallCode`、`LoadClass`、`NewArray`、
+  `Alloc`——这四者都降为可返回的 BL（`td_jni_env` /
+  `td_jni_load_app_class` / `td_array_new` / `td_alloc`），此前
+  未列入，**只含其中一种调用的函数会被当成叶子函数、不建帧、
+  不存 x30，第一个 BL 覆盖返回地址后 `ret` 死循环**。这是回归
+  测试执行时撞出的第二个同类缺陷（见下）。两处（帧布局与寄存器
+  分配的 call 位置表）都补，否则只修一处仍会在另一处错。
+- 黄金文件随之更新（`--update-goldens`）：`序号数组` 函数
+  （调 `td_array_new`）以前是 60 字节无帧叶子函数，现在是
+  76 字节带帧——旧 golden 编码的正是该 bug；其余变化只是该函数
+  变大 16 字节带来的段偏移位移。
+
+### 回归测试
+
+- 静态（`tests/backend-aarch64/test_backend.cpp::test_jni`，
+  沿用已有的编码扫描写法）：在 `emit_jni_call` 的输出字流里，
+  断言 GetStaticMethodID 表加载（LDR imm12 113）与
+  CallStaticVoidMethodA 表加载（imm12 143）之间有一个 CBZ x0，
+  且其后有 ExceptionDescribe 表加载（imm12 16）。
+- 执行（qemu，新增）：
+  - `test_jni_null_mid`：手工建最小 IR 模块（含一个 CallCode
+    site 0 的测试函数 `TestJniNullMid` + 空 `创建完毕` 处理函数，
+    因 `emit_object` 要求入口），写出 `jni_null_mid.o`；另断言
+    `.bss.__td_jni_class_10000` / `__td_jni_method_10000` 槽位
+    与三处运行时符号引用存在。
+  - `tests/backend-aarch64/fake_jni_null_mid.c`：fake JNI
+    （JNIEnvExt 形态，D-INT-44；表按字节偏移 / 8 索引）——
+    `GetStaticMethodID` 返回 NULL 并置“待处理异常”，
+    `CallStaticVoidMethodA` 只计数（绝不该被调），
+    `ExceptionDescribe`/`ExceptionClear` 计数，
+    `td_jni_load_app_class` 返回 fake 非空类，
+    `td_set_last_jni_error` 记录错误码；另 stub 入口包装器引用
+    的其余运行时符号（harness 不调 `ANativeActivity_onCreate`）。
+    main 调测试函数后断言：探查恰 1 次、静态调用 0 次、
+    describe/clear 各 1 次、last error 为 1、无待处理异常，
+    打印 `D-INT-49 PASS`，否则 exit 1。
+  - `run_tests.py` 新增一节：静态链接 fake + `jni_null_mid.o`，
+    qemu-aarch64 运行，断言 exit 0 与 `D-INT-49 PASS`。
+- 负向对照（两层都红）：
+  - 静态：把 `jni_calls.cpp` 的修复暂存还原，in-process 两处变红
+    （`describe_at > call_at`、`saw_cbz_mid`）。
+  - 执行：同上状态下手动链接运行，fake 的
+    `CallStaticVoidMethodA` 被调 1 次（`FAKE CallStaticVoidMethodA
+    CALLED`），`ExceptionDescribe` 0 次，exit 1。随后恢复修复。
+
+### 套件与重打
+
+- 后端套件 **47/47**（原 45 项 + 2 项新 qemu 检查；in-process
+  计数随新 CHECK 上涨）。
+- 全量（D-INT-49 提交前）：**4393/4393**（D-INT-48 的 4374 + 19：
+  后端 in-process +15、external +4；其余套件数不变）。
+- 六包 + 篡改包全部重打（`tiecc build-apk --android-jar <真实 jar>`；
+  res-e2e 按 W8 配方重建；tampered-v2 按 packaging 测试方法在新
+  webview-demo 包的 v2 签名记录里翻转一字节），三重验证重跑；
+  清单 `stage3/W12-CHECKLIST.md` 已刷新。字节变化：**四个包变了**
+  ——webview-demo 90,785 字节 SHA `5d19f09f…`、tts-demo 86,770
+  字节 SHA `2f2d4648…`、overlay-demo 84,498 字节 SHA `650b8b63…`、
+  code-a-demo 84,905 字节 SHA `fba12e02…`、tampered-v2 90,785
+  字节 SHA `3a0c6294…`（由新 webview-demo 派生）；permission-demo
+  83,946 字节 SHA `6b971e42…` **未变**（无 $code 调用）；res-e2e
+  82,268 字节 SHA `03a05223…`（体积同前，SHA 变只因重建脚手架
+  生成了新调试密钥）。D-INT-48 的 SHA（`40671945…` /
+  `0438a345…` / `cc1bbe9f…` / `adfc6a8f…` / `82180eed…` /
+  `d43691ec…`）全部作废。
+- V14 冷启动已知风险未动。

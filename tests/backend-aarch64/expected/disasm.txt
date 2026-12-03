@@ -215,21 +215,25 @@ Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_95_B
 Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_96_B0_E6_95_B0_E7_BB_84:
 
 0000000000000000 <td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_96_B0_E6_95_B0_E7_BB_84>:
-   0:	d2800080 	mov	x0, #0x4                   	// #4
-   4:	52800061 	mov	w1, #0x3                   	// #3
-   8:	94000000 	bl	0 <td_array_new>
-   c:	aa0003e9 	mov	x9, x0
-  10:	52800011 	mov	w17, #0x0                   	// #0
-  14:	91004130 	add	x16, x9, #0x10
-  18:	8b110a10 	add	x16, x16, x17, lsl #2
-  1c:	52800551 	mov	w17, #0x2a                  	// #42
-  20:	b9000211 	str	w17, [x16]
-  24:	52800011 	mov	w17, #0x0                   	// #0
-  28:	91004130 	add	x16, x9, #0x10
-  2c:	8b110a10 	add	x16, x16, x17, lsl #2
-  30:	b980020a 	ldrsw	x10, [x16]
-  34:	aa0a03e0 	mov	x0, x10
-  38:	d65f03c0 	ret
+   0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   4:	910003fd 	mov	x29, sp
+   8:	d2800080 	mov	x0, #0x4                   	// #4
+   c:	52800061 	mov	w1, #0x3                   	// #3
+  10:	94000000 	bl	0 <td_array_new>
+  14:	aa0003e9 	mov	x9, x0
+  18:	52800011 	mov	w17, #0x0                   	// #0
+  1c:	91004130 	add	x16, x9, #0x10
+  20:	8b110a10 	add	x16, x16, x17, lsl #2
+  24:	52800551 	mov	w17, #0x2a                  	// #42
+  28:	b9000211 	str	w17, [x16]
+  2c:	52800011 	mov	w17, #0x0                   	// #0
+  30:	91004130 	add	x16, x9, #0x10
+  34:	8b110a10 	add	x16, x16, x17, lsl #2
+  38:	b980020a 	ldrsw	x10, [x16]
+  3c:	aa0a03e0 	mov	x0, x10
+  40:	910003bf 	mov	sp, x29
+  44:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  48:	d65f03c0 	ret
 
 Disassembly of section .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E6_98_AF_E5_90_A6_E7_AA_97_E5_8F_A3:
 

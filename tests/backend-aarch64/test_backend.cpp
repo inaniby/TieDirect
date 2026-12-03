@@ -1321,6 +1321,142 @@ void test_jni() {
     }
   }
   CHECK(saw_offset);
+
+  // D-INT-49: a NULL method probe must never reach the call. The
+  // emitted sequence must (a) CBZ on x0 after the GetStaticMethodID
+  // table load (LDR imm12 113 = 904/8) and before the
+  // CallStaticVoidMethodA load (imm12 143 = 1144/8), and (b) load
+  // ExceptionDescribe (imm12 16 = 128/8) in the probe-failure block
+  // after the call. Removing either guard turns these red (the
+  // negative control for this fix).
+  auto find_ldr = [&buf](uint32_t imm12) -> int {
+    for (size_t i = 0; i < buf.words().size(); ++i) {
+      uint32_t w = buf.words()[i];
+      if ((w & 0xFFC00000) == 0xF9400000 && ((w >> 10) & 0xFFF) == imm12)
+        return static_cast<int>(i);
+    }
+    return -1;
+  };
+  const int probe_at = find_ldr(113);     // GetStaticMethodID
+  const int call_at = find_ldr(143);      // CallStaticVoidMethodA
+  const int describe_at = find_ldr(16);   // ExceptionDescribe
+  CHECK(probe_at >= 0);
+  CHECK(call_at > probe_at);
+  CHECK(describe_at > call_at);
+  bool saw_cbz_mid = false;
+  for (int i = probe_at + 1; i < call_at; ++i) {
+    uint32_t w = buf.words()[static_cast<size_t>(i)];
+    // CBZ x0 (64-bit): 0xB4000000 | (imm19 << 5) | rt(0).
+    if ((w & 0xFE00001F) == 0xB4000000) saw_cbz_mid = true;
+  }
+  CHECK(saw_cbz_mid);
+}
+
+void test_jni_null_mid(const std::string& out_dir) {
+  // D-INT-49: build a module with one $code call (CallCode site 0)
+  // and write it as jni_null_mid.o for the qemu harness in
+  // run_tests.py, which runs it against fake_jni_null_mid.c -- a
+  // fake JNI whose GetStaticMethodID returns NULL (the device
+  // behavior for the $code$0 probe). The harness asserts the call
+  // never happens and the probe fails cleanly (describe + clear +
+  // last error). In-process CHECKs here only pin the object shape.
+  IrModule mod;
+  mod.module_name = "TestJniNullMid";
+  mod.files = {"test.t"};
+  // Strings the CallCode lowering looks up by content (isel.cpp):
+  // dotted holder name (loadClass), method name, descriptor.
+  mod.string_table = {
+      "Test.Holder$Code",
+      "$code$0",
+      "(LTest/Holder;)V",
+  };
+  const SourceRange loc = range(0, 12);
+  const IrType holder_ty = class_ty("Test/Holder");
+
+  IrClass holder;
+  holder.qualified_name = "Test/Holder";
+  holder.base_name = kActivityBase;
+  IrMethodInfo created;
+  created.name = "创建完毕";
+  created.signature = sig(ty(IrTypeKind::Void), {}, true, holder_ty);
+  created.signature.name = "创建完毕";
+  created.signature.qualified_name = "Test/Holder.创建完毕";
+  created.vtable_slot = 0;
+  holder.methods = {created};
+  holder.events = {IrEventInfo{"创建完毕", 1, "Test/Holder.创建完毕"}};
+  mod.classes = {holder};
+
+  // Empty 创建完毕 handler (emit_object requires one).
+  {
+    IrFunction fn;
+    fn.qualified_name = "Test/Holder.创建完毕";
+    fn.class_name = "Test/Holder";
+    fn.signature = sig(ty(IrTypeKind::Void), {}, true, holder_ty);
+    fn.params = {IrParam{"本对象", holder_ty, 0}};
+    fn.range = loc;
+    fn.is_event_handler = true;
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    insts.push_back(instr(IrOp::Return, loc));
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+
+  // Test function: one $code$0 call, then return.
+  {
+    IrFunction fn;
+    fn.qualified_name = "TestJniNullMid";
+    fn.class_name = "Test/Holder";
+    fn.signature = sig(ty(IrTypeKind::Void), {});
+    fn.range = loc;
+    IrInstruction call = instr(IrOp::CallCode, loc);
+    call.symbol = "code<0>:$code$0";
+    call.class_name = "Test/Holder$Code";
+    call.signature = sig(ty(IrTypeKind::Void), {holder_ty});
+    call.has_signature = true;
+    call.operands = {const_int(0, ty(IrTypeKind::Ptr))};
+    IrInstruction ret = instr(IrOp::Return, loc);
+    fn.blocks = {block(0, {call, ret})};
+    mod.functions.push_back(fn);
+  }
+
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+  const std::string kTestSym = mangle_name("TestJniNullMid");
+  const ElfSymbolInfo* test_fn = nullptr;
+  for (const ElfSymbolInfo& s : syms) {
+    if (s.name == kTestSym) test_fn = &s;
+  }
+  CHECK(test_fn != nullptr);
+  if (test_fn != nullptr) {
+    CHECK(test_fn->bind == 1);  // STB_GLOBAL
+    CHECK(test_fn->type == 2);  // STT_FUNC
+  }
+  // JNI cache slots for the $code site (10000 + 0).
+  CHECK(elf.find(".bss.__td_jni_class_10000") != nullptr);
+  CHECK(elf.find(".bss.__td_jni_method_10000") != nullptr);
+  // The test function calls the three runtime JNI helpers.
+  std::vector<ElfReloc> relocs =
+      read_relocs(elf, ".rela.text." + kTestSym);
+  bool saw_env = false, saw_load = false, saw_err = false;
+  for (const ElfReloc& r : relocs) {
+    if (r.type == 283 /* R_AARCH64_CALL26 */ && r.sym < syms.size()) {
+      if (syms[r.sym].name == "td_jni_env") saw_env = true;
+      if (syms[r.sym].name == "td_jni_load_app_class") saw_load = true;
+      if (syms[r.sym].name == "td_set_last_jni_error") saw_err = true;
+    }
+  }
+  CHECK(saw_env);
+  CHECK(saw_load);
+  CHECK(saw_err);
+  if (!out_dir.empty()) {
+    write_file(out_dir + "/jni_null_mid.o", obj.bytes);
+  }
 }
 
 void test_stage2_native_wiring() {
@@ -1963,6 +2099,7 @@ int main(int argc, char** argv) {
   test_elf_structure();
   test_dex_backend();
   test_jni();
+  test_jni_null_mid(out_dir);
   test_stage2_native_wiring();
   test_permission_builtin_emit();
   test_js_trampoline_emit();
