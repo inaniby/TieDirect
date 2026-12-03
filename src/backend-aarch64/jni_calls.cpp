@@ -242,7 +242,7 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   // pending exception, clear it, set the last error, and take the
   // same fail path as a class-load failure.
   const uint32_t mid_fail_label = buf.alloc_label();
-  buf.adrp_add(kScratchReg0, ".bss." + method_slot, 0);
+  buf.adrp_add(kScratchReg0, kJniCacheSection, static_cast<int64_t>(jni_cache_method_offset(site.id)));
   buf.ldr_imm(kScratchReg0, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
   buf.cbnz_label(kScratchReg0, call_label, true);
 
@@ -272,7 +272,7 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   // and never let it reach GetStaticMethodID.
   buf.cbz_label(0, mid_fail_label, true);
   // Cache the global class ref (x0).
-  buf.adrp_add(kScratchReg0, ".bss." + class_slot, 0);
+  buf.adrp_add(kScratchReg0, kJniCacheSection, static_cast<int64_t>(jni_cache_class_offset(site.id)));
   buf.str_imm(0, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
   // GetMethodID(env, clazz, name, sig) / GetStaticMethodID.
   buf.mov_reg(1, 0, true);  // clazz -> x1
@@ -285,7 +285,7 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
                                           : "GetMethodID"));
   buf.blr(kScratchReg1);
   // Cache the method ID (x0).
-  buf.adrp_add(kScratchReg0, ".bss." + method_slot, 0);
+  buf.adrp_add(kScratchReg0, kJniCacheSection, static_cast<int64_t>(jni_cache_method_offset(site.id)));
   buf.str_imm(0, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
   // D-INT-49: GetStaticMethodID / GetMethodID returns NULL when the
   // method is not found (NoSuchMethodError pending). The old code
@@ -300,12 +300,12 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
   if (method.is_static || method.is_constructor) {
     // x1 = cached global class ref.
-    buf.adrp_add(kScratchReg0, ".bss." + class_slot, 0);
+    buf.adrp_add(kScratchReg0, kJniCacheSection, static_cast<int64_t>(jni_cache_class_offset(site.id)));
     buf.ldr_imm(1, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));
   } else {
     buf.ldr_imm(1, kStackPointerReg, 8, ir_type(IrTypeKind::Ptr));  // obj
   }
-  buf.adrp_add(kScratchReg0, ".bss." + method_slot, 0);
+  buf.adrp_add(kScratchReg0, kJniCacheSection, static_cast<int64_t>(jni_cache_method_offset(site.id)));
   buf.ldr_imm(2, kScratchReg0, 0, ir_type(IrTypeKind::Ptr));  // methodID
   buf.add_imm(3, kStackPointerReg, 16, true);                // jvalue*
   const uint32_t call_offset =

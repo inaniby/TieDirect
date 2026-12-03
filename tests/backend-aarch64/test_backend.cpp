@@ -1492,9 +1492,39 @@ void test_jni_null_mid(const std::string& out_dir) {
     CHECK(test_fn->bind == 1);  // STB_GLOBAL
     CHECK(test_fn->type == 2);  // STT_FUNC
   }
-  // JNI cache slots for the $code site (10000 + 0).
-  CHECK(elf.find(".bss.__td_jni_class_10000") != nullptr);
-  CHECK(elf.find(".bss.__td_jni_method_10000") != nullptr);
+  // JNI cache slots for the $code site (10000 + 0): D-INT-60, all
+  // slots share one .bss section (.bss.__td_jni_cache), addressed by
+  // id (class id*16, method id*16+8; see jni_calls.h). Site 10000
+  // -> class 160000, method 160008; section size 16*(10000+1).
+  const ElfSectionInfo* cache = elf.find(".bss.__td_jni_cache");
+  CHECK(cache != nullptr);
+  if (cache != nullptr) {
+    CHECK(cache->type == 8);  // SHT_NOBITS
+    CHECK(cache->size == 16 * (10000 + 1));
+    CHECK((cache->flags & 0x1) != 0);  // SHF_WRITE
+    CHECK((cache->flags & 0x2) != 0);  // SHF_ALLOC
+    CHECK(cache->align == 8);
+  }
+  const ElfSymbolInfo* class_slot = nullptr;
+  const ElfSymbolInfo* method_slot = nullptr;
+  for (const ElfSymbolInfo& s : syms) {
+    if (s.name == "__td_jni_class_10000") class_slot = &s;
+    if (s.name == "__td_jni_method_10000") method_slot = &s;
+  }
+  CHECK(class_slot != nullptr);
+  CHECK(method_slot != nullptr);
+  if (class_slot != nullptr && method_slot != nullptr) {
+    CHECK(class_slot->bind == 1);  // STB_GLOBAL
+    CHECK(class_slot->type == 1);  // STT_OBJECT
+    CHECK(class_slot->size == 8);
+    CHECK(method_slot->bind == 1);
+    CHECK(method_slot->type == 1);
+    CHECK(method_slot->size == 8);
+    CHECK(class_slot->shndx == method_slot->shndx);
+    CHECK(class_slot->shndx != 0);
+    CHECK(class_slot->value == 16 * 10000);
+    CHECK(method_slot->value == 16 * 10000 + 8);
+  }
   // The test function calls the three runtime JNI helpers.
   std::vector<ElfReloc> relocs =
       read_relocs(elf, ".rela.text." + kTestSym);
@@ -1511,6 +1541,110 @@ void test_jni_null_mid(const std::string& out_dir) {
   CHECK(saw_err);
   if (!out_dir.empty()) {
     write_file(out_dir + "/jni_null_mid.o", obj.bytes);
+  }
+}
+
+void test_dint60_jni_cache_single_bss() {
+  // D-INT-60 regression: 1000 distinct $code call sites must NOT
+  // explode the section count. The old layout emitted one .bss
+  // section per slot (2 per site), so 1000 sites meant 2000+ .bss
+  // sections; V12's 70,000 sites meant > 140,000 sections and the
+  // ELF writer's 16-bit e_shnum/e_shstrndx truncated (corrupt .o,
+  // lld "invalid sh_type for string table section"). The merged
+  // layout keeps exactly one .bss section regardless of site count.
+  const int kSites = 1000;
+  IrModule mod;
+  mod.module_name = "TestDint60";
+  mod.files = {"test.t"};
+  mod.string_table = {
+      "Test.Holder$Code",
+      "$code$0",
+      "(LTest/Holder;)V",
+  };
+  const SourceRange loc = range(0, 12);
+  const IrType holder_ty = class_ty("Test/Holder");
+  IrClass holder;
+  holder.qualified_name = "Test/Holder";
+  holder.base_name = kActivityBase;
+  IrMethodInfo created;
+  created.name = "创建完毕";
+  created.signature = sig(ty(IrTypeKind::Void), {}, true, holder_ty);
+  created.signature.name = "创建完毕";
+  created.signature.qualified_name = "Test/Holder.创建完毕";
+  created.vtable_slot = 0;
+  holder.methods = {created};
+  holder.events = {IrEventInfo{"创建完毕", 1, "Test/Holder.创建完毕"}};
+  mod.classes = {holder};
+  {
+    IrFunction fn;
+    fn.qualified_name = "Test/Holder.创建完毕";
+    fn.class_name = "Test/Holder";
+    fn.signature = sig(ty(IrTypeKind::Void), {}, true, holder_ty);
+    fn.params = {IrParam{"本对象", holder_ty, 0}};
+    fn.range = loc;
+    fn.is_event_handler = true;
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    insts.push_back(instr(IrOp::Return, loc));
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+  {
+    IrFunction fn;
+    fn.qualified_name = "TestDint60";
+    fn.class_name = "Test/Holder";
+    fn.signature = sig(ty(IrTypeKind::Void), {});
+    fn.range = loc;
+    std::vector<IrInstruction> insts;
+    for (int i = 0; i < kSites; ++i) {
+      IrInstruction call = instr(IrOp::CallCode, loc);
+      call.symbol = "code<" + std::to_string(i) + ">:$code$0";
+      call.class_name = "Test/Holder$Code";
+      call.signature = sig(ty(IrTypeKind::Void), {holder_ty});
+      call.has_signature = true;
+      call.operands = {const_int(0, ty(IrTypeKind::Ptr))};
+      insts.push_back(call);
+    }
+    insts.push_back(instr(IrOp::Return, loc));
+    fn.blocks = {block(0, insts)};
+    mod.functions.push_back(fn);
+  }
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  // One merged .bss section, addressed by id (class id*16, method
+  // id*16+8); size 16 * (max_id + 1) = 16 * 11000 for sites
+  // 10000..10999. Total section count stays small (old layout: 2000+).
+  const ElfSectionInfo* cache = elf.find(".bss.__td_jni_cache");
+  CHECK(cache != nullptr);
+  if (cache != nullptr) {
+    CHECK(cache->type == 8);  // SHT_NOBITS
+    CHECK(cache->size == 16 * (10000 + kSites));
+  }
+  CHECK(elf.sections.size() < 500);
+  // No per-slot .bss section remains.
+  for (const ElfSectionInfo& s : elf.sections) {
+    CHECK(s.name.find(".bss.__td_jni_class_") != 0);
+    CHECK(s.name.find(".bss.__td_jni_method_") != 0);
+  }
+  // First and last site slots land at the expected offsets.
+  std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+  const ElfSymbolInfo* first = nullptr;
+  const ElfSymbolInfo* last = nullptr;
+  for (const ElfSymbolInfo& s : syms) {
+    if (s.name == "__td_jni_class_10000") first = &s;
+    if (s.name == "__td_jni_method_10999") last = &s;
+  }
+  CHECK(first != nullptr);
+  CHECK(last != nullptr);
+  if (first != nullptr) {
+    CHECK(first->value == 16 * 10000);
+  }
+  if (last != nullptr) {
+    CHECK(last->value == 16 * (10000 + kSites - 1) + 8);
   }
 }
 
@@ -1549,23 +1683,24 @@ void test_stage2_native_wiring() {
   ElfFile elf;
   CHECK(elf.parse(obj.bytes));
   std::vector<ElfSymbolInfo> syms = read_symbols(elf);
-  // One .bss pair per fixed framework slot: NOBITS, 8 bytes, global
-  // OBJECT symbols.
+  // D-INT-60: one merged .bss section for all JNI cache slots
+  // (fixed framework slots + collected call sites), 16 bytes per
+  // slot id (class +0, method +8). No per-slot sections.
+  const ElfSectionInfo* cache = elf.find(".bss.__td_jni_cache");
+  CHECK(cache != nullptr);
+  if (cache != nullptr) {
+    CHECK(cache->type == 8);  // SHT_NOBITS
+    CHECK((cache->flags & 0x1) != 0);  // SHF_WRITE
+    CHECK((cache->flags & 0x2) != 0);  // SHF_ALLOC
+    CHECK(cache->align == 8);
+  }
   for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
     const std::string pair[2] = {jni_class_slot_symbol(
                                      static_cast<uint32_t>(n)),
                                  jni_method_slot_symbol(
                                      static_cast<uint32_t>(n))};
-    for (const std::string& slot : pair) {
-      const ElfSectionInfo* sec = elf.find(".bss." + slot);
-      CHECK(sec != nullptr);
-      if (sec != nullptr) {
-        CHECK(sec->type == 8);  // SHT_NOBITS
-        CHECK(sec->size == 8);
-        CHECK((sec->flags & 0x1) != 0);  // SHF_WRITE
-        CHECK((sec->flags & 0x2) != 0);  // SHF_ALLOC
-        CHECK(sec->align == 8);
-      }
+    for (int k = 0; k < 2; ++k) {
+      const std::string& slot = pair[k];
       bool found = false;
       for (const ElfSymbolInfo& s : syms) {
         if (s.name == slot) {
@@ -1574,6 +1709,11 @@ void test_stage2_native_wiring() {
           CHECK(s.type == 1);  // STT_OBJECT
           CHECK(s.size == 8);
           CHECK(s.shndx != 0);
+          if (cache != nullptr) {
+            CHECK(s.shndx ==
+                  static_cast<uint16_t>(cache - elf.sections.data()));
+          }
+          CHECK(s.value == static_cast<uint64_t>(16 * n + 8 * k));
         }
       }
       CHECK(found);
@@ -2156,6 +2296,7 @@ int main(int argc, char** argv) {
   test_dex_backend();
   test_jni();
   test_jni_null_mid(out_dir);
+  test_dint60_jni_cache_single_bss();  // D-INT-60
   test_stage2_native_wiring();
   test_permission_builtin_emit();
   test_js_trampoline_emit();

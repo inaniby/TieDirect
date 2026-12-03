@@ -786,6 +786,15 @@ ObjectFile AArch64Backend::emit_object() {
   // td_jni_init_cache at JNI_OnLoad) plus one pair per IR CallBinding
   // site id (filled lazily by the JNI call sequence when CallBinding
   // lowering lands). The runtime references these symbols extern.
+  // D-INT-60: all slots share ONE .bss section (.bss.__td_jni_cache),
+  // addressed by id (class slot id*16, method slot id*16+8; see
+  // jni_calls.h). The old layout emitted one .bss section per slot
+  // (2 per call site), so a module with > 32k call sites (V12
+  // multidex: 70,000 $code call sites) produced > 64k sections and
+  // the ELF writer's 16-bit e_shnum/e_shstrndx truncated, yielding a
+  // corrupt .o (lld: "invalid sh_type for string table section").
+  // The section is sized 16 * (max_id + 1); the id space is sparse,
+  // but .bss is NOBITS so the unused range costs no file bytes.
   {
     std::vector<uint32_t> cache_slot_ids;
     for (int32_t n = 0; n < TD_JNI_CACHE_COUNT; ++n) {
@@ -794,22 +803,25 @@ ObjectFile AArch64Backend::emit_object() {
     for (uint32_t id : collect_jni_cache_site_ids(ir_)) {
       cache_slot_ids.push_back(id);
     }
+    uint32_t max_id = 0;
+    for (uint32_t id : cache_slot_ids) max_id = std::max(max_id, id);
+    ElfSection bss;
+    bss.name = kJniCacheSection;
+    bss.type = kShtNobits;
+    bss.flags = kShfAlloc | kShfWrite;
+    bss.align = 8;
+    bss.is_nobits = true;
+    bss.nobits_size = 16 * (static_cast<uint64_t>(max_id) + 1);
+    sections.push_back(std::move(bss));
     for (uint32_t id : cache_slot_ids) {
-      const std::string pair[2] = {jni_class_slot_symbol(id),
-                                   jni_method_slot_symbol(id)};
-      for (const std::string& slot : pair) {
-        ElfSection bss;
-        bss.name = ".bss." + slot;
-        bss.type = kShtNobits;
-        bss.flags = kShfAlloc | kShfWrite;
-        bss.align = 8;
-        bss.is_nobits = true;
-        bss.nobits_size = 8;
-        sections.push_back(std::move(bss));
-        symbols.push_back(ElfSymbol{slot, kStbGlobal, kSttObject,
-                                    ".bss." + slot, 0, 8});
-        defined_symbols.insert(slot);
-      }
+      symbols.push_back(ElfSymbol{jni_class_slot_symbol(id), kStbGlobal,
+                                  kSttObject, kJniCacheSection,
+                                  jni_cache_class_offset(id), 8});
+      symbols.push_back(ElfSymbol{jni_method_slot_symbol(id), kStbGlobal,
+                                  kSttObject, kJniCacheSection,
+                                  jni_cache_method_offset(id), 8});
+      defined_symbols.insert(jni_class_slot_symbol(id));
+      defined_symbols.insert(jni_method_slot_symbol(id));
     }
   }
 

@@ -191,10 +191,10 @@ def main():
     check(".data.rel.ro.tdstrtab" in sections, "section .data.rel.ro.tdstrtab present")
     check(".data.rel.ro.tdinputcbs" in sections,
           "section .data.rel.ro.tdinputcbs present (stage-2 input pump)")
-    check(".bss.__td_jni_class_0" in sections,
-          "section .bss.__td_jni_class_0 present (D-BE-12)")
-    check(".bss.__td_jni_method_7" in sections,
-          "section .bss.__td_jni_method_7 present (D-BE-12)")
+    check(".bss.__td_jni_cache" in sections,
+          "section .bss.__td_jni_cache present (D-INT-60: merged slots)")
+    check(".bss.__td_jni_class_0" not in sections,
+          "no per-slot .bss section remains (D-INT-60)")
     check(".debug_line" in sections, "section .debug_line present")
     check(".debug_info" in sections, "section .debug_info present")
     check(".eh_frame" in sections, "section .eh_frame present")
