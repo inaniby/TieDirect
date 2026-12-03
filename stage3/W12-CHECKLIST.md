@@ -139,6 +139,8 @@ NX789J 即此情形，设置语言页无“文字转语音输出”入口）；(
 通过：浮层可见 + 至少一次 `悬浮窗触摸` + 无崩溃。
 **未授权时浮层不显示不算失败**——先按步骤 1 授权再判。
 
+**已过**（2026-12-04 00:53 真机 log `04_12-00-53-12_987_24_oaed.log`：数十行 `悬浮窗触摸`，event 18 分发，ACTION_DOWN/MOVE/UP 全有、无崩溃；浮层显示已于 00:56 截图确认）。
+
 ## V12 — multidex（构造工程，真机门禁）
 
 判定：方法引用数超 65,536 的构造工程分包后安装运行（`adb install`
@@ -159,6 +161,13 @@ NX789J 即此情形，设置语言页无“文字转语音输出”入口）；(
 
 通过：三项全有。**本项无预制工程**，构造脚本在 W12 现场写；若构造
 本身有问题（引用数未超限），先调构造，不记编译器失败。
+
+已构造（2026-12-04，D-INT-63 修完后重建通过，待真机验证）：
+
+- 工程 `stage3/multidex-demo/`（生成器 `stage3/v12-gen-multidex.py`）：200 类 × 350 @code 块 = 70,000 块；每块 `android.graphics.Rect rN = new android.graphics.Rect(a, b, c, d); rN.width();`，常量全局唯一（避开同类内相同 @code 块去重）。包名 `com.example.multidexapp`。
+- 构建输出：`dex[1]: methods=65460/65536 fields=2/65536 classes=188`、`dex[2]: methods=4552/65536 fields=0/65536 classes=13`、`multidex: 2 dex files`；主机 `tiecc verify-apk` PASS、apksigner 验过、aapt2 包名 `com.example.multidexapp`。
+- 包 `stage3/multidex-demo.apk`：34,581,058 字节，SHA-256 `1fd5b24e680bbde3e689f7ec7001e6e26514b6fda3596a2c82b9cf257adf3481`（内含 `classes.dex` 7,011,768 字节 + `classes2.dex` 490,632 字节）。
+- 口径说明：普通结绳方法不进 DEX method_ids，只有 @code 相关物才进（@code 调用的框架方法、$code 合成方法定义、载体类方法、匿名类/桥接方法）；70,000 块对应的 DEX 方法引用总数 70,012。判定不变。
 
 ## V13 — 资源（`webview-demo.apk`，与 V8 同一次启动；另有 `res-e2e.apk`）
 
