@@ -48,9 +48,11 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
 
 // Fill the synthetic <init> bodies with real indices (invoke-direct
 // super <init> + iput* per captured field). Call after
-// build_ref_tables, before/after the carrier fill loop (the loop skips
-// synthetic classes). Returns false when diags has errors.
+// build_ref_tables, before the carrier fill loop (the loop skips
+// synthetic classes). D-INT-63: refs are written as fixups (placeholder
+// 0) and resolved by patch_carrier_refs, not by direct table indices.
+// Returns false when diags has errors.
 bool fill_synthetic_methods(CarrierSet& skeleton, const IrModule& ir,
-                            const DexRefTables& tables, Diagnostics& diags);
+                            Diagnostics& diags);
 
 }  // namespace tiedirect

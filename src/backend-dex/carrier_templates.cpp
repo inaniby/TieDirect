@@ -207,7 +207,10 @@ CarrierMethod make_native(const std::string& name, const std::string& desc) {
   return m;
 }
 
-CarrierMethod make_init(int super_init_idx) {
+// D-INT-63：super.<init> 引用走 fixup（分包后按子表重回填）。
+// 此处只写占位 0，索引由 patch_carrier_refs 按给定表解析；
+// 直接写全表索引会在 multidex 子 dex 里指错方法（V12 自验项 49）。
+CarrierMethod make_init(const std::string& super_desc) {
   CarrierMethod m;
   m.name = "<init>";
   m.descriptor = "()V";
@@ -217,8 +220,10 @@ CarrierMethod make_init(int super_init_idx) {
   m.outs_size = 1;
   m.debug_line = 1;  // 模板自带行（设计 §2.7）
   // invoke-direct {v0}, super.<init>()V；return-void。
-  m.code = {invoke_unit0(kOpInvokeDirect, 1, 0),
-            static_cast<uint16_t>(super_init_idx), 0x0000, kOpReturnVoid};
+  m.code = {invoke_unit0(kOpInvokeDirect, 1, 0), 0x0000, 0x0000,
+            kOpReturnVoid};
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
+                                     super_desc, "<init>", "()V", ""});
   return m;
 }
 
@@ -233,8 +238,11 @@ CarrierMethod make_init(int super_init_idx) {
 // move-result-wide + return-wide；L/[→move-result-object +
 // return-object；其余→move-result + return）。move-result 复用 v2
 // （this 已死；宽返回占 v2-v3，v3 同样已死）。
-CarrierMethod build_forward_method(const DexRefTables& t,
-                                   const std::string& carrier_desc,
+// D-INT-63：三个引用（super 方法、mNativeHandle 字段、native 方法）
+// 全走 fixup（分包后按子表重回填），此处只写占位 0。直接写全表索引
+// 会在 multidex 子 dex 里指错方法/字段（V12 自验项 49 的同类问题）。
+// fixup 的 code_offset 在 push 占位前按 code.size() 取。
+CarrierMethod build_forward_method(const std::string& carrier_desc,
                                    const std::string& super_desc,
                                    const CarrierMethod& spec) {
   CarrierMethod m = spec;
@@ -255,20 +263,20 @@ CarrierMethod build_forward_method(const DexRefTables& t,
   m.ins_size = static_cast<uint16_t>(ins);
   m.outs_size = static_cast<uint16_t>(
       std::max(m.calls_super ? ins : 0, native_regs));
-  int field_idx = t.field_index(carrier_desc, "mNativeHandle", "J");
-  int native_idx = t.method_index(carrier_desc, m.forward_native_name,
-                                  m.forward_native_descriptor);
   std::vector<uint16_t> code;
   // [invoke-super {v2, v3, ...}]：只限 void 回调（boolean 回调的
   // super 返回 false 即默认行为，由 native 的返回值决定，不调 super）。
   if (m.calls_super) {
-    int super_idx = t.method_index(super_desc, m.name, m.descriptor);
     std::vector<int> regs;
     for (int i = 0; i < ins; ++i) regs.push_back(2 + i);
     code.push_back(invoke_unit0(kOpInvokeSuper, ins, regs.size() > 4
                                                        ? regs[4]
                                                        : 0));
-    code.push_back(static_cast<uint16_t>(super_idx));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                       static_cast<uint32_t>(code.size()),
+                                       super_desc, m.name, m.descriptor,
+                                       ""});
+    code.push_back(0);
     code.push_back(invoke_unit2(regs.size() > 0 ? regs[0] : 0,
                                 regs.size() > 1 ? regs[1] : 0,
                                 regs.size() > 2 ? regs[2] : 0,
@@ -276,7 +284,11 @@ CarrierMethod build_forward_method(const DexRefTables& t,
   }
   // iget-wide v0, v2 (mNativeHandle)。
   code.push_back(field22c_unit0(kOpIgetWide, 0, 2));
-  code.push_back(static_cast<uint16_t>(field_idx));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field,
+                                     static_cast<uint32_t>(code.size()),
+                                     carrier_desc, "mNativeHandle", "J",
+                                     ""});
+  code.push_back(0);
   // native 入参寄存器表：v0,v1（handle）+ 入参（原位）。
   std::vector<int> arg_regs;
   arg_regs.push_back(0);
@@ -293,7 +305,12 @@ CarrierMethod build_forward_method(const DexRefTables& t,
     // 35c：A = 参数寄存器数，G = 第 5 个寄存器。
     int g = arg_regs.size() > 4 ? arg_regs[4] : 0;
     code.push_back(invoke_unit0(kOpInvokeStatic, native_regs, g));
-    code.push_back(static_cast<uint16_t>(native_idx));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                       static_cast<uint32_t>(code.size()),
+                                       carrier_desc,
+                                       m.forward_native_name,
+                                       m.forward_native_descriptor, ""});
+    code.push_back(0);
     code.push_back(invoke_unit2(arg_regs.size() > 0 ? arg_regs[0] : 0,
                                 arg_regs.size() > 1 ? arg_regs[1] : 0,
                                 arg_regs.size() > 2 ? arg_regs[2] : 0,
@@ -310,7 +327,12 @@ CarrierMethod build_forward_method(const DexRefTables& t,
       r += w;
     }
     code.push_back(invoke_range_unit0(kOpInvokeStaticRange, native_regs));
-    code.push_back(static_cast<uint16_t>(native_idx));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                       static_cast<uint32_t>(code.size()),
+                                       carrier_desc,
+                                       m.forward_native_name,
+                                       m.forward_native_descriptor, ""});
+    code.push_back(0);
     code.push_back(0);  // 首寄存器 v0
   }
   // [move-result] + return（void 除外）。
@@ -334,7 +356,11 @@ CarrierMethod build_forward_method(const DexRefTables& t,
 // JS 接口类的 <init>(J)V（第 3 段 W5，设计 §4.3）：invoke-direct
 // super.<init>()V 后把 handle 存进 mNativeHandle；实例由运行时持
 // 全局引用（见 td_runtime.c 的 td_js_interface_hold）。
-CarrierMethod make_js_init(int super_init_idx, int field_idx) {
+// D-INT-63：super.<init> 与 mNativeHandle 引用走 fixup（分包后按
+// 子表重回填），此处只写占位 0。直接写全表索引会在 multidex 子 dex
+// 里指错方法/字段（V12 自验项 49 的同类问题）。
+CarrierMethod make_js_init(const std::string& super_desc,
+                           const std::string& carrier_desc) {
   CarrierMethod m;
   m.name = "<init>";
   m.descriptor = "(J)V";
@@ -345,10 +371,13 @@ CarrierMethod make_js_init(int super_init_idx, int field_idx) {
   m.debug_line = 1;  // 模板自带行（设计 §2.7）
   // invoke-direct {v0}, super.<init>()V；iput-wide v1, v0,
   // mNativeHandle；return-void。
-  m.code = {invoke_unit0(kOpInvokeDirect, 1, 0),
-            static_cast<uint16_t>(super_init_idx), 0x0000,
-            field22c_unit0(kOpIputWide, 1, 0),
-            static_cast<uint16_t>(field_idx), kOpReturnVoid};
+  m.code = {invoke_unit0(kOpInvokeDirect, 1, 0), 0x0000, 0x0000,
+            field22c_unit0(kOpIputWide, 1, 0), 0x0000, kOpReturnVoid};
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
+                                     super_desc, "<init>", "()V", ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field, 4,
+                                     carrier_desc, "mNativeHandle", "J",
+                                     ""});
   return m;
 }
 
@@ -565,15 +594,16 @@ int DexRefTables::field_index(const std::string& class_desc,
   return it == field_index_.end() ? -1 : it->second;
 }
 
-// 回填编译器产物（功能方法、生命周期覆写、$code 方法）的引用索
-// 引（第 3 段 W4）。<init> 方法跳过：其 ref_fixups 里的父类 <init>
-// 引用仅供 build_ref_tables 收集（体由 fill_synthetic_methods 手
-// 写，不经 patch_compiled_refs；code_offset 无用）。
+// 回填编译器产物（功能方法、生命周期覆写、$code 方法、<init>、模板
+// 方法）的引用索引（第 3 段 W4；D-INT-63：<init> 与模板方法亦走
+// fixup，不再跳过——直接写全表索引会在 multidex 子 dex 里指错）。
+// <init> 体由 fill_synthetic_methods / make_init / make_js_init 手写，
+// 其 fixup 的 code_offset 须指向引用所在的码元（见各 fill 处）。
 bool patch_carrier_refs(CarrierSet& skeleton, const DexRefTables& tables,
                         Diagnostics& diags) {
   for (CarrierClass& cls : skeleton.classes) {
     for (CarrierMethod& m : cls.methods) {
-      if (m.name == "<init>" || m.ref_fixups.empty()) continue;
+      if (m.ref_fixups.empty()) continue;
       CompiledMethod compiled;
       compiled.code = m.code;
       compiled.ref_fixups = m.ref_fixups;
@@ -809,8 +839,12 @@ namespace {
 //   onReceive：
 //     v0-v1 = handle (J)，v2 = action，p0=this=v3，p1=v4，p2=v5；
 //     registers=6，ins=3，outs=3。
-CarrierMethod build_perm_method(const DexRefTables& t,
-                                const std::string& activity_desc,
+// D-INT-63：三个引用（super 方法、mNativeHandle 字段、native 方法）
+// 全走 fixup（分包后按子表重回填），此处只写占位 0。码元布局固定：
+// super 引用在 code[1]、字段引用在 code[4]、native 引用在 code[6]
+// （code[7] 是 invoke-static 的 unit2，不是引用——数错一位会把
+// unit2 覆写掉，D-INT-63 回归时即因此错）。
+CarrierMethod build_perm_method(const std::string& activity_desc,
                                 const std::string& super_desc,
                                 const std::string& native_desc,
                                 uint32_t debug_line) {
@@ -822,27 +856,30 @@ CarrierMethod build_perm_method(const DexRefTables& t,
   m.ins_size = 4;
   m.outs_size = 5;
   m.debug_line = debug_line;
-  int super_idx = t.method_index(super_desc, m.name, m.descriptor);
-  int field_idx = t.field_index(activity_desc, "mNativeHandle", "J");
-  int native_idx = t.method_index(native_desc, "nativeOnPermissionResult",
-                                  "(JI[Ljava/lang/String;[I)V");
   // invoke-super {v2,v3,v4,v5}；iget-wide v0, v2；invoke-static
   // {v0,v1,v3,v4,v5}；return-void。
-  m.code = {invoke_unit0(kOpInvokeSuper, 4, 0),
-            static_cast<uint16_t>(super_idx), invoke_unit2(2, 3, 4, 5),
-            field22c_unit0(kOpIgetWide, 0, 2),
-            static_cast<uint16_t>(field_idx),
+  m.code = {invoke_unit0(kOpInvokeSuper, 4, 0), 0x0000,
+            invoke_unit2(2, 3, 4, 5),
+            field22c_unit0(kOpIgetWide, 0, 2), 0x0000,
             // D-INT-38：F=v4（String[]）、G=v5（int[]），须与描述符
             // "(JI[Ljava/lang/String;[I)V" 的顺序一致；此处曾写反。
-            invoke_unit0(kOpInvokeStatic, 5, 5),
-            static_cast<uint16_t>(native_idx), invoke_unit2(0, 1, 3, 4),
-            kOpReturnVoid};
+            invoke_unit0(kOpInvokeStatic, 5, 5), 0x0000,
+            invoke_unit2(0, 1, 3, 4), kOpReturnVoid};
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
+                                     super_desc, m.name, m.descriptor,
+                                     ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field, 4,
+                                     activity_desc, "mNativeHandle", "J",
+                                     ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 6,
+                                     native_desc, "nativeOnPermissionResult",
+                                     "(JI[Ljava/lang/String;[I)V", ""});
   return m;
 }
 
-CarrierMethod build_activity_result_method(const DexRefTables& t,
-                                           const std::string& activity_desc,
-                                           uint32_t debug_line) {
+// D-INT-63：三个引用全走 fixup（布局同 build_perm_method）。
+CarrierMethod build_activity_result_method(
+    const std::string& activity_desc, uint32_t debug_line) {
   CarrierMethod m;
   m.name = "onActivityResult";
   m.descriptor = "(IILandroid/content/Intent;)V";
@@ -852,24 +889,30 @@ CarrierMethod build_activity_result_method(const DexRefTables& t,
   m.outs_size = 5;
   m.debug_line = debug_line;
   std::string super_desc = class_descriptor(kActivityResultSuper);
-  int super_idx = t.method_index(super_desc, m.name, m.descriptor);
-  int field_idx = t.field_index(activity_desc, "mNativeHandle", "J");
-  int native_idx = t.method_index(activity_desc, "nativeOnActivityResult",
-                                  "(JIILandroid/content/Intent;)V");
-  m.code = {invoke_unit0(kOpInvokeSuper, 4, 0),
-            static_cast<uint16_t>(super_idx), invoke_unit2(2, 3, 4, 5),
-            field22c_unit0(kOpIgetWide, 0, 2),
-            static_cast<uint16_t>(field_idx),
+  m.code = {invoke_unit0(kOpInvokeSuper, 4, 0), 0x0000,
+            invoke_unit2(2, 3, 4, 5),
+            field22c_unit0(kOpIgetWide, 0, 2), 0x0000,
             // D-INT-38：F=v4（int）、G=v5（Intent），须与描述符
             // "(JIILandroid/content/Intent;)V" 的顺序一致；此处曾写反。
-            invoke_unit0(kOpInvokeStatic, 5, 5),
-            static_cast<uint16_t>(native_idx), invoke_unit2(0, 1, 3, 4),
-            kOpReturnVoid};
+            invoke_unit0(kOpInvokeStatic, 5, 5), 0x0000,
+            invoke_unit2(0, 1, 3, 4), kOpReturnVoid};
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
+                                     super_desc, m.name, m.descriptor,
+                                     ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field, 4,
+                                     activity_desc, "mNativeHandle", "J",
+                                     ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 6,
+                                     activity_desc, "nativeOnActivityResult",
+                                     "(JIILandroid/content/Intent;)V", ""});
   return m;
 }
 
-CarrierMethod build_on_receive_method(const DexRefTables& t,
-                                      const std::string& receiver_desc,
+// D-INT-63：三个引用全走 fixup。布局固定：字段引用在 code[1]、
+// getAction 引用在 code[3]、native 引用在 code[7]（code[4] 是
+// invoke-virtual 的 unit2、code[8] 是 invoke-static 的 unit2，
+// 不是引用——数错一位会把 unit2 覆写掉）。
+CarrierMethod build_on_receive_method(const std::string& receiver_desc,
                                       uint32_t debug_line) {
   CarrierMethod m;
   m.name = "onReceive";
@@ -879,24 +922,27 @@ CarrierMethod build_on_receive_method(const DexRefTables& t,
   m.ins_size = 3;
   m.outs_size = 4;  // 第 3 段 W6：invoke-static 4 参（+ Intent）
   m.debug_line = debug_line;
-  int field_idx = t.field_index(receiver_desc, "mNativeHandle", "J");
-  int get_action_idx = t.method_index(class_descriptor(kIntentClass), "getAction",
-                                      "()Ljava/lang/String;");
-  int native_idx = t.method_index(receiver_desc, "nativeOnBroadcast",
-                                  "(JLjava/lang/String;Landroid/content/Intent;)V");
   // iget-wide v0, v3；invoke-virtual {v5} getAction；
   // move-result-object v2；invoke-static {v0,v1,v2,v5}；return-void。
   // 第 3 段 W6：nativeOnBroadcast 加第 4 参 Intent（Extras 入事件
   // 包末槽），v5 即 onReceive 的 Intent 入参；outs_size 3→4。
   // 注意：不调 super（BroadcastReceiver.onReceive 是抽象方法，设计 §2.2.3）。
-  m.code = {field22c_unit0(kOpIgetWide, 0, 3),
-            static_cast<uint16_t>(field_idx),
-            invoke_unit0(kOpInvokeVirtual, 1, 0),
-            static_cast<uint16_t>(get_action_idx), 0x0005,
+  m.code = {field22c_unit0(kOpIgetWide, 0, 3), 0x0000,
+            invoke_unit0(kOpInvokeVirtual, 1, 0), 0x0000, 0x0005,
             reg11x(kOpMoveResultObject, 2),
-            invoke_unit0(kOpInvokeStatic, 4, 0),
-            static_cast<uint16_t>(native_idx), invoke_unit2(0, 1, 2, 5),
-            kOpReturnVoid};
+            invoke_unit0(kOpInvokeStatic, 4, 0), 0x0000,
+            invoke_unit2(0, 1, 2, 5), kOpReturnVoid};
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field, 1,
+                                     receiver_desc, "mNativeHandle", "J",
+                                     ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 3,
+                                     class_descriptor(kIntentClass),
+                                     "getAction", "()Ljava/lang/String;",
+                                     ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 7,
+                                     receiver_desc, "nativeOnBroadcast",
+                                     "(JLjava/lang/String;Landroid/content/Intent;)V",
+                                     ""});
   return m;
 }
 
@@ -1023,7 +1069,7 @@ void append_template_class(CarrierSet& skeleton, const std::string& prefix,
   cls.super_name = def.super_name;
   if (def.interface_name[0] != '\0') cls.interfaces = {def.interface_name};
   cls.fields = {{"mNativeHandle", "J", kAccPrivate, false, 0, {}}};
-  cls.methods.push_back(make_init(0));
+  cls.methods.push_back(make_init(class_descriptor(def.super_name)));
   for (size_t i = 0; i < def.method_count; ++i) {
     const TemplateMethodDef& d = def.methods[i];
     CarrierMethod m;
@@ -1504,7 +1550,7 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
         }
       }
     }
-    cls.methods = {make_init(0),
+    cls.methods = {make_init(class_descriptor(kActivitySuper)),
                    CarrierMethod{}, CarrierMethod{},
                    make_native("nativeOnPermissionResult",
                                "(JI[Ljava/lang/String;[I)V"),
@@ -1533,7 +1579,8 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     cls.binary_name = prefix + "/TieDirectReceiver";
     cls.super_name = kReceiverSuper;
     cls.fields = {{"mNativeHandle", "J", kAccPrivate, false, 0, {}}};
-    cls.methods = {make_init(0), CarrierMethod{},
+    cls.methods = {make_init(class_descriptor(kReceiverSuper)),
+                   CarrierMethod{},
                    make_native("nativeOnBroadcast",
                                "(JLjava/lang/String;Landroid/content/Intent;)V")};
     cls.methods[1].name = "onReceive";
@@ -1564,7 +1611,8 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     return CarrierSet{};
 
   // 第 3 段 W3：合成内部类与生命周期覆写进骨架（<init> 体留空，待排
-  // 表后由 fill_synthetic_methods 填索引；其余方法在 attach 时已完整）。
+  // 表后由 fill_synthetic_methods 填码元并挂 fixup；其余方法在 attach
+  // 时已完整；D-INT-63：全部引用由 patch_carrier_refs 按表回填）。
   if (!attach_synthetic_classes(ir, skeleton, bindings, diags))
     return CarrierSet{};
 
@@ -1584,25 +1632,18 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
 
   DexRefTables tables = build_ref_tables(skeleton, diags);
   if (diags.has_errors()) return CarrierSet{};
-  // 第 3 段 W4：回填编译器产物（功能方法、生命周期覆写、$code 方法）
-  // 的引用索引（<init> 体由 fill_synthetic_methods 手写，跳过）。
-  if (!patch_carrier_refs(skeleton, tables, diags)) return CarrierSet{};
-  auto check_idx = [&diags](int idx, const std::string& what) {
-    if (idx < 0) {
-      diags.error("TD-D-109", "载体类模板生成失败：找不到引用 " + what,
-                  SourceRange{});
-    }
-  };
 
-  // 填方法体（索引此时已确定）。合成类由 fill_synthetic_methods 填
-  // <init>（其余方法在 attach 时已完整），现有循环跳过合成类。
+  // 填方法体：<init> 与模板方法（forward/perm/activity/onReceive）的
+  // 引用全走 fixup（只写占位 0），由下面的 patch_carrier_refs 按表
+  // 解析。D-INT-63：回填须在填体之后（填体产生 fixup），且 <init>
+  // 不再跳过——直接写全表索引会在 multidex 子 dex 里指错方法/字段。
   auto is_synthetic_class = [&ir](const std::string& binary_name) {
     for (const IrSyntheticClass& sc : ir.synthetic_classes)
       if (synthetic_binary_name(sc.qualified_name) == binary_name)
         return true;
     return false;
   };
-  if (!fill_synthetic_methods(skeleton, ir, tables, diags))
+  if (!fill_synthetic_methods(skeleton, ir, diags))
     return CarrierSet{};
   for (CarrierClass& cls : skeleton.classes) {
     if (is_synthetic_class(cls.binary_name)) continue;
@@ -1610,29 +1651,29 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     std::string super_desc = class_descriptor(cls.super_name);
     for (CarrierMethod& m : cls.methods) {
       if (m.name == "<init>") {
-        int idx = tables.method_index(super_desc, "<init>", "()V");
-        check_idx(idx, super_desc + ".<init>()V");
         if (m.descriptor == "(J)V" && cls.is_js_interface_class) {
           // 第 3 段 W5：JS 接口类的 <init>(J)V（存 handle 进 mNativeHandle）。
-          int fidx = tables.field_index(desc, "mNativeHandle", "J");
-          check_idx(fidx, desc + ".mNativeHandle:J");
-          m = make_js_init(idx, fidx);
+          m = make_js_init(super_desc, desc);
         } else {
-          m = make_init(idx);
+          m = make_init(super_desc);
         }
       } else if (!m.forward_native_name.empty()) {
         // 第 3 段 W5：固定形态转发方法（模板 5 类 + JS 接口类）。
-        m = build_forward_method(tables, desc, super_desc, m);
+        m = build_forward_method(desc, super_desc, m);
       } else if (m.name == "onRequestPermissionsResult") {
-        m = build_perm_method(tables, desc, super_desc, desc, m.debug_line);
+        m = build_perm_method(desc, super_desc, desc, m.debug_line);
       } else if (m.name == "onActivityResult") {
-        m = build_activity_result_method(tables, desc, m.debug_line);
+        m = build_activity_result_method(desc, m.debug_line);
       } else if (m.name == "onReceive") {
-        m = build_on_receive_method(tables, desc, m.debug_line);
+        m = build_on_receive_method(desc, m.debug_line);
       }
     }
   }
   if (diags.has_errors()) return CarrierSet{};
+  // 第 3 段 W4（D-INT-63）：回填全部 fixup（功能方法、生命周期覆写、
+  // $code 方法、<init>、模板方法）的引用索引。须在填体之后（填体产生
+  // fixup）；找不到引用报 TD-D-109。
+  if (!patch_carrier_refs(skeleton, tables, diags)) return CarrierSet{};
   set = skeleton;
   return set;
 }

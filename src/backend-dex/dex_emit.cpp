@@ -1961,13 +1961,15 @@ std::vector<std::vector<uint8_t>> emit_dex_files(
   std::vector<std::vector<uint8_t>> out;
   for (const CarrierSet& sub : part.dexes) {
     CarrierSet emit_set = sub;  // 缓存命中时把码元写回本份（见下）。
+    // D-INT-63：每 dex 的子表（按（类、名、proto）排序的保序子集，
+    // 索引与全表不同）。提到循环顶层：指纹与下面的再回填共用。
+    Diagnostics sub_probe;
+    DexRefTables sub_tables = build_ref_tables(sub, sub_probe);
+    if (sub_probe.has_errors()) {
+      for (const Diagnostic& d : sub_probe.items()) diags.report(d);
+      return fail_empty();
+    }
     if (cache != nullptr && cache->enabled()) {
-      Diagnostics fp_probe;
-      DexRefTables sub_tables = build_ref_tables(sub, fp_probe);
-      if (fp_probe.has_errors()) {
-        for (const Diagnostic& d : fp_probe.items()) diags.report(d);
-        return fail_empty();
-      }
       std::string fp = DexCache::tables_fingerprint(sub_tables);
       for (CarrierClass& cls : emit_set.classes) {
         auto cached = cache->lookup(cls, fp, diags);
@@ -1981,6 +1983,14 @@ std::vector<std::vector<uint8_t>> emit_dex_files(
         }
       }
     }
+    // D-INT-63：按子表再回填一次。build_carriers 已按全表回填过，
+    // 但分包后每 dex 用自己的子表（索引不同），码元里的引用须重
+    // 映射；否则子 dex 的 invoke/iget 会指错方法/字段（V12 自验项
+    // 49）。须在缓存处理之后（缓存存的是全表索引的码元，写回后再
+    // 重映射）、emit_dex_bytes 之前。patch_carrier_refs 可重入
+    // （只按 fixup 查表，不读当前码元值）。
+    if (!patch_carrier_refs(emit_set, sub_tables, diags))
+      return fail_empty();
     DexEmitStats one;
     std::vector<uint8_t> bytes =
         emit_dex_bytes(emit_set, bindings, diags, &one);

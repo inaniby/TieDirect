@@ -227,4 +227,11 @@ struct DexRefTables {
 // 描述符非法时返回空表并报 TD-D-105/107（调用方须先查 diags）。
 DexRefTables build_ref_tables(const CarrierSet& carriers, Diagnostics& diags);
 
+// 按给定表把 CarrierSet 里各方法的 ref_fixups 回填成引用索引
+// （第 3 段 W4）。可重入：索引只按 fixup（类/名/proto）查表，不读
+// 当前码元值。D-INT-63：multidex 分包后须按每 dex 的子表再调一次
+// （全表索引在子 dex 里指错）。找不到引用报 TD-D-109。
+bool patch_carrier_refs(CarrierSet& skeleton, const DexRefTables& tables,
+                        Diagnostics& diags);
+
 }  // namespace tiedirect

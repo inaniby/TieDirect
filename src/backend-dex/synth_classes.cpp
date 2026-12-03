@@ -215,9 +215,9 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
       init.ins_size = init.registers_size;
       init.outs_size = 1;  // invoke-direct super <init> takes {this}
       init.debug_line = 1;  // 模板自带行（设计 §2.7）
-      // 父类 <init> 引用（收集用：build_ref_tables 据此进表；<init>
-      // 体由 fill_synthetic_methods 手写，不经 patch_compiled_refs，
-      // 故 code_offset 无用，记 0）。
+      // 父类 <init> 引用（收集用：build_ref_tables 据此进表；D-INT-63：
+      // <init> 体亦走 fixup，fill_synthetic_methods 把 code_offset
+      // 指到引用所在的码元，patch_carrier_refs 按表回填，故此处记 0）。
       init.ref_fixups.push_back(DexRefFixup{
           DexRefFixup::Kind::Method, 0,
           class_descriptor(dotted_to_binary(sc.super_name)), "<init>",
@@ -366,17 +366,14 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
   return true;
 }
 
+// D-INT-63：super.<init> 与捕获字段引用全走 fixup（分包后按子表
+// 重回填），此处只写占位 0。直接写全表索引会在 multidex 子 dex 里
+// 指错方法/字段（V12 自验项 49 的同类问题）。super fixup 在 attach
+// 时已建（见 synth_classes.cpp 的 <init> 占位），此处只把它的
+// code_offset 指到引用所在的码元（code[1]）；捕获字段各补一个
+// Field fixup。找不到引用由 patch_carrier_refs 报 TD-D-109。
 bool fill_synthetic_methods(CarrierSet& skeleton, const IrModule& ir,
-                            const DexRefTables& tables, Diagnostics& diags) {
-  bool ok = true;
-  auto check_idx = [&](int idx, const std::string& what,
-                       const SourceRange& range) {
-    if (idx < 0) {
-      diags.error("TD-D-109", "合成类模板生成失败：找不到引用 " + what,
-                  range);
-      ok = false;
-    }
-  };
+                            Diagnostics& diags) {
   for (CarrierClass& cls : skeleton.classes) {
     const IrSyntheticClass* sc = find_synthetic(ir, cls.binary_name);
     if (sc == nullptr) continue;
@@ -398,13 +395,6 @@ bool fill_synthetic_methods(CarrierSet& skeleton, const IrModule& ir,
     for (const IrType& t : sc->super_ctor_arg_types)
       super_ctor_desc += ir_type_descriptor(t);
     super_ctor_desc += ")V";
-    std::string super_desc =
-        class_descriptor(dotted_to_binary(sc->super_name));
-    int super_idx =
-        tables.method_index(super_desc, "<init>", super_ctor_desc);
-    check_idx(super_idx, super_desc + ".<init>" + super_ctor_desc,
-              sc->range);
-    if (!ok) return false;
     for (CarrierMethod& m : cls.methods) {
       if (m.name != "<init>") continue;
       std::vector<uint16_t> code;
@@ -426,7 +416,7 @@ bool fill_synthetic_methods(CarrierSet& skeleton, const IrModule& ir,
         int reg_g = total_args == 5 ? arg_regs[4] : 0;
         code.push_back(invoke_unit0(kOpInvokeDirect,
                                     static_cast<int>(total_args), reg_g));
-        code.push_back(static_cast<uint16_t>(super_idx));
+        code.push_back(0);  // super.<init> 引用占位，fixup 在 code[1]
         uint16_t unit2 = 0;
         if (total_args > 0)
           unit2 = static_cast<uint16_t>(unit2 | (arg_regs[0] & 0xF));
@@ -441,7 +431,7 @@ bool fill_synthetic_methods(CarrierSet& skeleton, const IrModule& ir,
         // invoke-direct/range (0x76, 3rc).
         code.push_back(static_cast<uint16_t>(
             kOpInvokeDirectRange | (arg_reg_count << 8)));
-        code.push_back(static_cast<uint16_t>(super_idx));
+        code.push_back(0);  // super.<init> 引用占位，fixup 在 code[1]
         code.push_back(0x0000);  // 首寄存器 v0
       }
       // iput per captured field, in ctor-param order (registers:
@@ -452,22 +442,26 @@ bool fill_synthetic_methods(CarrierSet& skeleton, const IrModule& ir,
         reg += ir_type_width(sc->super_ctor_arg_types[i]);
       for (size_t i = 0; i < sc->captured_fields.size(); ++i) {
         const IrField& f = sc->captured_fields[i];
-        int field_idx = tables.field_index(
-            class_descriptor(cls.binary_name), f.name,
-            ir_type_descriptor(f.type));
-        check_idx(field_idx,
-                  class_descriptor(cls.binary_name) + "." + f.name,
-                  sc->range);
-        if (!ok) return false;
         code.push_back(field22c_unit0(iput_opcode(f.type), reg, 0));
-        code.push_back(static_cast<uint16_t>(field_idx));
+        m.ref_fixups.push_back(DexRefFixup{
+            DexRefFixup::Kind::Field,
+            static_cast<uint32_t>(code.size()),
+            class_descriptor(cls.binary_name), f.name,
+            ir_type_descriptor(f.type), ""});
+        code.push_back(0);  // 字段引用占位
         reg += ir_type_width(f.type);
       }
       code.push_back(kOpReturnVoid);
       m.code = code;
+      // attach 时建的 super.<init> fixup（code_offset 原为 0、无用）
+      // 指到引用所在的码元 code[1]，由 patch_carrier_refs 回填。
+      for (DexRefFixup& f : m.ref_fixups) {
+        if (f.kind == DexRefFixup::Kind::Method && f.name == "<init>")
+          f.code_offset = 1;
+      }
     }
   }
-  return ok;
+  return true;
 }
 
 }  // namespace tiedirect

@@ -349,6 +349,68 @@ static void test_emit_multidex_files() {
   CHECK(one.size() == 1);
 }
 
+// D-INT-63：multidex 分包后码元引用须按子表重回填。调用点调一个
+// (II)V 共享方法（与其它 ()V 方法描述符不同，错指即参数个数不符）；
+// 未修时 invoke 持全表索引（70,001 截断为 uint16_t 得 4,465，指到
+// 某 ()V 方法），发射器自验项 49 或独立校验项 118 报参数个数不符。
+static void test_dint63_multidex_invoke_refs() {
+  CarrierSet set = many_classes(200, 350);
+  // 共享 helper：静态 help(II)V（定义进表，全集唯一 (II)V 方法）。
+  CarrierClass helper;
+  helper.binary_name = "com/example/demo/Helper";
+  helper.super_name = "java/lang/Object";
+  {
+    CarrierMethod h;
+    h.name = "help";
+    h.descriptor = "(II)V";
+    h.access_flags = 0x1 | 0x8;  // PUBLIC|STATIC
+    h.code = {0x000e};
+    h.registers_size = 2;
+    h.ins_size = 2;
+    h.outs_size = 0;
+    h.debug_line = 0;
+    helper.methods.push_back(h);
+  }
+  set.classes.push_back(helper);
+  // 调用点：静态 callHelp()V。const/4 v0,#1；const/4 v1,#2；
+  // invoke-static {v0,v1} Helper.help(II)V；return-void。
+  CarrierClass caller;
+  caller.binary_name = "com/example/demo/Caller";
+  caller.super_name = "java/lang/Object";
+  {
+    CarrierMethod c;
+    c.name = "callHelp";
+    c.descriptor = "()V";
+    c.access_flags = 0x1 | 0x8;  // PUBLIC|STATIC
+    // 35c unit0：opcode 0x71 | (G=0 << 8) | (A=2 << 12) = 0x2071；
+    // unit2：C=v0，D=v1 → 0x0010。方法索引在 code[3]，走 fixup。
+    c.code = {0x1012, 0x2112, 0x2071, 0x0000, 0x0010, 0x000e};
+    c.registers_size = 2;
+    c.ins_size = 0;
+    c.outs_size = 2;
+    c.debug_line = 0;
+    c.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 3,
+                                       "Lcom/example/demo/Helper;", "help",
+                                       "(II)V", ""});
+    caller.methods.push_back(c);
+  }
+  set.classes.push_back(caller);
+  Diagnostics diags;
+  std::vector<DexEmitStats> stats;
+  std::vector<std::vector<uint8_t>> files =
+      emit_dex_files(set, nullptr, MultidexOptions{}, nullptr, diags, &stats);
+  CHECK(!diags.has_errors());
+  CHECK(files.size() >= 2);
+  CHECK(stats.size() == files.size());
+  for (size_t i = 0; i < files.size(); ++i) {
+    CHECK(!files[i].empty());
+    CHECK(stats[i].method_ref_count < 65536);
+    Diagnostics vdiags;
+    CHECK_MSG(verify_dex_bytes(files[i], vdiags),
+              "dex with invoke must verify (D-INT-63)");
+  }
+}
+
 static void test_dex_cache() {
   std::string dir =
       (fs::temp_directory_path() / "tiedirect-dex-cache-test").string();
@@ -470,6 +532,7 @@ int main() {
   test_keep_file_auto_and_user();
   test_keep_file_errors();
   test_emit_multidex_files();
+  test_dint63_multidex_invoke_refs();  // D-INT-63
   test_dex_cache();
   test_cache_hit_reuse_in_emit();
   test_perf_large_ref_tables();
