@@ -3715,3 +3715,116 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
 - APK 重打与 D-INT-51、D-INT-53 合并进行，新 SHA 见 D-INT-53 节末
   的重打记录。
 - V14 冷启动已知风险未动；$code 的 `iget-object` 开放问题未动。
+
+## D-INT-53：try_item 的 start_addr 写成 u16、handler_off 基准写错（dexdump 拒收 code-a-demo）
+
+### 证据
+
+- dexdump 在 code-a-demo 上报 `Failure to verify dex file: Invalid
+  try_item start_addr: 80002`（其余五包只有 debug_info 警告）。
+  code-a-demo 是唯一带 try/catch 的包（W2 的 $code$0 有 2 条 try），
+  故只有它触发。
+- 包内 DEX 实测（code-a-demo `$code$0`，code_off 0x6f8，56 码元，
+  tries=2）：try[0] start=2 count=8 handler_off=0x91；try[1] start=13
+  count=21 handler_off=0x95；handlers 列表在 0x788：`02 7f 08 0d 22
+  00 22 00 0a 00 01 00 01 00 00 00`（2 项：handler[0] 为 1 个 typed
+  catch + catch-all，handler[1] 为纯 catch-all）。
+
+### 根因（两处，都在 `src/backend-dex/dex_emit.cpp`）
+
+1. **start_addr 写成 u16**：规范里 try_item 是 {uint start_addr,
+   ushort insn_count, ushort handler_off}（8 字节）。发射器用
+   put_u16_at 写 start、put_u16_at 写 count、put_u16_at 写
+   handler_off（6 字节占 8 字节槽），ART 按 u32 读 start：try[0]
+   的字节 `02 00 08 00` 读成 start_addr 0x00080002（= start 2 |
+   count 8<<16），与 dexdump 报错的 "80002" 一字不差，随即报
+   `Invalid try_item start_addr`。
+2. **handler_off 基准错**：发射器写成相对 code_item 首字节
+   （`list_base - base + handler_offs[i]`，try[0]=0x91、
+   try[1]=0x95）；规范是相对 encoded_catch_handler_list 首字节
+   （应为 1 与 5）。ART 按列表内偏移核对
+   （CheckAndGetHandlerOffsets），0x91/0x95 不在其中，修完 (a)
+   后会报 `Bogus handler offset`。try[1] 的 0x95 与发射器公式
+   (list_base-base)+handler_offs[1] = 0x90+5 一致，说明发射器算术
+   没错，错的只是基准。
+- 自家校验器与发射器共用同一套错布局（u16 读 start、code_item
+  相对核对 handler_off），故主机全绿——D-INT-30/36/48/50 之后
+  第五次“检查与发射器共用同一张错表/错布局”。
+
+### 对照验证（真实 d8 DEX）
+
+- 两个带 try 的方法（`Func0.callWithRuntimeException`、
+  `a1/c.execute`）：try_item 按 `<IHH` 解析 start/count/
+  handler_off 均合理；handler_off = 0x1 = 列表内偏移（相对
+  code_item 应为 0x30/0xa8，文件里是 0x1）——基准确为列表首字节。
+
+### 修复
+
+- 发射器：start_addr 改 put_u32_at；insn_count 在 +4；handler_off
+  在 +6，取 handler_offs[i]（列表内偏移，不加 list_base - base）；
+  两处注释订正。
+- 校验器：TryRange.start 改 uint32_t；try_item 按 rd32/+4/+6 读；
+  先走一遍 handler 列表算出各处理项的列表内偏移（ART
+  CheckAndGetHandlerOffsets 的做法），try 的 handler_off 须等于
+  其中一项（否则 125）；hpos = base + list_base + hoff。
+- 测试：test_dex_emit 的 try 四组断言与 try+debug 断言按真实布局
+  重写（start rd32、count +4、hoff +6、hoff 列表相对：demoTyped/
+  demoCatchAll/demoOdd 为 1，demoTwo 为 1 与 4）；test_dex_verify
+  的 try 断言偏移同步（put32 写 start、count 在 +4、hoff 在 +6、
+  126 控制按列表基址定位），新增两处 D-INT-53 负向对照：(a) 旧布局
+  try_item（start u16、count u16、hoff u16）→123；(b) 旧
+  code_item 相对 handler_off（33）→125。
+
+### 回归
+
+- test_dex_emit **784/784**（基线 780，+4：三处 hoff==1 与 demoTwo
+  hoff1==4）；test_dex_verify **155/155**（基线 153，+2 新对照）。
+- dex 套件 **1702/1702**（基线 1696；分项 carrier_templates 362、
+  dex_emit 784、dex_verify 155、test_ir_to_dalvik 67、test_multidex
+  307、test_resources 27）。
+- dexdump 交叉：见下“套件与重打”（重打后的 code-a-demo 包）。
+
+### 套件与重打
+
+- 六包 + 篡改包用含 D-INT-51/52/53 的 tiecc 重打（`stage3/` 当前
+  文件；D-INT-50 的 SHA 全部作废）：
+  - webview-demo 90,777 字节 SHA-256
+    `025bccb1a68ba4276b8cf21607dee8ea4e836b73cbb0becb6d502d0d3522a65c`
+    （体积比 D-INT-50 版少 8 字节）
+  - tts-demo 86,770 字节 SHA-256
+    `98798ecf588a7a28bea25cc303d99e5fe1a87e920628d5bd1e90582d9650ef88`
+  - overlay-demo 84,498 字节 SHA-256
+    `95c1d91fef3dad1e07eecfcaef03e7d406b076e563d5f8ab251b35be36c5db49`
+  - permission-demo 83,946 字节 SHA-256
+    `6b971e429728760426400fe0255d35678355ceb9fa069ad9d179e59255c97d2f`
+    （与 D-INT-50 完全一致，未变）
+  - code-a-demo 84,905 字节 SHA-256
+    `92b029800b71772653c17d1fa0e36c4ae453ac3b477871015929b897e6fc6b79`
+  - res-e2e 82,260 字节 SHA-256
+    `7087155e370678f001aea2527ca50882054891a9d15a1e8783262f5413cc7584`
+    （体积比 D-INT-50 版少 8 字节，SHA 变另有一部分原因是重建脚
+    手架生成了新调试密钥）
+  - tampered-v2 90,777 字节 SHA-256
+    `e4df7777536324bde4a2370dda5850f08a9c7e757465aee36a3abbdf0e030194`
+    （由新 webview-demo 派生）
+- 三重验证（LC_ALL=C.UTF-8）全过：6 个正常包 `tiecc verify-apk`
+  PASS（webview/res-e2e 资源 ok，其余 skip）+ apksigner `Verifies`
+  + aapt2 包名正确（com.example.webviewdemo / ttsdemo / overlaydemo /
+  permissiondemo / codeademo / resapp，versionCode 1、versionName
+  1.0）；tampered-v2 的 `tiecc verify-apk` FAIL（预期）+
+  apksigner `DOES NOT VERIFY`，与 V18 负向预期一致。
+- dexdump 独立交叉（六包提出的 classes.dex）：六包均无
+  `Failure`/`Bogus`/`Invalid try_item` 报错——code-a-demo 的
+  `Invalid try_item start_addr: 80002` 已消失，webview/res-e2e 的
+  `Bogus encoded_value value_type f` 已消失。仅剩既有的 debug_info
+  警告（`invalid stream - reg >= reg size (14 >= 1)`、
+  `parameter iterator`，非致命，待查或不修）。
+- $code 重扫（`/tmp/dint51/verify_code.py`，六包共 6 个 $code 方法）：
+  tts `$code$1@0xd` 的 ERROR 已消失，overlay `$code$0@0x29` 的
+  SUSPECT 已消失——D-INT-51 的两处错配已修好；其余包 0 errors。
+  唯 webview-demo `$code$0` 仍有 5 个 ERROR（接收者寄存器被判为
+  int 而非 WebView），是 D-INT-51 之前就存在的独立问题，另立
+  D-INT-54（见下节），不属 D-INT-53。
+- W12 清单 SHA 本次未刷新：D-INT-54 修完后六包将再次重打、SHA 再
+  变，清单随 D-INT-54 一并刷新（见 D-INT-54 节）。
+- V14 冷启动已知风险未动；$code 的 `iget-object` 开放问题未动。

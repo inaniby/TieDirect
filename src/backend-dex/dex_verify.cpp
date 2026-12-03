@@ -774,10 +774,13 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     }
     (void)outs;
     // try 段（第 3 段 W2，断言 122–126）：解析 try_items 与 handler
-    // 列表。handler_off 相对 code_item 首字节；列表位于 try_items
-    // 之后；catch-all 由负的 handler 个数编码（规范），不是 NO_INDEX。
+    // 列表。try_item 布局（规范，D-INT-53）：start_addr 是 uint（4
+    // 字节）、insn_count 与 handler_off 是 ushort；handler_off 相对
+    // encoded_catch_handler_list 首字节（不是 code_item 首字节）；
+    // 列表位于 try_items 之后；catch-all 由负的 handler 个数编码
+    // （规范），不是 NO_INDEX。
     struct TryRange {
-      uint16_t start = 0;
+      uint32_t start = 0;
       uint16_t count = 0;
     };
     std::vector<TryRange> try_ranges;
@@ -800,12 +803,43 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         return fail(126, "catch handler 列表解码失败");
       if (handler_count == 0 || handler_count > tries)
         return fail(126, "catch handler 列表项数非法");
+      // 先走一遍 handler 列表，算出各处理项相对列表首字节的偏移
+      // （ART CheckAndGetHandlerOffsets 的做法；D-INT-53：try 的
+      // handler_off 须等于其中一项，旧码按 code_item 相对偏移核对
+      // 是错的）。此处只走结构（不核对类型/地址范围，仍由下面逐项
+      // 核对）。
+      std::set<uint32_t> handler_offs;
+      {
+        size_t hpos = lpos;
+        for (uint64_t hi = 0; hi < handler_count; ++hi) {
+          if (hpos >= b.size())
+            return fail(126, "catch handler 列表截断");
+          handler_offs.insert(
+              static_cast<uint32_t>(hpos - (base + list_base)));
+          int64_t hsize = 0;
+          if (!read_sleb(b, hpos, hsize))
+            return fail(126, "catch handler 列表解码失败");
+          int64_t typed = hsize < 0 ? -hsize : hsize;
+          for (int64_t k = 0; k < typed; ++k) {
+            uint64_t t = 0, a = 0;
+            if (!read_uleb(b, hpos, t) || !read_uleb(b, hpos, a))
+              return fail(126, "catch handler 列表解码失败");
+          }
+          if (hsize <= 0) {
+            uint64_t a = 0;
+            if (!read_uleb(b, hpos, a))
+              return fail(126, "catch handler 列表解码失败");
+          }
+          if (hpos > code_end)
+            return fail(126, "catch handler 超出 code_item");
+        }
+      }
       for (uint16_t ti = 0; ti < tries; ++ti) {
         size_t tb = base + try_base + ti * 8;
         if (tb + 8 > b.size()) return fail(122, "try_item 截断");
-        uint16_t tstart = rd16(b, tb);
-        uint16_t tcount = rd16(b, tb + 2);
-        uint16_t hoff = rd16(b, tb + 4);
+        uint32_t tstart = rd32(b, tb);
+        uint16_t tcount = rd16(b, tb + 4);
+        uint16_t hoff = rd16(b, tb + 6);
         if (ti > 0 && tstart < try_ranges.back().start)
           return fail(122, "try_items 未按 start_addr 排序");
         if (tcount == 0 ||
@@ -823,9 +857,9 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
             return fail(124, "try 范围部分重叠（只许包含、不许交叉）");
         }
         try_ranges.push_back({tstart, tcount});
-        if (hoff < list_base || base + hoff >= code_end)
-          return fail(125, "handler_off 未指向 catch handler 列表内");
-        size_t hpos = base + hoff;
+        if (handler_offs.count(hoff) == 0)
+          return fail(125, "handler_off 未指向 catch handler 列表项");
+        size_t hpos = base + list_base + hoff;
         int64_t hsize = 0;
         if (!read_sleb(b, hpos, hsize))
           return fail(126, "catch handler 解码失败");

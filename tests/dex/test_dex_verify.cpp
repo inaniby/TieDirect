@@ -1042,47 +1042,57 @@ static void test_try_assertions() {
     b[off] = static_cast<uint8_t>(v & 0xFF);
     b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
   };
+  auto put32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    b[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    b[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+  };
   auto put8 = [](std::vector<uint8_t>& b, size_t off, uint8_t v) {
     b[off] = v;
   };
-  // demoTyped: 4 insns, try_base = code_off + 16 + 8.
+  // demoTyped: 4 insns, try_base = code_off + 16 + 8；handlers 列表在
+  // try_base + 8（1 try_item × 8 字节）。try_item 布局（规范，
+  // D-INT-53）：start_addr uint 在 +0、insn_count 在 +4、handler_off
+  // 在 +6（相对 handlers 列表首字节）。
   size_t typed_try = typed->code_off + 16 + 4 * 2;
+  size_t typed_list = typed_try + 8;
   // demoTwo: 6 insns, try_base = code_off + 16 + 12.
   size_t two_try = two->code_off + 16 + 6 * 2;
   {
     // 122: try_items 未按 start_addr 排序（交换两条 try 的 start）。
     std::vector<uint8_t> bad = bytes;
-    put16(bad, two_try, 1);
-    put16(bad, two_try + 8, 0);
+    put32(bad, two_try, 1);
+    put32(bad, two_try + 8, 0);
     refix(bad);
     CHECK_MSG(verify_fails_item(bad, 122), "unsorted try_items -> 122");
   }
   {
     // 123: try 范围超出 insns（count 1 -> 99）。
     std::vector<uint8_t> bad = bytes;
-    put16(bad, typed_try + 2, 99);
+    put16(bad, typed_try + 4, 99);
     refix(bad);
     CHECK_MSG(verify_fails_item(bad, 123), "try range overflow -> 123");
   }
   {
     // 124: try 范围部分重叠（第二条 [1,3) 改成 [2,4)，与 [0,3) 交叉）。
     std::vector<uint8_t> bad = bytes;
-    put16(bad, two_try + 8, 2);
+    put32(bad, two_try + 8, 2);
     refix(bad);
     CHECK_MSG(verify_fails_item(bad, 124), "partial overlap -> 124");
   }
   {
-    // 125: handler_off 未指向 handler 列表（改成 16，落进指令区）。
+    // 125: handler_off 未指向 handler 列表项（改成 16）。
     std::vector<uint8_t> bad = bytes;
-    put16(bad, typed_try + 4, 16);
+    put16(bad, typed_try + 6, 16);
     refix(bad);
     CHECK_MSG(verify_fails_item(bad, 125), "bad handler_off -> 125");
   }
   {
     // 126: catch 类型索引越界（type_idx 改成 127）。
     std::vector<uint8_t> bad = bytes;
-    uint16_t hoff = dextest::rd16(bytes, typed_try + 4);
-    put8(bad, typed->code_off + hoff + 1, 0x7F);
+    uint16_t hoff = dextest::rd16(bytes, typed_try + 6);
+    put8(bad, typed_list + hoff + 1, 0x7F);
     refix(bad);
     CHECK_MSG(verify_fails_item(bad, 126), "catch type oob -> 126");
   }
@@ -1098,9 +1108,30 @@ static void test_try_assertions() {
     // 128: throw 未被 try 覆盖（try start 0 -> 1，pc0 的 throw 落到
     // 范围外）。
     std::vector<uint8_t> bad = bytes;
-    put16(bad, typed_try, 1);
+    put32(bad, typed_try, 1);
     refix(bad);
     CHECK_MSG(verify_fails_item(bad, 128), "uncovered throw -> 128");
+  }
+  {
+    // D-INT-53 (a)：旧布局 try_item（start u16 在 +0、count u16 在
+    // +2、handler_off u16 在 +4）——新布局读成 start 0x00010000、
+    // count 33，范围溢出 → 123。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, typed_try, 0);
+    put16(bad, typed_try + 2, 1);
+    put16(bad, typed_try + 4, 33);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 123), "old-layout try_item -> 123");
+  }
+  {
+    // D-INT-53 (b)：旧的 code_item 相对 handler_off（列表基址 32 +
+    // 1 = 33）——新布局要求列表相对偏移（应为 1），33 不在 handler
+    // 列表项偏移里 → 125。
+    std::vector<uint8_t> bad = bytes;
+    put16(bad, typed_try + 6, 33);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 125),
+              "code_item-relative handler_off -> 125");
   }
   {
     // 129: goto 目标超出 insns（pc1 的 return-void 改成 goto +127）。

@@ -809,25 +809,27 @@ static void test_emit_try() {
 
   // demoTyped: tries_size 1, try_item, handler list with the typed
   // catch. code_off is 4-aligned; insns 4 (even) so no padding.
+  // try_item 布局（规范，D-INT-53）：start_addr 是 uint（4 字节）、
+  // insn_count 在 +4、handler_off 在 +6（相对 handlers 列表首字节）。
   {
     size_t base = typed->code_off;
     CHECK(dextest::rd16(bytes, base + 6) == 1);  // tries_size
     uint32_t insns = dextest::rd32(bytes, base + 12);
     CHECK(insns == 4);
     size_t try_base = base + 16 + insns * 2;
-    CHECK(dextest::rd16(bytes, try_base) == 0);      // start_addr
-    CHECK(dextest::rd16(bytes, try_base + 2) == 1);  // insn_count
-    uint16_t hoff = dextest::rd16(bytes, try_base + 4);
-    // handler_off points at the handler ENTRY (after the list's
-    // uleb128 count byte), so it is list_base + 1 here.
-    CHECK(hoff == 16 + 8 + 8 + 1);
-    size_t list = base + hoff;
-    CHECK(bytes[list - 1] == 0x01);  // handler list count
-    CHECK(bytes[list] == 0x01);      // size: 1 typed handler
-    uint8_t type_idx = bytes[list + 1];
+    CHECK(dextest::rd32(bytes, try_base) == 0);      // start_addr (uint)
+    CHECK(dextest::rd16(bytes, try_base + 4) == 1);  // insn_count
+    uint16_t hoff = dextest::rd16(bytes, try_base + 6);
+    // handler_off 相对 handlers 列表首字节（D-INT-53），第一项在
+    // 列表+1（size uleb 占 1 字节）。
+    CHECK(hoff == 1);
+    size_t list = try_base + 8;  // 1 try_item × 8 字节
+    CHECK(bytes[list] == 0x01);      // handler list count
+    CHECK(bytes[list + hoff] == 0x01);  // size: 1 typed handler
+    uint8_t type_idx = bytes[list + hoff + 1];
     CHECK(type_idx < type_ids_size_of(bytes));
     CHECK(type_desc_at(bytes, type_idx) == "Ljava/io/IOException;");
-    CHECK(bytes[list + 2] == 0x02);  // handler addr
+    CHECK(bytes[list + hoff + 2] == 0x02);  // handler addr
   }
   // demoCatchAll: pure catch-all encodes as size 0 (spec: non-positive
   // means a catch-all follows; -0 == 0), then the catch-all address.
@@ -836,11 +838,12 @@ static void test_emit_try() {
     CHECK(dextest::rd16(bytes, base + 6) == 1);
     uint32_t insns = dextest::rd32(bytes, base + 12);
     size_t try_base = base + 16 + insns * 2;
-    uint16_t hoff = dextest::rd16(bytes, try_base + 4);
-    size_t list = base + hoff;
-    CHECK(bytes[list - 1] == 0x01);  // handler list count
-    CHECK(bytes[list] == 0x00);      // size 0 = pure catch-all
-    CHECK(bytes[list + 1] == 0x02);  // catch-all addr
+    uint16_t hoff = dextest::rd16(bytes, try_base + 6);
+    CHECK(hoff == 1);
+    size_t list = try_base + 8;
+    CHECK(bytes[list] == 0x01);  // handler list count
+    CHECK(bytes[list + hoff] == 0x00);      // size 0 = pure catch-all
+    CHECK(bytes[list + hoff + 1] == 0x02);  // catch-all addr
   }
   // demoOdd: 3 insns (odd) -> 2 bytes of zero padding before the
   // try_items, which must land 4-aligned.
@@ -853,15 +856,16 @@ static void test_emit_try() {
     CHECK(bytes[base + 16 + 7] == 0x00);
     size_t try_base = base + 16 + insns * 2 + 2;
     CHECK((try_base % 4) == 0);
-    CHECK(dextest::rd16(bytes, try_base) == 0);
-    CHECK(dextest::rd16(bytes, try_base + 2) == 1);
-    uint16_t hoff = dextest::rd16(bytes, try_base + 4);
-    size_t list = base + hoff;
-    CHECK(bytes[list - 1] == 0x01);  // handler list count
-    CHECK(bytes[list] == 0x01);      // size: 1 typed handler
-    CHECK(type_desc_at(bytes, bytes[list + 1]) ==
+    CHECK(dextest::rd32(bytes, try_base) == 0);
+    CHECK(dextest::rd16(bytes, try_base + 4) == 1);
+    uint16_t hoff = dextest::rd16(bytes, try_base + 6);
+    CHECK(hoff == 1);
+    size_t list = try_base + 8;
+    CHECK(bytes[list] == 0x01);  // handler list count
+    CHECK(bytes[list + hoff] == 0x01);  // size: 1 typed handler
+    CHECK(type_desc_at(bytes, bytes[list + hoff + 1]) ==
           "Ljava/io/IOException;");
-    CHECK(bytes[list + 2] == 0x01);  // handler addr
+    CHECK(bytes[list + hoff + 2] == 0x01);  // handler addr
   }
   // demoTwo: two try_items, nested (containment), two handler entries.
   {
@@ -869,16 +873,20 @@ static void test_emit_try() {
     CHECK(dextest::rd16(bytes, base + 6) == 2);
     uint32_t insns = dextest::rd32(bytes, base + 12);
     size_t try_base = base + 16 + insns * 2;
-    CHECK(dextest::rd16(bytes, try_base) == 0);
-    CHECK(dextest::rd16(bytes, try_base + 2) == 3);
-    CHECK(dextest::rd16(bytes, try_base + 8) == 1);
-    CHECK(dextest::rd16(bytes, try_base + 10) == 2);
-    uint16_t hoff0 = dextest::rd16(bytes, try_base + 4);
-    uint16_t hoff1 = dextest::rd16(bytes, try_base + 12);
-    CHECK(hoff1 > hoff0);  // second handler entry follows the first
-    size_t list0 = base + hoff0;
-    size_t list1 = base + hoff1;
-    CHECK(bytes[list0 - 1] == 0x02);  // handler list count
+    CHECK(dextest::rd32(bytes, try_base) == 0);
+    CHECK(dextest::rd16(bytes, try_base + 4) == 3);
+    CHECK(dextest::rd32(bytes, try_base + 8) == 1);
+    CHECK(dextest::rd16(bytes, try_base + 12) == 2);
+    uint16_t hoff0 = dextest::rd16(bytes, try_base + 6);
+    uint16_t hoff1 = dextest::rd16(bytes, try_base + 14);
+    CHECK(hoff0 == 1);
+    // 第二项在第一项之后：第一项 3 字节（size + type + addr），
+    // 故 hoff1 == 1 + 3 == 4。
+    CHECK(hoff1 == 4);
+    size_t list = try_base + 16;  // 2 try_items × 8 字节
+    size_t list0 = list + hoff0;
+    size_t list1 = list + hoff1;
+    CHECK(bytes[list] == 0x02);  // handler list count
     CHECK(bytes[list0] == 0x01);      // size: 1 typed handler
     CHECK(type_desc_at(bytes, bytes[list0 + 1]) ==
           "Ljava/io/IOException;");
@@ -1138,18 +1146,20 @@ static void test_emit_try_with_debug_positions() {
   std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
   CHECK(methods.size() == 1);
   if (methods.empty()) return;
-  // catch-all 的 handler size 字节为 0x00。
+  // catch-all 的 handler size 字节为 0x00。try_item 布局（规范，
+  // D-INT-53）：handler_off 在 +6（相对 handlers 列表首字节）。
   {
     size_t base = methods[0].code_off;
     CHECK(dextest::rd16(bytes, base + 6) == 1);  // tries_size
     uint32_t insns = dextest::rd32(bytes, base + 12);
     CHECK(insns == 4);
     size_t try_base = base + 16 + insns * 2;
-    uint16_t hoff = dextest::rd16(bytes, try_base + 4);
-    size_t list = base + hoff;
-    CHECK(bytes[list - 1] == 0x01);  // handler list count
-    CHECK(bytes[list] == 0x00);      // size 0 = pure catch-all
-    CHECK(bytes[list + 1] == 0x02);  // catch-all addr
+    uint16_t hoff = dextest::rd16(bytes, try_base + 6);
+    CHECK(hoff == 1);
+    size_t list = try_base + 8;  // 1 try_item × 8 字节
+    CHECK(bytes[list] == 0x01);  // handler list count
+    CHECK(bytes[list + hoff] == 0x00);      // size 0 = pure catch-all
+    CHECK(bytes[list + hoff + 1] == 0x02);  // catch-all addr
   }
   // debug_info 为多点编码：{0x0a,0x00,0x06,0x0e,0x2e,0x07,0x00}
   // （p1：addr delta 2、line delta 2 → 特殊 0x0a+2*15+6 = 0x2e）。

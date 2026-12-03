@@ -215,8 +215,10 @@ uint8_t expected_return_opcode(char ret_first) {
 // sleb128，非正数表示其后跟一个 catch_all_addr（规范原文 "If
 // non-positive"；纯 catch-all 时 size 为 0。设计 §4.1 E-3 写
 // type_idx = NO_INDEX 是错的，规范里没有这个槽位；按规范实现）。
-// handler_off 是相对 code_item 首字节的偏移，指向
-// encoded_catch_handler_list 内的某一项。
+// handler_off 是相对 encoded_catch_handler_list 首字节的偏移
+// （规范原文 "offset in bytes from the start of the associated
+// encoded_catch_handler_list"；D-INT-53：旧码写成相对 code_item
+// 首字节，ART 读成 "Bogus handler offset"）。
 // 编码 encoded_catch_handler_list，返回字节；handler_offs[i] 为第 i
 // 条 try 的处理项在列表内的字节偏移（相对列表首字节）。每条 try 独
 // 占一项（不共享；规范允许多条 try 指向同一项，但不共享也合法）。
@@ -1650,9 +1652,10 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
             put_u16_at(bytes, base + 16 + j * 2, m.code[j]);
           }
           // try 段（第 3 段 W2）：填充（insns 奇数时）+ try_items +
-          // encoded_catch_handler_list。handler_off 相对 code_item
-          // 首字节；列表起始偏移由头 + insns + 填充 + 8*tries_size
-          // 推出（code_item 头内无 handlers_off 字段）。
+          // encoded_catch_handler_list。handler_off 相对 handlers
+          // 列表首字节（D-INT-53）；列表起始偏移由头 + insns +
+          // 填充 + 8*tries_size 推出（code_item 头内无 handlers_off
+          // 字段）。
           if (!m.tries.empty()) {
             size_t try_base = base + 16 + m.code.size() * 2;
             if (m.code.size() % 2 != 0) try_base += 2;
@@ -1662,11 +1665,15 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
                 encode_catch_handlers(m, tables, handler_offs);
             for (size_t i = 0; i < m.tries.size(); ++i) {
               size_t tb = try_base + i * 8;
-              put_u16_at(bytes, tb, m.tries[i].start_addr);
-              put_u16_at(bytes, tb + 2, m.tries[i].insn_count);
-              put_u16_at(bytes, tb + 4,
-                         static_cast<uint16_t>(list_base - base +
-                                               handler_offs[i]));
+              // try_item 布局（规范，D-INT-53）：start_addr 是 uint
+              // （4 字节），不是 ushort——旧码写 u16，ART 把
+              // start|count<<16 读成 start_addr 0x80002 而拒载；
+              // handler_off 相对 handlers 列表首字节（handler_offs[i]
+              // 即列表内偏移），不是相对 code_item 首字节。
+              put_u32_at(bytes, tb, m.tries[i].start_addr);
+              put_u16_at(bytes, tb + 4, m.tries[i].insn_count);
+              put_u16_at(bytes, tb + 6,
+                         static_cast<uint16_t>(handler_offs[i]));
             }
             std::memcpy(bytes.data() + list_base, handlers.data(),
                         handlers.size());
