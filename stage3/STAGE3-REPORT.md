@@ -4046,3 +4046,35 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
 - 三重验证（LC_ALL=C.UTF-8）全过：6 个正常包 `tiecc verify-apk` PASS + apksigner `--verbose` `Verifies` + aapt2 包名正确；tampered-v2 的 `tiecc verify-apk` FAIL（预期）+ apksigner `DOES NOT VERIFY`，与 V18 负向预期一致。扩展扫查器六包 0 super-errors、0 invoke 实参错配、0 field-errors（D-INT-55 包上的 webview 3、tts 3、code-a 7 全部清零）；overlay 的 4 处 UNDEF-MOVE（D-INT-57）未动，见下轮。
 - W12 清单 SHA 已刷新为本节的新 SHA（见 W12-CHECKLIST.md）。
 - 未动项与保留缺口：V14 冷启动已知风险未动。原生结构体字段与 DEX 载体字段两份存储不同步（见设计含义），同步问题留待后续设计。活动类静态字段的 @code 访问不改写（见已知局限）。
+
+## D-INT-57：纯写目标寄存器 ≥16 时的 legalize4 预读读到未定义寄存器（overlay-demo $code$0 在 0x37 处被 ART 拒验）
+
+- 真机证据（用户 2026-12-03 20:31，overlay-demo 新包 SHA `95c1d91f…`，全新安装目录）：应用正常启动，.so 正常加载，cache slot 0–9 全 ok，`nativeOnOverlayTouch` 注册成功，Activity 正常 resume，全 log 无 FATAL；但 `$code$0` 被拒：`VerifyError: Verifier rejected class 示例.悬浮演示.悬浮演示$Code: void ...$code$0(示例.悬浮演示.悬浮演示) failed to verify: [0x37] copy-reference v0<-v19 type=Undefined`。与 D-INT-51 的区别：上一轮 overlay 是 `[0x29] register v0 has type Reference: android.content.Context but expected Reference: java.lang.String`（dad9191 已修）；这次是 0x37 处 move-object 从 v19 拷到 v0，而 v19 在该点类型未定义。应用能启动、悬浮窗功能断。overlay 的 TieDirectActivity 正常启动，无 D-INT-55 的未解析父类问题。
+- 根因：包内 DEX 字节证实——overlay `$code$0`（registers 34，ins 1，124 码元）：
+  - `0037: move-object/from16 v0, v19`——v19 此时未定义（v19 直到 `003b: move-object/from16 v19, v0` 才被赋值）；`0039: new-instance v0, WindowManager$LayoutParams`。源码 `examples/overlay-demo/src/main.t` 第 28 行 `lp = new android.view.WindowManager$LayoutParams(-2, -2, 2038, 8, -3)`。
+  - 同根另有 3 处：`003e/0044/004a: move/from16 v1, v20/v21/v22`——neg-int（`const/4 v0, #2; move v1, v20; neg-int v1, v0; move v20, v1`，读 v20 的值随即被覆写）。
+  - 发射器 `ir_to_dalvik.cpp` 的 `legalize4(reg, type, scratch)`：reg ≥ 16 时先发一条 `move scratch, reg` 预读，再返回 scratch 供指令使用。预读对读操作数正确（须把值物化进 4 位寄存器），但对纯写目标寄存器是错的：目标寄存器首次定义前没有值，预读读的是未定义寄存器，ART 校验即拒。`Alloc`、`emit_unary` 等 13 处纯写点都用了 `legalize4(dest, ...)`。
+- 定性：**不是 dad9191（D-INT-51）的回归，是 W4 时期就有的旧缺陷**。证据：(1) git blame——Alloc 的 `legalize4(dest, ...)` 引入于 `c14a894`（W4，ir_to_dalvik.cpp 创建时），早于 dad9191；(2) D-INT-53 时代的旧 DEX（`~/workspace/dint54/old-dex/overlay-demo.dex`，dad9191 之后）与新包的 $code$0 逐字节相同、0x37 move 已在其中；(3) 上一轮校验器停在第一个错（0x29）处，0x37 从未被走到——ART 校验遇首错即停，修完 0x29 才露出 0x37。
+- 修复：
+  - 新增 `legalize_dest(reg, scratch)`（ir_to_dalvik.cpp，`reg < 16 ? reg : scratch`，不发任何 move），替换 13 处纯写目标的 `legalize4(dest, ...)`：ArrayLen、Alloc、NewArray、IsInstance、LoadClass、LoadField、LoadStatic、LoadElem、emit_unary、emit_compare、emit_cmp_compare、emit_conv、SynthNew。指令仍写 scratch，随后的 post-move（`d → dest`）不变，行为差量最小（只去掉预读）。
+  - 读操作数处保留 `legalize4`：ArrayLen 的 arr、NewArray 的 len、IsInstance/CheckCast 的 src、LoadField/LoadStatic/LoadElem 的 obj/val/arr/idx、emit_unary 的 src、emit_compare 的 lhs/rhs、emit_conv 的 src、Throw 的值、Branch 条件。CheckCast 是原地操作（`check-cast s` 后 `move dest, s`），无 dest 预读，不动；`emit_invoke` 的 move-result 路径（W10）早已用 `dest < 16 ? dest : kScratch0` 且不发预读（须紧贴 invoke，预读 move 会插在 invoke 与 move-result 之间，dex_verify item 62 拒收），是本修复的既有先例；`emit_arith` 是 23x（8 位字段）直接用 dest，无 legalize4。
+  - 别名安全：dest 与操作数同寄存器时，操作数走另一 scratch 预读（emit_unary 用 kScratch1 作 dest、kScratch2 作 src），值先读后写，去掉 dest 预读安全。
+- 为什么主机没抓住：(1) ART 校验遇首错即停，D-INT-51 轮只走到 0x29，0x37 从未被校验到；(2) D-INT-54 的扫查器只核对 invoke 实参类型，不查 move 源寄存器的定义状态；(3) 主机套件与自验从不真正执行 $code 方法（无 ART），寄存器未定义只有真机校验能撞出来。又是“检查与发射器共用同一张假设”的同类缺口（D-INT-30/36/48/50/52 一脉）——这次是“目标寄存器首次定义前可读”的隐含假设。
+- 回归测试（`tests/dex/test_ir_to_dalvik.cpp`，+12 检查点）：
+  - `test_alloc_high_reg_no_preread`（6 检查点）：14 个 int temp 占 v3–v16，Alloc 结果落 v17（与 overlay $code$0 的 v19 同形）；断言 new-instance 写 v0（scratch）、其前无任何 move（0x01/0x02/0x04/0x05/0x07/0x08）、其后有 move-object/from16 v17←v0。
+  - `test_neg_high_reg_no_preread`（6 检查点）：同款寄存器压力，Neg 结果落 v17、源为 v3；断言 neg-int 为 `0x317b`（v1, v3）、其前无 move、其后有 move/from16 v17←v1。
+  - 负向对照：把修复 stash、只留新测试，旧代码下两处 `no pre-read move` 断言变红（其余 99 项仍过），新代码下全绿——测试精确锁定本缺陷，不误报。
+  - 独立断言（不共用发射器表）：`~/workspace/dint555657/verify_code.py` 的 UNDEF-MOVE 检查（$code 方法内 move/move/from16/move-object/move-object/from16 的源寄存器须已定义；move-exception 建模为 `Ljava/lang/Throwable;`）六包全扫：0 super-errors、0 undef-move（overlay 的 4 处清零）、0 invoke 实参错配、0 field-errors；tts 2、overlay 4 处 SUSPECT 均为 DEX 内证不出的合法赋值（与 D-INT-55/56 轮一致）。
+  - 全量套件 **4519/4519**（D-INT-56 的 4507 + 12；dex 1767/1767，test_ir_to_dalvik 101）。
+- 六包 + 篡改包重打（`tiecc build-apk --android-jar <真实 jar>`；res-e2e 按 W8/CLI 测试配方重建，tampered-v2 按 D-INT-50 配方从新 webview-demo 派生）：
+  - overlay-demo 84,650 字节 SHA-256 `35b114fe290f00eb0abf80506d878616003e41d40da37ba79b3e2219fcda62db`（DEX 2,656→2,640 字节 SHA `45272ba0686166d2…`，正好少 4 条 move/from16 的 16 字节；其余字节未变）
+  - webview-demo 90,901 字节 SHA-256 `426dc9af3de733904569fd4d402ec0eaf02a9a66f30f36eb25779df990f2972e`（与 D-INT-56 逐字节同——其 $code 方法里没有落在 ≥16 寄存器的纯写目标）
+  - tts-demo 86,942 字节 SHA-256 `d7e00e9a6abf21824ddce23cb161c1d32e370dba51d34ae462c5fdb05c01b653`（同上，未变）
+  - permission-demo 84,042 字节 SHA-256 `dd35917b23ba8f90285ef4e0a4389f7483a22852a12486d7011bd97676951d6d`（同上，未变）
+  - code-a-demo 85,045 字节 SHA-256 `c0963cb2a96083c57eabe26aa99e232c7855184aaefc2b178d197836343fc321`（同上，未变）
+  - res-e2e 82,415 字节 SHA-256 `cd74ec445056849974e0fe6210e4777c3a06d54d13b73475b0e5c18f9eceb0ac`（DEX 1,824 字节 SHA `2a44e8e5…` 与 D-INT-56 逐字节同；APK SHA 变只因重建脚手架生成了新调试密钥）
+  - tampered-v2 90,901 字节 SHA-256 `3dda1c7c14c426240635d8650439a77caf8b1ef68ead295c250d565b71939abb`（由未变的 webview-demo 派生，与 D-INT-56 完全一致）
+- 三重验证（LC_ALL=C.UTF-8）全过：6 个正常包 `tiecc verify-apk` PASS + apksigner `--verbose` `Verifies` + aapt2 包名正确；tampered-v2 的 `tiecc verify-apk` FAIL（预期）+ apksigner `DOES NOT VERIFY`，与 V18 负向预期一致。
+- W12 清单 SHA 已刷新为本节的新 SHA（见 W12-CHECKLIST.md）。
+- 未动项与保留缺口：V14 冷启动已知风险未动。`$code` 的 `iget-object` 开放问题按 D-INT-56 的结论处理（活动字段已物化为载体 Activity 实例字段，字段引用已改写为载体类），不另起设计。
+- 附记（重打插曲）：首轮重打在 `~` 下跑脚本，5 个演示包报 TD-F-301 未编出（`build-apk` 相对当前工作目录解析 stdlib/绑定，`WebView`/`TextToSpeech` 类型与 `创建完毕` 事件找不到）；在仓内重跑即成。另：VM 重启清空 /tmp（构建目录与 apt 交叉工具链全失），重建构建目录并重装工具链后全量重跑才得 4519——第一遍全量 4472 是 `aarch64-linux-gnu-readelf` 缺失致 native 套件尾部崩溃（809 通过、0 失败，属环境问题，非回归）。

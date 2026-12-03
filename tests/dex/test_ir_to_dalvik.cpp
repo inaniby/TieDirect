@@ -891,6 +891,150 @@ static void test_code_field_without_context_keeps_owner() {
   }
 }
 
+// D-INT-57: a pure-write destination in a register >= 16 must not
+// be pre-read. legalize4(dest, ...) emitted `move scratch, dest`
+// before the defining instruction; for a first definition the source
+// register is Undefined and ART rejects the method ("copy-reference
+// v0<-v19 type=Undefined", overlay $code$0 @0x37). legalize_dest
+// emits no pre-read; the defining instruction writes the scratch and
+// the existing post-move copies it to dest. Shape: 14 int temps
+// (ids 0-13) occupy v3-v16, so the result (id 14) lands in v17.
+static IrFunction make_alloc_high_reg_fn() {
+  IrFunction fn;
+  fn.qualified_name = "测试.alloc_high";
+  fn.class_name = "测试";
+  fn.signature.return_type = void_type();
+  fn.signature.is_static = true;
+  fn.signature.name = "alloc_high";
+  fn.signature.qualified_name = fn.qualified_name;
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  for (int i = 0; i < 14; ++i) {
+    IrInstruction c;
+    c.op = IrOp::ConstInt;
+    c.result = temp_val(static_cast<uint32_t>(i), i32_type());
+    c.result.int_value = 2;
+    c.range = make_range(0, 10, 1);
+    bb.instructions.push_back(c);
+  }
+  IrInstruction alloc;
+  alloc.op = IrOp::Alloc;
+  alloc.result =
+      temp_val(14, class_type("android.view.WindowManager$LayoutParams"));
+  alloc.class_name = "android.view.WindowManager$LayoutParams";
+  alloc.range = make_range(0, 10, 1);
+  bb.instructions.push_back(alloc);
+  bb.instructions.push_back(insn(IrOp::Return, IrValue{}, {}));
+  fn.blocks.push_back(bb);
+  return fn;
+}
+
+static void test_alloc_high_reg_no_preread() {
+  IrModule module;
+  module.module_name = "测试";
+  Diagnostics diags;
+  CompiledMethod c =
+      compile_ir_to_dalvik(make_alloc_high_reg_fn(), module, nullptr, diags);
+  CHECK(c.ok);
+  CHECK(!diags.has_errors());
+  if (!c.ok) return;
+  // Find the new-instance (0x22): it must write scratch v0, and no
+  // move (0x01/0x04/0x07/0x02/0x05/0x08) may appear before it -- the
+  // old code emitted `move-object v0, v17` here (the 0x37 defect).
+  size_t ni = c.code.size();
+  for (size_t i = 0; i < c.code.size(); ++i)
+    if ((c.code[i] & 0xFF) == 0x22) {
+      ni = i;
+      break;
+    }
+  CHECK_MSG(ni < c.code.size(), "must emit new-instance");
+  if (ni >= c.code.size()) return;
+  CHECK_MSG(((c.code[ni] >> 8) & 0xFF) == 0,
+            "new-instance must write scratch v0");
+  bool move_before = false;
+  for (size_t i = 0; i < ni; ++i) {
+    uint16_t op = c.code[i] & 0xFF;
+    if (op == 0x01 || op == 0x02 || op == 0x04 || op == 0x05 ||
+        op == 0x07 || op == 0x08)
+      move_before = true;
+  }
+  CHECK_MSG(!move_before, "no pre-read move before new-instance");
+  // Post-move: move-object/from16 v17 <- v0 must follow.
+  bool post_move = false;
+  for (size_t i = ni + 2; i + 1 < c.code.size(); ++i) {
+    if (c.code[i] == 0x1108 && c.code[i + 1] == 0x0000) post_move = true;
+  }
+  CHECK_MSG(post_move, "post-move must copy scratch to v17");
+}
+
+static IrFunction make_neg_high_reg_fn() {
+  IrFunction fn;
+  fn.qualified_name = "测试.neg_high";
+  fn.class_name = "测试";
+  fn.signature.return_type = void_type();
+  fn.signature.is_static = true;
+  fn.signature.name = "neg_high";
+  fn.signature.qualified_name = fn.qualified_name;
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  for (int i = 0; i < 14; ++i) {
+    IrInstruction c;
+    c.op = IrOp::ConstInt;
+    c.result = temp_val(static_cast<uint32_t>(i), i32_type());
+    c.result.int_value = 2;
+    c.range = make_range(0, 10, 1);
+    bb.instructions.push_back(c);
+  }
+  IrInstruction neg;
+  neg.op = IrOp::Neg;
+  neg.result = temp_val(14, i32_type());
+  neg.operands = {temp_val(0, i32_type())};
+  neg.range = make_range(0, 10, 1);
+  bb.instructions.push_back(neg);
+  bb.instructions.push_back(insn(IrOp::Return, IrValue{}, {}));
+  fn.blocks.push_back(bb);
+  return fn;
+}
+
+static void test_neg_high_reg_no_preread() {
+  IrModule module;
+  module.module_name = "测试";
+  Diagnostics diags;
+  CompiledMethod c =
+      compile_ir_to_dalvik(make_neg_high_reg_fn(), module, nullptr, diags);
+  CHECK(c.ok);
+  CHECK(!diags.has_errors());
+  if (!c.ok) return;
+  // The neg-int (0x7b) must be `neg-int v1, v3` (scratch dest, real
+  // source); the old code emitted `move v1, v17` before it (overlay
+  // $code$0 @0x3e/0x44/0x4a, same root cause as the Alloc case).
+  size_t ni = c.code.size();
+  for (size_t i = 0; i < c.code.size(); ++i)
+    if ((c.code[i] & 0xFF) == 0x7b) {
+      ni = i;
+      break;
+    }
+  CHECK_MSG(ni < c.code.size(), "must emit neg-int");
+  if (ni >= c.code.size()) return;
+  CHECK_MSG(c.code[ni] == 0x317b, "neg-int must be v1, v3");
+  bool move_before = false;
+  for (size_t i = 0; i < ni; ++i) {
+    uint16_t op = c.code[i] & 0xFF;
+    if (op == 0x01 || op == 0x02 || op == 0x04 || op == 0x05 ||
+        op == 0x07 || op == 0x08)
+      move_before = true;
+  }
+  CHECK_MSG(!move_before, "no pre-read move before neg-int");
+  // Post-move: move/from16 v17 <- v1 must follow.
+  bool post_move = false;
+  for (size_t i = ni + 1; i + 1 < c.code.size(); ++i) {
+    if (c.code[i] == 0x1102 && c.code[i + 1] == 0x0001) post_move = true;
+  }
+  CHECK_MSG(post_move, "post-move must copy scratch to v17");
+}
+
 int main() {
   test_compile_add();
   test_compile_branch();
@@ -905,6 +1049,8 @@ int main() {
   test_lifecycle_super_without_context_fails();
   test_code_field_rewritten_to_carrier();
   test_code_field_without_context_keeps_owner();
+  test_alloc_high_reg_no_preread();
+  test_neg_high_reg_no_preread();
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

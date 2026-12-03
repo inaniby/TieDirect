@@ -648,6 +648,20 @@ class Compiler {
     return scratch;
   }
 
+  // D-INT-57: pure-write destination legalization. legalize4 emits a
+  // pre-read move (scratch <- reg) when reg >= 16, which is correct
+  // for read operands but reads an UNDEFINED register when the
+  // destination is written for the first time (Alloc / LoadField /
+  // unary / ...): ART rejects the method ("copy-reference v0<-v19
+  // type=Undefined", overlay $code$0 @0x37). This helper never emits
+  // the pre-read; the instruction writes the scratch and the existing
+  // post-move (d -> dest) still runs. Same shape as the move-result
+  // path in emit_invoke (W10), which already does this. Read
+  // operands keep legalize4 (their value must be materialized).
+  uint16_t legalize_dest(uint16_t reg, uint16_t scratch) {
+    return reg < 16 ? reg : scratch;
+  }
+
   // ---- layout + emission ----
   // Identify handler blocks (targets of try handlers) and uncovered
   // throws, then lay out: normal blocks (IR order), epilogue, handler
@@ -988,7 +1002,9 @@ class Compiler {
         uint16_t dest = result_reg(inst);
         uint16_t arr = reg_for_value(inst.operands[0], kScratch0);
         uint16_t a = legalize4(arr, inst.operands[0].type, kScratch1);
-        uint16_t d = legalize4(dest, inst.result.type, kScratch2);
+        // D-INT-57: dest 是纯写（array-length 写结果），用
+        // legalize_dest——legalize4 的预读 move 会读未定义寄存器。
+        uint16_t d = legalize_dest(dest, kScratch2);
         emit(unit12x(kOpArrayLength, d, a));
         if (d != dest) emit_move(dest, d, inst.result.type);
         return;
@@ -997,8 +1013,11 @@ class Compiler {
         uint16_t dest = result_reg(inst);
         std::string desc =
             class_descriptor(dotted_to_binary(inst.class_name));
-        // 第 3 段 W4：off 在 legalize4 之后取（legalize4 发 move 推进 pc）。
-        uint16_t d = legalize4(dest, inst.result.type, kScratch0);
+        // 第 3 段 W4：off 在 legalize 之后取。D-INT-57：dest 是纯写
+        // （new-instance 写结果），用 legalize_dest（不发预读
+        // move）；旧 legalize4 的预读 move 曾在 dest >= 16 时读未
+        // 定义寄存器（overlay $code$0 @0x37）。
+        uint16_t d = legalize_dest(dest, kScratch0);
         uint32_t off = pc();
         emit(unit21c(kOpNewInstance, d));
         emit(0);
@@ -1018,7 +1037,8 @@ class Compiler {
           elem_desc = "Ljava/lang/Object;";
         }
         uint32_t off = 0;
-        uint16_t d = legalize4(dest, inst.result.type, kScratch1);
+        // D-INT-57: dest 是纯写（new-array 写结果），用 legalize_dest。
+        uint16_t d = legalize_dest(dest, kScratch1);
         uint16_t l = legalize4(len, inst.operands[0].type, kScratch2);
         // 第 3 段 W4：off 在 legalize4 之后取。
         off = pc();
@@ -1054,8 +1074,9 @@ class Compiler {
         uint16_t src = reg_for_value(inst.operands[0], kScratch0);
         std::string desc =
             class_descriptor(dotted_to_binary(inst.class_name));
-        // 第 3 段 W4：off 在 legalize4 之后取。
-        uint16_t d = legalize4(dest, inst.result.type, kScratch1);
+        // 第 3 段 W4：off 在 legalize 之后取。D-INT-57：dest 是纯写
+        // （instance-of 写结果），用 legalize_dest。
+        uint16_t d = legalize_dest(dest, kScratch1);
         uint16_t s = legalize4(src, inst.operands[0].type, kScratch2);
         uint32_t off = pc();
         emit(unit22c(kOpInstanceOf, d, s));
@@ -1156,8 +1177,9 @@ class Compiler {
         uint16_t dest = result_reg(inst);
         std::string desc =
             class_descriptor(dotted_to_binary(inst.class_name));
-        // 第 3 段 W4：off 在 legalize4 之后取。
-        uint16_t d = legalize4(dest, inst.result.type, kScratch0);
+        // 第 3 段 W4：off 在 legalize 之后取。D-INT-57：dest 是纯写
+        // （const-class 写结果），用 legalize_dest。
+        uint16_t d = legalize_dest(dest, kScratch0);
         uint32_t off = pc();
         emit(unit21c(kOpConstClass, d));
         emit(0);
@@ -1225,7 +1247,8 @@ class Compiler {
     uint32_t off = 0;
     if (is_load) {
       uint16_t dest = result_reg(inst);
-      uint16_t d = legalize4(dest, value_type, kScratch1);
+      // D-INT-57: dest 是纯写（iget 写结果），用 legalize_dest。
+      uint16_t d = legalize_dest(dest, kScratch1);
       uint16_t o = legalize4(obj_reg, obj.type, kScratch2);
       // 第 3 段 W4：off 须在 legalize4 之后取——legalize4 会发 move
       // 推进 pc；先取 off 会使字段引用 fixup 写到指令位（自验 29）。
@@ -1280,7 +1303,8 @@ class Compiler {
     uint32_t off = 0;
     if (is_load) {
       uint16_t dest = result_reg(inst);
-      uint16_t d = legalize4(dest, value_type, kScratch0);
+      // D-INT-57: dest 是纯写（sget 写结果），用 legalize_dest。
+      uint16_t d = legalize_dest(dest, kScratch0);
       // 第 3 段 W4：off 须在 legalize4 之后取（同 emit_field_access）。
       off = pc();
       emit(unit21c(op, d));
@@ -1317,7 +1341,8 @@ class Compiler {
                           : elem_put_opcode(elem_type);
     if (is_load) {
       uint16_t dest = result_reg(inst);
-      uint16_t d = legalize4(dest, elem_type, kScratch2);
+      // D-INT-57: dest 是纯写（aget 写结果），用 legalize_dest。
+      uint16_t d = legalize_dest(dest, kScratch2);
       uint16_t a = legalize4(arr, inst.operands[0].type, kScratch0);
       uint16_t i = legalize4(idx, inst.operands[1].type, kScratch1);
       // aget is 23x: unit0 = opcode | (AA << 8), unit1 = BB | (CC << 8).
@@ -1510,7 +1535,9 @@ class Compiler {
       }
     }
     // 12x: unit0 = opcode | (AA << 8) | (BB << 12).
-    uint16_t d = legalize4(dest, rt, kScratch1);
+    // D-INT-57: dest 是纯写（一元运算写结果），用 legalize_dest
+    // （overlay $code$0 @0x3e/0x44/0x4a 的 neg-int 同款预读）。
+    uint16_t d = legalize_dest(dest, kScratch1);
     uint16_t s = legalize4(src, inst.operands[0].type, kScratch2);
     emit(unit12x(op, d, s));
     if (d != dest) emit_move(dest, d, rt);
@@ -1535,8 +1562,9 @@ class Compiler {
     uint16_t lhs = reg_for_value(inst.operands[0], kScratch0);
     uint16_t rhs = reg_for_value(inst.operands[1], kScratch1);
     uint16_t if_op = compare_branch_opcode(inst.op);
-    // const/4 dest, 0
-    uint16_t d = legalize4(dest, inst.result.type, kScratch2);
+    // const/4 dest, 0. D-INT-57: dest 是纯写（比较写结果），用
+    // legalize_dest。
+    uint16_t d = legalize_dest(dest, kScratch2);
     emit(unit11n(kOpConst4, d, 0));
     // if-<cond> lhs, rhs, L1 (2 units, fixup to the next pc + 1)
     uint16_t l = legalize4(lhs, lt, kScratch0);
@@ -1593,7 +1621,8 @@ class Compiler {
     emit(static_cast<uint16_t>(lhs | (rhs << 8)));
     // Now compare tmp against 0 with the integer branch.
     uint16_t if_op = compare_branch_opcode(inst.op);
-    uint16_t d = legalize4(dest, inst.result.type, kScratch1);
+    // D-INT-57: dest 是纯写（cmp 比较写结果），用 legalize_dest。
+    uint16_t d = legalize_dest(dest, kScratch1);
     emit(unit11n(kOpConst4, d, 0));
     // if-<cond> tmp, 0, L1 — but if-* compares two registers; use
     // a zero register (const/4 v0, 0 is already there... use scratch).
@@ -1621,7 +1650,8 @@ class Compiler {
       emit_move(dest, src, dst_t);
       return;
     }
-    uint16_t d = legalize4(dest, dst_t, kScratch1);
+    // D-INT-57: dest 是纯写（转换写结果），用 legalize_dest。
+    uint16_t d = legalize_dest(dest, kScratch1);
     uint16_t s = legalize4(src, src_t, kScratch2);
     emit(unit12x(op, d, s));
     if (d != dest) emit_move(dest, d, dst_t);
@@ -2110,7 +2140,8 @@ class Compiler {
         class_descriptor(dotted_to_binary(inst.class_name));
     uint16_t dest = result_reg(inst);
     uint32_t off = pc();
-    uint16_t d = legalize4(dest, inst.result.type, kScratch0);
+    // D-INT-57: dest 是纯写（new-instance 写结果），用 legalize_dest。
+    uint16_t d = legalize_dest(dest, kScratch0);
     emit(unit21c(kOpNewInstance, d));
     emit(0);
     ref_fixups_.push_back(
