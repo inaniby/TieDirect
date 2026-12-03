@@ -4078,3 +4078,54 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
 - W12 清单 SHA 已刷新为本节的新 SHA（见 W12-CHECKLIST.md）。
 - 未动项与保留缺口：V14 冷启动已知风险未动。`$code` 的 `iget-object` 开放问题按 D-INT-56 的结论处理（活动字段已物化为载体 Activity 实例字段，字段引用已改写为载体类），不另起设计。
 - 附记（重打插曲）：首轮重打在 `~` 下跑脚本，5 个演示包报 TD-F-301 未编出（`build-apk` 相对当前工作目录解析 stdlib/绑定，`WebView`/`TextToSpeech` 类型与 `创建完毕` 事件找不到）；在仓内重跑即成。另：VM 重启清空 /tmp（构建目录与 apt 交叉工具链全失），重建构建目录并重装工具链后全量重跑才得 4519——第一遍全量 4472 是 `aarch64-linux-gnu-readelf` 缺失致 native 套件尾部崩溃（809 通过、0 失败，属环境问题，非回归）。
+
+## D-INT-58：虚表槽位目标空串致 .so 带强未定义符号 td_，真机 dlopen 失败
+
+- 真机证据（用户 2026-12-03 23:18，webview-demo 新包 SHA `426dc9af…`，PID 14141，全新安装目录）：`java.lang.UnsatisfiedLinkError: Unable to load native library ".../libwebviewdemo.so": dlopen failed: cannot locate symbol "td_" referenced by ".../libwebviewdemo.so"...`，调用链 `NativeActivity.onCreate(NativeActivity.java:178)` ← `com.example.webviewdemo.TieDirectActivity.onCreate(Unknown Source:53)`。DEX 侧已过（D-INT-55 修完后 onCreate 能跑到 loadNativeCode），现在是原生侧 .so 载入失败，应用完全起不来。tts 与 overlay 的 .so 都正常加载。
+- 诊断（包内字节证据）：
+  - 从 `stage3/webview-demo.apk` 取出 `libwebviewdemo.so`，`llvm-readelf --dyn-syms` 见强未定义符号 `td_`（dynsym idx 4，NOTYPE GLOBAL UND）；唯一引用它的重定位在 `.data.rel.ro` 虚地址 0x13608（R_AARCH64_ABS64），是网页演示类虚表的最后一槽（槽 26）。
+  - 虚表 28 项已全解码：桥接 vtable（`Java_..._nativeJs_1问候` + 桥接.问候/普通方法）+ 网页演示 vtable（18 个基类活动方法 + 7 个自有方法：准备界面、5 个事件处理函数、最后一槽空）。
+  - 六个包全查：`td_` 强 UND 只在 webview-demo 与 code-a-demo 的 .so 里；tts/overlay/permission/res-e2e 只有弱未定义 `__td_js_method_count` / `__td_js_methods`（WEAK，加载时解为 0，不拦 dlopen）。恰好只有 webview 与 code-a 的源码含 `onCreate` 生命周期覆写，相关性完整。
+- 根因（两层）：
+  1. `Desugar::signature_from_descriptor`（`src/hir/desugar.cpp:972`）只填 `sig.name`，从不填 `sig.qualified_name`；三处合成函数点（匿名类方法 ~1743、lambda 方法 ~1806、生命周期覆写 ~1869）只设 `fn->qualified_name`，不设 `fn->signature.qualified_name`——而 `hir_builder.cpp` 对全部普通方法都回填（347/416/515/544/569/1767 行）。IR 经 `ir_signature_from`（`src/ir/ir.cpp:217`）原样透传空串。
+  2. 后端虚表发射（`src/backend-aarch64/aarch64_backend.cpp:740`）用 `method.signature.qualified_name` 作重定位目标 → `mangle_name("")` = `"td_"`；且生命周期覆写原生侧本就不编译（`:289` 跳过、`:892` 不导出，W4 设计：体是 DEX 方法），目标符号根本不存在，仍被加入 `undefined_symbols`。
+  - 只修第 1 层不够——修完名后目标会变成 `td__...onCreate`，仍无原生定义，dlopen 照样失败；必须同时让无原生定义的槽位发空指针（与虚表注释“空洞即空指针”一致；原生侧永远不会虚调用生命周期覆写，只由 ART 经 DEX 方法调用，空指针槽位不可达）。
+- 为什么主机没抓住：D-INT-55 之前 DEX 校验先死、走不到 dlopen（被上层失败掩盖，同 D-INT-57 模式）；主机套件与自验从不真正 dlopen .so（无 Android 动态链接器），未定义符号只有真机加载能撞出来。
+- 修复（提交 `8c641e9`）：
+  - `src/hir/desugar.cpp` 三处：匿名类方法、lambda 方法、生命周期覆写合成点各加 `fn->signature.qualified_name = fn->qualified_name;`。
+  - `src/backend-aarch64/aarch64_backend.cpp` 虚表循环：目标不在 `defined_symbols` 时跳过重定位、槽位置空。`defined_symbols` 在函数发射时填完（`:337`），虚表循环在 `:714` 之后，顺序无问题。
+  - 新增 V-S10（失败码 PKG-454，已核对 PKG-450/451/452/453 均被占用）：`src/packaging/linker.h` / `linker.cpp` 新增 `elf_undefined_strong_symbols`（只读 DYNSYM、SHN_UNDEF、绑定非弱）与 `elf_defined_symbols`；`src/packaging/apk_verify.cpp` 新增 V-S10 检查块：每个 .so 条目的强未定义符号必须能在本 .so、APK 内同名 DT_NEEDED .so 或 NDK sysroot 的 DT_NEEDED 库里解析到；弱未定义不拦；NDK 未找到时整项跳过（V-S9 同款）；任一 DT_NEEDED 库在 sysroot 与 APK 内都找不到时该 .so 跳过并注明。NDK 库符号取全部 API 级别 stub 的并集（API 级别差异是另一类检查）。`build-apk` 流程内跑 `verify_apk_bytes`（`packaging.cpp:188`），V-S10 失败会在出包时直接拦住。`verify-apk` 打印 12 行（新增 `.so 未定义符号` 行）。
+- 回归测试：
+  - HIR（`tests/hir/test_hir.cpp`，+1）：`test_java_lifecycle_oncreate_hir` 断言脱糖后生命周期覆写函数的 `signature.qualified_name == "示例.演示.主窗口.onCreate"`。
+  - 后端（`tests/backend-aarch64/test_backend.cpp`，新增 `test_vtable_lifecycle_override_null_slot`）：虚表含生命周期覆写方法（`is_lifecycle_override=true`，不发原生函数）→ 7 槽、6 个重定位、slot 6 无重定位且 8 字节为 0、无未定义符号指向 onCreate、无 `"td_"`。
+  - 打包（`tests/packaging/test_packaging.cpp`，+7 检查点 + 新 fixture `tests/packaging/fixtures/app_undef.c`）：V-S10 正向（`seam_so` 通过）与负向（引用未定义 `td_` 的 .so 组装 APK 后自验 FAIL 且报 PKG-454）；强未定义检测器认出 `td_` 且不把弱未定义当作强符号。`verify_apk_bytes` 的 `items.size()` 断言由 9 改为 10；cli verify 期望输出按 12 行更新；permission 套件计数 10→11。
+  - 附带修复（测试暴露）：仓内陈旧 `build/`（2026-12-03 03:28 的 `c5f3ffa` 版 tiecc）在 `find_tiecc` 里优先于 /tmp 构建，致 `run_all` 聚合里 permission 套件误用旧二进制（无 V-S10 行，ok_rows=10）；已删该 `build/` 目录（gitignored 构建产物，可再生），permission 套件改走 `/tmp/tiedirect-s2`。
+  - 全量套件 **4729/4729**（基线 4519；binding 164、cli 100、dex 1767、hir 48、ir 166、lexer 7、manifest 138、packaging 258、parser 9、permission 5、runtime 814、sema 194、backend-aarch64 1011 + 外部 47、e2e 1；只涨不掉）。
+- 负向对照：旧 webview .so（22:53 包，`~/workspace/dint58/apk/lib/arm64-v8a/libwebviewdemo.so`）装进无签名 APK，新 V-S10 下复验为 FAIL（`.so lib/arm64-v8a/libwebviewdemo.so 有无法解析的强未定义符号：td_`）——新检查精确命中本缺陷。新包三 .so（webview/code-a/tts）V-S10 均为 ok（35 个强未定义符号均可解析）；新 webview .so dynsym 共 36 个 UND，0 个叫 `td_`。
+- 六包 + 篡改包重打（同 D-INT-57 配方，`tiecc build-apk --android-jar <真实 jar>`；res-e2e 按 W8/CLI 测试配方重建，tampered-v2 按 D-INT-50 配方从新 webview-demo 派生）：
+  - webview-demo 90,837 字节 SHA-256 `4059c4cb5a233bcb9c942dced1f65c0bd6f9080dc4a704d3cafa8721dd12bba5`（90,901→90,837）
+  - tts-demo 87,054 字节 SHA-256 `ecf1bf12489ca5ba8901263786c6b573f0b5db0629f1ecb88bcb74b4a144a213`（86,942→87,054，演示修复所致，见下）
+  - overlay-demo 84,650 字节 SHA-256 `35b114fe290f00eb0abf80506d878616003e41d40da37ba79b3e2219fcda62db`（未变）
+  - permission-demo 84,042 字节 SHA-256 `dd35917b23ba8f90285ef4e0a4389f7483a22852a12486d7011bd97676951d6d`（未变）
+  - code-a-demo 84,997 字节 SHA-256 `c7a1b7164bbb385f1cd7aba13215af915286eda45ab5a1acf050f2e5d592c4ee`（85,045→84,997）
+  - res-e2e 82,420 字节 SHA-256 `49b0b3a843a96a1118ef37f35b87bef9c51dc89ac11e0bcc5225003bd57a69cc`（DEX 1,824 字节 SHA `2a44e8e5…` 与 D-INT-57 逐字节同；APK SHA 变只因新调试密钥）
+  - tampered-v2 90,837 字节 SHA-256 `b228c3b8cb16fbe866f4f1104908ab067af35f1765e08d48821f7aee52ea729d`（由新 webview-demo 派生）
+- 三重验证（LC_ALL=C.UTF-8）全过：6 个正常包 `tiecc verify-apk` PASS + apksigner `Verifies` + aapt2 包名正确；tampered-v2 的 `tiecc verify-apk` FAIL（预期）+ apksigner `DOES NOT VERIFY`，与 V18 负向预期一致。
+- W12 清单 SHA 已刷新为本节的新 SHA（见 W12-CHECKLIST.md）。
+- 未动项与保留缺口：V14 冷启动已知风险未动。`tiecc --version` 在本次重打时显示 `8c641e9`（D-INT-58 提交哈希，cmake 配置时固化）。
+- 附记（环境）：本轮中途 VM 重启清空 /tmp（构建目录与 apt 交叉工具链、Java 21 全失）与一次 apt 锁占用；按 AGENTS.md 重装工具链（Java 21.0.13.1、aarch64-linux-gnu-gcc 13.3.0、readelf 恢复）并重建构建目录后，全量重跑才得 4729——首轮全量因测试暴露的两个问题（cli 期望输出未更新、仓内陈旧 build/ 误导 permission 套件）报 4719 通过 + 10 失败，修完期望输出并删陈旧 build/ 后重跑全绿。
+
+### tts-demo：onInit status -1（手机侧无 TTS 引擎，非编译器 bug）
+
+- 真机证据（用户 2026-12-03 23:17，tts-demo 新包 SHA `d7e00e9a…`，PID 4163）：.so 正常加载，cache 全 ok，四个 TTS 回调 native 全注册成功，`activity handle set`，全 log 无 VerifyError、无 FATAL；`$code$0` 执行，`new TextToSpeech` 构造完成，`nativeOnTtsInit` 回调触发，随后 event 14 分发、“语音合成就绪”，Activity 正常 resume。问题：`I TieDirect: tts init status -1`（TextToSpeech.ERROR = -1）。
+- 定性：**手机侧原因**。依据：(1) 构造器跑完、onInit 正常回调，证明 Context（D-INT-56 改完的载体 Activity 实例）与监听器都合法——Context 坏会在构造器里 SIGSEGV（D-INT-56 原样），不会走到干净的 onInit(-1)；(2) status 由框架的 TTS 引擎服务绑定返回，运行时只是原样转发（`src/runtime/td_runtime.c:2153` 的 `td_log(0, "tts init status %d", status)`）；(3) 用户 2026-12-03 23:39 确认：设置 → 语言页语音一栏只有“语音输入 / Muse”，没有“文字转语音输出”入口，机上没有可用的 TTS 引擎——与 -1 对得上。
+- 用户侧检查方法：`adb shell pm list packages | grep -i tts`（看装了哪些 TTS 引擎包）、`adb shell settings get secure tts_default_synth`（默认引擎）、`adb shell dumpsys texttospeech`（绑定的引擎与可用语音），或设置 → 系统 → 语言和输入法 → 文字转语音输出 → 首选引擎。
+- 演示侧修复（提交 `3a42de9`，单独提交，非编译器 bug，无 D-INT 编号）：`语音合成就绪(状态)` 处理原先不看 `状态`，直接打印“语音合成就绪”并调 speak；-1 时仍报就绪是假就绪。现只在 `状态 == 0`（SUCCESS）时报就绪并朗读，否则打印“语音合成失败”，不调 speak。W12 清单 V10 负向路径已按两层更新（无引擎 → 语音合成失败；有引擎无语音数据 → 语音朗读失败 u1）。
+
+### overlay-demo：addView 抛 RuntimeException（未授权，非编译器 bug；清单声明本就存在）
+
+- 真机证据（用户 2026-12-03 23:17，overlay-demo 新包 SHA `35b114fe…`，PID 10404）：.so 正常加载，cache 全 ok，`nativeOnOverlayTouch` 注册成功，`activity handle set`，全 log 无 VerifyError、无 FATAL；`$code$0` 执行。问题（onCreate 期间）：`D WindowClient: Add to mViews: android.widget.TextView{...}` 随后 `D WindowClient: get RuntimeException`、`W VRI[TieDirectActivity]: add view failed and remove related objects`——`$code$0` 调 `WindowManager.addView` 加 TextView（悬浮窗）失败；之后 DecorView 正常加上、正常 resume，应用活着、悬浮窗没出来。log 里没有该异常的 message/stack。
+- 定性：**手机侧未授权（权限侧），非编译器 bug、非窗口参数问题**。依据：(1) TYPE_APPLICATION_OVERLAY 必须持有 SYSTEM_ALERT_WINDOW 应用操作授权，未授予时 addView 抛 SecurityException（RuntimeException 子类）——与观测症状完全一致（addView 期间 RuntimeException、视图被移除、应用活着）；(2) 用户 2026-12-03 23:39 确认 overlay-demo 没有注册/申请“在其他应用的上层显示”权限；(3) 其他失败模式可排除：TextView 建成功、WindowManager 取成功、参数合法（宽高 -2、类型 2038、标志 8、格式 -3）、视图无父级、显示正常（DecorView 随后正常加上）。
+- 关键核实（推翻 23:42 的“清单里根本没有注册”）：对交付包本身做 `aapt2 dump xmltree`——`stage3/overlay-demo.apk`（SHA-256 `35b114fe290f00eb0abf80506d878616003e41d40da37ba79b3e2219fcda62db`，84,650 字节，与用户所测包一致）清单里有 `<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />`；演示源码 `examples/overlay-demo/src/main.t:19` 亦有 `@附加权限("android.permission.SYSTEM_ALERT_WINDOW")`。故清单声明层无缺口，不补声明、不占 D-INT 编号、不另提交。用户在设置里找不到入口的原因：SYSTEM_ALERT_WINDOW 的开关不在应用的常规“权限”列表页，在“特殊应用权限 / 在其他应用的上层显示”入口下。
+- 用户侧后续步骤：装新包（本轮 overlay-demo 未变，SHA 仍是 `35b114fe…`）后去设置 → 应用 → 悬浮演示 → 在其他应用的上层显示 → 允许，再测悬浮窗；或 `adb shell appops set com.example.overlaydemo SYSTEM_ALERT_WINDOW allow` 直接授权。验证：`adb shell cmd appops get com.example.overlaydemo SYSTEM_ALERT_WINDOW` 应为 allow。
+- 未做项：演示本身未加“主动跳设置页申请”（`Settings.canDrawOverlays` 检查 + 跳 `ACTION_MANAGE_OVERLAY_PERMISSION`）——W12 V10/V11 既定验收就是手动授予，且该能力是新框架功能、不是本次失败的成因；记为后续体验改善项，不在本轮做。W12 清单 V11 步骤 1 已按实测修正（未授权时 addView 抛 RuntimeException、视图被移除、应用不崩溃；原“不报错”说法与 log 不符）。
