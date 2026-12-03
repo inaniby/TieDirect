@@ -3980,3 +3980,35 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
   class_def，ART 能否执行此类 iget 仍是 D-INT-49 报告里的开放问
   题，须另立设计，主机扫查（只查寄存器类型）证明不了真机行为，
   以 W12 V8 真机为准。
+
+## D-INT-55：生命周期覆写 super 调用指向无 class_def 的结绳父类（ART 拒验 onCreate，webview/code-a-demo 启动即 FATAL）
+
+- 真机证据（用户 2026-12-03 20:29:53，webview-demo 新包 SHA `e32087c2…`，全新安装目录）：
+  `java.lang.VerifyError: Verifier rejected class com.example.webviewdemo.TieDirectActivity: void ...onCreate(android.os.Bundle) failed to verify: [0x2] 'this' argument 'Reference: com.example.webviewdemo.TieDirectActivity' not instance of 'Unresolved Reference: 结绳.安卓.活动'`。
+  调用链 `Class.newInstance` ← `AppComponentFactory.instantiateActivity` ← `Instrumentation.newActivity` ← `performLaunchActivity`。DEX 已能加载（D-INT-48/54 的问题已过），现在是 Activity 类本身校验失败，应用完全起不来。
+- 根因：包内 DEX 字节证实——`TieDirectActivity` 的 class_def superclass 本身正确（`Landroid/app/NativeActivity;`），错的是 `onCreate` 方法体开头的 `invoke-super`：0x2 处 `invoke-super {v3, v4}, L结绳/安卓/活动;.onCreate:(Landroid/os/Bundle;)V`。
+  来源：`src/backend-dex/ir_to_dalvik.cpp` 的 CallSuper 分支按 `fn_.class_name`（源码类 `示例.网页演示.网页演示`）在 `module_.classes` 里找基类（`结绳.安卓.活动`）作 super 目标；但该覆写方法实际落在载体 `TieDirectActivity` 上，其 DEX 父类是 NativeActivity，而 `结绳.安卓.活动` 在 DEX 里没有 class_def，ART 校验 `this`（父链 NativeActivity→Activity）不是它的实例，直接失败。
+  注：ir_builder.cpp:2290 的注释早已写明设计意图——“DEX 后端把目标解析为载体的直接父类（NativeActivity → Activity 链）”——实现未兑现。
+  另：super 目标必须是 NativeActivity 而不是 Activity——NativeActivity 确实覆写了 onCreate（加载 .so），指到 Activity 会跳过 .so 加载。
+- 影响范围：code-a-demo 同款（`TieDirectActivity.onCreate` 0x2 亦为 `L结绳/安卓/活动;.onCreate`，源码 `super.onCreate` 两处，注释且明言“须先调 super.onCreate，否则 NativeActivity 的 onCreate 不跑”）——D-INT-55 影响 webview + code-a，不只 webview。tts/overlay 无生命周期覆写（源码 grep `super`：仅 webview 1 处、code-a 2 处），故无此问题；overlay 的 TieDirectActivity 正常启动与此一致。
+- 为什么主机没抓住：发射器自验与独立校验器（dex_verify.cpp:950）只核对 invoke-super 的目标方法与调用方“同名同 proto”，不核对声明类是否可解析（有 class_def 或为平台类）；主机套件里也没有“super 目标可解析”的断言。又是“检查只查一半”的同类缺口（D-INT-30/36/48/50/52 一脉）。
+- 修复（提交 `d291bce`，设计含义见下）：
+  - `src/backend-dex/ir_to_dalvik.h`：新增 `DexCodeContext`（`lifecycle_super_binary`），`compile_ir_to_dalvik` 加可选第 5 参（默认 null，旧调用方不动）。
+  - `src/backend-dex/ir_to_dalvik.cpp`：Compiler 持 context；CallSuper 分支：生命周期覆写时用 context 的父类（无 context → TD-I-102 fail-closed，不再静默发向源码父类）；非生命周期（合成类 functional 方法）走旧查找。
+  - `src/backend-dex/synth_classes.cpp`：生命周期循环传 `activity->super_name`（即 kActivitySuper = `android/app/NativeActivity`）。
+  - 方案 (a)（载体直接继承 NativeActivity，Tiecode 活动类生命周期改走原生侧调用——覆写方法体仍由 DEX 发，但 super 目标取载体父类）。方案 (b)（给 Tiecode 活动类发 DEX 桥接 class_def）未取：桥接类须带字段与构造链，改动面大；且字段交待问题（D-INT-49 开放问题）由 D-INT-56 另行决策，不在此轮搭桥。
+- 回归测试：
+  - `tests/dex/test_ir_to_dalvik.cpp` 增 2 例（10 检查点）：正例——手写生命周期覆写 onCreate（源码类基 `结绳.安卓.活动`）+ context（NativeActivity），断言 invoke-super 的方法引用 fixup 类为 `Landroid/app/NativeActivity;`、方法 onCreate、proto `(Landroid/os/Bundle;)V`、含 0x6f；负向对照——无 context 编译失败、报 TD-I-102（旧代码会静默发出不可解析的引用并通过）。
+  - 独立断言（不共用发射器表）：`~/workspace/dint555657/verify_code.py` 新增 SUPER-ERROR 检查——全方法扫 invoke-super（0x6f/0x75），声明类须为平台类（android/java/javax/dalvik/kotlin/androidx）或本 DEX 有 class_def。校准：未修包 webview 与 code-a 各 1 处 SUPER-ERROR（均为 onCreate@0x2 → `L结绳/安卓/活动;`），其余包 0 处。
+  - 全量套件 **4475/4475**（基线 4465，新增 10 检查点；dex 1735/0，test_ir_to_dalvik 77/0）。
+- 六包 + 篡改包重打（`tiecc build-apk --android-jar <真实 jar>`；res-e2e 按 W8/CLI 测试配方重建，tampered-v2 按 D-INT-50 配方从新 webview-demo 派生）：
+  - webview-demo 90,745 字节 SHA-256 `bb0cd91598cfed57b0f622fc9252a9f0027846f85933c262b94854958a660824`（DEX 5,048→5,016 字节，invoke-super 目标改了）
+  - tts-demo 86,770 字节 SHA-256 `98798ecf588a7a28bea25cc303d99e5fe1a87e920628d5bd1e90582d9650ef88`（未变，DEX 与 D-INT-54 逐字节同）
+  - overlay-demo 84,498 字节 SHA-256 `95c1d91fef3dad1e07eecfcaef03e7d406b076e563d5f8ab251b35be36c5db49`（未变，DEX 与 D-INT-54 逐字节同）
+  - permission-demo 83,946 字节 SHA-256 `6b971e429728760426400fe0255d35678355ceb9fa069ad9d179e59255c97d2f`（未变）
+  - code-a-demo 84,873 字节 SHA-256 `ed7713e09f930b4bb428c5aa104b24bc72c3d0d328fcc8df1d13231a11e752d7`（DEX 同改）
+  - res-e2e 82,260 字节 SHA-256 `361c2e444f2de0a1c938b841b6e24e565b62c4d27a0494fbb0c40af270c710cc`（APK SHA 变只因重建脚手架生成了新调试密钥，包内 classes.dex 1,760 字节 SHA `c97a326d…` 与 D-INT-54 逐字节同）
+  - tampered-v2 90,745 字节 SHA-256 `8b4cd5e096f00e26d32a6930d9ed46df4da9157e0d38af0bfca0179fcfb91950`（由新 webview-demo 派生）
+- 三重验证（LC_ALL=C.UTF-8）全过：6 个正常包 `tiecc verify-apk` PASS + apksigner `--verbose` `Verifies` + aapt2 包名正确；tampered-v2 的 `tiecc verify-apk` FAIL（预期，v2 RSA 签名未通过）+ apksigner `DOES NOT VERIFY`，与 V18 负向预期一致。扩展扫查器六包 0 super-errors、0 invoke 实参错配；overlay 的 4 处 UNDEF-MOVE（D-INT-57）未动，见下轮。
+- W12 清单 SHA 已刷新为本节的新 SHA（见 W12-CHECKLIST.md）。
+- 未动项与保留缺口：V14 冷启动已知风险未动。`$code` 的 `iget-object` 开放问题未动——webview onCreate 的 `#网页` iput/iget 与 tts `$code$0` 的 `#语音` iput/iget 仍指向无 class_def 的 Tiecode 活动类，ART 运行时能否执行此类字段访问仍是 D-INT-49 报告里的开放问题，由 D-INT-56 首次落地决策，不在本节另立设计。

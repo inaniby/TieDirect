@@ -74,15 +74,31 @@ struct CompiledMethod {
   bool ok = true;
 };
 
+// Enclosing DEX context for one compiled method (stage-3 D-INT-55):
+// the carrier Activity that hosts a lifecycle override. All fields
+// empty = no carrier context (plain $code / functional methods and
+// tests that do not set it).
+struct DexCodeContext {
+  // 生命周期覆写 super 调用的 DEX 目标：载体 Activity 的直接父类
+  // 二进制名，如 "android/app/NativeActivity"。生命周期覆写必须传；
+  // 缺失时编译报错（TD-I-102），不静默发向源码父类的 invoke-super
+  // （D-INT-55：源码父类 结绳.安卓.活动 在 DEX 里无 class_def，
+  // ART 校验 onCreate 开头的 invoke-super 即失败）。
+  std::string lifecycle_super_binary;
+};
+
 // Compile one IR function to Dalvik. `fn` is a $code method, a
 // lifecycle override, or an anon functional method. `bindings`
 // resolves binding method/field refs (may be null for tests that
 // only use framework classes). On failure ok=false and diags carries
 // TD-I-102 (or TD-D-107 for a missing descriptor).
+// `context` (may be null) carries the carrier Activity info a
+// lifecycle override needs; see DexCodeContext.
 CompiledMethod compile_ir_to_dalvik(const IrFunction& fn,
                                     const IrModule& module,
                                     const BindingTable* bindings,
-                                    Diagnostics& diags);
+                                    Diagnostics& diags,
+                                    const DexCodeContext* context = nullptr);
 
 // Patch the ref fixups of a compiled method into `code` using the
 // built tables. Returns false (with TD-D-109) when a ref is missing.

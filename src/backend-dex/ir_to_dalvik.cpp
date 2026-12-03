@@ -304,8 +304,13 @@ namespace {
 class Compiler {
  public:
   Compiler(const IrFunction& fn, const IrModule& module,
-           const BindingTable* bindings, Diagnostics& diags)
-      : fn_(fn), module_(module), bindings_(bindings), diags_(diags) {}
+           const BindingTable* bindings, Diagnostics& diags,
+           const DexCodeContext* context = nullptr)
+      : fn_(fn),
+        module_(module),
+        bindings_(bindings),
+        diags_(diags),
+        context_(context) {}
 
   CompiledMethod run() {
     CompiledMethod out;
@@ -333,6 +338,7 @@ class Compiler {
   const IrModule& module_;
   const BindingTable* bindings_;
   Diagnostics& diags_;
+  const DexCodeContext* context_ = nullptr;  // D-INT-55: carrier info
 
   // ---- register allocation ----
   std::map<uint32_t, uint16_t> slot_reg_;
@@ -1833,21 +1839,39 @@ class Compiler {
         return false;
       }
       std::string super_binary;
-      // The enclosing class is fn.class_name; its super is resolved
-      // via the module's class table.
-      for (const IrClass& cls : module_.classes) {
-        if (cls.qualified_name == fn_.class_name) {
-          super_binary = dotted_to_binary(cls.base_name);
-          break;
+      // D-INT-55: a lifecycle override is emitted onto the carrier
+      // Activity (TieDirectActivity), whose DEX superclass is the
+      // carrier's direct super (NativeActivity), NOT the source
+      // class's Tiecode base (结绳.安卓.活动, which has no class_def
+      // in the DEX: ART rejects the invoke-super at verification and
+      // the app never starts). The caller (synth_classes) supplies
+      // that super via the context; without it the compile fails
+      // closed instead of silently emitting the unresolvable ref.
+      if (fn_.is_lifecycle_override) {
+        if (context_ == nullptr ||
+            context_->lifecycle_super_binary.empty()) {
+          error(inst.range,
+                "生命周期覆写的 super 调用缺少载体父类上下文（D-INT-55）");
+          return false;
         }
-      }
-      if (super_binary.empty() && bindings_ != nullptr) {
-        // The enclosing class may be a synthetic class (its super is
-        // in the module's synthetic_classes).
-        for (const IrSyntheticClass& sc : module_.synthetic_classes) {
-          if (sc.qualified_name == fn_.class_name) {
-            super_binary = dotted_to_binary(sc.super_name);
+        super_binary = context_->lifecycle_super_binary;
+      } else {
+        // The enclosing class is fn.class_name; its super is resolved
+        // via the module's class table.
+        for (const IrClass& cls : module_.classes) {
+          if (cls.qualified_name == fn_.class_name) {
+            super_binary = dotted_to_binary(cls.base_name);
             break;
+          }
+        }
+        if (super_binary.empty() && bindings_ != nullptr) {
+          // The enclosing class may be a synthetic class (its super is
+          // in the module's synthetic_classes).
+          for (const IrSyntheticClass& sc : module_.synthetic_classes) {
+            if (sc.qualified_name == fn_.class_name) {
+              super_binary = dotted_to_binary(sc.super_name);
+              break;
+            }
           }
         }
       }
@@ -2112,8 +2136,9 @@ class Compiler {
 CompiledMethod compile_ir_to_dalvik(const IrFunction& fn,
                                     const IrModule& module,
                                     const BindingTable* bindings,
-                                    Diagnostics& diags) {
-  Compiler c(fn, module, bindings, diags);
+                                    Diagnostics& diags,
+                                    const DexCodeContext* context) {
+  Compiler c(fn, module, bindings, diags, context);
   return c.run();
 }
 

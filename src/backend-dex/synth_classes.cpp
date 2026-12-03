@@ -266,7 +266,13 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
     }
     // 第 3 段 W4：生命周期覆写方法体直接编译为载体 Activity 子类
     // 的方法体（不进合成方法；W3 的 return-void 桩体已替换）。
-    CompiledMethod compiled = compile_ir_to_dalvik(fn, ir, bindings, diags);
+    // D-INT-55：覆写体内的 super 调用须以载体 Activity 的 DEX 父类
+    // （NativeActivity）为目标，不是源码类的结绳父类（无 class_def，
+    // ART 校验即拒）；父类经 DexCodeContext 传进编译器。
+    DexCodeContext ctx;
+    ctx.lifecycle_super_binary = activity->super_name;
+    CompiledMethod compiled =
+        compile_ir_to_dalvik(fn, ir, bindings, diags, &ctx);
     if (!compiled.ok) return false;
     CarrierMethod m;
     m.name = name;

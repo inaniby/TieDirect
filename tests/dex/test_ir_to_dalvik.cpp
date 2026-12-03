@@ -703,6 +703,99 @@ static void test_invoke_range_many_consts() {
   }
 }
 
+// D-INT-55: lifecycle override super call must target the carrier
+// Activity's DEX superclass (NativeActivity), not the source class's
+// Tiecode base (结绳.安卓.活动, which has no class_def in the DEX:
+// ART rejects the invoke-super at verification and the app never
+// starts). webview-demo and code-a-demo both carry such an override
+// (super.onCreate); tts/overlay do not.
+static IrFunction make_lifecycle_oncreate_fn() {
+  IrFunction fn;
+  fn.qualified_name = "示例.网页演示.网页演示.onCreate";
+  fn.class_name = "示例.网页演示.网页演示";
+  fn.is_lifecycle_override = true;
+  fn.signature.return_type = void_type();
+  fn.signature.is_static = false;
+  fn.signature.has_this = true;
+  fn.signature.this_type = class_type("示例.网页演示.网页演示");
+  fn.signature.params = {class_type("android.os.Bundle")};
+  fn.signature.name = "onCreate";
+  fn.signature.qualified_name = "示例.网页演示.网页演示.onCreate";
+  fn.params = {IrParam{"本对象", class_type("示例.网页演示.网页演示"), 0},
+               IrParam{"savedInstanceState", class_type("android.os.Bundle"),
+                       1}};
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction call;
+  call.op = IrOp::CallSuper;
+  call.symbol = "onCreate";
+  call.operands = {param_val(0, class_type("示例.网页演示.网页演示")),
+                   param_val(1, class_type("android.os.Bundle"))};
+  call.signature.return_type = void_type();
+  call.signature.params = {class_type("android.os.Bundle")};
+  call.has_signature = true;
+  call.range = make_range(0, 10, 1);
+  bb.instructions.push_back(call);
+  bb.instructions.push_back(insn(IrOp::Return, IrValue{}, {}));
+  fn.blocks.push_back(bb);
+  return fn;
+}
+
+static IrModule make_lifecycle_module() {
+  IrModule module;
+  module.module_name = "com.example.webviewdemo";
+  IrClass cls;
+  cls.qualified_name = "示例.网页演示.网页演示";
+  cls.base_name = "结绳.安卓.活动";
+  module.classes.push_back(cls);
+  return module;
+}
+
+static void test_lifecycle_super_targets_carrier() {
+  IrModule module = make_lifecycle_module();
+  Diagnostics diags;
+  DexCodeContext ctx;
+  ctx.lifecycle_super_binary = "android/app/NativeActivity";
+  CompiledMethod c = compile_ir_to_dalvik(make_lifecycle_oncreate_fn(),
+                                          module, nullptr, diags, &ctx);
+  CHECK(c.ok);
+  CHECK(!diags.has_errors());
+  if (!c.ok) return;
+  // Exactly one method ref fixup (the invoke-super); its class must
+  // be the carrier's DEX superclass, not the Tiecode base.
+  CHECK_MSG(c.ref_fixups.size() == 1,
+            "lifecycle super must emit one method ref");
+  if (c.ref_fixups.size() == 1) {
+    CHECK_MSG(c.ref_fixups[0].kind == DexRefFixup::Kind::Method,
+              "super fixup must be a method ref");
+    CHECK_MSG(c.ref_fixups[0].class_desc == "Landroid/app/NativeActivity;",
+              "super must target the carrier DEX superclass");
+    CHECK_MSG(c.ref_fixups[0].name == "onCreate",
+              "super method name must be onCreate");
+    CHECK_MSG(c.ref_fixups[0].proto == "(Landroid/os/Bundle;)V",
+              "super proto must be onCreate(Bundle)");
+  }
+  // The invoke-super opcode (0x6f) must be present.
+  bool has_super = false;
+  for (uint16_t u : c.code)
+    if ((u & 0xFF) == 0x6f) has_super = true;
+  CHECK_MSG(has_super, "must emit invoke-super");
+}
+
+static void test_lifecycle_super_without_context_fails() {
+  IrModule module = make_lifecycle_module();
+  Diagnostics diags;
+  // Negative control: without the carrier context the old code
+  // silently emitted an invoke-super against the Tiecode base
+  // (unresolvable in the DEX); the new code fails closed (TD-I-102).
+  CompiledMethod c = compile_ir_to_dalvik(make_lifecycle_oncreate_fn(),
+                                          module, nullptr, diags);
+  CHECK_MSG(!c.ok, "lifecycle super without carrier context must fail");
+  CHECK_MSG(diags.has_errors(),
+            "missing carrier context must report an error");
+}
+
 int main() {
   test_compile_add();
   test_compile_branch();
@@ -713,6 +806,8 @@ int main() {
   test_invoke_mixed_const_args();
   test_invoke_wide_receiver_plus_const();
   test_invoke_range_many_consts();
+  test_lifecycle_super_targets_carrier();
+  test_lifecycle_super_without_context_fails();
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
