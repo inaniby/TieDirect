@@ -961,10 +961,14 @@
    golden 未更新，见实现决策），修后全绿；
    回归测试 `test_platform_no_jar_skips_verification`（空表 →
    不报错、两类照常建出）。jar 已加载但缺某类时仍正常报 TD-D-111。
-5. **0x2007 注释订正**：校验器旧注释称“0x2007 不存在”，实为
-   `ANNOTATION_SET_ITEM`（DEX 规范有此类型码，不需 4 字节对
-   齐）。已修正注释；map 循环只对九类 G14 段断言对齐的既有行为
-   不变。
+5. **0x2007 注释订正（D-INT-48 纠正：本条原结论是错的）**：W5 当时
+   称校验器旧注释“0x2007 不存在”是错的、实为 `ANNOTATION_SET_ITEM`，
+   并据此把 0x2007 写进注释与校验逻辑——该“订正”本身是错的：
+   0x2007 在 DEX 规范里根本不存在，annotation_set_item 是 **0x1003**，
+   0x2005 是 encoded_array。D-INT-48 已把发射器常量、校验器三处
+   与测试断言全部改成 0x1003（见报告末尾 D-INT-48 一节）；本条原文
+   保留作教训，不再改写历史。map 循环只对九类 G14 段断言对齐的既有
+   行为不变（0x1003 与 0x2004 同 0x2007 一样不须 4 字节对齐）。
 6. **项 132 的 set_off==0 合法**：注解目录里集偏移 0 即“该字段/
    方法无注解集”（规范允许；旧测试 `craft_ann_dir_dex` 正是此
    形态）。项 132 初版曾拒 set_off==0，测试失败后按规范修正
@@ -2923,3 +2927,83 @@ onDrawerClosed（均属 DrawerListener 接口）。
 - ItemClickListener 例外：结构规则下 16/17 接受，须用户另行定是否按名
   放行；未擅自拓宽。
 - 单方法类基对抽象类的部分实现仍按旧规则接受（已知局限，见上）。
+
+## D-INT-48：DEX map 的 annotation_set 类型码 0x2007 写错（ART 拒载整个 dex，webview-demo 启动闪退）
+
+### 真机证据
+
+用户 2026-12-03 14:32 装 14:20 交付的 webview-demo 包（SHA `4db6d129…`）
+后贴 logcat：启动即闪退，
+`ClassNotFoundException: Didn't find class "com.example.webviewdemo.TieDirectActivity"`，
+根本原因行 `Failure to verify dex file: Unknown map section type 2007`——
+ART 校验 DEX 时发现 map 里有个类型码 0x2007 不认识，整个 dex 拒载，
+所以类找不到。另两个包用户当时还没测。
+
+### 诊断（先解析包内 DEX 再动手）
+
+从 `stage3/webview-demo.apk` 取出 classes.dex（5,056 字节，dex 038），
+按头字段解析 map（17 项）：`0x2007 size=1 offset=0x12b8` 确实存在；
+注解目录（`0x2006`，偏移 0x12a0）的方法注解表指向该偏移，0x12b8 处
+是 1 项的 annotation_set（其内 1 个 annotation_off 指向 0x12c0 的
+annotation_item，可见性 0x01），即 0x2007 条目对应的正是
+annotation_set 段。另：`0x2005 size=5 offset=0x12c4` 处是 5 个
+encoded array（`01 64 …` 形态，static_values），与发射器 W8 的
+`kMapEncodedArray = 0x2005` 一致。permission-demo / tts-demo 的 map
+各只有 13 项、完全没有注解段——错常量从未被触发，这就是只在
+webview-demo 爆的原因（WebView / JS 接口类带注解，annotation_set
+只有类带注解时才出现）。
+
+### 根因与订正：任务文本的 0x2005 也是错的，正确值是 0x1003
+
+发射器 `src/backend-dex/dex_emit.cpp:331` 把 annotation_set 的 map
+类型码写成 `kMapAnnotationSetItem = 0x2007`；校验器
+`dex_verify.cpp:1116/1250/1392` 用同一张错表（其中 1116 的注释还
+声称“0x2007 不存在是错的”——那是 W5 的一次错误“订正”，见 W5 一节
+第 5 条的 D-INT-48 纠正），所以主机全绿、真机才爆。这是 D-INT-30
+（opcode 表）、D-INT-36（debug_info 类型码）之后第三次“检查与发射器
+共用同一张错表”。
+
+**订正**：追加任务文本称“annotation_set_item 应为 0x2005”是错的，
+核实后未照抄。独立证据——真实 d8 DEX
+（`~/workspace/apk-analysis/work/dex/classes.dex`，9,223,648 字节，
+D-INT-37 用过同一文件）的 map：`0x1003 ANNOTATION_SET_ITEM`
+（12,253 项）、`0x1002 ANNOTATION_SET_REF_LIST`（391 项）、
+`0x2005 ENCODED_ARRAY`（991 项）、`0x2006 ANNOTATIONS_DIRECTORY`
+（6,073 项），无 0x2007。0x2005 是 encoded_array，已被本发射器的
+static_values 占用（webview-demo 的 map 里 0x2005 条目就是它），
+若把 annotation_set 也改成 0x2005，map 会出现两个 0x2005 条目
+（校验器 fail 89“类型重复”），ART 照样拒载。正确值是 **0x1003**。
+
+### 修复
+
+- `dex_emit.cpp:331`：`kMapAnnotationSetItem` 0x2007 → **0x1003**，
+  附 D-INT-48 注释（写明独立证据与 0x2005 不可用的原因）。
+- `dex_verify.cpp`：1116 注释、1250 注释、1392 `find_map(0x2007)`
+  全部改成 0x1003；1116 注释写明 W5“订正”是错的。
+- `tests/dex/test_dex_emit.cpp`：E-1 往返测试的 0x2007 断言改成
+  0x1003；新增 `test_emit_map_aosp_annotation_types`——测试内硬编码
+  AOSP 常量表（不读发射器常量），断言注解 DEX 的 map 含 0x1003 /
+  0x2004 / 0x2006、不含 0x2007、本 DEX 无 static_values 故不含
+  0x2005，并结构核对 0x1003 条目指向的 annotation_set_item
+  （size + 各 annotation_off 指向可见性 ∈ {0,1,2} 的 annotation_item）。
+- 负向对照：把发射器常量临时改回 0x2007，单编 test_dex_emit 重跑，
+  新测试 3 处变红（has_set、!has_nonexistent、set_size），连校验器
+  也独立拦住（既有测试 1214 行“7 类 DEX 须通过独立校验”变红）；
+  恢复 0x1003 后 780/780。
+
+### 套件与重打
+
+- dex 套件 1655/1655（基线 1641，+14，全是新测试的 CHECK）。
+- 全量（D-INT-48 提交前）：**4374/4374**（P3-3 的 4360 + 14）。
+- 六包 + 篡改包全部重打（`tiecc build-apk --android-jar <真实 jar>`；
+  res-e2e 按 W8 配方重建；tampered-v2 按 packaging 测试方法在新
+  webview-demo 包的 v2 签名记录里翻转一字节），三重验证全过：
+  6 个正常包 `tiecc verify-apk` PASS + apksigner exit=0 + aapt2 包名
+  正确；tampered-v2 的 V-S2 FAIL（PKG-453，`apk_verify.cpp:1004` 的
+  content-digest 不一致分支）+ apksigner DOES NOT VERIFY（v2 RSA
+  签名失败），与 V18 负向预期一致。
+- 字节变化：**只有 webview-demo 变了**（90,737 字节，SHA
+  `40671945…`；DEX 内除 0x2007→0x1003 一字节外其余偏移/大小全同）
+  与由它派生的 tampered-v2（90,737 字节，SHA `d43691ec…`）；其余
+  5 个包 SHA 与 W11 完全一致。清单 `stage3/W12-CHECKLIST.md` 已刷新。
+- V14 冷启动已知风险未动。

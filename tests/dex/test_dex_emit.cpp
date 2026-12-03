@@ -1414,7 +1414,8 @@ static void test_emit_dollar_names() {
 }
 
 // E-1：注解发射往返。绑定表含 JavascriptInterface → 通过且 map 有
-// 0x2004/0x2007；绑定表缺该类 → TD-D-116。
+// 0x2004/0x1003；绑定表缺该类 → TD-D-116。
+// （D-INT-48：旧断言 0x2007 是错值，annotation_set_item 是 0x1003。）
 static BindingTable make_js_annotation_bindings(bool with_annotation) {
   BindingTable t;
   if (with_annotation) {
@@ -1476,7 +1477,7 @@ static void test_emit_annotation_round_trip() {
   if (set.classes.size() != 2) return;
   {
     // 正向：绑定表含 JavascriptInterface → 发射 + 独立校验通过，
-    // map 登记 0x2004（annotation_item）与 0x2007（annotation_set_item）。
+    // map 登记 0x2004（annotation_item）与 0x1003（annotation_set_item）。
     BindingTable bindings = make_js_annotation_bindings(true);
     Diagnostics d2;
     std::vector<uint8_t> bytes =
@@ -1487,7 +1488,7 @@ static void test_emit_annotation_round_trip() {
     CHECK_MSG(verify_dex_bytes(bytes, vdiags),
               "注解 DEX 须通过独立校验");
     CHECK(map_has_type(bytes, 0x2004));
-    CHECK(map_has_type(bytes, 0x2007));
+    CHECK(map_has_type(bytes, 0x1003));
   }
   {
     // 负向：绑定表缺 JavascriptInterface → TD-D-116，返回空。
@@ -1498,6 +1499,76 @@ static void test_emit_annotation_round_trip() {
     CHECK(bytes.empty());
     CHECK(d2.has_errors());
     CHECK(d2.first_error().code == "TD-D-116");
+  }
+}
+
+// D-INT-48：map 类型码的独立断言——本测试硬编码 AOSP 常量表
+// （DEX 格式文档 / libdexfile，与发射器 dex_emit.cpp 的常量表
+// 无关），不共用发射器表；下次发射器常量写错时本测试必须变红。
+// 独立证据：真实 d8 DEX（apk-analysis/work/dex/classes.dex，
+// 9,223,648 字节）的 map 有 0x1003 ANNOTATION_SET_ITEM（12,253 项）、
+// 0x1002 ANNOTATION_SET_REF_LIST（391 项）、0x2005 ENCODED_ARRAY
+// （991 项）、0x2006 ANNOTATIONS_DIRECTORY（6,073 项），无 0x2007。
+// 负向对照：把发射器 kMapAnnotationSetItem 改回 0x2007，本测试
+// 的 0x1003 断言与“无 0x2007”断言均变红（已验证，见报告）。
+static void test_emit_map_aosp_annotation_types() {
+  Diagnostics diags;
+  IrModule ir = make_w5_js_ir();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 2);
+  if (set.classes.size() != 2) return;
+  BindingTable bindings = make_js_annotation_bindings(true);
+  Diagnostics d2;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, &bindings, d2, nullptr);
+  CHECK(!d2.has_errors());
+  CHECK(!bytes.empty());
+  if (bytes.empty()) return;
+  // AOSP map 类型码（硬编码，不读发射器常量）。
+  const uint16_t kAospAnnotationItem = 0x2004;
+  const uint16_t kAospAnnotationSetItem = 0x1003;
+  const uint16_t kAospAnnotationsDirectory = 0x2006;
+  const uint16_t kAospEncodedArray = 0x2005;
+  const uint16_t kAospNonexistent = 0x2007;
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  uint32_t count = dextest::rd32(bytes, map_off);
+  bool has_item = false, has_set = false, has_dir = false,
+       has_encoded_array = false, has_nonexistent = false;
+  uint32_t set_off = 0, set_size = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint16_t type = dextest::rd16(bytes, map_off + 4 + i * 12);
+    uint32_t size = dextest::rd32(bytes, map_off + 4 + i * 12 + 4);
+    uint32_t off = dextest::rd32(bytes, map_off + 4 + i * 12 + 8);
+    if (type == kAospAnnotationItem) has_item = true;
+    if (type == kAospAnnotationSetItem) {
+      has_set = true;
+      set_off = off;
+      set_size = size;
+    }
+    if (type == kAospAnnotationsDirectory) has_dir = true;
+    if (type == kAospEncodedArray) has_encoded_array = true;
+    if (type == kAospNonexistent) has_nonexistent = true;
+  }
+  CHECK(has_item);
+  CHECK(has_set);
+  CHECK(has_dir);
+  CHECK(!has_nonexistent);
+  // 本 DEX 无 static_values，故 0x2005（encoded_array）不应出现——
+  // 钉死 0x1003 与 0x2005 的区分：两者不可互换。
+  CHECK(!has_encoded_array);
+  // 结构核对：0x1003 条目指向的 annotation_set_item 须格式良好
+  // （size + size 个 annotation_off，各指向一个 annotation_item，
+  // 首字节可见性 ∈ {0,1,2}）。
+  CHECK(set_size > 0);
+  CHECK(set_off + 4 + 4 * set_size <= bytes.size());
+  if (set_size > 0 && set_off + 4 + 4 * set_size <= bytes.size()) {
+    uint32_t n = dextest::rd32(bytes, set_off);
+    CHECK(n == set_size);
+    for (uint32_t i = 0; i < n; ++i) {
+      uint32_t ao = dextest::rd32(bytes, set_off + 4 + i * 4);
+      CHECK(ao < bytes.size());
+      if (ao < bytes.size()) CHECK(bytes[ao] <= 2);
+    }
   }
 }
 
@@ -1526,6 +1597,7 @@ int main() {
   test_emit_field_ref_exact_limit();  // 第 3 段 W11
   test_emit_dollar_names();
   test_emit_annotation_round_trip();
+  test_emit_map_aosp_annotation_types();  // D-INT-48：独立 AOSP 断言
   std::printf("dex_emit: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

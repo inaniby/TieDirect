@@ -1113,10 +1113,12 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       // class_def（0x0001–0x0006）、type_list（0x1001）、code（0x2001）、
       // annotations_directory（0x2006）。string_data（0x2002）、
       // class_data（0x2000）、debug_info（0x2003）不在内（W0 实测）。
-      // 0x2004 是 annotation_item、0x2007 是 annotation_set_item，
-      // 两者皆存在且亦不须对齐（第 3 段 W5 订正：此处旧注释称
-      // “0x2007 不存在”是错的——发射器与校验器曾各持一份错表，
-      // D-INT-36；规范的 map 类型码见 DEX 格式文档）。
+      // 0x2004 是 annotation_item、0x1003 是 annotation_set_item，
+      // 两者皆存在且亦不须对齐（D-INT-48：此处旧注释称 0x2007 是
+      // annotation_set_item 是错的——W5 的一次错误“订正”把错值写进
+      // 注释，发射器与校验器共用同一张错表，主机全绿、ART 拒载；
+      // 0x2007 在 DEX 规范里不存在，0x2005 是 encoded_array；
+      // 独立证据见 dex_emit.cpp kMapAnnotationSetItem 处注释）。
       bool needs_align =
           (type >= 0x0001 && type <= 0x0006) || type == 0x1001 ||
           type == 0x2001 || type == 0x2006;
@@ -1247,7 +1249,8 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   // 索引范围；此处沿目录 → 集 → 项 → encoded_annotation 逐层解析：
   // 可见性字节 ∈ {0,1,2}、type_idx 合法、encoded_value 按规范跳过
   // 并核对其中引用的 string/type/field/method/proto 索引；有注解
-  // 时 map 里须有 0x2004（首项偏移）与 0x2007（首集偏移）条目。
+  // 时 map 里须有 0x2004（首项偏移）与 0x1003（首集偏移）条目
+  // （D-INT-48：旧码 0x2007 是错值）。
   {
     // encoded_value 跳过器（规范值：定长型的 value_arg+1 为字节数
     // 且不得超该型宽度；uleb 型须 value_arg == 0；array/annotation
@@ -1389,7 +1392,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         return fail(132, "map 缺少 annotation_item 条目或首偏移不符");
     }
     if (any_set) {
-      const MapEntry* e = find_map(0x2007);
+      const MapEntry* e = find_map(0x1003);
       if (e == nullptr || e->off != first_set_off)
         return fail(132, "map 缺少 annotation_set_item 条目或首偏移不符");
     }

@@ -328,7 +328,14 @@ constexpr uint16_t kMapDebugInfo = 0x2003;
 constexpr uint16_t kMapAnnotationItem = 0x2004;
 constexpr uint16_t kMapEncodedArray = 0x2005;  // W8：static_values
 constexpr uint16_t kMapAnnotationsDirectory = 0x2006;
-constexpr uint16_t kMapAnnotationSetItem = 0x2007;
+// D-INT-48：annotation_set_item 是 0x1003，不是 0x2007（0x2007 在
+// DEX 规范里根本不存在；0x2005 是 encoded_array，已被 static_values
+// 占用）。旧值 0x2007 来自 W5 的一次错误“订正”（见 STAGE3-REPORT.md
+// W5 一节第 5 条），校验器用同一张错表故主机全绿、ART 拒载整个 dex。
+// 独立证据：真实 d8 DEX（~/workspace/apk-analysis/work/dex/classes.dex，
+// 9,223,648 字节）的 map 有 0x1003（12,253 项）与 0x2005（991 项，
+// encoded_array），无 0x2007。
+constexpr uint16_t kMapAnnotationSetItem = 0x1003;
 
 uint32_t align4(uint32_t v) { return (v + 3) & ~3u; }
 

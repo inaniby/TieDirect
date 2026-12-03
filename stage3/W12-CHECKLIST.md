@@ -9,21 +9,22 @@
 > 标签，`文本.输出` 与事件行都在此标签下）。截图用 V8、V11 两处。
 > 安装统一用 `adb install -r <apk>`（已装过则覆盖安装）。
 
-## 待验包（`stage3/`，W11 收尾重打，HEAD `1eb3af2`）
+## 待验包（`stage3/`，D-INT-48 重打，P3-3 提交 `bf016a4` 之后）
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 90,737 | `4db6d1297afe07c0…` | `com.example.webviewdemo` |
+| `webview-demo.apk` | 90,737 | `40671945dbbaefc7…` | `com.example.webviewdemo` |
 | `tts-demo.apk` | 86,674 | `0438a345a473f363…` | `com.example.ttsdemo` |
 | `overlay-demo.apk` | 84,450 | `cc1bbe9f94dc942d…` | `com.example.overlaydemo` |
 | `permission-demo.apk` | 83,946 | `6b971e4297287604…` | `com.example.permissiondemo` |
 | `code-a-demo.apk` | 84,793 | `adfc6a8f8abb2623…` | `com.example.codeademo` |
 | `res-e2e.apk` | 82,268 | `82180eed6de934a4…` | `com.example.resapp` |
-| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,737 | `a7374560b13bc474…` | `com.example.webviewdemo` |
+| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,737 | `d43691ecd3f658f2…` | `com.example.webviewdemo` |
 
 说明：
 
 - `permission-demo.apk`、`tts-demo.apk` 与 W10 的包逐字节一致（SHA 不变）；`webview-demo.apk`、`overlay-demo.apk`、`code-a-demo.apk` 因 W11 的修补（`emit_move` 宽寄存器截断、`build_carriers` 锚点缺口）字节有变，是预期内的——W10 的旧包（`c78b3385…` / `b201e78b…` / `68ce0831…`）已作废，以本表为准。
+- D-INT-48 重打：只有 `webview-demo.apk`（DEX map 的 annotation_set 类型码 0x2007→0x1003）与由它派生的 `tampered-v2.apk` 变了；其余 5 个包 SHA 与 W11 完全一致（它们的 DEX 里没有 annotation_set，错常量从未被触发）。W11 的 `4db6d129…` / `a7374560…` 作废。
 - `res-e2e.apk` 体积与 W10 相同（82,268），SHA 变了——重建时脚手架生成了新的调试密钥（签名不同），内容一致；W10 的 `17d81b92…` 作废。
 - 全部 6 个正常包三重验证已过（`tiecc verify-apk` PASS、
   `apksigner verify` 通过、`aapt2 dump xmltree` 正常；apksigner
