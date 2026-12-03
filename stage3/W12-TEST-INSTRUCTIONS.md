@@ -12,21 +12,21 @@
 4. 抓 log：`adb logcat -d -s TieDirect > Vxx.log`（xx 换成项号，如 `V17.log`）
 5. 回传：每项把 log 文件发给我；屏幕有变化的再加截图；按项说“过了 / 没过”（没过贴关键 log 行）
 
-## 当前各包（D-INT-58 重打，以此为准）
+## 当前各包（D-INT-62 重打，以此为准）
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 90,837 | `4059c4cb5a233bcb` | `com.example.webviewdemo` |
-| `tts-demo.apk` | 87,054 | `ecf1bf12489ca5ba` | `com.example.ttsdemo` |
-| `overlay-demo.apk` | 84,650 | `35b114fe290f00eb` | `com.example.overlaydemo` |
-| `permission-demo.apk` | 84,042 | `dd35917b23ba8f90` | `com.example.permissiondemo` |
-| `code-a-demo.apk` | 84,997 | `c7a1b7164bbb385f` | `com.example.codeademo` |
-| `res-e2e.apk` | 82,420 | `49b0b3a843a96a111` | `com.example.resapp` |
+| `webview-demo.apk` | 91,309 | `81996c13122e1127` | `com.example.webviewdemo` |
+| `tts-demo.apk` | 87,542 | `9d5699f2ca81176b` | `com.example.ttsdemo` |
+| `overlay-demo.apk` | 85,122 | `7d2563a3e1b48d48` | `com.example.overlaydemo` |
+| `permission-demo.apk` | 84,498 | `3a6b727bc3d0c7cb` | `com.example.permissiondemo` |
+| `code-a-demo.apk` | 85,485 | `236bb442337d31d3` | `com.example.codeademo` |
+| `res-e2e.apk` | 82,876 | `eba620d461916405` | `com.example.resapp` |
 | `multidex-demo.apk` | 34,581,058 | `1fd5b24e680bbde3` | `com.example.multidexapp` |
 | `recvapp.apk` | 82,715 | `1636476810feaf9a` | `com.example.recvapp` |
 | `actresult-demo.apk` | 83,796 | `7f568f9c9b8f0a68` | `com.example.actresultapp` |
 | `keytouch-demo.apk` | 81,597 | `0aba0da42798bee1` | `com.example.keytouch` |
-| `tampered-v2.apk`（V18 篡改包） | 90,837 | `80352bc73f388df2` | `com.example.webviewdemo` |
+| `tampered-v2.apk`（V18 篡改包） | 91,309 | `541861d50c8877d5` | `com.example.webviewdemo` |
 
 ## 已完成的（不用重测）
 
@@ -36,10 +36,20 @@
 
 ## 暂缓（不要测）
 
-- **V8/V9 WebView**：当前包显示黑屏，正在诊断，等新包到了再测。
 - **V10 TTS 正常路径**：这台手机无 TTS 引擎，改天换其他手机再测。
 
 ## 现在能测的
+
+### V8/V9 — WebView + JS 桥（`webview-demo.apk`）【待测，新包已修黑屏】
+
+测什么：WebView 显示 data: URL 页面、JS 桥调通。
+
+1. `adb install -r stage3/webview-demo.apk`，启动应用（网页演示），等 2–3 秒。
+2. 抓 log：`adb logcat -d -s TieDirect > V8.log`。
+3. 屏幕应有大标题 `你好TieDirect`，下面 `你好 世界|普通方法不可达`；log 里找 `网页加载完毕` 与 `JS桥调用 问候 世界`。
+
+过：屏幕两行字都有、log 两行都有、无崩溃。
+（此前黑屏已修：D-INT-59，创建完毕改到 onStart 回调分发。）
 
 ### V12 — multidex（`multidex-demo.apk`）【待测】
 
@@ -107,9 +117,9 @@
 
 过：有 `计数 11`、无崩溃。
 
-当前状态：未过——2026-12-04 真机 log：`$code$1` 报 VerifyError（`invalid argument count (2) exceeds outsSize (1)`），只出 `计数不对`、没有 `计数 11`。编译器新 bug，正在诊断修复。
+当前状态：已修复，待新包复验——D-INT-61（发射器 outsSize 算错，`$code$1` 的 outs 由 1 改为 2；校验器补了 invoke 实参个数断言）。新包 code-a-demo SHA `236bb442…`（85,485 字节），按上面步骤重测。
 
-### V18 — v2/v3 验签（`tampered-v2.apk`，新 SHA `80352bc7…`）
+### V18 — v2/v3 验签（`tampered-v2.apk`）【此机不可测，关闭】
 
 测什么：篡改过的包（改一字节后没重签）装不上。
 
@@ -119,7 +129,7 @@
 
 过：**安装失败**（安装器验 v2/v3 不通过，拒绝安装）。
 
-注意：旧篡改包（SHA `b228c3b8…`）作废——它只改了 v2 签名块本身，内容一个字节没动，v3 完好，Android 16 用 v3 校验就通过了，所以装上了；那次安装成功不算过。新包改的是 classes.dex 里的一个字节，v2 与 v3 同时失效（apksigner 已验：v3 摘要不匹配；verify-apk 已验：v2/v3 签名 FAIL）。即使绕过安装器装上，启动也会崩（ART 发现 dex 校验和不对，拒载整个 dex，篡改代码一行跑不起来）——那是第二道防线，不是 V18 的判定标准。2026-12-04 01:57 用户用 `adb install` 装 SHA 已确认的新包也成功了——文件管理器旁路、系统安装器、adb 三路全放行，手机验签确定被禁用（疑 Core Patch 模块），“安装被拒”项此机不可测。用户 01:58 确认手机上有核心破解类模块，同意此项不用测了。主机侧证据已齐：apksigner 验不过、verify-apk 报 v2/v3 签名 FAIL、文件管理器红字“校验不通过”、ART 拒载 dex（启动即崩，篡改代码一行跑不起来）。这个包和 webview-demo 同包名；测完 V18 如需再测 V8/V9，须重装 webview-demo。
+注意：旧篡改包（SHA `b228c3b8…`）作废——它只改了 v2 签名块本身，内容一个字节没动，v3 完好，Android 16 用 v3 校验就通过了，所以装上了；那次安装成功不算过。新包改的是 classes.dex 里的一个字节，v2 与 v3 同时失效（apksigner 已验：v3 摘要不匹配；verify-apk 已验：v2/v3 签名 FAIL）。即使绕过安装器装上，启动也会崩（ART 发现 dex 校验和不对，拒载整个 dex，篡改代码一行跑不起来）——那是第二道防线，不是 V18 的判定标准。2026-12-04 01:57 用户用 `adb install` 装 SHA 已确认的新包也成功了——文件管理器旁路、系统安装器、adb 三路全放行，手机验签确定被禁用（疑 Core Patch 模块），“安装被拒”项此机不可测。用户 01:58 确认手机上有核心破解类模块，同意此项不用测了。当前篡改包为 D-INT-62 重打版，SHA `541861d5…`（91,309 字节），配方与验法不变。主机侧证据已齐：apksigner 验不过、verify-apk 报 v2/v3 签名 FAIL、文件管理器红字“校验不通过”、ART 拒载 dex（启动即崩，篡改代码一行跑不起来）。这个包和 webview-demo 同包名；测完 V18 如需再测 V8/V9，须重装 webview-demo。
 
 ### V19 — 回归（`permission-demo.apk`）【部分通过，广播未过】
 
@@ -134,7 +144,7 @@
 
 过：V3/V4/V6/V7 四项全有（V1/V2/V5 随上述步骤附带过：能装、能启动、弹窗出现即过）。
 
-当前状态：部分通过——权限 `假 真`（V4 不再询问路径）、返回键退出已过；广播分发正常（用户确认 log 里有 `广播 ...PING`，与之前一致，该段 log 文件丢失了）；但广播后 ANR（主线程空转 8 秒不响应按键，被系统杀掉）仍在诊断，等修复新包再重测 V7（广播→返回键退出）。
+当前状态：部分通过——权限 `假 真`（V4 不再询问路径）、返回键退出已过；广播分发正常（用户确认 log 里有 `广播 ...PING`，与之前一致，该段 log 文件丢失了）。广播后 ANR 已加固（D-INT-62：输入泵 NULL 事件分支 `continue` 改 `break`；注意：ANR trace 没拿到，无法证实主线程当时确在此分支自旋，本修是加固、不是已证实根因）。新包 permission-demo SHA `3a6b727b…`（84,498 字节），按上面步骤重测 V7，口径改为“广播→返回键退出全程无 ANR”。若仍 ANR：把 /data/anr/ 里当天的 `anr_com.example.permissiondemo_*.txt` 发我（主线程栈是定根因的关键）。
 
 ## 正在构造
 
