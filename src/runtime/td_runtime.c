@@ -1529,7 +1529,16 @@ int32_t td_on_input(int32_t fd, int32_t events, void* data) {
   if (queue == NULL || !td_input_fns_available()) return 1;
   AInputEvent* ev = NULL;
   while (AInputQueue_getEvent(queue, &ev) >= 0) {
-    if (ev == NULL) continue;
+    // D-INT-62: ev == NULL 时必须 break，不能 continue。getEvent
+    // 返回 >= 0 即称有事件；若它给出 NULL（契约外，但个别实现或
+    // 竞态下可能），continue 不消耗任何事件、只等 getEvent 变负
+    // 值——一旦该分支被触发即原地死循环，主线程空转、按键 8 秒无
+    // 响应（V19 ANR 症状）。break 后 looper 下次有输入再调本函数，
+    // 不丢事件；warn 日志让真机可查该分支是否触发过。
+    if (ev == NULL) {
+      td_log(1, "input pump: getEvent returned NULL event, stop draining");
+      break;
+    }
     // Pre-dispatched by the framework (e.g. IME): already consumed,
     // do not finish it again (native_app_glue shape).
     if (AInputQueue_preDispatchEvent(queue, ev) != 0) continue;

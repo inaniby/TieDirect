@@ -1462,6 +1462,22 @@ static void test_input_pump(void) {
   CHECK(g_finish_event_count == 0);
   g_predispatch_ret = 0;
 
+  // D-INT-62: getEvent 返回 >= 0 但事件为 NULL 时，td_on_input 须
+  // 立即返回（break），不能原地 continue 死循环。旧代码在此分支
+  // 不消耗任何事件、只等 getEvent 变负值，一旦该分支被触发即主
+  // 线程空转、按键无响应（V19 ANR 症状）。NULL 事件不调
+  // finishEvent；且 break 须停住本次排空——脚本里的后一个
+  // back_down 本次不处理（下次 looper 再调时才处理），以此证明
+  // break 确实发生（旧代码 continue 会继续处理它）。
+  g_event_script[0] = NULL;
+  g_event_script[1] = &back_down;
+  g_event_script_len = 2;
+  g_event_script_pos = 0;
+  g_finish_event_count = 0;
+  CHECK(td_on_input(1, 0, NULL) == 1);
+  CHECK(g_finish_event_count == 0);
+  CHECK(g_activity_finish_count == 1);  // not finished again
+
   // Queue destroyed: detach; the pump then no-ops.
   td_on_input_queue_destroyed(&g_fake_activity, FAKE_QUEUE);
   CHECK(g_detach_count == 1);
