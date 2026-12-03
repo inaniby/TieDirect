@@ -226,6 +226,12 @@ tiecc build-apk --verbose   # 预期有 manifest: static receiver … exported=t
   通过；未出现记“已知缺口，未通过”，不记为 W10 回归，待冷启动设计
   立项后复验。**
 
+已构造（2026-12-04，待真机验证）：
+
+- 工程 `stage3/recvapp/`（`tiecc new recvapp --apk --no-git`，包名 `com.example.recvapp`）：`@附加清单` 静态 receiver（action `com.example.recvapp.PING`，exported=true）+ `获得广播` 事件 + 创建完毕里动态 `注册广播接收器` 同动作。
+- 构建输出：`dex[1]: methods=13/65536 fields=3/65536 classes=2`，`manifest: static receiver com.example.recvapp.TieDirectReceiver exported=true actions=com.example.recvapp.PING`；主机 `tiecc verify-apk` PASS、apksigner 验过、aapt2 包名 `com.example.recvapp`。
+- 包 `stage3/recvapp.apk`：82,715 字节，SHA-256 `1636476810feaf9a022c8874a4cc9cbb206e502ef88d69c1dae58fe62511a3dc`。冷启动前半按已知缺口记，不改载体模板。
+
 ## V15 — 启动活动并等待返回（无现成演示工程，现场构造）
 
 判定：`启动活动并等待返回` → 目标 Activity 返回数据 →
