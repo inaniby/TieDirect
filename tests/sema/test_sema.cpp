@@ -3,6 +3,7 @@
 // Builds ASTs by hand with an Arena (the parser route is not this lane's),
 // runs Sema, and checks diagnostics / write-backs. Run via run_tests.py.
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -2580,6 +2581,237 @@ void test_unknown_annotation_still_td_f_303() {
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
+// 第 3 段 W8：资源引用 R.<类型>.<名>。合成资源池：string app_name /
+// hello、layout main、styleable MyView 数组 + attr title；values
+// 声明齐全。仅标量 int 行消耗 type_id：string=1、layout=2、attr=3，
+// 故 app_name 最终 ID 为 0x7f010000、main 为 0x7f020000。
+std::shared_ptr<ResourcePool> make_test_resource_pool(bool packaged = true) {
+  auto pool = std::make_shared<ResourcePool>();
+  AarResources lib;
+  lib.aar_path = "test.aar";
+  lib.package = "com.example.test";
+  lib.packaged = packaged;
+  Diagnostics d;
+  const std::string rtxt =
+      "int string app_name 0x0\n"
+      "int string hello 0x0\n"
+      "int layout main 0x0\n"
+      "int[] styleable MyView { 0x0, 0x0 }\n"
+      "int styleable MyView_title 0\n"
+      "int styleable MyView_android_layout_width 1\n"
+      "int attr title 0x0\n";
+  std::vector<uint8_t> rbytes(rtxt.begin(), rtxt.end());
+  if (!RTable::LoadFromBytes(rbytes, "test.aar", &lib.rtable, d))
+    return nullptr;
+  const std::string values =
+      "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+      "<resources>\n"
+      "    <string name=\"app_name\">Demo</string>\n"
+      "    <string name=\"hello\">Hi</string>\n"
+      "    <attr name=\"title\" format=\"string\" />\n"
+      "    <declare-styleable name=\"MyView\">\n"
+      "        <attr name=\"title\" />\n"
+      "        <attr name=\"android:layout_width\" />\n"
+      "    </declare-styleable>\n"
+      "</resources>\n";
+  lib.res_files.push_back(ResFileEntry{
+      "values/values.xml",
+      std::vector<uint8_t>(values.begin(), values.end())});
+  const std::string layout =
+      "<?xml version=\"1.0\"?><LinearLayout />\n";
+  lib.res_files.push_back(ResFileEntry{
+      "layout/main.xml",
+      std::vector<uint8_t>(layout.begin(), layout.end())});
+  Diagnostics bd;
+  if (!pool->Build({lib}, bd)) return nullptr;
+  return pool;
+}
+
+BindingTable make_resource_bindings(bool packaged = true) {
+  BindingTable t;
+  auto pool = make_test_resource_pool(packaged);
+  if (pool) t.set_resource_pool(pool);
+  return t;
+}
+
+// 含一个 `变量 x: 整数 = <init>` 的方法体，跑 sema。
+SemaResult run_res_expr(Builder& b, AstExpr* init,
+                        const BindingTable& bindings) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("整数"), init));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  return run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+}
+
+FieldAccessExpr* res_ref_of(Builder& b, const std::string& type,
+                            const std::string& name) {
+  return b.field(b.field(b.ident("R"), type), name);
+}
+
+void test_res_scalar_ok() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  auto* ref = res_ref_of(b, "string", "app_name");
+  SemaResult r = run_res_expr(b, ref, bindings);
+  const FinalResource* want = bindings.resource_pool()->Find("string", "app_name");
+  check(r.ok && ref->is_resource_ref && !ref->is_resource_array &&
+            want != nullptr && ref->resource_id == want->final_id &&
+            ref->resource_id == 0x7f010000u,
+        "res_scalar_ok", r.ok ? "annotation mismatch" : dump_diags(r.diags));
+}
+
+void test_res_layout_ok() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  auto* ref = res_ref_of(b, "layout", "main");
+  SemaResult r = run_res_expr(b, ref, bindings);
+  check(r.ok && ref->is_resource_ref && ref->resource_id == 0x7f020000u,
+        "res_layout_ok", r.ok ? "annotation mismatch" : dump_diags(r.diags));
+}
+
+void test_res_array_index_ok() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  auto* ref = res_ref_of(b, "styleable", "MyView");
+  auto* idx = b.mk<IndexExpr>();
+  idx->object = ref;
+  idx->index = b.lit(0);
+  SemaResult r = run_res_expr(b, idx, bindings);
+  const FinalResource* attr =
+      bindings.resource_pool()->Find("attr", "title");
+  check(r.ok && ref->is_resource_array && ref->resource_array_values.size() == 2 &&
+            attr != nullptr &&
+            ref->resource_array_values[0] == attr->final_id &&
+            ref->resource_array_values[1] == 0,
+        "res_array_index_ok",
+        r.ok ? "array annotation mismatch" : dump_diags(r.diags));
+}
+
+void test_res_missing() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  SemaResult r = run_res_expr(b, res_ref_of(b, "string", "no_such"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_missing",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_no_pool() {
+  Builder b;
+  BindingTable bindings;  // 未挂资源池。
+  SemaResult r = run_res_expr(b, res_ref_of(b, "string", "app_name"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_no_pool",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_bare_r() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  SemaResult r = run_res_expr(b, b.ident("R"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_bare_r",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_bare_type() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  SemaResult r = run_res_expr(b, b.field(b.ident("R"), "string"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_bare_type",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_bad_type() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  SemaResult r = run_res_expr(b, res_ref_of(b, "mipmap", "icon"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_bad_type",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_define_class_r() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(b.klass("R"));
+  BindingTable bindings = make_resource_bindings();
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_define_class_r",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_define_var_r() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("R", b.tref("整数"), b.lit(1)));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_define_var_r",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_unpackaged() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings(false);
+  SemaResult r = run_res_expr(b, res_ref_of(b, "string", "app_name"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_unpackaged",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_index_nonconst() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("i", b.tref("整数"), b.lit(0)));
+  auto* ref = res_ref_of(b, "styleable", "MyView");
+  auto* idx = b.mk<IndexExpr>();
+  idx->object = ref;
+  idx->index = b.ident("i");
+  body.push_back(b.var_decl("x", b.tref("整数"), idx));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_index_nonconst",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_index_oob() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  auto* ref = res_ref_of(b, "styleable", "MyView");
+  auto* idx = b.mk<IndexExpr>();
+  idx->object = ref;
+  idx->index = b.lit(2);
+  SemaResult r = run_res_expr(b, idx, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_index_oob",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_assign_target() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(java_binary(
+      b, BinaryOp::Assign, res_ref_of(b, "string", "app_name"), b.lit(5))));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_assign_target",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
 int main() {
   test_name_local_shadows_field();
   test_name_same_package();
@@ -2689,6 +2921,21 @@ int main() {
   // 第 3 段 W5：@JavascriptInterface。
   test_js_interface_annotation_flag();
   test_unknown_annotation_still_td_f_303();
+  // 第 3 段 W8：资源引用。
+  test_res_scalar_ok();
+  test_res_layout_ok();
+  test_res_array_index_ok();
+  test_res_missing();
+  test_res_no_pool();
+  test_res_bare_r();
+  test_res_bare_type();
+  test_res_bad_type();
+  test_res_define_class_r();
+  test_res_define_var_r();
+  test_res_unpackaged();
+  test_res_index_nonconst();
+  test_res_index_oob();
+  test_res_assign_target();
   std::cout << "sema: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

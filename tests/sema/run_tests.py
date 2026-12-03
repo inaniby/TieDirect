@@ -27,6 +27,8 @@ SEMA_SRCS = [
     "binding/class_file.cpp",
     "binding/binding_table.cpp",
     "binding/r_table.cpp",
+    "binding/resource_pool.cpp",
+    "manifest/axml.cpp",
     "binding/dt_parser.cpp",
     "binding/dt_validator.cpp",
     "binding/dependency.cpp",

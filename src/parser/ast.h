@@ -385,6 +385,14 @@ struct FieldAccessExpr : AstExpr {
   // 标注字段（sema 决议写回，HIR 段才改写为 getter/setter 调用）：
   bool is_property_access = false;
   const void* accessor_symbol = nullptr;
+  // W8 资源引用注解（sema 写、HIR 读）：R.<类型>.<名> 决议为编译期
+  // 常量。标量：is_resource_ref + resource_id = 最终 ID；数组形态
+  // R.<类型>.<名>[下标]：is_resource_array + resource_array_values =
+  // 成员最终 ID，下标由外层 IndexExpr 的 IntLiteral 给出。
+  bool is_resource_ref = false;
+  bool is_resource_array = false;
+  uint32_t resource_id = 0;
+  std::vector<uint32_t> resource_array_values;
 };
 
 struct CallExpr : AstExpr {

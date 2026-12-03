@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "binding/class_file.h"
 #include "binding/descriptor.h"
 #include "binding/r_table.h"
+#include "binding/resource_pool.h"
 #include "common/diagnostics.h"
 
 namespace tiedirect {
@@ -220,6 +222,22 @@ class BindingTable {
   // R.txt tables read from each AAR, in load order (§5.7).
   std::vector<RTable> rtables;
 
+  // Per-AAR resource inputs (R.txt + res/ files + package), in load
+  // order (W8, design §6.2). JARs (incl. the platform android.jar)
+  // contribute nothing here.
+  std::vector<AarResources> aar_resources;
+
+  // Merged resource pool, attached by the driver after load (W8):
+  // sema / both backends / packaging share it. Null when no AAR was
+  // loaded (or the driver did not attach one).
+  void set_resource_pool(std::shared_ptr<ResourcePool> pool) {
+    resource_pool_ = std::move(pool);
+  }
+  const ResourcePool* resource_pool() const { return resource_pool_.get(); }
+  bool has_resources() const {
+    return resource_pool_ != nullptr && !resource_pool_->empty();
+  }
+
   // Insert one parsed class (used by Load and by tests). Handles the
   // duplicate-class rule; returns false + diagnostic on conflict.
   // The (class, method, descriptor) index is updated incrementally for
@@ -234,6 +252,8 @@ class BindingTable {
   std::unordered_map<std::string, std::pair<size_t, size_t>> by_method_key_;
   // Exception -> error-code mappings from validated .d.t files.
   std::vector<ExceptionMapping> exception_mappings_;
+  // Merged resource pool (W8; attached by the driver, see above).
+  std::shared_ptr<ResourcePool> resource_pool_;
 
   static std::string MethodKey(const std::string& cls, const std::string& name,
                                const std::string& desc);

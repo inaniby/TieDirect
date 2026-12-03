@@ -9,6 +9,7 @@
 
 #include "backend-dex/dex_debug.h"
 #include "binding/binding_table.h"
+#include "binding/resource_pool.h"  // W8：自验项 64 的 R$<类型> 形态
 #include "common/crypto.h"
 #include "common/leb128.h"
 #include "common/utf8.h"
@@ -322,6 +323,7 @@ constexpr uint16_t kMapCode = 0x2001;
 constexpr uint16_t kMapStringData = 0x2002;
 constexpr uint16_t kMapDebugInfo = 0x2003;
 constexpr uint16_t kMapAnnotationItem = 0x2004;
+constexpr uint16_t kMapEncodedArray = 0x2005;  // W8：static_values
 constexpr uint16_t kMapAnnotationsDirectory = 0x2006;
 constexpr uint16_t kMapAnnotationSetItem = 0x2007;
 
@@ -862,7 +864,8 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
   }
   // 自验项 64（第 3 段 W5，E-7）：合成命名形态。含 '$' 的类名末段
   // 须为 "$Code"（持有类）或 "$<数字>"（合成内部类）；含 '$' 的
-  // 方法名须为 "$code$<数字>"。
+  // 方法名须为 "$code$<数字>"。第 3 段 W8：R$<白名单类型>（R 类
+  // 内部类形态）亦合法。
   {
     auto is_digits = [](const std::string& s) {
       if (s.empty()) return false;
@@ -877,9 +880,12 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
       size_t dollar = last.rfind('$');
       if (dollar != std::string::npos) {
         std::string tail = last.substr(dollar + 1);
-        if (tail != "Code" && !is_digits(tail))
-          return bad(64, "类名含 $ 但不是 $Code/$<数字> 形态：" +
-                             cls.binary_name);
+        if (tail != "Code" && !is_digits(tail)) {
+          std::string head = last.substr(0, dollar);
+          if (head != "R" || !IsResourceType(tail))
+            return bad(64, "类名含 $ 但不是 $Code/$<数字>/R$<资源类型> 形态：" +
+                               cls.binary_name);
+        }
       }
       for (const CarrierMethod& m : cls.methods) {
         if (m.name.find('$') == std::string::npos) continue;
@@ -1184,6 +1190,54 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     sorted_bodies.push_back(std::move(sb));
   }
 
+  // ---- static_values（第 3 段 W8，encoded_array）：每类一项，条目
+  // 按 class_data 内 static 字段的 field_idx 顺序；无常量初值的
+  // static 字段取 VALUE_ZERO（0x1e）；无 static 字段的类无此项。
+  // 纯值字节，与 code_off 无关，不参与定点迭代。----
+  std::vector<std::vector<uint8_t>> static_values_items(sorted.classes.size());
+  uint32_t static_values_count = 0;
+  {
+    auto append_encoded_int = [](std::vector<uint8_t>& out, int32_t v) {
+      int n = 1;
+      for (; n < 4; ++n) {
+        int64_t lo = -(1LL << (8 * n - 1));
+        int64_t hi = (1LL << (8 * n - 1)) - 1;
+        if (v >= lo && v <= hi) break;
+      }
+      out.push_back(static_cast<uint8_t>(0x04 | ((n - 1) << 5)));
+      for (int i = 0; i < n; ++i)
+        out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
+    };
+    for (size_t ci = 0; ci < sorted.classes.size(); ++ci) {
+      const SortedClassBody& sb = sorted_bodies[ci];
+      size_t static_count = 0;
+      for (const CarrierField* f : sb.fields)
+        if ((f->access_flags & 0x0008) != 0) ++static_count;
+      if (static_count == 0) continue;
+      std::vector<uint8_t> sv;
+      append_uleb128(sv, static_cast<uint32_t>(static_count));
+      for (const CarrierField* f : sb.fields) {
+        if ((f->access_flags & 0x0008) == 0) continue;
+        if (!f->has_constant_value) {
+          sv.push_back(0x1e);  // VALUE_ZERO
+          continue;
+        }
+        if (f->type == "[I") {
+          sv.push_back(0x1c);  // VALUE_ARRAY
+          append_uleb128(
+              sv, static_cast<uint32_t>(f->constant_array.size()));
+          for (uint32_t v : f->constant_array)
+            append_encoded_int(sv, static_cast<int32_t>(v));
+        } else {
+          append_encoded_int(sv, static_cast<int32_t>(f->constant_value));
+        }
+      }
+      static_values_items[ci] = std::move(sv);
+      ++static_values_count;
+    }
+  }
+  std::vector<uint32_t> static_values_offs(sorted.classes.size(), 0);
+
   auto build_class_data = [&](const std::vector<uint32_t>& offs) {
     std::vector<std::vector<uint8_t>> out;
     size_t flat = 0;
@@ -1200,19 +1254,31 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
         within_of[&cls.methods[i]] = i;
       const size_t class_base = flat;
       std::vector<uint8_t> cd;
-      append_uleb128(cd, 0);  // static_fields
-      append_uleb128(cd, cls.fields.size());
+      // static_fields 与 instance_fields 分节（第 3 段 W8：R 类字段
+      // 全为 static；旧实现 static 数恒写 0，因既有载体类无静态字段）。
+      size_t static_count = 0;
+      for (const CarrierField* f : sb.fields)
+        if ((f->access_flags & 0x0008) != 0) ++static_count;
+      append_uleb128(cd, static_count);
+      append_uleb128(cd, cls.fields.size() - static_count);
       append_uleb128(cd, sb.direct.size());
       append_uleb128(cd, sb.virt.size());
-      // instance fields：按 field_idx 升序，idx_diff 累进。
-      uint32_t prev_field = 0;
-      for (size_t k = 0; k < sb.fields.size(); ++k) {
-        const CarrierField* f = sb.fields[k];
-        uint32_t idx = sb.field_idx[k];
-        append_uleb128(cd, idx - prev_field);
-        append_uleb128(cd, f->access_flags);
-        prev_field = idx;
-      }
+      // 字段：static 节在前、instance 节在后，各节内按 field_idx
+      // 升序，idx_diff 在节内累进（节首从 0 起）。
+      auto emit_fields = [&](bool want_static) {
+        uint32_t prev_field = 0;
+        for (size_t k = 0; k < sb.fields.size(); ++k) {
+          const CarrierField* f = sb.fields[k];
+          bool is_static = (f->access_flags & 0x0008) != 0;
+          if (is_static != want_static) continue;
+          uint32_t idx = sb.field_idx[k];
+          append_uleb128(cd, idx - prev_field);
+          append_uleb128(cd, f->access_flags);
+          prev_field = idx;
+        }
+      };
+      emit_fields(true);
+      emit_fields(false);
       auto emit_methods = [&](const std::vector<const CarrierMethod*>& ms,
                               const std::vector<uint32_t>& idxs) {
         uint32_t prev = 0;
@@ -1342,6 +1408,19 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
         }
       }
     }
+    // data：static_values（第 3 段 W8，encoded_array，变长项紧密排列，
+    // 段首 4 字节对齐；与 class_data/debug_info 同款）。
+    {
+      if (static_values_count > 0) off = align4(off);
+      for (size_t i = 0; i < static_values_items.size(); ++i) {
+        if (static_values_items[i].empty()) {
+          static_values_offs[i] = 0;
+          continue;
+        }
+        static_values_offs[i] = off;
+        off += static_cast<uint32_t>(static_values_items[i].size());
+      }
+    }
     // map_list（4 字节对齐）。
     off = align4(off);
     map_off = off;
@@ -1379,6 +1458,9 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     }
     if (ann_item_count > 0) ++map_count;
     if (ann_set_count > 0) ++map_count;
+    // static_values（encoded_array，第 3 段 W8）：有 static 字段的类
+    // 才登记一项（size = 有 static_values 的类数）。
+    if (static_values_count > 0) ++map_count;
     ++map_count;  // MAP_LIST 自身条目
     off += 4 + map_count * 12;
     file_size = off;
@@ -1490,7 +1572,7 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     put_u32_at(bytes, base + 16, kNoIndex);  // source_file_idx
     put_u32_at(bytes, base + 20, class_annotations_offs[i]);
     put_u32_at(bytes, base + 24, class_data_offs[i]);
-    put_u32_at(bytes, base + 28, 0);  // static_values_off
+    put_u32_at(bytes, base + 28, static_values_offs[i]);
   }
   // data：string_data。
   for (size_t i = 0; i < string_data_items.size(); ++i) {
@@ -1509,6 +1591,13 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
   for (size_t i = 0; i < class_datas.size(); ++i) {
     std::memcpy(bytes.data() + class_data_offs[i], class_datas[i].data(),
                 class_datas[i].size());
+  }
+  // data：static_values（第 3 段 W8，encoded_array）。
+  for (size_t i = 0; i < static_values_items.size(); ++i) {
+    if (static_values_items[i].empty()) continue;
+    std::memcpy(bytes.data() + static_values_offs[i],
+                static_values_items[i].data(),
+                static_values_items[i].size());
   }
   // data：code_item。
   {
@@ -1720,6 +1809,18 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     if (annotations_count > 0) {
       entries.push_back(
           {kMapAnnotationsDirectory, annotations_count, first_annotations});
+    }
+    // static_values（encoded_array，第 3 段 W8）：首偏移取首个
+    // static_values 项；map 要求 type 升序，最终统一排序。
+    if (static_values_count > 0) {
+      uint32_t first_sv = 0;
+      for (uint32_t o : static_values_offs) {
+        if (o != 0) {
+          first_sv = o;
+          break;
+        }
+      }
+      entries.push_back({kMapEncodedArray, static_values_count, first_sv});
     }
     entries.push_back({kMapList, 1, map_off});
     std::sort(entries.begin(), entries.end(),

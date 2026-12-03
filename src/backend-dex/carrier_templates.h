@@ -84,6 +84,12 @@ struct CarrierField {
   std::string name;            // 如 "mNativeHandle"
   std::string type;            // 描述符，如 "J"
   uint32_t access_flags = 0;   // ACC_PRIVATE 等
+  // W8 资源 R 类字段常量初值：public static final int（或 int[]）。
+  // has_constant_value 时发射 static_values（encoded_value / 数组
+  // encoded_array）；无初值时与旧形态一致（static_values_off = 0）。
+  bool has_constant_value = false;
+  uint32_t constant_value = 0;              // 标量 int 初值
+  std::vector<uint32_t> constant_array;     // int[] 初值（成员最终 ID）
 };
 
 struct CarrierClass {

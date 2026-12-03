@@ -8,6 +8,7 @@
 
 #include "backend-dex/dex_debug.h"
 #include "backend-dex/synth_classes.h"
+#include "binding/resource_pool.h"  // W8：R 类锚点判定用 ResourcePool
 #include "common/utf8.h"
 
 namespace tiedirect {
@@ -986,7 +987,7 @@ void append_template_class(CarrierSet& skeleton, const std::string& prefix,
   cls.binary_name = prefix + "/" + def.simple_name;
   cls.super_name = def.super_name;
   if (def.interface_name[0] != '\0') cls.interfaces = {def.interface_name};
-  cls.fields = {{"mNativeHandle", "J", kAccPrivate}};
+  cls.fields = {{"mNativeHandle", "J", kAccPrivate, false, 0, {}}};
   cls.methods.push_back(make_init(0));
   for (size_t i = 0; i < def.method_count; ++i) {
     const TemplateMethodDef& d = def.methods[i];
@@ -1053,7 +1054,7 @@ bool append_js_interface_classes(CarrierSet& skeleton, const IrModule& ir,
     cls.binary_name = binary;
     cls.super_name = "java/lang/Object";
     cls.is_js_interface_class = true;
-    cls.fields = {{"mNativeHandle", "J", kAccPrivate}};
+    cls.fields = {{"mNativeHandle", "J", kAccPrivate, false, 0, {}}};
     CarrierMethod init;
     init.name = "<init>";
     init.descriptor = "(J)V";
@@ -1270,6 +1271,24 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                         needs_overlay_listener(ir);
   bool want_js = has_js_interface(ir);
   if (want_templates || want_receiver) want_activity = true;
+  // W8：R 类（dex_backend 的 append_resource_carriers）只在有已打
+  // 包库时产生；一旦 DEX 存在，清单便声明 <package>.TieDirectActivity
+  // 为主活动（manifest_gen：has_code 即 DEX 存在性），故 DEX 须含
+  // 活动锚点——否则 V-S7 MFT-341 失败、真机起不来。只认已打包库
+  // （不打包依赖不产生 R 类，故不触发锚点）。
+  if (!want_activity && bindings != nullptr) {
+    const ResourcePool* pool = bindings->resource_pool();
+    if (pool != nullptr) {
+      const std::vector<AarResources>& libs = pool->libraries();
+      for (size_t i = 0; i < libs.size(); ++i) {
+        if (!libs[i].packaged) continue;
+        if (!pool->LibrarySymbols(i).empty()) {
+          want_activity = true;
+          break;
+        }
+      }
+    }
+  }
   if (!want_activity && !want_receiver && !want_templates && !want_js) {
     return set;  // 无载体类 → 无 DEX
   }
@@ -1291,7 +1310,7 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     CarrierClass cls;
     cls.binary_name = prefix + "/TieDirectActivity";
     cls.super_name = kActivitySuper;
-    cls.fields = {{"mNativeHandle", "J", kAccPrivate}};
+    cls.fields = {{"mNativeHandle", "J", kAccPrivate, false, 0, {}}};
     cls.methods = {make_init(0),
                    CarrierMethod{}, CarrierMethod{},
                    make_native("nativeOnPermissionResult",
@@ -1320,7 +1339,7 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     CarrierClass cls;
     cls.binary_name = prefix + "/TieDirectReceiver";
     cls.super_name = kReceiverSuper;
-    cls.fields = {{"mNativeHandle", "J", kAccPrivate}};
+    cls.fields = {{"mNativeHandle", "J", kAccPrivate, false, 0, {}}};
     cls.methods = {make_init(0), CarrierMethod{},
                    make_native("nativeOnBroadcast",
                                "(JLjava/lang/String;Landroid/content/Intent;)V")};

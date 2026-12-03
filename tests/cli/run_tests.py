@@ -20,9 +20,11 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -351,6 +353,132 @@ def main():
     else:
         skip("build-apk-android-jar-ok", "no android.jar on this machine")
 
+    # ---- 资源/R 管线端到端（第 3 段 W8，设计 §6）----
+    # 合成最小 AAR：classes.jar 内一个手写最小类文件（BND-106 要求
+    # 至少一个类；无泛型签名，避开 BND-118）+ 文本 AndroidManifest
+    # （包名读不出时建池兜底）+ R.txt + res/。工程经 @外部依赖库
+    # 声明它，并在事件里用 R.string / R.layout / R.styleable[0]。
+    def _dummy_class():
+        def u1(b):
+            return struct.pack(">B", b)
+        def u2(n):
+            return struct.pack(">H", n)
+        def u4(n):
+            return struct.pack(">I", n)
+        def utf8(s):
+            b = s.encode()
+            return u1(1) + u2(len(b)) + b
+        cp = b""
+        cp += u1(7) + u2(3)
+        cp += u1(7) + u2(4)
+        cp += utf8("com/example/test/Dummy")
+        cp += utf8("java/lang/Object")
+        cp += utf8("<init>")
+        cp += utf8("()V")
+        cp += u1(12) + u2(5) + u2(6)
+        cp += u1(10) + u2(2) + u2(7)
+        cp += utf8("Code")
+        code = bytes([0x2a, 0xb7, 0x00, 0x08, 0xb1])
+        code_attr = (u2(9) + u4(2 + 2 + 4 + len(code) + 2 + 2)
+                     + u2(1) + u2(1) + u4(len(code)) + code + u2(0) + u2(0))
+        method = u2(0x0001) + u2(5) + u2(6) + u2(1) + code_attr
+        return (u4(0xCAFEBABE) + u2(0) + u2(52) + u2(10) + cp
+                + u2(0x0021) + u2(1) + u2(2) + u2(0) + u2(0) + u2(1)
+                + method + u2(0))
+
+    def _make_test_aar(path):
+        rtxt = ("int string app_name 0x0\nint string hello 0x0\n"
+                "int layout main 0x0\n"
+                "int[] styleable MyView { 0x0, 0x0 }\n"
+                "int styleable MyView_title 0\n"
+                "int styleable MyView_android_layout_width 1\n"
+                "int attr title 0x0\nint id my_button 0x0\n")
+        values = ('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+                  '    <string name="app_name">Demo</string>\n'
+                  '    <string name="hello">Hi</string>\n'
+                  '    <attr name="title" format="string" />\n'
+                  '    <declare-styleable name="MyView">\n'
+                  '        <attr name="title" />\n'
+                  '        <attr name="android:layout_width" />\n'
+                  '    </declare-styleable>\n</resources>\n')
+        layout = ('<?xml version="1.0"?>\n<LinearLayout '
+                  'xmlns:android="http://schemas.android.com/apk/res/'
+                  'android">\n'
+                  '    <TextView android:id="@+id/my_button" />\n'
+                  '</LinearLayout>\n')
+        import io
+        jar = io.BytesIO()
+        with zipfile.ZipFile(jar, "w") as z:
+            z.writestr("com/example/test/Dummy.class", _dummy_class())
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("classes.jar", jar.getvalue())
+            z.writestr("AndroidManifest.xml",
+                       '<manifest package="com.example.test" />\n')
+            z.writestr("R.txt", rtxt)
+            z.writestr("res/values/values.xml", values)
+            z.writestr("res/layout/main.xml", layout)
+
+    resproj = os.path.join(work, "resapp")
+    rc, out, err = run(["new", "resapp", "--apk", "--no-git"], cwd=work)
+    check("res-new", rc == 0 and os.path.isfile(
+        os.path.join(resproj, "src", "main.t")), f"rc={rc} err={err!r}")
+    if rc == 0:
+        os.makedirs(os.path.join(resproj, "deps"), exist_ok=True)
+        _make_test_aar(os.path.join(resproj, "deps", "test.aar"))
+        main_t = os.path.join(resproj, "src", "main.t")
+        text = open(main_t, encoding="utf-8").read()
+        text = text.replace(
+            "类 主窗口: 活动",
+            '@外部依赖库("../deps/test.aar")\n类 主窗口: 活动')
+        text = text.replace(
+            '        文本.输出("你好 TieDirect")',
+            '        变量 标题编号: 整数 = R.string.app_name\n'
+            '        变量 布局编号: 整数 = R.layout.main\n'
+            '        变量 样式编号: 整数 = R.styleable.MyView[0]\n'
+            '        文本.输出("你好 TieDirect")')
+        open(main_t, "w", encoding="utf-8").write(text)
+        rc, out, err = run(["build-apk", "--verbose"], cwd=resproj)
+        res_apk = os.path.join(resproj, "out", "resapp.apk")
+        check("res-build-apk",
+              rc == 0 and os.path.isfile(res_apk),
+              f"rc={rc} out={out!r} err={err!r}")
+        check("res-verbose-line",
+              "resource: test.aar R.txt rows=8 "
+              "ids=0x7f010000-0x7f040000 res files=2" in out,
+              f"out={out!r}")
+        if os.path.isfile(res_apk):
+            with zipfile.ZipFile(res_apk) as z:
+                names = z.namelist()
+            check("res-apk-contents",
+                  "res/layout/main.xml" in names
+                  and "res/values/values.xml" in names
+                  and "classes.dex" in names,
+                  f"names={names!r}")
+            rc, out, err = run(["verify-apk", res_apk, "--verbose"])
+            check("res-verify-apk",
+                  rc == 0 and "verify-apk: PASS" in out
+                  and "[verify] 资源：ok" in out,
+                  f"rc={rc} out={out!r}")
+    # 负向：引用不存在的资源 → TD-F-517。
+    resbad = os.path.join(work, "resbad")
+    rc, out, err = run(["new", "resbad", "--apk", "--no-git"], cwd=work)
+    if rc == 0:
+        os.makedirs(os.path.join(resbad, "deps"), exist_ok=True)
+        _make_test_aar(os.path.join(resbad, "deps", "test.aar"))
+        main_t = os.path.join(resbad, "src", "main.t")
+        text = open(main_t, encoding="utf-8").read()
+        text = text.replace(
+            "类 主窗口: 活动",
+            '@外部依赖库("../deps/test.aar")\n类 主窗口: 活动')
+        text = text.replace(
+            '        文本.输出("你好 TieDirect")',
+            '        变量 标题编号: 整数 = R.string.no_such\n'
+            '        文本.输出("你好 TieDirect")')
+        open(main_t, "w", encoding="utf-8").write(text)
+        rc, out, err = run(["build-apk"], cwd=resbad)
+        check("res-missing-ref",
+              rc == 1 and "TD-F-517" in err, f"rc={rc} err={err!r}")
+
     # ---- diagnose ----
     rc, out, err = run(["diagnose", GREETING])
     check("diagnose-greeting",
@@ -410,40 +538,41 @@ def main():
             # 总体由 FAIL 改为 PASS；(c) D-INT-40 新增第 7 行
             # .so 名字 ASCII（V-S8）。
             def rows(status):
-                # status: 10 个状态，顺序 zip/v1/v2/v3/.so 对齐/.so 动态
-                # 依赖/.so 名字 ASCII/Manifest/dex 与 hasCode/DEX 载体类。
+                # status: 11 个状态，顺序 zip/v1/v2/v3/.so 对齐/.so 动态
+                # 依赖/.so 名字 ASCII/Manifest/dex 与 hasCode/DEX 载体类/
+                # 资源（V-S9；夹具均无 res/，故资源行恒为 skip）。
                 names = ["zip 结构", "v1 签名", "v2 签名", "v3 签名",
                          ".so 对齐", ".so 动态依赖", ".so 名字 ASCII",
-                         "Manifest", "dex 与 hasCode", "DEX 载体类"]
+                         "Manifest", "dex 与 hasCode", "DEX 载体类", "资源"]
                 return "".join("[verify] %s：%s\n" % (n, s)
                                for n, s in zip(names, status))
 
-            ok10 = ["ok"] * 10
+            ok11 = ["ok"] * 11
             cases = [
                 ("verify-good", "good.apk", 0,
-                 rows(["ok"] * 9 + ["skip"]) + "verify-apk: PASS\n"),
+                 rows(["ok"] * 9 + ["skip", "skip"]) + "verify-apk: PASS\n"),
                 ("verify-tampered", "tampered.apk", 1,
-                 rows(["FAIL"] * 4 + ["ok"] * 5 + ["skip"])
+                 rows(["FAIL"] * 4 + ["ok"] * 5 + ["skip", "skip"])
                  + "verify-apk: FAIL\n"),
                 ("verify-no-signature", "no_signature.apk", 0,
                  rows(["ok", "skip", "skip", "skip", "ok", "ok", "ok",
-                       "ok", "ok", "skip"]) + "verify-apk: PASS\n"),
+                       "ok", "ok", "skip", "skip"]) + "verify-apk: PASS\n"),
                 ("verify-with-dex", "with_dex.apk", 1,
-                 rows(["ok"] * 8 + ["FAIL", "skip"])
+                 rows(["ok"] * 8 + ["FAIL", "skip", "skip"])
                  + "verify-apk: FAIL\n"),
                 ("verify-misaligned", "misaligned.apk", 1,
                  rows(["ok"] * 4 + ["FAIL", "ok", "ok", "ok", "ok",
-                       "skip"])
+                       "skip", "skip"])
                  + "verify-apk: FAIL\n"),
                 ("verify-bad-libname", "bad_libname.apk", 1,
-                 rows(["ok"] * 7 + ["FAIL", "ok", "skip"])
+                 rows(["ok"] * 7 + ["FAIL", "ok", "skip", "skip"])
                  + "verify-apk: FAIL\n"),
                 ("verify-with-dex-good", "with_dex_good.apk", 0,
-                 rows(ok10) + "verify-apk: PASS\n"),
+                 rows(ok11[:-1] + ["skip"]) + "verify-apk: PASS\n"),
                 ("verify-with-dex-no-carrier", "with_dex_no_carrier.apk",
-                 1, rows(["ok"] * 9 + ["FAIL"]) + "verify-apk: FAIL\n"),
+                 1, rows(["ok"] * 9 + ["FAIL", "skip"]) + "verify-apk: FAIL\n"),
                 ("verify-with-dex-bad-opcode", "with_dex_bad_opcode.apk",
-                 1, rows(["ok"] * 8 + ["FAIL", "skip"])
+                 1, rows(["ok"] * 8 + ["FAIL", "skip", "skip"])
                  + "verify-apk: FAIL\n"),
             ]
             for name, apk, want_rc, want_out in cases:

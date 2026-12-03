@@ -8,9 +8,11 @@
 
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <set>
 
 #include "backend-dex/dex_verify.h"
+#include "binding/resource_pool.h"  // W8: V-S9 的 res/ 声明抽取
 #include "common/crypto.h"
 #include "manifest/axml.h"
 #include "packaging/diag_util.h"
@@ -297,6 +299,19 @@ struct DexInfo {
   std::vector<std::pair<std::string, std::string>> native_methods;
   uint32_t method_ref_count = 0;
   uint32_t field_ref_count = 0;
+  // W8 (V-S9): static fields with their static_values, if readable.
+  // static_fields_ok=false means the static section could not be
+  // parsed (V-S9 skips instead of failing; V-S7 is unaffected).
+  struct StaticFieldValue {
+    std::string cls;   // binary class name
+    std::string name;  // field name
+    std::string type;  // "I" or "[I" (other types are skipped)
+    bool has_value = false;  // static_values provided a value
+    uint32_t value = 0;      // scalar int value
+    std::vector<uint32_t> array_values;  // [I values
+  };
+  bool static_fields_ok = true;
+  std::vector<StaticFieldValue> static_fields;
 };
 
 uint16_t DexU16(const std::vector<uint8_t>& b, size_t off) {
@@ -390,6 +405,57 @@ bool DexReadUleb128(const std::vector<uint8_t>& b, size_t* pos,
   return false;
 }
 
+bool DexReadUleb128(const std::vector<uint8_t>& b, size_t* pos,
+                    uint32_t* out);
+
+// W8 (V-S9): encoded_value reader for static_values. Only int
+// (VALUE_INT 0x04), int[] (VALUE_ARRAY 0x1c) and zero (VALUE_ZERO
+// 0x1e) are accepted; anything else fails the read (the caller treats
+// it as "static section unreadable", not as a V-S9 failure).
+bool DexReadEncodedValue(const std::vector<uint8_t>& b, size_t* pos,
+                         uint32_t* int_value, bool* is_array,
+                         std::vector<uint32_t>* array_values) {
+  if (*pos >= b.size()) return false;
+  uint8_t byte = b[(*pos)++];
+  uint8_t value_type = byte & 0x1f;
+  uint8_t value_arg = (byte >> 5) & 0x7;
+  if (value_type == 0x1e) {  // VALUE_ZERO
+    *int_value = 0;
+    *is_array = false;
+    return true;
+  }
+  if (value_type == 0x04) {  // VALUE_INT: value_arg+1 bytes, LE, signed
+    size_t n = static_cast<size_t>(value_arg) + 1;
+    if (*pos + n > b.size()) return false;
+    int32_t v = 0;
+    for (size_t i = 0; i < n; ++i)
+      v |= static_cast<int32_t>(b[*pos + i]) << (8 * i);
+    if (n < 4 && (b[*pos + n - 1] & 0x80) != 0)
+      v |= static_cast<int32_t>(~0u << (8 * n));  // sign-extend
+    *pos += n;
+    *int_value = static_cast<uint32_t>(v);
+    *is_array = false;
+    return true;
+  }
+  if (value_type == 0x1c) {  // VALUE_ARRAY: uleb128 size + elements
+    if (value_arg != 0) return false;
+    uint32_t count = 0;
+    if (!DexReadUleb128(b, pos, &count)) return false;
+    *is_array = true;
+    array_values->clear();
+    for (uint32_t i = 0; i < count; ++i) {
+      uint32_t v = 0;
+      bool a = false;
+      std::vector<uint32_t> sub;
+      if (!DexReadEncodedValue(b, pos, &v, &a, &sub)) return false;
+      if (a) return false;  // nested arrays not expected in R fields
+      array_values->push_back(v);
+    }
+    return true;
+  }
+  return false;
+}
+
 DexInfo ReadDexInfo(const std::vector<uint8_t>& dex) {
   DexInfo info;
   if (dex.size() < 112 || memcmp(dex.data(), "dex\n", 4) != 0) return info;
@@ -399,19 +465,22 @@ DexInfo ReadDexInfo(const std::vector<uint8_t>& dex) {
     return true;
   };
   uint32_t string_ids_size = 0, string_ids_off = 0, type_ids_size = 0,
-           type_ids_off = 0, field_ids_size = 0, method_ids_size = 0,
-           method_ids_off = 0, class_defs_size = 0, class_defs_off = 0;
+           type_ids_off = 0, field_ids_size = 0, field_ids_off = 0,
+           method_ids_size = 0, method_ids_off = 0, class_defs_size = 0,
+           class_defs_off = 0;
   if (!u32at(56, &string_ids_size) || !u32at(60, &string_ids_off) ||
       !u32at(64, &type_ids_size) || !u32at(68, &type_ids_off) ||
-      !u32at(80, &field_ids_size) || !u32at(88, &method_ids_size) ||
-      !u32at(92, &method_ids_off) || !u32at(96, &class_defs_size) ||
-      !u32at(100, &class_defs_off))
+      !u32at(80, &field_ids_size) || !u32at(84, &field_ids_off) ||
+      !u32at(88, &method_ids_size) || !u32at(92, &method_ids_off) ||
+      !u32at(96, &class_defs_size) || !u32at(100, &class_defs_off))
     return info;
   info.method_ref_count = method_ids_size;
   info.field_ref_count = field_ids_size;
   if (string_ids_off + static_cast<size_t>(string_ids_size) * 4 >
           dex.size() ||
       type_ids_off + static_cast<size_t>(type_ids_size) * 4 > dex.size() ||
+      field_ids_off + static_cast<size_t>(field_ids_size) * 8 >
+          dex.size() ||
       method_ids_off + static_cast<size_t>(method_ids_size) * 8 >
           dex.size() ||
       class_defs_off + static_cast<size_t>(class_defs_size) * 32 >
@@ -450,6 +519,23 @@ DexInfo ReadDexInfo(const std::vector<uint8_t>& dex) {
       return info;
     methods[i] = MethodId{class_idx, name_idx};
   }
+  // W8 (V-S9): field_ids（class_idx u16、type_idx u16、name_idx u32）。
+  struct FieldId {
+    uint32_t class_idx;
+    uint32_t type_idx;
+    uint32_t name_idx;
+  };
+  std::vector<FieldId> field_ids(field_ids_size);
+  for (uint32_t i = 0; i < field_ids_size; ++i) {
+    size_t foff = field_ids_off + i * 8;
+    uint32_t class_idx = DexU16(dex, foff);
+    uint32_t type_idx = DexU16(dex, foff + 2);
+    uint32_t name_idx = DexU32(dex, foff + 4);
+    if (class_idx >= types.size() || type_idx >= types.size() ||
+        name_idx >= strings.size())
+      return info;
+    field_ids[i] = FieldId{class_idx, type_idx, name_idx};
+  }
   auto descriptor_to_binary = [](const std::string& desc,
                                  std::string* out) {
     if (desc.size() < 3 || desc.front() != 'L' || desc.back() != ';')
@@ -475,19 +561,84 @@ DexInfo ReadDexInfo(const std::vector<uint8_t>& dex) {
         !DexReadUleb128(dex, &pos, &direct_methods) ||
         !DexReadUleb128(dex, &pos, &virtual_methods))
       return info;
-    auto skip_fields = [&]() {
+    // W8 (V-S9): static 字段索引（节内 diff 累进，static 节与
+    // instance 节各从 0 起）+ static_values 解析。解析失败只置
+    // static_fields_ok=false（V-S9 跳过），不影响 info.ok（V-S7）。
+    std::vector<uint32_t> static_field_idxs;
+    {
       uint32_t idx = 0;
-      for (uint32_t k = 0; k < static_fields + instance_fields; ++k) {
+      bool fields_ok = true;
+      for (uint32_t k = 0; k < static_fields; ++k) {
         uint32_t diff = 0, access = 0;
         if (!DexReadUleb128(dex, &pos, &diff) ||
-            !DexReadUleb128(dex, &pos, &access))
-          return false;
+            !DexReadUleb128(dex, &pos, &access)) {
+          fields_ok = false;
+          break;
+        }
         idx += diff;
-        (void)idx;
+        static_field_idxs.push_back(idx);
       }
-      return true;
+      if (fields_ok) {
+        uint32_t idx2 = 0;
+        for (uint32_t k = 0; k < instance_fields; ++k) {
+          uint32_t diff = 0, access = 0;
+          if (!DexReadUleb128(dex, &pos, &diff) ||
+              !DexReadUleb128(dex, &pos, &access)) {
+            fields_ok = false;
+            break;
+          }
+          idx2 += diff;
+        }
+      }
+      if (!fields_ok) return info;
+    }
+    uint32_t static_values_off = DexU32(dex, off + 28);
+    auto record_static = [&](uint32_t fidx, bool has_value, uint32_t value,
+                             std::vector<uint32_t> array_values) {
+      if (fidx >= field_ids.size()) {
+        info.static_fields_ok = false;
+        return;
+      }
+      DexInfo::StaticFieldValue sf;
+      sf.cls = binary;
+      sf.name = strings[field_ids[fidx].name_idx];
+      sf.type = types[field_ids[fidx].type_idx];
+      sf.has_value = has_value;
+      sf.value = value;
+      sf.array_values = std::move(array_values);
+      info.static_fields.push_back(std::move(sf));
     };
-    if (!skip_fields()) return info;
+    if (static_values_off != 0) {
+      size_t spos = static_values_off;
+      uint32_t sv_count = 0;
+      if (!DexReadUleb128(dex, &spos, &sv_count) ||
+          sv_count != static_fields) {
+        info.static_fields_ok = false;
+      } else {
+        for (uint32_t k = 0; k < sv_count; ++k) {
+          uint32_t v = 0;
+          bool is_array = false;
+          std::vector<uint32_t> arr;
+          if (!DexReadEncodedValue(dex, &spos, &v, &is_array, &arr)) {
+            info.static_fields_ok = false;
+            break;
+          }
+          if (k >= static_field_idxs.size()) {
+            info.static_fields_ok = false;
+            break;
+          }
+          record_static(static_field_idxs[k], true, v, std::move(arr));
+          if (!info.static_fields_ok) break;
+        }
+      }
+    } else {
+      // 无 static_values：static 字段记为无值（R 类恒有值；只影响
+      // V-S9 的“字段存在”判断，不影响 V-S7）。
+      for (uint32_t fidx : static_field_idxs) {
+        record_static(fidx, false, 0, {});
+        if (!info.static_fields_ok) break;
+      }
+    }
     auto read_methods = [&](uint32_t count) {
       uint32_t idx = 0;
       for (uint32_t k = 0; k < count; ++k) {
@@ -1547,8 +1698,244 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     if (!pass) result.ok = false;
   }
 
+  // ---- V-S9: resources (W8, design §6.2/§8.2) ----
+  // Only from APK bytes (no R.txt): res/ entries <-> R class fields
+  // (both directions), final IDs unique, R class fields exist.
+  // Failure code PKG-451. No res/ and no R classes -> skip; DEX
+  // metadata unreadable -> skip (V-S7 owns structural failures).
+  {
+    auto hex_u32 = [](uint32_t v) {
+      char buf[16];
+      snprintf(buf, sizeof(buf), "%08x", v);
+      return std::string(buf);
+    };
+    bool pass = true;
+    bool skip = false;
+    std::string detail;
+    // res/ declarations (merged across entries; same extraction rules
+    // as the pool's 1:1 check).
+    std::set<std::pair<std::string, std::string>> declared;
+    std::set<std::string> attrs;
+    std::set<std::string> ids;
+    size_t res_count = 0;
+    for (const auto& e : cd.entries) {
+      if (e.name.rfind("res/", 0) != 0) continue;
+      std::vector<uint8_t> bytes;
+      bool entry_skip = false;
+      if (!ZipEntryRawData(apk, e, &bytes, &entry_skip)) continue;
+      ++res_count;
+      ResourceDeclarations d =
+          ExtractResourceDeclarations(e.name.substr(4), bytes);
+      for (const auto& kv : d.declared) declared.insert(kv);
+      for (const std::string& a : d.attrs) attrs.insert(a);
+      for (const std::string& id : d.ids) ids.insert(id);
+    }
+    // R class fields from all dexes.
+    std::map<std::pair<std::string, std::string>, uint32_t> r_fields;
+    std::set<std::pair<std::string, std::string>> r_arrays;
+    std::set<std::string> r_styleable_suffixes;
+    bool any_r_class = false;
+    bool dex_unreadable = false;
+    std::vector<DexInfo::StaticFieldValue> all_static;
+    for (int n = 1;; ++n) {
+      std::string name =
+          n == 1 ? "classes.dex" : "classes" + std::to_string(n) + ".dex";
+      const ZipCentralEntry* e = FindEntry(cd, name);
+      if (e == nullptr) break;
+      std::vector<uint8_t> dex_bytes;
+      bool dex_skip = false;
+      if (!ZipEntryRawData(apk, *e, &dex_bytes, &dex_skip)) {
+        dex_unreadable = true;
+        break;
+      }
+      DexInfo info = ReadDexInfo(dex_bytes);
+      if (!info.ok || !info.static_fields_ok) {
+        dex_unreadable = true;
+        break;
+      }
+      for (const auto& f : info.static_fields) all_static.push_back(f);
+    }
+    // Classify R fields (two passes: arrays first, so styleable int
+    // field names can be split by longest styleable prefix).
+    std::vector<std::string> styleable_names;
+    for (const auto& f : all_static) {
+      std::string last = f.cls;
+      size_t slash = last.rfind('/');
+      if (slash != std::string::npos) last = last.substr(slash + 1);
+      if (last.rfind("R$", 0) != 0) continue;
+      any_r_class = true;
+      if (last == "R$styleable" && f.type == "[I")
+        styleable_names.push_back(f.name);
+    }
+    for (const auto& f : all_static) {
+      std::string last = f.cls;
+      size_t slash = last.rfind('/');
+      if (slash != std::string::npos) last = last.substr(slash + 1);
+      if (last.rfind("R$", 0) != 0) continue;
+      std::string type = last.substr(2);
+      if (type == "styleable") {
+        if (f.type == "[I") {
+          r_arrays.insert({type, f.name});
+        } else if (f.type == "I" && f.has_value) {
+          std::string styleable;
+          for (const std::string& s : styleable_names) {
+            if (f.name.compare(0, s.size(), s) == 0 &&
+                f.name.size() > s.size() && f.name[s.size()] == '_') {
+              if (s.size() > styleable.size()) styleable = s;
+            }
+          }
+          std::string suffix;
+          if (!styleable.empty())
+            suffix = f.name.substr(styleable.size() + 1);
+          else {
+            size_t us = f.name.find('_');
+            suffix = us == std::string::npos ? f.name
+                                             : f.name.substr(us + 1);
+          }
+          r_styleable_suffixes.insert(suffix);
+        }
+      } else if (f.type == "I" && f.has_value) {
+        r_fields[{type, f.name}] = f.value;
+      }
+    }
+    auto has_r_decl = [&](const std::string& type, const std::string& name) {
+      if (r_fields.count({type, name}) != 0 ||
+          r_arrays.count({type, name}) != 0)
+        return true;
+      if (type == "anim")
+        return r_fields.count({"animator", name}) != 0 ||
+               r_arrays.count({"animator", name}) != 0;
+      if (type == "animator")
+        return r_fields.count({"anim", name}) != 0 ||
+               r_arrays.count({"anim", name}) != 0;
+      return false;
+    };
+    if (dex_unreadable) {
+      skip = true;
+      detail = "DEX 元数据读不到，资源检查跳过";
+    } else if (declared.empty() && attrs.empty() && ids.empty() &&
+               !any_r_class) {
+      skip = true;
+      detail = "无 res/ 且无 R 类";
+    } else {
+      // Check 1: res/ declarations -> R fields.
+      for (const auto& kv : declared) {
+        if (kv.first == "styleable") {
+          if (r_arrays.count(kv) == 0) {
+            pass = false;
+            detail = "res/ 声明 styleable " + kv.second +
+                     " 在 R 类中无对应 int[] 字段";
+            break;
+          }
+          continue;
+        }
+        if (!has_r_decl(kv.first, kv.second)) {
+          pass = false;
+          detail = "res/ 声明 " + kv.first + " " + kv.second +
+                   " 在 R 类中无对应字段";
+          break;
+        }
+      }
+      if (pass) {
+        for (const std::string& a : attrs) {
+          if (r_fields.count({"attr", a}) == 0 &&
+              r_styleable_suffixes.count(a) == 0) {
+            pass = false;
+            detail = "values 声明 attr " + a + " 在 R 类中无对应字段";
+            break;
+          }
+        }
+      }
+      if (pass) {
+        for (const std::string& id : ids) {
+          if (r_fields.count({"id", id}) == 0) {
+            pass = false;
+            detail = "声明 id " + id + " 在 R 类中无对应字段";
+            break;
+          }
+        }
+      }
+      // Check 2: R fields -> res/ declarations.
+      if (pass) {
+        for (const auto& kv : r_fields) {
+          if (declared.count(kv.first) != 0) continue;
+          // attr 字段可由 <attr name> 声明支撑（attrs 集，不在
+          // declared 内）；id 字段可由 @+id 声明支撑（ids 集）。
+          if (kv.first.first == "attr" &&
+              attrs.count(kv.first.second) != 0)
+            continue;
+          if (kv.first.first == "id" && ids.count(kv.first.second) != 0)
+            continue;
+          if (kv.first.first == "anim" &&
+              declared.count({"animator", kv.first.second}) != 0)
+            continue;
+          if (kv.first.first == "animator" &&
+              declared.count({"anim", kv.first.second}) != 0)
+            continue;
+          pass = false;
+          detail = "R 类字段 R." + kv.first.first + "." + kv.first.second +
+                   " 在 res/ 中无对应条目或声明";
+          break;
+        }
+      }
+      if (pass) {
+        for (const auto& kv : r_arrays) {
+          if (declared.count(kv) == 0) {
+            pass = false;
+            detail = "R 类字段 R.styleable." + kv.second +
+                     " 在 res/ 中无对应 <declare-styleable>";
+            break;
+          }
+        }
+      }
+      if (pass) {
+        for (const std::string& s : r_styleable_suffixes) {
+          if (s.rfind("android_", 0) == 0) continue;
+          if (attrs.count(s) == 0) {
+            pass = false;
+            detail = "R$styleable 字段的 attr " + s +
+                     " 未在任何库 values 中声明";
+            break;
+          }
+        }
+      }
+      // Check 3: final IDs unique across distinct (type, name).
+      // (Styleable indices are per-styleable and excluded.)
+      if (pass) {
+        std::map<uint32_t, std::pair<std::string, std::string>> by_value;
+        for (const auto& kv : r_fields) {
+          auto it = by_value.find(kv.second);
+          if (it != by_value.end()) {
+            pass = false;
+            detail = "最终 ID 冲突：R." + kv.first.first + "." +
+                     kv.first.second + " 与 R." + it->second.first + "." +
+                     it->second.second + " 同为 0x" + hex_u32(kv.second);
+            break;
+          }
+          by_value[kv.second] = kv.first;
+        }
+      }
+      if (pass) {
+        detail = "res/ 条目与 R 类字段一一对应；最终 ID 无冲突（R 字段 " +
+                 std::to_string(r_fields.size() + r_arrays.size() +
+                                r_styleable_suffixes.size()) +
+                 " 个，res/ 条目 " + std::to_string(res_count) + " 个）";
+      }
+    }
+    VerifyItem item;
+    item.id = "V-S9";
+    item.passed = pass;
+    item.first_passed = pass;
+    item.skipped = skip;
+    item.detail = detail;
+    item.fail_detail = detail;
+    item.fail_code = "PKG-451";
+    result.items.push_back(std::move(item));
+    if (!pass) result.ok = false;
+  }
+
   // Diagnostics: one error per failed item (first-error priority is
-  // the caller's job; the item order here is V-S1..V-S8).
+  // the caller's job; the item order here is V-S1..V-S9).
   result.ok = true;
   for (const auto& item : result.items) {
     if (!item.passed && !item.skipped) result.ok = false;

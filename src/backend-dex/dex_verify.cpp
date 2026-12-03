@@ -10,6 +10,7 @@
 #include <set>
 
 #include "common/crypto.h"
+#include "binding/resource_pool.h"  // W8：校验项 133 的 R$<白名单类型> 形态
 
 namespace tiedirect {
 namespace {
@@ -1392,9 +1393,10 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   }
   // -- 第 3 段 W5，校验项 133：合成命名形态。定义类中含 '$' 的类名
   // 末段须为 "$Code"（持有类）或 "$<数字>"（合成内部类）；定义方法
-  // 中含 '$' 的方法名须为 "$code$<数字>"。只查定义类/定义方法：
-  // 平台类型（如 TextToSpeech$OnInitListener）在类型表里同样含
-  // '$'，但不是本文件定义的类，不得误判。
+  // 中含 '$' 的方法名须为 "$code$<数字>"。第 3 段 W8：R$<白名单
+  // 类型>（R 类内部类形态，与发射器自验项 64 同款放行）亦合法。
+  // 只查定义类/定义方法：平台类型（如 TextToSpeech$OnInitListener）
+  // 在类型表里同样含 '$'，但不是本文件定义的类，不得误判。
   {
     auto is_digits = [](const std::string& s) {
       if (s.empty()) return false;
@@ -1414,7 +1416,10 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       if (dollar == std::string::npos) continue;
       std::string tail = last.substr(dollar + 1);
       if (tail != "Code" && !is_digits(tail)) {
-        return fail(133, "类名含 $ 但不是 $Code/$<数字> 形态：" + bin);
+        std::string head = last.substr(0, dollar);
+        if (head != "R" || !IsResourceType(tail))
+          return fail(133, "类名含 $ 但不是 $Code/$<数字>/R$<资源类型> 形态：" +
+                               bin);
       }
     }
     for (const std::string& n : defined_method_names) {

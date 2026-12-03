@@ -1,8 +1,8 @@
 // cmd_verify_apk.h — tiecc verify-apk：盘上复核，薄 wrapper（W8，
-// D-CLI-3/S2-N30）。全部检查在 packaging/apk_verify.*（V-S1..V-S8）；
-// 本文件只做三件事：读文件、调 verify_apk_file_result()、按 10 项打印
+// D-CLI-3/S2-N30）。全部检查在 packaging/apk_verify.*（V-S1..V-S9）；
+// 本文件只做三件事：读文件、调 verify_apk_file_result()、按 11 项打印
 // （映射表见设计 §6.5/§7.5：V-S4 拆 zip 结构 + .so 对齐，V-S7 拆
-// dex 与 hasCode + DEX 载体类）。
+// dex 与 hasCode + DEX 载体类，V-S9 为资源行）。
 //
 // 跳过项在输出里明写 skip，不静默当作 ok。
 #pragma once

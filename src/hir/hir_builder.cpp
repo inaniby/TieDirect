@@ -2027,6 +2027,16 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     return out;
   }
   if (auto* fa = dynamic_cast<const FieldAccessExpr*>(e)) {
+    // W8 资源引用：sema 已决议为编译期常量，HIR 折叠为 IntLit
+    //（两后端共用；数组形态由外层 IndexExpr 折叠，此处只折标量）。
+    if (fa->is_resource_ref && !fa->is_resource_array) {
+      auto out = std::make_unique<HirExpr>();
+      out->kind = HirExpr::Kind::IntLit;
+      out->range = e->range;
+      out->int_value = static_cast<int64_t>(fa->resource_id);
+      out->type = desugar_.subst_type(expr_type(e), ctx);
+      return out;
+    }
     auto object = lower_expr(fa->object, ctx);
     if (object == nullptr) {
       failed_ = true;
@@ -2188,6 +2198,28 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     return seq;
   }
   if (auto* ix = dynamic_cast<const IndexExpr*>(e)) {
+    // W8 资源数组：R.<类型>.<名>[下标] 折叠为 IntLit（下标已由
+    // sema 校验为常量且在范围内；此处只作防御性检查）。
+    if (auto* fa = dynamic_cast<const FieldAccessExpr*>(ix->object)) {
+      if (fa->is_resource_array) {
+        const auto* lit = ix->index == nullptr
+                              ? nullptr
+                              : dynamic_cast<const IntLiteral*>(ix->index);
+        if (lit == nullptr || lit->value < 0 ||
+            static_cast<uint64_t>(lit->value) >=
+                fa->resource_array_values.size()) {
+          failed_ = true;
+          return nullptr;
+        }
+        auto out = std::make_unique<HirExpr>();
+        out->kind = HirExpr::Kind::IntLit;
+        out->range = e->range;
+        out->int_value = static_cast<int64_t>(
+            fa->resource_array_values[static_cast<size_t>(lit->value)]);
+        out->type = desugar_.subst_type(expr_type(e), ctx);
+        return out;
+      }
+    }
     if (expr_callee(e) != nullptr) {
       // [] overload -> method call.
       auto call = std::make_unique<HirExpr>();

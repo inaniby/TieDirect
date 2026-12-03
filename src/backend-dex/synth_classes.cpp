@@ -162,7 +162,7 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
         return false;
       }
       cls.fields.push_back(
-          CarrierField{f.name, desc, kAccPrivate | kAccFinal});
+          CarrierField{f.name, desc, kAccPrivate | kAccFinal, false, 0, {}});
     }
     // <init> placeholder: descriptor = (super-ctor arg types +
     // captured field types)V; code filled by fill_synthetic_methods

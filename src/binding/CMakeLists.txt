@@ -11,6 +11,7 @@ add_library(tiedirect_binding STATIC
   class_file.cpp
   binding_table.cpp
   r_table.cpp
+  resource_pool.cpp
   dt_parser.cpp
   dt_validator.cpp
   dependency.cpp

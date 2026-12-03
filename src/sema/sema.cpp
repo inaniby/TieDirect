@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "ast_util.h"
+#include "binding/resource_pool.h"
 #include "common/lifecycle_table.h"
 
 namespace tiedirect {
@@ -244,6 +245,10 @@ void Sema::enter() {
                      file.file_path);
         continue;
       }
+      // W8：R 是资源命名空间，不可作类名。
+      if (check_resource_namespace_name(cls->name, cls->range,
+                                       file.file_path))
+        continue;
       Symbol* sym = table_.add_class(qualified, cls->name, cls->range,
                                      diags_, file.file_path);
       if (sym == nullptr) continue;  // duplicate already reported
@@ -358,6 +363,8 @@ void Sema::enter_field(Symbol* owner, AstStmt& field, SemaFile& file) {
                  file_path);
     return;
   }
+  // W8：R 是资源命名空间，不可作字段名。
+  if (check_resource_namespace_name(name, field.range, file_path)) return;
   SymbolKind kind = is_const ? SymbolKind::Const : SymbolKind::Field;
   Symbol* sym = table_.add_member(owner, name, kind, field.range, diags_,
                                   file_path);
@@ -394,6 +401,8 @@ void Sema::enter_method(Symbol* owner, MethodDecl& m, SymbolKind kind,
                  m.range, file_path);
     return;
   }
+  // W8：R 是资源命名空间，不可作方法名。
+  if (check_resource_namespace_name(m.name, m.range, file_path)) return;
   // @异步方法 with a declared return type -> TD-F-305 (§2.4 #4a).
   bool is_async = false;
   for (const Annotation* ann : m.annotations)
@@ -432,6 +441,8 @@ void Sema::enter_method(Symbol* owner, MethodDecl& m, SymbolKind kind,
                    file_path);
       continue;
     }
+    // W8：R 是资源命名空间，不可作参数名。
+    if (check_resource_namespace_name(p.name, p.range, file_path)) continue;
     const Type* t = p.type != nullptr
                         ? checker_.resolve_type_ref(*p.type, ctx)
                         : nullptr;
@@ -496,6 +507,8 @@ void Sema::enter_property_read(Symbol* owner, PropertyReadDecl& p,
                  p.range, file_path);
     return;
   }
+  // W8：R 是资源命名空间，不可作属性读名。
+  if (check_resource_namespace_name(p.name, p.range, file_path)) return;
   Symbol* sym = table_.add_member(owner, p.name, SymbolKind::PropertyRead,
                                   p.range, diags_, file_path);
   if (sym == nullptr) return;
@@ -537,6 +550,8 @@ void Sema::enter_property_write(Symbol* owner, PropertyWriteDecl& p,
                  p.range, file_path);
     return;
   }
+  // W8：R 是资源命名空间，不可作属性写名。
+  if (check_resource_namespace_name(p.name, p.range, file_path)) return;
   Symbol* sym = table_.add_member(owner, p.name, SymbolKind::PropertyWrite,
                                   p.range, diags_, file_path);
   if (sym == nullptr) return;
@@ -554,6 +569,9 @@ void Sema::enter_property_write(Symbol* owner, PropertyWriteDecl& p,
     diags_.error("TD-F-301",
                  "关键字不可用作标识符“" + p.param.name + "”",
                  p.param.range, file_path);
+  } else if (check_resource_namespace_name(p.param.name, p.param.range,
+                                          file_path)) {
+    // W8：R 是资源命名空间，不可作属性参数名（已报 TD-F-517）。
   } else {
     const Type* t = p.param.type != nullptr
                         ? checker_.resolve_type_ref(*p.param.type, ctx)
@@ -575,6 +593,8 @@ void Sema::enter_event(Symbol* owner, DefineEventDecl& e,
                  e.range, file_path);
     return;
   }
+  // W8：R 是资源命名空间，不可作事件名。
+  if (check_resource_namespace_name(e.name, e.range, file_path)) return;
   Symbol* sym =
       table_.add_member(owner, e.name, SymbolKind::Event, e.range, diags_,
                         file_path);
@@ -1757,6 +1777,8 @@ void Sema::check_var_decl(AstStmt& s, Ctx& ctx, bool is_const) {
                  ctx.file_path);
     return;
   }
+  // W8：R 是资源命名空间，不可作变量名。
+  if (check_resource_namespace_name(name, s.range, ctx.file_path)) return;
   const Type* declared = nullptr;
   if (declared_ref != nullptr) {
     NameContext nctx{ctx.unit, ctx.cls, ctx.scope, ctx.file_path};
@@ -1974,6 +1996,8 @@ const Type* java_type_from_ref(Sema& sema, TypeInterner& interner,
 }
 
 void Sema::check_java_var_decl(JavaVarDecl& d, Ctx& ctx) {
+  // W8：R 是资源命名空间，不可作 @code 局部变量名。
+  if (check_resource_namespace_name(d.name, d.range, ctx.file_path)) return;
   // The declared type is resolved first: a lambda initializer needs it
   // as its target interface (第 3 段 W3).
   const Type* var_type = nullptr;
@@ -3189,6 +3213,16 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
     const Type* obj = nullptr;
     if (idx->object != nullptr) obj = check_java_expr(idx->object, ctx);
     if (idx->index != nullptr) check_java_expr(idx->index, ctx);
+    // W8：资源数组 R.<类型>.<名>[下标]——下标须为常量且在范围内。
+    if (auto* fa = dynamic_cast<FieldAccessExpr*>(idx->object)) {
+      if (fa->is_resource_array) {
+        uint32_t index_value = 0;
+        if (!check_resource_index(*idx, *fa, ctx, &index_value))
+          return nullptr;
+        set_expr_type(e, interner_.int32_type());
+        return expr_type(e);
+      }
+    }
     if (obj != nullptr && obj->kind == TypeKind::Array &&
         obj->element != nullptr) {
       set_expr_type(e, obj->element);
@@ -3197,6 +3231,28 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
     return nullptr;
   }
   if (auto* fa = dynamic_cast<FieldAccessExpr*>(e)) {
+    // W8 资源引用：R.<类型>.<名> 在此拦截（不先递归求值 object，
+    // 否则内层 R.<类型> 会先报不完整）。
+    const Type* res_type = nullptr;
+    if (try_check_resource_ref(*fa, ctx, &res_type)) return res_type;
+    std::string rfield;
+    if (is_bare_r_ref(*fa, &rfield)) {
+      if (IsResourceType(rfield)) {
+        diags_.error("TD-F-517",
+                     "资源引用不完整：R." + rfield + " 须写全为 R." + rfield +
+                         ".<名>",
+                     e->range, ctx.file_path);
+      } else {
+        diags_.error("TD-F-517",
+                     "资源类型“" + rfield +
+                         "”不在可用类型内（可用：anim、animator、attr、"
+                         "bool、color、dimen、drawable、id、integer、"
+                         "interpolator、layout、plurals、string、style、"
+                         "styleable、xml）",
+                     e->range, ctx.file_path);
+      }
+      return nullptr;
+    }
     const Type* obj = nullptr;
     if (fa->object != nullptr) obj = check_java_expr(fa->object, ctx);
     // Java 数组的 .length 是 int32（W2 边界：不走结绳字段决议）。
@@ -3346,6 +3402,14 @@ const Type* Sema::check_expr(AstExpr* e, Ctx& ctx) {
       set_expr_type(e, ctx.cls->type);
       return expr_type(e);
     }
+    // W8：裸 R 是资源命名空间，不能作值（TD-F-517）。
+    if (id->name == "R") {
+      diags_.error("TD-F-517",
+                   "R 是资源命名空间，不能作值（资源引用须写全为 "
+                   "R.<类型>.<名>）",
+                   e->range, ctx.file_path);
+      return nullptr;
+    }
     NameContext nctx{ctx.unit, ctx.cls, ctx.scope, ctx.file_path};
     const Symbol* sym = checker_.resolve_name(id->name, nctx, e->range);
     if (sym == nullptr) return nullptr;
@@ -3397,6 +3461,16 @@ const Type* Sema::check_expr(AstExpr* e, Ctx& ctx) {
     const Type* obj = check_expr(ix->object, ctx);
     const Type* idx = check_expr(ix->index, ctx);
     if (obj == nullptr || idx == nullptr) return nullptr;
+    // W8：资源数组 R.<类型>.<名>[下标]——下标须为常量且在范围内。
+    if (auto* fa = dynamic_cast<FieldAccessExpr*>(ix->object)) {
+      if (fa->is_resource_array) {
+        uint32_t index_value = 0;
+        if (!check_resource_index(*ix, *fa, ctx, &index_value))
+          return nullptr;
+        set_expr_type(e, interner_.int32_type());
+        return expr_type(e);
+      }
+    }
     checker_.check_assignable(idx, interner_.int32_type(), ix->index->range,
                               ctx.file_path);
     const Type* base = obj->nullable ? obj->non_nullable(interner_) : obj;
@@ -3648,7 +3722,135 @@ const Type* Sema::check_binary(BinaryExpr& e, Ctx& ctx) {
   return result;
 }
 
+// ---- 资源引用（第 3 段 W8，设计 §6.2）：R.<类型>.<名> ----
+
+bool Sema::is_resource_ref_shape(const FieldAccessExpr& e, std::string* type,
+                                 std::string* name) {
+  const auto* inner = dynamic_cast<const FieldAccessExpr*>(e.object);
+  if (inner == nullptr) return false;
+  const auto* root = dynamic_cast<const IdentifierExpr*>(inner->object);
+  if (root == nullptr || root->name != "R") return false;
+  *type = inner->field;
+  *name = e.field;
+  return true;
+}
+
+bool Sema::is_bare_r_ref(const FieldAccessExpr& e, std::string* field) {
+  const auto* root = dynamic_cast<const IdentifierExpr*>(e.object);
+  if (root == nullptr || root->name != "R") return false;
+  *field = e.field;
+  return true;
+}
+
+bool Sema::check_resource_namespace_name(const std::string& name,
+                                         const SourceRange& range,
+                                         const std::string& file_path) {
+  if (name != "R") return false;
+  diags_.error("TD-F-517",
+               "R 是资源命名空间，不可作普通标识符定义（资源引用须写为 "
+               "R.<类型>.<名>）",
+               range, file_path);
+  return true;
+}
+
+bool Sema::try_check_resource_ref(FieldAccessExpr& e, Ctx& ctx,
+                                  const Type** out_type) {
+  std::string type, name;
+  if (!is_resource_ref_shape(e, &type, &name)) return false;
+  auto fail = [&](const std::string& msg) -> bool {
+    diags_.error("TD-F-517", msg, e.range, ctx.file_path);
+    *out_type = nullptr;
+    return true;
+  };
+  if (!IsResourceType(type)) {
+    return fail("资源类型“" + type +
+                "”不在可用类型内（可用：anim、animator、attr、bool、"
+                "color、dimen、drawable、id、integer、interpolator、"
+                "layout、plurals、string、style、styleable、xml）");
+  }
+  const ResourcePool* pool = bindings_.resource_pool();
+  if (pool == nullptr) {
+    return fail("资源引用 R." + type + "." + name +
+                " 不存在：未加载任何含资源的依赖（须先经 @外部依赖库 "
+                "声明含 R.txt 的 AAR）");
+  }
+  const FinalResource* f = pool->Find(type, name);
+  if (f == nullptr) {
+    return fail("资源引用 R." + type + "." + name + " 不存在");
+  }
+  if (!pool->libraries()[f->winner_library].packaged) {
+    return fail("资源引用 R." + type + "." + name +
+                " 不存在：所属依赖声明了 不打包=真（资源不打包，"
+                "引用须改为打包的依赖）");
+  }
+  if (f->is_array) {
+    e.is_resource_ref = true;
+    e.is_resource_array = true;
+    e.resource_array_values = f->array_values;
+    const Type* t = interner_.array_of(interner_.int32_type());
+    set_expr_type(&e, t);
+    *out_type = expr_type(&e);
+    return true;
+  }
+  // 标量与 styleable int 行（值为小十进制索引）均作 int32 常量。
+  e.is_resource_ref = true;
+  e.resource_id = f->final_id;
+  set_expr_type(&e, interner_.int32_type());
+  *out_type = expr_type(&e);
+  return true;
+}
+
+bool Sema::check_resource_index(IndexExpr& e, const FieldAccessExpr& base,
+                                Ctx& ctx, uint32_t* out_index) {
+  std::string type, name;
+  is_resource_ref_shape(base, &type, &name);
+  const AstExpr* idx_expr = e.index;
+  const auto* lit =
+      idx_expr == nullptr ? nullptr : dynamic_cast<const IntLiteral*>(idx_expr);
+  if (lit == nullptr || lit->value < 0) {
+    diags_.error("TD-F-517",
+                 "资源数组下标须为常量：R." + type + "." + name +
+                     "[下标] 的下标须为非负整数字面量",
+                 idx_expr != nullptr ? idx_expr->range : e.range,
+                 ctx.file_path);
+    return false;
+  }
+  if (static_cast<uint64_t>(lit->value) >=
+      base.resource_array_values.size()) {
+    diags_.error("TD-F-517",
+                 "资源数组下标越界：R." + type + "." + name + " 只有 " +
+                     std::to_string(base.resource_array_values.size()) +
+                     " 个成员，下标为 " + std::to_string(lit->value),
+                 idx_expr->range, ctx.file_path);
+    return false;
+  }
+  *out_index = static_cast<uint32_t>(lit->value);
+  return true;
+}
+
 const Type* Sema::check_field_access(FieldAccessExpr& e, Ctx& ctx) {
+  // W8 资源引用：R.<类型>.<名> 在此拦截（不走普通字段决议）。
+  const Type* res_type = nullptr;
+  if (try_check_resource_ref(e, ctx, &res_type)) return res_type;
+  // 不完整引用 R.<类型>（无 .<名>）：报 TD-F-517。
+  std::string field;
+  if (is_bare_r_ref(e, &field)) {
+    if (IsResourceType(field)) {
+      diags_.error("TD-F-517",
+                   "资源引用不完整：R." + field + " 须写全为 R." + field +
+                       ".<名>",
+                   e.range, ctx.file_path);
+    } else {
+      diags_.error("TD-F-517",
+                   "资源类型“" + field +
+                       "”不在可用类型内（可用：anim、animator、attr、"
+                       "bool、color、dimen、drawable、id、integer、"
+                       "interpolator、layout、plurals、string、style、"
+                       "styleable、xml）",
+                   e.range, ctx.file_path);
+    }
+    return nullptr;
+  }
   if (e.object == nullptr) return nullptr;
   const Type* obj = check_expr(e.object, ctx);
   if (obj == nullptr) return nullptr;
@@ -3975,6 +4177,36 @@ const Type* Sema::check_assign(BinaryExpr& e, Ctx& ctx) {
   // plain Ident/Index lhs has no object to evaluate first).
   const Type* rhs_type = check_expr(e.rhs, ctx);
   if (rhs_type == nullptr) return nullptr;
+
+  // W8：资源引用是常量，不可作赋值目标（TD-F-517）。
+  if (auto* fa = dynamic_cast<FieldAccessExpr*>(e.lhs)) {
+    std::string type, name;
+    if (is_resource_ref_shape(*fa, &type, &name) ||
+        is_bare_r_ref(*fa, &type)) {
+      diags_.error("TD-F-517", "资源引用是常量，不可赋值", e.lhs->range,
+                   ctx.file_path);
+      return nullptr;
+    }
+  }
+  if (auto* ix = dynamic_cast<IndexExpr*>(e.lhs)) {
+    if (auto* fa = dynamic_cast<FieldAccessExpr*>(ix->object)) {
+      std::string type, name;
+      if (is_resource_ref_shape(*fa, &type, &name)) {
+        diags_.error("TD-F-517", "资源引用是常量，不可赋值", e.lhs->range,
+                     ctx.file_path);
+        return nullptr;
+      }
+    }
+  }
+  if (auto* id_lhs = dynamic_cast<IdentifierExpr*>(e.lhs)) {
+    if (id_lhs->name == "R") {
+      diags_.error("TD-F-517",
+                   "R 是资源命名空间，不能作值（资源引用须写全为 "
+                   "R.<类型>.<名>）",
+                   e.lhs->range, ctx.file_path);
+      return nullptr;
+    }
+  }
 
   const Type* lhs_type = nullptr;
   bool is_null_assign = dynamic_cast<const NullLiteral*>(e.rhs) != nullptr;

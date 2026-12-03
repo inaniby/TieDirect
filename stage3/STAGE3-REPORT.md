@@ -1681,3 +1681,458 @@ JNI_OnLoad 作测试 setup 路径，注释准确）、
   仍遗留，待后续补用例。W4 遗留未动（见 W5 一节末）。
 - **缓存的计时收益**：本轮缓存只交付形态与正确性（见上“诚实说明”），
   跳过整类发射的计时收益等第 4 段增量编译重构发射器。
+
+## W8：资源/R 管线（R.txt 重编号 + R 类生成 + verify-apk V-S9）
+
+### 语料实测与资源类型白名单（定稿）
+
+- 语料：`/home/hatch/workspace/tiecode-compiler-public/stdlibs/安卓基本库/依赖库/`
+  下 43 个 AAR（androidx 41 + material 1 + others 1）；全部 R.txt
+  共 **15,114 行**（与第 0 段探针一致）。类型分布：styleable 4,744、
+  attr 2,419、style 2,230、id 1,930、dimen 1,327、color 930、drawable
+  666、layout 357、string 237、anim 107、integer 86、animator 38、
+  interpolator 25、bool 12、xml 5、plurals 1。appcompat-1.3.1.aar：
+  R.txt 1,682 行；`res/` 544 条目；`int` 1,638 行、`int[]` 44 行。
+  `int[]` 数组行共 413 个，其中 287 个含非零成员（1,460 个非零成员，
+  0 个框架 0x01* 成员）。
+- **资源类型白名单（16 种，定稿）**：anim、animator、attr、bool、
+  color、dimen、drawable、id、integer、interpolator、layout、plurals、
+  string、style、styleable、xml。语料中无 mipmap/raw/font 类型，故不
+  进白名单（未来含这些类型的 AAR 须扩白名单，记为已知缺口）。
+- R.txt 值语义（实测确立）：0x0 值行 9,838 行（65%），含库自身定义
+  的资源（如 appcompat 自有 `int anim abc_fade_in 0x0`、`int string
+  abc_search_hint 0x0`），即“打包期才编号”的占位值；0x7f 值行 938
+  行为库构建时已编号的引用符号旧值（如无 res/ 的
+  asynclayoutinflater-1.0.0.aar 有 126 个非零行，全为 core 的符号），
+  重编号时一律忽略旧值、统一重编；styleable `int` 行为小十进制索引
+  （非 ID）；`int[]` 行为成员 ID 数组（appcompat 全 0x0，其它库多为
+  非零）。
+- W0 aapt2 探针（§6.1）：aapt2 在本机可用，
+  `/home/hatch/workspace/aster-tiecode-plugin/tools/android-14/aapt2`，
+  版本 `Android Asset Packaging Tool (aapt) 2.19-10229193`；只探针、
+  不接线（P3-1 (c) 已定资源编译不进第 3 段）。
+
+### 交付
+
+- 全量套件 **4090/4090**（W7 基线 3979，+111）：native 825、binding
+  147（+42）、cli 81（+6）、dex 1572（+24）、hir 33、ir 132、lexer 7、
+  manifest 109、packaging 222（+25）、parser 9、permission 5、
+  runtime 805、sema 142（+14）、e2e 1。完整输出见
+  `~/workspace/runall-w8b.log`。注：dex 的 +24 是 test_resources 的
+  24 个断言首次计入 dex 总数（见下“测试中发现并修复的缺口”第 9 条）；
+  hir/ir 的 33/132 是链接修复后恢复（此前全量一轮曾因缺
+  resource_pool.cpp 链接失败而记 0，见同节第 8 条）。
+- 资源池（`src/binding/resource_pool.*`，新）：白名单 16 种
+  （`kResourceTypeWhitelist`，`IsResourceType`）；`AarResources`
+  （aar_path、package、packaged、rtable、manifest_bytes、res_files）、
+  `FinalResource`（type/name/final_id/is_array/is_styleable_index/
+  array_values/winner_library/winner_aar）、`ResourcePool`
+  （`BuildTables` 合并 + 重编号、`ComputeMisses` 返回
+  `CorrespondenceMisses{forward, reverse}`、`CheckCorrespondence`
+  汇总报一条 PKG-451（列前 10 处）、`Build` = 两者、`Find`、
+  `LibrarySymbols`、`PackagedResFiles`（仅已打包库、首库胜出重名
+  去重、按路径字典序））。公开的 `ExtractResourceDeclarations`
+  （供 V-S9 复用同一抽取规则）与 `ResourceDeclarations`（含
+  `enum_names` 向量：enum/flag 名只作 `int id` 行正向证据，反向
+  不要求有行）。`int[]` 成员解析用跨库 `StyleableIndexMap`（按加载
+  顺序、每索引首个命中胜出）；styleable 名拆分一律用 `int[]` 行名
+  最长前缀匹配。非白名单类型行在建表与 1:1 两路均跳过（已知缺口）。
+  `BuildTables` 对空 package 兜底 `tiedirect.res.lib<N>`。
+- 映射规则（已验证，C++ 实现照此做）：文件型（layout/drawable/
+  anim/animator/interpolator/xml/mipmap/raw/font）按
+  `res/<类型>*/<名>.<扩展>` stem 比对（`.9.png` 去后缀；anim↔animator
+  交叉；drawable 也可来自 values `<item type="drawable">`；任意文件
+  型也可来自 values `<item type="<T>">`）；值型（string/color/dimen/
+  style/attr/id/bool/integer/plurals）扫 `res/values*/.xml` 的
+  `<标签 name="...">` 与 `<item type="T" name="...">`（style 名点→
+  下划线归一化，如 `AlertDialog.AppCompat` ↔ `AlertDialog_AppCompat`）；
+  color 另认 `res/color/<名>.xml`；id 另认全部 res XML 里的
+  `@+id/<名>`、`<id name="..."/>` 与 enum/flag 名（aapt 会为 enum 名发
+  `int id` 行；反向不要求 enum 名有行）；styleable 数组 ↔
+  `<declare-styleable name>`；styleable int 行用最长前缀匹配拆
+  styleable + attr（`android_` 前缀 ↔ `android:`，如
+  `LinearLayoutCompat_Layout_android_layout_height`）；attr 反向排除
+  `android:` 前缀（框架属性）与 styleable 后缀。
+- ID 分配：打包期统一编号；app 优先、依赖列表靠前者优先（第 3 段
+  应用无自有 res/ 与 R.txt，app 优先实际空转，顺序即依赖声明顺序）；
+  每个库有自己的 R 类（R 类字段 = 该库 R.txt 全部行对应的符号，值取
+  合并优胜者的最终 ID）；两后端消费同一张资源表。编号方案：最终 ID
+  = `0x7f000000 | (type_id << 16) | entry_index`，**仅标量 `int` 行
+  消耗 type_id**（styleable int 行是指索引、`int[]` 行无最终 ID，均
+  不占 type_id；由 dex 测试实测确立）；type_id 按标量 final 的类型
+  首次出现顺序从 1 起，entry_index 按类型从 0 起；styleable int 行
+  值为索引（不变）；`int[]` 行为成员 ID 数组（成员 i = 索引为 i 的
+  int 行对应的 attr 最终 ID；`android_` 成员取 0——框架 attr ID 无
+  来源，记为已知缺口，须后续接 android.jar 的 R$attr 常量表；无对应
+  int 行的位置取 0）。
+- 绑定表（`src/binding/binding_table.*`）：`BindingTable` 新增公开
+  成员 `aar_resources`（每 AAR 一项，按加载顺序；JAR 不贡献），以及
+  `set_resource_pool` / `resource_pool()` / `has_resources()`。AAR
+  分支：R.txt 加载改为先记 `has_rtable` 再 `push_back` 到 `rtables`
+  （拷贝后 move 进 `AarResources`）；枚举 `res/` 条目（跳过目录条
+  目）存入 `ar.res_files`；存 `AndroidManifest.xml` 原字节到
+  `ar.manifest_bytes`。包名提取**不在** binding 层做（避免
+  binding↔manifest 循环依赖），由 driver 经 `read_axml` 提取。
+- 驱动（`src/cli/driver.cpp`）：新增 DEP-1 最小接线
+  `ExtractDependencyDecls`（扫已解析 AST 的类注解 `@外部依赖库`，
+  只认类级；参数文本按 `ParseDependencyDecl` 形态重建：字符串重加
+  引号并转义 `\`/`"`、布尔取 真/假、其它形态原样交解析器报 BND-140；
+  相对路径以声明文件所在目录为 base_dir，无 `/` 时用 project_dir）。
+  新增 `AttachResourcePool`（无 AAR 时空过；否则从各 AAR manifest
+  经 `read_axml` 提包名——失败或非 ASCII 留空由建池兜底；
+  `pool->Build`（内含 1:1 检查 PKG-451）；挂到绑定表；`--verbose`
+  每库打印 `resource: <aar-basename> R.txt rows=<n>
+  ids=0x........-0x........ res files=<n>`，无优胜 final 时
+  `ids=none`）。`runPipeline` 重排：先解析全部 `.t`（`.d.t` 先记入
+  `dt_files` 列表，不占 file_id）→ 提依赖 → 加载绑定 → 建池挂池 →
+  再校验 `.d.t` → sema。`run_diagnose` 同样重排（解析 → 提依赖 →
+  加载绑定 → 建池 → sema）。
+- sema（`src/sema/sema.*`）：`try_check_resource_ref`（返回 true
+  表示已按资源处理；非资源形态返回 false）、`check_resource_index`
+  （下标须为非负 IntLiteral 且在范围内，否则 TD-F-517）、
+  `check_resource_namespace_name`（名字为 `R` 时报 TD-F-517 并返回
+  true，调用方须跳过定义）、静态形状 helper `is_resource_ref_shape`
+  （`R.<类型>.<名>`）、`is_bare_r_ref`（`R.<类型>`）。决议逻辑：类型
+  不在白名单 → TD-F-517 附 16 种列表；无池 → TD-F-517（未加载任何
+  含资源的依赖，须先经 `@外部依赖库` 声明含 R.txt 的 AAR）；符号不
+  存在 → TD-F-517；优胜库 `不打包` → TD-F-517；数组形态（`int[]`）
+  返回 `array_of(int32)` 并写 `is_resource_array` +
+  `resource_array_values`；标量与 styleable int 行（值为小十进制
+  索引）均作 int32 常量。钩子位置：`check_field_access` 首行（完整
+  形态拦截；随后 `R.<类型>` 不完整引用分两种文案报 TD-F-517）；
+  `check_expr` 的 IdentifierExpr 分支（裸 `R` → TD-F-517）与
+  IndexExpr 分支（对象为资源数组时校验下标后返回 int32）；
+  `check_java_expr` 的 FieldAccess 分支首行（先拦截再递归求值
+  object，否则内层 `R.<类型>` 会先报不完整）与 IndexExpr 分支（同款
+  下标校验）；`check_assign`（资源引用/`R.<类型>`/裸 `R` 作左值均报
+  TD-F-517“资源引用是常量，不可赋值”，另含 IndexExpr 左值的数组形
+  态）。`R` 作普通标识符定义检查加在 9 处 `is_keyword_name` 调用点
+  （类名、字段名、方法名、方法参数、属性读名、属性写名、属性参数
+  （改为 `else if` 链）、事件名、变量声明）与 `check_java_var_decl`
+  首行（@code 局部变量）。`FieldAccessExpr` 新增资源注解字段
+  `is_resource_ref`、`is_resource_array`、`resource_id`、
+  `resource_array_values`（sema 写、HIR 读）。
+- HIR（`src/hir/hir_builder.cpp`）：`lower_expr` 的 FieldAccessExpr
+  分支（资源标量折叠为 IntLit，`int_value = resource_id`，类型取
+  `expr_type`）；IndexExpr 分支（资源数组折叠为 IntLit，取
+  `resource_array_values[下标]`，下标非 IntLiteral/越界时防御性失
+  败）。@code 路径的 `desugar_java_expr` 对共享节点回退到
+  `lower_expr`，故 @code 内资源引用同样折叠。
+- DEX R 类生成（`src/backend-dex/dex_backend.cpp`）：
+  `append_resource_carriers`（每已打包库生成外层 `R` 空类 + 每类型
+  一个 `R$<类型>` 类，父类 `java/lang/Object`；字段 `public static
+  final`（0x0019），标量值 = 最终 ID，数组值 = 成员 ID 数组；`不打包`
+  依赖不生成；字段按名排序、类按包名+类型排序；同名类已存在时跳过）；
+  在 `emit_dex()` 与 `emit_dexes()` 内 `build_carriers` 之后、空检查
+  之前追加（只有资源、无载体的程序也产 DEX）。R 类包名取 AAR
+  AndroidManifest.xml 的 package 属性（`read_axml` 解析；解析失败
+  或含非 ASCII 时回退到 `tiedirect.res.lib<N>` 形态）；R 类字段进
+  field_ids（计入 §5.2 计数，资源多的工程可能因此触发 multidex，
+  是预期行为）。原生后端与 DEX 用法均降为整数常量（sema 决议后
+  HIR 折叠；R 类本身仍生成，供 V-S9 与 @code 的 Java 侧引用存在性
+  检查）。
+- 发射器 static_values（`src/backend-dex/dex_emit.cpp`）：现
+  `static_values_off` 恒写 0，R 字段值须补 encoded_array 发射（map
+  类型码 0x2005，校验器 `dex_verify.cpp` 的 map 检查将其作变长节通
+  过，无需改校验器；但须在 map_list 登记 0x2005 条目，条目按偏移排
+  序）。`CarrierField` 须加常量初值字段（`has_constant_value`、
+  `constant_value`、`constant_array`）。自验 item 64 扩展：类名末段
+  含 `$` 时除 `$Code`/`$<数字>` 外，另许 `R$<白名单类型>`。
+  `build_class_data` 拆分 static/instance 两节（旧实现 static 数恒
+  写 0，因既有载体类无静态字段；现 static 节在前、instance 节在后，
+  各节内按 field_idx 升序、idx_diff 节内累进）；static_values 构建
+  （每类一项 encoded_array：uleb128 字段数 + 每 static 字段一个
+  encoded_value，int 用 VALUE_INT 0x04 最小字节符号扩展、int[] 用
+  VALUE_ARRAY 0x1c、无初值 static 字段用 VALUE_ZERO 0x1e、无 static
+  字段的类无此项；与 code_off 无关，不参与定点迭代）；布局循环加
+  static_values 段（变长项紧密排列、段首 align4）；map_count 加
+  0x2005 一项；组装段 class_defs base+28 写 `static_values_offs[i]`
+  （原恒 0）、memcpy static_values 项、map 组装加
+  `{kMapEncodedArray, static_values_count, first_sv}`。
+- 打包接线（`src/packaging/packaging.cpp`）：`build_apk` 在 Manifest
+  条目后、.so 条目前插入 res/ 条目（仅已打包库，`PackagedResFiles()`
+  已按路径字典序；DEFLATED 方法 8；zip_writer 的 DOS 时间恒为
+  1980-01-01；条目名含非 ASCII 报 PKG-451；`.xml` 文件须为二进制
+  AXML（魔数 `03 00 08 00`）或源码文本 XML（可带 UTF-8 BOM 与前导
+  空白，首个非空白须为 `<?xml`），否则 PKG-451）。ZIP 顺序
+  `AndroidManifest.xml` → `res/…`（按 `res/` 内路径字典序）→
+  `assets/…` → `lib/<abi>/lib*.so` → `classes.dex` →
+  `classes2.dex`…… → `META-INF/…`（与 W7 的多 dex 顺序一致）。
+  `不打包=真` 的依赖打包时不含其 `classes.jar` 与资源。
+- verify-apk V-S9（`src/packaging/apk_verify.*`）：只凭 APK 字节，
+  res/ 声明（经 `ExtractResourceDeclarations`，与池内同一规则）↔
+  R 类字段双向核对（anim↔animator 交叉；styleable 声明须有 int[]
+  字段；attr 声明须有独立 int attr 行或为某 styleable 后缀；id 声明
+  须有 int id 行；R 字段反向须有声明；styleable int 字段后缀须为已
+  声明 attr 或 `android_` 前缀）、最终 ID 在不同 (类型, 名) 间无冲
+  突（styleable 索引按 styleable 排除）、失败码 PKG-451。无 res/
+  且无 R 类时跳过（`passed=true, skipped=true`），DEX 元数据读不到
+  时跳过（V-S7 负责结构失败）。`DexInfo` 新增 `StaticFieldValue`
+  {cls, name, type, has_value, value, array_values}、`static_fields`、
+  `static_fields_ok`；新增 `DexReadEncodedValue`（只认 VALUE_INT
+  0x04、VALUE_ARRAY 0x1c、VALUE_ZERO 0x1e，其它返回失败；位域正确：
+  `value_type = byte & 0x1f`、`value_arg = byte >> 5`）；`ReadDexInfo`
+  读 field_ids（表头偏移 84）并解析 class_data 的 static 字段索引
+  （节内 diff 累进）与 static_values（计数须等于 static 字段数；
+  解析失败只置 `static_fields_ok=false`，不影响 `info.ok` 即
+  V-S7）。
+- 端到端证据（手工，主机侧，未发用户上机）：`/tmp/res-e2e/resapp`
+  （`tiecc new resapp --apk` 脚手架 + 合成 AAR `deps/test.aar` +
+  main.t 用 `R.string.app_name`、`R.layout.main`、
+  `R.styleable.MyView[0]`）跑 `tiecc build-apk --verbose`：`resource:
+  test.aar R.txt rows=8 ids=0x7f010000-0x7f040000 res files=2`；
+  `dex[1]: methods=8/65536 fields=9/65536 classes=7`；APK 82,156 字节，
+  SHA-256 `8f1b1e2ec5423ce85e27bec3703857ae599c6aa054a9a228b29432fc48819684`；
+  ZIP 顺序 Manifest → res/layout/main.xml → res/values/values.xml →
+  lib → classes.dex → META-INF；`verify-apk --verbose` PASS，含
+  `[verify] 资源：ok（res/ 条目与 R 类字段一一对应；最终 ID 无冲突
+  （R 字段 8 个，res/ 条目 2 个））`。
+
+### 诊断码定稿清单（C-18，全仓核对）
+
+- **TD-F-517**（新码，全仓零命中后启用）：资源引用不存在、类型不
+  在白名单、`R` 作普通标识符定义、引用 `不打包` 依赖的资源、非常量
+  数组下标、裸数组引用、资源引用作赋值目标。**TD-F-506 已被占用**
+  （解析器顶级/注解位置错误，`src/parser/parser.cpp`、`parser.h`、
+  `tests/parser/test_parser.cpp`）；TD-F-501–516 均已占，517/518/
+  519 全仓零命中，取 517。
+- **PKG-451**（新码，全仓核对空闲，仅设计稿/报告提到）：res/ 形态
+  错、1:1 缺失、非 ASCII 资源文件名、V-S9 失败。
+- **V-S9**（新检查项）：V-S8 已被 .so 条目名与 lib_name 须 ASCII
+  检查占用（D-INT-40，失败码 PKG-447），资源检查用新项 V-S9，失败
+  码 PKG-451（`apk_verify.h` 注释已预留此口径）。
+- **BND-135 不启用**：设计 §6.2 写 R.txt 格式不符报 BND-135；既有码
+  BND-151（行格式不符，`r_table.cpp:76`）、BND-152（值格式不符）已
+  覆盖，C-18 不改旧码，BND-135 空闲但不启用。
+
+### 设计偏差（实现与设计不符处，逐条）
+
+1. **XML 形态校验（§6.1 前提不成立）**：设计称“AAR 的 res/ 已是
+   编译形态（库构建时 aapt 已编译）”、“源码形态 XML 即报错
+   PKG-451——AAR 的 res/ 不应含源码形态 XML”。实测 43 个 AAR 的
+   res/ XML 共 **836 个源码形态、0 个二进制 XML**（appcompat 的
+   `res/layout/*.xml`、`res/values/values.xml`、`res/drawable/*.xml`
+   均以 `<?xml` 开头；另有 PNG 165 个、其它 10 个）。标准 Maven AAR
+   的 res/ 本就是源码形态，编译只在应用构建时由 aapt2 做。按字面
+   实现将拒掉全部真实 AAR。改为二进制 AXML 与源码文本 XML 均原样
+   通过，无法解析的 XML（既非二进制 AXML 魔数 `03 00 08 00`、又非
+   `<?xml` 文本开头）报 PKG-451。非 ASCII 资源文件名报 PKG-451
+   （按设计，无反证）。
+2. **1:1 检查（§6.2 逐库 1:1 不成立）**：设计称“`res/` 条目与 R.txt
+   行须一一对应（任一方向缺失均报 PKG-451——AAR 自身不一致）”。
+   原型验证：appcompat 单库即多处“行多于条目”（anim
+   `fragment_fast_out_extra_slow_in`、layout `notification_*`、
+   dimen `compat_*`、color `androidx_core_*`、id 153 行 vs values
+   声明 9 个、styleable 数组缺声明等）。根因：R.txt 是合并符号表，
+   含传递依赖符号（如 core、fragment 的资源）与布局内 `@+id` 隐式
+   声明；`int id async 0x0` 这类行对应的是 `<enum name="async">`，
+   不是 id 声明。改为**合并池比对**（全部已加载的已打包库 + 应用，
+   不再逐库），任一方向缺失报 PKG-451。C++ 探针最终数：正向缺失
+   **98 行 / 32 个去重（类型，名）对**，反向缺失 **0**，合并后
+   finals 6,397 个，标量 final ID 4,390 个全不重复。32 个正向缺失
+   全部是语料版本 skew（定义 AAR 不在 43 个之中，或框架资源）：
+   attr `animate_relativeTo`（material 的 R.txt 为 0x0 行、未在任何
+   库 values 中声明）+ 3 个 styleable `*_animate_relativeTo`；bool
+   `abc_allow_stacked_button_bar`；color
+   `abc_input_method_navigation_guard`；drawable
+   `abc_ic_star_black_16dp/36dp/48dp`、
+   `abc_ic_star_half_black_16dp/36dp/48dp`、
+   `abc_text_select_handle_{left,middle,right}_mtrl_{dark,light}`
+   （文件实为无 dark/light 后缀的 `.png`）、
+   `notification_template_icon_bg/low_bg`（框架 drawable）；string
+   `abc_font_family_{body_1,body_2,button,caption,display_1,display_2,
+   display_3,display_4,headline,menu,subhead,title}_material`。
+3. **BND-135 不启用**：见诊断码定稿清单（BND-151/152 已覆盖）。
+4. **TD-F-506 已被占用 → TD-F-517**：见诊断码定稿清单。
+5. **V-S8 已被占用 → V-S9**：见诊断码定稿清单。
+6. **res/ DEFLATED 编码器**：设计 §6.3 写 DEFLATED 级别 6；实现用
+   shipped zip 编码器（stored 块的 DEFLATE 格式，与 Manifest 一致，
+   D-C8 同款偏差），方法字段仍为 8。
+7. **框架 attr 数组成员取 0**：`int[]` 成员中 `android_` 前缀的
+   attr（如 `android:layout_width`）无 ID 来源（框架 attr ID 不在
+   AAR 内），取 0；须后续接 android.jar 的 R$attr 常量表（已知缺口）。
+8. **DEP-1 最小接线**：`@外部依赖库` 类注解的依赖提取是第 2 段遗留，
+   本段按最小形态补齐（只认类级注解；参数文本重建后交
+   `ParseDependencyDecl`；相对路径以声明文件所在目录为 base_dir）。
+9. **BND-118 既有局限（非 W8 引入）**：用
+   `BindingTable::load_from_dependencies` 全量加载 43 个 AAR 时，
+   lifecycle-livedata-core-2.3.1、media-1.7.0、webkit-1.11.0、
+   material-1.6.1 等 AAR 的 classes.jar 因泛型 Signature 擦除后与
+   描述符不一致报 38 个 BND-118 错误（类解析器既有严格性）。真实
+   构建中声明这些 AAR 作依赖会同样失败，属第 2 段遗留、W8 范围外。
+   W8 的语料探针与套件因此改为直接读 zip 取 R.txt + res/（不解析
+   类）。
+
+### 测试中发现并修复的缺口（均属 W8 实现内修）
+
+1. **校验器 133 项漏放行 R$ 类**：发射器自验 item 64 已放行
+   `R$<白名单类型>`，但独立校验器 `dex_verify.cpp` 的 133 项未放行，
+   资源-only DEX 报 TD-D-115“类名含 $ 但不是 $Code/$<数字> 形态：
+   com/example/test/R$attr”。已修：133 项镜像 64 项规则（头为 `R`
+   且尾为白名单类型），`dex_verify.cpp` 新增 include
+   `binding/resource_pool.h`。连带：`tests/backend-aarch64/run_tests.py`
+   补 `resource_pool.cpp` + `axml.cpp`（它也编 `dex_verify.cpp`）；
+   `tests/packaging/run_tests.py` 的 BINDING 同样补
+   `resource_pool.cpp`（其 `dex_emit.cpp` 早就用了 `IsResourceType`）。
+2. **测试读取器 encoded_value 位域写反**（测试 bug，非实现错）：DEX
+   encoded_value 首字节是 type 在低 5 位、arg 在高 3 位
+   （`(arg<<5)|type`，如 4 字节 VALUE_INT 首字节 0x64）；
+   `tests/dex/test_resources.cpp` 读取器曾写反。`apk_verify.cpp` 的
+   `DexReadEncodedValue` 是对的（`value_type = byte & 0x1f`）。另修：
+   测试断言改用显式查找（map 的 `operator[]` 会默认插入 0 值，
+   `MyView_title == 0` 曾空过）。
+3. **type_id 仅标量行消耗**：`BuildTables` 只在标量分支分配 type_id，
+   styleable 不占；故夹具中 attr=3（title 0x7f030000）、id=4
+   （my_button 0x7f040000），不是此前认为的 attr=4。已修正 dex/
+   sema/packaging 三处测试期望与 `resource_pool.h` 头注释。
+4. **V-S9 检查 2 漏 attr/id 声明集**：检查 2 只查 `declared` 集，
+   `<attr name>` 声明在 `attrs` 集、`@+id` 声明在 `ids` 集，会把合法
+   的 `R.attr.title` / `R.id.*` 字段误判为缺失（打包自验报
+   PKG-451）。已修 `apk_verify.cpp` 检查 2：attr 字段认 `attrs`，
+   id 字段认 `ids`。
+5. **1:1 检查集合口径**：attr 行只查了 `declared` 表，没查 `<attr
+   name>` 所在的 `attrs` 表；id 行只查了 `@+id` 所在的 `ids` 表，
+   没查 `<item type="id">` 所在的 `declared` 表——初测正向缺失
+   3,273 处（原型 68 处）。修后正向 113 处；再查反向缺失 62 处全是
+   enum/flag 名——它们只应作正向证据，不应反向要求有行；另
+   `view_tree_lifecycle_owner` 等 id 的真实声明形态是 values 里的
+   `<id name="..."/>` 标签，扫描器漏了该标签。修复：
+   `ResourceDeclarations` 新增 `enum_names` 向量（enum/flag 名进该
+   表，不进 `ids`）；`DeclaredSets` 新增 `enum_ids`（只作正向证据）；
+   `RecordXmlElement` 加 `<id name>` → `ids` 分支；正向 id 检查三路
+   并查（`ids`、`enum_ids`、`declared` 的 `(id, 名)`）。修后探针最终
+   数：正向 98 行 / 32 个去重对（全部是版本 skew）、反向 0、标量
+   final ID 4,390 个不重复。
+6. **活动锚点缺口（MFT-341）**：手工端到端发现：只有 R 类的 DEX
+   仍使 `has_code=true`（驱动 `driver.cpp:567`：`manifest_decl.has_code
+   = has_dex`），清单便声明 `TieDirectActivity` 为主活动，而 DEX
+   里没有它——V-S7 MFT-341 正确拦住，且真机上也会起不来。根因：W8
+   打破了“有 DEX ⟺ 有载体类”的等价（`manifest_gen.cpp:549-551`：
+   `main_activity = decl.has_code ? package.TieDirectActivity :
+   android.app.NativeActivity`）。已定修法：在 `build_carriers` 里把
+   `want_activity` 扩展为“资源池将产 R 类时同样要活动锚点”（W5 已
+   定：任一载体类都须 TieDirectActivity 作锚点，W5 起统一补上；R 类
+   虽非载体类，但含 R 类的 DEX 须有锚点，否则清单声明无法兑现）。
+   `build_carriers` 已收 `bindings` 参数，可经
+   `bindings->resource_pool()` 判：任一已打包库 `LibrarySymbols(i)`
+   非空即要锚点；`bindings == nullptr` 时返回 false（既有测试
+   `build_carriers(ir,..., nullptr, diags)` 行为不变）。备选方案 A
+   （驱动侧按 DEX 是否含 TieDirectActivity 定 has_code）已否决：
+   会连带触发 MFT-342（hasCode=false 却有 DEX）且丢掉 R 类，改动面
+   更大。修后手工端到端 rc=0（见上“端到端证据”）；dex 测试期望随
+   之订正：类数 5→6、field_ids 7→8、field_ref_count 7→8、
+   method_ref_count 0→8（活动锚点含 8 个方法引用与 mNativeHandle
+   字段；探针 `/tmp/probe_res.cpp` 实测）。
+7. **verify-apk CLI 打印漏 V-S9 行**：`cmd_verify_apk.cpp` 只映射
+   V-S1..V-S8（10 行），V-S9 被静默丢弃—— verdict 仍含 V-S9，但用
+   户看不到资源行。已修：映射扩到 V-S9，打印 11 行（新增“资源”行）；
+   help 文本与 `cmd_verify_apk.h` 注释同步；CLI 黄金用例 9 例同步
+   更新（夹具均无 res/，资源行恒为 skip）。
+8. **hir/ir 套件链接缺 resource_pool.cpp**：sema.cpp 引用
+   `IsResourceType`/`ResourcePool::Find`，hir/ir 两套件的 runner
+   未链 `resource_pool.cpp`，全量一轮中两套件以 0 通过记 FAIL（链接
+   失败）。已修：两 runner 的 LIB_SRCS 各补 `binding/resource_pool.cpp`
+   + `manifest/axml.cpp`；全仓核对：其余编 sema.cpp 的 runner
+   （sema 本身）均已含 resource_pool.cpp。
+9. **dex runner 不聚合 test_resources**：dex runner 只认 `TOTAL:` 行，
+   test_resources 打的是 `resources-dex: 20/24 passed`，24 个断言从
+   未计入 dex 总数（W7 全量 1548 亦不含）。已修：test_resources 另打
+   一行 `TOTAL: N passed, M failed, 0 skipped`，dex 总数现为 1572
+   （1548 + 24）。
+
+### 套件（新增断言数）
+
+- binding 147/147（+42；新 `tests/binding/test_resources.cpp`）：
+  白名单 16 种 + mipmap/raw/font 拒收；合成夹具 A（string/layout/
+  drawable/color/attr/id/styleable 数组齐全）正向：最终 ID 取值
+  （app_name 0x7f010000 等）、styleable int 行取索引、int[] 成员解析
+  （attr 成员取最终 ID、`android_` 成员取 0）、`LibrarySymbols` 9
+  行、`PackagedResFiles` 字典序、空 package 兜底
+  `tiedirect.res.lib0`；负向：R.txt 行无声明 → PKG-451（正向恰 1
+  处）、res/ 文件无行 → PKG-451（反向恰 1 处）、mipmap 行两路跳过；
+  交叉规则：anim↔animator、`.9.png` 去后缀、style 名点→下划线、
+  enum/flag 正向证据且反向不要求、`<id name>` 双向、依赖靠前者优先
+  （后库 R 字段值取优胜者最终 ID）、`不打包` 库 res/ 不进打包清单；
+  `ExtractResourceDeclarations`（二进制 AXML 只记文件型、PNG 只记
+  文件型、`@+id` 与 enum 名分表）；语料对照：43 AAR（递归遍历
+  `依赖库/` 整目录）、R.txt 15,114 行、finals 6,397、正向 98 行、
+  反向 0、去重正向缺失恰为 32 个已核实 skew 对（任一新缺失即失败）、
+  标量 final ID 4,390 个不重复、每库摘要 43 行、包名兜底。语料缺失
+  时打印 `SKIP` 并 exit 0（run_all 按 `^PASS `/`^FAIL ` 行计数，无
+  TOTAL 行，SKIP 行不计入也不失败）。runner 重构为 `build_and_run`
+  （test_binding 用 androidx 目录、test_resources 用父目录 `依赖库/`
+  作语料根，源表加 `resource_pool.cpp` + `axml.cpp`）。
+- sema 142/142（+14；`tests/sema/test_sema.cpp`，AST 程序化构造，
+  合成资源池与 binding 夹具同口径：string app_name/hello、layout
+  main、styleable MyView 数组 + attr title；仅标量行占 type_id：
+  string=1、layout=2、attr=3）：标量取值（`R.string.app_name` →
+  `is_resource_ref`、resource_id 0x7f010000）、layout 取值
+  （0x7f020000）、数组下标（`R.styleable.MyView[0]` →
+  `is_resource_array`、成员 [attr 最终 ID, 0]）、不存在引用、无池、
+  裸 `R`、`R.<类型>` 不完整、白名单外类型（mipmap）、`R` 作类名、
+  `R` 作变量名、引用 `不打包` 依赖资源、非常量下标、越界下标、资源
+  引用作赋值目标——全部报 TD-F-517。辅助：`make_test_resource_pool`、
+  `make_resource_bindings`、`run_res_expr`、`res_ref_of`；类型名
+  `整数` = int32。runner 补源 `binding/resource_pool.cpp` +
+  `manifest/axml.cpp`。
+- dex 1572/1572（+24；新 `tests/dex/test_resources.cpp`）：合成资源
+  池 → `DexBackend::emit_dex()` → 迷你读取器读回 class_defs/
+  field_ids/static_values：R 类 6 个（`R`、`R$string`、`R$layout`、
+  `R$styleable`、`R$attr` + 活动锚点）、字段值（app_name 0x7f010000、
+  hello 0x7f010001、main 0x7f020000、title 0x7f030000、MyView_title
+  索引 0、MyView_android_layout_width 索引 1、MyView 数组
+  [0x7f030000, 0]）、field_ids == 8、field_ref_count == 8、
+  method_ref_count == 8、两次构建逐字节一致、不打包依赖无 R 类无
+  DEX、无资源池无 DEX（问候行为不变）。runner 补源
+  `resource_pool.cpp` + `axml.cpp`、TESTS 加 `test_resources`；另修
+  `test_dex_emit.cpp:245` 聚合初始化缺 `CarrierField` 新字段
+  （`{{"f", "", 0x2, false, 0, {}}}`）。
+- packaging 222/222（+25；第 25 节 V-S9 + res/ 打包，
+  `tests/packaging/test_packaging.cpp`）：合成夹具与其它套件同口径，
+  另加 `R$id`（my_button 只由布局 `@+id` 声明，覆盖检查 2 的 ids
+  分支；标量类型顺序 string=1、layout=2、attr=3、id=4，故 my_button
+  0x7f040000）；正向：含 res/ + R 类的 APK 构建成功、ZIP 顺序
+  Manifest(0) → res/layout/main.xml(1) → res/values/values.xml(2)
+  → .so(3) → classes.dex(4) → META-INF、res/ 条目 DEFLATED（方法
+  8）、自验 V-S1..V-S9 全过且 V-S9 非跳过；负向 1–3（最终 ID 冲突、
+  DEX 缺 R$layout、R 类多余字段）走 `assemble_zip` 无签名包
+  （V-S1..V-S3 跳过）验证仅 V-S9 失败且码为 PKG-451，另冲突例加验
+  `build_apk` 自验同样拦住（坏资源打不出包，PKG-451）；负向 4：
+  形态不符的 `.xml`（非 AXML 非源码 XML）→ 打包期 PKG-451；负向 5：
+  非 ASCII 资源文件名（经 `BuildTables` 绕过 1:1，只测打包侧校验）
+  → 打包期 PKG-451。手写 R 类 DEX 助手 `make_res_dex`（字段按名排
+  序：MyView < MyView_android_layout_width < MyView_title）。既有 6
+  处 `vr.items.size() == 8` 检查改为 9（V-S9 恒占一项，含跳过时）；
+  runner BINDING 加 `resource_pool.cpp`（MANIFEST 已有 `axml.cpp`）。
+- cli 81/81（+6；`tests/cli/run_tests.py`，合成 AAR 用 Python
+  zipfile 现场生成，Dummy.class 用手写最小 class 文件字节码——137
+  字节，magic + 52 版 + 9 项常量池 + 空 `<init>`，已用 `javap -c`
+  验证；AAR 须含 `classes.jar`（空 zip 报 BND-106）与
+  `AndroidManifest.xml`（缺失报 BND-108）；`@外部依赖库` 路径以
+  声明文件所在目录为 base_dir（`src/main.t` 声明 `"deps/test.aar"`
+  会解到 `src/deps/test.aar` 而报 BND-142，须写
+  `"../deps/test.aar"`））：res-new、res-build-apk（`--verbose`，
+  rc=0）、res-verbose-line（`resource: test.aar R.txt rows=8
+  ids=0x7f010000-0x7f040000 res files=2`）、res-apk-contents
+  （res/layout/main.xml、res/values/values.xml、classes.dex 均在
+  包内）、res-verify-apk（PASS 且含 `[verify] 资源：ok`）、
+  res-missing-ref（引用不存在的资源 → TD-F-517，rc=1）。另 9 个
+  verify-apk 黄金用例随 V-S9 行同步更新为 11 行逐字比对（见上第 7
+  条）。
+- 其余套件数不变：native 825、hir 33、ir 132、lexer 7、manifest
+  109、parser 9、permission 5、runtime 805、e2e 1。
+
+### 已知遗留（W9 接管 / 本轮发现的缺口，不修）
+
+- **真机验收**：W8 的 APK 只作主机端到端证据，未发用户上机；资源
+  引用在真机上的实际取值、res/ 的设备侧加载、R 类字段的 Dalvik 侧
+  可见性待 W12（V8–V19）。
+- **E-6 仍遗留**：恰 65,536 个引用的单 dex 成功发射仍不在套件内覆盖
+  （`tests/dex/test_dex_emit.cpp:1285` 明文），W7、W8 均未补。
+- **mipmap/raw/font 不进白名单**：语料中无此三类，未来含这些类型的
+  AAR 须扩白名单（`resource_pool.h` 的 `kResourceTypeWhitelist`）。
+- **`android_` 数组成员取 0**：须后续接 android.jar 的 R$attr 常量表
+  （见偏差 7）。
+- **BND-118 既有局限**：见偏差 9，属第 2 段遗留。
+- **W6/W7 遗留未动**：见 W5、W6、W7 各节末（W4 code-a-demo、W6
+  权限演示重建等均未在本轮重验）。

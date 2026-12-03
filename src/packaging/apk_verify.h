@@ -1,4 +1,4 @@
-// In-memory APK self-verification (design §6.5, V-S1..V-S8). Runs
+// In-memory APK self-verification (design §6.5, V-S1..V-S9). Runs
 // before the APK is written to disk; any failure is a diagnostic and
 // the build stops. Shared with `cmd_verify_apk` (verify an APK file
 // on disk) via verify_apk_file_result().
@@ -26,7 +26,7 @@
 namespace tiedirect {
 
 struct VerifyItem {
-  std::string id;  // "V-S1" .. "V-S8"
+  std::string id;  // "V-S1" .. "V-S9"
   // Combined result: first row AND second row (a skipped second row
   // does not fail the item). The CLI prints the first row from
   // `first_passed`, not from `passed`: when only the second row

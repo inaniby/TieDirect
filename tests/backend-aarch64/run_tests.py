@@ -121,6 +121,10 @@ def main():
         os.path.join(REPO, "src", "binding", "class_file.cpp"),
         os.path.join(REPO, "src", "binding", "descriptor.cpp"),
         os.path.join(REPO, "src", "binding", "r_table.cpp"),
+        # Stage-3 W8: dex_verify.cpp item 133 allows R$<type>
+        # (IsResourceType lives in resource_pool.cpp; it reads AXML).
+        os.path.join(REPO, "src", "binding", "resource_pool.cpp"),
+        os.path.join(REPO, "src", "manifest", "axml.cpp"),
         os.path.join(REPO, "src", "binding", "zip_reader.cpp"),
         os.path.join(REPO, "src", "binding", "hash_util.cpp"),
         os.path.join(REPO, "src", "binding", "dt_parser.cpp"),

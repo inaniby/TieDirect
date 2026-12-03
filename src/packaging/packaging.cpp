@@ -68,13 +68,61 @@ ApkFile Packaging::build_apk() {
   std::string so_name = decl_.effective_so_name();
   std::vector<ZipEntrySpec> entries;
   entries.push_back(ZipEntrySpec{"AndroidManifest.xml", manifest_axml_, 8, 1});
+  // W8（设计 §6.3）：res/ 条目（仅已打包库，按 res/ 内路径字典序，
+  // DEFLATED；zip_writer 的 DOS 时间恒为 1980-01-01；条目名须
+  // ASCII、XML 形态须为二进制 AXML 或源码文本 XML，否则 PKG-451）。
+  // ZIP 顺序由 assemble_zip 按名排（Manifest 0、res/ 1、assets/ 2、
+  // lib/ 3、dex 4、META-INF 5），此处插入位置与最终顺序一致。
+  // 注：DEFLATED 用 shipped zip 编码器（stored 块的 DEFLATE 格式，
+  // 与 Manifest 一致，见 D-C8 同款偏差）。
+  if (bindings_ != nullptr && bindings_->resource_pool() != nullptr) {
+    for (const ResFileEntry& f :
+         bindings_->resource_pool()->PackagedResFiles()) {
+      std::string entry_name = "res/" + f.path;
+      bool ascii = true;
+      for (char c : entry_name)
+        if (static_cast<unsigned char>(c) > 0x7f) ascii = false;
+      if (!ascii) {
+        ReportError(diags_, "PKG-451",
+                    "资源文件名含非 ASCII 字符: " + entry_name);
+        return empty;
+      }
+      if (f.path.size() > 4 &&
+          f.path.compare(f.path.size() - 4, 4, ".xml") == 0) {
+        // 二进制 AXML 魔数 03 00 08 00，或源码文本 XML（可带 UTF-8
+        // BOM 与前导空白，首个非空白须为 "<?xml"）。
+        bool binary_axml =
+            f.bytes.size() >= 4 && f.bytes[0] == 0x03 && f.bytes[1] == 0x00 &&
+            f.bytes[2] == 0x08 && f.bytes[3] == 0x00;
+        size_t p = 0;
+        if (f.bytes.size() >= 3 && f.bytes[0] == 0xef &&
+            f.bytes[1] == 0xbb && f.bytes[2] == 0xbf)
+          p = 3;
+        while (p < f.bytes.size() &&
+               (f.bytes[p] == ' ' || f.bytes[p] == '\t' ||
+                f.bytes[p] == '\n' || f.bytes[p] == '\r'))
+          ++p;
+        bool text_xml = f.bytes.size() - p >= 5 &&
+                        std::string(reinterpret_cast<const char*>(
+                                        f.bytes.data() + p),
+                                    5) == "<?xml";
+        if (!binary_axml && !text_xml) {
+          ReportError(diags_, "PKG-451",
+                      "资源 XML 既非二进制 AXML 也非源码文本 XML: " +
+                          entry_name);
+          return empty;
+        }
+      }
+      entries.push_back(ZipEntrySpec{entry_name, f.bytes, 8, 1});
+    }
+  }
   entries.push_back(ZipEntrySpec{"lib/" + abi_ + "/lib" + so_name + ".so",
                                  so_.bytes, 0, page_size_});
   // Stage 2: classes.dex (STORED, 4-byte aligned; zip_writer aligns
   // by name too). Empty dex_files_ means no entry at all.
   // W7: multidex — classes.dex, classes2.dex, ... in order, each
   // STORED + 4-byte aligned, immediately after the .so (design §5.4
-  // order; res/ entries, when W8 adds them, go before the .so).
+  // order; res/ entries added by W8 sit before the .so).
   for (size_t i = 0; i < dex_files_.size(); ++i) {
     if (dex_files_[i].empty()) continue;
     std::string name =

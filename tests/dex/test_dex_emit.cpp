@@ -242,7 +242,7 @@ static void test_emit_errors() {
     CarrierClass cls;
     cls.binary_name = "test/Bad";
     cls.super_name = "java/lang/Object";
-    cls.fields = {{"f", "", 0x2}};
+    cls.fields = {{"f", "", 0x2, false, 0, {}}};
     CarrierMethod m;
     m.name = "<init>";
     m.descriptor = "()V";

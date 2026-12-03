@@ -233,6 +233,29 @@ class Sema {
   const Type* check_expr(AstExpr* e, Ctx& ctx);
   const Type* check_call(CallExpr& e, Ctx& ctx);
   const Type* check_field_access(FieldAccessExpr& e, Ctx& ctx);
+  // ---- 资源引用（第 3 段 W8，设计 §6.2）：R.<类型>.<名> 决议 ----
+  // R.<类型>.<名> 拦截：白名单/存在性/不打包 校验，决议后写回
+  // FieldAccessExpr 资源注解并返回 int32（数组形态返回 int32 数组）
+  // 类型；非资源形态返回 false（调用方继续走普通字段路径）。返回
+  // true 且 *out_type 为 nullptr 表示已报错。*out_type 非空时即为
+  // 决议类型。不完整引用（裸 R、R.<类型>）与非常量数组下标、赋值
+  // 目标均在此报 TD-F-517。
+  bool try_check_resource_ref(FieldAccessExpr& e, Ctx& ctx,
+                              const Type** out_type);
+  // 资源数组下标校验：须为 IntLiteral 常量且在范围内；越界与非常量
+  // 下标报 TD-F-517。成功返回下标值。
+  bool check_resource_index(IndexExpr& e, const FieldAccessExpr& base,
+                            Ctx& ctx, uint32_t* out_index);
+  // `R` 作普通标识符定义（类/方法/参数/变量等）报 TD-F-517。
+  // 返回 true 表示名字为 R（已报错，调用方须跳过该定义，与关键
+  // 字路径一致）；false 表示不是 R。
+  bool check_resource_namespace_name(const std::string& name,
+                                     const SourceRange& range,
+                                     const std::string& file_path);
+  // 资源引用语法形状（不触符号表）：R.<类型>.<名> / R.<类型>。
+  static bool is_resource_ref_shape(const FieldAccessExpr& e,
+                                    std::string* type, std::string* name);
+  static bool is_bare_r_ref(const FieldAccessExpr& e, std::string* field);
   const Type* check_binary(BinaryExpr& e, Ctx& ctx);
   const Type* check_assign(BinaryExpr& e, Ctx& ctx);
   // ---- @code Java 子集检查（第 3 段 W2：try/throw；W3：匿名类/lambda/

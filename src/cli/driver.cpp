@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -31,15 +32,19 @@
 #include "../backend-dex/dex_debug.h"   // stage 2: line-map file
 #include "../binding/android_jar.h"  // stage 2: platform jar (W9)
 #include "../binding/binding_table.h"
+#include "../binding/dependency.h"  // stage 3 W8: DEP-1 依赖声明解析
 #include "../binding/dt_validator.h"
+#include "../binding/resource_pool.h"  // stage 3 W8: 资源池
 #include "../hir/hir_builder.h"
 #include "../ir/ir_builder.h"
 #include "../ir/ir_verify.h"
 #include "../lexer/lexer.h"
+#include "../manifest/axml.h"  // stage 3 W8: AAR manifest 包名提取
 #include "../manifest/manifest_gen.h"
 #include "../packaging/artifact.h"
 #include "../packaging/packaging.h"
 #include "../parser/parser.h"
+#include "../sema/ast_util.h"  // stage 3 W8: 注解参数文本提取
 #include "../sema/language_mode.h"
 #include "../sema/sema.h"
 #endif
@@ -179,21 +184,122 @@ std::string Compilation::findStdlibDir(const std::string& argv0) {
 
 #if defined(TIECC_HAVE_PIPELINE)
 // Stage 2 (W9 integration, DEP-1): the platform android.jar loads only
-// when explicitly requested (--android-jar) or user deps are declared
-// (deps extraction still open; empty in stage 2) — option (B), so the
-// greeting program never needs the jar. LoadBindingsWithPlatform itself
-// always loads the jar (hard-fails BND-133 when missing), so the
-// condition lives here, in the caller.
-static BindingTable loadBindingsForPipeline(const BuildOptions& bo,
-                                            const ProjectConfig& cfg,
-                                            Diagnostics& diags) {
+// when explicitly requested (--android-jar) or user deps are declared —
+// option (B), so the greeting program never needs the jar.
+// LoadBindingsWithPlatform itself always loads the jar (hard-fails
+// BND-133 when missing), so the condition lives here, in the caller.
+// Stage 3 W8: user deps come from ExtractDependencyDecls (parsed
+// ClassDecl annotations); empty for the greeting program.
+static BindingTable loadBindingsForPipeline(
+    const BuildOptions& bo, const ProjectConfig& cfg,
+    const std::vector<DependencyDecl>& deps, Diagnostics& diags) {
   if (!bo.android_jar.empty()) {
     AndroidJarOptions jar_opts;
     jar_opts.explicit_path = bo.android_jar;
     jar_opts.min_sdk = static_cast<uint16_t>(cfg.min_sdk);
-    return LoadBindingsWithPlatform({}, jar_opts, BindingOptions{}, diags);
+    return LoadBindingsWithPlatform(deps, jar_opts, BindingOptions{}, diags);
   }
-  return BindingTable::load({}, diags);
+  if (deps.empty()) return BindingTable::load({}, diags);
+  std::vector<std::string> paths;
+  std::vector<bool> packaged;
+  std::vector<std::vector<std::string>> exclusions;
+  if (!ExpandDependencies(deps, &paths, &packaged, &exclusions, diags))
+    return BindingTable();
+  return BindingTable::load_from_dependencies(paths, packaged, exclusions,
+                                              BindingOptions{}, diags);
+}
+
+// DEP-1 最小接线（第 3 段 W8）：从已解析 AST 的类注解里提取
+// @外部依赖库 声明。注解只认类级（解析器只支持挂在声明上；文件级
+// 注解须挂在任一类上）。参数文本按 ParseDependencyDecl 要求的形态
+// 重建（字符串重加引号并转义；布尔取 真/假；其它形态原样交
+// ParseDependencyDecl 报 BND-140）。
+bool ExtractDependencyDecls(const std::vector<SemaFile>& files,
+                            const std::string& project_dir,
+                            Diagnostics& diags,
+                            std::vector<DependencyDecl>* out) {
+  for (const SemaFile& f : files) {
+    if (f.unit == nullptr) continue;
+    std::string base_dir = project_dir;
+    size_t slash = f.file_path.find_last_of('/');
+    if (slash != std::string::npos) base_dir = f.file_path.substr(0, slash);
+    for (const ClassDecl* cls : f.unit->classes) {
+      if (cls == nullptr) continue;
+      for (const Annotation* ann : cls->annotations) {
+        if (ann == nullptr || ann->name != "外部依赖库") continue;
+        std::string text = "@外部依赖库(";
+        bool first = true;
+        for (const AnnotationArg& arg : ann->args) {
+          if (!first) text += ", ";
+          first = false;
+          if (!arg.name.empty()) {
+            text += arg.name;
+            text += "=";
+          }
+          if (const auto* s =
+                  dynamic_cast<const StringLiteral*>(arg.value)) {
+            text += '"';
+            for (char c : s->value) {
+              if (c == '"' || c == '\\') text += '\\';
+              text += c;
+            }
+            text += '"';
+          } else {
+            text += annotation_arg_text(arg.value);
+          }
+        }
+        text += ")";
+        DependencyDecl decl;
+        if (!ParseDependencyDecl(text, base_dir, f.file_path,
+                                 ann->range.begin.line, &decl, diags))
+          return false;  // BND-140 已记
+        out->push_back(std::move(decl));
+      }
+    }
+  }
+  return true;
+}
+
+// W8 资源池接线：无 AAR 时空过；否则从各 AAR manifest 提取包名
+// （read_axml；失败或非 ASCII 则留空，由建池兜底为
+// tiedirect.res.lib<N>），建合并池（1:1 检查 PKG-451 在内），
+// 挂到绑定表供 sema/两后端/打包共用。--verbose 打印每库重编号行。
+bool AttachResourcePool(BindingTable* bindings, bool verbose,
+                        Diagnostics& diags) {
+  if (bindings->aar_resources.empty()) return true;
+  std::vector<AarResources> libs = bindings->aar_resources;
+  for (size_t i = 0; i < libs.size(); ++i) {
+    if (libs[i].manifest_bytes.empty()) continue;
+    Diagnostics tmp;
+    AxmlElement root;
+    if (!read_axml(libs[i].manifest_bytes, &root, tmp)) continue;
+    std::string pkg = root.attr_value("", "package");
+    bool ascii = !pkg.empty();
+    for (char c : pkg)
+      if (static_cast<unsigned char>(c) > 0x7f) ascii = false;
+    if (ascii) libs[i].package = pkg;
+  }
+  auto pool = std::make_shared<ResourcePool>();
+  if (!pool->Build(libs, diags)) return false;  // PKG-451 已记
+  if (verbose) {
+    for (const LibraryResourceSummary& s : pool->summaries()) {
+      std::string base = s.aar_path;
+      size_t slash = base.find_last_of('/');
+      if (slash != std::string::npos) base = base.substr(slash + 1);
+      std::cout << "resource: " << base << " R.txt rows=" << s.rtxt_rows
+                << " ids=";
+      if (s.min_final_id == 0 && s.max_final_id == 0) {
+        std::cout << "none";
+      } else {
+        std::cout << "0x" << std::hex << std::setw(8) << std::setfill('0')
+                  << s.min_final_id << "-0x" << std::setw(8)
+                  << s.max_final_id << std::dec << std::setfill(' ');
+      }
+      std::cout << " res files=" << s.res_files << std::endl;
+    }
+  }
+  bindings->set_resource_pool(std::move(pool));
+  return true;
 }
 #endif
 
@@ -203,13 +309,8 @@ int Compilation::run_diagnose(const std::vector<std::string>& files) {
   diags_.report(cli090());
   return 1;
 #else
-  // 依赖提取（DEP-1）：@外部依赖库 的包清单须由 Sema 侧提供；问候程序无
-  // 依赖，首版传空表。绑定表建好后供 Sema 查询。
-  BindingTable bindings =
-      loadBindingsForPipeline(options_.build, options_.config, diags_);
-  if (diags_.has_errors()) return 1;
-  // 集成期模型：全部文件共享一个 Sema（跨文件符号：主窗口: 活动
-  // 跨 TU 解析；设计 §1.2.4 的多文件构造器，见偏差登记 D-INT-1）。
+  // 依赖提取（DEP-1，第 3 段 W8）：先解析全部文件，再从类注解提
+  // @外部依赖库 声明，绑定表建好后供 Sema 查询。
   std::vector<SemaFile> sema_files;
   uint32_t file_id = 0;  // 0-based（D-21；verify_ir 检查 7 要求 file_id < files.size()）
   for (const auto& path : files) {
@@ -237,6 +338,17 @@ int Compilation::run_diagnose(const std::vector<std::string>& files) {
     sema_files.push_back(SemaFile{ast, path});
     ++file_id;
   }
+  std::vector<DependencyDecl> deps;
+  if (!ExtractDependencyDecls(sema_files, options_.build.project_dir,
+                              diags_, &deps))
+    return 1;
+  BindingTable bindings = loadBindingsForPipeline(
+      options_.build, options_.config, deps, diags_);
+  if (diags_.has_errors()) return 1;
+  if (!AttachResourcePool(&bindings, options_.build.verbose, diags_))
+    return 1;
+  // 集成期模型：全部文件共享一个 Sema（跨文件符号：主窗口: 活动
+  // 跨 TU 解析；设计 §1.2.4 的多文件构造器，见偏差登记 D-INT-1）。
   Sema sema(sema_files, arena_, bindings, diags_);
   if (!sema.run() || diags_.has_errors()) return 1;
   return 0;
@@ -257,19 +369,16 @@ int Compilation::runPipeline(bool apk) {
   const BuildOptions& bo = options_.build;
   const ProjectConfig& cfg = options_.config;
 
-  // ---- 绑定表（DEP-1：依赖包清单待 Sema 侧提供；问候程序无依赖） ----
-  BindingTable bindings = loadBindingsForPipeline(bo, cfg, diags_);
-  if (diags_.has_errors()) return 1;
-
   // ---- 前端：全部 .t 文件先词法→解析，再共享一个 Sema（D-INT-1） ----
-  // .d.t 只校验不进 IR。
+  // .d.t 只校验不进 IR（校验须等绑定表建好，见下）。
   auto compile_start = std::chrono::steady_clock::now();
   std::vector<SemaFile> sema_files;
+  std::vector<std::string> dt_files;
   uint32_t file_id = 0;  // 0-based（D-21）
   size_t files_new = 0;
   for (const auto& path : options_.sources) {
     if (path.size() >= 4 && path.compare(path.size() - 4, 4, ".d.t") == 0) {
-      if (!validate_dt_file(path, bindings, diags_)) return 1;
+      dt_files.push_back(path);
       continue;
     }
     std::string text;
@@ -296,6 +405,18 @@ int Compilation::runPipeline(bool apk) {
     sema_files.push_back(SemaFile{ast, path});
     ++file_id;
     ++files_new;
+  }
+
+  // ---- 绑定表（DEP-1，第 3 段 W8：依赖声明取自已解析 AST 的类注解）
+  // + 资源池（W8：合并 R 表 + 1:1 检查 + 重编号，挂到绑定表） ----
+  std::vector<DependencyDecl> deps;
+  if (!ExtractDependencyDecls(sema_files, bo.project_dir, diags_, &deps))
+    return 1;
+  BindingTable bindings = loadBindingsForPipeline(bo, cfg, deps, diags_);
+  if (diags_.has_errors()) return 1;
+  if (!AttachResourcePool(&bindings, bo.verbose, diags_)) return 1;
+  for (const std::string& dt : dt_files) {
+    if (!validate_dt_file(dt, bindings, diags_)) return 1;
   }
 
   // ---- 语义：一个 Sema 跑全部 TU；Manifest 取共享 Sema 的声明 ----

@@ -405,12 +405,13 @@ BindingTable BindingTable::load_from_dependencies(
         continue;
       }
       const ZipEntryInfo* rt = zip.Find("R.txt");
+      bool has_rtable = false;
       if (rt != nullptr) {
         std::vector<uint8_t> rbytes;
         if (zip.Extract(*rt, &rbytes, diags)) {
           if (!RTable::LoadFromBytes(rbytes, path, &rtable, diags))
             continue;
-          table.rtables.push_back(std::move(rtable));
+          has_rtable = true;
         }
       }
       for (const auto& e : zip.entries()) {
@@ -422,6 +423,30 @@ BindingTable BindingTable::load_from_dependencies(
           binding_detail::ReportWarning(diags, "BND-192",
                         "AAR 内 jni .so 第 1 阶段不处理: " + e.name, path);
       }
+      // W8（设计 §6.2）：资源输入（R.txt + res/ + manifest 原字节）。
+      // 包名（R 类包名）由驱动在建池前经 read_axml 从 manifest_bytes
+      // 提取（binding 不直接依赖 manifest，避免循环依赖）；此处只
+      // 存原字节，package 留空由建池兜底。
+      AarResources ar;
+      ar.aar_path = path;
+      ar.packaged = packaged;
+      if (has_rtable) table.rtables.push_back(rtable);
+      ar.rtable = std::move(rtable);
+      const ZipEntryInfo* mf_entry = zip.Find("AndroidManifest.xml");
+      if (mf_entry != nullptr) {
+        std::vector<uint8_t> mbytes;
+        if (zip.Extract(*mf_entry, &mbytes, diags))
+          ar.manifest_bytes = std::move(mbytes);
+      }
+      for (const auto& e : zip.entries()) {
+        if (e.name.rfind("res/", 0) != 0) continue;
+        if (!e.name.empty() && e.name.back() == '/') continue;  // 目录条目
+        std::vector<uint8_t> bytes;
+        if (!zip.Extract(e, &bytes, diags)) continue;
+        ar.res_files.push_back(
+            ResFileEntry{e.name.substr(4), std::move(bytes)});
+      }
+      table.aar_resources.push_back(std::move(ar));
     }
     // Multi-release detection.
     bool multi_release = false;

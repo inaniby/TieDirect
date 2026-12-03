@@ -46,7 +46,8 @@ void printVerifyApkHelp() {
   std::cout << "用法：tiecc verify-apk <apk 路径> [--verbose]\n"
             << "  对磁盘上的 APK 做离线自验：ZIP 结构、签名 v1/v2/v3、.so 页对齐、\n"
             << "  .so 动态依赖（禁 libc.so.6 / GLIBC_*）、Manifest（AXML）、\n"
-            << "  dex 与 hasCode 一致性、DEX 载体类。只验 APK 自身完整性，\n"
+            << "  dex 与 hasCode 一致性、DEX 载体类、资源（res/ 与 R 类字段\n"
+            << "  一一对应、最终 ID 无冲突）。只验 APK 自身完整性，\n"
             << "  不验应用逻辑、不跑应用、不连真机。未签名 APK 的 v1/v2/v3 三项\n"
             << "  记 skip（未签名），其余项正常检查。\n";
 }
@@ -111,17 +112,17 @@ int runVerifyApk(const std::vector<std::string>& args) {
     std::cout << "verify-apk: FAIL\n";
     return result.not_a_zip ? 2 : 1;
   }
-  // 10 printed rows from the 8 V-S items (§6.5 mapping table).
-  const VerifyItem* by_id[9] = {};
+  // 11 printed rows from the 9 V-S items (§6.5 mapping table).
+  const VerifyItem* by_id[10] = {};
   for (const auto& item : result.items) {
     if (item.id.size() == 4 && item.id[0] == 'V' && item.id[1] == '-' &&
         item.id[2] == 'S') {
       int n = item.id[3] - '0';
-      if (n >= 1 && n <= 8) by_id[n] = &item;
+      if (n >= 1 && n <= 9) by_id[n] = &item;
     }
   }
   bool complete = true;
-  for (int n = 1; n <= 8; ++n)
+  for (int n = 1; n <= 9; ++n)
     if (by_id[n] == nullptr) complete = false;
   if (!complete) {
     // Defensive fallback (should not happen): print raw items.
@@ -166,6 +167,7 @@ int runVerifyApk(const std::vector<std::string>& args) {
   row("Manifest", by_id[5]);
   row("dex 与 hasCode", by_id[7]);
   row2("DEX 载体类", by_id[7]);
+  row("资源", by_id[9]);
   for (const auto& r : rows) {
     std::cout << "[verify] " << r.name << "：" << r.status;
     if (verbose && !r.detail.empty()) {
