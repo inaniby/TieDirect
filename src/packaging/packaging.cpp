@@ -182,7 +182,7 @@ ApkFile Packaging::build_apk() {
     if (apk.empty()) return empty;
   }
 
-  // ---- In-memory self-verify (V-S1..V-S8) ----
+  // ---- In-memory self-verify (V-S1..V-S10) ----
   // An unsigned APK skips V-S1..V-S3 (S2-N29); the other items must
   // still pass.
   VerifyResult verified = verify_apk_bytes(apk, diags_);

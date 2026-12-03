@@ -1742,6 +1742,12 @@ std::unique_ptr<HirExpr> Desugar::lower_java_anon(
     fn->class_name = synth_name;
     fn->signature = signature_from_descriptor(method_name,
                                               method_descriptor);
+    // D-INT-58：signature_from_descriptor 不填 qualified_name；hir_builder
+    // 对普通方法一律回填 fn->qualified_name（见 hir_builder.cpp），合成
+    // 方法也要回填，否则 IR 的签名限定名是空串，后端虚表重定位目标退
+    // 化成光秃秃的 "td_"（mangle_name("")），.so 带强未定义符号，
+    // 真机 dlopen 失败。
+    fn->signature.qualified_name = fn->qualified_name;
     fn->signature.has_this = true;
     fn->signature.this_type = interner_.class_type(synth_name);
     fn->param_names.push_back("本对象");
@@ -1805,6 +1811,8 @@ std::unique_ptr<HirExpr> Desugar::lower_java_lambda(
   fn->class_name = synth_name;
   fn->signature = signature_from_descriptor(lam.lambda_method_name,
                                             lam.lambda_method_descriptor);
+  // D-INT-58：同上，合成 lambda 方法的签名限定名也要回填。
+  fn->signature.qualified_name = fn->qualified_name;
   fn->signature.has_this = true;
   fn->signature.this_type = interner_.class_type(synth_name);
   fn->param_names.push_back("本对象");
@@ -1867,6 +1875,9 @@ std::unique_ptr<HirFunction> Desugar::desugar_lifecycle_override(
   fn->qualified_name = ctx.class_qualified_name + "." + lm.name;
   fn->class_name = ctx.class_qualified_name;
   fn->signature = signature_from_descriptor(lm.name, lc->descriptor);
+  // D-INT-58：同上，生命周期覆写（DEX 方法）的签名限定名也要回填；
+  // 否则其虚表槽位目标是空串，后端发 "td_" 未定义重定位。
+  fn->signature.qualified_name = fn->qualified_name;
   fn->signature.has_this = true;
   fn->signature.this_type =
       interner_.class_type(ctx.class_qualified_name);

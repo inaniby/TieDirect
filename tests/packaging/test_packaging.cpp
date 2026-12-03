@@ -521,7 +521,7 @@ int main(int argc, char** argv) {
           "apk: debug keystore auto-created and reused");
     Diagnostics dv;
     VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
-    Check(vr.ok && vr.items.size() == 9, "apk: self-verify V-S1..V-S9 pass");
+    Check(vr.ok && vr.items.size() == 10, "apk: self-verify V-S1..V-S10 pass");
     apk_bytes = apk.bytes;
     // Rebuild: the debug key is reused, so the APK must be identical.
     Diagnostics dp2;
@@ -529,6 +529,96 @@ int main(int argc, char** argv) {
     packaging2.set_signing_config(signing);
     ApkFile apk2 = packaging2.build_apk();
     Check(apk2.bytes == apk.bytes, "apk: rebuild with reused key is identical");
+  }
+
+  // 11b. V-S10 (D-INT-58): .so 强未定义符号必须可解析。
+  {
+    // 坏 .so：引用一个不存在的强符号 td_（复现 D-INT-58 前的
+    // webview/code-a 形态：虚表槽位目标无原生定义）。
+    std::string undef_c = (fixtures / "app_undef.c").string();
+    std::string undef_o = (tmp / "app_undef.o").string();
+    Check(CompileFixture(undef_c, undef_o), "vs10: compile undef fixture");
+    std::vector<uint8_t> undef_obj;
+    Check(ReadFileBytes(undef_o, &undef_obj), "vs10: read undef .o");
+    std::string rt_c = (fixtures / "td_runtime.c").string();
+    LinkOptions undef_opts;
+    setenv("TIEDIRECT_RUNTIME_C", rt_c.c_str(), 1);
+    Diagnostics du;
+    std::vector<uint8_t> bad_so =
+        linkObjectsToSharedLibrary({undef_obj}, undef_opts, du);
+    unsetenv("TIEDIRECT_RUNTIME_C");
+    Check(!bad_so.empty() && !du.has_errors(), "vs10: link bad .so");
+    // 强未定义符号检测器必须认出 td_，且不把弱未定义
+    // (__td_js_method_count 等) 当作强符号。
+    {
+      std::vector<std::string> strong =
+          elf_undefined_strong_symbols(bad_so);
+      bool has_td = false, has_weak = false;
+      for (const auto& s : strong) {
+        if (s == "td_") has_td = true;
+        if (s == "__td_js_method_count" || s == "__td_js_methods")
+          has_weak = true;
+      }
+      Check(has_td && !has_weak,
+            "vs10: strong-undef detector finds td_, skips weak undefs");
+    }
+    // 好 .so（seam_so）的强未定义符号不含 td_。
+    {
+      std::vector<std::string> strong =
+          elf_undefined_strong_symbols(seam_so);
+      bool has_td = false;
+      for (const auto& s : strong)
+        if (s == "td_") has_td = true;
+      Check(!has_td, "vs10: good .so has no td_ strong undef");
+    }
+    auto build_apk_with_so = [&](const std::vector<uint8_t>& so_bytes,
+                                 ApkFile* out, Diagnostics* d_out) {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      if (axml.empty() || db.has_errors()) return false;
+      SharedLibrary so;
+      so.bytes = so_bytes;
+      Diagnostics dp;
+      Packaging packaging(so, decl, axml, dp);
+      SigningConfig signing;
+      signing.project_dir = tmp.string();
+      signing.key_bits = 1024;
+      packaging.set_signing_config(signing);
+      *out = packaging.build_apk();
+      *d_out = dp;
+      return !out->bytes.empty() && !dp.has_errors();
+    };
+    // 负向：坏 .so 的 APK 在自验 V-S10 处被拦下（PKG-454），build 失败。
+    {
+      ApkFile bad_apk;
+      Diagnostics dpb;
+      bool built = build_apk_with_so(bad_so, &bad_apk, &dpb);
+      Check(!built && HasCode(dpb, "PKG-454"),
+            "vs10: bad .so apk fails self-verify with PKG-454");
+    }
+    // 正向：第 11 节的好 APK 自验里 V-S10 通过且非跳过。
+    {
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(apk_bytes, dv);
+      bool vs10_ok = false;
+      for (const auto& item : vr.items)
+        if (item.id == "V-S10" && item.passed && !item.skipped)
+          vs10_ok = true;
+      Check(vr.ok && vs10_ok, "vs10: good apk V-S10 passes (not skipped)");
+    }
   }
 
   // 12. Tamper with the .so payload -> self-verify fails.
@@ -815,8 +905,8 @@ int main(int argc, char** argv) {
       }
       Diagnostics dv2;
       VerifyResult vr = verify_apk_bytes(dex_apk.bytes, dv2);
-      Check(vr.ok && vr.items.size() == 9,
-            "dexapk: self-verify V-S1..V-S9 pass");
+      Check(vr.ok && vr.items.size() == 10,
+            "dexapk: self-verify V-S1..V-S10 pass");
       Diagnostics dp2;
       ApkFile dex_apk2 = build_with_dex(true, true, &dp2);
       Check(dex_apk2.bytes == dex_apk.bytes,
@@ -961,7 +1051,7 @@ int main(int argc, char** argv) {
       Check(!has_block, "nosign: no APK Signing Block");
       Diagnostics dv;
       VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
-      bool skips = vr.ok && vr.items.size() == 9;
+      bool skips = vr.ok && vr.items.size() == 10;
       for (const auto& item : vr.items) {
         if (item.id == "V-S1" || item.id == "V-S2" || item.id == "V-S3")
           skips = skips && item.skipped;
@@ -1309,7 +1399,7 @@ int main(int argc, char** argv) {
       cn_apk = signed_apk;
       Diagnostics dv;
       VerifyResult vr = verify_apk_bytes(signed_apk, dv);
-      Check(vr.items.size() == 9, "utf8flag: self-verify has 9 items");
+      Check(vr.items.size() == 10, "utf8flag: self-verify has 10 items");
       bool vs8_failed = false, vs4_ok = false, vs5_ok = false;
       for (const auto& item : vr.items) {
         if (item.id == "V-S8" && !item.passed) vs8_failed = true;
@@ -1478,7 +1568,7 @@ int main(int argc, char** argv) {
     if (!apk.bytes.empty()) {
       Diagnostics dv;
       VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
-      Check(vr.ok && vr.items.size() == 9,
+      Check(vr.ok && vr.items.size() == 10,
             "asciiso: self-verify passes with 9 items");
       bool vs8_ok = false;
       std::string vs5_detail;
@@ -1637,8 +1727,8 @@ int main(int argc, char** argv) {
       }
       Diagnostics dv2;
       VerifyResult vr = verify_apk_bytes(apk.bytes, dv2);
-      Check(vr.ok && vr.items.size() == 9,
-            "multidex: self-verify V-S1..V-S9 pass");
+      Check(vr.ok && vr.items.size() == 10,
+            "multidex: self-verify V-S1..V-S10 pass");
     }
     // 负向 1：同一类出现在两个 dex → TD-D-120（自验在 build 内失败）。
     Diagnostics dp2;
@@ -1913,8 +2003,8 @@ int main(int argc, char** argv) {
       }
       Diagnostics dv2;
       VerifyResult vr = verify_apk_bytes(apk.bytes, dv2);
-      Check(vr.ok && vr.items.size() == 9,
-            "resapk: self-verify V-S1..V-S9 pass");
+      Check(vr.ok && vr.items.size() == 10,
+            "resapk: self-verify V-S1..V-S10 pass");
       const VerifyItem* vs9 = find_item(vr, "V-S9");
       Check(vs9 != nullptr && vs9->passed && !vs9->skipped,
             "resapk: V-S9 passes (not skipped)");

@@ -8,8 +8,10 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <set>
+#include <unordered_set>
 
 #include "backend-dex/dex_verify.h"
 #include "binding/resource_pool.h"  // W8: V-S9 的 res/ 声明抽取
@@ -2024,8 +2026,187 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     if (!pass) result.ok = false;
   }
 
+  // ---- V-S10: .so 强未定义符号必须可解析 (D-INT-58) ----
+  // 每个 .so 条目的强未定义符号（DYNSYM、SHN_UNDEF、非弱）必须能在
+  // 本 .so、APK 内同名 DT_NEEDED .so 或 NDK sysroot 的 DT_NEEDED
+  // 库里解析到；否则真机 dlopen 失败（D-INT-58 的光秃秃 "td_" 即
+  // 此类：虚表槽位目标无原生定义，后端曾照发未定义重定位）。弱未
+  // 定义（STB_WEAK，如 __td_js_method_count）在加载时解为 0，
+  // 不拦 dlopen。NDK 未找到时跳过（不记失败，V-S9 同款）；某
+  // DT_NEEDED 库在 sysroot 与 APK 内都找不到时，该 .so 跳过并注明。
+  {
+    bool pass = true;
+    bool skip = false;
+    std::string detail;
+    std::string checked;
+    std::string skipped_note;
+    // 本 APK 内 .so 条目（按 basename 索引），供 DT_NEEDED 指向
+    // 应用内库时解析。
+    std::map<std::string, const ZipCentralEntry*> apk_sos;
+    for (const auto& entry : cd.entries) {
+      if (entry.name.size() >= 3 &&
+          entry.name.compare(entry.name.size() - 3, 3, ".so") == 0) {
+        std::string base = entry.name;
+        size_t slash = base.rfind('/');
+        if (slash != std::string::npos) base = base.substr(slash + 1);
+        apk_sos[base] = &entry;
+      }
+    }
+    std::string ndk = FindAndroidNdk();
+    if (ndk.empty()) {
+      skip = true;
+      detail = "未找到 NDK，跳过未定义符号解析检查";
+    }
+    // NDK sysroot 库符号：按需懒加载（库名 -> 已定义符号集；同一库
+    // 名取全部 API 级别 stub 的并集——API 级别差异是另一类检查，
+    // 此处只断言符号存在）。
+    std::map<std::string, std::unordered_set<std::string>> ndk_lib_syms;
+    std::map<std::string, bool> ndk_lib_found;
+    auto read_file_bytes = [](const std::string& path,
+                              std::vector<uint8_t>* out) {
+      FILE* f = fopen(path.c_str(), "rb");
+      if (f == nullptr) return false;
+      uint8_t buf[65536];
+      size_t n;
+      while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+        out->insert(out->end(), buf, buf + n);
+      fclose(f);
+      return true;
+    };
+    auto ndk_symbols_for = [&](const std::string& lib)
+        -> const std::unordered_set<std::string>* {
+      auto it = ndk_lib_syms.find(lib);
+      if (it != ndk_lib_syms.end()) return &it->second;
+      std::unordered_set<std::string> syms;
+      bool found = false;
+      std::string lib_dir =
+          ndk + "/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/"
+                "aarch64-linux-android";
+      std::error_code ec;
+      for (const auto& de :
+           std::filesystem::directory_iterator(lib_dir, ec)) {
+        if (ec) break;
+        std::string cand;
+        if (de.is_directory()) {
+          cand = de.path().string() + "/" + lib;
+        } else if (de.path().filename().string() == lib) {
+          cand = de.path().string();
+        } else {
+          continue;
+        }
+        std::vector<uint8_t> lib_bytes;
+        if (!read_file_bytes(cand, &lib_bytes)) continue;
+        if (elf_machine(lib_bytes) != 183) continue;
+        found = true;
+        for (const auto& s : elf_defined_symbols(lib_bytes))
+          syms.insert(s);
+      }
+      ndk_lib_found[lib] = found;
+      auto inserted = ndk_lib_syms.emplace(lib, std::move(syms));
+      return &inserted.first->second;
+    };
+    if (!skip) {
+      for (const auto& entry : cd.entries) {
+        if (entry.name.size() < 3 ||
+            entry.name.compare(entry.name.size() - 3, 3, ".so") != 0)
+          continue;
+        std::vector<uint8_t> so_bytes;
+        bool so_skip = false;
+        if (!ZipEntryRawData(apk, entry, &so_bytes, &so_skip)) continue;
+        if (elf_machine(so_bytes) != 183) continue;
+        std::vector<std::string> undef =
+            elf_undefined_strong_symbols(so_bytes);
+        if (undef.empty()) {
+          if (!checked.empty()) checked += "、";
+          checked += entry.name + "（无强未定义符号）";
+          continue;
+        }
+        std::unordered_set<std::string> defined =
+            elf_defined_symbols(so_bytes);
+        std::vector<std::string> needed =
+            elf_needed_libraries(so_bytes);
+        // 先确认全部 DT_NEEDED 库都能找到：任一库缺失时本 .so 的
+        // 检查无定论（缺失库里的符号无法判定），跳过该 .so 而非
+        // 误报失败。
+        bool lib_missing = false;
+        for (const std::string& lib : needed) {
+          if (apk_sos.count(lib) != 0) continue;
+          const std::unordered_set<std::string>* lib_syms =
+              ndk_symbols_for(lib);
+          if (lib_syms == nullptr || lib_syms->empty()) {
+            if (ndk_lib_found.count(lib) == 0 || !ndk_lib_found[lib])
+              lib_missing = true;
+          }
+        }
+        if (lib_missing) {
+          if (!skipped_note.empty()) skipped_note += "、";
+          skipped_note += entry.name + "（DT_NEEDED 库未在 NDK sysroot "
+                                       "中找到，跳过）";
+          continue;
+        }
+        std::vector<std::string> unresolved;
+        for (const std::string& sym : undef) {
+          if (defined.count(sym) != 0) continue;
+          bool resolved = false;
+          for (const std::string& lib : needed) {
+            auto apk_it = apk_sos.find(lib);
+            if (apk_it != apk_sos.end()) {
+              std::vector<uint8_t> other_bytes;
+              bool other_skip = false;
+              if (ZipEntryRawData(apk, *apk_it->second, &other_bytes,
+                                  &other_skip) &&
+                  elf_defined_symbols(other_bytes).count(sym) != 0) {
+                resolved = true;
+                break;
+              }
+              continue;
+            }
+            const std::unordered_set<std::string>* lib_syms =
+                ndk_symbols_for(lib);
+            if (lib_syms != nullptr && lib_syms->count(sym) != 0) {
+              resolved = true;
+              break;
+            }
+          }
+          if (!resolved) unresolved.push_back(sym);
+        }
+        if (!unresolved.empty()) {
+          pass = false;
+          detail = ".so " + entry.name + " 有无法解析的强未定义符号：";
+          for (size_t i = 0; i < unresolved.size() && i < 5; ++i) {
+            if (i != 0) detail += "、";
+            detail += unresolved[i];
+          }
+          if (unresolved.size() > 5)
+            detail += " 等 " + std::to_string(unresolved.size()) + " 个";
+          break;
+        }
+        if (!checked.empty()) checked += "、";
+        checked += entry.name + "（" +
+                   std::to_string(undef.size()) + " 个强未定义符号均可解析）";
+      }
+      if (pass && !skip) {
+        detail = checked.empty()
+                     ? "无 .so 需要检查"
+                     : checked + (skipped_note.empty()
+                                      ? ""
+                                      : "；跳过：" + skipped_note);
+      }
+    }
+    VerifyItem item;
+    item.id = "V-S10";
+    item.passed = pass;
+    item.first_passed = pass;
+    item.skipped = skip;
+    item.detail = detail;
+    item.fail_detail = detail;
+    item.fail_code = "PKG-454";  // D-INT-58：新码，PKG-453 已被占用
+    result.items.push_back(std::move(item));
+    if (!pass) result.ok = false;
+  }
+
   // Diagnostics: one error per failed item (first-error priority is
-  // the caller's job; the item order here is V-S1..V-S9).
+  // the caller's job; the item order here is V-S1..V-S10).
   result.ok = true;
   for (const auto& item : result.items) {
     if (!item.passed && !item.skipped) result.ok = false;

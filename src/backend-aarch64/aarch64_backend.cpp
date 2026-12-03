@@ -752,11 +752,15 @@ ObjectFile AArch64Backend::emit_object() {
     for (const auto& slot_entry : slots) {
       const uint32_t slot = slot_entry.first;
       const std::string target = mangle_name(slot_entry.second);
+      // D-INT-58：槽位目标若无原生定义（生命周期覆写是 DEX 方法，
+      // 原生侧 W4 起不编译、也不导出，见 aarch64_backend.cpp:289 与
+      // :892），不得发未定义重定位——否则 .so 带强未定义符号，真机
+      // dlopen 失败。无原生实现的槽位按本节注释“空洞即空指针”留空
+      // （vtab.data 已全零）。原生侧永远不会虚调用生命周期覆写
+      // （只由 ART 经 DEX 方法调用），空指针槽位不可达。
+      if (defined_symbols.find(target) == defined_symbols.end()) continue;
       vtable.relocs.push_back(
           Reloc{slot * 8, kRelocAbs64, target, "", 0});
-      if (defined_symbols.find(target) == defined_symbols.end()) {
-        undefined_symbols.insert(target);
-      }
     }
     sections.push_back(std::move(vtable));
   }

@@ -1196,6 +1196,61 @@ void test_entry_found(const std::string& out_dir) {
   }
 }
 
+// D-INT-58：生命周期覆写是 DEX 方法，原生侧不编译（无原生函数符号）。
+// 其虚表槽位必须留空指针，不得发未定义重定位——否则 .so 带强未定义
+// 符号（旧后端在此发光秃秃的 "td_"），真机 dlopen 失败。
+void test_vtable_lifecycle_override_null_slot() {
+  IrModule mod = make_greeting_module();
+  const IrType window_ty = class_ty(kWindow);
+  // 第 7 个槽位（slot 6）：生命周期覆写 onCreate（DEX 方法）。
+  IrMethodInfo override_info;
+  override_info.name = "onCreate";
+  override_info.signature = sig(ty(IrTypeKind::Void), {}, true, window_ty);
+  override_info.signature.name = "onCreate";
+  override_info.signature.qualified_name =
+      std::string(kWindow) + ".onCreate";
+  override_info.vtable_slot = 6;
+  override_info.is_static = false;
+  mod.classes[0].methods.push_back(override_info);
+  // 对应的 IrFunction 标为生命周期覆写：后端不发原生函数。
+  IrFunction override_fn;
+  override_fn.qualified_name = std::string(kWindow) + ".onCreate";
+  override_fn.class_name = kWindow;
+  override_fn.signature = override_info.signature;
+  override_fn.is_lifecycle_override = true;
+  override_fn.range = range(0, 12);
+  mod.functions.push_back(override_fn);
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  const ElfSectionInfo* vtab =
+      elf.find(".data.rel.ro." + mangle_name(kWindow) + ".vtable");
+  CHECK(vtab != nullptr);
+  if (vtab == nullptr) return;
+  CHECK(vtab->size == 56);  // 7 slots
+  std::vector<ElfReloc> relocs = read_relocs(elf, ".rela" + vtab->name);
+  CHECK(relocs.size() == 6);  // slot 6 无重定位
+  for (const ElfReloc& r : relocs) {
+    CHECK(r.offset != 48);  // slot 6 的偏移
+  }
+  std::vector<uint8_t> bytes = elf.section_bytes(*vtab);
+  CHECK(bytes.size() == 56);
+  if (bytes.size() == 56) {
+    CHECK(read_u64(bytes, 48) == 0);  // 空指针
+  }
+  // 无未定义符号指向 onCreate（负向：旧后端在此发 "td_"）。
+  std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+  for (const ElfSymbolInfo& s : syms) {
+    CHECK(!(s.shndx == 0 &&
+            s.name == mangle_name(std::string(kWindow) + ".onCreate")));
+    CHECK(s.name != "td_");
+  }
+}
+
 void test_entry_fallback_name() {
   // No events table: the backend still finds the handler by name.
   IrModule mod = make_greeting_module();
@@ -2094,6 +2149,7 @@ int main(int argc, char** argv) {
   test_check_cast_materialize_first();  // 第 3 段 W11
   test_call_binding_td_n_201();  // 第 3 段 W11：P5
   test_entry_found(out_dir);
+  test_vtable_lifecycle_override_null_slot();  // D-INT-58
   test_entry_fallback_name();
   test_entry_missing();
   test_elf_structure();

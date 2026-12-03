@@ -1,4 +1,4 @@
-// In-memory APK self-verification (design §6.5, V-S1..V-S9). Runs
+// In-memory APK self-verification (design §6.5, V-S1..V-S10). Runs
 // before the APK is written to disk; any failure is a diagnostic and
 // the build stops. Shared with `cmd_verify_apk` (verify an APK file
 // on disk) via verify_apk_file_result().
@@ -15,6 +15,9 @@
 // header + central directory); V-S5 also checks that the lib_name
 // .so entry carries the flag when lib_name is non-ASCII; V-S8
 // (D-INT-40) requires .so entry names and lib_name to be ASCII.
+// V-S10 (D-INT-58) requires every strong undefined symbol of each
+// .so to resolve in the .so itself, an APK-bundled DT_NEEDED .so,
+// or an NDK sysroot DT_NEEDED library.
 #pragma once
 
 #include <cstdint>
@@ -26,7 +29,7 @@
 namespace tiedirect {
 
 struct VerifyItem {
-  std::string id;  // "V-S1" .. "V-S9"
+  std::string id;  // "V-S1" .. "V-S10"
   // Combined result: first row AND second row (a skipped second row
   // does not fail the item). The CLI prints the first row from
   // `first_passed`, not from `passed`: when only the second row
@@ -50,7 +53,8 @@ struct VerifyItem {
   // design §8.2's PKG-450 assignment for multidex sequence errors
   // conflicts with the shipped V-S6 use, so W7 uses PKG-452),
   // V-S6 sets PKG-450 (W8, see NOTES), V-S8 sets PKG-447 (D-INT-40),
-  // V-S9 (W8 resources) sets PKG-451.
+  // V-S9 (W8 resources) sets PKG-451, V-S10 (D-INT-58, .so strong
+  // undefined symbols) sets PKG-454.
   std::string fail_code;
   // Detail of the failing row (detail when the first row fails,
   // detail2 when only the second row fails). Used for the diagnostic.
@@ -62,7 +66,7 @@ struct VerifyResult {
   bool not_a_zip = false;  // input is not a ZIP at all (CLI exit code 2)
   std::string zip_error;   // detail for the single zip row when the
                            // central directory cannot be parsed
-  std::vector<VerifyItem> items;  // V-S1..V-S8, in order (empty when
+  std::vector<VerifyItem> items;  // V-S1..V-S10, in order (empty when
                                   // the central directory is unparseable)
 };
 

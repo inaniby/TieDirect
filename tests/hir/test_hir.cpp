@@ -941,7 +941,25 @@ void test_java_lifecycle_oncreate_hir() {
       run_pipeline_files(b, {{lib, "活动.t"}, {cu, "主.t"}}, bindings);
   check(r.ok, "java_lifecycle_oncreate_hir",
         r.ok ? "" : r.diags.first_error().message);
-  if (r.ok) check_golden("java_lifecycle", r.dump);
+  if (r.ok) {
+    check_golden("java_lifecycle", r.dump);
+    // D-INT-58：生命周期覆写的签名限定名必须回填（与普通方法一致），
+    // 否则 IR 虚表槽位目标是空串，后端发 "td_" 未定义重定位。
+    bool found_override = false;
+    bool sig_named = false;
+    for (const auto& cls : r.module->classes) {
+      for (const auto& fn : cls->methods) {
+        if (!fn->is_lifecycle_override) continue;
+        found_override = true;
+        if (fn->signature.qualified_name == fn->qualified_name &&
+            fn->signature.qualified_name == "示例.演示.主窗口.onCreate")
+          sig_named = true;
+      }
+    }
+    check(found_override && sig_named,
+          "java_lifecycle_oncreate_sig_qualified_name",
+          found_override ? "签名限定名未回填" : "未找到生命周期覆写");
+  }
 }
 
 void test_java_lifecycle_class_member_hir() {

@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "common/diagnostics.h"
@@ -75,6 +76,15 @@ bool elf_has_symbol(const std::vector<uint8_t>& bytes,
                     const std::string& name);
 // Undefined (SHN_UNDEF) symbol names in an ELF object.
 std::vector<std::string> elf_undefined_symbols(
+    const std::vector<uint8_t>& bytes);
+// D-INT-58 (V-S10)：强未定义符号（SHN_UNDEF 且绑定非弱）。弱未定义
+// （STB_WEAK）在加载时解为 0，不拦 dlopen；强未定义必须能在本 .so
+// 或其 DT_NEEDED 库里解析到，否则真机 dlopen 失败。
+std::vector<std::string> elf_undefined_strong_symbols(
+    const std::vector<uint8_t>& bytes);
+// D-INT-58 (V-S10)：已定义符号名集合（SYMTAB / DYNSYM 中 shndx != 0
+// 的条目），供未定义符号解析用。
+std::unordered_set<std::string> elf_defined_symbols(
     const std::vector<uint8_t>& bytes);
 // D-INT-24：.dynamic 段里的 DT_NEEDED 库名（按出现顺序，去重）。
 // 无 .dynamic 段时返回空。
