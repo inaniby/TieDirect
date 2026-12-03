@@ -1202,7 +1202,8 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
 
   // ---- static_values（第 3 段 W8，encoded_array）：每类一项，条目
   // 按 class_data 内 static 字段的 field_idx 顺序；无常量初值的
-  // static 字段取 VALUE_ZERO（0x1e）；无 static 字段的类无此项。
+  // static 字段取 VALUE_NULL（0x11，AOSP encoded_value；0x1e 不存在，
+  // D-INT-50）；无 static 字段的类无此项。
   // 纯值字节，与 code_off 无关，不参与定点迭代。----
   std::vector<std::vector<uint8_t>> static_values_items(sorted.classes.size());
   uint32_t static_values_count = 0;
@@ -1229,11 +1230,14 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
       for (const CarrierField* f : sb.fields) {
         if ((f->access_flags & 0x0008) == 0) continue;
         if (!f->has_constant_value) {
-          sv.push_back(0x1e);  // VALUE_ZERO
+          sv.push_back(0x11);  // VALUE_NULL（无常量初值；AOSP
+          // encoded_value，0x1e 不存在，D-INT-50）
           continue;
         }
         if (f->type == "[I") {
-          sv.push_back(0x1c);  // VALUE_ARRAY
+          sv.push_back(0x0f);  // VALUE_ARRAY（AOSP encoded_value；
+          // 0x1c 是 const-class 指令操作码 21c，不是 encoded_value
+          // 类型，D-INT-50）
           append_uleb128(
               sv, static_cast<uint32_t>(f->constant_array.size()));
           for (uint32_t v : f->constant_array)

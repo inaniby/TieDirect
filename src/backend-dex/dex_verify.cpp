@@ -1245,6 +1245,85 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       }
     }
   }
+  // encoded_value 跳过器（AOSP libdexfile 编码值，D-INT-50 订正；
+  // 校验项 132（注解）与 136（static_values）共用）：
+  // 定长型 value_arg+1 为字节数且不得超该型宽度；uleb 型须
+  // value_arg == 0；array/annotation 递归；boolean/null 无负载。
+  // 旧表把引用型全体 +0x0d 错位（array 写 0x1c、null 写 0x1e），
+  // 定长组缺 long 0x05、double 0x07，错把 0x10/0x11 当定长型——
+  // 与发射器 0x1c 数组标签同源，ART 拒载 webview-demo 的 0x1c
+  // 时校验器照样放过。本文件独立拼写，不共用发射器的编码表
+  // （D-INT-30）；表值以 AOSP 为准，见 D-INT-50 报告）。
+  std::function<bool(size_t&)> skip_encoded_value =
+      [&](size_t& pos) -> bool {
+    if (pos >= b.size()) return false;
+    uint8_t head = b[pos++];
+    uint8_t type = head & 0x1F;
+    uint8_t arg = (head >> 5) & 0x07;
+    switch (type) {
+      case 0x00: case 0x02: case 0x03: case 0x04: case 0x05:
+      case 0x06: case 0x07: {  // byte/short/char/int/long/float/double
+        uint8_t max_bytes = 1;
+        if (type == 0x02 || type == 0x03) max_bytes = 2;
+        if (type == 0x04 || type == 0x06) max_bytes = 4;
+        if (type == 0x05 || type == 0x07) max_bytes = 8;
+        if (arg + 1 > max_bytes) return false;
+        if (pos + arg + 1 > b.size()) return false;
+        pos += arg + 1;
+        return true;
+      }
+      case 0x08: case 0x0a: case 0x0b: case 0x0c: case 0x0d: {
+        // method_type / string / type / field / method：1 个 uleb 索引
+        if (arg != 0) return false;
+        uint64_t idx = 0;
+        if (!read_uleb(b, pos, idx)) return false;
+        if (type == 0x08 && idx >= proto_ids_size) return false;
+        if (type == 0x0a && idx >= string_ids_size) return false;
+        if (type == 0x0b && idx >= type_ids_size) return false;
+        if (type == 0x0c && idx >= field_ids_size) return false;
+        if (type == 0x0d && idx >= method_ids_size) return false;
+        return true;
+      }
+      case 0x09: {  // method_handle：2 个 uleb
+        if (arg != 0) return false;
+        uint64_t a = 0, c = 0;
+        return read_uleb(b, pos, a) && read_uleb(b, pos, c);
+      }
+      case 0x0e: {  // enum：type_idx + name_idx
+        if (arg != 0) return false;
+        uint64_t t = 0, n = 0;
+        if (!read_uleb(b, pos, t) || !read_uleb(b, pos, n)) return false;
+        return t < type_ids_size && n < string_ids_size;
+      }
+      case 0x0f: {  // array：size + 元素
+        if (arg != 0) return false;
+        uint64_t n = 0;
+        if (!read_uleb(b, pos, n)) return false;
+        for (uint64_t i = 0; i < n; ++i)
+          if (!skip_encoded_value(pos)) return false;
+        return true;
+      }
+      case 0x10: {  // annotation：type_idx + size + 元素
+        if (arg != 0) return false;
+        uint64_t t = 0, n = 0;
+        if (!read_uleb(b, pos, t) || !read_uleb(b, pos, n)) return false;
+        if (t >= type_ids_size) return false;
+        for (uint64_t i = 0; i < n; ++i) {
+          uint64_t name = 0;
+          if (!read_uleb(b, pos, name)) return false;
+          if (name >= string_ids_size) return false;
+          if (!skip_encoded_value(pos)) return false;
+        }
+        return true;
+      }
+      case 0x11:  // null：无负载，arg 须为 0
+        return arg == 0;
+      case 0x12:  // boolean：无负载，值在 arg
+        return arg <= 1;
+      default:
+        return false;
+    }
+  };
   // -- 第 3 段 W5，校验项 132：注解深层有效性。114 只断言目录头与
   // 索引范围；此处沿目录 → 集 → 项 → encoded_annotation 逐层解析：
   // 可见性字节 ∈ {0,1,2}、type_idx 合法、encoded_value 按规范跳过
@@ -1252,77 +1331,6 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   // 时 map 里须有 0x2004（首项偏移）与 0x1003（首集偏移）条目
   // （D-INT-48：旧码 0x2007 是错值）。
   {
-    // encoded_value 跳过器（规范值：定长型的 value_arg+1 为字节数
-    // 且不得超该型宽度；uleb 型须 value_arg == 0；array/annotation
-    // 递归；boolean/null 无负载）。本文件独立拼写，不共用发射器
-    // 的编码表（D-INT-30）。
-    std::function<bool(size_t&)> skip_encoded_value =
-        [&](size_t& pos) -> bool {
-      if (pos >= b.size()) return false;
-      uint8_t head = b[pos++];
-      uint8_t type = head & 0x1F;
-      uint8_t arg = (head >> 5) & 0x07;
-      switch (type) {
-        case 0x00: case 0x02: case 0x03: case 0x04: case 0x06:
-        case 0x10: case 0x11: {
-          uint8_t max_bytes = 1;
-          if (type == 0x02 || type == 0x03) max_bytes = 2;
-          if (type == 0x04 || type == 0x10) max_bytes = 4;
-          if (type == 0x06 || type == 0x11) max_bytes = 8;
-          if (arg + 1 > max_bytes) return false;
-          if (pos + arg + 1 > b.size()) return false;
-          pos += arg + 1;
-          return true;
-        }
-        case 0x15: case 0x17: case 0x18: case 0x19: case 0x1a: {
-          if (arg != 0) return false;
-          uint64_t idx = 0;
-          if (!read_uleb(b, pos, idx)) return false;
-          if (type == 0x15 && idx >= proto_ids_size) return false;
-          if (type == 0x17 && idx >= string_ids_size) return false;
-          if (type == 0x18 && idx >= type_ids_size) return false;
-          if (type == 0x19 && idx >= field_ids_size) return false;
-          if (type == 0x1a && idx >= method_ids_size) return false;
-          return true;
-        }
-        case 0x16: {  // method_handle：2 个 uleb
-          if (arg != 0) return false;
-          uint64_t a = 0, c = 0;
-          return read_uleb(b, pos, a) && read_uleb(b, pos, c);
-        }
-        case 0x1b: {  // enum：type_idx + name_idx
-          if (arg != 0) return false;
-          uint64_t t = 0, n = 0;
-          if (!read_uleb(b, pos, t) || !read_uleb(b, pos, n)) return false;
-          return t < type_ids_size && n < string_ids_size;
-        }
-        case 0x1c: {  // array：size + 元素
-          if (arg != 0) return false;
-          uint64_t n = 0;
-          if (!read_uleb(b, pos, n)) return false;
-          for (uint64_t i = 0; i < n; ++i)
-            if (!skip_encoded_value(pos)) return false;
-          return true;
-        }
-        case 0x1d: {  // annotation：type_idx + size + 元素
-          if (arg != 0) return false;
-          uint64_t t = 0, n = 0;
-          if (!read_uleb(b, pos, t) || !read_uleb(b, pos, n)) return false;
-          if (t >= type_ids_size) return false;
-          for (uint64_t i = 0; i < n; ++i) {
-            uint64_t name = 0;
-            if (!read_uleb(b, pos, name)) return false;
-            if (name >= string_ids_size) return false;
-            if (!skip_encoded_value(pos)) return false;
-          }
-          return true;
-        }
-        case 0x1e: case 0x1f:  // null / boolean：无负载
-          return arg <= 1;
-        default:
-          return false;
-      }
-    };
     auto check_ann_set = [&](uint32_t set_off, uint32_t& first_item_off,
                              bool& any_item) {
       if (set_off == 0 || set_off + 4 > b.size()) return false;
@@ -1631,6 +1639,41 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       if (!gap_all_zero(pos, next)) {
         return fail(117, "type_list 段尾与下一段之间有非零字节（D-INT-37）");
       }
+    }
+  }
+  // -- D-INT-50，校验项 136：static_values 深层有效性。此前没有任何
+  // 校验项读 static_values_off，发射器把数组标签写成 0x1c（AOSP 里不
+  // 存在，应为 0x0f）时主机全绿、ART 拒载整个 dex。逐 class_def：
+  // static_values_off（+28）非 0 时须为 encoded_array，元素数须等于
+  // 该类 class_data 里的静态字段数，每个 encoded_value 须用上面与
+  // 132 共用的 skipper（AOSP 表）完整跳过、其中引用的索引须在表内。
+  // off == 0 不拒（规范允许：无初值，d8 在无常量时即置 0）。
+  {
+    for (uint32_t i = 0; i < class_defs_size; ++i) {
+      size_t base = class_defs_off + i * 32;
+      uint32_t class_data_off = rd32(b, base + 24);
+      uint32_t static_values_off = rd32(b, base + 28);
+      if (static_values_off == 0) continue;
+      if (class_data_off == 0)
+        return fail(136, "static_values 非空但类无 class_data");
+      if (static_values_off >= b.size())
+        return fail(136, "static_values 偏移超出文件");
+      size_t pos = class_data_off;
+      uint64_t static_fields = 0, instance_fields = 0, direct = 0, virt = 0;
+      if (!read_uleb(b, pos, static_fields) ||
+          !read_uleb(b, pos, instance_fields) ||
+          !read_uleb(b, pos, direct) || !read_uleb(b, pos, virt))
+        return fail(136, "static_values 对应 class_data 计数截断");
+      size_t spos = static_values_off;
+      uint64_t count = 0;
+      if (!read_uleb(b, spos, count))
+        return fail(136, "static_values 元素数截断");
+      if (count != static_fields)
+        return fail(136, "static_values 元素数与静态字段数不符");
+      for (uint64_t j = 0; j < count; ++j)
+        if (!skip_encoded_value(spos))
+          return fail(136, "static_values 含非法 encoded_value（D-INT-50："
+                           "数组须为 0x0f、无初值须为 0x11）");
     }
   }
   return true;

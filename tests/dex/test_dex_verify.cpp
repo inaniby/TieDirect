@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -1502,6 +1503,136 @@ static void test_interface_assertions() {
   }
 }
 
+// D-INT-50：static_values 深层有效性（校验项 136）。手工载体类含三
+// 种静态初值：int、int[]、无常量（null）。测试内用硬编码 AOSP
+// encoded_value 表（array=0x0f、null=0x11）定位各值标签字节——不共用
+// 发射器/校验器的表；逐个把标签改回错值并重算 checksum/signature，
+// 校验器须报校验项 136。
+static void test_static_values_assertions() {
+  CarrierSet set;
+  CarrierClass cls;
+  cls.binary_name = "com/example/test/Statics";
+  cls.super_name = "java/lang/Object";
+  CarrierField fi;
+  fi.name = "plain";
+  fi.type = "I";
+  fi.access_flags = 0x0019;
+  fi.has_constant_value = true;
+  fi.constant_value = 7;
+  CarrierField fa;
+  fa.name = "arr";
+  fa.type = "[I";
+  fa.access_flags = 0x0019;
+  fa.has_constant_value = true;
+  fa.constant_array = {0x7f030000, 0};
+  CarrierField fn;
+  fn.name = "nocst";
+  fn.type = "I";
+  fn.access_flags = 0x0019;
+  // has_constant_value=false → VALUE_NULL（0x11）
+  cls.fields = {fi, fa, fn};
+  set.classes = {cls};
+  Diagnostics diags;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  if (bytes.empty()) return;
+  {
+    Diagnostics vdiags;
+    CHECK_MSG(verify_dex_bytes(bytes, vdiags), "static_values: good dex passes");
+  }
+  // 测试内 AOSP encoded_value 解码器（硬编码常量表，不共用生产代码）：
+  // 0x04 int、0x0f array、0x11 null；其余类型一律拒绝。
+  struct TestStaticValue {
+    size_t tag_off = 0;
+    bool is_array = false;
+    bool is_null = false;
+    int32_t scalar = 0;
+    std::vector<int32_t> array;
+  };
+  std::function<bool(const std::vector<uint8_t>&, size_t&, TestStaticValue*)>
+      decode_value = [&](const std::vector<uint8_t>& b, size_t& pos,
+                         TestStaticValue* out) -> bool {
+    if (pos >= b.size()) return false;
+    out->tag_off = pos;
+    uint8_t head = b[pos++];
+    uint8_t type = head & 0x1F;
+    uint8_t arg = head >> 5;
+    if (type == 0x04) {  // VALUE_INT
+      uint32_t v = 0;
+      for (uint8_t i = 0; i <= arg && pos < b.size(); ++i)
+        v |= static_cast<uint32_t>(b[pos++]) << (8 * i);
+      if (arg < 3 && (v & (1u << (8 * (arg + 1) - 1))) != 0)
+        v |= static_cast<uint32_t>(~0u << (8 * (arg + 1)));
+      out->scalar = static_cast<int32_t>(v);
+      return true;
+    }
+    if (type == 0x0f) {  // VALUE_ARRAY
+      uint64_t n = 0;
+      if (!dextest::read_uleb(b, pos, n)) return false;
+      out->is_array = true;
+      for (uint64_t i = 0; i < n; ++i) {
+        TestStaticValue elem;
+        if (!decode_value(b, pos, &elem) || elem.is_array || elem.is_null)
+          return false;
+        out->array.push_back(elem.scalar);
+      }
+      return true;
+    }
+    if (type == 0x11) {  // VALUE_NULL
+      out->is_null = true;
+      return arg == 0;
+    }
+    return false;
+  };
+  uint32_t class_defs_off = dextest::rd32(bytes, 100);
+  uint32_t static_values_off = dextest::rd32(bytes, class_defs_off + 28);
+  CHECK(static_values_off != 0);
+  if (static_values_off == 0) return;
+  size_t pos = static_values_off;
+  uint64_t count = 0;
+  CHECK(dextest::read_uleb(bytes, pos, count) && count == 3);
+  if (count != 3) return;
+  bool has_int = false, has_arr = false, has_null = false;
+  size_t int_tag = 0, arr_tag = 0, null_tag = 0;
+  for (uint64_t i = 0; i < count; ++i) {
+    TestStaticValue v;
+    CHECK(decode_value(bytes, pos, &v));
+    if (v.is_array) {
+      has_arr = true;
+      arr_tag = v.tag_off;
+      CHECK(v.array.size() == 2 && v.array[0] == 0x7f030000 && v.array[1] == 0);
+    } else if (v.is_null) {
+      has_null = true;
+      null_tag = v.tag_off;
+    } else {
+      has_int = true;
+      int_tag = v.tag_off;
+      CHECK(v.scalar == 7);
+    }
+  }
+  CHECK(has_int && has_arr && has_null);
+  if (!has_int || !has_arr || !has_null) return;
+  {
+    std::vector<uint8_t> bad = bytes;
+    bad[arr_tag] = 0x1c;  // 错值：数组标签写回 const-class 操作码
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 136), "array tag 0x1c -> 136");
+  }
+  {
+    std::vector<uint8_t> bad = bytes;
+    bad[null_tag] = 0x1e;  // 错值：无初值写回不存在的 VALUE_ZERO
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 136), "null tag 0x1e -> 136");
+  }
+  {
+    std::vector<uint8_t> bad = bytes;
+    bad[int_tag] = 0x1c;  // 错值：int 标签写成 0x1c
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 136), "int tag 0x1c -> 136");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_move_from16_round_trip();  // 第 3 段 W11：0x02/0x05/0x08
@@ -1528,6 +1659,7 @@ int main() {
   test_synthetic_naming_assertions();
   test_debug_info_line_regression();
   test_interface_assertions();
+  test_static_values_assertions();  // D-INT-50：校验项 136。
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

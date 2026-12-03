@@ -70,7 +70,9 @@ struct StaticValue {
 };
 
 // 解码一个 encoded_value；返回 false 表示类型不在
-// {VALUE_INT, VALUE_ARRAY, VALUE_ZERO} 内。
+// {VALUE_INT, VALUE_ARRAY, VALUE_NULL} 内。类型码按 AOSP
+// libdexfile：array=0x0f、null=0x11；0x1c 是 const-class 指令操作码、
+// 0x1e 不存在（D-INT-50：旧码 0x1c/0x1e 与发射器共用同一张错表）。
 static bool read_encoded_value(const std::vector<uint8_t>& b, size_t& pos,
                                StaticValue* out) {
   if (pos >= b.size()) return false;
@@ -89,7 +91,7 @@ static bool read_encoded_value(const std::vector<uint8_t>& b, size_t& pos,
     out->scalar = static_cast<int32_t>(v);
     return true;
   }
-  if (type == 0x1c) {  // VALUE_ARRAY
+  if (type == 0x0f) {  // VALUE_ARRAY
     uint64_t n = 0;
     if (!read_uleb(b, pos, n)) return false;
     out->is_array = true;
@@ -100,7 +102,7 @@ static bool read_encoded_value(const std::vector<uint8_t>& b, size_t& pos,
     }
     return true;
   }
-  if (type == 0x1e) {  // VALUE_ZERO
+  if (type == 0x11) {  // VALUE_NULL（无常量初值，D-INT-50）
     out->is_array = false;
     out->scalar = 0;
     return true;
@@ -112,6 +114,8 @@ struct DexRClasses {
   std::vector<std::string> classes;  // 全部类描述符
   // 类描述符 → 字段名 → 静态初值。
   std::map<std::string, std::map<std::string, StaticValue>> static_fields;
+  // 类描述符 → static_values 段偏移（0 表示无；D-INT-50 原始字节断言用）。
+  std::map<std::string, uint32_t> static_values_off;
   uint32_t field_ids_size = 0;
   bool ok = false;
 };
@@ -149,6 +153,7 @@ static DexRClasses read_r_classes(const std::vector<uint8_t>& b) {
     out.classes.push_back(desc);
     uint32_t class_data_off = rd32(b, base + 24);
     uint32_t static_values_off = rd32(b, base + 28);
+    out.static_values_off[desc] = static_values_off;
     if (class_data_off == 0) continue;
     size_t pos = class_data_off;
     uint64_t nsf = 0, nif = 0, ndm = 0, nvm = 0;
@@ -282,6 +287,22 @@ int main() {
     CHECK(get_field("Lcom/example/test/R$styleable;", "MyView", &v) &&
           v.is_array && v.array.size() == 2 && v.array[0] == 0x7f030000 &&
           v.array[1] == 0);
+    // 2b. D-INT-50：数组标签字节本身须是 AOSP VALUE_ARRAY（0x0f），
+    // 不经解码器——解码器旧表曾把 0x1c 当数组，与发射器共用同一张
+    // 错表，主机全绿而 ART 拒载。R$styleable 的 static_values 首值
+    // 即 MyView 数组（字段按名排序，MyView 在首位；size=3 为 1 字
+    // 节 uleb，首值标签在其后 1 字节）。
+    {
+      auto it = rc.static_values_off.find("Lcom/example/test/R$styleable;");
+      CHECK_MSG(it != rc.static_values_off.end() && it->second != 0,
+                "r-classes: styleable has static_values");
+      if (it != rc.static_values_off.end() && it->second != 0) {
+        CHECK_MSG(dex.bytes[it->second] == 3,
+                  "r-classes: static_values size == 3");
+        CHECK_MSG(dex.bytes[it->second + 1] == 0x0f,
+                  "r-classes: array tag byte is 0x0f (D-INT-50)");
+      }
+    }
     // 3. R 类字段进 field_ids（7 个 R 字段 + 活动锚点的 mNativeHandle
     //    = 8，计入 §5.2 字段引用计数；活动锚点另有 8 个方法引用）。
     CHECK_MSG(rc.field_ids_size == 8, "r-classes: field_ids == 8");

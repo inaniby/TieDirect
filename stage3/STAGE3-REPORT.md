@@ -3248,3 +3248,159 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
   `0438a345…` / `cc1bbe9f…` / `adfc6a8f…` / `82180eed…` /
   `d43691ec…`）全部作废。
 - V14 冷启动已知风险未动。
+
+## D-INT-50：R 类静态初值数组标签 0x1c 写错（ART 拒载整个 dex，webview-demo 启动闪退）
+
+### 真机证据
+
+用户 2026-12-03 16:27 贴 logcat（webview-demo，PID 9673，全新安装目录；
+装的是 16:23 交付的新包 SHA `5d19f09f…`，90,785 字节）：
+
+- D-INT-48 的 map 错误已消失，ART 走到下一步又拒了整个 dex：
+  `Failure to verify dex file: unexpected static field initial value type: 1c`。
+- 即某类的 `encoded_static_field_values` 里出现 encoded_value 类型码 0x1c，
+  而按 AOSP 规范有效码只到 0x12（0x00 byte、0x02 short、0x03 char、0x04 int、
+  0x05 long、0x06 float、0x07 double、0x08 method_type、0x09 method_handle、
+  0x0a string、0x0b type、0x0c field、0x0d method、0x0e enum、0x0f array、
+  0x10 annotation、0x11 null、0x12 boolean）。
+
+### 诊断（以包内 DEX 字节为准）
+
+- webview-demo 的 classes.dex（5,056 字节，11 个 class_def，map_off 0x12f0）：
+  map 在 D-INT-48 后已正确（annotation_set 0x1003、annotation_item 0x2004、
+  encoded_array 0x2005、annotations_directory 0x2006）。
+- R$styleable 类（class_data @0xf96）有 3 个静态字段（field_idx 9/10/11，
+  flags 0x19）：`MyView` 类型 `[I`、`MyView_android_layout_width` 类型 `I`、
+  `MyView_title` 类型 `I`；其 static_values @0x12e1 为
+  `03 1c 02 64 00 00 03 7f 04 00 04 01 04 00 00`（size=3，首元素标签 0x1c
+  即 ART 报错的那个码；数组元素 2 个：int 0x7f030000 与 int 0；随后 int 1、
+  int 0；末尾 1 个 0x00 字节为 map 4 字节对齐填充，0x12e1+15=0x12f0=map_off）。
+  其余 R 类的静态初值全是普通 int（0x64 标签）且正确；5 个 encoded_array
+  条目在 map（0x2005）里起于 0x12c4，与发射器给 5 个 R 类的
+  static_values_off（0x12c4/0x12ca/0x12d0/0x12d6/0x12e1）一一对应。
+  故三选一的答案是 (b)：发射器给数组常量写了错的 encoded_value 标签；
+  不是 static_values_off 指错（a），也不是元素个数写错（c）。
+- 诊断中的弯路（不要重复）：一度以为 class_def_item 是 28 字节而发射器
+  写 32 字节步长是 bug——32 字节分段下 11 条 class_def 全对得上（flags=0x1、
+  超类正确、class_data_off 落在 0xf00 区域、R 类 static_values_off 指向 5 个
+  encoded_array），且 data_off 算术（0x570 + 11×32 = 0x6d0 = data_off）支持 32；
+  W0 探针 `emit_min_dex_038.py:237/298` 明文写 class_def 32 字节，该 DEX 真机
+  加载过。故 32 字节是对的（ART 的 ClassDef 结构含填充字段），28 字节之说
+  已证伪。另：诊断脚本 `/tmp/dint50/parse_art_view.py` 的 encoded_value 步进
+  写错了（每元素前进 `1+varg`，应为 `1+(varg+1)`），其元素遍历输出不可信，
+  以原始字节 dump 为准。
+
+### 根因
+
+- `src/backend-dex/dex_emit.cpp:1236`，W8 的 static_values 编码里对 `[I`
+  类型字段写 `sv.push_back(0x1c); // VALUE_ARRAY`——但 AOSP 的 encoded_value
+  数组类型码是 **0x0f**，不是 0x1c。0x1c 是 const-class **指令操作码**（21c，
+  `dex_emit.cpp:56` 与 `dex_verify.cpp:53` 的 opcode 表），W8 把两个命名空间
+  的 0x1c 混淆了。
+- 同一个错表共**四**处，D-INT-48 的翻版（检查与发射器共用同一张错表）：
+  1. 发射器 `dex_emit.cpp:1236`（数组 0x1c）与 `:1232`（无常量初值的 static
+     字段写 `0x1e` 当“VALUE_ZERO”；AOSP 没有 VALUE_ZERO，无初值应为
+     VALUE_NULL 0x11——该分支当前无包触发，R 类字段全有常量、载体类无 static
+     字段，但代码是活的，是颗地雷）。
+  2. 校验器 `dex_verify.cpp` 的 `skip_encoded_value`（check 132，注解深层
+     有效性）：引用型全体 +0x0d 错位（0x15 method_type、0x16 method_handle、
+     0x17 string、0x18 type、0x19 field、0x1a method、0x1b enum、0x1c array、
+     0x1d annotation、0x1e null、0x1f boolean）；定长组缺 long 0x05、double
+     0x07，错把 0x10/0x11 当 4/8 字节定长型。此 DEX 的注解 0 元素故从未触发。
+  3. 测试迷你解码器 `tests/dex/test_resources.cpp:read_encoded_value`：
+     0x1c 当数组、0x1e 当 VALUE_ZERO——故主机套件全绿。
+  4. 打包验签 `src/packaging/apk_verify.cpp` 的 `DexReadEncodedValue`
+     （V-S9 资源校验读 static_values 用）：0x1c 当数组、0x1e 当“VALUE_ZERO”。
+     发射器改 0x0f 后此处读不到数组初值，V-S9 全灭——全量首跑 6 处失败全是
+     它（packaging 5 处 + cli 的 res-verify-apk 1 处）；改 0x0f/0x11 后
+     packaging 251/251、cli 100/100。教训：同一张错表有四份拷贝，修发射器
+     时必须全仓扫 `VALUE_ARRAY`/`VALUE_ZERO`/encoded_value，不能只修发现
+     的三处。
+- 更深一层：校验器根本没有任何校验项读 static_values_off——坏标签无从被抓。
+  D-INT-48 的 map 类型码有校验项 114/132 兜底（只是表错了），static_values
+  是连兜底都没有。
+- 为什么只在 webview-demo 爆：六包逐个扫描——只有 webview-demo 与 res-e2e
+  的 DEX 里有 `[I` 静态字段（同源 R$styleable，demo-res.aar）；tts/overlay/
+  permission-demo/code-a-demo 的 DEX 里根本没有 static_values 段。
+- 补丁验证（不依赖发射器）：把包内 DEX 0x12e2 处 0x1c→0x0f 后，
+  R$styleable 解析为合法 array[2]=[0x7f030000, 0]，dexdump 不再报
+  `EncodedArrayValueIterator::Next() unimplemented: type Array`（只剩补丁未
+  重算的 checksum 不符，属预期）；d8 对照：android.jar 的 R$array/R$attr 经
+  d8 编出的 DEX 里 int=0x04，与 AOSP 表一致。
+- 另记观察（不修）：R.txt 原文 `int[] styleable MyView { 0x0, 0x0 }`，
+  DEX 数组为 [0x7f030000, 0]——发射器按 attr 名解析（title→0x7f030000，
+  框架 android:layout_width→0，因合成 R.txt 记 0x0），属 W8 解析行为，
+  与本次 crash 无关。
+- D-INT-48 的修法本身没有引入此问题（只改了 map 类型码值，未动偏移与
+  static_values 内容）；0x1c 自 W8 起就在。
+
+### 修复
+
+- 发射器（`src/backend-dex/dex_emit.cpp`）：数组标签 0x1c→**0x0f**；
+  无常量初值 0x1e→**0x11**（VALUE_NULL）；注释写明 0x1c 是 const-class
+  指令操作码、0x1e 不存在。
+- 注释订正（`src/backend-dex/carrier_templates.h:88-91`）：无常量初值的
+  static 字段在 static_values 里取 VALUE_NULL（0x11），旧文案
+  “static_values_off = 0”与发射器实际行为不符。
+- 校验器（`src/backend-dex/dex_verify.cpp`）：
+  1. `skip_encoded_value` 按 AOSP 表重写（定长 0x00/0x02/0x03/0x04/0x05/
+     0x06/0x07；uleb 0x08/0x09/0x0a/0x0b/0x0c/0x0d；enum 0x0e 双 uleb；
+     array 0x0f；annotation 0x10；null 0x11 无负载 arg 须为 0；boolean 0x12
+     无负载 arg≤1；其余 false），并从 check 132 块内提升到函数作用域，
+     供 132 与 136 共用（不复制第二份表）。
+  2. 新增校验项 **136**（static_values 深层有效性）：逐 class_def 读
+     static_values_off（+28）与 class_data 静态字段数；off 非 0 时解析为
+     encoded_array，元素数须等于静态字段数，每个 encoded_value 须用共用
+     skipper（AOSP 表）完整跳过；off==0 不拒（规范允许无初值，d8 在无常量
+     时即置 0）。
+- 测试（`tests/dex/test_resources.cpp`）：迷你解码器 0x1c→0x0f、0x1e→0x11
+  （VALUE_ZERO→VALUE_NULL）；既有 MyView 断言即为数组回归；新增原始字节
+  断言：R$styleable static_values 首值标签字节 == 0x0f（测试内硬编码 AOSP
+  常量，不走解码器；为此给 DexRClasses 加了 static_values_off 记录）。
+- 打包验签（`src/packaging/apk_verify.cpp`）：`DexReadEncodedValue`（V-S9
+  读 static_values 用）数组 0x1c→**0x0f**、“VALUE_ZERO”0x1e→**0x11**
+  （VALUE_NULL），注释同步；全仓扫 `VALUE_ARRAY`/`VALUE_ZERO`/
+  encoded_value 确认再无第五份错表（其余 0x1c/0x1e 命中全是注释里的旧值
+  记录与负向对照测试的有意写入）。
+- 测试（`tests/dex/test_dex_verify.cpp`）：新增
+  `test_static_values_assertions`——手工 CarrierSet（单类，static final
+  int=7、static final [I]={0x7f030000,0}、static int 无常量），测试内用硬
+  编码 AOSP 表的 walker 定位各值标签字节；好 DEX 通过；三个负向对照（数组
+  标签→0x1c、null 标签→0x1e、int 标签→0x1c，各自重算 checksum/signature）
+  须报校验项 136（`verify_fails_item(bad, 136)` 精确断言）。
+
+### 回归
+
+- dex 套件 1672/1672（基线 1655，+17：verify 新测试 ~15、resources 原始
+  字节断言 +2）。
+- 负向对照（发射器标签临时改回 0x1c，单编两测试重跑）：test_resources
+  5/25、test_dex_verify 143/150，双双变红——其中 DexBackend 路径连发射都
+  被自验拦住（自验跑独立校验，136 抓住 0x1c），直接发射路径则在
+  “static_values: good dex passes”处被 136 抓住；恢复 0x0f 后双双全绿。
+- 全量首跑 4406 通过、6 失败——全是第四份错表（apk_verify.cpp 的 V-S9
+  读取器）未同步：packaging 5 处（V-S9 相关）+ cli 的 res-verify-apk 1 处；
+  修后 packaging 251/251、cli 100/100。
+- 全量（D-INT-50 提交前）：**4412/4412**（基线 4395，dex 1655→1672，+17；
+  packaging 与 cli 数不变，0 失败）。
+
+### 套件与重打
+
+- 六包 + 篡改包全部重打（`tiecc build-apk --android-jar <真实 jar>`；
+  res-e2e 按 W8 配方重建；tampered-v2 按 packaging 测试方法在新
+  webview-demo 包的 v2 签名记录里翻转一字节），三重验证全过：
+  6 个正常包 `tiecc verify-apk` PASS + apksigner `Verifies` + aapt2 包名
+  正确；tampered-v2 的 v2 签名 FAIL（`tiecc verify-apk` FAIL、
+  apksigner `DOES NOT VERIFY`，v2 RSA 签名失败），与 V18 负向预期一致。
+  清单 `stage3/W12-CHECKLIST.md` 已刷新。字节变化：**只有 webview-demo
+  与 res-e2e 变了**——两包 DEX 里的 R$styleable 数组标签 0x1c→0x0f
+  （webview-demo 的 DEX 经逐字节比对：除该字节与随之重算的 checksum/
+  signature 外其余字节全同）；其余 4 个包 SHA 与 D-INT-49 完全一致
+  （它们的 DEX 里没有 static_values 段，错标签从未被触发）：
+  webview-demo 90,785 字节 SHA `e89db5fe…`、res-e2e 82,268 字节 SHA
+  `4430ae38…`（体积同前，SHA 变还有一部分原因是重建脚手架生成了新调试
+  密钥）、tampered-v2 90,785 字节 SHA `f078c49f…`（由新 webview-demo
+  派生）；tts-demo 86,770 字节 SHA `2f2d4648…` 未变、overlay-demo 84,498
+  字节 SHA `650b8b63…` 未变、permission-demo 83,946 字节 SHA `6b971e42…`
+  未变、code-a-demo 84,905 字节 SHA `fba12e02…` 未变。D-INT-49 的 SHA
+  （`5d19f09f…` / `03a05223…` / `3a0c6294…`）全部作废。
+- V14 冷启动已知风险未动；$code 的 `iget-object` 开放问题不动。

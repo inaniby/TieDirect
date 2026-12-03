@@ -422,9 +422,12 @@ bool DexReadUleb128(const std::vector<uint8_t>& b, size_t* pos,
                     uint32_t* out);
 
 // W8 (V-S9): encoded_value reader for static_values. Only int
-// (VALUE_INT 0x04), int[] (VALUE_ARRAY 0x1c) and zero (VALUE_ZERO
-// 0x1e) are accepted; anything else fails the read (the caller treats
+// (VALUE_INT 0x04), int[] (VALUE_ARRAY 0x0f) and null (VALUE_NULL
+// 0x11) are accepted; anything else fails the read (the caller treats
 // it as "static section unreadable", not as a V-S9 failure).
+// AOSP libdexfile 编码值（D-INT-50：旧码 0x1c/0x1e 是错表——0x1c 是
+// const-class 指令操作码、0x1e 不存在；发射器改 0x0f/0x11 后此处须
+// 同步，否则 V-S9 读不到数组初值）。
 bool DexReadEncodedValue(const std::vector<uint8_t>& b, size_t* pos,
                          uint32_t* int_value, bool* is_array,
                          std::vector<uint32_t>* array_values) {
@@ -432,7 +435,7 @@ bool DexReadEncodedValue(const std::vector<uint8_t>& b, size_t* pos,
   uint8_t byte = b[(*pos)++];
   uint8_t value_type = byte & 0x1f;
   uint8_t value_arg = (byte >> 5) & 0x7;
-  if (value_type == 0x1e) {  // VALUE_ZERO
+  if (value_type == 0x11) {  // VALUE_NULL（无常量初值，D-INT-50）
     *int_value = 0;
     *is_array = false;
     return true;
@@ -450,7 +453,7 @@ bool DexReadEncodedValue(const std::vector<uint8_t>& b, size_t* pos,
     *is_array = false;
     return true;
   }
-  if (value_type == 0x1c) {  // VALUE_ARRAY: uleb128 size + elements
+  if (value_type == 0x0f) {  // VALUE_ARRAY: uleb128 size + elements
     if (value_arg != 0) return false;
     uint32_t count = 0;
     if (!DexReadUleb128(b, pos, &count)) return false;
