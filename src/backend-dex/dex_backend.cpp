@@ -24,65 +24,6 @@
 
 namespace tiedirect {
 
-// W8（设计 §6.2）：为每个已打包库生成 R 类（R$<类型> 内部类形态 +
-// 外层 R 空类）。字段 public static final int（0x0019），值为最终
-// ID；int[] 字段为数组常量（成员最终 ID）。不打包依赖不生成 R 类
-//（其资源引用在 sema 已报 TD-F-517）。包名取 AAR manifest 的
-// package（池内已兜底 fallback）。字段按 (类型, 名) 字典序、类按
-// 包名+类型排序（确定性构建）；同名类已存在时跳过（首个胜出）。
-void append_resource_carriers(CarrierSet* carriers,
-                              const BindingTable* bindings) {
-  if (carriers == nullptr || bindings == nullptr) return;
-  const ResourcePool* pool = bindings->resource_pool();
-  if (pool == nullptr || pool->empty()) return;
-  auto has_class = [&](const std::string& binary_name) {
-    for (const CarrierClass& c : carriers->classes)
-      if (c.binary_name == binary_name) return true;
-    return false;
-  };
-  const std::vector<AarResources>& libs = pool->libraries();
-  for (size_t li = 0; li < libs.size(); ++li) {
-    if (!libs[li].packaged) continue;
-    std::vector<FinalResource> syms = pool->LibrarySymbols(li);
-    if (syms.empty()) continue;
-    std::string pkg = libs[li].package;
-    std::replace(pkg.begin(), pkg.end(), '.', '/');
-    std::map<std::string, std::vector<const FinalResource*>> by_type;
-    for (const FinalResource& f : syms) by_type[f.type].push_back(&f);
-    if (!has_class(pkg + "/R")) {
-      CarrierClass outer;
-      outer.binary_name = pkg + "/R";
-      outer.super_name = "java/lang/Object";
-      carriers->classes.push_back(std::move(outer));
-    }
-    for (auto& kv : by_type) {
-      std::string binary = pkg + "/R$" + kv.first;
-      if (has_class(binary)) continue;
-      CarrierClass rc;
-      rc.binary_name = binary;
-      rc.super_name = "java/lang/Object";
-      std::vector<const FinalResource*>& fields = kv.second;
-      std::sort(fields.begin(), fields.end(),
-                [](const FinalResource* a, const FinalResource* b) {
-                  return a->name < b->name;
-                });
-      for (const FinalResource* f : fields) {
-        CarrierField cf;
-        cf.name = f->name;
-        cf.type = f->is_array ? "[I" : "I";
-        cf.access_flags = 0x0019;  // ACC_PUBLIC | ACC_STATIC | ACC_FINAL
-        cf.has_constant_value = true;
-        if (f->is_array)
-          cf.constant_array = f->array_values;
-        else
-          cf.constant_value = f->final_id;
-        rc.fields.push_back(std::move(cf));
-      }
-      carriers->classes.push_back(std::move(rc));
-    }
-  }
-}
-
 DexBackend::DexBackend(const IrModule& ir, const BindingTable* bindings,
                        Diagnostics& diags)
     : ir_(ir), bindings_(bindings), diags_(diags) {}
@@ -91,8 +32,12 @@ DexFile DexBackend::emit_dex() {
   CarrierSet carriers = build_carriers(
       ir_, package_.empty() ? ir_.module_name : package_, bindings_, diags_,
       static_receiver_);
-  // W8：资源 R 类（须在空检查前追加：只有资源、无载体的程序也产 DEX）。
-  append_resource_carriers(&carriers, bindings_);
+  // W8：资源 R 类已由 build_carriers 在排表前追加（D-INT-54：晚追
+  // 加会改表排序、使已回填的引用索引失效；此处不再重复追加——
+  // append_resource_carriers 遇已存在类名即跳过，重复调也是空操作，
+  // 但排表后的追加正是 D-INT-54 的根因，故只留 build_carriers 内
+  // 的一次调用）。只有资源、无载体的程序仍产 DEX：build_carriers
+  // 的 want_activity 判定已含已打包库，空检查仍能看到 R 类。
   carriers_ = carriers;
   if (diags_.has_errors()) return DexFile{};
   if (carriers.classes.empty()) return DexFile{};  // 无载体类 → 无 DEX
@@ -112,8 +57,8 @@ std::vector<DexFile> DexBackend::emit_dexes() {
   CarrierSet carriers = build_carriers(
       ir_, package_.empty() ? ir_.module_name : package_, bindings_, diags_,
       static_receiver_);
-  // W8：资源 R 类（须在空检查前追加：只有资源、无载体的程序也产 DEX）。
-  append_resource_carriers(&carriers, bindings_);
+  // W8：资源 R 类已由 build_carriers 在排表前追加（D-INT-54，见
+  // emit_dex 注释；此处不再重复追加）。
   carriers_ = carriers;
   if (diags_.has_errors()) return {};
   if (carriers.classes.empty()) return {};  // 无载体类 → 无 DEX

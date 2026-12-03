@@ -130,6 +130,18 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
 CarrierSet build_carriers(const IrModule& ir, const ManifestDecl& decl,
                           const BindingTable* bindings, Diagnostics& diags);
 
+// W8 资源 R 类追加（定义见 carrier_templates.cpp，与 build_carriers
+// 同文件——只链 carrier_templates 的二进制也须找得到它，见 D-INT-54）：
+// 为每个已打包库生成 R 类（R$<类型> 内部类形态 + 外层 R 空类）。
+// D-INT-54：必须在 build_ref_tables / patch_carrier_refs 之前调——载
+// 体集须在排表前最终确定。R 类晚追加会改字段/字符串/类型表的排序，
+// 已回填的引用索引随之失效：webview-demo 的 $code$0 曾把 #网页（活动
+// 字段，WebView）读成 R$attr.title（int），另两处 const-string 也错
+// 位（"bridge"→"VZ"、data: URL→"Z"）。build_carriers 内调用是唯一
+// 正确位置（全部调用方都经此函数排表回填）。
+void append_resource_carriers(CarrierSet* carriers,
+                              const BindingTable* bindings);
+
 // JNI 导出名：Java_<包>_<类>_<方法>（第 1 阶段 §4.6：'_' 转义为 "_1"，
 // '.' 与 '/' 均转义为 '_'）。载体 native 方法名全是 ASCII，无中文转义。
 std::string jni_export_name(const std::string& package_name,

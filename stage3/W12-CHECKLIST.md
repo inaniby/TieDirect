@@ -9,17 +9,17 @@
 > 标签，`文本.输出` 与事件行都在此标签下）。截图用 V8、V11 两处。
 > 安装统一用 `adb install -r <apk>`（已装过则覆盖安装）。
 
-## 待验包（`stage3/`，D-INT-50 重打，D-INT-49 提交 `66bf1a8` 之后）
+## 待验包（`stage3/`，D-INT-54 重打，D-INT-53 提交 `e93c7a4` 之后）
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 90,785 | `e89db5fec4b7cd22…` | `com.example.webviewdemo` |
-| `tts-demo.apk` | 86,770 | `2f2d46482c55fb89…` | `com.example.ttsdemo` |
-| `overlay-demo.apk` | 84,498 | `650b8b63681c6f13…` | `com.example.overlaydemo` |
+| `webview-demo.apk` | 90,777 | `e32087c212baaddde…` | `com.example.webviewdemo` |
+| `tts-demo.apk` | 86,770 | `98798ecf588a7a28…` | `com.example.ttsdemo` |
+| `overlay-demo.apk` | 84,498 | `95c1d91fef3dad1e…` | `com.example.overlaydemo` |
 | `permission-demo.apk` | 83,946 | `6b971e4297287604…` | `com.example.permissiondemo` |
-| `code-a-demo.apk` | 84,905 | `fba12e02f7b474a2…` | `com.example.codeademo` |
-| `res-e2e.apk` | 82,268 | `4430ae38fd01a8a6…` | `com.example.resapp` |
-| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,785 | `f078c49f3eace9cf…` | `com.example.webviewdemo` |
+| `code-a-demo.apk` | 84,905 | `92b029800b717726…` | `com.example.codeademo` |
+| `res-e2e.apk` | 82,260 | `1a7512165495cd6c…` | `com.example.resapp` |
+| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,777 | `137ec1813d94ff22…` | `com.example.webviewdemo` |
 
 说明：
 
@@ -32,6 +32,9 @@
 - D-INT-48 重打：只有 `webview-demo.apk`（DEX map 的 annotation_set 类型码 0x2007→0x1003）与由它派生的 `tampered-v2.apk` 变了；其余 5 个包 SHA 与 W11 完全一致（它们的 DEX 里没有 annotation_set，错常量从未被触发）。W11 的 `4db6d129…` / `a7374560…` 作废。
 - D-INT-49 重打：`webview-demo`、`tts-demo`、`overlay-demo`、`code-a-demo` 四个包变了——$code 调用序列加了 NULL 探查保护（`emit_jni_call`），且只含 $code/Alloc/NewArray 调用的函数现在建帧（`is_call_op` 补全）；`permission-demo` 无 $code 调用、SHA 与 W11/D-INT-48 完全一致（`6b971e42…` 未变）。D-INT-48 的 `40671945…` / `d43691ec…` 作废。
 - D-INT-50 重打：只有 `webview-demo.apk` 与 `res-e2e.apk` 变了——两包的 DEX 里 R$styleable 静态初值数组标签 0x1c→0x0f（webview-demo 的 DEX 除该字节与随之重算的 checksum/signature 外其余字节全同）；其余 4 个包 SHA 与 D-INT-49 完全一致（它们的 DEX 里没有 static_values 段，错标签从未被触发）。D-INT-49 的 `5d19f09f…` / `03a05223…` / `3a0c6294…` 作废。`res-e2e.apk` 体积仍为 82,268，SHA 变还有一部分原因是重建脚手架生成了新调试密钥（与 W11/D-INT-49 同款说明）。
+- D-INT-51 与 D-INT-52 无单独重打：两修复提交后，APK 重打与 D-INT-53 合并进行（见 D-INT-53 节末重打记录）。D-INT-51 改 `$code` invoke 实参物化（影响 tts/overlay 的 DEX），D-INT-52 改 R 类静态初值写法（影响 webview/res-e2e 的 DEX）；D-INT-50 的 `e89db5fe…`（webview）、`2f2d4648…`（tts）、`650b8b63…`（overlay）、`fba12e02…`（code-a）、`4430ae38…`（res-e2e）均由合并重打作废；`permission-demo`（`6b971e42…`）未变。
+- D-INT-53 重打：六包 + 篡改包全部重打（try_item 布局修正影响 code-a-demo 的 DEX，其余包因 D-INT-51/52 的字节变化一并重打）：webview `025bccb1…`、tts `98798ecf…`、overlay `95c1d91f…`、permission `6b971e42…` 未变、code-a `92b02980…`、res-e2e `7087155e…`、tampered `e4df7777…`。D-INT-52 的 SHA 作废。
+- D-INT-54 重打：只有 `webview-demo.apk` 变了——R 类追加移进排表之前，`$code$0` 的字段引用（`#网页`）与两处 const-string 回到正确条目（DEX 5,048 字节，SHA `3abc958116848154…`）；其余 5 个包的 classes.dex 与 D-INT-53 版逐字节一致（tts/overlay/permission/code-a 无 R 类，res-e2e 无移位引用——res-e2e 的 APK SHA 变只因重建脚手架生成了新调试密钥，DEX 内容未变）。D-INT-53 的 `025bccb1…` / `7087155e…` / `e4df7777…` 作废；tts/overlay/permission/code-a 的 SHA 与 D-INT-53 完全一致。另：`$code` 重扫六包 0 errors（webview 从 5 ERROR 清零），见 D-INT-54 节；`$code` 字段所属 Tiecode 活动类在 DEX 里仍无 class_def（D-INT-49 开放问题未动），V8 真机为准。
 - `res-e2e.apk` 体积与 W10 相同（82,268），SHA 变了——重建时脚手架生成了新的调试密钥（签名不同），内容一致；W10 的 `17d81b92…`、D-INT-48 的 `82180eed…` 作废。
 - 全部 6 个正常包三重验证已过（`tiecc verify-apk` PASS、
   `apksigner verify` 通过、`aapt2 dump xmltree` 正常；apksigner

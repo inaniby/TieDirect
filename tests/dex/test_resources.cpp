@@ -17,6 +17,8 @@
 #include "binding/binding_table.h"
 #include "binding/r_table.h"
 #include "binding/resource_pool.h"
+#include "common/source_table.h"
+#include "dex_test_reader.h"
 #include "ir/ir.h"
 
 using namespace tiedirect;
@@ -43,6 +45,9 @@ static int g_failures = 0;
   } while (0)
 
 // --- 迷你 DEX 读取器：类描述符 + 静态字段初值 -------------------------
+static uint16_t rd16(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
+}
 static uint32_t rd32(const std::vector<uint8_t>& b, size_t off) {
   return static_cast<uint32_t>(b[off]) |
          (static_cast<uint32_t>(b[off + 1]) << 8) |
@@ -229,14 +234,187 @@ static std::shared_ptr<ResourcePool> make_pool(bool packaged = true) {
   return pool;
 }
 
-static DexFile emit_with_pool(const std::shared_ptr<ResourcePool>& pool,
-                              Diagnostics& diags) {
+static DexFile emit_ir_with_pool(IrModule ir,
+                                 const std::shared_ptr<ResourcePool>& pool,
+                                 Diagnostics& diags) {
   BindingTable bindings;
   if (pool) bindings.set_resource_pool(pool);
-  IrModule ir;
-  ir.module_name = "com.example.demo";
   DexBackend backend(ir, &bindings, diags);
   return backend.emit_dex();
+}
+
+static DexFile emit_with_pool(const std::shared_ptr<ResourcePool>& pool,
+                              Diagnostics& diags) {
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  return emit_ir_with_pool(ir, pool, diags);
+}
+
+// --- D-INT-54 回归夹具：手写 IR（与 test_ir_to_dalvik 同款辅助） ------
+static IrType r54_void_type() { return IrType{}; }
+static IrType r54_class_type(const std::string& name) {
+  IrType t;
+  t.kind = IrTypeKind::Class;
+  t.qualified_name = name;
+  return t;
+}
+static IrType r54_text_type() {
+  IrType t;
+  t.kind = IrTypeKind::Text;
+  return t;
+}
+static IrValue r54_temp_val(uint32_t id, const IrType& t) {
+  IrValue v;
+  v.kind = IrValue::Kind::Temp;
+  v.id = id;
+  v.type = t;
+  return v;
+}
+static IrValue r54_param_val(uint32_t id, const IrType& t) {
+  IrValue v;
+  v.kind = IrValue::Kind::Param;
+  v.id = id;
+  v.type = t;
+  return v;
+}
+
+// --- D-INT-54：R 类追加须在排表/回填之前 -------------------------------
+// 读回 DEX 的字符串表与字段表（迷你读取器，与生产代码无关；字段布局
+// 按规范 <HHI>：class_idx u16、type_idx u16、name_idx u32）。
+struct DexRefs {
+  std::vector<std::string> strings;
+  struct Field {
+    std::string cls, name, type;
+  };
+  std::vector<Field> fields;
+  bool ok = false;
+};
+
+static DexRefs read_dex_refs(const std::vector<uint8_t>& b) {
+  DexRefs out;
+  if (b.size() < 112) return out;
+  uint32_t string_ids_size = rd32(b, 56);
+  uint32_t string_ids_off = rd32(b, 60);
+  uint32_t type_ids_off = rd32(b, 68);
+  uint32_t field_ids_size = rd32(b, 80);
+  uint32_t field_ids_off = rd32(b, 84);
+  auto str = [&](uint32_t idx) {
+    uint32_t sdo = rd32(b, string_ids_off + idx * 4);
+    size_t pos = sdo;
+    uint64_t n = 0;
+    read_uleb(b, pos, n);
+    std::string s;
+    while (pos < b.size() && b[pos] != 0)
+      s.push_back(static_cast<char>(b[pos++]));
+    return s;
+  };
+  auto type_desc = [&](uint32_t idx) {
+    return str(rd32(b, type_ids_off + idx * 4));
+  };
+  for (uint32_t i = 0; i < string_ids_size; ++i)
+    out.strings.push_back(str(i));
+  for (uint32_t i = 0; i < field_ids_size; ++i) {
+    size_t base = field_ids_off + i * 8;
+    DexRefs::Field f;
+    f.cls = type_desc(rd16(b, base));
+    f.type = type_desc(rd16(b, base + 2));
+    f.name = str(rd32(b, base + 4));
+    out.fields.push_back(f);
+  }
+  out.ok = true;
+  return out;
+}
+
+// D-INT-54：$code 方法的字段与字符串引用在 R 类追加后不得错位。
+// 复现 webview-demo 的形态：$code$0 读活动字段 #网页（WebView）并取
+// 字符串常量 "bridge"；活动类类型（L示例/主窗口;）与字符串都排在
+// R 类条目之后，R 追加会使它们的索引移位。修前 build_carriers 在 R
+// 追加前排表回填，$code$0 的 iget-object 读到 R$attr.title、
+// const-string 读到错串，主机全绿、真机报 VerifyError。修后 R 类在
+// 排表前追加，引用须解析到正确条目；且新校验项 138 会让旧形态在构
+// 建期即报 TD-D-115（不再静默产出坏 DEX）。
+static void test_code_refs_survive_r_classes() {
+  IrModule ir;
+  ir.module_name = "com.example.zdemo";
+  ir.files = {"主.t"};
+  ir.string_table = {"bridge"};
+  IrCodeHolder holder;
+  holder.qualified_name = "示例.主窗口$Code";
+  IrFunction code;
+  code.qualified_name = "示例.主窗口$Code.$code$0";
+  code.class_name = "示例.主窗口$Code";
+  code.signature.return_type = r54_void_type();
+  code.signature.is_static = true;
+  code.signature.name = "$code$0";
+  code.signature.qualified_name = code.qualified_name;
+  code.signature.params = {r54_class_type("示例.主窗口")};
+  code.params = {IrParam{"本对象", r54_class_type("示例.主窗口"), 0}};
+  code.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction ld;
+  ld.op = IrOp::LoadField;
+  ld.result = r54_temp_val(1, r54_class_type("android.webkit.WebView"));
+  ld.operands = {r54_param_val(0, r54_class_type("示例.主窗口"))};
+  ld.field_name = "网页";
+  ld.class_name = "示例.主窗口";
+  ld.range = make_range(0, 10, 1);
+  bb.instructions.push_back(ld);
+  IrInstruction cs;
+  cs.op = IrOp::ConstString;
+  cs.result = r54_temp_val(0, r54_text_type());
+  cs.range = make_range(0, 10, 1);
+  bb.instructions.push_back(cs);
+  IrInstruction ret;
+  ret.op = IrOp::Return;
+  ret.range = make_range(0, 10, 1);
+  bb.instructions.push_back(ret);
+  code.blocks.push_back(bb);
+  holder.methods.push_back(code);
+  ir.code_holders.push_back(holder);
+
+  Diagnostics diags;
+  DexFile dex = emit_ir_with_pool(ir, make_pool(), diags);
+  CHECK_MSG(!diags.has_errors(), "r54: emit reports no errors");
+  CHECK_MSG(!dex.bytes.empty(), "r54: dex emitted");
+  if (dex.bytes.empty()) return;
+  DexRefs refs = read_dex_refs(dex.bytes);
+  CHECK_MSG(refs.ok, "r54: refs decode cleanly");
+  if (!refs.ok) return;
+  std::vector<dextest::TestMethod> methods =
+      dextest::parse_methods(dex.bytes);
+  const dextest::TestMethod* code0 = nullptr;
+  for (const auto& m : methods)
+    if (m.class_desc == "L示例/主窗口$Code;" && m.name == "$code$0")
+      code0 = &m;
+  CHECK_MSG(code0 != nullptr, "r54: $code$0 found");
+  if (code0 == nullptr) return;
+  int iget_count = 0, const_count = 0;
+  for (size_t i = 0; i + 1 < code0->code.size(); ++i) {
+    uint8_t op = static_cast<uint8_t>(code0->code[i] & 0xFF);
+    if (op == 0x54) {  // iget-object
+      ++iget_count;
+      uint16_t ref = code0->code[i + 1];
+      CHECK_MSG(ref < refs.fields.size(), "r54: field ref in range");
+      if (ref < refs.fields.size()) {
+        CHECK_MSG(refs.fields[ref].cls == "L示例/主窗口;",
+                  "r54: field class is activity");
+        CHECK_MSG(refs.fields[ref].name == "网页",
+                  "r54: field name is 网页 (not R$attr.title)");
+        CHECK_MSG(refs.fields[ref].type == "Landroid/webkit/WebView;",
+                  "r54: field type is WebView");
+      }
+    } else if (op == 0x1a) {  // const-string
+      ++const_count;
+      uint16_t ref = code0->code[i + 1];
+      CHECK_MSG(ref < refs.strings.size(), "r54: string ref in range");
+      if (ref < refs.strings.size())
+        CHECK_MSG(refs.strings[ref] == "bridge",
+                  "r54: const-string is bridge");
+    }
+  }
+  CHECK_MSG(iget_count == 1, "r54: exactly one iget-object");
+  CHECK_MSG(const_count == 1, "r54: exactly one const-string");
 }
 
 int main() {
@@ -331,6 +509,8 @@ int main() {
     CHECK_MSG(!diags.has_errors(), "no-pool: emit reports no errors");
     CHECK_MSG(dex.bytes.empty(), "no-pool: no carriers, no dex");
   }
+  // 7. D-INT-54：$code 引用在 R 类追加后不得错位。
+  test_code_refs_survive_r_classes();
 
   std::printf("resources-dex: %d/%d passed\n", g_checks - g_failures,
               g_checks);

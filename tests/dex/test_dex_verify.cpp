@@ -1258,6 +1258,86 @@ static void test_synth_iput_assertions() {
   }
 }
 
+// ---- D-INT-54：校验项 137/138 —— 字段访问 opcode 须与字段类型一致 ----
+// good_synth_dex() 的 $1.<init> 码：invoke-direct（码元 0–2）、iput
+// （码元 3–4，int 字段 __cap_n）、iput-object（码元 5–6，text 字段
+// __capref_0）、return-void（码元 7）。互换两处字段引用即造出类型
+// 错配；旧校验器只查引用越界，对此全绿——webview $code$0 的 #网页
+// （WebView）读成 R$attr.title（int）即此形态，真机报 VerifyError。
+static void test_field_opcode_type_assertions() {
+  std::vector<uint8_t> bytes = good_synth_dex();
+  CHECK(!bytes.empty());
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  const dextest::TestMethod* init = nullptr;
+  for (const auto& m : methods)
+    if (m.class_desc == "L示例/主窗口$1;" && m.name == "<init>") init = &m;
+  CHECK(init != nullptr);
+  if (init == nullptr) return;
+  CHECK(init->code.size() == 8);
+  size_t iput_op = init->code_off + 16 + 3 * 2;       // opcode 0x59
+  size_t iput_ref = init->code_off + 16 + 4 * 2;      // int 字段
+  size_t iput_obj_op = init->code_off + 16 + 5 * 2;   // opcode 0x5b
+  size_t iput_obj_ref = init->code_off + 16 + 6 * 2;  // text 字段
+  CHECK(bytes[iput_op] == 0x59);
+  CHECK(bytes[iput_obj_op] == 0x5b);
+  {
+    // 138: iput-object 的引用改指 int 字段。
+    std::vector<uint8_t> bad = bytes;
+    bad[iput_obj_ref] = bytes[iput_ref];
+    bad[iput_obj_ref + 1] = bytes[iput_ref + 1];
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 138),
+              "iput-object on int field -> 138");
+  }
+  {
+    // 138: iput 的引用改指 text 字段。
+    std::vector<uint8_t> bad = bytes;
+    bad[iput_ref] = bytes[iput_obj_ref];
+    bad[iput_ref + 1] = bytes[iput_obj_ref + 1];
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 138), "iput on ref field -> 138");
+  }
+  {
+    // 138: iget-object（0x5b 改 0x54）读 int 字段。
+    std::vector<uint8_t> bad = bytes;
+    bad[iput_obj_op] = 0x54;
+    bad[iput_obj_ref] = bytes[iput_ref];
+    bad[iput_obj_ref + 1] = bytes[iput_ref + 1];
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 138),
+              "iget-object on int field -> 138");
+  }
+  {
+    // 137: sget-object（0x5b 改 0x62）引用越界（0xFFFF）。
+    std::vector<uint8_t> bad = bytes;
+    bad[iput_obj_op] = 0x62;
+    bad[iput_obj_ref] = 0xFF;
+    bad[iput_obj_ref + 1] = 0xFF;
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 137),
+              "sget-object bad field ref -> 137");
+  }
+  {
+    // 正向对照：iput 改 iget（0x59 改 0x52），仍指 int 字段——须通过。
+    std::vector<uint8_t> good = bytes;
+    good[iput_op] = 0x52;
+    refix(good);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(good, diags),
+              "iget on int field must pass");
+  }
+  {
+    // 正向对照：iput-object 改 sget-object（0x5b 改 0x62），仍指
+    // text 字段——须通过。
+    std::vector<uint8_t> good = bytes;
+    good[iput_obj_op] = 0x62;
+    refix(good);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(good, diags),
+              "sget-object on ref field must pass");
+  }
+}
+
 // ---- 第 3 段 W5：校验项 132–135 否定测试 ----
 
 // 含 JavascriptInterface 注解的 DEX（JS 类一个方法），供 132 用。
@@ -1713,6 +1793,7 @@ int main() {
   test_try_assertions();
   test_synth_dex_passes();
   test_synth_iput_assertions();
+  test_field_opcode_type_assertions();  // D-INT-54：校验项 137/138。
   // 第 3 段 W5：校验项 132–135。
   test_annotation_item_assertions();
   test_synthetic_naming_assertions();

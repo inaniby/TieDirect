@@ -988,13 +988,44 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           // （第 3 段 W4 放宽，同 35c 的 item 67）。
         }
       }
-      if (op == 0x53) {  // iget-wide
+      if (op >= 0x52 && op <= 0x6d) {  // iget/iput/sget/sput 全家
+        // D-INT-54：字段访问的 opcode 家族须与字段类型一致（ART
+        // 语义：iget/iput/sget/sput 限 I/F，*-wide 限 J/D，*-object
+        // 限引用，*-boolean/byte/char/short 各限 Z/B/C/S）。修前排
+        // 表移位使 iget-object 读到 int 字段（webview $code$0 的
+        // #网页 变 R$attr.title），自验与独立校验只查引用越界、不查
+        // 类型，故主机全绿、真机报 VerifyError；此处补独立断言。
+        // 越界码沿用既有约定（iget-wide 68、iput 全家 131），其余
+        // 家族用 137；类型不符用 138。
         uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
-        if (ref >= field_ids_size) return fail(68, "iget 字段引用越界");
-      }
-      if (op >= 0x59 && op <= 0x5f) {  // iput*（第 3 段 W3）
-        uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
-        if (ref >= field_ids_size) return fail(131, "iput 字段引用越界");
+        if (ref >= field_ids_size) {
+          if (op == 0x53) return fail(68, "iget 字段引用越界");
+          if (op >= 0x59 && op <= 0x5f)
+            return fail(131, "iput 字段引用越界");
+          return fail(137, "字段访问引用越界 (D-INT-54)");
+        }
+        uint16_t ftype_idx = rd16(b, field_ids_off + ref * 8 + 2);
+        std::string ftype = type_desc(ftype_idx);
+        char c = ftype.empty() ? '?' : ftype[0];
+        bool ok = false;
+        switch (op) {
+          case 0x52: case 0x59: case 0x60: case 0x67:  // iget/iput/sget/sput
+            ok = (c == 'I' || c == 'F'); break;
+          case 0x53: case 0x5a: case 0x61: case 0x68:  // *-wide
+            ok = (c == 'J' || c == 'D'); break;
+          case 0x54: case 0x5b: case 0x62: case 0x69:  // *-object
+            ok = (c == 'L' || c == '['); break;
+          case 0x55: case 0x5c: case 0x63: case 0x6a:  // *-boolean
+            ok = (c == 'Z'); break;
+          case 0x56: case 0x5d: case 0x64: case 0x6b:  // *-byte
+            ok = (c == 'B'); break;
+          case 0x57: case 0x5e: case 0x65: case 0x6c:  // *-char
+            ok = (c == 'C'); break;
+          default:  // *-short (0x58/0x5f/0x66/0x6d)
+            ok = (c == 'S'); break;
+        }
+        if (!ok)
+          return fail(138, "字段访问 opcode 与字段类型不符 (D-INT-54)");
       }
       if (op == 0x1a) {  // const-string
         uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);

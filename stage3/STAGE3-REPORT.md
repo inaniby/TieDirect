@@ -3828,3 +3828,155 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
 - W12 清单 SHA 本次未刷新：D-INT-54 修完后六包将再次重打、SHA 再
   变，清单随 D-INT-54 一并刷新（见 D-INT-54 节）。
 - V14 冷启动已知风险未动；$code 的 `iget-object` 开放问题未动。
+
+## D-INT-54：R 类晚追加使已回填的引用索引错位（webview $code$0 读错字段与字符串）
+
+### 证据
+
+- D-INT-53 重打后用 `$code` 扫查器（`/tmp/dint51/verify_code.py`，后
+  因 VM 重启丢失，重写于 `~/workspace/dint54/verify_code.py`）重扫
+  六包：tts/overlay/permission/code-a/res-e2e 干净，唯 webview-demo
+  `$code$0` 有 5 个 ERROR（接收者寄存器被判为 int 而非 WebView）。
+  旧包（D-INT-50 版）对照同样 5 个 ERROR——是 D-INT-51 之前就存在
+  的独立问题，不是 D-INT-51/52/53 的回归。
+- dexdump 反汇编（新包重打前，D-INT-53 版 webview DEX）：
+  `iget-object v6, v5, Ltiedirect/res/lib0/R$attr;.title:I //
+  field@0004`，随后 `move-object v3, v6` 再分发给各 WebView 调用；
+  另两处 `const-string v0, "VZ"` 与 `const-string v1, "Z"`。而源码
+  （`examples/webview-demo/src/main.t:69-76` 的 @code）是
+  `android.webkit.WebView wv = #网页;`、
+  `wv.addJavascriptInterface(#this, "bridge");`、
+  `wv.loadUrl("data:text/html,<h1>你好TieDirect</h1>...")`。字段索
+  引与字符串取值双双错位。
+
+### 根因：排表与回填之间载体集又变了
+
+- 顺序（修前）：`DexBackend::emit_dex()` 先调 `build_carriers()`——
+  其中 `build_ref_tables(skeleton)` 建表、`patch_carrier_refs` 把
+  `$code` 方法等编译产物的引用 fixup 回填为表索引；回 `emit_dex`
+  后才调 `append_resource_carriers()` 追加 R 类；再进
+  `emit_dex_bytes()`，它对含 R 类的载体集**重建**引用表并按新表发
+  id 表。R 类的加入改了字段/字符串/类型表的排序，已回填的索引随
+  之失效——代码里的旧索引指向新表里另一条目。
+- 探针实证（临时加在 `patch_compiled_refs` 的 stderr 打印，
+  用后已删）：`#网页` 的 fixup（`L示例/网页演示/网页演示;`、`网页`、
+  `Landroid/webkit/WebView;`）在无 R 表里解得 idx=4；最终表里 4
+  号是 `R$attr.title:I`，正确字段在 12 号。字符串同理：
+  `"bridge"` 无 R 表 50 号、最终表 60 号；data: URL 无 R 表 51
+  号、最终表 61 号。方法引用不受影响（R 类无方法），类型引用在
+  本包里未移位（`Lcom/example/...`、`Landroid/...` 都排在 R 类
+  型之前）。
+- 为什么只在 webview-demo 爆：六包里只有它同时满足两条——(a) 有
+  已打包 AAR 依赖、会追加 R 类；(b) `$code` 方法读活动字段并取字
+  符串常量，且活动类类型（`L示例/...;`，非 ASCII 排在拉丁字母之
+  后）与字符串都排在 R 条目之后。tts/overlay/permission/code-a
+  无 R 类，追加是空操作，DEX 与 D-INT-53 版逐字节一致；res-e2e
+  有 R 类但无 `$code` 方法、其余引用都排在 R 条目之前，DEX 也逐
+  字节一致。
+- 为什么主机没抓住：三层缺口叠加。(a) 发射器自验与独立校验只查引
+  用越界，不查字段访问 opcode 与字段类型的匹配——`iget-object`
+  读 int 字段在主机眼里合法。(b) 字符串错位根本无法由 DEX 校验发
+  现：任意字符串都是合法的 const-string 操作数，错串只能靠定序
+  修复预防。(c) 扫查器只在 D-INT-53 重打后才第一次对六包全扫；
+  此前各包只在各自的 D-INT 里单点验证，webview 的字段错位从 W8
+  引进 R 类那天起就一直潜伏（D-INT-48/50 的两次 webview 重打都
+  只修了报错点，没扫过 `$code` 体）。
+
+### 修复（两处）
+
+1. **定序**：`append_resource_carriers` 移进 `build_carriers`、
+   `build_ref_tables` 之前（声明进 `carrier_templates.h`；
+   `dex_backend.cpp` 里 `emit_dex`/`emit_dexes` 的两次外层调用删
+   除——`has_class` 去重使重复调用本就是空操作，而排表后的追加正
+   是根因，只留一次调用）。载体集在排表前最终确定；无资源池/无已
+   打包库时调用是空操作，问候程序与无资源包行为不变。
+2. **校验器加固**（`dex_verify.cpp`，校验项 137/138，ART 语义的
+   独立拼写，不共用发射器表）：字段访问全家（iget/iput/sget/
+   sput，0x52–0x6d）的 opcode 家族须与字段类型一致——窄访问限
+   I/F、宽限 J/D、object 限引用、boolean/byte/char/short 各限
+   Z/B/C/S。越界码沿用既有约定（iget-wide 68、iput 全家 131），
+   其余家族越界用 137；类型不符用 138。修后旧形态在构建期即报
+   TD-D-115，不再静默产出坏 DEX。
+
+### 回归
+
+- 新测试：`tests/dex/test_resources.cpp` 增 D-INT-54 回归测试
+  （手造含 R 池的 IrModule：`$code$0` 读活动字段 `#网页` 并取
+  字符串 `"bridge"`，断言最终 DEX 里字段引用解得
+  `L示例/主窗口;.网页:Landroid/webkit/WebView;`、
+  const-string 解得 `"bridge"`，12 个断言）；
+  `tests/dex/test_dex_verify.cpp` 增 137/138 测试（iput-object
+  指 int 字段、iput 指 text 字段、iget-object 读 int 字段各
+  →138；sget-object 引用越界 →137；iget 指 int 字段、sget-object
+  指 text 字段两处正向对照须通过，11 个断言）。
+- 负向对照（只 stash 源码修复、留测试）：dex_verify 162/166
+  （4 处变红：3 处 138、1 处 137）、test_resources 35/39（4
+  处变红：字段类/名/类型与 const-string 取值）；对照后恢复修复，
+  dex 套件 **1725/1725**（基线 1702，+23：dex_verify 155→166、
+  test_resources 27→39；其余分项不变）。
+- 探针复核（修复后、提交前）：`#网页` fixup 解得 idx=12、
+  `"bridge"` 解得 60、data: URL 解得 61，与最终表一致；方法/
+  类型 fixup 未变。
+- 全量套件 **4465/4465**（基线 4442，+23：dex_verify +11、
+  test_resources +12；0 失败）。
+- dexdump 交叉（新包）：六包均无 `Failure`/`Bogus`/`Invalid`；
+  webview `$code$0` 现为 `iget-object v6, v5,
+  L示例/网页演示/网页演示;.网页:Landroid/webkit/WebView; //
+  field@000c`，`const-string v0, "bridge" // string@003c`，
+  `const-string v1, "data:text/html,..." // string@003d`——与源码
+  一致。
+- `$code` 重扫（重写的扫查器，`~/workspace/dint54/verify_code.py`；
+  旧脚本随 VM 重启丢失，重写版在 ERROR 检出上与原版逐项一致：
+  在 D-INT-53 版旧包上同样报 webview 5 ERROR、其余 0 ERROR；
+  SUSPECT 数略少——tts 2（原 3）、code-a 0（原 1），因接口实
+  现改走 DEX 内接口表判定，属误报减少非漏报）：六包共 6 个
+  `$code` 方法，**0 errors**——webview 从 5 ERROR 清零；剩余
+  SUSPECT 均为校验器在 DEX 内证不出的合法赋值（活动类→Context、
+  String→CharSequence 等框架超类/接口关系）。
+
+### 套件与重打
+
+- 六包 + 篡改包用含 D-INT-54 的 tiecc 重打（`stage3/` 当前文件；
+  D-INT-53 的 SHA 除 permission 外全部作废）：
+  - webview-demo 90,777 字节 SHA-256
+    `e32087c212baaddde86c78fb5279276c3c19eb37c4702f90166da6f68422ecb0`
+    （唯一 DEX 变了的包：classes.dex 5,048 字节 SHA
+    `3abc958116848154…`，旧 `fc8ef99a858c96e3…`）
+  - tts-demo 86,770 字节 SHA-256
+    `98798ecf588a7a28bea25cc303d99e5fe1a87e920628d5bd1e90582d9650ef88`
+    （与 D-INT-53 完全一致，DEX 逐字节同）
+  - overlay-demo 84,498 字节 SHA-256
+    `95c1d91fef3dad1e07eecfcaef03e7d406b076e563d5f8ab251b35be36c5db49`
+    （与 D-INT-53 完全一致，DEX 逐字节同）
+  - permission-demo 83,946 字节 SHA-256
+    `6b971e429728760426400fe0255d35678355ceb9fa069ad9d179e59255c97d2f`
+    （与 D-INT-50 起完全一致，未变）
+  - code-a-demo 84,905 字节 SHA-256
+    `92b029800b71772653c17d1fa0e36c4ae453ac3b477871015929b897e6fc6b79`
+    （与 D-INT-53 完全一致，DEX 逐字节同）
+  - res-e2e 82,260 字节 SHA-256
+    `1a7512165495cd6cd5249eed29524e492df4a9daca1f71ee436d787755e95613`
+    （APK SHA 变只因重建脚手架生成了新调试密钥；包内 classes.dex
+    1,760 字节与 D-INT-53 版逐字节同）
+  - tampered-v2 90,777 字节 SHA-256
+    `137ec1813d94ff221cc09eb4268e0488a01bf4940a62c1d6483f716658d1302d`
+    （由新 webview-demo 派生）
+- 三重验证（LC_ALL=C.UTF-8）全过：6 个正常包 `tiecc verify-apk`
+  PASS（webview/res-e2e 资源 ok，其余 skip）+ apksigner `Verifies`
+  + aapt2 包名正确（com.example.webviewdemo / ttsdemo / overlaydemo /
+  permissiondemo / codeademo / resapp，versionCode 1、versionName
+  1.0）；tampered-v2 的 `tiecc verify-apk` FAIL（预期）+
+  apksigner `DOES NOT VERIFY`（v2 RSA 签名未通过），与 V18 负向预
+  期一致。注：中途 VM 重启清掉了 /tmp（构建目录与诊断脚本全失）
+  与 apt 装的 OpenJDK 21；构建目录已重建，诊断脚本已重写进
+  `~/workspace/dint54/`（verify_code.py、tamper_v2.py、
+  rebuild_resapp.py），Java 21 已从本地 apt 缓存用 dpkg 恢复
+  （openjdk-21-jre-headless + java-common + ca-certificates-java
+  + libpcsclite1）。
+- W12 清单 SHA 已刷新为本节的新 SHA（见 W12-CHECKLIST.md）。
+- 未动项与保留缺口：V14 冷启动已知风险未动。`$code` 的
+  `iget-object` 开放问题未动——D-INT-54 只修了引用索引（现在指
+  向正确的字段）；字段所属的 Tiecode 活动类在 DEX 里仍无
+  class_def，ART 能否执行此类 iget 仍是 D-INT-49 报告里的开放问
+  题，须另立设计，主机扫查（只查寄存器类型）证明不了真机行为，
+  以 W12 V8 真机为准。
