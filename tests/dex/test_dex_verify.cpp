@@ -1503,11 +1503,13 @@ static void test_interface_assertions() {
   }
 }
 
-// D-INT-50：static_values 深层有效性（校验项 136）。手工载体类含三
-// 种静态初值：int、int[]、无常量（null）。测试内用硬编码 AOSP
-// encoded_value 表（array=0x0f、null=0x11）定位各值标签字节——不共用
-// 发射器/校验器的表；逐个把标签改回错值并重算 checksum/signature，
-// 校验器须报校验项 136。
+// D-INT-50 立项、D-INT-52 订正：static_values 深层有效性（校验项 136）。
+// 手工载体类含三种静态字段：int 常量、int[] 常量、无常量 int。按真实
+// AOSP 表与 ART 的 CheckStaticFieldTypes，好 DEX 应为：int 7、[I 字段
+// 取 null（0x1e，数组不可作静态初值）、无常量 int 取 int 0（null 不许
+// 用于 primitive 字段）。测试内用硬编码真实表（array=0x1c、null=0x1e）
+// 定位各值标签字节——不共用发射器/校验器的表；逐个把标签改成错值并重算
+// checksum/signature，校验器须报校验项 136。
 static void test_static_values_assertions() {
   CarrierSet set;
   CarrierClass cls;
@@ -1529,7 +1531,7 @@ static void test_static_values_assertions() {
   fn.name = "nocst";
   fn.type = "I";
   fn.access_flags = 0x0019;
-  // has_constant_value=false → VALUE_NULL（0x11）
+  // has_constant_value=false → 该类型零值（int 0，不是 null；D-INT-52）
   cls.fields = {fi, fa, fn};
   set.classes = {cls};
   Diagnostics diags;
@@ -1542,7 +1544,7 @@ static void test_static_values_assertions() {
     CHECK_MSG(verify_dex_bytes(bytes, vdiags), "static_values: good dex passes");
   }
   // 测试内 AOSP encoded_value 解码器（硬编码常量表，不共用生产代码）：
-  // 0x04 int、0x0f array、0x11 null；其余类型一律拒绝。
+  // 0x04 int、0x1c array、0x1e null；其余类型一律拒绝。
   struct TestStaticValue {
     size_t tag_off = 0;
     bool is_array = false;
@@ -1567,7 +1569,7 @@ static void test_static_values_assertions() {
       out->scalar = static_cast<int32_t>(v);
       return true;
     }
-    if (type == 0x0f) {  // VALUE_ARRAY
+    if (type == 0x1c) {  // VALUE_ARRAY
       uint64_t n = 0;
       if (!dextest::read_uleb(b, pos, n)) return false;
       out->is_array = true;
@@ -1579,7 +1581,7 @@ static void test_static_values_assertions() {
       }
       return true;
     }
-    if (type == 0x11) {  // VALUE_NULL
+    if (type == 0x1e) {  // VALUE_NULL
       out->is_null = true;
       return arg == 0;
     }
@@ -1593,43 +1595,69 @@ static void test_static_values_assertions() {
   uint64_t count = 0;
   CHECK(dextest::read_uleb(bytes, pos, count) && count == 3);
   if (count != 3) return;
-  bool has_int = false, has_arr = false, has_null = false;
-  size_t int_tag = 0, arr_tag = 0, null_tag = 0;
+  // 值按 field_idx 顺序（arr、nocst、plain），按内容定位，不依赖顺序。
+  size_t int7_tag = 0, int0_tag = 0, null_tag = 0;
+  bool has_int7 = false, has_int0 = false, has_null = false;
   for (uint64_t i = 0; i < count; ++i) {
     TestStaticValue v;
     CHECK(decode_value(bytes, pos, &v));
     if (v.is_array) {
-      has_arr = true;
-      arr_tag = v.tag_off;
-      CHECK(v.array.size() == 2 && v.array[0] == 0x7f030000 && v.array[1] == 0);
+      CHECK_MSG(false, "static_values: array value must not be emitted");
     } else if (v.is_null) {
       has_null = true;
       null_tag = v.tag_off;
+    } else if (v.scalar == 7) {
+      has_int7 = true;
+      int7_tag = v.tag_off;
+    } else if (v.scalar == 0) {
+      has_int0 = true;
+      int0_tag = v.tag_off;
     } else {
-      has_int = true;
-      int_tag = v.tag_off;
-      CHECK(v.scalar == 7);
+      CHECK_MSG(false, "static_values: unexpected scalar");
     }
   }
-  CHECK(has_int && has_arr && has_null);
-  if (!has_int || !has_arr || !has_null) return;
+  CHECK(has_int7 && has_int0 && has_null);
+  if (!has_int7 || !has_int0 || !has_null) return;
+  // 原始字节断言（不经解码器，D-INT-50 的教训）：数组型字段的标签字节
+  // 须是 VALUE_NULL 0x1e（不是幻影 null 0x11），无常量 int 字段的标
+  // 签字节须是 VALUE_INT 0x04。
+  CHECK_MSG(bytes[null_tag] == 0x1e,
+            "static_values: array field tag byte is 0x1e null");
+  CHECK_MSG(bytes[int0_tag] == 0x04,
+            "static_values: no-constant int tag byte is 0x04");
   {
+    // (a) 数组型字段的 null 改成合法的空数组编码（标签 0x1c + size 0，
+    // 占其后一字节）：值本身合法，但 ART 的字段类型核对须拒（数组不可
+    // 作静态初值）→ 136。
     std::vector<uint8_t> bad = bytes;
-    bad[arr_tag] = 0x1c;  // 错值：数组标签写回 const-class 操作码
+    bad[null_tag] = 0x1c;
+    bad[null_tag + 1] = 0x00;  // array size 0（原为下一值的标签字节）
     refix(bad);
-    CHECK_MSG(verify_fails_item(bad, 136), "array tag 0x1c -> 136");
+    CHECK_MSG(verify_fails_item(bad, 136), "array value for [I -> 136");
   }
   {
+    // (b) 幻影表标签 0x0f（D-INT-50 的数组码，真实表里不存在）→ 136。
     std::vector<uint8_t> bad = bytes;
-    bad[null_tag] = 0x1e;  // 错值：无初值写回不存在的 VALUE_ZERO
+    bad[null_tag] = 0x0f;
     refix(bad);
-    CHECK_MSG(verify_fails_item(bad, 136), "null tag 0x1e -> 136");
+    CHECK_MSG(verify_fails_item(bad, 136), "phantom tag 0x0f -> 136");
   }
   {
+    // (c) int 标签改成 0x11（double 码；D-INT-50 的幻影 null 码）：
+    // 跳过器读成 1 字节 double 合法，但字段类型核对须拒（double 值
+    // 用于 int 字段）→ 136。
     std::vector<uint8_t> bad = bytes;
-    bad[int_tag] = 0x1c;  // 错值：int 标签写成 0x1c
+    bad[int7_tag] = 0x11;
     refix(bad);
-    CHECK_MSG(verify_fails_item(bad, 136), "int tag 0x1c -> 136");
+    CHECK_MSG(verify_fails_item(bad, 136), "double tag for int field -> 136");
+  }
+  {
+    // (d) 无常量 int 字段的 int 0 标签改成 null 0x1e：跳过器合法，
+    // 但字段类型核对须拒（null 不许用于 primitive 字段）→ 136。
+    std::vector<uint8_t> bad = bytes;
+    bad[int0_tag] = 0x1e;
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 136), "null tag for int field -> 136");
   }
 }
 

@@ -435,7 +435,8 @@ bool DexReadEncodedValue(const std::vector<uint8_t>& b, size_t* pos,
   uint8_t byte = b[(*pos)++];
   uint8_t value_type = byte & 0x1f;
   uint8_t value_arg = (byte >> 5) & 0x7;
-  if (value_type == 0x11) {  // VALUE_NULL（无常量初值，D-INT-50）
+  if (value_type == 0x1e) {  // VALUE_NULL（真实 AOSP 表；D-INT-52
+    // 订正 D-INT-50 的 0x11——0x11 是 double）
     *int_value = 0;
     *is_array = false;
     return true;
@@ -453,7 +454,8 @@ bool DexReadEncodedValue(const std::vector<uint8_t>& b, size_t* pos,
     *is_array = false;
     return true;
   }
-  if (value_type == 0x0f) {  // VALUE_ARRAY: uleb128 size + elements
+  if (value_type == 0x1c) {  // VALUE_ARRAY: uleb128 size + elements
+    // （真实 AOSP 表；D-INT-52 订正 D-INT-50 的 0x0f——0x0f 不存在）
     if (value_arg != 0) return false;
     uint32_t count = 0;
     if (!DexReadUleb128(b, pos, &count)) return false;

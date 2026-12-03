@@ -1201,10 +1201,12 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
   }
 
   // ---- static_values（第 3 段 W8，encoded_array）：每类一项，条目
-  // 按 class_data 内 static 字段的 field_idx 顺序；无常量初值的
-  // static 字段取 VALUE_NULL（0x11，AOSP encoded_value；0x1e 不存在，
-  // D-INT-50）；无 static 字段的类无此项。
-  // 纯值字节，与 code_off 无关，不参与定点迭代。----
+  // 按 class_data 内 static 字段的 field_idx 顺序；数组型静态字段与
+  // 无常量初值的引用/数组型字段取 VALUE_NULL（0x1e，AOSP
+  // encoded_value）；无常量初值的 primitive 字段取该类型的零值
+  // （ART 不接受 null 作 primitive 字段初值，见 D-INT-52）。
+  // 无 static 字段的类无此项。纯值字节，与 code_off 无关，不参与
+  // 定点迭代。----
   std::vector<std::vector<uint8_t>> static_values_items(sorted.classes.size());
   uint32_t static_values_count = 0;
   {
@@ -1219,6 +1221,25 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
       for (int i = 0; i < n; ++i)
         out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
     };
+    // 无常量初值的 static 字段：按类型写零值（D-INT-52：D-INT-50 的
+    // 0x11 是 double，不是 null；且 ART 的 CheckStaticFieldTypes
+    // 不接受 null 作 primitive 字段初值——null 只许用于引用/数组型
+    // 字段；primitive 写零值与 JVM 默认初值等价）。
+    auto append_encoded_zero = [](std::vector<uint8_t>& out,
+                                  const std::string& type) {
+      char c = type.empty() ? '\0' : type[0];
+      switch (c) {
+        case 'Z': out.push_back(0x1f); break;  // VALUE_BOOLEAN false
+        case 'B': out.push_back(0x00); out.push_back(0x00); break;
+        case 'S': out.push_back(0x02); out.push_back(0x00); break;
+        case 'C': out.push_back(0x03); out.push_back(0x00); break;
+        case 'I': out.push_back(0x04); out.push_back(0x00); break;
+        case 'J': out.push_back(0x06); out.push_back(0x00); break;
+        case 'F': out.push_back(0x10); out.push_back(0x00); break;
+        case 'D': out.push_back(0x11); out.push_back(0x00); break;
+        default: out.push_back(0x1e); break;  // VALUE_NULL（L… / […）
+      }
+    };
     for (size_t ci = 0; ci < sorted.classes.size(); ++ci) {
       const SortedClassBody& sb = sorted_bodies[ci];
       size_t static_count = 0;
@@ -1230,21 +1251,19 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
       for (const CarrierField* f : sb.fields) {
         if ((f->access_flags & 0x0008) == 0) continue;
         if (!f->has_constant_value) {
-          sv.push_back(0x11);  // VALUE_NULL（无常量初值；AOSP
-          // encoded_value，0x1e 不存在，D-INT-50）
+          append_encoded_zero(sv, f->type);
           continue;
         }
-        if (f->type == "[I") {
-          sv.push_back(0x0f);  // VALUE_ARRAY（AOSP encoded_value；
-          // 0x1c 是 const-class 指令操作码 21c，不是 encoded_value
-          // 类型，D-INT-50）
-          append_uleb128(
-              sv, static_cast<uint32_t>(f->constant_array.size()));
-          for (uint32_t v : f->constant_array)
-            append_encoded_int(sv, static_cast<int32_t>(v));
-        } else {
-          append_encoded_int(sv, static_cast<int32_t>(f->constant_value));
+        if (!f->type.empty() && f->type[0] == '[') {
+          // 数组型静态字段：ART 的 CheckStaticFieldTypes 没有 kArray
+          // 分支，静态初值取数组一律拒载（d8 对 [I 字段写 null，数组
+          // 在 <clinit> 里构造）。故写 VALUE_NULL 0x1e（AOSP），不写
+          // 数组字面量（D-INT-52：D-INT-50 的 0x0f 仍是幻影表之值；
+          // 0x1c 虽是合法的数组类型码，但 ART 不接受它作静态初值）。
+          sv.push_back(0x1e);  // VALUE_NULL
+          continue;
         }
+        append_encoded_int(sv, static_cast<int32_t>(f->constant_value));
       }
       static_values_items[ci] = std::move(sv);
       ++static_values_count;

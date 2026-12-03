@@ -1245,15 +1245,19 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       }
     }
   }
-  // encoded_value 跳过器（AOSP libdexfile 编码值，D-INT-50 订正；
-  // 校验项 132（注解）与 136（static_values）共用）：
-  // 定长型 value_arg+1 为字节数且不得超该型宽度；uleb 型须
-  // value_arg == 0；array/annotation 递归；boolean/null 无负载。
-  // 旧表把引用型全体 +0x0d 错位（array 写 0x1c、null 写 0x1e），
-  // 定长组缺 long 0x05、double 0x07，错把 0x10/0x11 当定长型——
-  // 与发射器 0x1c 数组标签同源，ART 拒载 webview-demo 的 0x1c
-  // 时校验器照样放过。本文件独立拼写，不共用发射器的编码表
-  // （D-INT-30）；表值以 AOSP 为准，见 D-INT-50 报告）。
+  // encoded_value 跳过器（AOSP dex-format，D-INT-52 订正 D-INT-50
+  // 的幻影表；校验项 132（注解）与 136（static_values）共用）：
+  // 真实表：byte 0x00、short 0x02、char 0x03、int 0x04、long 0x06、
+  // float 0x10、double 0x11、method_type 0x15、method_handle 0x16、
+  // string 0x17、type 0x18、field 0x19、method 0x1a、enum 0x1b、
+  // array 0x1c、annotation 0x1d、null 0x1e、boolean 0x1f。
+  // value_arg = 后续 value 的字节数 - 1（array/annotation/null 除外：
+  // array/annotation 的 arg 须为 0、其内容用 uleb128；null 无负载、
+  // arg 须为 0；boolean 的值在 arg 里）。索引型（0x15–0x1b）的索引
+  // 是 (arg+1) 字节小端整数，**不是** uleb128——实测 d8 DEX：
+  // 字符串索引 34440 写成 `88 86` 两字节小端（head 0x37），uleb128
+  // 会读成 `88 86 37` 三字节错值；D-INT-50 的跳过器正是把索引读成
+  // uleb128。本文件独立拼写，不共用发射器的编码表（D-INT-30）。
   std::function<bool(size_t&)> skip_encoded_value =
       [&](size_t& pos) -> bool {
     if (pos >= b.size()) return false;
@@ -1261,41 +1265,49 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     uint8_t type = head & 0x1F;
     uint8_t arg = (head >> 5) & 0x07;
     switch (type) {
-      case 0x00: case 0x02: case 0x03: case 0x04: case 0x05:
-      case 0x06: case 0x07: {  // byte/short/char/int/long/float/double
-        uint8_t max_bytes = 1;
-        if (type == 0x02 || type == 0x03) max_bytes = 2;
-        if (type == 0x04 || type == 0x06) max_bytes = 4;
-        if (type == 0x05 || type == 0x07) max_bytes = 8;
-        if (arg + 1 > max_bytes) return false;
+      case 0x00: {  // byte：1 字节，arg 须为 0
+        if (arg != 0) return false;
+        if (pos + 1 > b.size()) return false;
+        pos += 1;
+        return true;
+      }
+      case 0x02: case 0x03: {  // short/char：1–2 字节
+        if (arg > 1) return false;
         if (pos + arg + 1 > b.size()) return false;
         pos += arg + 1;
         return true;
       }
-      case 0x08: case 0x0a: case 0x0b: case 0x0c: case 0x0d: {
-        // method_type / string / type / field / method：1 个 uleb 索引
-        if (arg != 0) return false;
-        uint64_t idx = 0;
-        if (!read_uleb(b, pos, idx)) return false;
-        if (type == 0x08 && idx >= proto_ids_size) return false;
-        if (type == 0x0a && idx >= string_ids_size) return false;
-        if (type == 0x0b && idx >= type_ids_size) return false;
-        if (type == 0x0c && idx >= field_ids_size) return false;
-        if (type == 0x0d && idx >= method_ids_size) return false;
+      case 0x04: case 0x10: {  // int/float：1–4 字节
+        if (arg > 3) return false;
+        if (pos + arg + 1 > b.size()) return false;
+        pos += arg + 1;
         return true;
       }
-      case 0x09: {  // method_handle：2 个 uleb
-        if (arg != 0) return false;
-        uint64_t a = 0, c = 0;
-        return read_uleb(b, pos, a) && read_uleb(b, pos, c);
+      case 0x06: case 0x11: {  // long/double：1–8 字节
+        if (arg > 7) return false;
+        if (pos + arg + 1 > b.size()) return false;
+        pos += arg + 1;
+        return true;
       }
-      case 0x0e: {  // enum：type_idx + name_idx
-        if (arg != 0) return false;
-        uint64_t t = 0, n = 0;
-        if (!read_uleb(b, pos, t) || !read_uleb(b, pos, n)) return false;
-        return t < type_ids_size && n < string_ids_size;
+      case 0x15: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1a:
+      case 0x1b: {  // 索引型：(arg+1) 字节小端整数（不是 uleb128）
+        if (arg > 3) return false;
+        if (pos + arg + 1 > b.size()) return false;
+        uint32_t idx = 0;
+        for (uint8_t i = 0; i <= arg; ++i)
+          idx |= static_cast<uint32_t>(b[pos + i]) << (8 * i);
+        pos += arg + 1;
+        // method_handle（0x16）的 method_handles 表无头计数，
+        // 不在此核对索引范围（其余五种各核对所属表）。
+        if (type == 0x15 && idx >= proto_ids_size) return false;
+        if (type == 0x17 && idx >= string_ids_size) return false;
+        if (type == 0x18 && idx >= type_ids_size) return false;
+        if (type == 0x19 && idx >= field_ids_size) return false;
+        if (type == 0x1a && idx >= method_ids_size) return false;
+        if (type == 0x1b && idx >= field_ids_size) return false;
+        return true;
       }
-      case 0x0f: {  // array：size + 元素
+      case 0x1c: {  // array：uleb size + 元素
         if (arg != 0) return false;
         uint64_t n = 0;
         if (!read_uleb(b, pos, n)) return false;
@@ -1303,7 +1315,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           if (!skip_encoded_value(pos)) return false;
         return true;
       }
-      case 0x10: {  // annotation：type_idx + size + 元素
+      case 0x1d: {  // annotation：type_idx + size + 元素（uleb）
         if (arg != 0) return false;
         uint64_t t = 0, n = 0;
         if (!read_uleb(b, pos, t) || !read_uleb(b, pos, n)) return false;
@@ -1316,9 +1328,9 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         }
         return true;
       }
-      case 0x11:  // null：无负载，arg 须为 0
+      case 0x1e:  // null：无负载，arg 须为 0
         return arg == 0;
-      case 0x12:  // boolean：无负载，值在 arg
+      case 0x1f:  // boolean：无负载，值在 arg
         return arg <= 1;
       default:
         return false;
@@ -1641,12 +1653,18 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       }
     }
   }
-  // -- D-INT-50，校验项 136：static_values 深层有效性。此前没有任何
-  // 校验项读 static_values_off，发射器把数组标签写成 0x1c（AOSP 里不
-  // 存在，应为 0x0f）时主机全绿、ART 拒载整个 dex。逐 class_def：
-  // static_values_off（+28）非 0 时须为 encoded_array，元素数须等于
-  // 该类 class_data 里的静态字段数，每个 encoded_value 须用上面与
-  // 132 共用的 skipper（AOSP 表）完整跳过、其中引用的索引须在表内。
+  // -- D-INT-50 立项、D-INT-52 订正，校验项 136：static_values 深层
+  // 有效性。D-INT-50 的诊断（数组标签 0x1c 非法）是错的：0x1c 是合法
+  // 的数组类型码，ART 拒的是静态初值取数组本身（CheckStaticFieldTypes
+  // 无 kArray 分支）。逐 class_def：static_values_off（+28）非 0 时
+  // 须为 encoded_array，元素数须等于该类 class_data 里的静态字段数，
+  // 每个 encoded_value 须用上面与 132 共用的 skipper（真实 AOSP 表）
+  // 完整跳过、其中引用的索引须在表内；另按 ART 的 CheckStaticFieldTypes
+  // 逐字段核对初值类型与字段类型（首字符）：primitive 字段须取完全匹
+  // 配的类型码（Z<-0x1f、B<-0x00、S<-0x02、C<-0x03、I<-0x04、J<-0x06、
+  // F<-0x10、D<-0x11），引用/数组型字段只许 null/string/type
+  // （0x1e/0x17/0x18），array/annotation/field/method/enum/
+  // method_type/method_handle 作静态初值一律拒。
   // off == 0 不拒（规范允许：无初值，d8 在无常量时即置 0）。
   {
     for (uint32_t i = 0; i < class_defs_size; ++i) {
@@ -1664,16 +1682,59 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           !read_uleb(b, pos, instance_fields) ||
           !read_uleb(b, pos, direct) || !read_uleb(b, pos, virt))
         return fail(136, "static_values 对应 class_data 计数截断");
+      // 静态字段的类型首字符（field_idx 差量累计 → field_ids →
+      // type_idx → 描述符），供下面的 ART 字段类型核对用。
+      std::vector<char> static_field_types;
+      {
+        uint32_t fidx = 0;
+        for (uint64_t k = 0; k < static_fields; ++k) {
+          uint64_t diff = 0, acc = 0;
+          if (!read_uleb(b, pos, diff) || !read_uleb(b, pos, acc))
+            return fail(136, "static_values 对应 class_data 字段截断");
+          fidx += static_cast<uint32_t>(diff);
+          if (fidx >= field_ids_size)
+            return fail(136, "static_values 对应字段索引越界");
+          uint16_t tidx = rd16(b, field_ids_off + fidx * 8 + 2);
+          std::string desc = type_desc(tidx);
+          static_field_types.push_back(desc.empty() ? '\0' : desc[0]);
+        }
+      }
       size_t spos = static_values_off;
       uint64_t count = 0;
       if (!read_uleb(b, spos, count))
         return fail(136, "static_values 元素数截断");
       if (count != static_fields)
         return fail(136, "static_values 元素数与静态字段数不符");
-      for (uint64_t j = 0; j < count; ++j)
+      for (uint64_t j = 0; j < count; ++j) {
+        if (spos >= b.size())
+          return fail(136, "static_values 元素截断");
+        uint8_t vtype = b[spos] & 0x1F;
         if (!skip_encoded_value(spos))
-          return fail(136, "static_values 含非法 encoded_value（D-INT-50："
-                           "数组须为 0x0f、无初值须为 0x11）");
+          return fail(136, "static_values 含非法 encoded_value（D-INT-52："
+                           "数组须为 0x1c、null 须为 0x1e）");
+        char ftype = static_field_types[static_cast<size_t>(j)];
+        bool type_ok = false;
+        switch (vtype) {
+          case 0x1f: type_ok = (ftype == 'Z'); break;
+          case 0x00: type_ok = (ftype == 'B'); break;
+          case 0x02: type_ok = (ftype == 'S'); break;
+          case 0x03: type_ok = (ftype == 'C'); break;
+          case 0x04: type_ok = (ftype == 'I'); break;
+          case 0x06: type_ok = (ftype == 'J'); break;
+          case 0x10: type_ok = (ftype == 'F'); break;
+          case 0x11: type_ok = (ftype == 'D'); break;
+          case 0x1e: case 0x17: case 0x18:
+            type_ok = (ftype == 'L' || ftype == '[');
+            break;
+          default: type_ok = false; break;  // 0x1c/0x1d/0x19/0x1a/
+                                             // 0x1b/0x15/0x16 一律拒
+        }
+        if (!type_ok)
+          return fail(136, "static_values 初值类型与字段类型不符（ART "
+                           "CheckStaticFieldTypes：数组/注解/字段/方法/"
+                           "枚举/method_type/method_handle 不可作静态初值，"
+                           "null 只许用于引用/数组型字段）");
+      }
     }
   }
   return true;

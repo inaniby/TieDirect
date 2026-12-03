@@ -3589,3 +3589,129 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
   W12 真机验证，另立设计。
 - 另：dexdump 在 code-a-demo 上另报 `Invalid try_item start_addr: 80002`
   （try/catch 表问题，W2 范畴），另立 D-INT-53，见后节，不属本节。
+
+## D-INT-52：D-INT-50 的 encoded_value 表是幻影表，须订正（数组静态初值应写 null）
+
+### 订正声明
+
+- D-INT-50（提交 `d3fb503`）的诊断与修复是**错的**：它所依据的
+  encoded_value 表（0x05 long、0x06 float、0x07 double、0x08
+  method_type、0x09 method_handle、0x0a string、0x0b type、0x0c field、
+  0x0d method、0x0e enum、0x0f array、0x10 annotation、0x11 null、
+  0x12 boolean）与 AOSP 规范、ART、d8 全不符。本节明确订正 `d3fb503`，
+  D-INT-50 一节保留原样、不静默改写。
+- D-INT-50 的补丁验证同样不可信：重打后的 D-INT-50 版包上 dexdump
+  报 `Bad encoded_array value: Bogus encoded_value value_type f`——
+  0x0f 在真实表里不存在。
+
+### 真实表（AOSP dex-format，现场取回）
+
+- byte 0x00、short 0x02、char 0x03、int 0x04、**long 0x06**、**float
+  0x10**、**double 0x11**、**method_type 0x15**、**method_handle 0x16**、
+  **string 0x17**、**type 0x18**、**field 0x19**、**method 0x1a**、
+  **enum 0x1b**、**array 0x1c**、**annotation 0x1d**、**null 0x1e**、
+  **boolean 0x1f**；value_arg = 字节数-1（规范原文 "size - 1"）。
+- D-INT-50 错的第二处：索引型（0x15–0x1b）的索引是 (arg+1) 字节
+  小端整数，**不是** uleb128；只有 array 的 size、annotation 的
+  type_idx/size/name_idx 用 uleb128。D-INT-50 的跳过器把索引读成
+  uleb128，是第二张错表。
+
+### 三重独立证据
+
+1. AOSP 规范页（source.android.com dex-format，encoded_value 表，
+   2026-12-03 10:15 现场取回）。
+2. 真实 d8 DEX 全扫（`~/workspace/apk-analysis/work/dex/classes.dex`，
+   9,223,648 字节；修正后的 walker：1,614 个带 static_values 的类、
+   37,258 个值、**0 解析失败**；类型直方图 int 32,923、null 1,295、
+   string 1,977、bool 187、long 559、float 98、double 21、char 65、
+   short 111、byte 22；**数组值 0 个**——d8 从不在 static_values 里
+   写数组）。
+3. dexdump 拒收 D-INT-50 版 webview/res-e2e（`Bogus encoded_value
+   value_type f`，0x0f 在真实表里根本不存在）。
+- 另：字段↔初值配对（26,738 个成功配对）：long 0x06、float 0x10、
+  double 0x11、string 0x17、boolean 0x1f 均由字段类型反向证实；null
+  从不与 primitive 字段配对（**0 例**），null 与数组字段配对 361 例；
+  string 值的定长小端编码由 MediaBrowserCompat 的 7 个 String 常量
+  逐字节证实（索引 34440 写成 `88 86` 两字节小端，head 0x37；
+  uleb128 会读成 `88 86 37` 三字节错值）。
+
+### 真机 0x1c 报错的真正原因
+
+- ART 源码 `DexFileVerifier::CheckStaticFieldTypes`（os.unplugged.com
+  镜像现场核对）：按字段类型逐个核对静态初值，switch 只含
+  kBoolean/kByte/kShort/kChar/kInt/kLong/kFloat/kDouble 与
+  kNull/kString/kType（须为引用型），**没有 kArray 分支**，数组值落进
+  default 报 `unexpected static field initial value type: %x`——即
+  0x1c 是合法的数组类型码，但 ART 根本不接受静态字段初值为数组
+  （d8 对 [I 字段写 null，数组在 <clinit> 里构造）。D-INT-50 把“ART
+  不接受数组初值”误诊为“0x1c 不是合法类型码”。
+- 另：null 只许用于引用/数组型字段（kNull/kString/kType 分支要求
+  field_type == kPrimNot）；null 用于 primitive 字段报 `'L' vs 'I'`——
+  D-INT-50 的无常量分支（写 0x11 当 null）即使按它的表也是错的，
+  0x11 是 double；且该分支在当时的包里无触发，是颗地雷。
+
+### D-INT-50 改错的四处（均须纠回）
+
+1. 发射器 `dex_emit.cpp`：无常量初值写 `0x11`（真实表里 0x11 是
+   double，应为 null **0x1e**——且只许用于引用/数组型字段）；
+   [I 数组写 `0x0f`（真实表里 0x0f 不存在，应为 null **0x1e**）。
+2. 校验器 `dex_verify.cpp` 的 `skip_encoded_value`：按幻影表重写
+   （类型码全错；索引读成 uleb128）。
+3. 测试解码器 `tests/dex/test_resources.cpp:read_encoded_value` 与
+   R$styleable 断言（数组标签字节 ==0x0f）。
+4. 打包验签 `src/packaging/apk_verify.cpp` 的 `DexReadEncodedValue`
+   （0x1c 当数组、0x1e 当 VALUE_ZERO）。四处共用同一张错表，是
+   D-INT-30/36/48 之后第四次“检查与发射器共用同一张错表”。
+
+### 修复
+
+- 发射器（`src/backend-dex/dex_emit.cpp`）：数组型静态字段（类型首
+  字符 `[`）写 VALUE_NULL **0x1e**，不写数组字面量；无常量初值的字
+  段按类型写零值（primitive：Z→boolean false 0x1f、B→0x00、S→0x02、
+  C→0x03、I→0x04、J→0x06、F→0x10、D→0x11，各 1 字节 0x00；
+  引用/数组型→null 0x1e；primitive 写零值与 JVM 默认初值等价）。
+  `carrier_templates.h` 的注释同步订正（旧文案称 VALUE_NULL 是 0x11、
+  0x1e 不存在，全是幻影表之言）。
+- 校验器（`src/backend-dex/dex_verify.cpp`）：`skip_encoded_value`
+  按真实 AOSP 表重写（定长组按 arg+1 字节；索引型按 (arg+1) 字节
+  小端读并核对所属表；array/annotation 用 uleb；null arg 须 0；
+  boolean arg≤1；method_handle 不核对索引范围——method_handles 表
+  无头计数）；校验项 **136** 增加 ART 字段类型核对（primitive 须
+  完全匹配类型码；null/string/type 只许用于引用/数组型字段；
+  array/annotation/field/method/enum/method_type/method_handle 作
+  静态初值一律拒）。
+- 测试（`tests/dex/test_resources.cpp`）：迷你解码器 array 0x1c、
+  null 0x1e；StaticValue 加 `is_null`；MyView 断言改为 is_null；
+  原始字节断言改为首值标签 ==0x1e。
+- 打包验签（`src/packaging/apk_verify.cpp`）：`DexReadEncodedValue`
+  的 null 0x1e、array 0x1c（int 0x04 不变；V-S9 的 styleable 分类
+  用字段类型 `[I`、不用数组值，故不受影响）。
+- 测试（`tests/dex/test_dex_verify.cpp`）：
+  `test_static_values_assertions` 按真实表重写（好 DEX：int 7、
+  [I→null、无常量 int→int 0）；四处负向对照：(a) 空数组编码
+  （0x1c+size 0）→136（字段类型规则）；(b) 幻影标签 0x0f→136；
+  (c) int 标签→0x11 double→136（字段类型规则）；(d) int 0 标签→
+  null 0x1e→136（null 不许用于 primitive）；另加两处原始字节断言
+  （null 标签 ==0x1e、int 0 标签 ==0x04）。
+- 诊断脚本 `/tmp/dint51/walk_encoded.py`：类型码按真实表改（载荷
+  规则本就是对的，保留）。
+
+### 回归
+
+- dex 套件 **1696/1696**（基线 1695；dex_verify 152→153：循环内
+  的数组内容断言与 int==7 断言随改写为按内容分支而删（-2），新增
+  一处负向对照与两处原始字节断言（+3），其余分项不变；0 失败）。
+- 真实 d8 DEX 全扫（修正后的 walker）：1,614 类、37,258 值、0 解析
+  失败（见上“三重独立证据”第 2 条）。
+- dexdump 交叉：待重打后在新包上确认（预期 webview/res-e2e 不再报
+  `Bogus encoded_value value_type f`）。
+
+### 运行时后果
+
+- R$styleable.MyView 数组值由 [0x7f030000, 0] 变为 null。六个演示
+  均不读 R$styleable.MyView 数组本身（grep 确认：只在 demo-res.aar
+  生成脚本里出现，无演示代码调 obtainStyledAttributes 传它）；此前
+  DEX 根本加载不了，null 严格优于拒载。不擅自补 <clinit> 构造数组。
+- APK 重打与 D-INT-51、D-INT-53 合并进行，新 SHA 见 D-INT-53 节末
+  的重打记录。
+- V14 冷启动已知风险未动；$code 的 `iget-object` 开放问题未动。

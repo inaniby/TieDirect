@@ -65,14 +65,15 @@ static bool read_uleb(const std::vector<uint8_t>& b, size_t& pos,
 
 struct StaticValue {
   bool is_array = false;
+  bool is_null = false;
   int32_t scalar = 0;
   std::vector<int32_t> array;
 };
 
 // 解码一个 encoded_value；返回 false 表示类型不在
 // {VALUE_INT, VALUE_ARRAY, VALUE_NULL} 内。类型码按 AOSP
-// libdexfile：array=0x0f、null=0x11；0x1c 是 const-class 指令操作码、
-// 0x1e 不存在（D-INT-50：旧码 0x1c/0x1e 与发射器共用同一张错表）。
+// dex-format 真实表：array=0x1c、null=0x1e；D-INT-50 的 0x0f/0x11
+// 是幻影表（0x0f 不存在、0x11 是 double），D-INT-52 订正。
 static bool read_encoded_value(const std::vector<uint8_t>& b, size_t& pos,
                                StaticValue* out) {
   if (pos >= b.size()) return false;
@@ -91,7 +92,7 @@ static bool read_encoded_value(const std::vector<uint8_t>& b, size_t& pos,
     out->scalar = static_cast<int32_t>(v);
     return true;
   }
-  if (type == 0x0f) {  // VALUE_ARRAY
+  if (type == 0x1c) {  // VALUE_ARRAY
     uint64_t n = 0;
     if (!read_uleb(b, pos, n)) return false;
     out->is_array = true;
@@ -102,8 +103,9 @@ static bool read_encoded_value(const std::vector<uint8_t>& b, size_t& pos,
     }
     return true;
   }
-  if (type == 0x11) {  // VALUE_NULL（无常量初值，D-INT-50）
+  if (type == 0x1e) {  // VALUE_NULL（数组型静态字段取 null，D-INT-52）
     out->is_array = false;
+    out->is_null = true;
     out->scalar = 0;
     return true;
   }
@@ -284,14 +286,16 @@ int main() {
     CHECK(get_field("Lcom/example/test/R$styleable;",
                     "MyView_android_layout_width", &v) &&
           !v.is_array && v.scalar == 1);
+    // D-INT-52：MyView 是 [I 数组型字段，ART 不接受数组作静态初值，
+    // 发射器写 VALUE_NULL（0x1e），不再写数组字面量；D-INT-50 断言的
+    // 数组 [0x7f030000, 0] 是按幻影表解析的错结论。
     CHECK(get_field("Lcom/example/test/R$styleable;", "MyView", &v) &&
-          v.is_array && v.array.size() == 2 && v.array[0] == 0x7f030000 &&
-          v.array[1] == 0);
-    // 2b. D-INT-50：数组标签字节本身须是 AOSP VALUE_ARRAY（0x0f），
-    // 不经解码器——解码器旧表曾把 0x1c 当数组，与发射器共用同一张
-    // 错表，主机全绿而 ART 拒载。R$styleable 的 static_values 首值
-    // 即 MyView 数组（字段按名排序，MyView 在首位；size=3 为 1 字
-    // 节 uleb，首值标签在其后 1 字节）。
+          !v.is_array && v.is_null);
+    // 2b. D-INT-52：数组型静态字段的首值标签字节本身须是 AOSP
+    // VALUE_NULL（0x1e），不经解码器——D-INT-50 曾断言 0x0f（幻影表的
+    // 数组码），与发射器共用同一张错表，主机全绿而 ART 拒载。
+    // R$styleable 的 static_values 首值即 MyView（字段按名排序，MyView
+    // 在首位；size=3 为 1 字节 uleb，首值标签在其后 1 字节）。
     {
       auto it = rc.static_values_off.find("Lcom/example/test/R$styleable;");
       CHECK_MSG(it != rc.static_values_off.end() && it->second != 0,
@@ -299,8 +303,8 @@ int main() {
       if (it != rc.static_values_off.end() && it->second != 0) {
         CHECK_MSG(dex.bytes[it->second] == 3,
                   "r-classes: static_values size == 3");
-        CHECK_MSG(dex.bytes[it->second + 1] == 0x0f,
-                  "r-classes: array tag byte is 0x0f (D-INT-50)");
+        CHECK_MSG(dex.bytes[it->second + 1] == 0x1e,
+                  "r-classes: array field tag byte is 0x1e null (D-INT-52)");
       }
     }
     // 3. R 类字段进 field_ids（7 个 R 字段 + 活动锚点的 mNativeHandle

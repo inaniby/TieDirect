@@ -85,9 +85,10 @@ struct CarrierField {
   std::string type;            // 描述符，如 "J"
   uint32_t access_flags = 0;   // ACC_PRIVATE 等
   // W8 资源 R 类字段常量初值：public static final int（或 int[]）。
-  // has_constant_value 时发射 static_values（encoded_value / 数组
-  // encoded_array）；无常量初值的 static 字段在 static_values 里取
-  // VALUE_NULL（0x11，AOSP encoded_value；0x1e 不存在，D-INT-50）。
+  // has_constant_value 时发射 static_values（encoded_value）；数组型
+  // 字段不写数组字面量（ART 不接受数组作静态初值，写 VALUE_NULL
+  // 0x1e）；无常量初值的 static 字段按类型写零值（primitive 写零值、
+  // 引用/数组型写 null 0x1e；D-INT-52 订正 D-INT-50 的 0x11）。
   bool has_constant_value = false;
   uint32_t constant_value = 0;              // 标量 int 初值
   std::vector<uint32_t> constant_array;     // int[] 初值（成员最终 ID）
