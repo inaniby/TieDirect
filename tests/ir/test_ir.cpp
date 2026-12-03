@@ -801,7 +801,8 @@ BindingTable make_java_bindings() {
       {meth("onClick", "(Landroid/view/View;)V", 0x0401)}, 0x0601);
   add("android/view/View", "java/lang/Object",
       {meth("setOnClickListener",
-            "(Landroid/view/View$OnClickListener;)V")});
+            "(Landroid/view/View$OnClickListener;)V"),
+       meth("getContext", "()Landroid/content/Context;")});
   add("com/example/Worker", "java/lang/Object",
       {meth("<init>", "()V"),
        meth("<init>", "(Ljava/lang/Runnable;)V"),
@@ -822,6 +823,25 @@ BindingTable make_java_bindings() {
       {meth("addJavascriptInterface",
             "(Ljava/lang/Object;Ljava/lang/String;)V"),
        meth("loadUrl", "(Ljava/lang/String;)V")});
+  // 第 3 段 W11 追加（须在表尾：binding_id 是类表序号，前插会改写
+  // 既有黄金文件的 bind<N>）。getContext 补在既有 View 条目上。
+  add("java/lang/String", "java/lang/Object");
+  add("java/lang/CharSequence", "java/lang/Object", {}, 0x0601);
+  add("java/lang/Class", "java/lang/Object");
+  add("android/content/Context", "java/lang/Object",
+      {meth("getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"),
+       meth("getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;")});
+  add("android/widget/TextView", "android/view/View",
+      {meth("<init>", "()V"),
+       meth("setText", "(Ljava/lang/CharSequence;)V"),
+       meth("setText", "(I)V"),
+       meth("append", "(Ljava/lang/CharSequence;)V")});
+  add("android/view/WindowManager", "java/lang/Object");
+  add("android/view/WindowManager$LayoutParams", "java/lang/Object",
+      {meth("<init>", "()V"), meth("<init>", "(IIIII)V")});
+  // 第二个同名内部类：点号形简单名回退遇歧义 → TD-F-301（见 sema 同款注释）。
+  add("android/view/ViewGroup$LayoutParams", "java/lang/Object",
+      {meth("<init>", "()V")});
   return t;
 }
 
@@ -889,6 +909,35 @@ JavaRefExpr* java_ref_name(Builder& b, const std::string& name) {
   e->ref.kind = CodeRefKind::Name;
   e->ref.text = name;
   return e;
+}
+
+BinaryExpr* java_binary(Builder& b, BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+  auto* e = b.mk<BinaryExpr>();
+  e->op = op;
+  e->lhs = lhs;
+  e->rhs = rhs;
+  return e;
+}
+
+JavaIfStmt* java_if(Builder& b, AstExpr* cond, BlockStmt* then_block) {
+  auto* s = b.mk<JavaIfStmt>();
+  s->cond = cond;
+  s->then_block = then_block;
+  return s;
+}
+
+// 第 3 段 W11：手写 B 形态 CodeStmt（与 hir 套件 code_stmt_chained_call
+// 同形；见该处注释）。
+CodeStmt* code_stmt_chained_call(Builder& b, const std::string& field) {
+  auto* s = b.mk<CodeStmt>();
+  s->form = CodeForm::CallExpr;
+  s->fragment.text =
+      "# " + field + " . getContext ( ) . getSystemService ( \"window\" )";
+  CodeRef ref;
+  ref.kind = CodeRefKind::Name;
+  ref.text = field;
+  s->fragment.refs = {ref};
+  return s;
 }
 
 JavaLifecycleMethod* java_lifecycle(
@@ -1682,6 +1731,460 @@ void test_js_wrap_dex_boundary() {
         "js_wrap_dex_boundary", r.detail);
 }
 
+// --- 第 3 段 W11：W10 Cast/Belongs + CheckCast、@code 限制（IR 层）--------
+// run_ir_pipeline 在校验失败时仍置 r.ok=true——TD-I-103 类用例断言
+// !r.verified 且 r.detail 含码；构建期失败（TD-I-102）断言 !r.ok。
+
+bool contains(const std::string& hay, const std::string& needle) {
+  return hay.find(needle) != std::string::npos;
+}
+
+AstCompilationUnit* ir_code_unit(Builder& b,
+                                 std::vector<AstStmt*> java_stmts) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(b.method("创建完毕", {}, nullptr,
+                                b.block(std::move(java_stmts))));
+  cu->classes.push_back(c);
+  return cu;
+}
+
+void test_java_cast_to_unnewed_binding_class_stub() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // W10 修 2：Cast/Belongs 目标进 external_classes_ stubs。
+  // WindowManager 从未 new 过，仍须进类表（is_external），否则后端
+  // DEX 校验报未知类。强转后调 getSystemService（继承法也断言在此）。
+  auto* cast = b.mk<CastExpr>();
+  cast->expr = b.ident("ctx");
+  cast->target = b.tref("Context");
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "Object", "ctx"),
+       java_var_decl(b, "Context", "c2", cast),
+       java_expr_stmt(b, b.call(b.ident("c2"), "getSystemService",
+                                {b.lit_str("window")}))});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  bool ok = r.ok && r.verified;
+  if (ok) {
+    // 目标类进类表（is_external）且未当作合成类。IrClass 的
+    // qualified_name 是点号形（android.content.Context）。
+    bool has_stub = false;
+    for (const IrClass& ic : r.module->classes)
+      if (ic.qualified_name == "android.content.Context" && ic.is_external)
+        has_stub = true;
+    // String 实参在 IR 签名里打印为 文本（Java String 映为 Tie 文本）。
+    ok = has_stub && contains(r.dump, "(this: android.content.Context, "
+                                       "android.content.Context, 文本)");
+  }
+  check(ok, "java_cast_to_unnewed_binding_class_stub", r.detail);
+}
+
+void test_java_belongs_to_unnewed_binding_class_stub() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 同上，Belongs 目标（Context）也进 stubs。
+  auto* bel = b.mk<BelongsExpr>();
+  bel->expr = b.ident("ctx");
+  bel->target = b.tref("Context");
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "Object", "ctx"),
+       java_expr_stmt(b, bel)});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  bool ok = r.ok && r.verified;
+  if (ok) {
+    bool has_stub = false;
+    for (const IrClass& ic : r.module->classes)
+      if (ic.qualified_name == "android.content.Context" && ic.is_external)
+        has_stub = true;
+    ok = has_stub;
+  }
+  check(ok, "java_belongs_to_unnewed_binding_class_stub", r.detail);
+}
+
+void test_java_check_cast_result_temp_distinct() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // W10 修 2：CheckCast 占一个结果临时变量（与操作数临时变量不同），
+  // 否则 aarch64/DEX 后端误读操作数。断言结果临时变量 ≠ 操作数。
+  auto* cast = b.mk<CastExpr>();
+  cast->expr = b.ident("ctx");
+  cast->target = b.tref("Context");
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "Object", "ctx"),
+       java_var_decl(b, "Context", "c2", cast)});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  bool ok = r.ok && r.verified;
+  if (ok) {
+    // CheckCast 指令须存在且结果临时变量 ≠ 操作数临时变量。
+    // @code 语句在 $code$ 合成方法里（module->code_holders），不在
+    // module->functions 中——两处都要扫。
+    bool found = false;
+    auto scan = [&ok, &found](const IrFunction& fn) {
+      for (const IrBasicBlock& blk : fn.blocks) {
+        for (const IrInstruction& ins : blk.instructions) {
+          if (ins.op == IrOp::CheckCast) {
+            found = true;
+            ok = ok && ins.result.kind == IrValue::Kind::Temp &&
+                 ins.operands[0].kind == IrValue::Kind::Temp &&
+                 ins.result.id != ins.operands[0].id;
+          }
+        }
+      }
+    };
+    for (const IrFunction& fn : r.module->functions) scan(fn);
+    for (const IrCodeHolder& holder : r.module->code_holders)
+      for (const IrFunction& fn : holder.methods) scan(fn);
+    ok = ok && found;
+  }
+  check(ok, "java_check_cast_result_temp_distinct", r.detail);
+}
+
+void test_java_desugar_exact_match_ir_signature() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // W10 修 1（IR 层）：String 实参必须命中 (String) 重载而非 (Class)；
+  // IR 打印带完整签名，可区分重载（HIR 层 binding_id 不能）。
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "Context", "ctx"),
+       java_expr_stmt(b, b.call(b.ident("ctx"), "getSystemService",
+                                {b.lit_str("window")}))});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  bool ok = r.ok && r.verified &&
+            contains(r.dump, "(this: android.content.Context, "
+                             "android.content.Context, 文本)") &&
+            !contains(r.dump, "java.lang.Class)");
+  check(ok, "java_desugar_exact_match_ir_signature", r.detail);
+}
+
+void test_java_static_field_td_i_102() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P1：静态字段访问不在子集内。TextToSpeech.QUEUE_FLUSH 是字段访问
+  // （对象为类名标识符），desugar 把类名当局部读 → TD-I-102“无槽位”
+  // （W10 报告误记 TD-F-301，见 W11 报告）。TextToSpeech 须在 CU 内
+  // 有同名 Tie 类（探针里是 stdlib 的 TextToSpeech.t），否则 sema 先
+  // 报 TD-F-301“未找到符号”。
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(b.klass("TextToSpeech"));
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "int", "mode",
+                             b.field(b.ident("TextToSpeech"),
+                                     "QUEUE_FLUSH"))})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && r.detail.find("无槽位") != std::string::npos,
+        "java_static_field_td_i_102", r.detail);
+}
+
+void test_java_string_plus_int_td_i_103() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P2c：String + int 不在子集内 → TD-I-103（IR 校验，实参类型不一致）。
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "String", "s",
+                     java_binary(b, BinaryOp::Add, b.lit_str("n="),
+                                 b.lit(1)))});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(!r.verified && r.detail.find("TD-I-103") != std::string::npos,
+        "java_string_plus_int_td_i_103", r.detail);
+}
+
+void test_java_string_plus_hash_ref_td_i_103() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P10b：String + #引用（文本框包装类字段）同样 TD-I-103。注意：
+  // #引用若为文本字段则串联合法（P2），须用非文本类字段才触发。
+  // 文本框类在测试 CU 内本地定义（stdlib 同名包装类的替身）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* box = b.klass("文本框");
+  cu->classes.push_back(box);
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("问候框", b.tref("文本框"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(
+          b, "String", "s",
+          java_binary(b, BinaryOp::Add, b.lit_str("a"),
+                      java_ref_name(b, "问候框")))})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(!r.verified && r.detail.find("TD-I-103") != std::string::npos,
+        "java_string_plus_hash_ref_td_i_103", r.detail);
+}
+
+void test_java_bare_field_td_i_102() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P15（W4 遗留）：方法体内裸字段名须写 本对象.字段；裸写 计数 =
+  // 计数 + 1 时右侧读不到局部 → TD-I-102“无槽位”。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("计数", b.tref("整数"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  auto* assign = b.mk<BinaryExpr>();
+  assign->op = BinaryOp::Assign;
+  assign->lhs = b.ident("计数");
+  assign->rhs = java_binary(b, BinaryOp::Add, b.ident("计数"), b.lit(1));
+  c->members.push_back(b.method("加一", {}, nullptr,
+                                b.block({b.expr_stmt(assign)})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && r.detail.find("无槽位") != std::string::npos,
+        "java_bare_field_td_i_102", r.detail);
+}
+
+void test_java_js_wrap_nested_td_i_102() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  // 与 test_js_wrap_dex_boundary 同款 JsBridge 夹具（@JavascriptInterface
+  // 方法使 桥 成为 Tie JS 桥对象，走包装拦截）。
+  ClassDecl* bridge = b.klass("JsBridge");
+  std::vector<AstStmt*> greet_body;
+  greet_body.push_back(b.ret(b.ident("内容")));
+  MethodDecl* greet = b.method(
+      "问候", params_of(b.param("内容", b.tref("文本"))), b.tref("文本"),
+      b.block(std::move(greet_body)));
+  greet->annotations.push_back(b.annotation("JavascriptInterface"));
+  bridge->members.push_back(greet);
+  cu->classes.push_back(bridge);
+  ClassDecl* window = b.klass("主窗口");
+  window->base = b.tref("活动");
+  VarDecl* field_decl = b.var_decl("桥", b.tref("JsBridge"));
+  field_decl->is_field = true;
+  window->members.push_back(field_decl);
+  window->members.push_back(java_lifecycle(
+      b, "onCreate", {b.param("savedInstanceState", b.tref("Bundle"))},
+      b.block({java_var_decl(b, "WebView", "webview"),
+               java_if(b, b.lit_bool(true),
+                       b.block({java_expr_stmt(
+                           b, b.call(b.ident("webview"),
+                                     "addJavascriptInterface",
+                                     {java_ref_name(b, "桥"),
+                                      b.lit_str("bridge")}))}))})));
+  cu->classes.push_back(window);
+  IrPipeline r =
+      run_ir_pipeline(b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(!r.ok && r.detail.find("无 DEX 形态") != std::string::npos,
+        "java_js_wrap_nested_td_i_102", r.detail);
+}
+
+// 第 3 段 W11：手写 B 形态 CodeStmt（#引用作 Java 调用接收者）。
+// 探针 P3/P11 的形态：解析器把 `#问候框.getContext()` 归为 B，
+// desugar 把 #引用当局部读 → IR 报 TD-I-102“无槽位”。
+CodeStmt* code_stmt_hash_ref_call(Builder& b, const std::string& field,
+                                 const std::string& method) {
+  auto* s = b.mk<CodeStmt>();
+  s->form = CodeForm::CallExpr;
+  s->fragment.text = "# " + field + " . " + method + " ( )";
+  CodeRef ref;
+  ref.kind = CodeRefKind::Name;
+  ref.text = field;
+  s->fragment.refs = {ref};
+  return s;
+}
+
+void test_java_chained_call_td_i_102() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L7（IR 层落点）：链式调用错切出的局部变量名到 IR 无槽位 →
+  // TD-I-102“无槽位”（HIR 层只钉错切位置，见 hir 套件）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({code_stmt_chained_call(b, "标题")})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && r.detail.find("无槽位") != std::string::npos,
+        "java_chained_call_td_i_102", r.detail);
+}
+
+void test_java_char_to_string_td_i_103() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P6：字符字面量赋给 String → TD-I-103（IR 校验：store_local 值
+  // 类型与槽位类型不一致；W10 报告误记 TD-F-201，见 W11 报告）。
+  auto* ch = b.mk<CharLiteral>();
+  ch->text = "'x'";
+  ch->value = U'x';
+  AstCompilationUnit* cu =
+      ir_code_unit(b, {java_var_decl(b, "String", "s", ch)});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(!r.verified && r.detail.find("TD-I-103") != std::string::npos,
+        "java_char_to_string_td_i_103", r.detail);
+}
+
+void test_java_string_plus_string_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P2 正向：String + String 在子集内（走 td_string_concat），
+  // 构建 + 校验通过（W10 报告“`+` 在子集外”的说法须以此修正，
+  // 见 W11 报告）。
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "String", "s",
+                     java_binary(b, BinaryOp::Add, b.lit_str("a"),
+                                 b.lit_str("b")))});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "java_string_plus_string_ok", r.detail);
+}
+
+void test_java_char_literal_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P6b 正向：char c = 'x' 构建 + 校验通过。
+  auto* ch = b.mk<CharLiteral>();
+  ch->text = "'x'";
+  ch->value = U'x';
+  AstCompilationUnit* cu =
+      ir_code_unit(b, {java_var_decl(b, "char", "c", ch)});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "java_char_literal_ok", r.detail);
+}
+
+void test_java_string_plus_string_var_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P2b 正向：String + String 变量（非字面量）在子集内，构建 +
+  // 校验通过（与 P2 字面量对照）。
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "String", "a", b.lit_str("你好")),
+       java_var_decl(b, "String", "s",
+                     java_binary(b, BinaryOp::Add, b.lit_str("问候："),
+                                 b.ident("a")))});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok, "java_string_plus_string_var_ok_build", r.detail);
+  check(r.verified, "java_string_plus_string_var_ok_verify", r.detail);
+}
+
+void test_java_desugar_exact_match_class_ir_signature() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // W10 修 1（IR 层，Class 侧）：Class 实参命中 (Class) 重载；签名
+  // 打印含 java.lang.Class 且不含 文本（与 String 侧对照）。
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "Context", "ctx"),
+       java_var_decl(b, "Class", "clazz"),
+       java_expr_stmt(b, b.call(b.ident("ctx"), "getSystemService",
+                                {b.ident("clazz")}))});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  bool ok = r.ok && r.verified &&
+            contains(r.dump, "(this: android.content.Context, "
+                             "android.content.Context, java.lang.Class)") &&
+            !contains(r.dump, "文本)");
+  check(ok, "java_desugar_exact_match_class_ir_signature", r.detail);
+}
+
+void test_java_hash_ref_receiver_td_i_102() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P3：#引用作 Java 调用接收者不在子集内。#问候框.getContext() 被
+  // 当作局部读 → TD-I-102“无槽位”（即使是本类方法；#引用只在 B
+  // 形态调用里决议，见 W10 报告）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* box = b.klass("文本框");
+  cu->classes.push_back(box);
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("问候框", b.tref("文本框"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({code_stmt_hash_ref_call(b, "问候框", "getContext")})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && r.detail.find("无槽位") != std::string::npos,
+        "java_hash_ref_receiver_td_i_102", r.detail);
+}
+
+void test_java_hash_ref_receiver_lifecycle_td_i_102() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* box = b.klass("文本框");
+  cu->classes.push_back(box);
+  ClassDecl* window = b.klass("主窗口");
+  window->base = b.tref("活动");
+  VarDecl* field_decl = b.var_decl("问候框", b.tref("文本框"));
+  field_decl->is_field = true;
+  window->members.push_back(field_decl);
+  // P11：生命周期覆写里 #引用作接收者同样 TD-I-102（与创建完毕同）。
+  window->members.push_back(java_lifecycle(
+      b, "onCreate", {b.param("savedInstanceState", b.tref("Bundle"))},
+      b.block({code_stmt_hash_ref_call(b, "问候框", "setText")})));
+  cu->classes.push_back(window);
+  IrPipeline r =
+      run_ir_pipeline(b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(!r.ok && r.detail.find("无槽位") != std::string::npos,
+        "java_hash_ref_receiver_lifecycle_td_i_102", r.detail);
+}
+
+void test_java_js_wrap_a_form_td_i_102() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  // 与 test_js_wrap_dex_boundary 同款 JsBridge 夹具。
+  ClassDecl* bridge = b.klass("JsBridge");
+  std::vector<AstStmt*> greet_body;
+  greet_body.push_back(b.ret(b.ident("内容")));
+  MethodDecl* greet = b.method(
+      "问候", params_of(b.param("内容", b.tref("文本"))), b.tref("文本"),
+      b.block(std::move(greet_body)));
+  greet->annotations.push_back(b.annotation("JavascriptInterface"));
+  bridge->members.push_back(greet);
+  cu->classes.push_back(bridge);
+  ClassDecl* window = b.klass("主窗口");
+  window->base = b.tref("活动");
+  VarDecl* field_decl = b.var_decl("桥", b.tref("JsBridge"));
+  field_decl->is_field = true;
+  window->members.push_back(field_decl);
+  // W6 遗留：A 形态 @code（创建完毕，非生命周期）在方法体内调
+  // addJavascriptInterface，字段桥对象同样不包装 → TD-I-102
+  // “无 DEX 形态”（与生命周期内的 test_js_wrap_dex_boundary 对照）。
+  window->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "WebView", "webview"),
+               java_expr_stmt(
+                   b, b.call(b.ident("webview"), "addJavascriptInterface",
+                             {java_ref_name(b, "桥"), b.lit_str("bridge")}))})));
+  cu->classes.push_back(window);
+  IrPipeline r =
+      run_ir_pipeline(b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(!r.ok && r.detail.find("无 DEX 形态") != std::string::npos,
+        "java_js_wrap_a_form_td_i_102", r.detail);
+}
+
 }  // namespace
 
 // --- synthetic class / super-call verifier mutations (stage-3 W3) --------
@@ -1936,6 +2439,25 @@ int main() {
   // 第 3 段 W6：addJavascriptInterface 桥对象包装拦截 + DEX 边界。
   test_js_wrap_interception();
   test_js_wrap_dex_boundary();
+  // 第 3 段 W11：W10 Cast/Belongs + CheckCast、@code 限制（IR 层）。
+  test_java_cast_to_unnewed_binding_class_stub();
+  test_java_belongs_to_unnewed_binding_class_stub();
+  test_java_check_cast_result_temp_distinct();
+  test_java_desugar_exact_match_ir_signature();
+  test_java_static_field_td_i_102();
+  test_java_string_plus_int_td_i_103();
+  test_java_string_plus_hash_ref_td_i_103();
+  test_java_bare_field_td_i_102();
+  test_java_js_wrap_nested_td_i_102();
+  test_java_chained_call_td_i_102();
+  test_java_char_to_string_td_i_103();  // 第 3 段 W11：P6
+  test_java_string_plus_string_ok();  // 第 3 段 W11：P2 正向
+  test_java_char_literal_ok();  // 第 3 段 W11：P6b 正向
+  test_java_string_plus_string_var_ok();  // 第 3 段 W11：P2b 正向
+  test_java_desugar_exact_match_class_ir_signature();  // 第 3 段 W11
+  test_java_hash_ref_receiver_td_i_102();  // 第 3 段 W11：P3
+  test_java_hash_ref_receiver_lifecycle_td_i_102();  // 第 3 段 W11：P11
+  test_java_js_wrap_a_form_td_i_102();  // 第 3 段 W11：W6 A 形态
   test_start_activity_builtin_lowering();
   test_verify_synth_new_valid();
   test_verify_synth_new_unknown_class();

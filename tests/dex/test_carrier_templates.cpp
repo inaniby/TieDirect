@@ -542,6 +542,85 @@ static void test_synthetic_only_implies_activity() {
   CHECK(find_class(set, "示例/主窗口$1") != nullptr);
 }
 
+// 第 3 段 W11：仅含 $code 合成方法的模块。$Code 持有类须隐含 Activity
+// 锚点——清单（无 DEX 时主活动为 NativeActivity、有 DEX 时为
+// TieDirectActivity）与 V-S7 自验都要求 DEX 含活动锚点；修前
+// build_carriers 的提前返回跳过 attach_synthetic_classes，$Code 类
+// 根本不进 DEX（W11 测试暴露）。
+static IrModule make_code_holder_ir() {
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"主.t"};
+  IrCodeHolder holder;
+  holder.qualified_name = "示例.主窗口$Code";
+  IrFunction code;
+  code.qualified_name = "示例.主窗口$Code.$code$0";
+  code.class_name = "示例.主窗口$Code";
+  code.signature.return_type = void_type();
+  code.signature.is_static = true;
+  code.signature.name = "$code$0";
+  code.signature.qualified_name = code.qualified_name;
+  code.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction ret;
+  ret.op = IrOp::Return;
+  ret.range = make_range(0, 10, 1);
+  bb.instructions.push_back(ret);
+  code.blocks.push_back(bb);
+  holder.methods.push_back(code);
+  ir.code_holders.push_back(holder);
+  return ir;
+}
+
+static void test_code_holder_only_implies_activity() {
+  Diagnostics diags;
+  IrModule ir = make_code_holder_ir();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 2);
+  CHECK(find_class(set, "com/example/demo/TieDirectActivity") != nullptr);
+  CHECK(find_class(set, "示例/主窗口$Code") != nullptr);
+}
+
+// 第 3 段 W11：合成类捕获 任务<T> 字段 → TD-D-107。任务/指针无 DEX
+// 描述符（ir_type_descriptor 返回空串），attach_synthetic_classes
+// 须报错；既有 test_dex_emit.cpp 的 TD-D-107 用例只覆盖空字段类型
+// 形态，未覆盖捕获形态。
+static void test_task_capture_td_d_107() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();
+  ir.functions.clear();  // 仅留合成类
+  IrType task_type;
+  task_type.kind = IrTypeKind::Task;
+  IrField cap_task;
+  cap_task.name = "__captured_task";
+  cap_task.type = task_type;
+  ir.synthetic_classes[0].captured_fields.push_back(cap_task);
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(diags.has_errors());
+  CHECK(!diags.all().empty() &&
+        diags.first_error().code == "TD-D-107");
+}
+
+// 第 3 段 W11：W3 遗留另一半——捕获 Ptr 字段同样无 DEX 描述符 →
+// TD-D-107（与 Task 对照；ir_type_descriptor 对 Task/Ptr 均返 ""）。
+static void test_ptr_capture_td_d_107() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();
+  ir.functions.clear();  // 仅留合成类
+  IrType ptr_type;
+  ptr_type.kind = IrTypeKind::Ptr;
+  IrField cap_ptr;
+  cap_ptr.name = "__captured_ptr";
+  cap_ptr.type = ptr_type;
+  ir.synthetic_classes[0].captured_fields.push_back(cap_ptr);
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(diags.has_errors());
+  CHECK(!diags.all().empty() &&
+        diags.first_error().code == "TD-D-107");
+}
+
 static BindingTable make_conflict_bindings() {
   BindingTable t;
   Diagnostics d;
@@ -1017,14 +1096,46 @@ static IrModule make_js_ir() {
   return ir;
 }
 
+// 第 3 段 W11：仅含 JS 接口方法的模块。JS 类同样须隐含 Activity 锚点
+// （W5 规则“任一载体类都须 TieDirectActivity 作锚点”；修前 JS 不进
+// want_activity，DEX 只有 JS 类，打包自验 MFT-341；W11 测试暴露）。
+static void test_js_interface_only_implies_activity() {
+  Diagnostics diags;
+  IrModule ir = make_js_ir();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 2);
+  CHECK(find_class(set, "com/example/demo/TieDirectActivity") != nullptr);
+  CHECK(find_class(set, "com/example/demo/JsBridge") != nullptr);
+}
+
+// 第 3 段 W11：组合形态——JS 接口 + @code 持有者同时触发时，
+// DEX 含 3 类（Activity 锚点 + JsBridge + $Code 持有者），两触发
+// 源都不丢锚点（W11 修的 build_carriers 组合口径）。
+static void test_js_and_code_holder_implies_activity() {
+  Diagnostics diags;
+  IrModule ir = make_js_ir();
+  IrModule code_ir = make_code_holder_ir();
+  ir.code_holders = code_ir.code_holders;
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 3);
+  CHECK(find_class(set, "com/example/demo/TieDirectActivity") != nullptr);
+  CHECK(find_class(set, "com/example/demo/JsBridge") != nullptr);
+  CHECK(find_class(set, "示例/主窗口$Code") != nullptr);
+}
+
 static void test_js_interface_class_shape() {
   Diagnostics diags;
   IrModule ir = make_js_ir();
   CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
   CHECK(!diags.has_errors());
-  // JS 类不隐含 Activity（无 Activity 锚点需求：实例由
-  // addJavascriptInterface 持有，W6 接线）。
-  CHECK(set.classes.size() == 1);
+  // 第 3 段 W11：JS 类隐含 Activity 锚点（W5 规则“任一载体类都须
+  // TieDirectActivity 作锚点”；旧断言“JS 类不隐含 Activity”混淆了
+  // “JS 实例不需 Activity”与“DEX 不需 Activity 类”——DEX 一旦存在，
+  // 清单即声明 TieDirectActivity 为主活动，缺之打包自验 MFT-341）。
+  CHECK(set.classes.size() == 2);
+  CHECK(find_class(set, "com/example/demo/TieDirectActivity") != nullptr);
   const CarrierClass* cls = find_class(set, "com/example/demo/JsBridge");
   CHECK(cls != nullptr);
   if (cls == nullptr) return;
@@ -1449,6 +1560,11 @@ int main() {
   test_line_map_entries();
   test_synthetic_class_builds_carrier();
   test_synthetic_only_implies_activity();
+  test_code_holder_only_implies_activity();  // 第 3 段 W11
+  test_js_interface_only_implies_activity();  // 第 3 段 W11
+  test_js_and_code_holder_implies_activity();  // 第 3 段 W11
+  test_task_capture_td_d_107();  // 第 3 段 W11
+  test_ptr_capture_td_d_107();  // 第 3 段 W11
   test_synthetic_class_conflict_binding_td_d_121();
   test_synthetic_class_conflict_skeleton_td_d_121();
   test_synthetic_init_super_args_td_d_109();

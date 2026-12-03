@@ -1282,13 +1282,7 @@ static CarrierSet make_many_methods_set(size_t n) {
 }
 
 // E-6：方法引用数上限 65,536（TD-D-102）。65537 个方法引用 →
-// TD-D-102，返回空。注意：恰 65536 个引用的成功发射不在套件内覆盖——
-// build_ref_tables 在该规模下是二次的（add_method 去重线性扫描 +
-// 方法排序比较器每次调带堆分配 UTF-16 键的 string_index，单建表约
-// 35 秒），发射器 class_data 布局每方法又调两次线性 method_index，
-// 65,536 引用完整发射实测超过 10 分钟。把查找改成二分/索引映射是
-// 共享已验证代码的性能改动，超出 W5 的 E-6 范围（计数与报错），
-// 记为后续事项，见报告。
+// TD-D-102，返回空。
 static void test_emit_method_ref_limit() {
   // 65537 个方法引用 → TD-D-102，返回空。
   CarrierSet set = make_many_methods_set(65537);
@@ -1298,6 +1292,77 @@ static void test_emit_method_ref_limit() {
   CHECK(bytes.empty());
   CHECK(diags.has_errors());
   CHECK(diags.first_error().code == "TD-D-102");
+}
+
+// 第 3 段 W11：E-6 恰 65,536 个方法引用的单 dex 成功发射（W5 注释
+// 称此规模未覆盖；W7 的性能修复后建表 ~620ms、发射 ~1.3s，现已
+// 可行）。本集无 <init> 方法（全为静态 native 方法），故 65536 个
+// m 方法即恰 65536 个引用。注意：65536 个不同方法名会使字符串表
+// 本身超 65536（方法名亦为字符串），故用 32768 个名 × ()V/(I)V
+// 两个重载拼出 65536 个引用，字符串表约 32775 条。
+static void test_emit_method_ref_exact_limit() {
+  CarrierSet set;
+  set.dex_version = 38;
+  CarrierClass cls;
+  cls.binary_name = "test/Big";
+  cls.super_name = "java/lang/Object";
+  for (size_t i = 0; i < 32768; ++i) {
+    for (const char* desc : {"()V", "(I)V"}) {
+      CarrierMethod m;
+      m.name = "m" + std::to_string(i);
+      m.descriptor = desc;
+      m.access_flags = 0x1 | 0x8 | 0x100;  // PUBLIC|STATIC|NATIVE
+      m.registers_size = 0;
+      m.ins_size = 0;
+      m.outs_size = 0;
+      cls.methods.push_back(m);
+    }
+  }
+  set.classes.push_back(cls);
+  Diagnostics diags;
+  DexEmitStats stats;
+  std::vector<uint8_t> bytes =
+      emit_dex_bytes(set, nullptr, diags, &stats);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  CHECK(stats.method_ref_count == 65536);
+  if (bytes.empty()) return;
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(bytes, vdiags),
+            "exactly-65536 method refs must pass the verifier");
+}
+
+// 第 3 段 W11：E-6 字段引用侧的同款边界——恰 65,536 个字段引用
+// 的单 dex 成功发射。单类 65536 个不同字段名同样会使字符串表超限，
+// 故用 256 个类 × 256 个同名字段（f0..f255 跨类共享）拼出 65536 个
+// 引用，字符串表约 515 条。
+static void test_emit_field_ref_exact_limit() {
+  CarrierSet set;
+  set.dex_version = 38;
+  for (size_t c = 0; c < 256; ++c) {
+    CarrierClass cls;
+    cls.binary_name = "test/BigFields" + std::to_string(c);
+    cls.super_name = "java/lang/Object";
+    for (size_t i = 0; i < 256; ++i) {
+      CarrierField f;
+      f.name = "f" + std::to_string(i);
+      f.type = "I";
+      f.access_flags = 0x2;  // PRIVATE
+      cls.fields.push_back(f);
+    }
+    set.classes.push_back(cls);
+  }
+  Diagnostics diags;
+  DexEmitStats stats;
+  std::vector<uint8_t> bytes =
+      emit_dex_bytes(set, nullptr, diags, &stats);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  CHECK(stats.field_ref_count == 65536);
+  if (bytes.empty()) return;
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(bytes, vdiags),
+            "exactly-65536 field refs must pass the verifier");
 }
 
 // E-7：合成名含 $（$code$12、Foo$12）与 $ 类型描述符的发射与校验。
@@ -1405,8 +1470,10 @@ static void test_emit_annotation_round_trip() {
   IrModule ir = make_w5_js_ir();
   CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
   CHECK(!diags.has_errors());
-  CHECK(set.classes.size() == 1);  // 仅 JS 类，不牵出 Activity
-  if (set.classes.size() != 1) return;
+  // 第 3 段 W11：JS 类隐含 Activity 锚点（见 test_js_interface_class_shape
+  // 的注释），故为 2 类；旧断言“仅 JS 类”已随 build_carriers 修复而失效。
+  CHECK(set.classes.size() == 2);
+  if (set.classes.size() != 2) return;
   {
     // 正向：绑定表含 JavascriptInterface → 发射 + 独立校验通过，
     // map 登记 0x2004（annotation_item）与 0x2007（annotation_set_item）。
@@ -1455,6 +1522,8 @@ int main() {
   test_emit_try_with_debug_positions();
   test_emit_many_classes_sorted_and_dedup();
   test_emit_method_ref_limit();
+  test_emit_method_ref_exact_limit();  // 第 3 段 W11
+  test_emit_field_ref_exact_limit();  // 第 3 段 W11
   test_emit_dollar_names();
   test_emit_annotation_round_trip();
   std::printf("dex_emit: %d/%d passed\n", g_checks - g_failures, g_checks);

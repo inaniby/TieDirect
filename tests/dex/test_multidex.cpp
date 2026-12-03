@@ -158,6 +158,56 @@ static void test_partition_under_limit_single() {
   CHECK(part.dexes[0].classes.size() == set.classes.size());
 }
 
+// 第 3 段 W11：分包边界（分包器用 kMultidexLimit - 1 = 65535 作单
+// dex 保守上限，与发射器 65536 的硬上限不同——此处钉分包器的口径）。
+// 恰 65535 个方法引用（Activity 2 + 一类 65533）→ 单 dex。
+static void test_partition_exact_65535_single() {
+  CarrierSet set = many_classes(1, 65533);
+  Diagnostics diags;
+  DexPartition part = partition_carriers(set, MultidexOptions{}, diags);
+  CHECK(!diags.has_errors());
+  CHECK(part.dexes.size() == 1);
+  CHECK(part.stats.size() == 1);
+  if (!part.stats.empty())
+    CHECK(part.stats[0].method_ref_count == 65535);
+}
+
+// 恰 65536 个方法引用（Activity 2 + 一类 65534）→ 分 2 dex。
+static void test_partition_exact_65536_splits() {
+  CarrierSet set = many_classes(1, 65534);
+  Diagnostics diags;
+  DexPartition part = partition_carriers(set, MultidexOptions{}, diags);
+  CHECK(!diags.has_errors());
+  CHECK(part.dexes.size() == 2);
+  for (const DexPartStats& st : part.stats)
+    CHECK(st.method_ref_count <= 65535);
+}
+
+// 第 3 段 W11：字段侧分包边界（与方法侧对照；分包器对字段引用
+// 同样用 kMultidexLimit - 1 = 65535 作单 dex 保守上限）。
+// 恰 65535 个字段引用（Activity 1 + 一类 65534）→ 单 dex。
+static void test_partition_field_exact_65535_single() {
+  CarrierSet set = many_classes(1, 0, 65534);
+  Diagnostics diags;
+  DexPartition part = partition_carriers(set, MultidexOptions{}, diags);
+  CHECK(!diags.has_errors());
+  CHECK(part.dexes.size() == 1);
+  CHECK(part.stats.size() == 1);
+  if (!part.stats.empty())
+    CHECK(part.stats[0].field_ref_count == 65535);
+}
+
+// 恰 65536 个字段引用（Activity 1 + 一类 65535）→ 分 2 dex。
+static void test_partition_field_exact_65536_splits() {
+  CarrierSet set = many_classes(1, 0, 65535);
+  Diagnostics diags;
+  DexPartition part = partition_carriers(set, MultidexOptions{}, diags);
+  CHECK(!diags.has_errors());
+  CHECK(part.dexes.size() == 2);
+  for (const DexPartStats& st : part.stats)
+    CHECK(st.field_ref_count <= 65535);
+}
+
 static void test_td_d_119_single_class() {
   CarrierSet set;
   set.dex_version = 38;
@@ -410,6 +460,10 @@ int main() {
   test_partition_method_overflow();
   test_partition_field_overflow();
   test_partition_under_limit_single();
+  test_partition_exact_65535_single();  // 第 3 段 W11
+  test_partition_exact_65536_splits();  // 第 3 段 W11
+  test_partition_field_exact_65535_single();  // 第 3 段 W11
+  test_partition_field_exact_65536_splits();  // 第 3 段 W11
   test_td_d_119_single_class();
   test_td_d_118_main_dex_overflow();
   test_no_multidex_escape();

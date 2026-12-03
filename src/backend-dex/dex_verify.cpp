@@ -24,8 +24,11 @@ int verify_opcode_units(uint8_t opcode) {
   switch (opcode) {
     case 0x00: return 1;  // nop
     case 0x01: return 1;  // move (12x; 第 3 段 W4)
+    case 0x02: return 2;  // move/from16 (22x; 第 3 段 W11)
     case 0x04: return 1;  // move-wide (12x; 第 3 段 W4)
+    case 0x05: return 2;  // move-wide/from16 (22x; 第 3 段 W11)
     case 0x07: return 1;  // move-object (12x; 第 3 段 W4)
+    case 0x08: return 2;  // move-object/from16 (22x; 第 3 段 W11)
     case 0x0a: return 1;  // move-result (11x; 第 3 段 W4)
     case 0x0b: return 1;  // move-result-wide (11x; 第 3 段 W4)
     case 0x0c: return 1;  // move-result-object
@@ -405,10 +408,10 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   if (!table_aligned(class_defs_size, class_defs_off)) {
     return fail(104, "class_defs 偏移未 4 字节对齐");
   }
-  if (string_ids_size > 65535 || type_ids_size > 65535 ||
-      proto_ids_size > 65535 || field_ids_size > 65535 ||
-      method_ids_size > 65535) {
-    return fail(17, "id 表大小超 65535");
+  if (string_ids_size > 65536 || type_ids_size > 65536 ||
+      proto_ids_size > 65536 || field_ids_size > 65536 ||
+      method_ids_size > 65536) {
+    return fail(17, "id 表大小超 65536");
   }
 
   // -- 字符串：解码 + 排序 + 去重 --
@@ -1532,7 +1535,9 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       }
       uint64_t fields = static_fields + instance_fields;
       uint64_t methods = direct + virt;
-      if (fields > 65535 || methods > 65535) return false;
+      // 第 3 段 W11：单类字段/方法数上限与 id 表一致取 65536（发射器
+      // kMaxRefCount）；65535 会拒发射器合法产出的 65536 字段类。
+      if (fields > 65536 || methods > 65536) return false;
       for (uint64_t i = 0; i < fields; ++i) {
         uint64_t a = 0, c = 0;
         if (!read_uleb(b, pos, a) || !read_uleb(b, pos, c)) return false;

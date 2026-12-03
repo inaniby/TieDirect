@@ -27,8 +27,11 @@ int emit_opcode_units(uint8_t opcode) {
   switch (opcode) {
     case 0x00: return 1;  // nop
     case 0x01: return 1;  // move (12x; 第 3 段 W4)
+    case 0x02: return 2;  // move/from16 (22x; 第 3 段 W11)
     case 0x04: return 1;  // move-wide (12x; 第 3 段 W4)
+    case 0x05: return 2;  // move-wide/from16 (22x; 第 3 段 W11)
     case 0x07: return 1;  // move-object (12x; 第 3 段 W4)
+    case 0x08: return 2;  // move-object/from16 (22x; 第 3 段 W11)
     case 0x0a: return 1;  // move-result (11x; 第 3 段 W4)
     case 0x0b: return 1;  // move-result-wide (11x; 第 3 段 W4)
     case 0x0c: return 1;  // move-result-object

@@ -229,6 +229,21 @@ bool contains(const std::string& hay, const std::string& needle) {
   return hay.find(needle) != std::string::npos;
 }
 
+bool has_code(const Diagnostics& diags, const std::string& code) {
+  for (const Diagnostic& d : diags.all())
+    if (d.code == code) return true;
+  return false;
+}
+
+std::string dump_diags(const Diagnostics& diags) {
+  std::string out;
+  for (const Diagnostic& d : diags.all()) {
+    if (!out.empty()) out += " | ";
+    out += d.code + ": " + d.message;
+  }
+  return out.empty() ? "(no diagnostics)" : out;
+}
+
 // --- anonymous class / lambda / lifecycle (stage-3 W3) ---------------------
 // Builders and bindings copied from the sema W3 tests (same table);
 // IntSupplier is added here only (expression-body lambda needs a
@@ -285,7 +300,8 @@ BindingTable make_java_bindings() {
       {meth("onClick", "(Landroid/view/View;)V", 0x0401)}, 0x0601);
   add("android/view/View", "java/lang/Object",
       {meth("setOnClickListener",
-            "(Landroid/view/View$OnClickListener;)V")});
+            "(Landroid/view/View$OnClickListener;)V"),
+       meth("getContext", "()Landroid/content/Context;")});
   add("com/example/Worker", "java/lang/Object",
       {meth("<init>", "()V"),
        meth("<init>", "(Ljava/lang/Runnable;)V"),
@@ -302,6 +318,25 @@ BindingTable make_java_bindings() {
   add("android/os/Bundle", "java/lang/Object");
   add("android/content/Intent", "java/lang/Object");
   add("android/content/res/Configuration", "java/lang/Object");
+  // 第 3 段 W11 追加（须在表尾：binding_id 是类表序号，前插会改写
+  // 既有黄金文件的 bind<N>）。getContext 补在既有 View 条目上。
+  add("java/lang/String", "java/lang/Object");
+  add("java/lang/CharSequence", "java/lang/Object", {}, 0x0601);
+  add("java/lang/Class", "java/lang/Object");
+  add("android/content/Context", "java/lang/Object",
+      {meth("getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"),
+       meth("getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;")});
+  add("android/widget/TextView", "android/view/View",
+      {meth("<init>", "()V"),
+       meth("setText", "(Ljava/lang/CharSequence;)V"),
+       meth("setText", "(I)V"),
+       meth("append", "(Ljava/lang/CharSequence;)V")});
+  add("android/view/WindowManager", "java/lang/Object");
+  add("android/view/WindowManager$LayoutParams", "java/lang/Object",
+      {meth("<init>", "()V"), meth("<init>", "(IIIII)V")});
+  // 第二个同名内部类：点号形简单名回退遇歧义 → TD-F-301（见 sema 同款注释）。
+  add("android/view/ViewGroup$LayoutParams", "java/lang/Object",
+      {meth("<init>", "()V")});
   return t;
 }
 
@@ -377,6 +412,22 @@ JavaRefExpr* java_ref_name(Builder& b, const std::string& name) {
   e->ref.kind = CodeRefKind::Name;
   e->ref.text = name;
   return e;
+}
+
+// 第 3 段 W11：手写 B 形态 CodeStmt（parser 的 try_b_shape 产物）。
+// 链式调用 `#标题.getContext().getSystemService("window")` 被误判为 B
+// （接收者含 #），fragment 为 join_token_text 形态；parse_call_fragment
+// 只取首个 '(' 与末个 ')' 之间作实参，尾巴被错切为局部变量名。
+CodeStmt* code_stmt_chained_call(Builder& b, const std::string& field) {
+  auto* s = b.mk<CodeStmt>();
+  s->form = CodeForm::CallExpr;
+  s->fragment.text =
+      "# " + field + " . getContext ( ) . getSystemService ( \"window\" )";
+  CodeRef ref;
+  ref.kind = CodeRefKind::Name;
+  ref.text = field;
+  s->fragment.refs = {ref};
+  return s;
 }
 
 JavaLifecycleMethod* java_lifecycle(
@@ -1084,6 +1135,200 @@ void test_js_interface_hir_marker() {
         r.ok ? r.dump : r.diags.first_error().message);
 }
 
+// --- 第 3 段 W11：W10 四项修的单元测试（desugar 精确匹配）+ @code 限制 ---
+// binding_id 只区分（类，方法名），不区分重载——HIR 层只能断言管线
+// 通过（修前 TD-I-102）；哪个重载被命中由 IR 层签名断言（见 ir 套件）。
+
+void test_java_desugar_exact_match_string_overload() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // W10 修 1：Context.getSystemService 有 (String)/(Class) 两个 1 元
+  // 重载；修前精确匹配未命中、元数回退遇歧义报 TD-I-102。String 实参
+  // 应精确命中 String 重载，管线通过。
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_var_decl(b, "Context", "ctx"),
+       java_expr_stmt(b, b.call(b.ident("ctx"), "getSystemService",
+                                {b.lit_str("window")}))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok && contains(r.dump, "getSystemService"),
+        "java_desugar_exact_match_string_overload",
+        r.ok ? r.dump : dump_diags(r.diags));
+}
+
+void test_java_desugar_exact_match_class_overload() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 同上，Class 实参精确命中 Class 重载。
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_var_decl(b, "Context", "ctx"),
+       java_var_decl(b, "Class", "clazz"),
+       java_expr_stmt(b, b.call(b.ident("ctx"), "getSystemService",
+                                {b.ident("clazz")}))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok && contains(r.dump, "getSystemService"),
+        "java_desugar_exact_match_class_overload",
+        r.ok ? r.dump : dump_diags(r.diags));
+}
+
+void test_java_inherited_method_td_i_102() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L3：find_methods_by_name 只查接收者本类方法。tv.getContext()
+  // （getContext 在父类 View 上）→ TD-I-102“无匹配重载”。
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_var_decl(b, "TextView", "tv"),
+       java_expr_stmt(b, b.call(b.ident("tv"), "getContext", {}))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(!r.ok && has_code(r.diags, "TD-I-102") &&
+            contains(dump_diags(r.diags), "无匹配重载"),
+        "java_inherited_method_td_i_102",
+        r.ok ? r.dump : dump_diags(r.diags));
+}
+
+void test_java_inherited_method_cast_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L3b 正向：强转接收者到声明类后可决议。
+  auto* cast = b.mk<CastExpr>();
+  cast->expr = b.ident("tv");
+  cast->target = b.tref("android.view.View");
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_var_decl(b, "TextView", "tv"),
+       java_expr_stmt(b, b.call(cast, "getContext", {}))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok && contains(r.dump, "getContext"),
+        "java_inherited_method_cast_ok",
+        r.ok ? r.dump : dump_diags(r.diags));
+}
+
+void test_java_settext_ambiguity_td_i_102() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // setText 有 (CharSequence)/(int) 两个 1 元重载，String 实参与
+  // 两者皆不精确匹配，元数回退遇歧义 → TD-I-102（overlay-demo 同款）。
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_var_decl(b, "TextView", "tv"),
+       java_expr_stmt(
+           b, b.call(b.ident("tv"), "setText", {b.lit_str("x")}))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(!r.ok && has_code(r.diags, "TD-I-102"),
+        "java_settext_ambiguity_td_i_102",
+        r.ok ? r.dump : dump_diags(r.diags));
+}
+
+void test_java_append_unique_overload_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // append 只有 (CharSequence) 一个 1 元重载，元数回退可唯一决议。
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_var_decl(b, "TextView", "tv"),
+       java_expr_stmt(
+           b, b.call(b.ident("tv"), "append", {b.lit_str("x")}))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok && contains(r.dump, "append"),
+        "java_append_unique_overload_ok",
+        r.ok ? r.dump : dump_diags(r.diags));
+}
+
+void test_java_null_arg_no_overload_td_i_102() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L11：null 实参无类型，重载决议无从匹配 → TD-I-102“无匹配重载”。
+  auto* null_lit = b.mk<NullLiteral>();
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_var_decl(b, "TextView", "tv"),
+       java_expr_stmt(b, b.call(b.ident("tv"), "setText", {null_lit}))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(!r.ok && has_code(r.diags, "TD-I-102") &&
+            contains(dump_diags(r.diags), "无匹配重载"),
+        "java_null_arg_no_overload_td_i_102",
+        r.ok ? r.dump : dump_diags(r.diags));
+}
+
+void test_java_settext_int_overload_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // setText(int) 正向：int 实参与 (I) 重载精确匹配（与 String 实参
+  // 的歧义对照，见 test_java_settext_ambiguity_td_i_102）。
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_var_decl(b, "TextView", "tv"),
+       java_expr_stmt(b, b.call(b.ident("tv"), "setText", {b.lit(42)}))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok && contains(r.dump, "setText"),
+        "java_settext_int_overload_ok",
+        r.ok ? r.dump : dump_diags(r.diags));
+}
+
+void test_java_string_plus_string_hir_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P2 正向（HIR 层）：String + String 在子集内，desugar 不报错。
+  AstCompilationUnit* cu = code_extract_unit(
+      b,
+      {java_var_decl(b, "String", "s",
+                     java_binary(b, BinaryOp::Add, b.lit_str("a"),
+                                 b.lit_str("b")))},
+      false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok, "java_string_plus_string_hir_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(r.ok && contains(r.dump, "\"a\""),
+        "java_string_plus_string_hir_ok_dump",
+        r.ok ? r.dump : "");
+}
+
+void test_java_char_literal_hir_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P6b 正向（HIR 层）：char c = 'x' 通过 desugar。
+  auto* ch = b.mk<CharLiteral>();
+  ch->text = "'x'";
+  ch->value = U'x';
+  AstCompilationUnit* cu =
+      code_extract_unit(b, {java_var_decl(b, "char", "c", ch)}, false);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok, "java_char_literal_hir_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_chained_call_mangled_local_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L7：链式调用的 B 形态误判在 HIR 的落点。parse_call_fragment 只取
+  // 首 '(' 与末 ')' 之间作实参，尾巴被错切为局部变量名；HIR 产出
+  // CodeCall（实参为该名字的 Local），到 IR 才报 TD-I-102“无槽位”
+  // （IR 套件钉诊断码；此处钉错切位置）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({b.block({code_stmt_chained_call(b, "标题")})})));
+  cu->classes.push_back(c);
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok && contains(r.dump, ") . getSystemService ( \"window\""),
+        "java_chained_call_mangled_local_hir",
+        r.ok ? r.dump : dump_diags(r.diags));
+}
+
 }  // namespace
 
 int main() {
@@ -1116,6 +1361,18 @@ int main() {
   test_code_extract_set_rejected_hir();
   // 第 3 段 W5：@JavascriptInterface。
   test_js_interface_hir_marker();
+  // 第 3 段 W11：W10 desugar 精确匹配 + @code 限制（HIR 层）。
+  test_java_desugar_exact_match_string_overload();
+  test_java_desugar_exact_match_class_overload();
+  test_java_inherited_method_td_i_102();
+  test_java_inherited_method_cast_ok();
+  test_java_settext_ambiguity_td_i_102();
+  test_java_append_unique_overload_ok();
+  test_java_null_arg_no_overload_td_i_102();  // 第 3 段 W11：L11
+  test_java_settext_int_overload_ok();  // 第 3 段 W11
+  test_java_string_plus_string_hir_ok();  // 第 3 段 W11：P2 正向
+  test_java_char_literal_hir_ok();  // 第 3 段 W11：P6b 正向
+  test_java_chained_call_mangled_local_hir();
   std::cout << "hir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

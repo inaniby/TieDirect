@@ -2263,6 +2263,12 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     if (be->target != nullptr) {
       NameContext nctx{ctx.unit, ctx.cls, nullptr, ctx.file_path};
       target_type = checker_.resolve_type_ref(*be->target, nctx);
+      // 第 3 段 W11：绑定类简单名（Context / TextView）不在
+      // resolve_type_ref 的搜索域内（同 Cast 分支的 java_type_from_ref
+      // 先行），须回退到绑定表；否则 target_type 为空、IR 建造器在
+      // Belongs 分支解引用崩溃（W11 测试暴露）。
+      if (target_type == nullptr)
+        target_type = desugar_.java_type_from_ref(be->target);
     }
     out->target_type = desugar_.subst_type(target_type, ctx);
     if (be->expr != nullptr) out->object = lower_expr(be->expr, ctx);

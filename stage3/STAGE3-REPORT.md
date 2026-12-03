@@ -2544,3 +2544,265 @@ JNI_OnLoad 作测试 setup 路径，注释准确）、
   现场构造；若构造本身有问题，先调构造，不记编译器失败。
 - **apksigner 对自签包报 v1 JAR 形式 `false`**：签名器自第 2 段即此
   形态；tiecc V-S1 验 v1 通过；非 W10 回归。
+
+## W11：套件补齐（新增 ≥120 例 + 全量复验 + 黄金测试与真机门禁归属复核）
+
+### 交付
+
+- **新增 120 个 CHECK**（4197 式计数单位；另有 parser 16 个断言不计入
+  该总数，因 parser 在 `run_all.py` 里按金标数计）：sema +12
+  （142→154）、hir +12（33→45）、ir +19（132→151）、
+  backend-aarch64 +12（825→837：内部 782→794，外部 43 不变）、
+  manifest +11（127→138）、dex +54（1587→1641：
+  carrier_templates 344→362、dex_emit 758→766、dex_verify 135→138、
+  ir_to_dalvik 35→44、multidex 291→307、resources-dex 24 不变）。
+  其余套件未动：lexer 7、parser 金标 9、binding 164、packaging 251、
+  cli 100、permission 5、runtime 814、e2e 1。**全量 4317/4317，
+  0 失败**（计数方法见下）。
+- **探针先行**：补测试前用 `tiecc build-apk` 在探针工程上把 W10
+  报告的每条 @code 限制逐条复测一遍（探针 `/tmp/w11-probe/`，不入
+  库），以实测诊断码为准写测试；三处与 W10 报告不符（见偏差 1–3）。
+- **测试暴露的 4 个实现 bug 均已修**（只修测试暴露的 bug，不加新
+  功能；详见偏差 4–7）：
+  1. `build_carriers` 锚点缺口（JS-only / 纯 @code 程序的 DEX 缺
+     `TieDirectActivity`，后者甚至无 DEX 且静默成功）。
+  2. `emit_move` 宽寄存器截断（dest/src ≥ 16 的 move 全错编）。
+  3. Belongs 目标未决议导致 IR 构建器段错（无空 guard）。
+  4. 校验器 id 表 / class_data 上限比发射器小 1（65535 vs 65536）。
+- **E-6 已覆盖**：恰 65,536 个方法引用与恰 65,536 个字段引用的单
+  dex 成功发射各一例（方法侧 32,768 名 × 2 重载、字段侧 256 类 ×
+  256 同名段；建表 ~620ms、发射 ~1.3s）；另补分包器边界对（方法与
+  字段各一对：恰 65,535 → 单 dex、恰 65,536 → 分 2 dex，见偏差 8）。
+
+### 全量复验（计数方法）
+
+- 与 W9/W10 同法：`tests/run_all.py` 的 600 秒单套件超时容不下
+  dex（单跑约 11 分钟），故各套件分跑汇总；日志
+  `~/workspace/runall-w11-final-<suite>.log` + 汇总
+  `~/workspace/runall-w11-final-summary.log`。基线复验日志另存
+  `~/workspace/runall-w11-baseline-<suite>.log`（4197/4197 已核）。
+- 分项：lexer 金标 7/7、parser 金标 9/9、sema 154/154、hir 45/45、
+  ir 151/151、backend-aarch64 内部 794 + 外部 43、binding 164
+  （105 + 17 + 42）、manifest 138/138、packaging 251/251、
+  dex TOTAL 1587→1641（carrier 362 + emit 766 + verify 138 +
+  ir_to_dalvik 44 + multidex 307 + resources-dex 24）、cli 100、
+  permission 5、runtime 814、e2e 1。合计 **4317**。
+- 构建目录 `/tmp/tiedirect-s2`（VM 替换后重建；工具链按
+  `~/AGENTS.md` 重装后 `aster doctor` 13 ok / 0 warnings）。
+  提交前恢复跑套件改动的已跟踪编译产物；构建产物与 APK 不入库。
+
+### 新增测试一览（按套件）
+
+- **sema（12）**：L4 子类型无隐式转换、L8 `Object o = null`、
+  L12 裸 Java 静态调用、L10a 点式内部类、L10b `$` 式内部类、
+  L3 sema 放行（HIR 层报错）、L2 `String + String` 正向、L6
+  `char c = 'x'` 正向、P8 null 字面量、P12 `#问候框` 赋 TextView、
+  P12b 指代类字段正向、P4 `#问候框` 赋父类 View。
+- **hir（11）**：W10 修 1 两重载精确匹配（String / Class）、L3
+  继承方法、L3b 强转后正向、setText 歧义、append 唯一重载正向、
+  L7 链式调用错切位置、L11 `setText(null)`、setText(int) 正向、
+  P2 串联正向、P6b 字符正向。
+- **ir（18）**：W10 修 2 Cast/Belongs 目标进 stubs（各一）+
+  CheckCast 结果临时变量各异、W10 修 1 String/Class 重载签名、
+  P1 静态字段、P2c `String + int`、P10b `String + #引用`、P15
+  裸字段、W6b 嵌套体内 `addJavascriptInterface`、W6 A 形态
+  （创建完毕）字段桥、L7 链式调用 IR 落点、P3 `#引用` 作接收者、
+  P11 生命周期覆写里 `#引用` 作接收者、P6 `String s = 'x'`、
+  P2 `String + String` 正向、P6b `char` 正向、P2b `String +`
+  变量正向。
+- **dex（13）**：ir_to_dalvik move-result dest ≥ 16（W10 修 +
+  emit_move 修）、carrier `$Code` 持有者-only 牵出 Activity、
+  JS-only 牵出 Activity、JS + `$Code` 组合 3 类、Task 捕获
+  TD-D-107、Ptr 捕获 TD-D-107、emit 方法/字段恰 65,536、
+  verify move/from16 三形态往返、multidex 方法/字段边界各一对。
+- **backend-aarch64（2）**：`emit_check_cast` 先物化结果再检查
+  （mov → CBZ → vtable ldr 顺序 + `td_panic_cast` CALL26 重定位）、
+  P5 `#this.setTitle` → TD-N-201。
+- **manifest（9）**：MFT-346 子类钉死（绝对名 + 相对名）、重复
+  activity 警告（2 节点 + 3 节点两例）、activity-alias → MFT-301、
+  provider authorities 单段正向 / 空串 MFT-347 / 多段正向、
+  重复 service 不报 MFT-394（只跟踪 activity）。
+- **parser（7）**：多字符 `'ab'` → TD-F-201、空 `''` → TD-F-201、
+  `'x'` 正向、`"it's"` 正向、链式 `#引用` 调用解析为单 B 形态、
+  `String + String` 正向、`String +` 变量正向。
+
+### 补齐清单逐项打勾（W1–W10 各节“已知遗留 / 未覆盖”核对）
+
+| # | 来源 | 缺口 | 结果 |
+|---|---|---|---|
+| 1 | W10 遗留 | @code 四项修的单元测试 | ✅ 已补（见上；desugar 精确匹配、Cast/Belongs stubs + CheckCast 结果临时变量、dex move-result、aarch64 `emit_check_cast`） |
+| 2 | W10 遗留 / W7 / W8 | E-6 恰 65,536 单 dex 成功发射 | ✅ 已补（方法 + 字段各一例；另补分包器边界对） |
+| 3 | W10 报告 | @code 限制逐条用例（单引号 / `+` 子集 / 静态字段 / 只查本类方法 / 无子类型隐式转换 / `#this` 只在生命周期覆写里决议） | ✅ 已补（P1/P2/P2b/P2c/P3/P4/P5/P6/P6b/P6c/P7/P8/P9/P10b/P11/P12/P12b/L3/L3b/L10a/L10b/L11；三处与 W10 报告不符见偏差 1–3） |
+| 4 | W4 遗留 | 裸 Java 静态调用 TD-F-301、方法体内裸字段名须写 `本对象.字段` | ✅ 已补（sema L12、ir P15；只钉口径，未改语义） |
+| 5 | W6 遗留 | 字段桥对象与嵌套体内的 `addJavascriptInterface` 不包装、A 形态报 TD-I-102 | ✅ 已补（ir：W6b 嵌套、W6 A 形态创建完毕；W6a 字段桥在生命周期内已有 `test_js_wrap_dex_boundary`（W6），本轮补 A 形态对照） |
+| 6 | W9 遗留 | MFT-346“或其子类”收紧口径 | ✅ 已补（绝对名 + 相对名子类均报 MFT-346，钉死精确名口径） |
+| 7 | W9 遗留 | 重复组件声明、activity-alias、authorities | ✅ 已补（见 manifest 一览；重复 service 不报 MFT-394 亦钉死） |
+| 8 | W8 遗留 | mipmap/raw/font 不进白名单 | ✅ 早已覆盖（`tests/binding/test_resources.cpp:119-122` 白名单拒绝 + 213-214 mipmap 行跳过；本轮核对打勾，不新增） |
+| 9 | W8 遗留 | `android_` 数组成员取 0 | ✅ 早已覆盖（`tests/binding/test_resources.cpp:154`；本轮核对打勾） |
+| 10 | W5 遗留 | 项 132 vs 114、项 134 比 ART 严 | ✅ 早已覆盖（项 132 属项 114 已覆盖，`test_annotations_directory_indices`；项 134 为已记录偏差；本轮核对打勾） |
+| 11 | W2 遗留 | 校验器 handler-entries 近似 | ✅ 早已覆盖（`test_try_dex_passes` / `test_try_assertions`，`tests/dex/test_dex_verify.cpp:1021/1029`；本轮核对打勾） |
+| 12 | W3 遗留 | Task/Ptr 捕获 → TD-D-107 | ✅ 已补（carrier：Task 与 Ptr 各一例） |
+| 13 | W8 偏差 9 | BND-118（第 2 段遗留） | ❌ 未补——第 2 段既有局限，无新增口径可钉；记入已知遗留，不修 |
+| 14 | W1 | `fragment_is_subset` 字符串字面量误判（B 形态预存） | ❌ 未补——有意不钉：钉死一个误判等于把错误行为锁进套件；记入已知遗留，不修 |
+| 15 | W4 遗留 | 内联 finally 在 try 区内的局限、DEX 绑定调用重载决议近似、B 形态实参求值顺序 | ❌ 未补——设计已记录的近似，无可诊断的码；只记入已知遗留 |
+| 16 | W7 | dex-cache 计时收益 | ❌ 未补——第 4 段事，不可主机测试；记入已知遗留 |
+| 17 | W10 遗留 | V14 冷启动 | ❌ 未补——设计缺口，真机门禁（W12 V14）；主机不可验 |
+| 18 | W10 遗留 | apksigner 对自签包报 v1 JAR 形式 `false` | ❌ 未补——签名器自第 2 段即此形态，非回归；只记录 |
+| 19 | CLI | 无已记录的 CLI 缺口可补 | ❌ 未补——W10 的 diagnose/build-apk 首错差异是已知局限，钉死它等于锁死差异；见偏差 12 |
+
+### 黄金测试与真机门禁归属表
+
+- 黄金文件总数 **38**（另有 16 个输入文件）：backend-aarch64
+  `expected/` 5（debugline、disasm、relocs、sections、symbols）、
+  binding `expected/` 1（`annotation-1.3.0.jar.classes`）、hir
+  `expected/` 8（含 5 个 Java 金标：java_anon_onclick、
+  java_anon_runnable、java_lambda、java_lifecycle、java_try）、ir
+  `expected/` 6（问候 + 同 5 个 Java `.tir`）、lexer `expected/` 7
+  （+7 输入）、manifest `expected/` 1（manifest-basic.txt）、
+  packaging `expected/` 1（apk-entries.txt）、parser `expected/` 9
+  （+9 输入）。
+- **主机覆盖 38 / 38**：全部 38 个金标比较的都是主机产出的编译器
+  输出与期望文件，无需真机；本轮全量复验中 lexer 7/7、parser 9/9
+  均过，其余金标由所属套件的 `run_tests.py` 覆盖（hir/ir 的金标
+  比较在各自 runner 内；backend-aarch64 的 5 个外部金标由
+  `run_tests.py` 的外部段覆盖，43 例全过；binding/manifest/
+  packaging 的金标文件由各自套件的测试读取）。
+- **真机门禁金标 0**：没有任何一个金标只能真机验。
+- **V8–V19（12 项）无金标覆盖**：它们是 `stage3/W12-CHECKLIST.md`
+  里的行为型真机门禁（V8–V12 DEX/权限/返回键、V13 资源、V14 冷
+  启动、V15 启动活动并等待返回、V16 按键/触摸、V17 WebView/JS、
+  V18 篡改包、V19 overlay），不在金标体系内，归 W12 由用户真机
+  验收；其中 V18 的主机部分已有 packaging v23 测试覆盖，V13 的
+  资源值部分已有 CLI res-verbose-line 等测试覆盖——其余部分仍是
+  真机门禁，不得说成已验证。
+- **缺口 0**：金标体系无未覆盖项；W11 未给任何金标新增文件（本轮
+  新增的都是手写断言测试，金标文件数不变）。
+
+### 偏差（实现与设计 / 与 W10 报告不符，逐条）
+
+1. **W10 报告 P1 误记 TD-F-301**：静态字段作 Java 变量初值
+   （`TextToSpeech.QUEUE_FLUSH`）实测报 **TD-I-102**“局部变量
+   'TextToSpeech' 无槽位（HIR 不一致）”。机制：解析器产
+   `FieldAccessExpr`（对象 = 标识 `TextToSpeech`）；sema 因
+   `stdlib/TextToSpeech.t:24` 定义同名 Tie 类而放行（字段访问落
+   到“未知 Java 字段：W4 决议；W2 不报错”，不报错）；HIR 把对象当
+   局部读，IR 报无槽位。无同名 Tie 类时 sema 报 TD-F-301（另一
+   路径）。测试按实测 TD-I-102 写（含本地空类夹具复现探针路径）。
+2. **W10 报告 P2（“`+` 在子集外”）不准确**：`String + String`
+   与 `String + String` 变量均构建通过（走 `td_string_concat`）；
+   只有 `String + int`（P2c）与 `String + #引用`（P10b）报
+   TD-I-103（IR 校验 `ir_verify.cpp:948` 实参类型不一致）。测试
+   按实测写：P2/P2b 正向，P2c/P10b 负向。
+3. **W10 报告 P6 误记 TD-F-201**：`String s = 'x'` 实测报
+   **TD-I-103**“store_local 值类型与槽位类型不一致”；TD-F-201
+   “字符字面量只能含一个字符”的真实触发是多字符 `'ab'` 与空
+   `''`（webview 页 JS `'世界'` 是 2 字符，属此例）。测试按实测写。
+4. **build_carriers 锚点缺口（W11 修，测试暴露）**：
+   `src/backend-dex/carrier_templates.cpp` 的 `build_carriers` 里，
+   早退 `if (!want_activity && !want_receiver && !want_templates
+   && !want_js) return set;` 跑在 `attach_synthetic_classes`（加
+   $Code 持有者）之前，且 `want_js` 算出后从未并入
+   `want_activity`（`if (want_templates || want_receiver)
+   want_activity = true;` 漏了 JS），与 W5 报告自述的规则“任一
+   载体类都须 TieDirectActivity 作锚点”及 W8 的 R 类锚点推理
+   相矛盾。后果（均探针证实）：(a) JS-only 程序 DEX 只有 2 类
+   （JS 类 + $Code 持有者），无 TieDirectActivity，打包自验报
+   MFT-341（fail-closed）；(b) 纯 @code 程序 `emit_dex()` 返空
+   （`carriers.classes.empty()` → 无 DEX），APK 不含 classes.dex
+   却**静默构建成功**——$code 方法不存在，原生 CallCode 运行时跳
+   过（C-N40 哲学），与 W4 设计 §3.4（@code → `$code$<N>` DEX
+   方法）相矛盾。修：加 `want_code = !ir.code_holders.empty()`，
+   并入 OR（`want_templates || want_receiver || want_js ||
+   want_code`），早退条件加 `!want_code`。另：`needs_activity`
+   （:903）亦不覆盖 $code 持有者与 JS 接口（只覆盖事件/绑定引用/
+   合成类/生命周期覆写）。测试更新：`test_js_interface_class_shape`
+   1→2 类 + Activity 断言（旧注释把“JS 实例不需 Activity”与
+   “DEX 不需 Activity 类”混为一谈，MFT-341 探针证伪后者）；
+   `test_emit_annotation_round_trip` 同改。
+5. **emit_move 宽寄存器截断（W11 修，测试暴露）**：
+   `src/backend-dex/ir_to_dalvik.cpp` 的 `emit_move` 恒用 12x
+   （4 位寄存器），dest/src ≥ 16 的 move 全错编（接收者合法化、
+   返回 move、W10 的 move-result 中转 move 均受影响——W10 的修只
+   覆盖了 move-result 本身）。探针：13 个哑 ConstInt 临时变量 +
+   CallVirtual 结果 temp 13（→v16）时，接收者合法化编成
+   move-object v0, v3（应为 v0, v19）、中转编成 v0, v1（应为
+   v16, v0）、返回编成 v1, v1（应为 v17, v16）。修：两寄存器均
+   < 16 走 12x；否则 dest < 256 走 from16（22x：0x02/0x05/0x08，
+   两长度表 `dex_emit.cpp:26` 与 `dex_verify.cpp:23` 同补）；
+   dest ≥ 256 报 TD-I-102（fail-closed，/16 的 32x 形态未从仓内
+   资料核实，不猜，记入已知遗留）。校验器对 move 不做寄存器类型
+   追踪（只查长度、move-result 紧邻、返回一致性、invoke 实参数/
+   寄存器、引用界），故错编能通过自验——overlay-demo 在 W10
+   通过即因此。
+6. **Belongs 目标未决议崩溃（W11 修，测试暴露）**：HIR 的
+   Belongs 分支（`src/hir/hir_builder.cpp:2254`）只用
+   `checker_.resolve_type_ref`（不查 Java 绑定表），简单名
+   `Context` 决议为 null；IR 构建器（`src/ir/ir_builder.cpp:1902`）
+   解引用 `e.target_type->qualified_name` 无空 guard → 段错
+   （rc=139）。Cast 分支无此问题（用 sema 算好的 `expr_type`，
+   其 `check_java_expr` 的 Cast 分支先试绑定表感知的
+   `java_type_from_ref`；且 `ir_type_from(nullptr)` 本身空安全）。
+   修两处：(a) HIR Belongs 分支在 `resolve_type_ref` 为 null 时回
+   退 `desugar_.java_type_from_ref`（该方法由 private 改 public，
+   `src/hir/desugar.h`）；(b) IR Belongs 分支空 guard，null 时报
+   TD-I-102“属于 目标类型未决议（HIR 不一致）”并返回（fail-closed）。
+7. **校验器 id 表 / class_data 上限差一（W11 修，E-6 测试暴露）**：
+   发射器允 65,536 引用（`kMaxRefCount = 65536`，
+   `src/backend-dex/dex_emit.cpp:308`，超限报 TD-D-102），校验器
+   项 17（`src/backend-dex/dex_verify.cpp:411-414`）却拒任何
+   > 65,535 的 id 表，class_data 检查（~1538 行）亦拒单类
+   > 65,535 字段/方法。修：两处 65535→65536（文案同步）；type_list
+   上限（:498，`n > 65535`）有意未动（不在 E-6 路径上，65,536
+   项 type_list 非现实情形）。另：恰 65,536 测试的构造约束——
+   65,536 个不同方法名会使 STRING 表本身超限，故方法侧用
+   32,768 名 × `()V`/`(I)V` 两重载、字段侧用 256 类 × 256 同名段；
+   `make_many_methods_set` 不产隐式 `Object.<init>`（全静态
+   native 方法），计数恰为 n。
+8. **分包器与发射器的上限口径不同（设计内在，非 bug）**：分包器
+   用 `kMultidexLimit - 1` = 65,535 作单 dex 保守上限
+   （`src/backend-dex/multidex.cpp:190/304/371/394`，
+   `kMultidexLimit = 65536`，`multidex.h:51`），发射器硬上限
+   65,536。故恰 65,536 引用在分包器必分 2 dex（测试钉死），与
+   E-6“恰 65,536 单 dex 成功发射”并存——E-6 测发射器单 dex
+   能力，分包器另有保守上限。
+9. **字段类型不认 Java 名（实现现状，测试钉死）**：Tie 字段声明
+   里写简单名 `WebView` 或全限定名 `android.webkit.WebView` 均
+   报 TD-F-301（字段类型走 Tie 解析，不查绑定表）；须用
+   `@指代类` 使结绳限定名与 Java 限定名逐字一致（stdlib/WebView.t
+   同款：包名 `android.webkit` + 类 `WebView` +
+   `@指代类("android/webkit/WebView")`），字段写简单名即解析到
+   该指代类。P12b 正向测试用此夹具；P12/P4 负向测试用本地
+   `文本框` 类（无指代类，类型不一致 → TD-F-302）。
+10. **链式调用错切在 B 形态分类，不在解析器**：`#标题.getContext().
+    getSystemService("window")` 解析为正确的嵌套 CallExpr AST
+    （`--dump-ast` 证实；`call_tail_ok` 允链式尾）；`try_b_shape`
+    因接收者含 # 而接纳为 B，`parse_call_fragment` 把实参切成
+    `). getSystemService ( "window"`，`desugar_code` 将其作
+    `HirExpr::Kind::Local`，IR 报 TD-I-102。HIR 测试钉错切位置
+    （dump 含该错切局部名），IR 测试钉落点。不修（W11 只钉测试）。
+11. **`test_js_interface_class_shape` 与
+    `test_emit_annotation_round_trip` 的断言更新**（见偏差 4）：
+    均为 1→2 类 + Activity 断言；旧断言“仅 JS 类，不牵出
+    Activity”与 MFT-341 探针证据相矛盾，已改。
+12. **CLI 未新增**：见补齐清单第 19 项。另：`tiecc diagnose` 不接受
+    `--android-jar`（CLI-001），探针期间确认，属已知 CLI 口径，
+    未钉测试（diagnose 的首错语义与 build-apk 不同，见 W10 报告；
+    钉死差异等于锁死差异）。
+
+### 已知遗留（W12 接管 / 本轮发现的缺口，不修）
+
+- **W1 `fragment_is_subset` 字符串字面量误判**：B 形态预存，钉死
+  等于锁死错误行为；不修，留待 B 形态重整时处理。
+- **W4 遗留未动**：内联 finally 在 try 区内的局限、DEX 绑定调用
+  重载决议近似、B 形态实参求值顺序（设计已记录近似，无可诊断的码）。
+- **W7 dex-cache 计时收益**：第 4 段事。
+- **W10 V14 冷启动**：设计缺口，W12 V14 真机门禁。
+- **apksigner 对自签包报 v1 JAR 形式 `false`**：签名器自第 2 段即
+  此形态，非回归。
+- **BND-118**：第 2 段既有局限。
+- **emit_move dest ≥ 256**：报 TD-I-102（fail-closed）；/16 的 32x
+  形态未从仓内资料核实，不猜；若将来需 256+ 寄存器，先核形态再做。
+- **校验器 type_list 上限 65535 未动**：不在 E-6 路径上（见偏差 7）。
+- **校验器对 move 不做寄存器类型追踪**：已知弱项（见偏差 5），不修。
+- **V8–V19 真机验收仍在 W12**：本轮全部为住机套件/自验通过，
+  未作真机验证；W4/W6 的 APK 只作主机端到端证据，未发用户上机。

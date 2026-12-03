@@ -1902,6 +1902,12 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
     case HirExpr::Kind::Belongs: {
       IrValue value = lower_expr(*e.object, st);
       if (failed_) return IrValue{};
+      // 第 3 段 W11：目标类型未决议时 fail-closed（TD-I-102），不得
+      // 解引用空 target_type（W11 测试暴露的段错误）。
+      if (e.target_type == nullptr) {
+        error(e.range, "属于 目标类型未决议（HIR 不一致）");
+        return IrValue{};
+      }
       // Stage-3 W10: same external-stub registration as Cast above
       // (IsInstance targets are checked against the module class
       // table the same way).

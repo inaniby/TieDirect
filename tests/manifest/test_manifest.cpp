@@ -1465,6 +1465,190 @@ int main(int argc, char** argv) {
     }
   }
 
+  // 18. Stage 3 (W11): MFT-346 子类口径钉死、MFT-394 重复组件、
+  // activity-alias 白名单、单段 authority 宽容。
+  {
+    auto recv_frag = [](const std::string& attrs,
+                        const std::string& inner) {
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content = "<receiver " + attrs + ">" + inner + "</receiver>";
+      return frag;
+    };
+    auto gen = [](ManifestDecl decl, Diagnostics* d) {
+      return generate_manifest_axml(decl, EmptyBindings(), *d);
+    };
+    // MFT-346 子类口径：设计写“或其子类”，实现按精确名执行。形似
+    // 子类的派生名 TieDirectReceiverSub 仍报 MFT-346（钉死当前口径，
+    // 不要擅自放宽为前缀匹配）。
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\"com.example.TieDirectReceiverSub\" "
+          "android:exported=\"true\"",
+          "<intent-filter><action "
+          "android:name=\"com.example.test.PING\" />"
+          "</intent-filter>"));
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-346"),
+            "w11: static receiver subclass-like name -> MFT-346");
+    }
+    // 同上，相对名 .TieDirectReceiverSub 同样 MFT-346。
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\".TieDirectReceiverSub\" "
+          "android:exported=\"true\"",
+          "<intent-filter><action "
+          "android:name=\"com.example.test.PING\" />"
+          "</intent-filter>"));
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-346"),
+            "w11: static receiver relative subclass-like -> MFT-346");
+    }
+    // MFT-394：同一 activity 声明两次 → 警告（非错误，清单仍生成），
+    // 且两个节点都进清单（实现只警告不去重，见 manifest_gen.cpp）。
+    {
+      ManifestDecl decl = BasicDecl();
+      for (int i = 0; i < 2; ++i) {
+        ManifestFragment frag;
+        frag.node = "application";
+        frag.content =
+            "<activity android:name=\"com.example.Second\" "
+            "android:exported=\"true\" />";
+        decl.fragments.push_back(frag);
+      }
+      Diagnostics d;
+      std::vector<uint8_t> axml = gen(decl, &d);
+      Check(!axml.empty() && !d.has_errors() && HasCode(d, "MFT-394"),
+            "w11: duplicate activity -> MFT-394 warning, AXML still emits");
+      int count = 0;
+      if (!axml.empty()) {
+        AxmlElement root;
+        Diagnostics d2;
+        if (read_axml(axml, &root, d2)) {
+          std::function<void(const AxmlElement&)> walk =
+              [&](const AxmlElement& e) {
+                if (e.name == "activity" &&
+                    e.attr_value(kAndroidNamespace, "name") ==
+                        "com.example.Second")
+                  ++count;
+                for (const auto& c : e.children) walk(c);
+              };
+          walk(root);
+        }
+      }
+      Check(count == 2, "w11: duplicate activity both nodes in AXML");
+    }
+    // activity-alias 不在白名单内 → MFT-301（W9 遗留的 C5 覆盖缺口）。
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<activity-alias android:name=\"com.example.Alias\" "
+          "android:targetActivity=\"com.example.Second\" "
+          "android:exported=\"true\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-301"),
+            "w11: activity-alias fragment -> MFT-301");
+    }
+    // 单段 authority 被接受（正向，钉死当前宽容口径；MFT-347 只查
+    // 缺失/空，不查段数）。
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<provider android:name=\"com.example.Prov\" "
+          "android:authorities=\"prov\" "
+          "android:exported=\"false\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(!gen(decl, &d).empty() && !d.has_errors(),
+            "w11: provider single-segment authority accepted");
+    }
+    // MFT-394 只跟踪 activity：同一 service 声明两次不警告（钉死
+    // 当前口径；实现里 seen_activities 只记 activity 名）。
+    {
+      ManifestDecl decl = BasicDecl();
+      for (int i = 0; i < 2; ++i) {
+        ManifestFragment frag;
+        frag.node = "application";
+        frag.content =
+            "<service android:name=\"com.example.Svc\" "
+            "android:exported=\"false\" />";
+        decl.fragments.push_back(frag);
+      }
+      Diagnostics d;
+      std::vector<uint8_t> axml = gen(decl, &d);
+      Check(!axml.empty() && !d.has_errors() && !HasCode(d, "MFT-394"),
+            "w11: duplicate service -> no MFT-394");
+    }
+    // MFT-347：authorities 属性为空串同样报错（与缺失同码）。
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<provider android:name=\"com.example.Prov\" "
+          "android:authorities=\"\" "
+          "android:exported=\"false\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-347"),
+            "w11: provider empty authorities -> MFT-347");
+    }
+    // 多 authorities（逗号分隔）被接受（正向）。
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<provider android:name=\"com.example.Prov\" "
+          "android:authorities=\"com.example.prov;com.example.prov2\" "
+          "android:exported=\"false\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(!gen(decl, &d).empty() && !d.has_errors(),
+            "w11: provider multiple authorities accepted");
+    }
+    // MFT-394：同一 activity 声明三次 → 警告，且三个节点都进清单。
+    {
+      ManifestDecl decl = BasicDecl();
+      for (int i = 0; i < 3; ++i) {
+        ManifestFragment frag;
+        frag.node = "application";
+        frag.content =
+            "<activity android:name=\"com.example.Second\" "
+            "android:exported=\"true\" />";
+        decl.fragments.push_back(frag);
+      }
+      Diagnostics d;
+      std::vector<uint8_t> axml = gen(decl, &d);
+      Check(!axml.empty() && !d.has_errors() && HasCode(d, "MFT-394"),
+            "w11: triple activity -> MFT-394 warning, AXML still emits");
+      int count = 0;
+      if (!axml.empty()) {
+        AxmlElement root;
+        Diagnostics d2;
+        if (read_axml(axml, &root, d2)) {
+          std::function<void(const AxmlElement&)> walk =
+              [&](const AxmlElement& e) {
+                if (e.name == "activity" &&
+                    e.attr_value(kAndroidNamespace, "name") ==
+                        "com.example.Second")
+                  ++count;
+                for (const auto& c : e.children) walk(c);
+              };
+          walk(root);
+        }
+      }
+      Check(count == 3, "w11: triple activity all nodes in AXML");
+    }
+  }
+
   printf("manifest: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }

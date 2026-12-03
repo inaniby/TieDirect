@@ -1314,6 +1314,107 @@ void test_code_a() {
         "结束 类\n");
     expect_error(r, "TD-F-201", "code_a TD-F-201 break outside loop");
   }
+  // ---- 第 3 段 W11：@code 限制（解析层）----
+  // 多字符字面量 'ab' → TD-F-201“字符字面量只能含一个字符”。
+  // W10 报告称“单引号当字符字面量”报 TD-F-201，实测须多字符才触发
+  // （单字符 'x' 合法；见 W11 报告 P6/P13）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            char c = 'ab';\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_error(r, "TD-F-201", "code_a TD-F-201 multi-char literal");
+  }
+  // 链式 #引用调用在解析层即被归为 B 形态 CodeStmt（call_tail_ok 允
+  // 许链式尾巴，try_b_shape 以接收者含 # 为据接纳）——错切发生在
+  // desugar，不在解析器；此处只钉解析形态。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            #标题.getContext().getSystemService(\"window\");\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a chained hash call");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 1, "code_a chained: one code stmt");
+    const CodeStmt* call = stmts.empty()
+                               ? nullptr
+                               : dynamic_cast<const CodeStmt*>(stmts[0]);
+    check(call != nullptr && call->form == CodeForm::CallExpr,
+          "code_a chained: B form CallExpr");
+    check(call != nullptr &&
+              call->fragment.text.find("getSystemService") !=
+                  std::string::npos,
+          "code_a chained: fragment keeps getSystemService");
+  }
+  // 双引号字符串内的单引号合法（P6c 正向）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            String s = \"it's\";\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_ok(r, "code_a single quote in string");
+  }
+  // 空字符字面量 '' → TD-F-201（与 'ab' 同码，字符数须恰为一）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            char c = '';\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_error(r, "TD-F-201", "code_a TD-F-201 empty char literal");
+  }
+  // 单字符字面量 'x' 解析通过（P6b 正向，解析层）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            char c = 'x';\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_ok(r, "code_a single char literal ok");
+  }
+  // 字符串串联解析通过（P2 正向，解析层）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            String s = \"a\" + \"b\";\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_ok(r, "code_a string concat ok");
+  }
+  // 字符串 + 变量解析通过（P2b 正向，解析层）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            String a = \"你好\";\n"
+        "            String s = \"问候：\" + a;\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_ok(r, "code_a string concat with var ok");
+  }
 }
 
 void test_errors() {

@@ -991,6 +991,103 @@ void test_const_int_large() {
   }
 }
 
+// 第 3 段 W11：W10 `emit_check_cast` 先物化结果再检查。函数 强转
+// (obj: 主窗口): 主窗口，体为 CheckCast（操作数 Param x0，结果临时
+// 变量 t0 → x9）+ Return。断言 .text 词序：物化 mov（ORR）在首个 CBZ
+// 之前，CBZ 在虚表 ldr 之前，且有 CALL26（283）重定位到 td_panic_cast。
+// 目标类即主窗口自身（emit_vtable_chain 的 is_subclass_or_self 自反）。
+// 注意：操作数经暂存 x16（operand_reg 的 kScratchReg0），故物化为
+// mov x9, x16（0xAA1003E9），CBZ 与 ldr 的基址也是 x16
+// （ldr x16,[x16,#0] = 0xF9400210）。
+void test_call_binding_td_n_201() {
+  // P5：#this.setTitle("x") 在创建完毕里 → 绑定调用（CallBinding）→
+  // 原生后端第 2 阶段交付，TD-N-201“JNI 桥接未实现”。这是后端层
+  // 的落点；探针在 build-apk 全链路上看到同一码（见 W11 报告）。
+  IrModule mod = make_greeting_module();
+  const IrType window_ty = class_ty(kWindow);
+  IrFunction fn;
+  fn.qualified_name = std::string(kWindow) + ".创建完毕";
+  fn.class_name = kWindow;
+  fn.signature = sig(ty(IrTypeKind::Void), {}, true, window_ty);
+  IrInstruction cb = instr(IrOp::CallBinding, range(0, 1));
+  cb.symbol = "bind<0>:活动.setTitle";
+  cb.has_signature = true;
+  cb.signature =
+      sig(ty(IrTypeKind::Void), {ty(IrTypeKind::Text)}, true, window_ty);
+  IrInstruction ret = instr(IrOp::Return);
+  fn.blocks.push_back(block(0, {cb, ret}));
+  mod.functions.push_back(fn);
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(diags.has_errors());
+  bool found = false;
+  for (const Diagnostic& d : diags.all()) {
+    if (d.code == "TD-N-201" &&
+        d.message.find("JNI 桥接未实现") != std::string::npos)
+      found = true;
+  }
+  CHECK(found);
+}
+
+void test_check_cast_materialize_first() {
+  IrModule mod = make_greeting_module();
+  const IrType window_ty = class_ty(kWindow);
+  IrFunction fn;
+  fn.qualified_name = std::string(kWindow) + ".强转";
+  fn.class_name = kWindow;
+  fn.signature = sig(window_ty, {window_ty});
+  fn.params = {IrParam{"obj", window_ty, 0}};
+  fn.range = range(0, 12);
+  IrInstruction chk = instr(IrOp::CheckCast);
+  chk.result = temp(0, window_ty);
+  chk.operands = {param_value(0, window_ty)};
+  chk.class_name = kWindow;
+  IrInstruction ret = instr(IrOp::Return);
+  ret.operands = {temp(0, window_ty)};
+  fn.blocks.push_back(block(0, {chk, ret}));
+  mod.functions.push_back(fn);
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  const ElfSectionInfo* text =
+      elf.find(".text." + mangle_name(fn.qualified_name));
+  CHECK(text != nullptr);
+  if (text == nullptr) return;
+  std::vector<uint8_t> code = elf.section_bytes(*text);
+  std::vector<uint32_t> words;
+  for (size_t i = 0; i + 4 <= code.size(); i += 4) {
+    words.push_back(read_u32(code, i));
+  }
+  size_t mov_idx = words.size(), cbz_idx = words.size(),
+         ldr_idx = words.size();
+  for (size_t i = 0; i < words.size(); ++i) {
+    if (words[i] == 0xAA1003E9 && mov_idx == words.size()) mov_idx = i;
+    if ((words[i] & 0xFF000000) == 0xB4000000 && cbz_idx == words.size())
+      cbz_idx = i;
+    if (words[i] == 0xF9400210 && ldr_idx == words.size()) ldr_idx = i;
+  }
+  CHECK(mov_idx < words.size());
+  CHECK(cbz_idx < words.size());
+  CHECK(ldr_idx < words.size());
+  CHECK(mov_idx < cbz_idx);
+  CHECK(cbz_idx < ldr_idx);
+  std::vector<ElfReloc> relocs = read_relocs(elf, ".rela" + text->name);
+  std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+  bool saw_trap = false;
+  for (const ElfReloc& r : relocs) {
+    if (r.type == 283 && r.sym < syms.size() &&
+        syms[r.sym].name == "td_panic_cast") {
+      saw_trap = true;
+    }
+  }
+  CHECK(saw_trap);
+}
+
 void test_entry_found(const std::string& out_dir) {
   IrModule mod = make_greeting_module();
   Diagnostics diags;
@@ -1858,6 +1955,8 @@ int main(int argc, char** argv) {
   test_regalloc();
   test_encoders();
   test_const_int_large();
+  test_check_cast_materialize_first();  // 第 3 段 W11
+  test_call_binding_td_n_201();  // 第 3 段 W11：P5
   test_entry_found(out_dir);
   test_entry_fallback_name();
   test_entry_missing();

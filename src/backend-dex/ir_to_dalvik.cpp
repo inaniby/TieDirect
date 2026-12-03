@@ -18,8 +18,11 @@ namespace {
 // every opcode emitted here (a cross-check test asserts this).
 constexpr uint16_t kOpNop = 0x00;
 constexpr uint16_t kOpMove = 0x01;
+constexpr uint16_t kOpMoveFrom16 = 0x02;
 constexpr uint16_t kOpMoveWide = 0x04;
+constexpr uint16_t kOpMoveWideFrom16 = 0x05;
 constexpr uint16_t kOpMoveObject = 0x07;
+constexpr uint16_t kOpMoveObjectFrom16 = 0x08;
 constexpr uint16_t kOpMoveResult = 0x0a;
 constexpr uint16_t kOpMoveResultWide = 0x0b;
 constexpr uint16_t kOpMoveResultObject = 0x0c;
@@ -209,6 +212,11 @@ uint16_t unit11x(uint16_t op, int a) {
 // 12x format: opcode | (A << 8) | (B << 12). move / arithmetic 23x.
 uint16_t unit12x(uint16_t op, int a, int b) {
   return static_cast<uint16_t>(op | (a << 8) | (b << 12));
+}
+// 22x format: opcode | (A << 8), + 16-bit B. move/from16.
+// unit0 carries the (8-bit) dest, unit1 carries the (16-bit) source.
+uint16_t unit22x(uint16_t op, int a) {
+  return static_cast<uint16_t>(op | (a << 8));
 }
 // 21c format: opcode | (A << 8), + ref index. const-string / const-class.
 uint16_t unit21c(uint16_t op, int a) {
@@ -592,12 +600,27 @@ class Compiler {
 
   void emit_move(uint16_t dest, uint16_t src, const IrType& type) {
     if (dest == src) return;
+    uint16_t op12 = kOpMove;
+    uint16_t op22 = kOpMoveFrom16;
     if (is_wide(type)) {
-      emit(unit12x(kOpMoveWide, dest, src));
+      op12 = kOpMoveWide;
+      op22 = kOpMoveWideFrom16;
     } else if (is_reference(type)) {
-      emit(unit12x(kOpMoveObject, dest, src));
+      op12 = kOpMoveObject;
+      op22 = kOpMoveObjectFrom16;
+    }
+    // 第 3 段 W11：12x 只容 4 位寄存器；任一端 ≥ 16 时须用
+    // move/from16（22x，目标 8 位、源 16 位）。修前一律 12x，
+    // ≥ 16 的寄存器被静默截断（接收者合法化、W10 暂存移动与返回
+    // 移动全错；W11 测试暴露）。
+    if (dest < 16 && src < 16) {
+      emit(unit12x(op12, dest, src));
+    } else if (dest < 256) {
+      emit2(unit22x(op22, dest), src);
     } else {
-      emit(unit12x(kOpMove, dest, src));
+      // dest ≥ 256 仍无宽形态（/16 32x 布局未经仓内源核实，不猜测；
+      // 与 const/return 的 8 位上限同类既有局限）——fail-closed。
+      error(fn_.range, "移动目标寄存器过大（>=256），无法编译为 DEX");
     }
   }
   uint16_t legalize4(uint16_t reg, const IrType& type, uint16_t scratch) {

@@ -330,12 +330,92 @@ static void test_invoke_static_cross_class() {
             "cross-class invoke-static must pass the verifier (item 67)");
 }
 
+// 第 3 段 W11：move-result 目标寄存器 ≥ 16 时的宽移动（W10 修的
+// 补全）。13 个哑临时变量（id 0–12）占 v3–v15，调用结果临时变量
+// id 13 落在 v16。修前 emit_move 一律用 12x 编码，≥ 16 的寄存器
+// 被截断（接收者合法化、W10 暂存移动、返回移动全错）；修后
+// dest < 256 时用 move-object/from16（22x，0x08）。
+static void test_move_result_dest_wide() {
+  IrFunction fn;
+  fn.qualified_name = "测试.调用";
+  fn.class_name = "测试";
+  fn.signature.return_type = class_type("android/content/Context");
+  fn.signature.is_static = true;
+  fn.signature.name = "调用";
+  fn.signature.qualified_name = "测试.调用";
+  fn.params = {IrParam{"tv", class_type("android/widget/TextView"), 0}};
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  for (uint32_t i = 0; i < 13; ++i) {
+    IrInstruction c;
+    c.op = IrOp::ConstInt;
+    c.result = temp_val(i, i32_type());
+    c.result.int_value = static_cast<int64_t>(i);
+    c.range = make_range(0, 10, 1);
+    bb.instructions.push_back(c);
+  }
+  IrInstruction call;
+  call.op = IrOp::CallVirtual;
+  call.symbol = "getContext";
+  call.result = temp_val(13, class_type("android/content/Context"));
+  call.operands = {param_val(0, class_type("android/widget/TextView"))};
+  call.signature.params = {};
+  call.signature.return_type = class_type("android/content/Context");
+  call.range = make_range(0, 10, 1);
+  bb.instructions.push_back(call);
+  IrInstruction ret;
+  ret.op = IrOp::Return;
+  ret.operands = {temp_val(13, class_type("android/content/Context"))};
+  ret.range = make_range(0, 10, 1);
+  bb.instructions.push_back(ret);
+  fn.blocks.push_back(bb);
+  IrModule module;
+  module.module_name = "com.example.demo";
+  Diagnostics diags;
+  CompiledMethod c = compile_ir_to_dalvik(fn, module, nullptr, diags);
+  CHECK(c.ok);
+  CHECK(!diags.has_errors());
+  CHECK(c.registers_size >= 20);
+  if (!c.ok || c.code.empty()) return;
+  // 定位 invoke-virtual（0x6e，3 码元）。
+  size_t inv = c.code.size();
+  for (size_t i = 0; i < c.code.size(); ++i)
+    if ((c.code[i] & 0xFF) == 0x6e) {
+      inv = i;
+      break;
+    }
+  CHECK_MSG(inv + 5 < c.code.size(), "invoke-virtual present with tail");
+  if (inv + 5 >= c.code.size()) return;
+  // invoke 后紧跟 move-result-object v0（0x0c，11x，A=0）。
+  CHECK_MSG(c.code[inv + 3] == 0x000c,
+            "move-result-object must immediately follow invoke");
+  // 再后是 W10 暂存移动：move-object/from16 v16, v0
+  // （22x：unit0 = 0x08 | (16 << 8) = 0x1008，unit1 = src v0）。
+  CHECK_MSG(c.code[inv + 4] == 0x1008,
+            "scratch move must be move-object/from16 to v16");
+  CHECK_MSG(c.code[inv + 5] == 0x0000, "scratch move source must be v0");
+  // 返回移动：move-object/from16 v17, v16（unit0 = 0x1108，unit1 = 16）。
+  bool has_ret_move = false;
+  for (size_t i = inv + 6; i + 1 < c.code.size(); ++i)
+    if (c.code[i] == 0x1108 && c.code[i + 1] == 0x0010) has_ret_move = true;
+  CHECK_MSG(has_ret_move, "return move must be move-object/from16 v17, v16");
+  // 接收者合法化：move-object/from16 v0, v19（unit0 = 0x0008，
+  // unit1 = 19）；修前是 12x 截断的 0x3007（move-object v0, v3）。
+  bool has_recv_move = false;
+  for (size_t i = 0; i + 1 < inv; ++i)
+    if (c.code[i] == 0x0008 && c.code[i + 1] == 0x0013) has_recv_move = true;
+  CHECK_MSG(has_recv_move,
+            "receiver legalization must be move-object/from16 v0, v19");
+}
+
 int main() {
   test_compile_add();
   test_compile_branch();
   test_compile_uncovered_throw();
   test_compile_end_to_end();
   test_invoke_static_cross_class();
+  test_move_result_dest_wide();
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

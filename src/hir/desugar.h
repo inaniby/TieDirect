@@ -84,6 +84,10 @@ class Desugar {
   // Substitute generic parameters in a type using the lowering context.
   const Type* subst_type(const Type* t, const LowerCtx& ctx) const;
 
+  // Java TypeRef（含数组 `T[]`）-> Tiecode 类型（绑定表感知；第 3 段
+  // W11：HirBuilder 的 Belongs 分支以此回退解析绑定类目标）。
+  const Type* java_type_from_ref(const TypeRef* ref);
+
   // Property read `obj.标题` (already resolved by Sema: accessor_symbol
   // set) -> Call to 取标题. `object` is the lowered receiver.
   std::unique_ptr<HirExpr> property_read(const FieldAccessExpr& ast_expr,
@@ -191,8 +195,6 @@ class Desugar {
   // Java 类型名（基本类型 / 绑定类 / Tiecode 类）-> Tiecode 类型；
   // 不可解析时返回 nullptr（调用方报 TD-I-102）。
   const Type* java_type_from_name(const std::string& name);
-  // Java TypeRef（含数组 `T[]`）-> Tiecode 类型。
-  const Type* java_type_from_ref(const TypeRef* ref);
   // Java 类型名 -> 绑定记录的二进制名；nullptr = 未在绑定表登记。
   const ClassRecord* resolve_java_class(const std::string& name);
   // 第 3 段 W4：沿父类链找绑定方法（@code B 形态 #this 调用）。从一

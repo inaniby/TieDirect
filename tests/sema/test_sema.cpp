@@ -1566,7 +1566,8 @@ BindingTable make_java_bindings() {
       {meth("onClick", "(Landroid/view/View;)V", 0x0401)}, 0x0601);
   add("android/view/View", "java/lang/Object",
       {meth("setOnClickListener",
-            "(Landroid/view/View$OnClickListener;)V")});
+            "(Landroid/view/View$OnClickListener;)V"),
+       meth("getContext", "()Landroid/content/Context;")});
   add("com/example/Worker", "java/lang/Object",
       {meth("<init>", "()V"),
        meth("<init>", "(Ljava/lang/Runnable;)V"),
@@ -1581,6 +1582,26 @@ BindingTable make_java_bindings() {
   add("android/os/Bundle", "java/lang/Object");
   add("android/content/Intent", "java/lang/Object");
   add("android/content/res/Configuration", "java/lang/Object");
+  // 第 3 段 W11 追加（须在表尾：binding_id 是类表序号，前插会改写
+  // 既有黄金文件的 bind<N>）。getContext 补在既有 View 条目上。
+  add("java/lang/String", "java/lang/Object");
+  add("java/lang/CharSequence", "java/lang/Object", {}, 0x0601);
+  add("java/lang/Class", "java/lang/Object");
+  add("android/content/Context", "java/lang/Object",
+      {meth("getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"),
+       meth("getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;")});
+  add("android/widget/TextView", "android/view/View",
+      {meth("<init>", "()V"),
+       meth("setText", "(Ljava/lang/CharSequence;)V"),
+       meth("setText", "(I)V"),
+       meth("append", "(Ljava/lang/CharSequence;)V")});
+  add("android/view/WindowManager", "java/lang/Object");
+  add("android/view/WindowManager$LayoutParams", "java/lang/Object",
+      {meth("<init>", "()V"), meth("<init>", "(IIIII)V")});
+  // 第二个同名内部类：真 android.jar 里 WindowManager/ViewGroup 等
+  // 多个 *$LayoutParams 并存，点号形简单名回退遇歧义 → TD-F-301。
+  add("android/view/ViewGroup$LayoutParams", "java/lang/Object",
+      {meth("<init>", "()V")});
   return t;
 }
 
@@ -2812,6 +2833,205 @@ void test_res_assign_target() {
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
+// --- 第 3 段 W11：@code 限制清单与 W4 遗留口径（sema 层）------------------
+// 每条限制至少一个用例：负向钉死当前诊断码，正向钉死已支持的形态。
+// 诊断码以 2026-12-03 真机探针实测为准（见 W11 报告偏差节）：
+// W10 报告称静态字段报 TD-F-301、`+` 串联子集外，均与实测不符。
+
+void test_java_subtype_no_implicit() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L4：无 Java 子类型隐式转换。View v = #标题（文本字段）→ TD-F-302。
+  SemaResult r = run_java_field(
+      b, {java_var_decl(b, "View", "v", java_ref_name(b, "标题"))}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-302"), "java_subtype_no_implicit",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_null_no_type() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L8：null 字面量无类型。Object o = null → TD-F-302。
+  SemaResult r =
+      run_java(b, {java_var_decl(b, "Object", "o", b.mk<NullLiteral>())},
+               bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-302"), "java_null_no_type",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_bare_static_call_td_f_301() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // W4 遗留：裸 Java 静态调用 sema 未解析。Integer.parseInt("42")
+  // → TD-F-301（未找到符号“Integer”）；不要擅自修语义，只钉口径。
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, b.call(b.ident("Integer"), "parseInt",
+                                {b.lit_str("42")}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "java_bare_static_call_td_f_301",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_inner_class_dot_form_td_f_301() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L10a：内部类须 $ 形。new android.view.WindowManager.LayoutParams()
+  // （点号形）→ TD-F-301（未找到类型）。
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "android.view.WindowManager$LayoutParams", "lp",
+                     java_new(b, "android.view.WindowManager.LayoutParams"))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "java_inner_class_dot_form_td_f_301",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_inner_class_dollar_form_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L10b 正向：$ 形内部类可解析。
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "android.view.WindowManager$LayoutParams", "lp",
+                     java_new(b, "android.view.WindowManager$LayoutParams"))},
+      bindings);
+  check(r.ok, "java_inner_class_dollar_form_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_call_unresolved_in_sema_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L3（sema 层）：Java 调用在 sema 不决议（W2 既定口径）。
+  // tv.getContext()（继承方法，本类无）sema 通过；到 HIR 才报 TD-I-102。
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "TextView", "tv"),
+       java_expr_stmt(b, b.call(b.ident("tv"), "getContext", {}))},
+      bindings);
+  check(r.ok, "java_call_unresolved_in_sema_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_string_plus_string_sema_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L2 正向：字符串 + 串联 sema 接受。W10 报告称“`+` 串联子集外”是
+  // 误记——探针实测 "a" + "b" 可编译（见 W11 报告偏差节）。
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "String", "s",
+                     java_binary(b, BinaryOp::Add, b.lit_str("a"),
+                                 b.lit_str("b")))},
+      bindings);
+  check(r.ok, "java_string_plus_string_sema_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_char_literal_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L6 正向：单字符字面量合法。char c = 'x' 可编译（探针 P6b）。
+  auto* ch = b.mk<CharLiteral>();
+  ch->text = "'x'";
+  ch->value = U'x';
+  SemaResult r =
+      run_java(b, {java_var_decl(b, "char", "c", ch)}, bindings);
+  check(r.ok, "java_char_literal_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_null_literal_no_type() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P8：null 没有类型，无法赋给 Java 变量。Object o = null → TD-F-302
+  // （探针；null 只能作实参/返回值等有期望类型的位置）。
+  auto* null_lit = b.mk<NullLiteral>();
+  SemaResult r =
+      run_java(b, {java_var_decl(b, "Object", "o", null_lit)}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-302"), "java_null_literal_no_type",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_hash_ref_subtype_no_implicit() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P12：#引用（文本框包装类）赋给 Java 变量 TextView → TD-F-302。
+  // 文本框类在测试 CU 内本地定义（stdlib 同名包装类的替身）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* box = b.klass("文本框");
+  cu->classes.push_back(box);
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("问候框", b.tref("文本框"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "TextView", "tv",
+                             java_ref_name(b, "问候框"))})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-302"),
+        "java_hash_ref_subtype_no_implicit",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_hash_ref_java_typed_field_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P12b 正向：字段以 Java 指代类声明时，#引用赋给同类型 Java 变量
+  // 合法（webview-demo 的 copy-to-local 形态；类型一致，无转换）。
+  // 指代类（stdlib/WebView.t 同款）：包名 android.webkit + 类 WebView
+  // + @指代类("android/webkit/WebView")，使结绳限定名与 Java 限定名
+  // 逐字一致；字段类型写简单名 WebView 即解析到该指代类。
+  AstCompilationUnit* cu_lib = b.unit("android.webkit");
+  ClassDecl* proxy = b.klass("WebView");
+  AnnotationArg arg;
+  arg.value = b.lit_str("android/webkit/WebView");
+  proxy->annotations.push_back(b.annotation("指代类", {arg}));
+  cu_lib->classes.push_back(proxy);
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("网页", b.tref("WebView"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "android.webkit.WebView", "wv",
+                             java_ref_name(b, "网页"))})));
+  cu->classes.push_back(c);
+  SemaResult r =
+      run_sema_with_bindings(b, {{cu_lib, "WebView.t"}, {cu, "主.t"}},
+                             bindings);
+  check(r.ok, "java_hash_ref_java_typed_field_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_hash_ref_view_no_implicit() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P4：#引用（文本框包装类）赋给 Java 父类变量 View → TD-F-302。
+  // 子类型到父类也无隐式转换（与 P12 同码；W10 报告已记）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* box = b.klass("文本框");
+  cu->classes.push_back(box);
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("问候框", b.tref("文本框"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "View", "v",
+                             java_ref_name(b, "问候框"))})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-302"),
+        "java_hash_ref_view_no_implicit",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
 int main() {
   test_name_local_shadows_field();
   test_name_same_package();
@@ -2936,6 +3156,19 @@ int main() {
   test_res_index_nonconst();
   test_res_index_oob();
   test_res_assign_target();
+  // 第 3 段 W11：@code 限制清单与 W4 遗留口径（sema 层）。
+  test_java_subtype_no_implicit();
+  test_java_null_no_type();
+  test_java_bare_static_call_td_f_301();
+  test_java_inner_class_dot_form_td_f_301();
+  test_java_inner_class_dollar_form_ok();
+  test_java_call_unresolved_in_sema_ok();
+  test_java_string_plus_string_sema_ok();
+  test_java_char_literal_ok();
+  test_java_null_literal_no_type();  // 第 3 段 W11：P8
+  test_java_hash_ref_subtype_no_implicit();  // 第 3 段 W11：P12
+  test_java_hash_ref_java_typed_field_ok();  // 第 3 段 W11：P12b
+  test_java_hash_ref_view_no_implicit();  // 第 3 段 W11：P4
   std::cout << "sema: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

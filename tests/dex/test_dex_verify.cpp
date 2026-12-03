@@ -152,6 +152,54 @@ static void test_good_dex_passes() {
   }
 }
 
+// 第 3 段 W11：move/from16 三形态的发射 + 独立校验往返（W11 修
+// emit_move 后新增的 0x02/0x05/0x08 长度表项——发射器与校验器两表
+// 须一致，否则必有一方失败）。手写码元：
+//   move/from16 v1, v0（0x02，22x：unit0 = 0x0102，unit1 = src v0）
+//   move-wide/from16 v2, v0（0x05，unit0 = 0x0205，unit1 = 0）
+//   move-object/from16 v1, v0（0x08，unit0 = 0x0108，unit1 = 0）
+static void test_move_from16_round_trip() {
+  Diagnostics diags;
+  CarrierSet set;
+  set.dex_version = 38;
+  auto add = [&](const std::string& binary, const std::string& name,
+                 const std::string& desc, std::vector<uint16_t> code,
+                 uint16_t regs) {
+    CarrierClass cls;
+    cls.binary_name = binary;
+    cls.super_name = "java/lang/Object";
+    CarrierMethod m;
+    m.name = name;
+    m.descriptor = desc;
+    m.access_flags = 0x1 | 0x8;
+    m.code = code;
+    m.registers_size = regs;
+    m.ins_size = 0;
+    m.outs_size = 0;
+    m.debug_line = 0;
+    cls.methods.push_back(m);
+    set.classes.push_back(cls);
+  };
+  // const/4 v0, 0; move/from16 v1, v0; return v1.
+  add("test/MoveFrom16", "moveInt", "()I",
+      {0x0012, 0x0102, 0x0000, 0x010f}, 2);
+  // const-wide/16 v0, 0; move-wide/from16 v2, v0; return-wide v2.
+  add("test/MoveWideFrom16", "moveLong", "()J",
+      {0x0016, 0x0000, 0x0205, 0x0000, 0x0210}, 4);
+  // const-string v0, "x"; move-object/from16 v1, v0; return-object v1.
+  // （用 const-string 而非 const/4，使 v1 的寄存器类型确为引用，
+  // 与 ()Ljava/lang/String; 返回类型一致。）
+  add("test/MoveObjectFrom16", "moveObj", "()Ljava/lang/String;",
+      {0x001a, 0x0000, 0x0108, 0x0000, 0x0111}, 2);
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK(!diags.has_errors());
+  CHECK(!bytes.empty());
+  if (bytes.empty()) return;
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(bytes, vdiags),
+            "move/from16 forms must pass the independent verifier");
+}
+
 static void test_bad_magic() {
   std::vector<uint8_t> bytes = good_carrier_dex();
   bytes[0] = 'x';
@@ -1456,6 +1504,7 @@ static void test_interface_assertions() {
 
 int main() {
   test_good_dex_passes();
+  test_move_from16_round_trip();  // 第 3 段 W11：0x02/0x05/0x08
   test_bad_magic();
   test_bad_checksum();
   test_truncated();

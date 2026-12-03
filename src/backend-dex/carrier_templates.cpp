@@ -1306,7 +1306,14 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                         needs_tts_progress_listener(ir) ||
                         needs_overlay_listener(ir);
   bool want_js = has_js_interface(ir);
-  if (want_templates || want_receiver) want_activity = true;
+  // 第 3 段 W11：$code 合成方法持有类同样须隐含 Activity 锚点（与
+  // want_templates / want_receiver / want_js 同理：DEX 一旦存在，清单
+  // 即声明 TieDirectActivity 为主活动，缺之打包自验 MFT-341；且
+  // $Code 类本身只在 attach_synthetic_classes 里挂进 DEX——提前返回
+  // 会把它一并丢掉，修前纯 @code 程序静默产出无 DEX 的 APK）。
+  bool want_code = !ir.code_holders.empty();
+  if (want_templates || want_receiver || want_js || want_code)
+    want_activity = true;
   // W8：R 类（dex_backend 的 append_resource_carriers）只在有已打
   // 包库时产生；一旦 DEX 存在，清单便声明 <package>.TieDirectActivity
   // 为主活动（manifest_gen：has_code 即 DEX 存在性），故 DEX 须含
@@ -1325,7 +1332,8 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       }
     }
   }
-  if (!want_activity && !want_receiver && !want_templates && !want_js) {
+  if (!want_activity && !want_receiver && !want_templates && !want_js &&
+      !want_code) {
     return set;  // 无载体类 → 无 DEX
   }
   if (package_name.empty()) {
