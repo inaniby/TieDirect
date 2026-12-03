@@ -405,6 +405,22 @@ class Compiler {
   }
 
   bool allocate_registers() {
+    // D-INT-61: outs_size is the max over all invokes of the outgoing
+    // argument REGISTER count (Dalvik: J/D occupy 2 slots; a
+    // non-static invoke adds 1 for `this`). The old code counted
+    // operands.size() (argument count), which undercounts two ways:
+    // (a) SynthNew's <init> invoke prepends the new instance as
+    // receiver (1 + operands), so a SynthNew capturing 1 int needs
+    // outs_size 2, not 1 — code-a-demo $code$1 was emitted with
+    // outs=1 and ART rejected it ("invalid argument count (2)
+    // exceeds outsSize (1)"); (b) a wide (J/D) operand occupies 2
+    // slots, not 1. Both are fixed here by counting slots.
+    auto invoke_out_slots = [&](const IrInstruction& inst) -> uint32_t {
+      uint32_t n = 0;
+      for (const IrValue& v : inst.operands)
+        n += is_wide(v.type) ? 2 : 1;
+      return n;
+    };
     uint32_t max_invoke_args = 0;
     for (const IrBasicBlock& bb : fn_.blocks) {
       for (const IrInstruction& inst : bb.instructions) {
@@ -413,10 +429,14 @@ class Compiler {
           case IrOp::CallVirtual:
           case IrOp::CallBinding:
           case IrOp::CallSuper:
+            if (invoke_out_slots(inst) > max_invoke_args)
+              max_invoke_args = invoke_out_slots(inst);
+            break;
           case IrOp::SynthNew:
-            if (inst.operands.size() > max_invoke_args)
-              max_invoke_args =
-                  static_cast<uint32_t>(inst.operands.size());
+            // <init> invoke: receiver (the new instance, 1 slot) +
+            // the operands (emit_synth_new prepends inst.result).
+            if (1 + invoke_out_slots(inst) > max_invoke_args)
+              max_invoke_args = 1 + invoke_out_slots(inst);
             break;
           default:
             break;

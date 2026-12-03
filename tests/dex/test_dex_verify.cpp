@@ -960,6 +960,35 @@ static bool verify_fails_item(const std::vector<uint8_t>& bytes,
          std::string::npos;
 }
 
+// D-INT-61: 方法 outs_size（code_item 头 +4）被改小到 invoke 实参个数
+// 以下，须被校验项 139 抓住。code-a-demo $code$1 即此形态（outs=1、
+// invoke-direct 实参 2）。用 test_invoke_arg_count_trap 同一份两载体
+// DEX：perm 方法首指令即 invoke-super（A=4），outs 改成 0 必超。
+static void test_dint61_outs_size_trap() {
+  std::vector<uint8_t> bytes = good_two_carrier_dex();
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
+  const dextest::TestMethod* perm = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "onRequestPermissionsResult") perm = &m;
+  }
+  CHECK(perm != nullptr);
+  CHECK(perm->code.size() >= 6 && perm->code[0] == 0x406f);
+  {
+    std::vector<uint8_t> bad = bytes;
+    dextest::wr16(bad, perm->code_off + 4, 0);  // outs_size: 4 -> 0
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 139),
+              "invoke 实参个数超出 outs_size 须被校验项 139 抓住");
+  }
+  {
+    // 正向对照：outs 改回原值（>=4），仍须通过。
+    std::vector<uint8_t> same = bytes;
+    refix(same);
+    Diagnostics diags;
+    CHECK(verify_dex_bytes(same, diags));
+  }
+}
+
 // --- try-catch-finally (stage-3 W2) -----------------------------------------
 // Same four-method fixture as test_dex_emit.cpp (duplicated: the two
 // test binaries share no code, like the five-return-forms fixture).
@@ -1789,6 +1818,7 @@ int main() {
   test_annotations_directory_indices();
   test_map_list_count_decremented();
   test_invoke_arg_count_trap();
+  test_dint61_outs_size_trap();  // D-INT-61：校验项 139。
   test_try_dex_passes();
   test_try_assertions();
   test_synth_dex_passes();

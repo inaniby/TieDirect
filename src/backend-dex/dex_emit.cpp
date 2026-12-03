@@ -715,6 +715,12 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
             if (want < 0 || arg_count != want || arg_count > 5) {
               return bad(48, "invoke(35c) 参数个数与 proto 不符 (D-INT-38)");
             }
+            // D-INT-61: invoke 的传出参数个数不得超过方法 outs_size
+            //（ART 验的就是这一项；旧自验只核对与 proto 一致，不管
+            // outs_size，code-a-demo $code$1 的 outs=1/实参 2 即漏网）。
+            if (arg_count > m.outs_size) {
+              return bad(65, "invoke(35c) 参数个数超出 outs_size (D-INT-61)");
+            }
             uint16_t unit2 = m.code[pc + 2];
             uint16_t regs35[5] = {
                 static_cast<uint16_t>(unit2 & 0xF),
@@ -733,6 +739,11 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
             int arg_count = (m.code[pc] >> 8) & 0xFF;
             if (want < 0 || arg_count != want) {
               return bad(49, "invoke/range 参数个数与 proto 不符 (D-INT-38)");
+            }
+            // D-INT-61: 同上，/range 的传出参数个数也不得超过 outs_size。
+            if (arg_count > m.outs_size) {
+              return bad(65,
+                         "invoke/range 参数个数超出 outs_size (D-INT-61)");
             }
             uint16_t first_reg = m.code[pc + 2];
             if (arg_count > 0 &&

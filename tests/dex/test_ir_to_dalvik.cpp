@@ -308,6 +308,9 @@ static void test_invoke_static_cross_class() {
   call.access_flags = 0x1 | 0x8;
   call.registers_size = 1;
   call.ins_size = 0;
+  // D-INT-61: invoke-static 带 1 个实参，outs_size 须 >= 1（旧 fixture
+  // 漏写，默认 0，新自验项 65 即报；这正是该断言要抓的漏网形态）。
+  call.outs_size = 1;
   call.debug_line = 0;
   caller.methods.push_back(call);
   set.classes.push_back(caller);
@@ -1035,6 +1038,77 @@ static void test_neg_high_reg_no_preread() {
   CHECK_MSG(post_move, "post-move must copy scratch to v17");
 }
 
+// D-INT-61: SynthNew 的 <init> invoke 实参是 [新实例, ...captured]
+//（共 1 + N 个），outs_size 须按此算。code-a-demo $code$1（匿名
+// Runnable，捕获 #计数 1 个 int）旧 outs_size 算成 1（只计 operands），
+// ART 拒验 "[0x5] invalid argument count (2) exceeds outsSize (1)"。
+// 此测试只编一个 SynthNew（捕获 1 个 int）+ return，验 outs_size == 2，
+// 且发出的 invoke-direct（0x70）的 A 字段确为 2。
+static void test_dint61_synth_new_outs_size() {
+  IrModule module;
+  module.module_name = "com.example.demo";
+  IrSyntheticClass sc;
+  sc.qualified_name = "示例.主窗口$1";
+  sc.super_name = "java.lang.Object";
+  sc.interfaces = {"java.lang.Runnable"};
+  IrField cap_n;
+  cap_n.name = "__cap_n";
+  cap_n.type = i32_type();
+  sc.captured_fields = {cap_n};
+  sc.super_ctor_arg_count = 0;
+  sc.super_ctor_arg_types = {};
+  IrFunction run;
+  run.qualified_name = "示例.主窗口$1.run";
+  run.class_name = "示例.主窗口$1";
+  run.signature.return_type = void_type();
+  run.signature.has_this = true;
+  run.signature.this_type = class_type("示例.主窗口$1");
+  run.signature.name = "run";
+  run.signature.qualified_name = "示例.主窗口$1.run";
+  run.params = {IrParam{"本对象", class_type("示例.主窗口$1"), 0}};
+  run.range = make_range(0, 10, 1);
+  sc.methods.push_back(run);
+  module.synthetic_classes.push_back(sc);
+  // $code$1 形态：static，1 参（持有类实例），体为 SynthNew + return。
+  IrFunction fn;
+  fn.qualified_name = "示例.代码演示.代码演示$Code.$code$1";
+  fn.class_name = "示例.代码演示.代码演示$Code";
+  fn.signature.return_type = void_type();
+  fn.signature.is_static = true;
+  fn.signature.name = "$code$1";
+  fn.signature.qualified_name =
+      "示例.代码演示.代码演示$Code.$code$1";
+  fn.signature.params = {class_type("示例.代码演示.代码演示")};
+  fn.params = {
+      IrParam{"持有", class_type("示例.代码演示.代码演示"), 0}};
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction synth =
+      insn(IrOp::SynthNew, temp_val(0, class_type("示例.主窗口$1")),
+           {const_int(5)});
+  synth.class_name = "示例.主窗口$1";
+  bb.instructions.push_back(synth);
+  bb.instructions.push_back(insn(IrOp::Return, IrValue{}, {}));
+  fn.blocks.push_back(bb);
+  Diagnostics diags;
+  CompiledMethod c = compile_ir_to_dalvik(fn, module, nullptr, diags);
+  CHECK(c.ok);
+  CHECK(!diags.has_errors());
+  CHECK_MSG(c.outs_size == 2,
+            "SynthNew(1 captured int) outs_size must be 2 (receiver + 1)");
+  // 发出的 invoke-direct（0x70）A 字段须为 2。
+  bool saw_init = false;
+  for (size_t i = 0; i < c.code.size(); ++i) {
+    if ((c.code[i] & 0xFF) == 0x70) {
+      saw_init = true;
+      CHECK_MSG(((c.code[i] >> 12) & 0xF) == 2,
+                "synth <init> invoke-direct A must be 2");
+    }
+  }
+  CHECK_MSG(saw_init, "must emit invoke-direct <init>");
+}
+
 int main() {
   test_compile_add();
   test_compile_branch();
@@ -1051,6 +1125,7 @@ int main() {
   test_code_field_without_context_keeps_owner();
   test_alloc_high_reg_no_preread();
   test_neg_high_reg_no_preread();
+  test_dint61_synth_new_outs_size();
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

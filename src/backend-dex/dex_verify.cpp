@@ -772,7 +772,9 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     if (base + 16 + insns_size * 2 > b.size()) {
       return fail(59, "code_item 指令区截断");
     }
-    (void)outs;
+    // D-INT-61: outs 在下面 invoke 检查里用（实参个数不得超过
+    // outs_size）；此前此处写 (void)outs，白白丢掉，code-a-demo
+    // $code$1 的 outs=1/实参 2 即漏网。
     // try 段（第 3 段 W2，断言 122–126）：解析 try_items 与 handler
     // 列表。try_item 布局（规范，D-INT-53）：start_addr 是 uint（4
     // 字节）、insn_count 与 handler_off 是 ushort；handler_off 相对
@@ -935,6 +937,16 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
                                std::to_string(arg_count) + ") in " +
                                invoke_kind_name(op) + " (D-INT-38)");
         }
+        // D-INT-61: invoke 的传出参数个数不得超过方法 outs_size
+        //（ART 验的就是这一项；code-a-demo $code$1 的 outs=1 而
+        // invoke-direct 实参 2，旧校验只核对与 proto 一致即放过）。
+        if (arg_count > outs) {
+          return fail(139, std::string("invoke arg count (") +
+                               std::to_string(arg_count) +
+                               ") exceeds outsSize (" +
+                               std::to_string(outs) + ") in " +
+                               invoke_kind_name(op) + " (D-INT-61)");
+        }
         uint16_t unit2 = rd16(b, base + 16 + (pc + 2) * 2);
         uint16_t regs35[5] = {
             static_cast<uint16_t>(unit2 & 0xF),
@@ -970,6 +982,14 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           return fail(120, std::string("invalid arg count (") +
                                std::to_string(arg_count) + ") in " +
                                invoke_kind_name(op) + " (D-INT-38)");
+        }
+        // D-INT-61: 同上，/range 的传出参数个数也不得超过 outs_size。
+        if (arg_count > outs) {
+          return fail(139, std::string("invoke/range arg count (") +
+                               std::to_string(arg_count) +
+                               ") exceeds outsSize (" +
+                               std::to_string(outs) + ") in " +
+                               invoke_kind_name(op) + " (D-INT-61)");
         }
         uint16_t first_reg = rd16(b, base + 16 + (pc + 2) * 2);
         if (arg_count > 0 &&
