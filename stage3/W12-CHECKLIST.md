@@ -334,11 +334,11 @@ tiecc verify-apk stage3/tampered-v2.apk             # 预期 FAIL：[verify] v2 
 tiecc build-apk --no-sign … && tiecc verify-apk …   # 预期 v1/v2/v3 三项 skip(未签名)
 ```
 
-真机部分：`adb install -r stage3/tampered-v2.apk`，预期**安装失败**
-（安装器验 v2/v3 不通过，拒绝安装）。若装上了，即失败（fail-closed
-失效）。
+真机部分：**此机不可测，关闭**（用户确认有核心破解类模块，系统验签被禁用；非编译器问题）。经过：旧篡改包（SHA `b228c3b8…`）只翻了 v2 签名块 value 里一字节，APK 内容没动，v3 完好，Android 16 安装器走 v3 校验即通过，用户 01:16 装上了（装上即失败，不能判过）；新配方改翻 classes.dex 内容一字节（data_off 79344，flip_off 79444），新包 SHA `541861d5…`（91,309 字节，D-INT-62 重打版）。用户 01:46 用文件管理器装新包：文件管理器报红字“校验不通过”，但点了“直接安装”（文件管理器旁路，绕过系统验签）后装上了；启动即崩——ART 拒载 dex（`Bad checksum (3158c1f1, expected a9d4c1c2)`），`TieDirectActivity` 建不出来，篡改代码一行没跑。用户 01:54 用系统安装器装也成功，01:57 用 `adb install` 装 SHA 已确认的新包也成功——三路全放行，手机验签确定被禁用。用户 01:58 确认手机上有核心破解类模块，同意此项不用测了。
 
-通过：主机三项 + 真机安装拒绝，四项全有。
+主机侧四项证据（篡改包确实是坏的，与真机放行无关）：apksigner 验不过（v3 摘要不匹配，DOES NOT VERIFY）、`tiecc verify-apk` v2/v3 签名 FAIL（另有 zip 结构与 dex 校验和 FAIL）、文件管理器红字“校验不通过”、ART 拒载 dex 启动即崩。另记：ART 的 dex 校验和是第二道防线（篡改 classes.dex 内容即触发，启动即崩），但它不是 V18 的判定标准。真机步骤须用 `adb install -r stage3/tampered-v2.apk`，不要用文件管理器点“直接安装”。
+
+通过：主机三项 + 真机结论“此机不可测，关闭”（不记过、不记未过，不再写“待换手机重测”）。
 
 ## V19 — 回归（`permission-demo.apk`，新包）
 
