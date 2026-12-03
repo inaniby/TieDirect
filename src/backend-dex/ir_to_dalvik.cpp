@@ -340,6 +340,19 @@ class Compiler {
   Diagnostics& diags_;
   const DexCodeContext* context_ = nullptr;  // D-INT-55: carrier info
 
+  // D-INT-56: the DEX declaring class for a field access whose IR
+  // owner is an activity-chain class (dotted). The activity's fields
+  // are materialized on the carrier Activity, so the reference must
+  // name the carrier, not the Tiecode class (no class_def in the
+  // DEX). Empty = no rewrite (no activity context).
+  std::string field_declaring_class(const std::string& dotted) const {
+    if (context_ == nullptr || context_->carrier_binary.empty())
+      return class_descriptor(dotted_to_binary(dotted));
+    for (const std::string& a : context_->activity_classes)
+      if (a == dotted) return "L" + context_->carrier_binary + ";";
+    return class_descriptor(dotted_to_binary(dotted));
+  }
+
   // ---- register allocation ----
   std::map<uint32_t, uint16_t> slot_reg_;
   std::map<uint32_t, uint16_t> temp_reg_;
@@ -1185,10 +1198,12 @@ class Compiler {
   void emit_field_access(const IrInstruction& inst, bool is_load) {
     // LoadField: result = operand[0].field_name, class_name = owner.
     // StoreField: operand[0].field_name = operand[1].
+    // D-INT-56: the declaring class is rewritten to the carrier
+    // Activity when the owner is an activity-chain class (its fields
+    // are materialized there; the Tiecode class has no class_def).
     const IrValue& obj = inst.operands[0];
     uint16_t obj_reg = reg_for_value(obj, kScratch0);
-    std::string class_desc =
-        class_descriptor(dotted_to_binary(inst.class_name));
+    std::string class_desc = field_declaring_class(inst.class_name);
     std::string field_type;
     IrType value_type;
     if (is_load) {

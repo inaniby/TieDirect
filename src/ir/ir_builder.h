@@ -89,6 +89,11 @@ class IrBuilder {
                       const std::string& method_name,
                       const FunctionSignature& sig);
   const IrClass* find_class(const std::string& qualified_name) const;
+  // D-INT-56: true when the class's base chain reaches 结绳.安卓.活动
+  // (or 活动) -- i.e. the class is an Activity whose instances live
+  // natively as Tiecode structs, not as Java objects. A $code call
+  // inside such a class must not hand the native `this` to DEX.
+  bool class_is_activity(const std::string& qualified_name) const;
   int event_number_for(const std::string& class_name,
                        const std::string& event_name);
 

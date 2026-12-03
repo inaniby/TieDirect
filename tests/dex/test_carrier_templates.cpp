@@ -583,6 +583,80 @@ static void test_code_holder_only_implies_activity() {
   CHECK(find_class(set, "示例/主窗口$Code") != nullptr);
 }
 
+// D-INT-56: 活动类的 DEX 可见实例字段物化为载体 Activity 的实例字段
+// （$code 方法与生命周期覆写在 DEX 侧读写它们；结绳活动类在 DEX
+// 里无 class_def）。无 DEX 描述符的类型（Ptr/Task）与静态字段不
+// 物化；字段为 public（$Code 持有类与载体不在同一包）。
+static void test_activity_fields_materialized_on_carrier() {
+  Diagnostics diags;
+  IrModule ir;
+  ir.module_name = "com.example.ttsdemo";
+  ir.files = {"主.t"};
+  IrClass cls;
+  cls.qualified_name = "示例.语音演示.语音演示";
+  cls.base_name = "结绳.安卓.活动";
+  IrField f_voice;
+  f_voice.name = "语音";
+  f_voice.type = class_type("android.speech.tts.TextToSpeech");
+  cls.fields.push_back(f_voice);
+  IrField f_title;
+  f_title.name = "标题";
+  f_title.type = text_type();
+  cls.fields.push_back(f_title);
+  IrField f_handle;
+  f_handle.name = "句柄";
+  f_handle.type.kind = IrTypeKind::Ptr;
+  cls.fields.push_back(f_handle);
+  IrField f_count;
+  f_count.name = "计数";
+  f_count.type = i32_type();
+  f_count.is_static = true;
+  cls.fields.push_back(f_count);
+  ir.classes.push_back(cls);
+  IrCodeHolder holder;
+  holder.qualified_name = "示例.语音演示.语音演示$Code";
+  IrFunction code;
+  code.qualified_name = "示例.语音演示.语音演示$Code.$code$0";
+  code.class_name = "示例.语音演示.语音演示$Code";
+  code.signature.return_type = void_type();
+  code.signature.is_static = true;
+  code.signature.name = "$code$0";
+  code.signature.qualified_name = code.qualified_name;
+  code.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction ret;
+  ret.op = IrOp::Return;
+  ret.range = make_range(0, 10, 1);
+  bb.instructions.push_back(ret);
+  code.blocks.push_back(bb);
+  holder.methods.push_back(code);
+  ir.code_holders.push_back(holder);
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  const CarrierClass* activity =
+      find_class(set, "com/example/ttsdemo/TieDirectActivity");
+  CHECK(activity != nullptr);
+  if (activity == nullptr) return;
+  // mNativeHandle + 语音 + 标题；句柄（Ptr）与计数（static）不物化。
+  CHECK(activity->fields.size() == 3);
+  const CarrierField* voice = nullptr;
+  const CarrierField* title = nullptr;
+  for (const CarrierField& f : activity->fields) {
+    if (f.name == "语音") voice = &f;
+    if (f.name == "标题") title = &f;
+  }
+  CHECK(voice != nullptr && title != nullptr);
+  if (voice != nullptr) {
+    CHECK(voice->type == "Landroid/speech/tts/TextToSpeech;");
+    CHECK(voice->access_flags == 0x1);  // ACC_PUBLIC
+  }
+  if (title != nullptr) {
+    CHECK(title->type == "Ljava/lang/String;");
+    CHECK(title->access_flags == 0x1);
+  }
+}
+
 // 第 3 段 W11：合成类捕获 任务<T> 字段 → TD-D-107。任务/指针无 DEX
 // 描述符（ir_type_descriptor 返回空串），attach_synthetic_classes
 // 须报错；既有 test_dex_emit.cpp 的 TD-D-107 用例只覆盖空字段类型
@@ -1561,6 +1635,7 @@ int main() {
   test_synthetic_class_builds_carrier();
   test_synthetic_only_implies_activity();
   test_code_holder_only_implies_activity();  // 第 3 段 W11
+  test_activity_fields_materialized_on_carrier();  // D-INT-56
   test_js_interface_only_implies_activity();  // 第 3 段 W11
   test_js_and_code_holder_implies_activity();  // 第 3 段 W11
   test_task_capture_td_d_107();  // 第 3 段 W11

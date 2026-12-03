@@ -85,6 +85,16 @@ struct DexCodeContext {
   // （D-INT-55：源码父类 结绳.安卓.活动 在 DEX 里无 class_def，
   // ART 校验 onCreate 开头的 invoke-super 即失败）。
   std::string lifecycle_super_binary;
+  // D-INT-56：活动类字段改写。activity_classes = 活动类链（点式，
+  // 如 {"示例.语音演示.语音演示"}，含结绳父类链，不含 活动 本身）；
+  // carrier_binary = 载体 Activity 的二进制名（斜杠，如
+  // "com/example/ttsdemo/TieDirectActivity"）。字段引用的声明类在
+  // 链内时，改写为载体类——活动类的字段已由 DEX 后端物化为载体
+  // Activity 的实例字段（carrier_templates.cpp），而结绳活动类
+  // 在 DEX 里无 class_def，字段引用指它时 ART 运行时解析失败。
+  // 两字段都空 = 不改写（非活动类的 $code / 功能方法）。
+  std::vector<std::string> activity_classes;
+  std::string carrier_binary;
 };
 
 // Compile one IR function to Dalvik. `fn` is a $code method, a

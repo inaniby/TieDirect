@@ -3992,7 +3992,7 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
   另：super 目标必须是 NativeActivity 而不是 Activity——NativeActivity 确实覆写了 onCreate（加载 .so），指到 Activity 会跳过 .so 加载。
 - 影响范围：code-a-demo 同款（`TieDirectActivity.onCreate` 0x2 亦为 `L结绳/安卓/活动;.onCreate`，源码 `super.onCreate` 两处，注释且明言“须先调 super.onCreate，否则 NativeActivity 的 onCreate 不跑”）——D-INT-55 影响 webview + code-a，不只 webview。tts/overlay 无生命周期覆写（源码 grep `super`：仅 webview 1 处、code-a 2 处），故无此问题；overlay 的 TieDirectActivity 正常启动与此一致。
 - 为什么主机没抓住：发射器自验与独立校验器（dex_verify.cpp:950）只核对 invoke-super 的目标方法与调用方“同名同 proto”，不核对声明类是否可解析（有 class_def 或为平台类）；主机套件里也没有“super 目标可解析”的断言。又是“检查只查一半”的同类缺口（D-INT-30/36/48/50/52 一脉）。
-- 修复（提交 `d291bce`，设计含义见下）：
+- 修复（设计含义见下）：
   - `src/backend-dex/ir_to_dalvik.h`：新增 `DexCodeContext`（`lifecycle_super_binary`），`compile_ir_to_dalvik` 加可选第 5 参（默认 null，旧调用方不动）。
   - `src/backend-dex/ir_to_dalvik.cpp`：Compiler 持 context；CallSuper 分支：生命周期覆写时用 context 的父类（无 context → TD-I-102 fail-closed，不再静默发向源码父类）；非生命周期（合成类 functional 方法）走旧查找。
   - `src/backend-dex/synth_classes.cpp`：生命周期循环传 `activity->super_name`（即 kActivitySuper = `android/app/NativeActivity`）。
@@ -4012,3 +4012,37 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
 - 三重验证（LC_ALL=C.UTF-8）全过：6 个正常包 `tiecc verify-apk` PASS + apksigner `--verbose` `Verifies` + aapt2 包名正确；tampered-v2 的 `tiecc verify-apk` FAIL（预期，v2 RSA 签名未通过）+ apksigner `DOES NOT VERIFY`，与 V18 负向预期一致。扩展扫查器六包 0 super-errors、0 invoke 实参错配；overlay 的 4 处 UNDEF-MOVE（D-INT-57）未动，见下轮。
 - W12 清单 SHA 已刷新为本节的新 SHA（见 W12-CHECKLIST.md）。
 - 未动项与保留缺口：V14 冷启动已知风险未动。`$code` 的 `iget-object` 开放问题未动——webview onCreate 的 `#网页` iput/iget 与 tts `$code$0` 的 `#语音` iput/iget 仍指向无 class_def 的 Tiecode 活动类，ART 运行时能否执行此类字段访问仍是 D-INT-49 报告里的开放问题，由 D-INT-56 首次落地决策，不在本节另立设计。
+
+## D-INT-56：$code 方法拿到的活动对象是原生 Tiecode 结构体指针，不是合法 Java 对象（tts-demo 在 TextToSpeech 构造里 SIGSEGV）
+
+- 真机证据（用户 2026-12-03 20:30:15，tts-demo 新包 SHA `98798ecf…`，全新安装目录）：
+  `signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x00000000f533ac70`，进程 1 秒。
+  关键帧：`#00 nterp_op_invoke_virtual` ← `#01 TextToSpeech.getDeviceSpecificPlaybackSessionId+0` ← `#03 TextToSpeech.addDeviceSpecificSessionIdToParams+0` ← `#05 TextToSpeech.<init>+122` ← `#08 示例.语音演示.语音演示$Code.$code$0+16` ← `#09 art_quick_invoke_static_stub` ← `#12 CallStaticVoidMethodA` ← `#13 libttsdemo.so td__真传__…__分建实例+220`。
+  寄存器：x1 = fault addr 0xf533ac70；x0 = x2 = 0x5b = 91；x3/x4 = ASCII "DeviceId"、x5/x6 = "dIeceveD"。
+- 根因：包内 DEX 字节证实——tts `$code$0`（registers 15，ins 1，29 码元）0x8 处 `invoke-direct {v3, v4, v5}, TextToSpeech.<init>(Context, OnInitListener)`，v4 = v14 = p0（$code 方法唯一参数，类型 `L示例/语音演示/语音演示;`）；崩点 `$code$0+16` 正是该构造调用。原生侧 `emit_code_call`（isel.cpp）按 IR 实参原样传参：首参是原生 `this`（Tiecode 活动结构体指针），不是 Java 对象；$code$0 直接拿它当 Context 传给 `new TextToSpeech`，框架构造器里第一次 virtual 调用即踩非法地址。这是 D-INT-49 报告里开放问题（$code 方法拿到的原生 Tiecode 活动对象在 DEX 侧不是合法 Java 对象）的真机实证。两种可能已用字节证据排除其一：不是 D-INT-51 的翻版——invoke 实参寄存器无误（v4 = p0，0x2 处 move-object 已把 p0 拷进 v4），坏的是对象本身。
+- 修复（设计含义见下）：
+  - 活动实参：IR 层 `lower_code_method_call`（ir_builder.cpp）——$code 调用的 Receiver 实参（HIR Local `本对象`）在包围类为活动类（base 链到达 `结绳.安卓.活动` 或 `活动`，`class_is_activity`）时，换成 `CallBuiltin td_activity_jobject`，结果 temp 带包围类类型（与 $code 签名首参一致）。非活动类保持原样（其 `this` 是 $code 方法期望的类型，换 Activity 会是类型错误）。
+  - 运行时：`td_activity_jobject`（td_runtime.c，返回 `g_td_activity->clazz`，即 TieDirectActivity 实例）去 static，并在 td_runtime.h 声明；生成代码可直接 BL 调用（与 `td_js_interface_wrap` 同款内置形态）。
+  - 字段交待（D-INT-49 开放问题的首次落地，见“设计含义”）：活动类的 DEX 可见实例字段由 DEX 后端物化为载体 Activity 的实例字段（build_carriers，public，沿活动链收集、后代同名胜出；Task/Ptr 无描述符不物化、静态字段不物化）；$code 方法、功能方法与生命周期覆写内声明类为活动链的字段引用在 DEX 编译时改写为载体类（ir_to_dalvik.cpp `field_declaring_class`，经 DexCodeContext 的 `activity_classes` + `carrier_binary`，由 synth_classes.cpp 在 attach 入口统一算出、三个编译点传入；活动链共享 helper `activity_chain_classes` 在 carrier_templates.h/.cpp）。
+- 设计含义（D-INT-49 状态交待，单列）：
+  - $code 方法与生命周期覆写收到的活动对象一律是载体 Activity 实例（合法 Java 对象，亦是 Context）；活动类的 DEX 可见字段由 DEX 后端物化为载体 Activity 类的实例字段，字段引用在 DEX 编译时由结绳活动类改写为载体类。
+  - 原生侧结构体字段与 DEX 侧载体字段是两份存储，本轮不同步（@code 内读写只影响 DEX 侧，@code 外的原生读写只影响原生侧），同步问题留待后续设计。演示包字段使用核对：tts `#语音` 只在 @code 内读写（$code$0 写、$code$1 读）；webview `#网页` 只在 @code 内（onCreate 写/读、创建完毕 @code 读后拷局部）；code-a `#标题`/`#计数` 只在 @code 内读/写；overlay 无字段；原生侧均不读这些字段，故两份存储的缺口本轮不触发。
+  - 已知局限（本轮不修）：活动类的静态字段若被 @code 访问，走 `emit_static_access`，不改写（仍指无 class_def 的结绳类）；演示里没有静态活动字段。
+- 为什么主机没抓住：主机套件与自验只核对字段引用的（类，名，类型）三元组在表内存在——表是发射器自己排的，结绳活动类作声明类时引用“存在”于表里，校验器从未问“声明类本身是否可解析”；且 $code 方法在主机上从不真正执行（无 ART、无 Activity），坏 Context 只有真机能撞出来。又是“检查与发射器共用同一张表”的同类缺口（D-INT-30/36/48/50/52 一脉）。
+- 回归测试：
+  - `tests/ir/test_ir.cpp` 增 `test_code_call_activity_receiver`（12 检查点，手建 HirModule）：正例——活动基类时 CallCode 首参为 `td_activity_jobject` 结果 temp、0 次 LoadLocal；负向对照——非活动基类时无 builtin、1 次 LoadLocal。手工模块须补 `files` 表，否则 TD-I-101 file_id 越界（测试脚手架问题，非实现问题）。
+  - `tests/dex/test_ir_to_dalvik.cpp` 增 2 例（12 检查点）：LoadField（tts $code$1 读 `#语音`）+ context 时 fixup 类为 `Lcom/example/ttsdemo/TieDirectActivity;`、名 `语音`、类型 `Landroid/speech/tts/TextToSpeech;`，且含 iget-object（0x54）；负向对照——无 context 时 fixup 保持结绳声明类 `L示例/语音演示/语音演示;`（旧行为，可见而非静默改向）。
+  - `tests/dex/test_carrier_templates.cpp` 增 `test_activity_fields_materialized_on_carrier`（8 检查点）：`语音`（TextToSpeech）与 `标题`（文本）物化为 public 字段；Ptr 句柄与 static 计数不物化；载体字段数为 3（mNativeHandle + 2）。
+  - 独立断言（不共用发射器表）：`~/workspace/dint555657/verify_code.py` 新增 FIELD-ERROR 检查——全方法扫 iget/iput/sget/sput（0x52–0x69），声明类须为平台类或本 DEX 有 class_def，且字段（名 + 类型）须在该类声明字段里。校准：D-INT-55 包上 webview 3 处（onCreate `#网页` ×2 + $code$0 `#网页`）、tts 3 处（$code$0 `#语音` ×2 + $code$1 `#语音`）、code-a 7 处（onCreate `#标题` + $code$0/$code$1 `#计数` ×6）、overlay/permission/res-e2e 0 处。
+  - 全量套件 **4507/4507**（D-INT-55 的 4475 + 32；ir 166/166，dex 1755/1755，test_ir_to_dalvik 89，test_carrier_templates 370）。
+- 六包 + 篡改包重打（`tiecc build-apk --android-jar <真实 jar>`；res-e2e 按 W8/CLI 测试配方重建，tampered-v2 按 D-INT-50 配方从新 webview-demo 派生）：
+  - webview-demo 90,901 字节 SHA-256 `426dc9af3de733904569fd4d402ec0eaf02a9a66f30f36eb25779df990f2972e`（DEX 5,020 字节 SHA `4fb31f6eac073cb8…`，载体新增 `#网页` 字段、onCreate/$code$0 字段引用改写）
+  - tts-demo 86,942 字节 SHA-256 `d7e00e9a6abf21824ddce23cb161c1d32e370dba51d34ae462c5fdb05c01b653`（DEX 2,736 字节 SHA `d0337fa782e72488…`，载体新增 `#语音` 字段、$code$0/$code$1 字段引用改写）
+  - overlay-demo 84,666 字节 SHA-256 `2cee82ebd7fd0f48f7330cace7b15fa728c4a27db52365c03432fa7d190f8260`（DEX 2,656 字节 SHA `d40e744166932ddf…` 与 D-INT-55 逐字节同——无活动字段；APK 变只因 .so 的 $code 调用首参改走 td_activity_jobject）
+  - permission-demo 84,042 字节 SHA-256 `dd35917b23ba8f90285ef4e0a4389f7483a22852a12486d7011bd97676951d6d`（DEX 1,520 字节 SHA `80e13bb91eab8b0e…` 与 D-INT-55 逐字节同；.so 变只因运行时新导出 td_activity_jobject 符号）
+  - code-a-demo 85,045 字节 SHA-256 `c0963cb2a96083c57eabe26aa99e232c7855184aaefc2b178d197836343fc321`（DEX 2,212 字节 SHA `0de80721402bd833…`，载体新增 `#标题`/`#计数` 字段、onCreate/$code 字段引用改写）
+  - res-e2e 82,420 字节 SHA-256 `4552d3f3db2f3f9ed4942297a8e9b688b8c2bfa41c97a765e0a3dcca66755545`（DEX 1,824 字节 SHA `2a44e8e5736b7f3c…`，resapp 脚手架活动类自带 `问候框` 字段（`L结绳/安卓/文本框;`）亦被物化；APK SHA 变另有一部分原因是重建脚手架生成了新调试密钥）
+  - tampered-v2 90,901 字节 SHA-256 `3dda1c7c14c426240635d8650439a77caf8b1ef68ead295c250d565b71939abb`（由新 webview-demo 派生）
+- 三重验证（LC_ALL=C.UTF-8）全过：6 个正常包 `tiecc verify-apk` PASS + apksigner `--verbose` `Verifies` + aapt2 包名正确；tampered-v2 的 `tiecc verify-apk` FAIL（预期）+ apksigner `DOES NOT VERIFY`，与 V18 负向预期一致。扩展扫查器六包 0 super-errors、0 invoke 实参错配、0 field-errors（D-INT-55 包上的 webview 3、tts 3、code-a 7 全部清零）；overlay 的 4 处 UNDEF-MOVE（D-INT-57）未动，见下轮。
+- W12 清单 SHA 已刷新为本节的新 SHA（见 W12-CHECKLIST.md）。
+- 未动项与保留缺口：V14 冷启动已知风险未动。原生结构体字段与 DEX 载体字段两份存储不同步（见设计含义），同步问题留待后续设计。活动类静态字段的 @code 访问不改写（见已知局限）。

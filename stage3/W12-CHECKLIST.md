@@ -9,17 +9,17 @@
 > 标签，`文本.输出` 与事件行都在此标签下）。截图用 V8、V11 两处。
 > 安装统一用 `adb install -r <apk>`（已装过则覆盖安装）。
 
-## 待验包（`stage3/`，D-INT-55 重打，D-INT-54 提交 `b102c60` 之后，D-INT-55 提交 `d291bce`）
+## 待验包（`stage3/`，D-INT-56 重打，D-INT-55 提交 `403da37` 之后）
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 90,745 | `bb0cd91598cfed57…` | `com.example.webviewdemo` |
-| `tts-demo.apk` | 86,770 | `98798ecf588a7a28…` | `com.example.ttsdemo` |
-| `overlay-demo.apk` | 84,498 | `95c1d91fef3dad1e…` | `com.example.overlaydemo` |
-| `permission-demo.apk` | 83,946 | `6b971e4297287604…` | `com.example.permissiondemo` |
-| `code-a-demo.apk` | 84,873 | `ed7713e09f930b4b…` | `com.example.codeademo` |
-| `res-e2e.apk` | 82,260 | `361c2e444f2de0a1…` | `com.example.resapp` |
-| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,745 | `8b4cd5e096f00e26…` | `com.example.webviewdemo` |
+| `webview-demo.apk` | 90,901 | `426dc9af3de73390…` | `com.example.webviewdemo` |
+| `tts-demo.apk` | 86,942 | `d7e00e9a6abf2182…` | `com.example.ttsdemo` |
+| `overlay-demo.apk` | 84,666 | `2cee82ebd7fd0f48…` | `com.example.overlaydemo` |
+| `permission-demo.apk` | 84,042 | `dd35917b23ba8f90…` | `com.example.permissiondemo` |
+| `code-a-demo.apk` | 85,045 | `c0963cb2a96083c5…` | `com.example.codeademo` |
+| `res-e2e.apk` | 82,420 | `4552d3f3db2f3f9e…` | `com.example.resapp` |
+| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,901 | `3dda1c7c14c42624…` | `com.example.webviewdemo` |
 
 说明：
 
@@ -36,6 +36,7 @@
 - D-INT-53 重打：六包 + 篡改包全部重打（try_item 布局修正影响 code-a-demo 的 DEX，其余包因 D-INT-51/52 的字节变化一并重打）：webview `025bccb1…`、tts `98798ecf…`、overlay `95c1d91f…`、permission `6b971e42…` 未变、code-a `92b02980…`、res-e2e `7087155e…`、tampered `e4df7777…`。D-INT-52 的 SHA 作废。
 - D-INT-54 重打：只有 `webview-demo.apk` 变了——R 类追加移进排表之前，`$code$0` 的字段引用（`#网页`）与两处 const-string 回到正确条目（DEX 5,048 字节，SHA `3abc958116848154…`）；其余 5 个包的 classes.dex 与 D-INT-53 版逐字节一致（tts/overlay/permission/code-a 无 R 类，res-e2e 无移位引用——res-e2e 的 APK SHA 变只因重建脚手架生成了新调试密钥，DEX 内容未变）。D-INT-53 的 `025bccb1…` / `7087155e…` / `e4df7777…` 作废；tts/overlay/permission/code-a 的 SHA 与 D-INT-53 完全一致。另：`$code` 重扫六包 0 errors（webview 从 5 ERROR 清零），见 D-INT-54 节；`$code` 字段所属 Tiecode 活动类在 DEX 里仍无 class_def（D-INT-49 开放问题未动），V8 真机为准。
 - D-INT-55 重打：`webview-demo.apk` 与 `code-a-demo.apk` 变了——两包的 `TieDirectActivity.onCreate` 内 `invoke-super` 目标由不可解析的 `L结绳/安卓/活动;` 改为载体 DEX 父类 `Landroid/app/NativeActivity;`（webview DEX 5,048→5,016 字节；code-a DEX 同改）；其余 4 个包的 classes.dex 与 D-INT-54 版逐字节一致（tts/overlay/permission 无生命周期覆写，res-e2e 的 APK SHA 变只因重建脚手架生成了新调试密钥，DEX 内容未变，SHA `c97a326d…` 与 D-INT-54 一致）。D-INT-54 的 `e32087c2…` / `92b02980…` / `1a751216…` / `137ec181…` 作废。另：扩展扫查器（invoke-super 目标可解析断言）六包 0 super-errors；overlay 的 4 处 UNDEF-MOVE（D-INT-57）未动，见下轮。
+- D-INT-56 重打：六包 + 篡改包全部变了——(a) DEX：webview/tts/code-a/res-e2e 的载体 Activity 新增活动字段（webview DEX 5,016→5,020 字节、tts 2,736、code-a 2,212、res-e2e 1,760→1,824 字节，resapp 脚手架活动类自带 `问候框` 字段亦被物化）；overlay/permission 的 DEX 与 D-INT-55 逐字节同（无活动字段）；(b) .so：全部六包的原生侧 $code 调用首参改走 td_activity_jobject（overlay/permission/res-e2e 的 DEX 未变但 .so 变了；permission 无 $code 调用，.so 变只因运行时新导出 td_activity_jobject 符号）。D-INT-55 的 `bb0cd915…` / `ed7713e0…` / `361c2e44…` / `8b4cd5e0…` 作废。另：扩展扫查器 FIELD-ERROR（字段声明类可解析断言）六包 0 处（D-INT-55 包上为 webview 3、tts 3、code-a 7）；overlay 的 4 处 UNDEF-MOVE（D-INT-57）未动，见下轮。
 - `res-e2e.apk` 体积与 W10 相同（82,268），SHA 变了——重建时脚手架生成了新的调试密钥（签名不同），内容一致；W10 的 `17d81b92…`、D-INT-48 的 `82180eed…` 作废。
 - 全部 6 个正常包三重验证已过（`tiecc verify-apk` PASS、
   `apksigner verify` 通过、`aapt2 dump xmltree` 正常；apksigner

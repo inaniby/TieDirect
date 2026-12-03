@@ -1203,8 +1203,10 @@ static void* td_carrier_receiver_class(void* env, void* activity_class,
 // (td_on_input needs it for key/touch dispatch, stage-3 W6).
 static TdArray* td_make_pack(int64_t count);
 // Forward: the running Activity's jobject, defined with the JNI
-// builtins below.
-static void* td_activity_jobject(void);
+// builtins below. Non-static since D-INT-56: the compiler lowers a
+// $code call's activity argument to a CallBuiltin of this function
+// (see td_runtime.h), so generated code can call it directly.
+void* td_activity_jobject(void);
 // Forward: register the backend-emitted JS interface methods
 // (__td_js_methods table), defined with the JS helpers below.
 static void td_register_js_methods(void);
@@ -2244,8 +2246,12 @@ unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
 // The running Activity instance as a jobject (its clazz); NULL when no
 // activity is known (host runs, or before td_input_init). The
 // Activity doubles as the Context for checkSelfPermission /
-// registerReceiver.
-static void* td_activity_jobject(void) {
+// registerReceiver. Non-static since D-INT-56: generated code calls
+// it (CallBuiltin) to hand a $code method a legal Java object as its
+// activity argument, instead of the native Tiecode activity struct
+// pointer (which is not a Java object and segfaults inside framework
+// constructors, e.g. TextToSpeech.<init>).
+void* td_activity_jobject(void) {
   return (g_td_activity != NULL) ? g_td_activity->clazz : NULL;
 }
 

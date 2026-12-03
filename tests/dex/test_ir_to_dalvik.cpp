@@ -796,6 +796,101 @@ static void test_lifecycle_super_without_context_fails() {
             "missing carrier context must report an error");
 }
 
+// D-INT-56: a field access on an activity-chain class inside a $code
+// method must reference the carrier Activity (where build_carriers
+// materialized the field), not the Tiecode class (no class_def in the
+// DEX: ART fails the iget/iput at runtime). Shape: tts-demo's $code$1
+// reading #语音 (TextToSpeech) from the activity parameter.
+static IrFunction make_code_field_load_fn() {
+  IrFunction fn;
+  fn.qualified_name = "示例.语音演示.语音演示$Code.$code$1";
+  fn.class_name = "示例.语音演示.语音演示$Code";
+  fn.signature.return_type = void_type();
+  fn.signature.is_static = true;
+  fn.signature.has_this = false;
+  fn.signature.params = {class_type("示例.语音演示.语音演示")};
+  fn.signature.name = "$code$1";
+  fn.signature.qualified_name = fn.qualified_name;
+  fn.params = {IrParam{"接收者", class_type("示例.语音演示.语音演示"), 0}};
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction ld;
+  ld.op = IrOp::LoadField;
+  ld.result = temp_val(0, class_type("android.speech.tts.TextToSpeech"));
+  ld.operands = {param_val(0, class_type("示例.语音演示.语音演示"))};
+  ld.field_name = "语音";
+  ld.class_name = "示例.语音演示.语音演示";
+  ld.range = make_range(0, 10, 1);
+  bb.instructions.push_back(ld);
+  bb.instructions.push_back(insn(IrOp::Return, IrValue{}, {}));
+  fn.blocks.push_back(bb);
+  return fn;
+}
+
+static void test_code_field_rewritten_to_carrier() {
+  IrModule module;
+  module.module_name = "com.example.ttsdemo";
+  IrClass cls;
+  cls.qualified_name = "示例.语音演示.语音演示";
+  cls.base_name = "结绳.安卓.活动";
+  module.classes.push_back(cls);
+  Diagnostics diags;
+  DexCodeContext ctx;
+  ctx.activity_classes = {"示例.语音演示.语音演示"};
+  ctx.carrier_binary = "com/example/ttsdemo/TieDirectActivity";
+  CompiledMethod c = compile_ir_to_dalvik(make_code_field_load_fn(), module,
+                                          nullptr, diags, &ctx);
+  CHECK(c.ok);
+  CHECK(!diags.has_errors());
+  if (!c.ok) return;
+  CHECK_MSG(c.ref_fixups.size() == 1,
+            "field load must emit one field ref");
+  if (c.ref_fixups.size() == 1) {
+    CHECK_MSG(c.ref_fixups[0].kind == DexRefFixup::Kind::Field,
+              "field fixup must be a field ref");
+    CHECK_MSG(c.ref_fixups[0].class_desc ==
+                  "Lcom/example/ttsdemo/TieDirectActivity;",
+              "field must reference the carrier Activity");
+    CHECK_MSG(c.ref_fixups[0].name == "语音",
+              "field name must be the activity field");
+    CHECK_MSG(c.ref_fixups[0].proto == "Landroid/speech/tts/TextToSpeech;",
+              "field type must be TextToSpeech");
+  }
+  // The iget-object opcode (0x54) must be present.
+  bool has_iget = false;
+  for (uint16_t u : c.code)
+    if ((u & 0xFF) == 0x54) has_iget = true;
+  CHECK_MSG(has_iget, "must emit iget-object");
+}
+
+static void test_code_field_without_context_keeps_owner() {
+  IrModule module;
+  module.module_name = "com.example.ttsdemo";
+  IrClass cls;
+  cls.qualified_name = "示例.语音演示.语音演示";
+  cls.base_name = "结绳.安卓.活动";
+  module.classes.push_back(cls);
+  Diagnostics diags;
+  // Negative control: without the activity context the field ref keeps
+  // the Tiecode owner (the old behavior; unresolvable in the DEX).
+  // The rewrite is fail-closed only for the super call (TD-I-102);
+  // the field path keeps the owner so the absence is visible in the
+  // fixup, not silently redirected.
+  CompiledMethod c = compile_ir_to_dalvik(make_code_field_load_fn(), module,
+                                          nullptr, diags);
+  CHECK(c.ok);
+  CHECK(!diags.has_errors());
+  if (!c.ok) return;
+  CHECK_MSG(c.ref_fixups.size() == 1,
+            "field load must emit one field ref");
+  if (c.ref_fixups.size() == 1) {
+    CHECK_MSG(c.ref_fixups[0].class_desc ==
+                  "L示例/语音演示/语音演示;",
+              "without context the field keeps the Tiecode owner");
+  }
+}
+
 int main() {
   test_compile_add();
   test_compile_branch();
@@ -808,6 +903,8 @@ int main() {
   test_invoke_range_many_consts();
   test_lifecycle_super_targets_carrier();
   test_lifecycle_super_without_context_fails();
+  test_code_field_rewritten_to_carrier();
+  test_code_field_without_context_keeps_owner();
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

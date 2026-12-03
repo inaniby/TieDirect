@@ -1346,6 +1346,66 @@ void append_resource_carriers(CarrierSet* carriers,
   }
 }
 
+// D-INT-56: 活动类链。先找最派生的活动类（base 链到达 结绳.安卓.活动
+// 或 活动，且不是另一活动类的基类），再沿 base_name 向上收集到
+// 活动本身之前。防环（Sema 已拒环基类，此处是防御性上限）。
+std::vector<std::string> activity_chain_classes(const IrModule& ir) {
+  auto find_class = [&ir](const std::string& name) -> const IrClass* {
+    for (const IrClass& c : ir.classes)
+      if (c.qualified_name == name) return &c;
+    return nullptr;
+  };
+  auto reaches_activity = [&find_class](const IrClass* start) {
+    std::set<std::string> seen;
+    const IrClass* c = start;
+    while (c != nullptr) {
+      if (c->base_name == "结绳.安卓.活动" || c->base_name == "活动")
+        return true;
+      if (!seen.insert(c->qualified_name).second) return false;
+      c = find_class(c->base_name);
+    }
+    return false;
+  };
+  const IrClass* activity = nullptr;
+  for (const IrClass& c : ir.classes) {
+    if (!reaches_activity(&c)) continue;
+    // 最派生者胜出：若已有候选是本类的基类（或本类是候选的基类），
+    // 保留更派生的一方。
+    if (activity == nullptr) {
+      activity = &c;
+      continue;
+    }
+    std::set<std::string> seen;
+    const IrClass* walk = &c;
+    bool c_is_subclass_of_activity = false;
+    while (walk != nullptr) {
+      if (walk->qualified_name == activity->qualified_name) {
+        c_is_subclass_of_activity = true;
+        break;
+      }
+      if (!seen.insert(walk->qualified_name).second) break;
+      walk = find_class(walk->base_name);
+    }
+    // c 的链经过当前候选 → c 是其子类、更派生，替换；c 是其基类或
+    // 无关类时链不经过候选，保留候选（无关多活动类取首个）。
+    if (c_is_subclass_of_activity) activity = &c;
+  }
+  std::vector<std::string> chain;
+  if (activity == nullptr) return chain;
+  std::set<std::string> seen;
+  const IrClass* c = activity;
+  while (c != nullptr) {
+    if (c->base_name == "结绳.安卓.活动" || c->base_name == "活动") {
+      chain.push_back(c->qualified_name);
+      break;
+    }
+    if (!seen.insert(c->qualified_name).second) break;
+    chain.push_back(c->qualified_name);
+    c = find_class(c->base_name);
+  }
+  return chain;
+}
+
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                           const BindingTable* bindings, Diagnostics& diags,
                           bool static_receiver) {
@@ -1417,6 +1477,33 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     cls.binary_name = prefix + "/TieDirectActivity";
     cls.super_name = kActivitySuper;
     cls.fields = {{"mNativeHandle", "J", kAccPrivate, false, 0, {}}};
+    // D-INT-56: 活动类的 DEX 可见实例字段物化为载体 Activity 的
+    // 实例字段——$code 方法与生命周期覆写在 DEX 侧读写它们，而结
+    // 绳活动类在 DEX 里无 class_def，字段引用须落在载体上（字段
+    // 引用改写见 ir_to_dalvik.cpp 的 field_declaring_class）。
+    // public：$Code 持有类与载体不在同一包，private 不可访问。
+    // 无 DEX 描述符的类型（Task/Ptr）不物化；同名以后代（最派生）
+    // 为准。原生结构体字段与此是两份存储，本轮不同步（见报告）。
+    {
+      std::set<std::string> seen_field;
+      for (const std::string& dotted : activity_chain_classes(ir)) {
+        const IrClass* ac = nullptr;
+        for (const IrClass& c : ir.classes)
+          if (c.qualified_name == dotted) ac = &c;
+        if (ac == nullptr) continue;
+        for (const IrField& f : ac->fields) {
+          if (f.is_static) continue;
+          if (!seen_field.insert(f.name).second) continue;
+          std::string desc = ir_type_descriptor(f.type);
+          if (desc.empty()) continue;
+          CarrierField cf;
+          cf.name = f.name;
+          cf.type = desc;
+          cf.access_flags = kAccPublic;
+          cls.fields.push_back(std::move(cf));
+        }
+      }
+    }
     cls.methods = {make_init(0),
                    CarrierMethod{}, CarrierMethod{},
                    make_native("nativeOnPermissionResult",

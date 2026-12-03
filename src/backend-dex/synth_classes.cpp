@@ -128,6 +128,27 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
       break;
     }
 
+  // D-INT-56: 活动类字段改写上下文（$code 方法、功能方法与生命周期
+  // 覆写内，声明类为活动链的字段引用改写为载体 Activity）。链与载
+  // 体二进制名只取字符串副本——skeleton.classes 的 push_back 会使
+  // 指针失效（见上），字符串不受影响。无活动类或无载体时两者皆
+  // 空，编译器不改写（fail-closed）。
+  DexCodeContext activity_ctx;
+  {
+    std::vector<std::string> chain = activity_chain_classes(ir);
+    if (!chain.empty()) {
+      for (const CarrierClass& cls : skeleton.classes) {
+        const std::string& b = cls.binary_name;
+        if (b.size() >= 18 &&
+            b.compare(b.size() - 18, 18, "/TieDirectActivity") == 0) {
+          activity_ctx.activity_classes = chain;
+          activity_ctx.carrier_binary = b;
+          break;
+        }
+      }
+    }
+  }
+
   for (const IrSyntheticClass& sc : ir.synthetic_classes) {
     std::string binary = synthetic_binary_name(sc.qualified_name);
     // TD-D-121: name conflict with a binding-table class (a user
@@ -213,7 +234,8 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
                     fn.range);
         return false;
       }
-      CompiledMethod compiled = compile_ir_to_dalvik(fn, ir, bindings, diags);
+      CompiledMethod compiled =
+          compile_ir_to_dalvik(fn, ir, bindings, diags, &activity_ctx);
       if (!compiled.ok) return false;
       CarrierMethod m;
       m.name = fn.signature.name;
@@ -266,10 +288,9 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
     }
     // 第 3 段 W4：生命周期覆写方法体直接编译为载体 Activity 子类
     // 的方法体（不进合成方法；W3 的 return-void 桩体已替换）。
-    // D-INT-55：覆写体内的 super 调用须以载体 Activity 的 DEX 父类
-    // （NativeActivity）为目标，不是源码类的结绳父类（无 class_def，
-    // ART 校验即拒）；父类经 DexCodeContext 传进编译器。
-    DexCodeContext ctx;
+    // D-INT-56：字段改写上下文同 activity_ctx（活动链字段落载体
+    // 上），再叠加 D-INT-55 的 super 目标。
+    DexCodeContext ctx = activity_ctx;
     ctx.lifecycle_super_binary = activity->super_name;
     CompiledMethod compiled =
         compile_ir_to_dalvik(fn, ir, bindings, diags, &ctx);
@@ -323,7 +344,8 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
                     fn.range);
         return false;
       }
-      CompiledMethod compiled = compile_ir_to_dalvik(fn, ir, bindings, diags);
+      CompiledMethod compiled =
+          compile_ir_to_dalvik(fn, ir, bindings, diags, &activity_ctx);
       if (!compiled.ok) return false;
       CarrierMethod m;
       m.name = fn.signature.name;

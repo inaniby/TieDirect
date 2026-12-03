@@ -126,6 +126,13 @@ class BindingTable;  // 前置声明（见 dex_backend.h，D-BE-5）
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                           const BindingTable* bindings, Diagnostics& diags,
                           bool static_receiver = false);
+// D-INT-56: 活动类链。返回从最派生活动类起、沿 base_name 走到结绳
+// 父类链的点式类名（最派生在前，不含 结绳.安卓.活动/活动 本身）；
+// 无活动类时返回空。活动类 = base 链到达 结绳.安卓.活动（或 活动）
+// 的类。DEX 后端用它物化活动字段（build_carriers）与改写字段引用
+// （synth_classes 经 DexCodeContext 传进 ir_to_dalvik）。
+std::vector<std::string> activity_chain_classes(const IrModule& ir);
+
 // ManifestDecl 重载：包名取 decl.package_name，其余与上同。
 CarrierSet build_carriers(const IrModule& ir, const ManifestDecl& decl,
                           const BindingTable* bindings, Diagnostics& diags);

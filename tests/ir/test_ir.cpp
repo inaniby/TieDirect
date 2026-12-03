@@ -1771,6 +1771,137 @@ AstCompilationUnit* ir_code_unit(Builder& b,
   return cu;
 }
 
+// D-INT-56: $code call inside an Activity method: the Receiver
+// argument (Local 本对象) must lower to a CallBuiltin
+// td_activity_jobject, not to a LoadLocal of the native `this` (a
+// Tiecode struct pointer, not a Java object -- feeding it to a
+// framework constructor as Context segfaults, tts-demo). Negative
+// control: the same call in a non-activity class keeps the LoadLocal
+// (substituting the Activity there would be a type error).
+void test_code_call_activity_receiver() {
+  TypeInterner interner;
+  const Type* activity_type =
+      interner.class_type("示例.语音演示.语音演示");
+  const Type* void_type = interner.void_type();
+  auto build_module = [&](const std::string& base_name) {
+    auto hir = std::make_unique<HirModule>();
+    hir->module_name = "测试";
+    hir->files = {"主.t"};
+    auto cls = std::make_unique<HirClass>();
+    cls->qualified_name = "示例.语音演示.语音演示";
+    cls->base_name = base_name;
+    auto fn = std::make_unique<HirFunction>();
+    fn->qualified_name = "示例.语音演示.语音演示.创建完毕";
+    fn->class_name = "示例.语音演示.语音演示";
+    fn->signature.name = "创建完毕";
+    fn->signature.qualified_name = fn->qualified_name;
+    fn->signature.has_this = true;
+    fn->signature.this_type = activity_type;
+    fn->signature.return_type = void_type;
+    fn->param_names = {"本对象"};
+    auto call = std::make_unique<HirStmt>();
+    call->kind = HirStmt::Kind::CodeMethodCall;
+    auto data = std::make_unique<HirStmt::CodeMethodCallData>();
+    data->holder_name = "示例.语音演示.语音演示$Code";
+    data->method_name = "$code$0";
+    data->signature.name = "$code$0";
+    data->signature.qualified_name =
+        "示例.语音演示.语音演示$Code.$code$0";
+    data->signature.is_static = true;
+    data->signature.return_type = void_type;
+    ParamSig recv;
+    recv.name = "接收者";
+    recv.type = activity_type;
+    data->signature.params.push_back(recv);
+    auto arg = std::make_unique<HirExpr>();
+    arg->kind = HirExpr::Kind::Local;
+    arg->name = "本对象";
+    arg->type = activity_type;
+    data->args.push_back(std::move(arg));
+    call->code_method_call = std::move(data);
+    fn->body.push_back(std::move(call));
+    cls->methods.push_back(std::move(fn));
+    hir->classes.push_back(std::move(cls));
+    return hir;
+  };
+  auto find_code_call = [](const IrModule& ir) {
+    for (const IrFunction& fn : ir.functions)
+      for (const IrBasicBlock& bb : fn.blocks)
+        for (const IrInstruction& in : bb.instructions)
+          if (in.op == IrOp::CallCode) return &in;
+    return static_cast<const IrInstruction*>(nullptr);
+  };
+  auto find_builtin = [](const IrModule& ir, const std::string& symbol) {
+    for (const IrFunction& fn : ir.functions)
+      for (const IrBasicBlock& bb : fn.blocks)
+        for (const IrInstruction& in : bb.instructions)
+          if (in.op == IrOp::CallBuiltin && in.symbol == symbol) return &in;
+    return static_cast<const IrInstruction*>(nullptr);
+  };
+  // Positive: activity base -> the CallCode receiver is the
+  // td_activity_jobject result temp (not a LoadLocal of 本对象).
+  {
+    std::unique_ptr<HirModule> hir = build_module("结绳.安卓.活动");
+    Diagnostics diags;
+    IrBuilder ib(hir.get(), diags);
+    std::unique_ptr<IrModule> ir = ib.build();
+    check(ir != nullptr, "code_call_activity_ir_ok",
+          diags.has_errors() ? diags.first_error().message : "");
+    if (ir == nullptr) return;
+    Diagnostics d2;
+    check(verify_ir(*ir, d2), "code_call_activity_ir_verify");
+    const IrInstruction* code_call = find_code_call(*ir);
+    check(code_call != nullptr, "code_call_activity_call_exists");
+    const IrInstruction* builtin =
+        find_builtin(*ir, "td_activity_jobject");
+    check(builtin != nullptr, "code_call_activity_builtin_emitted");
+    if (code_call != nullptr && builtin != nullptr) {
+      check(code_call->operands.size() == 1 &&
+                code_call->operands[0].kind == IrValue::Kind::Temp &&
+                code_call->operands[0].id == builtin->result.id &&
+                code_call->operands[0].type.kind == IrTypeKind::Class &&
+                code_call->operands[0].type.qualified_name ==
+                    "示例.语音演示.语音演示",
+            "code_call_activity_receiver_is_jobject");
+      check(builtin->operands.empty() &&
+                builtin->result.type.kind == IrTypeKind::Class,
+            "code_call_activity_builtin_shape");
+    }
+    int loads = 0;
+    for (const IrFunction& fn : ir->functions)
+      for (const IrBasicBlock& bb : fn.blocks)
+        for (const IrInstruction& in : bb.instructions)
+          if (in.op == IrOp::LoadLocal) ++loads;
+    check(loads == 0, "code_call_activity_no_load_local");
+  }
+  // Negative control: non-activity base -> the receiver stays a
+  // LoadLocal of 本对象, no td_activity_jobject call.
+  {
+    std::unique_ptr<HirModule> hir = build_module("对象");
+    Diagnostics diags;
+    IrBuilder ib(hir.get(), diags);
+    std::unique_ptr<IrModule> ir = ib.build();
+    check(ir != nullptr, "code_call_plain_ir_ok",
+          diags.has_errors() ? diags.first_error().message : "");
+    if (ir == nullptr) return;
+    const IrInstruction* code_call = find_code_call(*ir);
+    check(code_call != nullptr, "code_call_plain_call_exists");
+    check(find_builtin(*ir, "td_activity_jobject") == nullptr,
+          "code_call_plain_no_builtin");
+    int loads = 0;
+    for (const IrFunction& fn : ir->functions)
+      for (const IrBasicBlock& bb : fn.blocks)
+        for (const IrInstruction& in : bb.instructions)
+          if (in.op == IrOp::LoadLocal) ++loads;
+    check(loads == 1, "code_call_plain_receiver_is_load_local");
+    if (code_call != nullptr) {
+      check(code_call->operands.size() == 1 &&
+                code_call->operands[0].kind == IrValue::Kind::Temp,
+            "code_call_plain_receiver_is_temp");
+    }
+  }
+}
+
 void test_java_cast_to_unnewed_binding_class_stub() {
   Builder b;
   BindingTable bindings = make_java_bindings();
@@ -2462,6 +2593,8 @@ int main() {
   // 第 3 段 W6：addJavascriptInterface 桥对象包装拦截 + DEX 边界。
   test_js_wrap_interception();
   test_js_wrap_dex_boundary();
+  // D-INT-56：$code 调用的活动实参改走 td_activity_jobject。
+  test_code_call_activity_receiver();
   // 第 3 段 W11：W10 Cast/Belongs + CheckCast、@code 限制（IR 层）。
   test_java_cast_to_unnewed_binding_class_stub();
   test_java_belongs_to_unnewed_binding_class_stub();

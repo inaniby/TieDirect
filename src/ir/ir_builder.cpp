@@ -2,6 +2,7 @@
 #include "ir_builder.h"
 
 #include <algorithm>
+#include <set>
 
 #include "sema/ast_util.h"
 
@@ -425,6 +426,22 @@ void IrBuilder::synthesize_js_trampolines() {
 const IrClass* IrBuilder::find_class(const std::string& qualified_name) const {
   auto it = class_by_name_.find(qualified_name);
   return it == class_by_name_.end() ? nullptr : it->second;
+}
+
+// D-INT-56: walk the base chain; true when it reaches the Tiecode
+// Activity base (结绳.安卓.活动 or 活动). The cycle guard is
+// defensive (Sema rejects cyclic bases, but the IR builder must not
+// loop forever on a malformed module).
+bool IrBuilder::class_is_activity(const std::string& qualified_name) const {
+  std::set<std::string> seen;
+  const IrClass* cls = find_class(qualified_name);
+  while (cls != nullptr) {
+    if (cls->base_name == "结绳.安卓.活动" || cls->base_name == "活动")
+      return true;
+    if (!seen.insert(cls->qualified_name).second) return false;
+    cls = find_class(cls->base_name);
+  }
+  return false;
 }
 
 void IrBuilder::build_class_table() {
@@ -2560,6 +2577,39 @@ void IrBuilder::lower_code_method_call(const HirStmt& stmt, FuncState& st) {
   // Lower arguments in order (evaluation order = parameter order).
   std::vector<IrValue> args;
   for (const auto& arg : data->args) {
+    // D-INT-56: the Receiver argument of a $code call is the enclosing
+    // `本对象`. When the enclosing class is an Activity, that value is
+    // a native Tiecode struct pointer -- not a Java object -- and the
+    // $code method must not receive it as its activity argument (the
+    // framework constructor it feeds, e.g. TextToSpeech.<init>, takes
+    // a Context; the first virtual call inside segfaults on the bad
+    // object, tts-demo SIGSEGV). Hand the carrier Activity instance
+    // instead: td_activity_jobject() returns the running Activity's
+    // clazz (a legal Java object, also a Context). The CallBuiltin
+    // result carries the enclosing class type so the CallCode operand
+    // matches the $code signature's first parameter. Non-activity
+    // classes keep the old behavior (their `this` is whatever the
+    // $code method expects; substituting the Activity there would be
+    // a type error).
+    if (arg->kind == HirExpr::Kind::Local && arg->name == "本对象" &&
+        class_is_activity(st.fn->class_name)) {
+      IrType activity_type;
+      activity_type.kind = IrTypeKind::Class;
+      activity_type.qualified_name = st.fn->class_name;
+      IrInstruction builtin;
+      builtin.op = IrOp::CallBuiltin;
+      builtin.symbol = "td_activity_jobject";
+      IrSignature bsig;
+      bsig.name = "td_activity_jobject";
+      bsig.return_type = activity_type;
+      builtin.signature = bsig;
+      builtin.has_signature = true;
+      builtin.result = new_temp(st, activity_type, arg->range);
+      builtin.range = arg->range;
+      emit(st, builtin);
+      args.push_back(builtin.result);
+      continue;
+    }
     IrValue v = lower_expr(*arg, st);
     if (failed_) return;
     args.push_back(v);

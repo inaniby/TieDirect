@@ -256,6 +256,12 @@ void td_on_input_queue_destroyed(void* activity, void* queue);
 int32_t td_on_input(int32_t fd, int32_t events, void* data);
 void td_set_activity_handle(void* handle);
 void* td_activity_handle(void);
+// The running Activity instance as a jobject (its clazz); NULL when
+// no activity is known. D-INT-56: the compiler lowers a $code call's
+// activity argument to a CallBuiltin of this function, so the $code
+// method receives a legal Java object (the carrier Activity, also a
+// Context) instead of the native Tiecode activity struct pointer.
+void* td_activity_jobject(void);
 
 // Java->native forwarders (stage-2 §2.3). The backend emits the
 // Java_* symbols as one-instruction branches to these helpers; all
