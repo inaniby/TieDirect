@@ -1259,7 +1259,9 @@ void test_code_a() {
         "结束 类\n");
     expect_error(r, "TD-F-504", "code_a TD-F-504 throw non-new");
   }
-  // TD-F-510：匿名类多方法 / 匿名类嵌套超一层
+  // P3-3 拓宽：匿名类多方法在解析期接受（个数边界移到 sema，按基类型
+  // 判定）；此处只断言解析通过且方法数为 2。OnClickListener 只有 1 个
+  // 抽象方法，sema 仍报 TD-F-510（见 sema 套件）。
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -1272,7 +1274,24 @@ void test_code_a() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-510", "code_a TD-F-510 anon two methods");
+    AstCompilationUnit* unit =
+        expect_ok(r, "code_a anon two methods parses");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 1, "code_a anon two methods: one stmt");
+    const JavaExprStmt* es =
+        !stmts.empty() ? dynamic_cast<const JavaExprStmt*>(stmts[0])
+                       : nullptr;
+    const CallExpr* call =
+        es != nullptr ? dynamic_cast<const CallExpr*>(es->expr) : nullptr;
+    const JavaNewExpr* anon =
+        call != nullptr && !call->args.empty()
+            ? dynamic_cast<const JavaNewExpr*>(call->args[0])
+            : nullptr;
+    check(anon != nullptr && anon->is_anonymous &&
+              anon->anon_methods.size() == 2 &&
+              anon->anon_methods[0]->name == "onClick" &&
+              anon->anon_methods[1]->name == "onLongClick",
+          "code_a anon: two methods kept");
   }
   {
     ParseResult r = parse_source(

@@ -835,6 +835,22 @@ void test_java_anon_onclick_hir() {
   if (r.ok) check_golden("java_anon_onclick", r.dump);
 }
 
+void test_java_anon_two_method_hir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P3-3 拓宽：TwoMethod 双方法匿名类（接口基，全覆盖）应降为一个合成
+  // 类含 2 个方法；黄金文件核对方法名与描述符逐个写回。
+  JavaNewExpr* nw = java_anon_new(
+      b, "TwoMethod",
+      {java_anon_method(b, "a", {}, b.block({})),
+       java_anon_method(b, "b", {}, b.block({}))});
+  AstCompilationUnit* cu = java_try_unit(b, {java_expr_stmt(b, nw)});
+  Pipeline r = run_pipeline_with_bindings(b, cu, bindings);
+  check(r.ok, "java_anon_two_method_hir",
+        r.ok ? "" : r.diags.first_error().message);
+  if (r.ok) check_golden("java_anon_two_method", r.dump);
+}
+
 void test_java_anon_class_base_hir() {
   Builder b;
   BindingTable bindings = make_java_bindings();
@@ -1346,6 +1362,7 @@ int main() {
   test_java_try_multi_catch_hir();
   test_java_anon_runnable_hir();
   test_java_anon_onclick_hir();
+  test_java_anon_two_method_hir();
   test_java_anon_class_base_hir();
   test_java_lambda_hir();
   test_java_lambda_capture_hir();

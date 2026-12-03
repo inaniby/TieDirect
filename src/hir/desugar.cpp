@@ -1691,13 +1691,12 @@ std::unique_ptr<HirExpr> Desugar::lower_java_super_call(
 std::unique_ptr<HirExpr> Desugar::lower_java_anon(
     const JavaNewExpr& nw, const LowerCtx& ctx,
     const LowerExprFn& lower_expr, const LowerStmtFn& lower_stmt) {
-  if (nw.anon_base_binary.empty() || nw.anon_method_name.empty() ||
-      nw.anon_methods.size() != 1) {
+  if (nw.anon_base_binary.empty() || nw.anon_method_targets.empty() ||
+      nw.anon_method_targets.size() != nw.anon_methods.size()) {
     diags_.error("TD-I-102", "匿名类 sema 写回缺失（Sema 应已报错）",
                  nw.range, ctx.file_path);
     return nullptr;
   }
-  const JavaAnonMethod* method = nw.anon_methods[0];
   const ClassRecord* base_rec =
       bindings_.find_class(nw.anon_base_binary);
   if (base_rec == nullptr) {
@@ -1731,27 +1730,35 @@ std::unique_ptr<HirExpr> Desugar::lower_java_anon(
     f.type = static_cast<const Type*>(cap.type);
     synth->captured_fields.push_back(f);
   }
-  auto fn = std::make_unique<HirFunction>();
-  fn->qualified_name = synth_name + "." + nw.anon_method_name;
-  fn->class_name = synth_name;
-  fn->signature = signature_from_descriptor(nw.anon_method_name,
-                                            nw.anon_method_descriptor);
-  fn->signature.has_this = true;
-  fn->signature.this_type = interner_.class_type(synth_name);
-  fn->param_names.push_back("本对象");
-  for (const Param& p : method->params) fn->param_names.push_back(p.name);
-  for (size_t i = 0; i < fn->signature.params.size() &&
-                     i < method->params.size();
-       ++i) {
-    fn->signature.params[i].name = method->params[i].name;
+  // P3-3 拓宽：逐方法建合成函数（与 anon_methods / anon_method_targets
+  // 一一对应；单方法时与旧行为一致）。
+  for (size_t mi = 0; mi < nw.anon_methods.size(); ++mi) {
+    const JavaAnonMethod* method = nw.anon_methods[mi];
+    const std::string& method_name = nw.anon_method_targets[mi].first;
+    const std::string& method_descriptor =
+        nw.anon_method_targets[mi].second;
+    auto fn = std::make_unique<HirFunction>();
+    fn->qualified_name = synth_name + "." + method_name;
+    fn->class_name = synth_name;
+    fn->signature = signature_from_descriptor(method_name,
+                                              method_descriptor);
+    fn->signature.has_this = true;
+    fn->signature.this_type = interner_.class_type(synth_name);
+    fn->param_names.push_back("本对象");
+    for (const Param& p : method->params) fn->param_names.push_back(p.name);
+    for (size_t i = 0; i < fn->signature.params.size() &&
+                       i < method->params.size();
+         ++i) {
+      fn->signature.params[i].name = method->params[i].name;
+    }
+    fn->range = method->range;
+    LowerCtx body_ctx = body_ctx_with_captures(ctx, nw.anon_captures,
+                                               fn->signature.return_type,
+                                               synth_name);
+    if (!lower_block_into(method->body, fn.get(), body_ctx, lower_stmt))
+      return nullptr;
+    synth->methods.push_back(std::move(fn));
   }
-  fn->range = method->range;
-  LowerCtx body_ctx = body_ctx_with_captures(ctx, nw.anon_captures,
-                                             fn->signature.return_type,
-                                             synth_name);
-  if (!lower_block_into(method->body, fn.get(), body_ctx, lower_stmt))
-    return nullptr;
-  synth->methods.push_back(std::move(fn));
   module_.synthetic_classes.push_back(std::move(synth));
   // 构造调用：super 构造实参在前、捕获值在后（与 <init> 参数顺序一致）。
   auto out = std::make_unique<HirExpr>();

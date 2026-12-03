@@ -2310,6 +2310,74 @@ void collect_abstract_methods(const BindingTable& bindings,
   }
 }
 
+// 收集接口的全部可覆写方法（抽象 + 默认；不含静态；含继承的接口；
+// 同名同描述符去重）。P3-3 拓宽：多方法匿名类可覆写默认方法。
+void collect_interface_methods(const BindingTable& bindings,
+                               const ClassRecord& iface,
+                               std::vector<const MethodInfo*>* out,
+                               std::set<std::string>* seen) {
+  for (const MethodInfo& m : iface.methods) {
+    if (m.is_static) continue;
+    if (seen->insert(m.name + m.descriptor).second) out->push_back(&m);
+  }
+  for (const std::string& parent : iface.interfaces) {
+    if (const ClassRecord* rec = bindings.find_class(parent))
+      collect_interface_methods(bindings, *rec, out, seen);
+  }
+}
+
+// 收集某类（含超类链）的接口闭包方法：基类及超类实现的全部接口
+// （含接口的超接口）上声明的非静态方法，同名同描述符去重。
+// P3-3 拓宽：具体类基的多方法匿名类只许覆写这些回调接口方法
+// （如 SimpleOnGestureListener 的 onScroll 等）。
+void collect_interface_closure_methods(const BindingTable& bindings,
+                                       const ClassRecord& base,
+                                       std::vector<const MethodInfo*>* out,
+                                       std::set<std::string>* seen) {
+  const ClassRecord* cur = &base;
+  while (cur != nullptr) {
+    for (const std::string& iface_name : cur->interfaces) {
+      if (const ClassRecord* rec = bindings.find_class(iface_name))
+        collect_interface_methods(bindings, *rec, out, seen);
+    }
+    if (cur->super_name.empty()) break;
+    cur = bindings.find_class(cur->super_name);
+  }
+}
+
+// 收集某抽象类链上尚未实现的抽象方法（匿名子类必须实现的集合）。
+// 走基类→超类：子类的具体实现遮蔽超类的抽象声明；类实现的接口的
+// 抽象方法未被链上具体实现时同样计入。返回“名+描述符”集合。
+void collect_required_abstract_methods(const BindingTable& bindings,
+                                       const ClassRecord& base,
+                                       std::set<std::string>* required) {
+  std::set<std::string> implemented;
+  const ClassRecord* cur = &base;
+  while (cur != nullptr) {
+    for (const MethodInfo& m : cur->methods) {
+      const std::string sig = m.name + m.descriptor;
+      if (m.is_abstract) {
+        if (implemented.count(sig) == 0) required->insert(sig);
+      } else if (!m.is_static) {
+        implemented.insert(sig);
+      }
+    }
+    for (const std::string& iface_name : cur->interfaces) {
+      if (const ClassRecord* rec = bindings.find_class(iface_name)) {
+        std::vector<const MethodInfo*> abstracts;
+        std::set<std::string> seen;
+        collect_abstract_methods(bindings, *rec, &abstracts, &seen);
+        for (const MethodInfo* m : abstracts) {
+          const std::string sig = m->name + m->descriptor;
+          if (implemented.count(sig) == 0) required->insert(sig);
+        }
+      }
+    }
+    if (cur->super_name.empty()) break;
+    cur = bindings.find_class(cur->super_name);
+  }
+}
+
 // Tiecode 类类型 -> 绑定表记录；非类类型/未绑定时返回空。
 const ClassRecord* java_class_record_of(const Type* type,
                                         const BindingTable& bindings) {
@@ -2696,11 +2764,10 @@ void Sema::check_java_anon(JavaNewExpr& nw, Ctx& ctx,
                  nw.range, ctx.file_path);
     return;
   }
-  if (nw.anon_methods.size() != 1) {
-    diags_.error("TD-F-510",
-                 "匿名类须恰含一个方法声明（当前 " +
-                     std::to_string(nw.anon_methods.size()) + " 个）",
-                 nw.range, ctx.file_path);
+  if (nw.anon_methods.empty()) {
+    // 空体在解析期已报 TD-F-510；此处防御。
+    diags_.error("TD-F-510", "匿名类须含一个覆写方法", nw.range,
+                 ctx.file_path);
     return;
   }
   if (base == nullptr) {
@@ -2725,63 +2792,19 @@ void Sema::check_java_anon(JavaNewExpr& nw, Ctx& ctx,
                  nw.range, ctx.file_path);
     return;
   }
-  JavaAnonMethod* method = nw.anon_methods[0];
-  for (const std::string& mod : method->modifiers) {
-    if (mod == "static" || mod == "abstract") {
-      diags_.error("TD-F-510",
-                   "匿名类方法“" + method->name + "”不得为 " + mod,
-                   method->range, ctx.file_path);
-      return;
+  for (JavaAnonMethod* method : nw.anon_methods) {
+    for (const std::string& mod : method->modifiers) {
+      if (mod == "static" || mod == "abstract") {
+        diags_.error("TD-F-510",
+                     "匿名类方法“" + method->name + "”不得为 " + mod,
+                     method->range, ctx.file_path);
+        return;
+      }
     }
   }
-  // 覆写目标签名：接口基取唯一抽象方法；类基沿超类链找同签名方法。
-  std::string method_name;
-  std::string method_descriptor;
-  const MethodInfo* target = nullptr;
-  if (base->is_interface) {
-    std::vector<const MethodInfo*> abstracts;
-    std::set<std::string> seen;
-    collect_abstract_methods(bindings_, *base, &abstracts, &seen);
-    if (abstracts.size() != 1) {
-      diags_.error("TD-F-510",
-                   "匿名类接口基“" + base->binary_name + "”含 " +
-                       std::to_string(abstracts.size()) +
-                       " 个抽象方法，不是单方法接口",
-                   nw.range, ctx.file_path);
-      return;
-    }
-    target = abstracts[0];
-    method_name = target->name;
-    method_descriptor = target->descriptor;
-    // 匿名方法签名须与接口抽象方法一致（名 + 描述符）。
-    std::string param_descs;
-    bool params_ok = true;
-    for (const Param& p : method->params) {
-      std::string d =
-          p.type != nullptr ? java_type_ref_descriptor(*this, p.type) : "";
-      if (d.empty()) {
-        params_ok = false;
-        break;
-      }
-      param_descs += d;
-    }
-    std::string ret_desc =
-        method->return_type != nullptr
-            ? java_type_ref_descriptor(*this, method->return_type)
-            : "";
-    if (!params_ok || ret_desc.empty() ||
-        method->name != method_name ||
-        "(" + param_descs + ")" + ret_desc != method_descriptor) {
-      diags_.error("TD-F-510",
-                   "匿名类方法“" + method->name +
-                       "”签名与接口抽象方法“" + method_name +
-                       method_descriptor + "”不一致",
-                   method->range, ctx.file_path);
-      return;
-    }
-  } else {
-    // 类基：先由匿名方法自身的签名定目标（参数/返回须可解析），再沿
-    // 超类链找同签名方法。
+  // 逐方法算描述符（名 + 参数/返回描述符）；描述符非法即 TD-F-510。
+  std::vector<std::pair<std::string, std::string>> targets;
+  for (JavaAnonMethod* method : nw.anon_methods) {
     std::string param_descs;
     bool params_ok = true;
     for (const Param& p : method->params) {
@@ -2804,74 +2827,181 @@ void Sema::check_java_anon(JavaNewExpr& nw, Ctx& ctx,
                    method->range, ctx.file_path);
       return;
     }
-    method_name = method->name;
-    method_descriptor = "(" + param_descs + ")" + ret_desc;
-    target = find_method_on_chain(bindings_, *base, method_name,
-                                  method_descriptor);
+    targets.push_back({method->name, "(" + param_descs + ")" + ret_desc});
+  }
+  // P3-3 拓宽（用户 2026-12-03 定）：多方法匿名类只许是回调接口/
+  // 回调抽象类的匿名实现。判定按基类型种类：
+  //   接口基：方法与接口的抽象/默认方法一一对应，且覆盖全部抽象方法；
+  //   抽象类基：方法与链上未实现的抽象方法一一对应（可另覆写基类所
+  //     实现的回调接口方法），且覆盖全部未实现抽象方法；
+  //   具体类基：单方法沿用旧规则（链上找同签名方法）；多方法时每个
+  //     方法须是基类所实现的回调接口的方法。
+  // 单方法接口的旧规则是接口规则在方法数为 1 时的特例（接口单方法
+  // 须为唯一抽象方法；类基单方法须在链上有同签名可覆写方法）。
+  if (base->is_interface) {
+    // 接口基：方法与接口的抽象/默认方法一一对应，且覆盖全部抽象方法
+    // （默认方法可覆可不覆；抽象方法缺一不可，否则合成类仍是抽象类）。
+    std::vector<const MethodInfo*> abstracts;
+    std::set<std::string> seen_abs;
+    collect_abstract_methods(bindings_, *base, &abstracts, &seen_abs);
+    std::vector<const MethodInfo*> all_methods;
+    std::set<std::string> seen_all;
+    collect_interface_methods(bindings_, *base, &all_methods, &seen_all);
+    std::set<std::string> abstract_sigs;
+    for (const MethodInfo* m : abstracts)
+      abstract_sigs.insert(m->name + m->descriptor);
+    std::set<std::string> matched;
+    for (size_t i = 0; i < targets.size(); ++i) {
+      const std::string sig = targets[i].first + targets[i].second;
+      bool found = false;
+      for (const MethodInfo* m : all_methods) {
+        if (m->name + m->descriptor == sig) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        diags_.error("TD-F-510",
+                     "匿名类方法“" + targets[i].first + targets[i].second +
+                         "”不是接口“" + base->binary_name +
+                         "”的抽象方法或默认方法",
+                     nw.anon_methods[i]->range, ctx.file_path);
+        return;
+      }
+      if (!matched.insert(sig).second) {
+        diags_.error("TD-F-510",
+                     "匿名类方法“" + targets[i].first + targets[i].second +
+                         "”重复实现",
+                     nw.anon_methods[i]->range, ctx.file_path);
+        return;
+      }
+    }
+    for (const std::string& sig : abstract_sigs) {
+      if (matched.count(sig) == 0) {
+        diags_.error("TD-F-510",
+                     "匿名类未实现接口“" + base->binary_name +
+                         "”的全部抽象方法（缺：" + sig + "）",
+                     nw.range, ctx.file_path);
+        return;
+      }
+    }
+  } else if (nw.anon_methods.size() == 1) {
+    // 具体类基单方法：沿用旧规则（链上找同签名可覆写方法）。
+    const std::string& method_name = targets[0].first;
+    const std::string& method_descriptor = targets[0].second;
+    const MethodInfo* target = find_method_on_chain(bindings_, *base,
+                                                    method_name,
+                                                    method_descriptor);
     if (target == nullptr) {
       diags_.error("TD-F-510",
                    "匿名类方法“" + method_name + method_descriptor +
                        "”在基类“" + base->binary_name +
                        "”及其超类中无同签名方法",
-                   method->range, ctx.file_path);
+                   nw.anon_methods[0]->range, ctx.file_path);
       return;
     }
     if (target->is_static) {
       diags_.error("TD-F-510",
                    "匿名类方法“" + method_name +
                        "”覆写的是静态方法，不可覆写",
-                   method->range, ctx.file_path);
+                   nw.anon_methods[0]->range, ctx.file_path);
       return;
     }
     if ((target->access_flags & 0x0010) != 0) {  // ACC_FINAL
       diags_.error("TD-F-510",
                    "匿名类方法“" + method_name + "”覆写的是 final 方法",
-                   method->range, ctx.file_path);
+                   nw.anon_methods[0]->range, ctx.file_path);
       return;
     }
-  }
-  // 写回：基类型 + 覆写目标（HIR 建合成内部类用）。
-  nw.anon_base_binary = base->binary_name;
-  nw.anon_method_name = method_name;
-  nw.anon_method_descriptor = method_descriptor;
-  // 体检查：参数绑入子作用域（参数类型取目标方法描述符的解析结果，
-  // 与匿名方法声明的类型一致时等价；不一致时上一步已报错返回）。
-  Scope body_scope;
-  body_scope.parent = ctx.scope;
-  Scope* saved_scope = ctx.scope;
-  ctx.scope = &body_scope;
-  {
-    std::vector<JvmTypeRef> param_types;
-    JvmTypeRef ret;
-    std::string err;
-    if (ParseMethodDescriptor(method_descriptor, &param_types, &ret, &err)) {
-      for (size_t i = 0; i < method->params.size() &&
-                         i < param_types.size();
-           ++i) {
-        const Type* t =
-            descriptor_type(param_types[i].ToDescriptor(), interner_);
-        Symbol* psym = table_.add_local(method->params[i].name,
-                                        SymbolKind::Param, t,
-                                        method->params[i].range);
-        body_scope.vars[method->params[i].name] = psym;
+  } else if (base->is_abstract) {
+    // 抽象类基多方法：覆盖链上全部未实现抽象方法；每个方法须是未实现
+    // 抽象方法或基类所实现的回调接口方法。
+    std::set<std::string> required;
+    collect_required_abstract_methods(bindings_, *base, &required);
+    std::vector<const MethodInfo*> closure_methods;
+    std::set<std::string> closure_seen;
+    collect_interface_closure_methods(bindings_, *base, &closure_methods,
+                                      &closure_seen);
+    std::set<std::string> allowed = required;
+    for (const MethodInfo* m : closure_methods)
+      allowed.insert(m->name + m->descriptor);
+    std::set<std::string> matched;
+    for (size_t i = 0; i < targets.size(); ++i) {
+      const std::string sig = targets[i].first + targets[i].second;
+      if (allowed.count(sig) == 0) {
+        diags_.error("TD-F-510",
+                     "匿名类方法“" + targets[i].first + targets[i].second +
+                         "”不是基类“" + base->binary_name +
+                         "”的抽象方法或回调接口方法",
+                     nw.anon_methods[i]->range, ctx.file_path);
+        return;
       }
-    } else {
-      for (const Param& p : method->params) {
-        const Type* t =
-            p.type != nullptr ? java_type_from_ref(*this, interner_, p.type)
-                              : nullptr;
-        Symbol* psym =
-            table_.add_local(p.name, SymbolKind::Param, t, p.range);
-        body_scope.vars[p.name] = psym;
+      if (!matched.insert(sig).second) {
+        diags_.error("TD-F-510",
+                     "匿名类方法“" + targets[i].first + targets[i].second +
+                         "”重复实现",
+                     nw.anon_methods[i]->range, ctx.file_path);
+        return;
+      }
+    }
+    for (const std::string& sig : required) {
+      if (matched.count(sig) == 0) {
+        diags_.error("TD-F-510",
+                     "匿名类未实现基类“" + base->binary_name +
+                         "”的全部抽象方法（缺：" + sig + "）",
+                     nw.range, ctx.file_path);
+        return;
+      }
+    }
+  } else {
+    // 具体类基多方法：每个方法须是基类所实现的回调接口的方法
+    // （如 SimpleOnGestureListener 的 onScroll 等）；基类自身方法的
+    // 多方法覆写（View.onDraw 等）仍报 TD-F-510。基类已实现全部接口
+    // 方法，匿名类只覆写关心的部分，不要求覆盖全部接口方法。
+    std::vector<const MethodInfo*> closure_methods;
+    std::set<std::string> closure_seen;
+    collect_interface_closure_methods(bindings_, *base, &closure_methods,
+                                      &closure_seen);
+    std::set<std::string> allowed;
+    for (const MethodInfo* m : closure_methods)
+      allowed.insert(m->name + m->descriptor);
+    std::set<std::string> matched;
+    for (size_t i = 0; i < targets.size(); ++i) {
+      const std::string sig = targets[i].first + targets[i].second;
+      if (allowed.count(sig) == 0) {
+        diags_.error("TD-F-510",
+                     "匿名类方法“" + targets[i].first + targets[i].second +
+                         "”不是基类“" + base->binary_name +
+                         "”实现的回调接口方法（多方法匿名类只许覆写"
+                         "回调接口方法）",
+                     nw.anon_methods[i]->range, ctx.file_path);
+        return;
+      }
+      if (!matched.insert(sig).second) {
+        diags_.error("TD-F-510",
+                     "匿名类方法“" + targets[i].first + targets[i].second +
+                         "”重复实现",
+                     nw.anon_methods[i]->range, ctx.file_path);
+        return;
       }
     }
   }
+  // 写回：基类型 + 逐方法覆写目标（HIR 建合成内部类用；单数字段保留
+  // 首个方法，供既有测试与单方法路径使用）。
+  nw.anon_base_binary = base->binary_name;
+  nw.anon_method_targets = targets;
+  nw.anon_method_name = targets[0].first;
+  nw.anon_method_descriptor = targets[0].second;
+  // 体检查：逐方法参数绑入子作用域（参数类型取目标方法描述符的解析
+  // 结果，与匿名方法声明的类型一致时等价；不一致时上一步已报错返回）。
+  // 捕获跟踪器按匿名类登记一次（各方法体共享捕获字段）；逐方法体更新
+  // entry.body_scope（体作用域按方法走，捕获判定逐方法生效）。
   JavaCaptureTracker* tr = ctx.java_captures;
   if (tr != nullptr) {
     JavaCaptureTracker::AnonEntry entry;
     entry.node = &nw;
     entry.range = nw.range;
-    entry.body_scope = &body_scope;
+    entry.body_scope = nullptr;
     tr->anons.push_back(entry);
     tr->stack.push_back(&nw);
   }
@@ -2879,11 +3009,53 @@ void Sema::check_java_anon(JavaNewExpr& nw, Ctx& ctx,
   // 匿名类体 return 归属匿名方法，不污染外层 @code 块的收集器（W4）。
   JavaSynthReturns* saved_returns = ctx.java_synth_returns;
   ctx.java_synth_returns = nullptr;
-  if (method->body != nullptr) check_stmt(*method->body, ctx);
+  for (size_t mi = 0; mi < nw.anon_methods.size(); ++mi) {
+    JavaAnonMethod* method = nw.anon_methods[mi];
+    const std::string& method_descriptor = targets[mi].second;
+    Scope body_scope;
+    body_scope.parent = ctx.scope;
+    Scope* saved_scope = ctx.scope;
+    ctx.scope = &body_scope;
+    {
+      std::vector<JvmTypeRef> param_types;
+      JvmTypeRef ret;
+      std::string err;
+      if (ParseMethodDescriptor(method_descriptor, &param_types, &ret,
+                                &err)) {
+        for (size_t i = 0; i < method->params.size() &&
+                           i < param_types.size();
+             ++i) {
+          const Type* t =
+              descriptor_type(param_types[i].ToDescriptor(), interner_);
+          Symbol* psym = table_.add_local(method->params[i].name,
+                                          SymbolKind::Param, t,
+                                          method->params[i].range);
+          body_scope.vars[method->params[i].name] = psym;
+        }
+      } else {
+        for (const Param& p : method->params) {
+          const Type* t =
+              p.type != nullptr
+                  ? java_type_from_ref(*this, interner_, p.type)
+                  : nullptr;
+          Symbol* psym =
+              table_.add_local(p.name, SymbolKind::Param, t, p.range);
+          body_scope.vars[p.name] = psym;
+        }
+      }
+    }
+    // 逐方法更新登记项的体作用域（不可跨体检查持有指针：嵌套匿名类
+    // 会向 tr->anons 追加登记项，vector 重分配会使旧指针失效）。
+    if (tr != nullptr) {
+      if (JavaCaptureTracker::AnonEntry* e = find_capture_entry(tr, &nw))
+        e->body_scope = &body_scope;
+    }
+    if (method->body != nullptr) check_stmt(*method->body, ctx);
+    ctx.scope = saved_scope;
+  }
   ctx.java_synth_returns = saved_returns;
   --ctx.java_anon_depth;
   if (tr != nullptr) java_capture_pop_anon(&nw, ctx);
-  ctx.scope = saved_scope;
 }
 
 const Type* Sema::check_java_lambda(JavaLambdaExpr& lam, Ctx& ctx,

@@ -2812,3 +2812,114 @@ JNI_OnLoad 作测试 setup 路径，注释准确）、
 - **独立复验**：总协调从 HEAD 重新 configure + 构建（`tiecc 0.0.1-dev (IR v1, 1eb3af2)`），逐套件分跑（`run_all.py` 的 600 秒单套件超时容不下 dex，沿用 W9–W11 的分跑做法；日志 `~/workspace/runall-coord-final-*.log`），**全量 4317/4317，0 失败**，14 套件全部 exit=0：lexer 7、parser 9、sema 154、hir 45、ir 151、backend-aarch64 794+43=837、binding 164（105 + carrier 17 + resources 42——carrier 二进制的汇总行是 `17 checks, 0 failures`，与另两行格式不同，核对时须数 `^PASS ` 行）、manifest 138、packaging 251、cli 100、permission 5、runtime 814、dex 1641、e2e 1。合计 4317，与 W11 的数一致。
 - **W12 包重打**：W11 修了 4 处编译器 bug（`build_carriers` 锚点、`emit_move` 宽寄存器截断、Belongs 空 guard、校验器上限差一），W10 的包已过期。总协调从 HEAD 重打 7 个包进 `stage3/`（`tiecc build-apk --android-jar <真实 jar>`；res-e2e 按 W8/CLI 测试的配方重建，`tiecc new resapp --apk` + 合成 test.aar；tampered-v2 按 packaging 测试的方法翻转 v2 签名记录一字节），三重验证全过（6 个正常包 `tiecc verify-apk` PASS + apksigner `Verifies` + aapt2 包名正确；tampered-v2 的 V-S2 FAIL（PKG-453）、apksigner `DOES NOT VERIFY`（v2 RSA 签名失败），与 V18 负向预期一致）。新 SHA 见 `stage3/W12-CHECKLIST.md`（已同步刷新）：webview-demo 90,737 字节 `4db6d129…`、tts-demo 86,674 `0438a345…`（与 W10 一致）、overlay-demo 84,450 `cc1bbe9f…`、permission-demo 83,946 `6b971e42…`（与 W10 一致）、code-a-demo 84,793 `adfc6a8f…`、res-e2e 82,268 `82180eed…`（体积与 W10 相同，SHA 变只因重建脚手架生成了新调试密钥）、tampered-v2 90,737 `a7374560…`。W10 的旧 SHA（`c78b3385…` / `b201e78b…` / `68ce0831…` / `17d81b92…` / `f749342d…`）全部作废。
 - **W12 状态**：W0–W11 全部完成；V8–V19 待用户真机执行（清单 `stage3/W12-CHECKLIST.md`）；V14 冷启动缺口仍为已知风险（标红）。
+
+## P3-3 拓宽：匿名类/lambda 接受边界拓宽为“回调接口/回调抽象类的匿名实现”（用户 2026-12-03 定）
+
+### 背景与定稿
+
+W3 按设计 P3-3 (b) 字面定义“只接受监听器形态”实现：解析期与 sema
+均以 `anon_methods.size() != 1` 为门禁，多方法匿名类一律报 TD-F-510。
+W0 报告 §2.2 核实 90 处匿名类（20 个实例）中该字面定义只覆盖 71 处，
+另 17 处多方法监听器接口被拒。用户 2026-12-03 点“拓宽 P3-3，再验 W12”，
+定拓宽 (b)：接受边界拓宽为**“回调接口 / 回调抽象类的匿名实现”**，
+判定以基类型为准；非回调的匿名类仍报 TD-F-510，边界仍在，只拓宽到
+回调接口 / 抽象类为止，不再拓宽。
+
+### 17 处清单与核对结果
+
+17 处（W0 报告 §2.2(a)，20 个实例）：TextWatcher 2、X509TrustManager 2、
+SensorEventListener、LocationListener、OnItemSelectedListener、
+AnimatorListener、AnimationListener、SimpleOnGestureListener、
+SimpleDrawerListener、PageView.OnPageChangeListener、
+ScaleGestureDetector.OnScaleGestureListener、CountDownTimer、
+ItemClickListener、GestureDetector.OnGestureListener、FPListener 2、
+ActivityLifecycleCallbacks、SeekBar.OnSeekBarChangeListener。
+另 3 处非监听器自定义子类（自定义 View 子类、自定义 LinearSmoothScroller
+子类、自定义 ActionMode 实现）不在 17 处内，须继续拒。
+
+核对时发现 W0 报告“以上全是框架回调接口 / 回调抽象类”的说法与实测不符，
+逐处用真实 android.jar（API 35，javap）核实方法集后：
+
+- **SimpleOnGestureListener 是具体类**（`public class ... implements
+  OnGestureListener, OnDoubleTapListener, OnContextClickListener`），
+  但其 4 个覆写方法全是回调接口声明的方法——按“接口闭包”规则接受。
+- **ActionMode 是抽象类**，但其站点的 13 个方法里 `invalidateContentRect()`
+  是具体方法——抽象类规则下仍应拒绝（与 17 处外的 ActionMode 站点同形）。
+- **ItemClickListener 是 17 处中唯一例外**：它是具体自定义类
+  （`public class ItemClickListener extends RecyclerView
+  .SimpleOnItemTouchListener`，高级列表框.t:63），覆写的 onItemClick /
+  onItemLongClick 是它自己定义的具体钩子方法，不属于任何回调接口；
+  结构上与 View / LinearSmoothScroller 的自身方法覆写无法区分（都是
+  具体类 + 自身具体方法覆写；方法可见性、构造参数均无区分度）。按
+  “回调接口 / 回调抽象类”判定，它不合规，须继续报 TD-F-510——
+  即结构规则下是 **16/17 接受**，不是 17/17。接受它须另加名字白名单
+  或放宽到全部具体类多方法覆写（后者会同时放行 View /
+  LinearSmoothScroller / ActionMode，任务明文禁止）。**须用户定。**
+
+真实抽象方法集（javap 核实）：LocationListener 只有 1 个抽象方法
+（onLocationChanged(Location)，其余 onStatusChanged / onProviderEnabled /
+onProviderDisabled 均为 default），语料站点覆写了 1 抽象 + 3 默认方法——
+接口规则必须允许覆写默认方法，同时要求覆盖全部抽象方法；
+ActivityLifecycleCallbacks 7 个抽象 + 多个 default（Pre/Post 变体）；
+AnimatorListener 4 个抽象 + 2 个 default（onAnimationStart/End 的
+(Animator, boolean) 重载）；TextWatcher 3 个抽象；X509TrustManager 3 个
+抽象；其余接口站点均实现全部抽象方法；CountDownTimer 抽象类 2 个抽象方法
+（onTick/onFinish）全实现；SimpleDrawerListener 站点覆写 onDrawerOpened /
+onDrawerClosed（均属 DrawerListener 接口）。
+
+### 判定规则（定稿，结构规则）
+
+- **接口基**：匿名方法与接口的抽象 / 默认方法一一对应，且覆盖全部抽象
+  方法；否则 TD-F-510。
+- **抽象类基**：匿名方法覆盖链上全部未实现抽象方法，且每个方法须是未实现
+  抽象方法或基类所实现的回调接口方法；否则 TD-F-510。
+- **具体类基**：单方法沿用旧规则（链上找同签名可覆写方法）；多方法时每个
+  方法须是基类所实现的回调接口的方法（接口闭包），不要求覆盖全部接口方法
+  （基类已实现，匿名类只覆写关心的部分）；否则 TD-F-510。
+- **已知局限（未改）**：单方法类基对抽象类的部分实现仍按旧规则接受
+  （既有行为；`new CountDownTimer(){ onTick(){...} }` 这类单方法部分实现
+  不报错，须将来另立规则收紧）。
+
+### 实现（解析期 → sema → HIR；IR 与 DEX 已循环处理多方法，无需改）
+
+- `src/parser/code_a.cpp::parse_anon_body`：`methods.size() != 1` 改为仅
+  空体报 TD-F-510（多方法边界移到 sema）。
+- `src/parser/ast.h::JavaNewExpr`：新增 `anon_method_targets`（逐方法
+  覆写目标，与 anon_methods 一一对应）；`anon_method_name` /
+  `anon_method_descriptor` 保留首个方法供既有测试与单方法路径使用。
+- `src/sema/sema.cpp`：新增 `collect_interface_methods`（接口全部可覆写
+  方法：抽象 + 默认，不含静态，含继承接口）、`collect_interface_closure_methods`
+  （某类含超类链的接口闭包方法）、`collect_required_abstract_methods`
+  （抽象类链上尚未实现的抽象方法：子类具体实现遮蔽超类抽象声明，接口抽象
+  方法未被链上具体实现时计入）；`check_java_anon` 按三类基分流判定，
+  写回逐方法目标，体检查改为逐方法循环（每方法自建 body_scope、绑参数、
+  更新捕获登记项的 body_scope；捕获跟踪器按匿名类登记一次，各方法体共享
+  捕获字段；不可在体检查期间持有指向 `tr->anons` 元素的指针——嵌套匿名类
+  push 会使 vector 重分配失效，须每次用 `find_capture_entry` 重找）。
+- `src/hir/desugar.cpp::lower_java_anon`：门禁改为基类型空或
+  `anon_method_targets` 空或其大小与 `anon_methods` 不等 → TD-I-102；
+  循环逐方法建 HirFunction（用 targets[i] 的名与描述符），合成类含多方法。
+
+### 测试（套件只涨不掉）
+
+- parser：两方法匿名类解析期接受测试（`anon_methods.size() == 2`；
+  OnClickListener 只有 1 个抽象方法，sema 仍报 TD-F-510）。
+- sema：夹具在 `make_java_bindings()` 表尾追加 17 个类型（真实方法集）
+  + 参数类型桩 + 拒收夹具（PlainBox、ActionModeLike）；17 处逐处接受测试
+  （ItemClickListener 除外，写拒收测试并注释原因）+ 拒收覆盖
+  （View 形多方法 PlainBox、ActionMode 形、部分实现 TwoMethod 仅 a、
+  Runnable 两方法、SimpleOnGestureListener 覆写非接口方法 foo）；
+  既有 `test_java_anon_multi_method_count`（TwoMethod a+b）改为接受。
+- HIR / IR：新增 `java_anon_two_method` 黄金（TwoMethod a+b，合成类含
+  2 个方法，HIR 与 IR 各一例）。
+- 全量：基线 4317/4317 → **4360/4360**（+43：sema +38、hir +2、ir +3；
+  均为 check() 调用数，parser 黄金数不变）。
+
+### 与设计的偏差
+
+- 设计 §3.6 的接受边界表与 DECISIONS.md 的 P3-3 条已同步改成拓宽后的
+  定义，写明用户 2026-12-03 定；设计稿原写的 TD-F-507 是暂定码，
+  实现码为 TD-F-510（见 W3 一节），以 TD-F-510 为准。
+- ItemClickListener 例外：结构规则下 16/17 接受，须用户另行定是否按名
+  放行；未擅自拓宽。
+- 单方法类基对抽象类的部分实现仍按旧规则接受（已知局限，见上）。

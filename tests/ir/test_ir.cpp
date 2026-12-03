@@ -1102,6 +1102,28 @@ void test_java_anon_runnable_ir() {
   }
 }
 
+void test_java_anon_two_method_ir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P3-3 拓宽：TwoMethod 双方法匿名类应进 IR 为一个合成类含 2 个方法；
+  // 黄金文件核对 IR 层方法表与 DEX 侧循环处理。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  JavaNewExpr* nw = java_anon_new(
+      b, "TwoMethod",
+      {java_anon_method(b, "a", {}, b.block({})),
+       java_anon_method(b, "b", {}, b.block({}))});
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block({java_expr_stmt(b, nw)})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok, "java_anon_two_method_ir", r.detail);
+  if (r.ok) {
+    check(r.verified, "java_anon_two_method_ir_verify", r.detail);
+    check_golden("java_anon_two_method", r.dump);
+  }
+}
+
 void test_java_anon_onclick_ir() {
   Builder b;
   BindingTable bindings = make_java_bindings();
@@ -2429,6 +2451,7 @@ int main() {
   test_permission_builtin_binding_refs();
   test_java_try_pipeline();
   test_java_anon_runnable_ir();
+  test_java_anon_two_method_ir();
   test_java_anon_onclick_ir();
   test_java_lambda_ir();
   test_java_lifecycle_ir();

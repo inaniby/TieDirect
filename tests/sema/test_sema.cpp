@@ -1528,10 +1528,12 @@ BindingTable make_java_bindings() {
   BindingOptions opts;
   auto add = [&](const std::string& name, const std::string& super,
                  std::vector<ParsedMethod> methods = {},
-                 uint16_t flags = 0x0021) {
+                 uint16_t flags = 0x0021,
+                 std::vector<std::string> interfaces = {}) {
     ParsedClass pc;
     pc.binary_name = name;
     pc.super_name = super;
+    pc.interfaces = std::move(interfaces);
     pc.access_flags = flags;
     pc.major = 52;
     pc.methods = std::move(methods);
@@ -1602,6 +1604,189 @@ BindingTable make_java_bindings() {
   // 多个 *$LayoutParams 并存，点号形简单名回退遇歧义 → TD-F-301。
   add("android/view/ViewGroup$LayoutParams", "java/lang/Object",
       {meth("<init>", "()V")});
+  // ---- P3-3 拓宽（用户 2026-12-03 定）：17 处多方法监听器接口的夹具
+  // 模型（方法集按真实 Android API / 语料站点的覆写集建模；追加在表尾，
+  // binding_id 是类表序号，前插会改写既有黄金文件的 bind<N>）。
+  // 参数类型桩（空类/接口，仅供描述符决议）。
+  add("android/text/Editable", "java/lang/Object", {}, 0x0601);
+  add("java/security/cert/X509Certificate", "java/lang/Object");
+  add("android/hardware/SensorEvent", "java/lang/Object");
+  add("android/hardware/Sensor", "java/lang/Object");
+  add("android/location/Location", "java/lang/Object");
+  add("android/widget/AdapterView", "java/lang/Object");
+  add("android/animation/Animator", "java/lang/Object");
+  add("android/view/animation/Animation", "java/lang/Object");
+  add("android/view/MotionEvent", "java/lang/Object");
+  add("android/view/ScaleGestureDetector", "java/lang/Object");
+  add("android/app/Activity", "java/lang/Object");
+  add("android/widget/SeekBar", "java/lang/Object");
+  // 回调接口（android.jar 真实方法集；LocationListener 的
+  // onStatusChanged/onProviderEnabled/onProviderDisabled 在 API 35
+  // 是默认方法，语料站点覆写了它们，故建模为默认方法 0x0001；
+  // AnimatorListener 另有 2 个默认方法 onAnimationStart/End
+  // (Animator, boolean)，站点未覆写，此处不建模）。
+  add("android/text/TextWatcher", "java/lang/Object",
+      {meth("beforeTextChanged", "(Ljava/lang/CharSequence;III)V", 0x0401),
+       meth("onTextChanged", "(Ljava/lang/CharSequence;III)V", 0x0401),
+       meth("afterTextChanged", "(Landroid/text/Editable;)V", 0x0401)},
+      0x0601);
+  add("javax/net/ssl/X509TrustManager", "java/lang/Object",
+      {meth("checkClientTrusted",
+            "([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V",
+            0x0401),
+       meth("checkServerTrusted",
+            "([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V",
+            0x0401),
+       meth("getAcceptedIssuers",
+            "()[Ljava/security/cert/X509Certificate;", 0x0401)},
+      0x0601);
+  add("android/hardware/SensorEventListener", "java/lang/Object",
+      {meth("onSensorChanged", "(Landroid/hardware/SensorEvent;)V", 0x0401),
+       meth("onAccuracyChanged", "(Landroid/hardware/Sensor;I)V", 0x0401)},
+      0x0601);
+  add("android/location/LocationListener", "java/lang/Object",
+      {meth("onLocationChanged", "(Landroid/location/Location;)V", 0x0401),
+       meth("onStatusChanged",
+            "(Ljava/lang/String;ILandroid/os/Bundle;)V"),
+       meth("onProviderEnabled", "(Ljava/lang/String;)V"),
+       meth("onProviderDisabled", "(Ljava/lang/String;)V")},
+      0x0601);
+  add("android/widget/AdapterView$OnItemSelectedListener",
+      "java/lang/Object",
+      {meth("onItemSelected",
+            "(Landroid/widget/AdapterView;Landroid/view/View;IJ)V", 0x0401),
+       meth("onNothingSelected", "(Landroid/widget/AdapterView;)V", 0x0401)},
+      0x0601);
+  add("android/animation/Animator$AnimatorListener", "java/lang/Object",
+      {meth("onAnimationStart", "(Landroid/animation/Animator;)V", 0x0401),
+       meth("onAnimationEnd", "(Landroid/animation/Animator;)V", 0x0401),
+       meth("onAnimationCancel", "(Landroid/animation/Animator;)V", 0x0401),
+       meth("onAnimationRepeat", "(Landroid/animation/Animator;)V", 0x0401)},
+      0x0601);
+  add("android/view/animation/Animation$AnimationListener",
+      "java/lang/Object",
+      {meth("onAnimationStart", "(Landroid/view/animation/Animation;)V",
+            0x0401),
+       meth("onAnimationEnd", "(Landroid/view/animation/Animation;)V",
+            0x0401),
+       meth("onAnimationRepeat", "(Landroid/view/animation/Animation;)V",
+            0x0401)},
+      0x0601);
+  add("android/view/GestureDetector$OnGestureListener", "java/lang/Object",
+      {meth("onDown", "(Landroid/view/MotionEvent;)Z", 0x0401),
+       meth("onShowPress", "(Landroid/view/MotionEvent;)V", 0x0401),
+       meth("onSingleTapUp", "(Landroid/view/MotionEvent;)Z", 0x0401),
+       meth("onScroll",
+            "(Landroid/view/MotionEvent;Landroid/view/MotionEvent;FF)Z",
+            0x0401),
+       meth("onLongPress", "(Landroid/view/MotionEvent;)V", 0x0401),
+       meth("onFling",
+            "(Landroid/view/MotionEvent;Landroid/view/MotionEvent;FF)Z",
+            0x0401)},
+      0x0601);
+  add("android/view/GestureDetector$OnDoubleTapListener", "java/lang/Object",
+      {meth("onSingleTapConfirmed", "(Landroid/view/MotionEvent;)Z", 0x0401),
+       meth("onDoubleTap", "(Landroid/view/MotionEvent;)Z", 0x0401),
+       meth("onDoubleTapEvent", "(Landroid/view/MotionEvent;)Z", 0x0401)},
+      0x0601);
+  add("android/view/GestureDetector$OnContextClickListener",
+      "java/lang/Object",
+      {meth("onContextClick", "(Landroid/view/MotionEvent;)Z", 0x0401)},
+      0x0601);
+  add("android/view/GestureDetector$SimpleOnGestureListener",
+      "java/lang/Object",
+      {meth("onDown", "(Landroid/view/MotionEvent;)Z"),
+       meth("onShowPress", "(Landroid/view/MotionEvent;)V"),
+       meth("onSingleTapUp", "(Landroid/view/MotionEvent;)Z"),
+       meth("onScroll",
+            "(Landroid/view/MotionEvent;Landroid/view/MotionEvent;FF)Z"),
+       meth("onLongPress", "(Landroid/view/MotionEvent;)V"),
+       meth("onFling",
+            "(Landroid/view/MotionEvent;Landroid/view/MotionEvent;FF)Z"),
+       meth("onSingleTapConfirmed", "(Landroid/view/MotionEvent;)Z"),
+       meth("onDoubleTap", "(Landroid/view/MotionEvent;)Z"),
+       meth("onDoubleTapEvent", "(Landroid/view/MotionEvent;)Z"),
+       meth("onContextClick", "(Landroid/view/MotionEvent;)Z")},
+      0x0021,
+      {"android/view/GestureDetector$OnGestureListener",
+       "android/view/GestureDetector$OnDoubleTapListener",
+       "android/view/GestureDetector$OnContextClickListener"});
+  add("android/view/ScaleGestureDetector$OnScaleGestureListener",
+      "java/lang/Object",
+      {meth("onScale", "(Landroid/view/ScaleGestureDetector;)Z", 0x0401),
+       meth("onScaleBegin", "(Landroid/view/ScaleGestureDetector;)Z",
+            0x0401),
+       meth("onScaleEnd", "(Landroid/view/ScaleGestureDetector;)V", 0x0401)},
+      0x0601);
+  add("android/os/CountDownTimer", "java/lang/Object",
+      {meth("onTick", "(J)V", 0x0401), meth("onFinish", "()V", 0x0401)},
+      0x0421);
+  add("android/app/Application$ActivityLifecycleCallbacks",
+      "java/lang/Object",
+      {meth("onActivityCreated",
+            "(Landroid/app/Activity;Landroid/os/Bundle;)V", 0x0401),
+       meth("onActivityStarted", "(Landroid/app/Activity;)V", 0x0401),
+       meth("onActivityResumed", "(Landroid/app/Activity;)V", 0x0401),
+       meth("onActivityPaused", "(Landroid/app/Activity;)V", 0x0401),
+       meth("onActivityStopped", "(Landroid/app/Activity;)V", 0x0401),
+       meth("onActivitySaveInstanceState",
+            "(Landroid/app/Activity;Landroid/os/Bundle;)V", 0x0401),
+       meth("onActivityDestroyed", "(Landroid/app/Activity;)V", 0x0401)},
+      0x0601);
+  add("android/widget/SeekBar$OnSeekBarChangeListener", "java/lang/Object",
+      {meth("onProgressChanged", "(Landroid/widget/SeekBar;IZ)V", 0x0401),
+       meth("onStartTrackingTouch", "(Landroid/widget/SeekBar;)V", 0x0401),
+       meth("onStopTrackingTouch", "(Landroid/widget/SeekBar;)V", 0x0401)},
+      0x0601);
+  // 语料自定义类型（不在 android.jar 内，按语料定义建模）。
+  add("com/example/PageView$OnPageChangeListener", "java/lang/Object",
+      {meth("onPageChange", "(Landroid/view/View;I)V", 0x0401),
+       meth("onPageScrolled", "(IFI)V", 0x0401),
+       meth("onPageSelected", "(I)V", 0x0401),
+       meth("onPageScrollStateChanged", "(I)V", 0x0401)},
+      0x0601);
+  add("com/example/FPListener", "java/lang/Object",
+      {meth("onAcquired", "()V", 0x0401), meth("onStart", "()V", 0x0401),
+       meth("onSuccess", "()V", 0x0401), meth("onFailed", "()V", 0x0401)},
+      0x0601);
+  add("com/example/DrawerListener", "java/lang/Object",
+      {meth("onDrawerSlide", "(Landroid/view/View;F)V", 0x0401),
+       meth("onDrawerOpened", "(Landroid/view/View;)V", 0x0401),
+       meth("onDrawerClosed", "(Landroid/view/View;)V", 0x0401),
+       meth("onDrawerStateChanged", "(I)V", 0x0401)},
+      0x0601);
+  add("com/example/SimpleDrawerListener", "java/lang/Object",
+      {meth("onDrawerSlide", "(Landroid/view/View;F)V"),
+       meth("onDrawerOpened", "(Landroid/view/View;)V"),
+       meth("onDrawerClosed", "(Landroid/view/View;)V"),
+       meth("onDrawerStateChanged", "(I)V")},
+      0x0421, {"com/example/DrawerListener"});
+  add("com/example/OnItemTouchListener", "java/lang/Object",
+      {meth("onInterceptTouchEvent",
+            "(Landroid/view/View;Landroid/view/MotionEvent;)Z", 0x0401),
+       meth("onTouchEvent",
+            "(Landroid/view/View;Landroid/view/MotionEvent;)V", 0x0401),
+       meth("onRequestDisallowInterceptTouchEvent", "(Z)V", 0x0401)},
+      0x0601);
+  add("com/example/SimpleOnItemTouchListener", "java/lang/Object",
+      {meth("onInterceptTouchEvent",
+            "(Landroid/view/View;Landroid/view/MotionEvent;)Z"),
+       meth("onTouchEvent",
+            "(Landroid/view/View;Landroid/view/MotionEvent;)V"),
+       meth("onRequestDisallowInterceptTouchEvent", "(Z)V")},
+      0x0021, {"com/example/OnItemTouchListener"});
+  add("com/example/ItemClickListener",
+      "com/example/SimpleOnItemTouchListener",
+      {meth("onItemClick", "(Landroid/view/View;I)V"),
+       meth("onItemLongClick", "(Landroid/view/View;I)V")});
+  // 拒收夹具（P3-3 拓宽的边界对照）：PlainBox 为具体类、其方法不在
+  // 任何回调接口内；ActionModeLike 为抽象类、含一个具体方法 c1。
+  add("com/example/PlainBox", "java/lang/Object",
+      {meth("draw", "()V"), meth("measure", "()V")});
+  add("com/example/ActionModeLike", "java/lang/Object",
+      {meth("a1", "()V", 0x0401), meth("a2", "()V", 0x0401),
+       meth("c1", "()V")},
+      0x0421);
   return t;
 }
 
@@ -1629,6 +1814,25 @@ JavaAnonMethod* java_anon_method(Builder& b, const std::string& name,
   auto* m = b.mk<JavaAnonMethod>();
   m->modifiers = {"public"};
   m->return_type = b.tref(ret);
+  m->name = name;
+  m->params = std::move(params);
+  m->body = body;
+  return m;
+}
+
+// 数组类型引用（X509Certificate[] 等）与带 TypeRef 返回的匿名方法。
+TypeRef* tref_array(Builder& b, const std::string& elem) {
+  auto* t = b.mk<TypeRef>();
+  t->array_element = b.tref(elem);
+  return t;
+}
+
+JavaAnonMethod* java_anon_method_ret(Builder& b, const std::string& name,
+                                     std::vector<Param> params,
+                                     BlockStmt* body, TypeRef* ret) {
+  auto* m = b.mk<JavaAnonMethod>();
+  m->modifiers = {"public"};
+  m->return_type = ret;
   m->name = name;
   m->params = std::move(params);
   m->body = body;
@@ -1789,19 +1993,454 @@ void test_java_anon_onclick_ok() {
             nw->anon_method_descriptor);
 }
 
-void test_java_anon_multi_method_count() {
+void test_java_anon_multi_method_interface_ok() {
   Builder b;
   BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "TwoMethod",
+      {java_anon_method(b, "a", {}, b.block({})),
+       java_anon_method(b, "b", {}, b.block({}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_multi_method_interface_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_method_targets.size() == 2,
+        "java_anon_multi_method_interface_ok_targets",
+        std::to_string(nw->anon_method_targets.size()));
+}
+
+// P3-3 拓宽辅助：跑一个匿名类 new 表达式，断言接受并核对逐方法写回。
+JavaNewExpr* expect_anon_ok(Builder& b, BindingTable& bindings,
+                            const std::string& type,
+                            std::vector<JavaAnonMethod*> methods,
+                            const std::string& test_name) {
+  JavaNewExpr* nw = java_anon_new(b, type, std::move(methods));
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, test_name, r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_method_targets.size() == nw->anon_methods.size(),
+        test_name + "_targets",
+        std::to_string(nw->anon_method_targets.size()) + " vs " +
+            std::to_string(nw->anon_methods.size()));
+  return nw;
+}
+
+void expect_anon_reject(Builder& b, BindingTable& bindings,
+                        const std::string& type,
+                        std::vector<JavaAnonMethod*> methods,
+                        const std::string& test_name) {
   SemaResult r = run_java(
-      b,
-      {java_expr_stmt(b, java_anon_new(
-                            b, "TwoMethod",
-                            {java_anon_method(b, "a", {}, b.block({})),
-                             java_anon_method(b, "b", {}, b.block({}))}))},
+      b, {java_expr_stmt(b, java_anon_new(b, type, std::move(methods)))},
       bindings);
-  check(!r.ok && has_code(r.diags, "TD-F-510"),
-        "java_anon_multi_method_count",
+  check(!r.ok && has_code(r.diags, "TD-F-510"), test_name,
         r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// ---- P3-3 拓宽：17 处多方法监听器接口逐处接受覆盖 -------------------------
+// 方法集按语料站点实际覆写集建模（见 stage3/W0-PROBE-REPORT.md §2.2）。
+
+void test_java_anon_textwatcher_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "TextWatcher",
+      {java_anon_method(b, "beforeTextChanged",
+                        params_of(b.param("s", b.tref("CharSequence")),
+                                  b.param("start", b.tref("int")),
+                                  b.param("count", b.tref("int")),
+                                  b.param("after", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "onTextChanged",
+                        params_of(b.param("s", b.tref("CharSequence")),
+                                  b.param("start", b.tref("int")),
+                                  b.param("before", b.tref("int")),
+                                  b.param("count", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "afterTextChanged",
+                        params_of(b.param("s", b.tref("Editable"))),
+                        b.block({}))},
+      "java_anon_textwatcher_ok");
+}
+
+void test_java_anon_x509trustmanager_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "X509TrustManager",
+      {java_anon_method(b, "checkClientTrusted",
+                        params_of(b.param("chain",
+                                          tref_array(b, "X509Certificate")),
+                                  b.param("authType", b.tref("String"))),
+                        b.block({})),
+       java_anon_method(b, "checkServerTrusted",
+                        params_of(b.param("chain",
+                                          tref_array(b, "X509Certificate")),
+                                  b.param("authType", b.tref("String"))),
+                        b.block({})),
+       java_anon_method_ret(b, "getAcceptedIssuers", {},
+                            b.block({}),
+                            tref_array(b, "X509Certificate"))},
+      "java_anon_x509trustmanager_ok");
+}
+
+void test_java_anon_sensoreventlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "SensorEventListener",
+      {java_anon_method(b, "onSensorChanged",
+                        params_of(b.param("event", b.tref("SensorEvent"))),
+                        b.block({})),
+       java_anon_method(b, "onAccuracyChanged",
+                        params_of(b.param("sensor", b.tref("Sensor")),
+                                  b.param("accuracy", b.tref("int"))),
+                        b.block({}))},
+      "java_anon_sensoreventlistener_ok");
+}
+
+void test_java_anon_locationlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // onLocationChanged 是唯一抽象方法；其余 3 个是 API 35 默认方法，
+  // 语料站点覆写了它们——接口规则须允许覆写默认方法。
+  expect_anon_ok(
+      b, bindings, "LocationListener",
+      {java_anon_method(b, "onLocationChanged",
+                        params_of(b.param("location", b.tref("Location"))),
+                        b.block({})),
+       java_anon_method(b, "onStatusChanged",
+                        params_of(b.param("provider", b.tref("String")),
+                                  b.param("status", b.tref("int")),
+                                  b.param("extras", b.tref("Bundle"))),
+                        b.block({})),
+       java_anon_method(b, "onProviderEnabled",
+                        params_of(b.param("provider", b.tref("String"))),
+                        b.block({})),
+       java_anon_method(b, "onProviderDisabled",
+                        params_of(b.param("provider", b.tref("String"))),
+                        b.block({}))},
+      "java_anon_locationlistener_ok");
+}
+
+void test_java_anon_onitemselectedlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "AdapterView.OnItemSelectedListener",
+      {java_anon_method(b, "onItemSelected",
+                        params_of(b.param("p1", b.tref("AdapterView")),
+                                  b.param("p2", b.tref("View")),
+                                  b.param("p3", b.tref("int")),
+                                  b.param("p4", b.tref("long"))),
+                        b.block({})),
+       java_anon_method(b, "onNothingSelected",
+                        params_of(b.param("p1", b.tref("AdapterView"))),
+                        b.block({}))},
+      "java_anon_onitemselectedlistener_ok");
+}
+
+void test_java_anon_animatorlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "Animator.AnimatorListener",
+      {java_anon_method(b, "onAnimationStart",
+                        params_of(b.param("p1", b.tref("Animator"))),
+                        b.block({})),
+       java_anon_method(b, "onAnimationEnd",
+                        params_of(b.param("p1", b.tref("Animator"))),
+                        b.block({})),
+       java_anon_method(b, "onAnimationCancel",
+                        params_of(b.param("p1", b.tref("Animator"))),
+                        b.block({})),
+       java_anon_method(b, "onAnimationRepeat",
+                        params_of(b.param("p1", b.tref("Animator"))),
+                        b.block({}))},
+      "java_anon_animatorlistener_ok");
+}
+
+void test_java_anon_animationlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "Animation.AnimationListener",
+      {java_anon_method(b, "onAnimationStart",
+                        params_of(b.param("p1", b.tref("Animation"))),
+                        b.block({})),
+       java_anon_method(b, "onAnimationEnd",
+                        params_of(b.param("p1", b.tref("Animation"))),
+                        b.block({})),
+       java_anon_method(b, "onAnimationRepeat",
+                        params_of(b.param("p1", b.tref("Animation"))),
+                        b.block({}))},
+      "java_anon_animationlistener_ok");
+}
+
+void test_java_anon_simpleongesturelistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 具体类基：4 个方法全是基类所实现的回调接口
+  // （OnGestureListener / OnDoubleTapListener）的方法。
+  expect_anon_ok(
+      b, bindings, "GestureDetector.SimpleOnGestureListener",
+      {java_anon_method(b, "onSingleTapConfirmed",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onDoubleTap",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onScroll",
+                        params_of(b.param("e1", b.tref("MotionEvent")),
+                                  b.param("e2", b.tref("MotionEvent")),
+                                  b.param("distanceX", b.tref("float")),
+                                  b.param("distanceY", b.tref("float"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onFling",
+                        params_of(b.param("e1", b.tref("MotionEvent")),
+                                  b.param("e2", b.tref("MotionEvent")),
+                                  b.param("p3", b.tref("float")),
+                                  b.param("p4", b.tref("float"))),
+                        b.block({}), "boolean")},
+      "java_anon_simpleongesturelistener_ok");
+}
+
+void test_java_anon_simpledrawerlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 抽象适配类基：无未实现抽象方法，2 个方法全是 DrawerListener
+  // 接口方法。
+  expect_anon_ok(
+      b, bindings, "SimpleDrawerListener",
+      {java_anon_method(b, "onDrawerOpened",
+                        params_of(b.param("drawerView", b.tref("View"))),
+                        b.block({})),
+       java_anon_method(b, "onDrawerClosed",
+                        params_of(b.param("drawerView", b.tref("View"))),
+                        b.block({}))},
+      "java_anon_simpledrawerlistener_ok");
+}
+
+void test_java_anon_onpagechangelistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "PageView.OnPageChangeListener",
+      {java_anon_method(b, "onPageChange",
+                        params_of(b.param("view", b.tref("View")),
+                                  b.param("position", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "onPageScrolled",
+                        params_of(b.param("position", b.tref("int")),
+                                  b.param("positionOffset", b.tref("float")),
+                                  b.param("positionOffsetPixels",
+                                          b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "onPageSelected",
+                        params_of(b.param("position", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "onPageScrollStateChanged",
+                        params_of(b.param("state", b.tref("int"))),
+                        b.block({}))},
+      "java_anon_onpagechangelistener_ok");
+}
+
+void test_java_anon_onscalegesturelistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "ScaleGestureDetector.OnScaleGestureListener",
+      {java_anon_method(b, "onScale",
+                        params_of(b.param("detector",
+                                          b.tref("ScaleGestureDetector"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onScaleBegin",
+                        params_of(b.param("detector",
+                                          b.tref("ScaleGestureDetector"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onScaleEnd",
+                        params_of(b.param("detector",
+                                          b.tref("ScaleGestureDetector"))),
+                        b.block({}))},
+      "java_anon_onscalegesturelistener_ok");
+}
+
+void test_java_anon_countdowntimer_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "CountDownTimer",
+      {java_anon_method(b, "onTick",
+                        params_of(b.param("p1", b.tref("long"))),
+                        b.block({})),
+       java_anon_method(b, "onFinish", {}, b.block({}))},
+      "java_anon_countdowntimer_ok");
+}
+
+void test_java_anon_ongesturelistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "GestureDetector.OnGestureListener",
+      {java_anon_method(b, "onDown",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onShowPress",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({})),
+       java_anon_method(b, "onSingleTapUp",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onScroll",
+                        params_of(b.param("e1", b.tref("MotionEvent")),
+                                  b.param("e2", b.tref("MotionEvent")),
+                                  b.param("distanceX", b.tref("float")),
+                                  b.param("distanceY", b.tref("float"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onLongPress",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({})),
+       java_anon_method(b, "onFling",
+                        params_of(b.param("e1", b.tref("MotionEvent")),
+                                  b.param("e2", b.tref("MotionEvent")),
+                                  b.param("velocityX", b.tref("float")),
+                                  b.param("velocityY", b.tref("float"))),
+                        b.block({}), "boolean")},
+      "java_anon_ongesturelistener_ok");
+}
+
+void test_java_anon_fplistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "FPListener",
+      {java_anon_method(b, "onAcquired", {}, b.block({})),
+       java_anon_method(b, "onStart", {}, b.block({})),
+       java_anon_method(b, "onSuccess", {}, b.block({})),
+       java_anon_method(b, "onFailed", {}, b.block({}))},
+      "java_anon_fplistener_ok");
+}
+
+void test_java_anon_activitylifecyclecallbacks_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "ActivityLifecycleCallbacks",
+      {java_anon_method(b, "onActivityCreated",
+                        params_of(b.param("activity", b.tref("Activity")),
+                                  b.param("savedInstanceState",
+                                          b.tref("Bundle"))),
+                        b.block({})),
+       java_anon_method(b, "onActivityStarted",
+                        params_of(b.param("activity", b.tref("Activity"))),
+                        b.block({})),
+       java_anon_method(b, "onActivityResumed",
+                        params_of(b.param("activity", b.tref("Activity"))),
+                        b.block({})),
+       java_anon_method(b, "onActivityPaused",
+                        params_of(b.param("activity", b.tref("Activity"))),
+                        b.block({})),
+       java_anon_method(b, "onActivityStopped",
+                        params_of(b.param("activity", b.tref("Activity"))),
+                        b.block({})),
+       java_anon_method(b, "onActivitySaveInstanceState",
+                        params_of(b.param("activity", b.tref("Activity")),
+                                  b.param("outState", b.tref("Bundle"))),
+                        b.block({})),
+       java_anon_method(b, "onActivityDestroyed",
+                        params_of(b.param("activity", b.tref("Activity"))),
+                        b.block({}))},
+      "java_anon_activitylifecyclecallbacks_ok");
+}
+
+void test_java_anon_onseekbarchangelistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "SeekBar.OnSeekBarChangeListener",
+      {java_anon_method(b, "onProgressChanged",
+                        params_of(b.param("p1", b.tref("SeekBar")),
+                                  b.param("p2", b.tref("int")),
+                                  b.param("p3", b.tref("boolean"))),
+                        b.block({})),
+       java_anon_method(b, "onStartTrackingTouch",
+                        params_of(b.param("p1", b.tref("SeekBar"))),
+                        b.block({})),
+       java_anon_method(b, "onStopTrackingTouch",
+                        params_of(b.param("p1", b.tref("SeekBar"))),
+                        b.block({}))},
+      "java_anon_onseekbarchangelistener_ok");
+}
+
+// ---- P3-3 拓宽：TD-F-510 仍有拒收覆盖（非回调匿名类）--------------------
+
+void test_java_anon_two_methods_one_abstract() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // Runnable 只有 1 个抽象方法，匿名类写 2 个方法 → 覆盖不匹配。
+  expect_anon_reject(
+      b, bindings, "Runnable",
+      {java_anon_method(b, "run", {}, b.block({})),
+       java_anon_method(b, "extra", {}, b.block({}))},
+      "java_anon_two_methods_one_abstract");
+}
+
+void test_java_anon_plainbox_multi_reject() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 具体类基多方法：draw/measure 不在任何回调接口内 → TD-F-510
+  // （View.onDraw 等同形）。
+  expect_anon_reject(
+      b, bindings, "PlainBox",
+      {java_anon_method(b, "draw", {}, b.block({})),
+       java_anon_method(b, "measure", {}, b.block({}))},
+      "java_anon_plainbox_multi_reject");
+}
+
+void test_java_anon_actionmodelike_multi_reject() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 抽象类基多方法：c1 是具体方法，不在允许集内 → TD-F-510
+  // （语料 ActionMode 站点同形：12 个抽象方法 + 1 个具体方法）。
+  expect_anon_reject(
+      b, bindings, "ActionModeLike",
+      {java_anon_method(b, "a1", {}, b.block({})),
+       java_anon_method(b, "a2", {}, b.block({})),
+       java_anon_method(b, "c1", {}, b.block({}))},
+      "java_anon_actionmodelike_multi_reject");
+}
+
+void test_java_anon_simpleongesture_non_interface_reject() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 具体类基多方法：foo 不在基类实现的任何回调接口内 → TD-F-510。
+  expect_anon_reject(
+      b, bindings, "GestureDetector.SimpleOnGestureListener",
+      {java_anon_method(b, "onScroll",
+                        params_of(b.param("e1", b.tref("MotionEvent")),
+                                  b.param("e2", b.tref("MotionEvent")),
+                                  b.param("distanceX", b.tref("float")),
+                                  b.param("distanceY", b.tref("float"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "foo", {}, b.block({}))},
+      "java_anon_simpleongesture_non_interface_reject");
+}
+
+void test_java_anon_itemclicklistener_reject() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 17 处中唯一例外（见报告 P3-3 拓宽一节）：ItemClickListener 是
+  // 具体自定义类，onItemClick/onItemLongClick 是它自身的具体钩子方法，
+  // 不在任何回调接口内；结构上与 View.onDraw 等无法区分，故仍报
+  // TD-F-510。接受它须用户另行定（按名放行或再拓宽到具体类多方法）。
+  expect_anon_reject(
+      b, bindings, "ItemClickListener",
+      {java_anon_method(b, "onItemClick",
+                        params_of(b.param("v", b.tref("View")),
+                                  b.param("p", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "onItemLongClick",
+                        params_of(b.param("v", b.tref("View")),
+                                  b.param("p", b.tref("int"))),
+                        b.block({}))},
+      "java_anon_itemclicklistener_reject");
 }
 
 void test_java_anon_multi_method_interface() {
@@ -3086,8 +3725,29 @@ int main() {
   test_java_error_outside_catch();
   test_java_anon_runnable_ok();
   test_java_anon_onclick_ok();
-  test_java_anon_multi_method_count();
+  test_java_anon_multi_method_interface_ok();
   test_java_anon_multi_method_interface();
+  test_java_anon_textwatcher_ok();
+  test_java_anon_x509trustmanager_ok();
+  test_java_anon_sensoreventlistener_ok();
+  test_java_anon_locationlistener_ok();
+  test_java_anon_onitemselectedlistener_ok();
+  test_java_anon_animatorlistener_ok();
+  test_java_anon_animationlistener_ok();
+  test_java_anon_simpleongesturelistener_ok();
+  test_java_anon_simpledrawerlistener_ok();
+  test_java_anon_onpagechangelistener_ok();
+  test_java_anon_onscalegesturelistener_ok();
+  test_java_anon_countdowntimer_ok();
+  test_java_anon_ongesturelistener_ok();
+  test_java_anon_fplistener_ok();
+  test_java_anon_activitylifecyclecallbacks_ok();
+  test_java_anon_onseekbarchangelistener_ok();
+  test_java_anon_two_methods_one_abstract();
+  test_java_anon_plainbox_multi_reject();
+  test_java_anon_actionmodelike_multi_reject();
+  test_java_anon_simpleongesture_non_interface_reject();
+  test_java_anon_itemclicklistener_reject();
   test_java_anon_signature_mismatch_name();
   test_java_anon_signature_mismatch_params();
   test_java_anon_final_base();

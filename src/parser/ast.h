@@ -550,11 +550,13 @@ struct JavaNewExpr : AstExpr {
   std::vector<AstExpr*> array_sizes;  // new T[n][m] 的各维尺寸；空项为 [] 空维
   AstExpr* array_init = nullptr;  // new T[] {…} 的 ArrayLiteralExpr，可空
   bool is_anonymous = false;
-  std::vector<JavaAnonMethod*> anon_methods;  // 匿名类体方法（恰一个才合法）
+  std::vector<JavaAnonMethod*> anon_methods;  // 匿名类体方法（解析期允许多个；个数边界由 sema 按基类型判定，见 P3-3 拓宽）
   // ---- W3 sema 写回（匿名类边界检查通过后填；HIR 据此建合成内部类）----
   std::string anon_base_binary;        // 匿名类基类型（二进制名，斜杠分隔）
-  std::string anon_method_name;        // 覆写的方法名
-  std::string anon_method_descriptor;  // 覆写的方法描述符（如 "()V"）
+  std::string anon_method_name;        // 覆写的方法名（首个方法；多方法时见 anon_method_targets）
+  std::string anon_method_descriptor;  // 覆写的方法描述符（如 "()V"；首个方法）
+  // 逐方法覆写目标（与 anon_methods 一一对应；sema 写回，HIR 建合成方法用）。
+  std::vector<std::pair<std::string, std::string>> anon_method_targets;
   std::vector<JavaCapture> anon_captures;  // 捕获（首次引用顺序）
 };
 

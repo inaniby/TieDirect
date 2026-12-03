@@ -1479,11 +1479,12 @@ class CodeAParserImpl {
     advance();  // }
     loop_depth_ = saved_loop;
     --anon_depth_;
-    if (methods.size() != 1) {
-      fail("TD-F-510",
-           methods.empty() ? "匿名类须含一个覆写方法"
-                           : "匿名类只许含一个覆写方法（监听器形态）",
-           range_from(begin, prev()), "只保留一个覆写方法，其余逻辑抽到 @code 块外");
+    // 多方法匿名类在解析期只要求非空；方法数边界由 sema 按基类型判定
+    // （P3-3 拓宽：回调接口/回调抽象类的匿名实现允许多方法；非回调的
+    // 多方法匿名类在 sema 报 TD-F-510）。
+    if (methods.empty()) {
+      fail("TD-F-510", "匿名类须含一个覆写方法",
+           range_from(begin, prev()), "写出一个覆写方法");
     }
     return methods;
   }

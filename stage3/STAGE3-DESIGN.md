@@ -415,7 +415,7 @@ lambda 不走 `invokedynamic`/`invoke-custom`（总纲 §8.3 #6 已绕开 invoke
 
 | 方面 | 规则 |
 |---|---|
-| 接受边界 | 监听器形态全接受：单方法接口的匿名类、单表达式或单块 lambda；多方法匿名类（实现多方法接口或覆写多方法）仍报 TD-F-507（见 P3-3）；匿名类内再嵌套匿名类/lambda 只许一层（超限报 TD-F-507）；匿名类的方法声明只许覆写（签名须与父方法一致，否则 TD-F-507） |
+| 接受边界 | 回调接口 / 回调抽象类的匿名实现全接受（用户 2026-12-03 定拓宽 (b)，见下文“P3-3 拓宽”）：单方法接口的匿名类；多方法接口的匿名类（须实现全部抽象方法，可覆写默认方法）；回调抽象类的匿名实现（须覆盖全部未实现抽象方法，且每个方法须是未实现抽象方法或基类所实现回调接口的方法）；具体类的多方法匿名实现（每个方法须是基类所实现回调接口的方法，不要求覆盖全部接口方法）；单表达式或单块 lambda。非回调的匿名类仍报 TD-F-510（具体类自身方法的覆写、抽象类的具体方法覆写、未覆盖全部抽象方法、与任一回调接口方法不匹配的方法）；匿名类内再嵌套匿名类/lambda 只许一层（超限报 TD-F-510）；匿名类的方法声明只许覆写（签名须与父方法一致，否则 TD-F-510） |
 | 合成内部类 | 每个匿名类/lambda 生成一个合成内部类（实现同一接口/继承同一父类）；类名 `Enclosing$N`（Enclosing 为最近的结绳类或合成持有类）；类文件形态与载体类同一发射路径（§4.1 的多类发射） |
 | 捕获 | 匿名类/lambda 捕获的变量（@code 局部变量、#引用点、合成方法参数）提升为合成内部类的合成字段（`final` 语义：捕获时拷贝值）；捕获后原变量再赋值不影响已捕获的值（Java 语义）；写回不支持——匿名类内给捕获变量赋值报 TD-F-507（Java 的 effectively-final 规则，诊断文案须指明该变量） |
 | 实例化 | `new` 匿名类表达式降为合成内部类的构造调用（`<init>` 带捕获字段参数）；lambda 表达式降为同一构造调用（参数为捕获值）；构造调用走同一 invoke 编码路径（C-13） |
@@ -424,6 +424,26 @@ lambda 不走 `invokedynamic`/`invoke-custom`（总纲 §8.3 #6 已绕开 invoke
 
 **W0 核实**：99 处含匿名类的形态分布（单方法接口 vs 多方法、捕获变量情况、嵌套层数）
 由 W0 探针统计后定稿 P3-3（推荐监听器形态全接受）。
+
+**P3-3 拓宽（用户 2026-12-03 定）**：W0 报告 §2.2 核实 90 处匿名类
+（20 个实例）中按字面“只接受监听器形态”只覆盖 71 处，另 17 处多方法
+监听器接口（TextWatcher、X509TrustManager、SensorEventListener、
+LocationListener、OnItemSelectedListener、AnimatorListener、
+AnimationListener、SimpleOnGestureListener、SimpleDrawerListener、
+PageView.OnPageChangeListener、ScaleGestureDetector.OnScaleGestureListener、
+CountDownTimer、ItemClickListener、GestureDetector.OnGestureListener、
+FPListener、ActivityLifecycleCallbacks、SeekBar.OnSeekBarChangeListener）
+报 TD-F-510。用户定拓宽 (b)：接受边界从字面“监听器形态”拓宽为
+**“回调接口 / 回调抽象类的匿名实现”**，判定以基类型为准（接口基：
+匿名方法与接口的抽象 / 默认方法一一对应且覆盖全部抽象方法；抽象类基：
+覆盖链上全部未实现抽象方法，且每个方法须是未实现抽象方法或基类所实现
+回调接口的方法；具体类基多方法：每个方法须是基类所实现回调接口的方法）。
+拓宽后 17 处中 16 处被接受；唯一例外是 ItemClickListener（具体自定义类，
+其 onItemClick / onItemLongClick 是自身的具体钩子方法，不在任何回调接口内，
+结构上与 View.onDraw 等无法区分，故仍报 TD-F-510，须用户另行定是否按名放行）。
+非回调的匿名类仍报 TD-F-510，边界仍在，只拓宽到回调接口 / 抽象类为止。
+诊断码说明：本节原写的 TD-F-507 是设计稿暂定码，实现时 TD-F-510 已占用
+该触发条件（见 STAGE3-REPORT.md W3 一节），以 TD-F-510 为准。
 
 ### 3.7 生命周期覆写（S3-N7）
 
