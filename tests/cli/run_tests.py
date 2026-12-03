@@ -249,6 +249,64 @@ def main():
           rc == 0 and os.path.isfile(demo_apk)
           and os.path.getsize(demo_apk) > 0,
           f"rc={rc} err={err!r}")
+    # 二次构建应命中 dex 缓存（W10 CLI 收尾：--verbose 的 dex-cache 行）。
+    rc, out, err = run(["build-apk", "--verbose"], cwd=mydemo)
+    check("build-apk-dex-cache-line",
+          rc == 0 and "dex-cache: hit=" in out,
+          f"rc={rc} out={out!r} err={err!r}")
+
+    # ---- new --webview-demo / --tts-demo / --overlay-demo（W10）----
+    # 各模板默认名 = 旗标名去 --；一次只能选一个演示模板。演示程序
+    # 的 @code 平台调用须 --android-jar（无 jar 时跳过构建断言）。
+    real_jar = os.path.expanduser(
+        "~/workspace/aster-tiecode-plugin/tools/android.jar")
+    for flag, dname, package, markers in [
+        ("--webview-demo", "webview-demo", "com.example.webview_demo",
+         ["@JavascriptInterface", "TieDirectWebViewClient",
+          "TieDirectWebChromeClient", "addJavascriptInterface",
+          "setJavaScriptEnabled", "data:text/html", "JS桥调用 问候",
+          "网页加载完毕", "网页脚本弹窗"]),
+        ("--tts-demo", "tts-demo", "com.example.tts_demo",
+         ["TieDirectTtsInitListener", "TieDirectTtsProgressListener",
+          "语音合成就绪", "语音朗读完成", "new android.os.Bundle()"]),
+        ("--overlay-demo", "overlay-demo", "com.example.overlay_demo",
+         ["SYSTEM_ALERT_WINDOW", "TieDirectOverlayListener",
+          "悬浮窗触摸", "WindowManager$LayoutParams"]),
+    ]:
+        rc, out, err = run(["new", flag, "--no-git"], cwd=work)
+        demo = os.path.join(work, dname)
+        demo_main = os.path.join(demo, "src", "main.t")
+        demo_proj = os.path.join(demo, "tiedirect.proj")
+        check(f"new-{dname}-default",
+              rc == 0 and os.path.isfile(demo_main)
+              and os.path.isfile(demo_proj), f"rc={rc} err={err!r}")
+        if os.path.isfile(demo_main) and os.path.isfile(demo_proj):
+            mtext = open(demo_main, encoding="utf-8").read()
+            ptext = open(demo_proj, encoding="utf-8").read()
+            check(f"new-{dname}-content",
+                  f"package = {package}" in ptext
+                  and all(m in mtext for m in markers),
+                  f"proj={ptext!r} main={mtext[:300]!r}")
+            if os.path.isfile(real_jar):
+                rc, out, err = run(["build-apk", "--android-jar", real_jar],
+                                   cwd=demo)
+                demo_apk = os.path.join(demo, "out", dname + ".apk")
+                check(f"new-{dname}-builds",
+                      rc == 0 and os.path.isfile(demo_apk)
+                      and os.path.getsize(demo_apk) > 0,
+                      f"rc={rc} out={out!r} err={err!r}")
+                if os.path.isfile(demo_apk):
+                    rc, out, err = run(["verify-apk", demo_apk])
+                    check(f"new-{dname}-verify-apk",
+                          rc == 0 and "verify-apk: PASS" in out,
+                          f"rc={rc} out={out!r} err={err!r}")
+            else:
+                skip(f"new-{dname}-builds", "no android.jar on this machine")
+    # 多模板同用 → CLI-001。
+    rc, out, err = run(["new", "--webview-demo", "--tts-demo", "--no-git"],
+                       cwd=work)
+    check("new-two-demos-conflict",
+          rc == 2 and "CLI-001" in err, f"rc={rc} err={err!r}")
 
     # ---- build / build-apk 参数校验（在 myapp 工程内）----
     rc, out, err = run(["build", "--jobs", "2"], cwd=proj)

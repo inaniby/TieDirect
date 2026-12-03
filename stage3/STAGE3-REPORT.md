@@ -2297,3 +2297,250 @@ JNI_OnLoad 作测试 setup 路径，注释准确）、
 - **mipmap/raw/font 不进白名单**：见 W8 遗留。
 - **`android_` 数组成员取 0**：见 W8 遗留。
 - **BND-118 既有局限**：见 W8 偏差 9，属第 2 段遗留。
+## W10：v2/v3 签名验签（PKG-453）+ 三演示工程 + CLI 收尾 + W12 准备
+
+### 交付
+
+- **v2/v3 验签 RSA 阶段独立码 PKG-453**（`src/packaging/apk_verify.cpp`，
+  另见偏差 1）：V-S2 的 `fail_code` 起 PKG-442、V-S3 起 PKG-443，
+  证书公钥解析失败与 RSA 验签失败时切 PKG-453；结构/摘要失败仍
+  PKG-442/443。`--no-sign` 语义不变（V-S1..V-S3 记 skip）；验签失败
+  即 `verify_apk_bytes` 返 `ok=false`（fail-closed，`build-apk` 自验拒收）。
+- **载体类构造缺口关闭**（设计 §4.2/§4.3 未规定用户如何实例化载体
+  类，见偏差 2）：新增 `src/binding/carrier_classes.h/.cpp`
+  （`AddGeneratedCarrierClasses`，5 类各合成一个 public `<init>()V`，
+  已有同名类时用户 AAR 类优先、不报 BND-131），`driver.cpp`
+  的 `loadBindingsForPipeline` 单点注入；`carrier_templates.cpp`
+  新增 `has_carrier_alloc`（扫 `IrOp::Alloc`，覆盖函数、`$Code`
+  方法与合成类方法），接进五个 `needs_*` 谓词；`td_runtime.c`
+  新增 `td_forwarder_handle`（非零句柄直通、零句柄回退
+  `g_td_activity_handle`），用于 10 个模板 forwarder（`shouldOverride`
+  本就忽略句柄；`td_on_broadcast` 用自有查表；不进 `td_event_fire`，
+  广播/输入泵语义不变；无 Activity 时仍返 NULL 丢弃，旧行为保留）。
+- **三个演示工程**（`examples/webview-demo`、`examples/tts-demo`、
+  `examples/overlay-demo`）+ `tiecc new` 三模板
+  （`--webview-demo`/`--tts-demo`/`--overlay-demo`，各含 `--apk`
+  含义，默认名 = 旗标名去 `--`，一次只能选一个，多选报 CLI-001）。
+  资源演示复用 webview-demo（`deps/demo-res.aar` 二进制 +
+  `deps/make_demo_res_aar.py` 生成脚本，与 CLI 测试的
+  `_make_test_aar` 同形；`R.string.app_name` 重编号后恒为
+  0x7f010000 = 2130771968）。
+- **CLI 收尾**：`--multidex-keep`/`--no-multidex` 确认已在 W7
+  （CLI-303/304 套件在）；`--verbose` 三行核实见下。
+- **APK 与清单**：六个包重打进 `stage3/`（三演示 + 权限演示 +
+  code-a-demo + res-e2e）+ 篡改包 `stage3/tampered-v2.apk`（V18 用）；
+  三重验证全过；`stage3/W12-CHECKLIST.md`（V8–V19）。
+
+### v2/v3 验签：PKG-447 碰撞与 PKG-453 定稿（C-18，全仓核对）
+
+- 设计 §7.4/§10 V18/附录 A.5 写 PKG-447 是“第 2 段预留、本段启用”；
+  实查第 2 段 D-INT-40 已占用 PKG-447（V-S8 非 ASCII `.so` 名，
+  `apk_verify.cpp:1768` 与 `tests/packaging/test_packaging.cpp:1401,1429-1430`），
+  D-INT-40 称该码“空闲”是错的。C-18 禁止复用；全仓 grep：PKG-441–452
+  全占（450 = V-S6，451 = V-S9/资源，452 = multidex 序号），PKG-453
+  实现前零命中 → 取 **PKG-453**。
+- 设计“第 2 段只做摘要比较”不准确：V-S2/V-S3 自第 1 段起已做 RSA
+  验签（`rsa_verify_pkcs1_sha256`，失败码沿用 PKG-442/443）；W10 只
+  把 RSA 阶段拆出独立码（仿 V-S1 的形态：`fail_code` 起 PKG-441、
+  RSA 阶段切 PKG-449）。v3 轮换信息不启用（签名器本就发空 attrs，
+  已满足）；签名算法只 RSA（`ParseSigner` 已拒非 RSA 算法）。
+- 篡改分期（须如实写，设计 V18 的措辞把两者混在一起）：内容字节
+  篡改先败于摘要比较（PKG-442/443）；只有签名记录字节篡改（摘要完
+  好、RSA 坏）才报 PKG-453。测试定位器走 EOCD → 签名块
+  （`APK Sig Block 42`）→ v2/v3 对（`0x7109871a`/`0xf05368c0`）→
+  签名记录（`Lp(signed_data)[min/max]Lp(sigs)Lp(pubkey)`，记录 =
+  u32 算法 `0x0103` + `Lp(签名)`）翻转一字节。
+
+### 演示工程形态（试探验证过的形态，逐项）
+
+- **webview-demo**：字段持 WebView（`stdlib/WebView.t` 指代类，W10
+  前已在仓内）+ onCreate 覆写里建实例并 `setContentView`（W8 试探
+  形态；创建完毕里的 `#this.setContentView` 不走——`#this` 的 Java
+  调用只在生命周期覆写里决议）+ 创建完毕里把字段先拷到 Java 局部
+  再调方法（`#字段` 作 `addJavascriptInterface` 的接收者时 W6 拦截
+  路径当局部变量查，TD-I-102，拷局部是 W6 已知绕法）+ 桥对象须是
+  普通标识符结绳局部变量（`#桥对象` 不触发拦截）+ JS 开关
+  `getSettings().setJavaScriptEnabled(true)`（分两句写——链式调用
+  中间返回值 sema 不回填；WebView 默认 JS 是关的，不开则页内脚本
+  不跑、V9 永不触发）+ data URL 自带页（见偏差 4）。
+  问候方法内打 `JS桥调用 问候 …` 行；未标注的 `普通方法` 在 DEX 里
+  根本不存在（只有 `@JavascriptInterface` 方法才生成 `nativeJs_`
+  导出），JS 调它抛异常被 catch，页面显示“普通方法不可达”（V9 负向）。
+- **tts-demo**：字段持 TextToSpeech（`stdlib/TextToSpeech.t` 指代类）
+  + `speak` 用 `new Bundle()` 作第 3 参数（null 在 `#字段` 接收者下
+  被当作局部变量名，TD-I-102；T1 形态）。
+- **overlay-demo**：全部 Java 语句集中在一个 `@code` 块里；
+  `TextView` 用 `append`（`setText` 因 `CharSequence` 重载歧义解不
+  出）；`setOnTouchListener`/`getContext` 须把接收者强转为声明类
+  （绑定表只查本类方法）；`WindowManager` 用字面量（静态字段访问
+  `@code` 不支持：`window`/`-2`/`2038`/`8`/`-3`）；
+  `SYSTEM_ALERT_WINDOW` 须用户在系统设置里手动授予“在其他应用上层显示”。
+- **资源**：webview-demo 的 `@外部依赖库("../deps/demo-res.aar")` +
+  `R.string.app_name == 2130771968` 判等打印固定行；构建打
+  `resource: demo-res.aar R.txt rows=8 ids=0x7f010000-0x7f040000 res files=2`。
+
+### 实现中修的 @code 缺口（均属演示 enabler）
+
+- `hir/desugar.cpp` `resolve_java_method`：精确匹配步曾是死代码——
+  它把 params 描述符传给 `find_method`，而后者的键是全描述符
+  （params + 返回类型），精确匹配永不命中，全靠名 + 元数回退，
+  同元数重载无法区分（如 `Context.getSystemService(String)` 与
+  `getSystemService(Class)`；亦是 `setText` 歧义的成因之一）。
+  改为按 params 段直接比对；回退保留。
+- `ir/ir_builder.cpp`：Cast 与 Belongs 目标加入 `external_classes_`
+  stubs（与 Alloc 同款前例；校验器要求每个 CheckCast 目标都在模块
+  类表里，从不 `new` 的绑定类否则报 TD-I-101）；CheckCast 改带结果
+  临时变量（旧形态原地改操作数临时变量的类型 → TD-I-103“临时变量
+  类型不一致”，临时变量类型定义时固定）。
+- `backend-aarch64/isel.cpp` `emit_check_cast`：先物化 CheckCast
+  结果再检查（vtable 加载写 kScratchReg0，会毁掉已溢出的操作数；
+  溢出的结果目的寄存器本身就是 kScratchReg0；trap 路径不返回）。
+- `backend-dex/ir_to_dalvik.cpp` invoke 发射：`legalize4` 在目的
+  寄存器 ≥ 16 时在 invoke 与 move-result 之间插了一个 move
+  （move-result 操作数 4 位；`dex_verify` 自验项 62 要求 move-result
+  紧跟 invoke-kind）。新 CheckCast 结果临时变量改变寄存器分配后
+  暴露（TD-D-114“自验项 31”）。改为目的 < 16 直写、否则经
+  kScratch0 中转（move-result 写 kScratch0，再 move 到目的）。
+- 以上四项的单元测试归 W11（范围锁死）；端到端由 overlay-demo
+  CLI 测试覆盖（ov1 形态修前失败、修后通过）。
+
+### @code 限制清单（W10 不修，记入报告；W11/第 4 段再定）
+
+- 静态字段访问不支持（`TextToSpeech.QUEUE_FLUSH`、`Context.WINDOW_SERVICE`
+  → TD-F-301 未找到符号；用字面量）。
+- `find_methods_by_name` 只查接收者本类方法（继承方法须强转接收者
+  到声明类，如 `(android.view.View)tv`、`(android.view.ViewManager)wm`）。
+- 无 Java 子类型隐式转换（`View v = tv` → TD-F-302；`String` →
+  `CharSequence` 不认；`setText(CharSequence)` 双 1 元重载歧义，
+  `append(CharSequence)` 唯一 1 元可解）。
+- 内部类须 `$` 形（`WindowManager$LayoutParams`；点号形找不到）。
+- `#this` 的 Java 调用只在生命周期覆写里决议；提取的 `$code` 里
+  `#this` 调 Java 方法会 TD-N-201/槽位错。
+- 链式调用中间返回值 sema 不回填（`tv.getContext().getSystemService(…)`
+  不走，须拆成两句）。
+- `null` 字面量：`Object o = null` → TD-F-302；null 作实参且接收者
+  是 `#字段` 时被当作局部变量名（TD-I-102）。
+- `@code` 字符串里不能用单引号（词法器当字符字面量，TD-F-201）
+  与 `+` 串联（子集外，TD-I-102）；页内字符串一律用 `\"` 转义双引号。
+- `#字段` 作 `addJavascriptInterface` 的接收者时 W6 拦截路径当局部
+  变量查（TD-I-102）；绕法：先拷 Java 局部（与 W6 字段作实参绕法同款）。
+- `diagnose --json` 无 `--android-jar` 时平台类型全缺（预期内）；
+  `diagnose` 与 `build-apk` 对同一文件可能报不同首错/错数。
+
+### CLI 收尾核实（W10 任务 3）
+
+- `--multidex-keep`/`--no-multidex`：W7 已落地
+  （`cmd_build.cpp:156-162,221-225`、`driver.cpp:505-517`；
+  CLI-303/304 套件在）。✓
+- `resource:` 行：W8 落地，`res-verbose-line` 套件在；webview-demo
+  构建实测打出。✓
+- `dex-cache:` 行：**W7 疏漏，本轮补齐**（见偏差 5）。
+  `emit_dex_files` 只在分包循环里接缓存，单 dex 快捷路径直接返回，
+  缓存从不落盘，行永远打不出。`dex_emit.cpp` 单 dex 分支加同款
+  lookup/store（指纹取全表）；二次构建实测
+  `dex-cache: hit=2/total=2`，APK SHA 与修复前逐字节一致
+  （mydemo `b8555a0e…`）。✓
+- `multidex:` 行：代码在（`driver.cpp:550-554`），只在 dex 数 > 1
+  时打；CLI 层无 >64K 引用的可行触发，触发归 V12 构造工程
+  （代码级核实，非 CLI 断言）。✓
+
+### APK（`stage3/`，三重验证全过）
+
+| 包 | 体积 | SHA-256 |
+|---|---|---|
+| `webview-demo.apk` | 90,729 | `c78b3385c628b07536af2b6c06faf7ac2ee722acfda340199e701fae6defcef8` |
+| `tts-demo.apk` | 86,674 | `0438a345a473f363fbc82249cc28082a36c47f43eb32c9a9ce4cc66a4a4cef9c` |
+| `overlay-demo.apk` | 84,386 | `b201e78be14886d947cec7081b2da2271a3bc05c042682129ac6dcafaaac268a` |
+| `permission-demo.apk` | 83,946 | `6b971e429728760426400fe0255d35678355ceb9fa069ad9d179e59255c97d2f` |
+| `code-a-demo.apk` | 84,665 | `68ce0831f32de02e9d2152994959c716693a68f58bccd72d49ef67bdd6106513` |
+| `res-e2e.apk` | 82,268 | `17d81b924f3ac50835046b0976701402ccf138b180cea59d043084c62aee6c85` |
+| `tampered-v2.apk`（V18 篡改包） | 90,729 | `f749342dd8c41e2b1a1cb96db3c07e0d7848c6f9fc43a07faaa4a17383358041` |
+
+- 三重验证：每包 `tiecc verify-apk` PASS（11 行）、`apksigner verify`
+  通过（v2/v3 `true`；v1 JAR 形式 `false`——签名器自第 2 段即此形态，
+  tiecc V-S1 验 v1 通过，非 W10 回归）、`aapt2 dump xmltree` 正常
+  （`LC_ALL=C.UTF-8`；中文 APK 文件名拷到 ASCII 路径再验 apksigner）。
+  清单确认：webviewdemo 含 INTERNET、overlaydemo 含
+  SYSTEM_ALERT_WINDOW、permissiondemo 含 CAMERA。
+- DEX 抽查（`dexlist2.py`）：webview-demo 11 类（Activity + 双客户端
+  + `桥接` 影子类 + R 类 + `$Code`；`问候` 有 `nativeJs_问候` 导出，
+  `普通方法` 无导出）；tts-demo 4 类（Activity + 双 TTS 监听器 +
+  `$Code`）；overlay-demo 3 类（Activity + OverlayListener + `$Code`）。
+- code-a-demo 与 W4 的 57,545 字节 / `7945c3af…` **不一致**（预期内：
+  W4 之后编译器/运行时/标准库均有改动；V17 锚点是 logcat“计数 11”，
+  不是旧 SHA）。permission-demo 与第 2 段的 54,510 字节 /
+  `53295861…` 亦不一致，同理（V19 锚点是行为）。
+- res-e2e 与 W8 的 82,156 字节 / `8f1b1e2e…` 不一致，同理（按 W8
+  报告步骤重建，`/tmp/res-e2e/resapp`）。
+
+### 套件（分跑汇总，计数口径与基线一致）
+
+- 基线 4135/4135（分跑汇总；`run_all.py` 的 600 秒单套件超时容不下
+  dex，仿 W9）。W10 最终 **4197**（只涨不掉）：
+  lexer 7、parser 9、sema 142、hir 33、ir 132、backend-aarch64 825、
+  binding **164**（+17，载体类注入）、manifest 127、packaging **251**
+  （+18，§24 v23）、dex **1587**（+8，载体 Alloc 触发）、cli **100**
+  （+14，三模板 12 + 多模板冲突 1 + dex-cache 行 1）、permission 5、
+  runtime **814**（+5，forwarder 回退）、e2e 1。
+  日志：`~/workspace/runall-w10-{lexer,parser,sema,hir,ir,backend-aarch64,binding,manifest,packaging,dex,cli,permission,runtime,e2e}.log`
+  （各套件分跑；dex 日志中途出现两轮运行并行写同一日志——上一轮残留
+  进程未及时退出；最终以完成轮（EXIT=0）的 TOTAL 为准，文件内仅一条
+  TOTAL 行、无空洞）。
+- packaging v23（18 项）：好包 V-S2/V-S3 过；v2 签名篡改 → V-S2
+  PKG-453 且 V-S3 仍过；v3 签名篡改 → V-S3 PKG-453 且 V-S2 仍过；
+  内容篡改 → V-S2 PKG-442、V-S3 PKG-443 且无 PKG-453；`--no-sign`
+  包 V-S1..V-S3 skip。
+- CLI 新用例（14 项）：三模板各 `new-<x>-default/content/builds/verify-apk`
+  （构建须 `--android-jar`，无 jar 时 skip——沿用既有 `real_jar` 守卫
+  形态）；`new-two-demos-conflict`（多模板同用 → CLI-001）；
+  `build-apk-dex-cache-line`（二次构建 `--verbose` 含 `dex-cache: hit=`）。
+
+### 与设计有偏差的地方（逐条）
+
+1. **PKG-447 → PKG-453**：见“PKG-453 定稿”一节。设计 §7.4/§10 V18/
+   附录 A.5 须 W13 文档订正（PKG-447 → PKG-453）；W12 清单 V18 已按
+   PKG-453 写。
+2. **载体类构造是设计缺口**：设计 §4.2/§4.3 从未规定用户代码如何
+   实例化载体类（试探 B 证实：`new …TieDirectWebViewClient()` 在注入
+   前报 TD-F-301；即使构造出来，模板 `<init>` 也不设 `mNativeHandle`，
+   forwarder 取句柄 0 即丢事件；运行时注释称“forwarder 回退到
+   `g_td_activity_handle`”，实无此回退）。W10 补三件：绑定表注入
+   生成载体类、`has_carrier_alloc` 扫描、forwarder 句柄回退。方向未
+   变（仍是编译器生成载体类 + 模板 forwarder），只是补上了缺失的接线。
+3. **V14 冷启动缺口原样保留**：W9 偏差 2，不改载体模板方向；
+   W12 清单 V14 标红（进程内静态分发先验，冷启动单独立项、单独判）。
+   可选路径（供用户定）：接收器侧加载库 + 运行时冷初始化 + 事件订阅重建。
+4. **webview 演示页用 data URL，不用 `https://example.com`**：设计
+   未规定 URL；example.com 从不调桥，V9 无从触发，data 页 onload 自
+   触发是验收必需。INTERNET 权限保留（`@附加权限` 示例；data 页本身
+   不走网络）。
+5. **dex-cache 单 dex 补齐**：见“CLI 收尾核实”。W7 报告未记载单 dex
+   例外，设计 §5.5 亦无此例外，属疏漏；本轮按“缺失则补”修。
+   修复不改字节输出（lookup 内逐字节核对、不一致按 miss；二次构建
+   SHA 与修复前一致已实测）。
+6. **模板与示例的包名差**：模板按派生规则（`webview_demo` 等，CLI
+   套件断言此形态）；提交版示例用中文结绳包名（`示例.网页演示` 等）
+   与去下划线 Android 包名（`com.example.webviewdemo` 等）——与
+   permission-demo 的先例一致（提交版 `com.example.permissiondemo`，
+   模板 `com.example.permission_demo`），任务给定。
+
+### 已知遗留（W11 接管 / 本轮发现的缺口，不修）
+
+- `@code` 四项修（desugar 精确匹配、Cast stubs/CheckCast 结果临时
+  变量、aarch64 `emit_check_cast` 物化顺序、dex move-result 中转）
+  的单元测试归 W11；本轮只端到端覆盖（overlay-demo CLI 测试）。
+- **V14 冷启动**：见偏差 3。
+- **E-6 仍遗留**：恰 65,536 个引用的单 dex 成功发射仍不在套件内覆盖
+  （`tests/dex/test_dex_emit.cpp:1285` 明文），W7、W8 均未补。
+- **mipmap/raw/font 不进白名单**：见 W8 遗留。
+- **`android_` 数组成员取 0**：见 W8 遗留。
+- **BND-118 既有局限**：见 W8 偏差 9，属第 2 段遗留。
+- **W6 遗留**：JS 桥字段作实参（绕法：先赋局部）、`addJavascriptInterface`
+  调用嵌在 if/for/try 体内不拦截（只顶层 Java 表达式语句）。
+- **W9 遗留**：重复组件声明只警告 MFT-394（双节点进清单）、
+  `activity-alias` 未白名单、provider authorities 只查非空。
+- **V12/V15/V16 无现成演示工程**：W12 清单给了构造形态（V12 引用数
+  超限构造工程、V15 `启动活动并等待返回` 形态、V16 按键/触摸事件形态），
+  现场构造；若构造本身有问题，先调构造，不记编译器失败。
+- **apksigner 对自签包报 v1 JAR 形式 `false`**：签名器自第 2 段即此
+  形态；tiecc V-S1 验 v1 通过；非 W10 回归。

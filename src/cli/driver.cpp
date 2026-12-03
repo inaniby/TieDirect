@@ -32,6 +32,7 @@
 #include "../backend-dex/dex_debug.h"   // stage 2: line-map file
 #include "../binding/android_jar.h"  // stage 2: platform jar (W9)
 #include "../binding/binding_table.h"
+#include "../binding/carrier_classes.h"  // stage 3 W10: 生成载体类注入
 #include "../binding/dependency.h"  // stage 3 W8: DEP-1 依赖声明解析
 #include "../binding/dt_validator.h"
 #include "../binding/resource_pool.h"  // stage 3 W8: 资源池
@@ -193,20 +194,31 @@ std::string Compilation::findStdlibDir(const std::string& argv0) {
 static BindingTable loadBindingsForPipeline(
     const BuildOptions& bo, const ProjectConfig& cfg,
     const std::vector<DependencyDecl>& deps, Diagnostics& diags) {
+  BindingTable table;
   if (!bo.android_jar.empty()) {
     AndroidJarOptions jar_opts;
     jar_opts.explicit_path = bo.android_jar;
     jar_opts.min_sdk = static_cast<uint16_t>(cfg.min_sdk);
-    return LoadBindingsWithPlatform(deps, jar_opts, BindingOptions{}, diags);
+    table = LoadBindingsWithPlatform(deps, jar_opts, BindingOptions{}, diags);
+  } else if (deps.empty()) {
+    table = BindingTable::load({}, diags);
+  } else {
+    std::vector<std::string> paths;
+    std::vector<bool> packaged;
+    std::vector<std::vector<std::string>> exclusions;
+    if (!ExpandDependencies(deps, &paths, &packaged, &exclusions, diags))
+      return BindingTable();
+    table = BindingTable::load_from_dependencies(paths, packaged, exclusions,
+                                                 BindingOptions{}, diags);
   }
-  if (deps.empty()) return BindingTable::load({}, diags);
-  std::vector<std::string> paths;
-  std::vector<bool> packaged;
-  std::vector<std::vector<std::string>> exclusions;
-  if (!ExpandDependencies(deps, &paths, &packaged, &exclusions, diags))
+  // 第 3 段 W10：生成载体类（`TieDirectWebViewClient` 等）注入绑定表，
+  // 用户侧 `new <包>.TieDirectXxx()` 才可决议（见 carrier_classes.h）。
+  // 注入失败即记诊断、调用方按 has_errors 中止；包名为空（非 APK
+  // 工程）时不注入。
+  if (!diags.has_errors() &&
+      !AddGeneratedCarrierClasses(&table, cfg.package, diags))
     return BindingTable();
-  return BindingTable::load_from_dependencies(paths, packaged, exclusions,
-                                              BindingOptions{}, diags);
+  return table;
 }
 
 // DEP-1 最小接线（第 3 段 W8）：从已解析 AST 的类注解里提取

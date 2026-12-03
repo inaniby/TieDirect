@@ -214,6 +214,182 @@ std::string permissionDemoMainT(const std::string& package_segment,
          "结束 类\n";
 }
 
+// WebView + JS 桥演示骨架（第 3 段 W10；P3-8 (a)）。字段持有 WebView
+// （stdlib/WebView.t 指代类），onCreate 覆写里建实例并 setContentView
+// （W8 试探形态；创建完毕里的 #this.setContentView 不走——#this 的
+// Java 调用只在生命周期覆写里决议），创建完毕里把字段先拷到 Java
+// 局部再调四个方法——#字段 作 addJavascriptInterface 的接收者时，
+// W6 的拦截路径把 #网页 当局部变量查（TD-I-102 无槽位），拷局部是
+// W6 已知绕法（字段作实参同款）；桥对象须是普通标识符结绳局部变量，
+// #桥对象不触发拦截。JS 默认是关的，须先
+// `getSettings().setJavaScriptEnabled(true)`（分两句写——链式调用
+// 中间返回值 sema 不回填），否则页内脚本不跑、V9 永不触发。加载的
+// 是 data URL 自带页（不依赖网络）：页面
+// 可见内容供 V8 截图，onload 脚本调 bridge.问候 供 V9（问候方法内
+// 打“JS桥调用”行），再调未标注的 bridge.普通方法——DEX 里根本无
+// 此方法，JS 侧抛异常被 catch，页面显示“普通方法不可达”（V9 负
+// 向）。@code 字符串里不能用单引号（词法器当字符字面量）与 `+` 串
+// 联（子集外），故页内字符串一律用 `\"` 转义双引号。INTERNET 权
+// 限保留（@附加权限示例；data 页本身不走网络）。资源取值
+// （R.string.app_name）只在 examples/webview-demo 里另加（须配
+// deps/demo-res.aar，脚手架不写二进制文件）。
+std::string webviewDemoMainT(const std::string& package_segment,
+                             const std::string& package) {
+  return "// tiedirect:language=zh\n"
+         "包名 示例." +
+         package_segment +
+         "\n"
+         "\n"
+         "导入 结绳.安卓\n"
+         "\n"
+         "类 桥接\n"
+         "    @JavascriptInterface\n"
+         "    方法 问候(内容: 文本): 文本\n"
+         "        文本.输出(\"JS桥调用 问候 \" + 内容)\n"
+         "        返回 \"你好 \" + 内容\n"
+         "    结束 方法\n"
+         "\n"
+         "    方法 普通方法(内容: 文本): 文本\n"
+         "        返回 \"普通 \" + 内容\n"
+         "    结束 方法\n"
+         "结束 类\n"
+         "\n"
+         "@附加权限(\"android.permission.INTERNET\")\n"
+         "类 网页演示 : 活动\n"
+         "    变量 网页: WebView\n"
+         "\n"
+         "    方法 准备界面()\n"
+         "        @code\n"
+         "            protected void onCreate(android.os.Bundle savedInstanceState) {\n"
+         "                super.onCreate(savedInstanceState);\n"
+         "                #网页 = new android.webkit.WebView(#this);\n"
+         "                #this.setContentView(#网页);\n"
+         "            }\n"
+         "        @end\n"
+         "    结束 方法\n"
+         "\n"
+         "    事件 网页演示:创建完毕()\n"
+         "        准备界面()\n"
+         "        变量 桥对象: 桥接\n"
+         "        @code\n"
+         "            android.webkit.WebView wv = #网页;\n"
+         "            wv.setWebViewClient(new " +
+         package +
+         ".TieDirectWebViewClient());\n"
+         "            wv.setWebChromeClient(new " +
+         package +
+         ".TieDirectWebChromeClient());\n"
+         "            android.webkit.WebSettings ws = wv.getSettings();\n"
+         "            ws.setJavaScriptEnabled(true);\n"
+         "            wv.addJavascriptInterface(桥对象, \"bridge\");\n"
+         "            wv.loadUrl(\"data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\\\"世界\\\");try{bridge.普通方法(\\\"x\\\");document.body.innerHTML+=\\\"|普通方法可达\\\";}catch(e){document.body.innerHTML+=\\\"|普通方法不可达\\\";}</script>\");\n"
+         "        @end\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 网页演示:网页加载完毕(网址: 文本)\n"
+         "        文本.输出(\"网页加载完毕 \" + 网址)\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 网页演示:网页加载失败(网址: 文本, 错误码: 整数, 描述: 文本)\n"
+         "        文本.输出(\"网页加载失败 \" + 网址)\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 网页演示:网页加载进度(网址: 文本, 进度: 整数)\n"
+         "        文本.输出(\"网页加载进度 \" + 网址)\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 网页演示:网页脚本弹窗(网址: 文本, 消息: 文本): 逻辑型\n"
+         "        文本.输出(\"网页脚本弹窗 \" + 网址)\n"
+         "        返回 真\n"
+         "    结束 事件\n"
+         "结束 类\n";
+}
+
+// TTS 演示骨架（第 3 段 W10；P3-8 (a)）。字段持有 TextToSpeech
+// （stdlib/TextToSpeech.t 指代类）；speak 用 new Bundle() 作第 3
+// 参数——null 作 Bundle 实参在 #字段 接收者下会被当作局部变量名
+// （TD-I-102），new Bundle() 避开（W10 试探 T1 形态）。
+std::string ttsDemoMainT(const std::string& package_segment,
+                         const std::string& package) {
+  return "// tiedirect:language=zh\n"
+         "包名 示例." +
+         package_segment +
+         "\n"
+         "\n"
+         "导入 结绳.安卓\n"
+         "\n"
+         "类 语音演示 : 活动\n"
+         "    变量 语音: TextToSpeech\n"
+         "\n"
+         "    事件 语音演示:创建完毕()\n"
+         "        @code\n"
+         "            #语音 = new android.speech.tts.TextToSpeech(#this, new " +
+         package +
+         ".TieDirectTtsInitListener());\n"
+         "            #语音.setOnUtteranceProgressListener(new " +
+         package +
+         ".TieDirectTtsProgressListener());\n"
+         "        @end\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 语音演示:语音合成就绪(状态: 整数)\n"
+         "        文本.输出(\"语音合成就绪\")\n"
+         "        @code\n"
+         "            #语音.speak(\"你好\", 0, new android.os.Bundle(), \"u1\");\n"
+         "        @end\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 语音演示:语音朗读开始(话语编号: 文本)\n"
+         "        文本.输出(\"语音朗读开始 \" + 话语编号)\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 语音演示:语音朗读完成(话语编号: 文本)\n"
+         "        文本.输出(\"语音朗读完成 \" + 话语编号)\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 语音演示:语音朗读失败(话语编号: 文本)\n"
+         "        文本.输出(\"语音朗读失败 \" + 话语编号)\n"
+         "    结束 事件\n"
+         "结束 类\n";
+}
+
+// 悬浮窗演示骨架（第 3 段 W10；P3-8 (a)；W10 试探 ov1 形态）。
+// 全部 Java 语句集中在一个 @code 块里：TextView 用 append（setText
+// 因 CharSequence 重载歧义解不出），setOnTouchListener / getContext
+// 须把接收者强转为声明类（绑定表只查本类方法），WindowManager 用
+// 字面量（静态字段访问 @code 不支持），用户须在系统设置里手动授予
+// “在其他应用上层显示”才可见悬浮窗。
+std::string overlayDemoMainT(const std::string& package_segment,
+                             const std::string& package) {
+  return "// tiedirect:language=zh\n"
+         "包名 示例." +
+         package_segment +
+         "\n"
+         "\n"
+         "导入 结绳.安卓\n"
+         "\n"
+         "@附加权限(\"android.permission.SYSTEM_ALERT_WINDOW\")\n"
+         "类 悬浮演示 : 活动\n"
+         "    事件 悬浮演示:创建完毕()\n"
+         "        @code\n"
+         "            android.widget.TextView tv = new android.widget.TextView(#this);\n"
+         "            tv.append(\"悬浮窗\");\n"
+         "            ((android.view.View)tv).setOnTouchListener(new " +
+         package +
+         ".TieDirectOverlayListener());\n"
+         "            android.content.Context ctx = ((android.view.View)tv).getContext();\n"
+         "            android.view.WindowManager wm = (android.view.WindowManager)ctx.getSystemService(\"window\");\n"
+         "            android.view.WindowManager$LayoutParams lp = new android.view.WindowManager$LayoutParams(-2, -2, 2038, 8, -3);\n"
+         "            ((android.view.ViewManager)wm).addView(tv, lp);\n"
+         "        @end\n"
+         "    结束 事件\n"
+         "\n"
+         "    事件 悬浮演示:悬浮窗触摸(动作: 整数, x: 整数, y: 整数)\n"
+         "        文本.输出(\"悬浮窗触摸\")\n"
+         "    结束 事件\n"
+         "结束 类\n";
+}
+
 }  // namespace
 
 bool ensureDebugKeystore(const std::string& project_dir, bool verbose,
@@ -279,12 +455,19 @@ bool ensureDebugKeystore(const std::string& project_dir, bool verbose,
 void printNewHelp() {
   std::cout
       << "用法：tiecc new <工程名> [--apk] [--permission-demo] "
+         "[--webview-demo] [--tts-demo] [--overlay-demo] "
          "[--language zh|en] "
          "[--path <目录>] [--no-git]\n"
       << "  <工程名>      必填；可含中文（包名按派生规则生成，label 保留原名）\n"
       << "  --apk         建 APK 工程（带 [android] 节与调试密钥生成）\n"
       << "  --permission-demo  权限演示模板（设计 §8.1 的骨架；含 --apk 的\n"
       << "                含义；无工程名时默认工程名 permission-demo）\n"
+      << "  --webview-demo  WebView + JS 桥演示模板（含 --apk 的含义；无工程名\n"
+      << "                时默认工程名 webview-demo）\n"
+      << "  --tts-demo    TTS 演示模板（含 --apk 的含义；无工程名时默认工程名\n"
+      << "                tts-demo）\n"
+      << "  --overlay-demo  悬浮窗演示模板（含 --apk 的含义；无工程名时默认\n"
+      << "                工程名 overlay-demo）\n"
       << "  --language    工程默认语言；缺省 zh（第 1 阶段只支持 zh）\n"
       << "  --path <目录> 工程目录；缺省为当前目录下的 <工程名> 目录\n"
       << "  --no-git      不初始化 git 仓\n";
@@ -294,6 +477,9 @@ int runNew(const std::vector<std::string>& args) {
   std::string name;
   bool apk = false;
   bool permission_demo = false;
+  bool webview_demo = false;
+  bool tts_demo = false;
+  bool overlay_demo = false;
   bool no_git = false;
   std::string language = "zh";
   std::string path_arg;
@@ -307,6 +493,12 @@ int runNew(const std::vector<std::string>& args) {
       apk = true;
     } else if (a == "--permission-demo") {
       permission_demo = true;
+    } else if (a == "--webview-demo") {
+      webview_demo = true;
+    } else if (a == "--tts-demo") {
+      tts_demo = true;
+    } else if (a == "--overlay-demo") {
+      overlay_demo = true;
     } else if (a == "--no-git") {
       no_git = true;
     } else if (a == "--language") {
@@ -326,8 +518,9 @@ int runNew(const std::vector<std::string>& args) {
       d.code = "CLI-001";
       d.message = "未知参数 " + a;
       std::string sug = closestWord(
-          a, {"--apk", "--permission-demo", "--language", "--path",
-              "--no-git", "--help"});
+          a, {"--apk", "--permission-demo", "--webview-demo", "--tts-demo",
+              "--overlay-demo", "--language", "--path", "--no-git",
+              "--help"});
       if (!sug.empty()) d.hint = "是否指 " + sug + "？";
       printDiagnostic(d, true);  // CLI-001 的“是否指”提示须默认可见（§7.1）
       return 2;
@@ -339,10 +532,22 @@ int runNew(const std::vector<std::string>& args) {
       return 2;
     }
   }
-  // --permission-demo 含 --apk 的含义（演示程序只能是 APK 工程）；
-  // 无工程名时默认 permission-demo（设计 §7.2 的字面形态）。
-  if (permission_demo) apk = true;
+  // 演示模板含 --apk 的含义（演示程序只能是 APK 工程）；无工程名时
+  // 默认工程名为模板名。一次只能选一个演示模板。
+  int demo_count = (permission_demo ? 1 : 0) + (webview_demo ? 1 : 0) +
+                   (tts_demo ? 1 : 0) + (overlay_demo ? 1 : 0);
+  if (demo_count > 1) {
+    printCliError("CLI-001", "只能选一个演示模板",
+                  "在 --permission-demo/--webview-demo/--tts-demo/"
+                  "--overlay-demo 中只选一个");
+    return 2;
+  }
+  if (permission_demo || webview_demo || tts_demo || overlay_demo)
+    apk = true;
   if (name.empty() && permission_demo) name = "permission-demo";
+  if (name.empty() && webview_demo) name = "webview-demo";
+  if (name.empty() && tts_demo) name = "tts-demo";
+  if (name.empty() && overlay_demo) name = "overlay-demo";
   if (name.empty()) {
     printCliError("CLI-001", "new 缺工程名", "用法：tiecc new <工程名> [--apk]");
     return 2;
@@ -411,9 +616,18 @@ int runNew(const std::vector<std::string>& args) {
   proj += "\n[files]\n\n[language]\ndefault = " + language + "\n";
 
   fs::create_directories(dir / "src", ec);
-  std::string main_t = permission_demo
-                           ? permissionDemoMainT(segment, package)
-                           : greetingMainT(segment);
+  std::string main_t;
+  if (permission_demo) {
+    main_t = permissionDemoMainT(segment, package);
+  } else if (webview_demo) {
+    main_t = webviewDemoMainT(segment, package);
+  } else if (tts_demo) {
+    main_t = ttsDemoMainT(segment, package);
+  } else if (overlay_demo) {
+    main_t = overlayDemoMainT(segment, package);
+  } else {
+    main_t = greetingMainT(segment);
+  }
   if (!writeTextFile(dir / "tiedirect.proj", proj) ||
       !writeTextFile(dir / "src" / "main.t", main_t) ||
       !writeTextFile(dir / ".gitignore", "out/\n.tie/\n")) {

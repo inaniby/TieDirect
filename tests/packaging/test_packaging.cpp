@@ -112,6 +112,114 @@ static bool CompileFixture(const std::string& c_path,
   return SystemOk(cmd);
 }
 
+// Stage-3 W10 (PKG-453): locate the first RSA signature byte of the
+// first signer of a v2/v3 block inside a signed APK, for tamper tests.
+// Layout (mirrors find_apk_signing_block in signer.cpp): EOCD ->
+// central-directory offset -> signing-block footer [u64 size][magic
+// "APK Sig Block 42"]; block_start = cd_offset - (size + 8); pairs
+// are u64 len + u32 id + value. A v2/v3 pair value is Lp(sequence of
+// signers); a signer is Lp(signed_data) [v3: u32 min, u32 max]
+// Lp(signatures) Lp(public_key); the signatures Lp holds Lp(record)
+// with record = u32 algo (0x0103) + Lp(signature bytes). Returns the
+// file offset of the first signature byte, or SIZE_MAX when not found.
+static size_t FindFirstSignatureOffset(const std::vector<uint8_t>& apk,
+                                       uint32_t want_id, bool is_v3) {
+  auto rd32 = [&](size_t off) -> uint32_t {
+    if (off + 4 > apk.size()) return 0;
+    return (uint32_t)apk[off] | ((uint32_t)apk[off + 1] << 8) |
+           ((uint32_t)apk[off + 2] << 16) | ((uint32_t)apk[off + 3] << 24);
+  };
+  auto rd64 = [&](size_t off) -> uint64_t {
+    if (off + 8 > apk.size()) return 0;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= (uint64_t)apk[off + i] << (8 * i);
+    return v;
+  };
+  if (apk.size() < 22) return SIZE_MAX;
+  long eocd = -1;
+  for (long i = (long)apk.size() - 22; i >= 0; --i) {
+    if (apk[(size_t)i] == 0x50 && apk[(size_t)i + 1] == 0x4b &&
+        apk[(size_t)i + 2] == 0x05 && apk[(size_t)i + 3] == 0x06) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) return SIZE_MAX;
+  uint32_t cd_off = rd32((size_t)eocd + 16);
+  if (cd_off < 24 || cd_off > apk.size()) return SIZE_MAX;
+  static const char kMagic[] = "APK Sig Block 42";
+  if (memcmp(apk.data() + cd_off - 16, kMagic, 16) != 0) return SIZE_MAX;
+  uint64_t size_field = rd64(cd_off - 24);
+  if (size_field < 24 || size_field + 8 > cd_off) return SIZE_MAX;
+  size_t block_start = (size_t)(cd_off - (size_field + 8));
+  size_t pairs_end = block_start + 8 + (size_t)size_field - 24;
+  auto read_lp = [&](size_t at, size_t limit, size_t* data_off,
+                     size_t* data_len) -> bool {
+    if (at + 4 > limit) return false;
+    uint32_t len = rd32(at);
+    if (at + 4 + len > limit) return false;
+    *data_off = at + 4;
+    *data_len = len;
+    return true;
+  };
+  size_t p = block_start + 8;
+  while (p < pairs_end) {
+    if (p + 8 > pairs_end) return SIZE_MAX;
+    uint64_t pair_len = rd64(p);
+    if (pair_len < 4 || p + 8 + pair_len > pairs_end) return SIZE_MAX;
+    uint32_t id = rd32(p + 8);
+    size_t value_off = p + 12;
+    if (id == want_id) {
+      size_t seq_off, seq_len, signer_off, signer_len;
+      if (!read_lp(value_off, pairs_end, &seq_off, &seq_len))
+        return SIZE_MAX;
+      if (!read_lp(seq_off, pairs_end, &signer_off, &signer_len))
+        return SIZE_MAX;
+      size_t q = signer_off;
+      size_t sd_off, sd_len;
+      if (!read_lp(q, pairs_end, &sd_off, &sd_len)) return SIZE_MAX;
+      q = sd_off + sd_len;
+      if (is_v3) q += 8;  // min/max SDK
+      size_t sigs_off, sigs_len;
+      if (!read_lp(q, pairs_end, &sigs_off, &sigs_len)) return SIZE_MAX;
+      size_t rec_off, rec_len;
+      if (!read_lp(sigs_off, pairs_end, &rec_off, &rec_len))
+        return SIZE_MAX;
+      if (rec_len < 8 || rd32(rec_off) != 0x0103) return SIZE_MAX;
+      uint32_t sig_len = rd32(rec_off + 4);
+      if (sig_len == 0 || rec_off + 8 + sig_len > pairs_end)
+        return SIZE_MAX;
+      return rec_off + 8;
+    }
+    p += 8 + (size_t)pair_len;
+  }
+  return SIZE_MAX;
+}
+
+// Find the raw data offset of a STORED entry by walking local file
+// headers from the start of the ZIP (for content-tamper tests).
+static size_t FindStoredEntryData(const std::vector<uint8_t>& apk,
+                                  const std::string& name) {
+  size_t pos = 0;
+  while (pos + 30 <= apk.size()) {
+    if (!(apk[pos] == 0x50 && apk[pos + 1] == 0x4b &&
+          apk[pos + 2] == 0x03 && apk[pos + 3] == 0x04))
+      return SIZE_MAX;
+    uint16_t method = apk[pos + 8] | (apk[pos + 9] << 8);
+    uint32_t csize = (uint32_t)apk[pos + 18] |
+                     ((uint32_t)apk[pos + 19] << 8) |
+                     ((uint32_t)apk[pos + 20] << 16) |
+                     ((uint32_t)apk[pos + 21] << 24);
+    uint16_t nlen = apk[pos + 26] | (apk[pos + 27] << 8);
+    uint16_t elen = apk[pos + 28] | (apk[pos + 29] << 8);
+    std::string ename(reinterpret_cast<const char*>(&apk[pos + 30]), nlen);
+    size_t data = pos + 30 + nlen + elen;
+    if (ename == name && method == 0) return data;
+    pos = data + csize;
+  }
+  return SIZE_MAX;
+}
+
 int main(int argc, char** argv) {
   fs::path fixtures = argc > 1
                           ? fs::path(argv[1])
@@ -2106,6 +2214,123 @@ int main(int argc, char** argv) {
       if (!bad.empty())
         Check(vs7_fail_code(bad) == "MFT-341",
               "vs7recv: receiver class not in DEX -> V-S7 MFT-341");
+    }
+  }
+
+  // §24. v2/v3 RSA-stage failure code PKG-453 (stage-3 W10).
+  // Design §7.4 says PKG-447, but D-INT-40 already took it (V-S8
+  // non-ASCII .so name); C-18 forbids reuse, so the RSA stage gets
+  // the fresh code PKG-453 (full-repo check: PKG-453 unused before
+  // this change). The structure/digest stage keeps PKG-442 (v2) /
+  // PKG-443 (v3). A content-byte tamper fails the digest comparison
+  // first (PKG-442/443); only a signature-byte tamper -- digests
+  // intact, RSA broken -- reports PKG-453.
+  {
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "测试";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "app";
+    Diagnostics db;
+    BindingTable empty_bindings;
+    {
+      Diagnostics dummy;
+      empty_bindings = BindingTable::load({}, dummy);
+    }
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, empty_bindings, db);
+    Check(!axml.empty(), "v23: manifest generates");
+    std::vector<ZipEntrySpec> entries = {
+        {"AndroidManifest.xml", axml, 8, 1},
+        {"lib/arm64-v8a/libapp.so", seam_so, 0, 4096},
+    };
+    std::vector<uint8_t> unsigned_zip;
+    Diagnostics dz;
+    Check(assemble_zip(entries, &unsigned_zip, dz),
+          "v23: assemble unsigned");
+    Diagnostics ds;
+    std::vector<uint8_t> good = sign_apk(unsigned_zip, key1024, ds);
+    Check(!good.empty() && !ds.has_errors(), "v23: signs");
+    auto item_of = [](const std::vector<uint8_t>& apk,
+                      const std::string& id) {
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(apk, dv);
+      for (const auto& item : vr.items)
+        if (item.id == id) return item;
+      return VerifyItem{};
+    };
+    if (!good.empty()) {
+      // Positive: good package passes v2/v3.
+      Check(item_of(good, "V-S2").passed, "v23: good package V-S2 passes");
+      Check(item_of(good, "V-S3").passed, "v23: good package V-S3 passes");
+      {
+        Diagnostics dv;
+        Check(verify_apk_bytes(good, dv).ok,
+              "v23: good package verifies");
+      }
+      // Signature-byte tamper (v2): digests intact, RSA fails.
+      size_t v2sig = FindFirstSignatureOffset(good, 0x7109871a, false);
+      Check(v2sig != SIZE_MAX, "v23: v2 signature offset found");
+      if (v2sig != SIZE_MAX) {
+        std::vector<uint8_t> bad = good;
+        bad[v2sig] ^= 0xff;
+        VerifyItem s2 = item_of(bad, "V-S2");
+        Check(!s2.passed && s2.fail_code == "PKG-453",
+              "v23: v2 signature tamper -> V-S2 PKG-453");
+        Check(item_of(bad, "V-S3").passed,
+              "v23: v2 signature tamper leaves V-S3 passing");
+        Diagnostics dv;
+        Check(!verify_apk_bytes(bad, dv).ok && HasCode(dv, "PKG-453"),
+              "v23: v2 signature tamper reports PKG-453, fail-closed");
+      }
+      // Signature-byte tamper (v3).
+      size_t v3sig = FindFirstSignatureOffset(good, 0xf05368c0, true);
+      Check(v3sig != SIZE_MAX, "v23: v3 signature offset found");
+      if (v3sig != SIZE_MAX) {
+        std::vector<uint8_t> bad = good;
+        bad[v3sig] ^= 0xff;
+        VerifyItem s3 = item_of(bad, "V-S3");
+        Check(!s3.passed && s3.fail_code == "PKG-453",
+              "v23: v3 signature tamper -> V-S3 PKG-453");
+        Check(item_of(bad, "V-S2").passed,
+              "v23: v3 signature tamper leaves V-S2 passing");
+      }
+      // Content-byte tamper: digests fail first, still PKG-442/443.
+      size_t so_data =
+          FindStoredEntryData(good, "lib/arm64-v8a/libapp.so");
+      Check(so_data != SIZE_MAX, "v23: .so data offset found");
+      if (so_data != SIZE_MAX) {
+        std::vector<uint8_t> bad = good;
+        bad[so_data + 16] ^= 0xff;
+        VerifyItem s2 = item_of(bad, "V-S2");
+        Check(!s2.passed && s2.fail_code == "PKG-442",
+              "v23: content tamper -> V-S2 PKG-442 (digest stage)");
+        VerifyItem s3 = item_of(bad, "V-S3");
+        Check(!s3.passed && s3.fail_code == "PKG-443",
+              "v23: content tamper -> V-S3 PKG-443 (digest stage)");
+        Diagnostics dv;
+        verify_apk_bytes(bad, dv);
+        Check(!HasCode(dv, "PKG-453"),
+              "v23: content tamper does not report PKG-453");
+      }
+      // --no-sign: V-S1..V-S3 skipped.
+      {
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(unsigned_zip, dv);
+        bool all_skip = true;
+        for (const char* id : {"V-S1", "V-S2", "V-S3"}) {
+          bool found = false;
+          for (const auto& item : vr.items)
+            if (item.id == id) {
+              found = true;
+              if (!item.skipped) all_skip = false;
+            }
+          if (!found) all_skip = false;
+        }
+        Check(all_skip, "v23: unsigned package V-S1..V-S3 skipped");
+      }
     }
   }
 

@@ -1,0 +1,313 @@
+# W12 真机验收清单（第 3 段 V8–V19）
+
+> **执行者**：用户在真机（NX789J、Android 16、SDK 36）上执行；边聊按本清单逐项判。
+> **通过条件**：V8–V19 全过，且 V1–V7 在最终包上不回归，才算第 3 段通过。
+> 任一失败即未通过。**主机全绿只是 provisional，不能代替本清单。**
+>
+> **通用做法**：每装一个包先清 logcat（`adb logcat -c`），再启动应用，
+> 再抓日志：`adb logcat -s TieDirect`（全部应用输出都打 `TieDirect`
+> 标签，`文本.输出` 与事件行都在此标签下）。截图用 V8、V11 两处。
+> 安装统一用 `adb install -r <apk>`（已装过则覆盖安装）。
+
+## 待验包（`stage3/`，W10 重打）
+
+| 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
+|---|---|---|---|
+| `webview-demo.apk` | 90,729 | `c78b3385c628b075…` | `com.example.webviewdemo` |
+| `tts-demo.apk` | 86,674 | `0438a345a473f363…` | `com.example.ttsdemo` |
+| `overlay-demo.apk` | 84,386 | `b201e78be14886d9…` | `com.example.overlaydemo` |
+| `permission-demo.apk` | 83,946 | `6b971e4297287604…` | `com.example.permissiondemo` |
+| `code-a-demo.apk` | 84,665 | `68ce0831f32de02e…` | `com.example.codeademo` |
+| `res-e2e.apk` | 82,268 | `17d81b924f3ac508…` | `com.example.resapp` |
+| `tampered-v2.apk`（V18 篡改包，v2 签名位翻转） | 90,729 | `f749342dd8c41e2b…` | `com.example.webviewdemo` |
+
+说明：
+
+- `permission-demo.apk` 不再是第 2 段的 54,510 字节 / `53295861…`
+  包——编译器/运行时自第 2 段改动很大（W5–W9），体积与 SHA 变化是
+  预期内的；V19 的锚点是**行为**（V3/V4/V6/V7 的表现），不是旧 SHA。
+- `code-a-demo.apk` 也不再是 W4 的 57,545 字节 / `7945c3af…` 包，
+  同理（W4 之后编译器/运行时/标准库均有改动）；锚点是 logcat
+  “计数 11”。
+- `res-e2e.apk` 不再是 W8 的 82,156 字节 / `8f1b1e2e…` 包，同理。
+- 全部 6 个正常包三重验证已过（`tiecc verify-apk` PASS、
+  `apksigner verify` 通过、`aapt2 dump xmltree` 正常；apksigner
+  另报 v1 JAR 形式 `false`、v2/v3 `true`——签名器自第 2 段就是此
+  形态，非 W10 回归）。
+
+## V8 — WebView 加载（`webview-demo.apk`）
+
+判定：WebView 加载页面成功；用户截图可见页面内容。
+
+步骤：
+
+1. `adb install -r stage3/webview-demo.apk`，启动应用（label 网页演示）。
+2. 等 2–3 秒，看屏幕；再 `adb logcat -s TieDirect`。
+
+预期：
+
+- logcat 有 `资源 app_name 2130771968` 行（R.string 取值，V13 也在此验）。
+- logcat 有 `JS桥调用 问候 世界` 行（页面脚本调桥，V9 的一部分）。
+- logcat 有 `网页加载完毕 data:text/html,<h1>你好TieDirect</h1>…` 行
+  （URL 很长，grep `网页加载完毕` 即可）。
+- 屏幕可见：大标题 `你好TieDirect`，下面一行 `你好 世界|普通方法不可达`
+  （桥的返回值 + V9 负向结果）。
+
+通过：四项全有。任一缺失即失败（先确认手机有 WebView 组件且未禁 JS——
+演示已在代码里开 JS；若页面全白，先看 `网页加载失败` 行）。
+
+## V9 — JS 桥（`webview-demo.apk`，与 V8 同一次启动）
+
+判定：页面 JS 调 `@JavascriptInterface` 方法，结绳侧收到调用并回值；
+无标注的方法 JS 调不到。
+
+步骤：同 V8（页面是 data URL，打开即自触发，无须联网、无须手动操作）。
+
+预期：
+
+- logcat 有 `JS桥调用 问候 世界`（结绳侧收到调用）。
+- 屏幕 `你好 世界`（返回值已写回页面，即“回值”成立）。
+- 屏幕 `普通方法不可达`（负向：`bridge.普通方法` 调不到——DEX 里根本
+  无此方法，JS 侧抛异常被 catch；无崩溃、无结绳侧日志）。
+- 无崩溃、无 `网页脚本弹窗` 行（本页不弹框）。
+
+通过：四项全有。注意：`普通方法` 在 DEX 里不存在是**设计如此**
+（只有 `@JavascriptInterface` 标注的方法才生成 `nativeJs_` 导出），
+不是缺失。
+
+## V10 — TTS（`tts-demo.apk`）
+
+判定：`#语音合成就绪` 出现 → 朗读开始 → `#语音朗读完成` 出现，无崩溃；
+朗读失败时 `#语音朗读失败` 出现。
+
+步骤：
+
+1. `adb install -r stage3/tts-demo.apk`，启动应用（label 语音演示），
+   手机音量开到可听。
+2. `adb logcat -s TieDirect`。
+
+预期（正常路径）：
+
+- `语音合成就绪`
+- `语音朗读开始 u1`
+- 听到“你好”朗读
+- `语音朗读完成 u1`
+
+负向（失败路径）：本演示无内置失败触发——用户可在系统设置里关掉
+TTS 语音数据或选一个无语音数据的 TTS 引擎再启动，预期出现
+`语音朗读失败 u1` 且无崩溃；若系统无此条件，负向记“未触发”，不记失败。
+
+通过：正常路径四项全有、无崩溃。
+
+## V11 — 悬浮窗（`overlay-demo.apk`）
+
+判定：悬浮窗显示（用户截图可见）+ 触摸悬浮窗出现 `#悬浮窗触摸` 行，无崩溃。
+
+步骤：
+
+1. **先手动授权**：系统设置 → 应用 → 悬浮演示 → “在其他应用上层
+   显示” → 允许（SYSTEM_ALERT_WINDOW 是特殊权限，安装不自动授；
+   未授权时悬浮窗不显示、不报错，属系统行为）。
+2. `adb install -r stage3/overlay-demo.apk`，启动应用（label 悬浮演示）。
+3. 看屏幕、触摸悬浮窗上的“悬浮窗”文字；`adb logcat -s TieDirect`。
+
+预期：
+
+- 屏幕任意位置可见“悬浮窗”小浮层（截图）。
+- 每次触摸浮层，logcat 多一行 `悬浮窗触摸`。
+- 无崩溃；回桌面后浮层仍在（直到应用进程退出）。
+
+通过：浮层可见 + 至少一次 `悬浮窗触摸` + 无崩溃。
+**未授权时浮层不显示不算失败**——先按步骤 1 授权再判。
+
+## V12 — multidex（构造工程，真机门禁）
+
+判定：方法引用数超 65,536 的构造工程分包后安装运行（`adb install`
+成功，主 Activity 启动，无 `NoClassDefFoundError`；`--verbose`
+有分包行；从 dex 存在且计数各自 < 65,536）。
+
+构造方法（W12 现场构造，无现成演示工程）：
+
+1. 生成一个引用数超限的工程：脚本生成若干 Tie 源文件，共约
+   70,000 个互不相同的方法引用——例如每个方法体调一个不同的
+   平台方法（`@code` 里调 `android.jar` 中互不相同的签名），或
+   生成数万个各不相同的结绳方法（每个方法即一个 DEX 方法引用）。
+   关键是**引用须互不相同**（重复调用同一方法只计一次）。
+2. `tiecc build-apk --verbose`：预期输出 `multidex: N dex files; …`
+   行与每 dex 的 `dex[i]: methods=<65536 …` 行（N ≥ 2，各自 < 65536）。
+3. `adb install -r` 生成的 APK，启动，无崩溃；logcat 无
+   `NoClassDefFoundError` / `ClassNotFoundException`。
+
+通过：三项全有。**本项无预制工程**，构造脚本在 W12 现场写；若构造
+本身有问题（引用数未超限），先调构造，不记编译器失败。
+
+## V13 — 资源（`webview-demo.apk`，与 V8 同一次启动；另有 `res-e2e.apk`）
+
+判定：`R.string.<名>` 取值正确（logcat 有取值行，与 AAR 的 R.txt
+值一致）；`res/` 条目在 APK 内存在且 ID 无冲突。
+
+步骤：
+
+1. V8 的启动日志里找 `资源 app_name 2130771968`（= 0x7f010000，
+   AAR 首个 string 重编号后的确定值）。
+2. 另装 `res-e2e.apk`（`com.example.resapp`）启动一次：logcat 应有
+   `你好 TieDirect`（R 取值后继续跑问候流程），且主机 `verify-apk`
+   的 `[verify] 资源：ok` 行已在构建自验里通过。
+
+通过：取值行数值正确 + 资源行 ok。数值不对（不是 2130771968）即失败。
+
+## V14 — 静态 receiver（⚠️ 已知风险：冷启动路径是开放缺口）
+
+判定（设计 §10）：清单声明的静态 receiver 在应用**未启动时**收到
+广播（先杀应用进程，再发广播，logcat 有 `#获得广播` 行）；动态
+注册的同一动作在应用运行时同样收到（两路不去重）。
+
+> 🔴 **已知风险（W9 偏差 2，如实记录，不回避）**：冷启动路径不在
+> 第 3 段实现范围内——进程未启动时系统只会实例化接收器类，`.so`
+> 从不加载（`NativeActivity.onCreate` 才 `System.loadLibrary`；
+> `td_register_carrier_natives` 只在 `td_input_init` 里跑），
+> `nativeOnBroadcast` 无注册实现；即使加载了 `.so`，事件表与窗口
+> 句柄也未初始化，`#获得广播` 的事件块无从执行。**V14 前半（冷
+> 启动）当前预期可能失败，属开放缺口，须另立冷启动设计（接收器侧
+> 加载库 + 运行时冷初始化 + 事件订阅重建）**，本轮不擅自改载体模板
+> 方向。W12 先验后半（进程内静态分发），冷启动单独立项、单独判。
+
+验证工程（无现成演示工程，按 CLI 套件 `recv-*` 的形态现场构造）：
+
+```text
+tiecc new recvapp --apk --no-git
+# 在 src/main.t 的“类 主窗口: 活动”之前加：
+@附加清单("<receiver android:name='.TieDirectReceiver' android:exported='true'><intent-filter><action android:name='com.example.recvapp.PING' /></intent-filter></receiver>", 节点="application")
+# 事件里加：
+    事件 主窗口:获得广播(动作: 文本, 意图: Intent)
+        文本.输出("广播 " + 动作)
+    结束 事件
+# 另在 创建完毕 里加 注册广播接收器("com.example.recvapp.PING")（动态路，与静态路同动作）
+tiecc build-apk --verbose   # 预期有 manifest: static receiver … exported=true actions=… 行
+```
+
+步骤与预期：
+
+- (a) 进程内（应用运行中）：`adb shell am broadcast -a com.example.recvapp.PING`，
+  预期 logcat 出现 **两行** `广播 com.example.recvapp.PING`（静态路 +
+  动态路，Android 语义不去重）。只一行或零行即失败。
+- (b) 冷启动（**已知风险项**）：`adb shell am force-stop com.example.recvapp`
+  杀掉进程，再 `adb shell am broadcast -a com.example.recvapp.PING`，
+  看 logcat 有无 `广播 com.example.recvapp.PING`。
+  **当前预期：可能无此行（进程未启动，`.so` 不加载）。出现即超预期
+  通过；未出现记“已知缺口，未通过”，不记为 W10 回归，待冷启动设计
+  立项后复验。**
+
+## V15 — 启动活动并等待返回（无现成演示工程，现场构造）
+
+判定：`启动活动并等待返回` → 目标 Activity 返回数据 →
+`#获得返回数据(请求码, 结果码, 数据)` 收到，extras 取值正确，无崩溃
+（第 2 段遗留闭合）。
+
+验证形态（按 W6 报告 `启动活动并等待返回(意图: Intent, 请求码: 整数 = -1): 逻辑型`
+与 `获得返回数据(请求码, 结果码, 数据, 意图)` 事件）：
+
+```text
+# 在 创建完毕 里：
+        变量 意图对象: Intent
+        # 意图对象 = new android.content.Intent("android.intent.action.PICK")   # 系统选择器为例
+        启动活动并等待返回(意图对象, 7)
+# 事件：
+    事件 主窗口:获得返回数据(请求码: 整数, 结果码: 整数, 数据: 文本, 意图: Intent)
+        文本.输出("返回数据")
+    结束 事件
+```
+
+步骤：启动应用 → 系统选择器出现 → 选一项返回（或按返回键取消）→
+看 logcat 有无 `返回数据` 行、无崩溃。
+
+通过：有 `返回数据` 行且无崩溃。**目标 Activity 与 Intent 构造细节
+在 W12 现场按此形态定**（无现成演示工程）；若系统选择器不可用，换
+任一可返回数据的系统 Activity，判定标准不变。
+
+## V16 — 按键/触摸分发（无现成演示工程，现场构造）
+
+判定：非 BACK 按键（音量键）与触摸点按分发到 `#事件`（logcat 有
+`#按键按下` / `#触摸按下` 行）；按钮点击事件出现；BACK 键仍退出
+（V6 形态不变）。
+
+验证形态（在问候工程上加两个事件即可）：
+
+```text
+    事件 主窗口:按键按下(按键码: 整数)
+        文本.输出("按键按下")
+    结束 事件
+    事件 主窗口:触摸按下(x: 整数, y: 整数)
+        文本.输出("触摸按下")
+    结束 事件
+```
+
+步骤：启动应用 → 按音量+/− → 点屏幕 → 按 BACK。
+
+预期：音量键每次一行 `按键按下`；每次点按一行 `触摸按下`；BACK
+键退出应用（与 V6 一致）。
+
+通过：三项全有。**无现成演示工程**，现场按此形态构造。
+
+## V17 — @code A（`code-a-demo.apk` 抽样）
+
+判定：含 try-catch/匿名类/生命周期覆写的 @code 程序真机运行
+（抽样：try-catch、匿名类、生命周期覆写各至少一例真机过；
+TD-F-504 的触发口径仍是 A 子集外）。
+
+步骤：`adb install -r stage3/code-a-demo.apk`，启动（label 代码演示），
+`adb logcat -s TieDirect`。
+
+预期：logcat 有 `计数 11`（try 显式抛错进 catch 置 -1，finally +1
+得 0，匿名 run +10 得 10，结绳 +1 得 11）。`计数不对` 即失败。
+
+通过：`计数 11` 出现且无崩溃。本项一次覆盖三类形态（块 1
+try-catch-finally、块 2 匿名 Runnable、块 3 onCreate 覆写）。
+
+## V18 — v2/v3 验签（主机 + 真机两部分）
+
+判定：verify-apk 对 v2/v3 签名验签通过（正常包）；篡改包（改一字节
+后重打包不重签）报 **PKG-453**（负向用例）；`--no-sign` 包的签名
+三项记 `skip(未签名)`。
+
+> 设计 §7.4/§10 与附录 A.5 写的是 PKG-447，但 PKG-447 在第 2 段
+> D-INT-40 已被 V-S8（非 ASCII `.so` 名）占用（C-18 禁止复用），
+> W10 全仓核对后改用空闲码 **PKG-453**（实现前零命中）。设计稿须
+> 在 W13 文档订正时改 PKG-447 → PKG-453。**验收时以 PKG-453 为准**，
+> 见到 PKG-447 反而是错的。
+
+主机部分（已由 packaging 套件 v23 用例覆盖，W12 只需复核命令）：
+
+```text
+tiecc verify-apk stage3/webview-demo.apk            # 预期 PASS（v2/v3 均 ok）
+tiecc verify-apk stage3/tampered-v2.apk             # 预期 FAIL：[verify] v2 签名：FAIL，其余 ok，rc=1
+tiecc build-apk --no-sign … && tiecc verify-apk …   # 预期 v1/v2/v3 三项 skip(未签名)
+```
+
+真机部分：`adb install -r stage3/tampered-v2.apk`，预期**安装失败**
+（安装器验 v2/v3 不通过，拒绝安装）。若装上了，即失败（fail-closed
+失效）。
+
+通过：主机三项 + 真机安装拒绝，四项全有。
+
+## V19 — 回归（`permission-demo.apk`，新包）
+
+判定：V1–V7 在最终包上仍过；至少复验 V3/V4 与 V6/V7（权限路径与
+接收器路径在第 3 段有改动：RegisterNatives 扩展与多动作接收器）。
+
+步骤（包名 `com.example.permissiondemo`，label 权限演示）：
+
+1. `adb install -r stage3/permission-demo.apk`，启动。
+2. V3（权限弹窗）：启动后应弹出 CAMERA 权限申请 → 点“允许”→
+   logcat `权限结果 android.permission.CAMERA 真 假`。
+3. V4（拒绝路径）：清应用数据重装 → 点“拒绝”→ logcat
+   `权限结果 android.permission.CAMERA 假 假`；再拒绝一次勾选
+   “不再询问”（如系统提供）→ `权限结果 android.permission.CAMERA 假 真`。
+4. V6（返回键退出）：在应用内按 BACK → 应用退出。
+5. V7（广播）：应用运行中执行
+   `adb shell am broadcast -a com.example.permissiondemo.PING` →
+   logcat `广播 com.example.permissiondemo.PING`；再按 BACK 退出，
+   检查无接收器泄漏告警（logcat 无 receiver 未注销相关报错）。
+
+通过：V3/V4/V6/V7 四项全有。V1/V2/V5（安装/启动/权限申请流程）
+随上述步骤附带过（能装、能启动、弹窗出现即过）。

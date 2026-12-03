@@ -958,6 +958,12 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     bool pass = false;
     bool skipped = false;
     std::string detail;
+    // 第 3 段 W10：RSA 阶段（证书公钥解析 / 签名验证）失败用新码
+    // PKG-453——设计 §7.4 写 PKG-447，但该码第 2 段 D-INT-40 已
+    // 占用（非 ASCII .so 名，V-S8），C-18 禁复用；全仓核对
+    // PKG-453 空闲（见 STAGE3-REPORT.md W10 一节）。结构/摘要
+    // 失败仍报 PKG-442（V-S1 的 PKG-441/PKG-449 分段前例）。
+    std::string fail_code = "PKG-442";
     if (unsigned_apk) {
       skipped = true;
       detail = "未签名";
@@ -995,10 +1001,12 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
             packaging_detail::BigUint n, e;
             if (!parse_cert_pubkey(signer.cert_der, &n, &e)) {
               detail = "v2 证书公钥解析失败";
+              fail_code = "PKG-453";
             } else if (!rsa_verify_pkcs1_sha256(
                            n, e, Sha256Of(signer.signed_data),
                            signer.signature)) {
               detail = "v2 签名验证失败";
+              fail_code = "PKG-453";
             } else {
               pass = true;
               v2_digest = signer.digest;
@@ -1019,7 +1027,7 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     item.skipped = skipped;
     item.detail = detail;
     item.fail_detail = detail;
-    item.fail_code = "PKG-442";
+    item.fail_code = fail_code;
     result.items.push_back(std::move(item));
     if (!pass && !skipped) result.ok = false;
   }
@@ -1029,6 +1037,9 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     bool pass = false;
     bool skipped = false;
     std::string detail;
+    // 第 3 段 W10：同 V-S2，RSA 阶段失败报 PKG-453（设计 §7.4 的
+    // PKG-447 已被 V-S8 占用，见上）；结构/摘要失败仍报 PKG-443。
+    std::string fail_code = "PKG-443";
     if (unsigned_apk) {
       skipped = true;
       detail = "未签名";
@@ -1064,10 +1075,12 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
           packaging_detail::BigUint n, e;
           if (!parse_cert_pubkey(signer.cert_der, &n, &e)) {
             detail = "v3 证书公钥解析失败";
+            fail_code = "PKG-453";
           } else if (!rsa_verify_pkcs1_sha256(
                          n, e, Sha256Of(signer.signed_data),
                          signer.signature)) {
             detail = "v3 签名验证失败";
+            fail_code = "PKG-453";
           } else {
             pass = true;
             detail = "摘要与 v2 一致且与内容重算一致";
@@ -1082,7 +1095,7 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     item.skipped = skipped;
     item.detail = detail;
     item.fail_detail = detail;
-    item.fail_code = "PKG-443";
+    item.fail_code = fail_code;
     result.items.push_back(std::move(item));
     if (!pass && !skipped) result.ok = false;
   }

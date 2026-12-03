@@ -1867,14 +1867,28 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       if (failed_) return IrValue{};
       IrType target = ir_type_from(e.target_type);
       if (is_reference(target) && is_reference(value.type)) {
+        // Stage-3 W10: cast targets join the external-class stubs
+        // (same precedent as Alloc, see the stub loop after lowering):
+        // the verifier requires every CheckCast target to be in the
+        // module class table, and a binding class that is never
+        // `new`'d (e.g. android.view.View, only ever cast to) would
+        // otherwise fail with TD-I-101. Tie classes are already in
+        // class_by_name_ and skipped by the stub loop.
+        external_classes_.insert(target.qualified_name);
         IrInstruction chk;
         chk.op = IrOp::CheckCast;
+        // Stage-3 W10: a CheckCast carries its result temp (the old
+        // form retyped the operand temp in place, which the verifier
+        // rejects as TD-I-103 "临时变量类型不一致" -- a temp's type is
+        // fixed at definition). The DEX backend already moves the
+        // value when result != operand; the native backend
+        // materializes it in emit_check_cast.
+        chk.result = new_temp(st, target, e.range);
         chk.operands.push_back(value);
         chk.class_name = target.qualified_name;
         chk.range = e.range;
         emit(st, chk);
-        value.type = target;
-        return value;
+        return chk.result;
       }
       IrInstruction conv;
       conv.op = IrOp::Conv;
@@ -1888,6 +1902,10 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
     case HirExpr::Kind::Belongs: {
       IrValue value = lower_expr(*e.object, st);
       if (failed_) return IrValue{};
+      // Stage-3 W10: same external-stub registration as Cast above
+      // (IsInstance targets are checked against the module class
+      // table the same way).
+      external_classes_.insert(e.target_type->qualified_name);
       IrInstruction chk;
       chk.op = IrOp::IsInstance;
       chk.result = new_temp(st, bool_type(), e.range);

@@ -1953,6 +1953,14 @@ class Compiler {
                                         ""});
     }
     // move-result* (when the call has a non-void result).
+    // Stage-3 W10: the move-result operand is a 4-bit register, so a
+    // result in a register >= 16 must go through a scratch -- but the
+    // move-result must IMMEDIATELY follow the invoke (dex_verify
+    // item 62), so the scratch move has to come AFTER it, not
+    // before: the old legalize4(dest, ...) call emitted a move
+    // between the invoke and the move-result whenever dest >= 16
+    // (exposed when a new CheckCast result temp shifted register
+    // allocation in an overlay $code method).
     if (inst.result.kind == IrValue::Kind::Temp &&
         inst.signature.return_type.kind != IrTypeKind::Void) {
       uint16_t dest = result_reg(inst);
@@ -1960,7 +1968,7 @@ class Compiler {
       uint16_t move_op = kOpMoveResult;
       if (is_wide(rt)) move_op = kOpMoveResultWide;
       if (is_reference(rt)) move_op = kOpMoveResultObject;
-      uint16_t d = legalize4(dest, rt, kScratch0);
+      uint16_t d = dest < 16 ? dest : kScratch0;
       emit(unit11x(move_op, d));
       if (d != dest) emit_move(dest, d, rt);
     }

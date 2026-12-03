@@ -1999,6 +1999,22 @@ static TdString* td_webview_url(void* env, void* webview) {
 // dialog. JS-interface forwarders run on the WebView JS thread, not
 // the main thread, so their bodies must never touch UI directly
 // (design §4.3).
+//
+// 第 3 段 W10：模板载体转发器的句柄回退。用户代码 `new` 出的载体实例
+// （`new <包>.TieDirectWebViewClient()`）走无参 `<init>()V`，
+// mNativeHandle 恒为 0——模板 `<init>` 从不写该字段（只有
+// Activity/Receiver 由运行时写，见 td_set_activity_handle 与
+// td_register_receiver）；转发器收到的 handle 因而为 0。单 Activity
+// 应用里事件只属于当前活动，故 0 句柄回退到全局活动句柄
+// g_td_activity_handle（td_set_activity_handle 的注释早写了
+// “forwarders fall back to it”，W5/W6 的转发器却一直没做）。
+// 无活动时回退仍为 NULL，td_event_fire 照旧丢弃（与旧行为一致）。
+// (design §4.3).
+static void* td_forwarder_handle(int64_t handle) {
+  if (handle != 0) return (void*)(intptr_t)handle;
+  return g_td_activity_handle;
+}
+
 void td_on_page_finished(void* env, void* clazz, int64_t handle,
                          void* webview, void* url) {
   (void)clazz;
@@ -2011,7 +2027,7 @@ void td_on_page_finished(void* env, void* clazz, int64_t handle,
   slots[0] = (int64_t)(intptr_t)url_text;
   td_log(0, "webview page finished %s",
          url_text != NULL ? url_text->data : "");
-  td_event_fire((void*)(intptr_t)handle, TD_EVENT_PAGE_FINISHED, pack);
+  td_event_fire(td_forwarder_handle(handle), TD_EVENT_PAGE_FINISHED, pack);
 }
 
 void td_on_received_error(void* env, void* clazz, int64_t handle,
@@ -2030,7 +2046,7 @@ void td_on_received_error(void* env, void* clazz, int64_t handle,
   slots[2] = (int64_t)(intptr_t)desc_text;
   td_log(0, "webview received error %d %s", (int)error_code,
          url_text != NULL ? url_text->data : "");
-  td_event_fire((void*)(intptr_t)handle, TD_EVENT_PAGE_ERROR, pack);
+  td_event_fire(td_forwarder_handle(handle), TD_EVENT_PAGE_ERROR, pack);
 }
 
 unsigned char td_on_should_override_url_loading(void* env, void* clazz,
@@ -2061,7 +2077,7 @@ void td_on_progress_changed(void* env, void* clazz, int64_t handle,
   slots[1] = progress;
   td_log(0, "webview progress %d %s", (int)progress,
          url_text != NULL ? url_text->data : "");
-  td_event_fire((void*)(intptr_t)handle, TD_EVENT_PAGE_PROGRESS, pack);
+  td_event_fire(td_forwarder_handle(handle), TD_EVENT_PAGE_PROGRESS, pack);
 }
 
 // The JsResult confirm step (W6): when the #网页脚本弹窗 handler
@@ -2100,7 +2116,7 @@ unsigned char td_on_js_alert(void* env, void* clazz, int64_t handle,
   slots[1] = (int64_t)(intptr_t)msg_text;
   td_log(0, "webview js alert %s", msg_text != NULL ? msg_text->data : "");
   int64_t answer =
-      td_event_fire((void*)(intptr_t)handle, TD_EVENT_JS_DIALOG, pack);
+      td_event_fire(td_forwarder_handle(handle), TD_EVENT_JS_DIALOG, pack);
   if (answer != 0) td_js_result_confirm(env, result);
   return answer != 0 ? 1 : 0;
 }
@@ -2121,7 +2137,7 @@ unsigned char td_on_js_confirm(void* env, void* clazz, int64_t handle,
   td_log(0, "webview js confirm %s",
          msg_text != NULL ? msg_text->data : "");
   int64_t answer =
-      td_event_fire((void*)(intptr_t)handle, TD_EVENT_JS_DIALOG, pack);
+      td_event_fire(td_forwarder_handle(handle), TD_EVENT_JS_DIALOG, pack);
   if (answer != 0) td_js_result_confirm(env, result);
   return answer != 0 ? 1 : 0;
 }
@@ -2133,7 +2149,7 @@ void td_on_tts_init(void* env, void* clazz, int64_t handle, int32_t status) {
   int64_t* slots = (int64_t*)pack->elems;
   slots[0] = status;
   td_log(0, "tts init status %d", (int)status);
-  td_event_fire((void*)(intptr_t)handle, TD_EVENT_TTS_READY, pack);
+  td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_READY, pack);
 }
 
 void td_on_tts_start(void* env, void* clazz, int64_t handle,
@@ -2146,7 +2162,7 @@ void td_on_tts_start(void* env, void* clazz, int64_t handle,
   int64_t* slots = (int64_t*)pack->elems;
   slots[0] = (int64_t)(intptr_t)id_text;
   td_log(0, "tts start %s", id_text != NULL ? id_text->data : "");
-  td_event_fire((void*)(intptr_t)handle, TD_EVENT_TTS_START, pack);
+  td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_START, pack);
 }
 
 void td_on_tts_done(void* env, void* clazz, int64_t handle,
@@ -2159,7 +2175,7 @@ void td_on_tts_done(void* env, void* clazz, int64_t handle,
   int64_t* slots = (int64_t*)pack->elems;
   slots[0] = (int64_t)(intptr_t)id_text;
   td_log(0, "tts done %s", id_text != NULL ? id_text->data : "");
-  td_event_fire((void*)(intptr_t)handle, TD_EVENT_TTS_DONE, pack);
+  td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_DONE, pack);
 }
 
 void td_on_tts_error(void* env, void* clazz, int64_t handle,
@@ -2172,7 +2188,7 @@ void td_on_tts_error(void* env, void* clazz, int64_t handle,
   int64_t* slots = (int64_t*)pack->elems;
   slots[0] = (int64_t)(intptr_t)id_text;
   td_log(0, "tts error %s", id_text != NULL ? id_text->data : "");
-  td_event_fire((void*)(intptr_t)handle, TD_EVENT_TTS_ERROR, pack);
+  td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_ERROR, pack);
 }
 
 unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
@@ -2216,7 +2232,7 @@ unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
   td_log(0, "overlay touch action %d (%d, %d)", (int)action, (int)fx,
          (int)fy);
   int64_t answer =
-      td_event_fire((void*)(intptr_t)handle, TD_EVENT_OVERLAY_TOUCH, pack);
+      td_event_fire(td_forwarder_handle(handle), TD_EVENT_OVERLAY_TOUCH, pack);
   return answer != 0 ? 1 : 0;
 }
 

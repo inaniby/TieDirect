@@ -941,6 +941,12 @@ bool needs_receiver(const IrModule& ir) {
 // 主触发是 IR 事件表（W6 的新事件名，先行接入；W6 前无事件订阅即
 // 不触发）；辅触发是绑定调用（用户代码调 setWebViewClient 等即需
 // 对应载体类，即使尚未订阅事件）。
+// 第 3 段 W10：第三触发是 `new` 载体类本身——用户代码写
+// `new <包>.TieDirectWebViewClient()`（绑定表注入合成记录后可决议，
+// 见 `src/binding/carrier_classes.h`）时，DEX 里须有该类，否则
+// new-instance 指向不存在的类、真机报 NoClassDefFoundError。
+// 只认末段简名（包名前缀不参与比对：同名用户类误触发只多生成一
+// 个模板类，无冲突——模板类总在应用包下）。
 bool has_event(const IrModule& ir, const std::string& name) {
   for (const IrClass& cls : ir.classes)
     for (const IrEventInfo& e : cls.events)
@@ -952,26 +958,55 @@ bool has_binding_ref(const IrModule& ir, const std::string& sub) {
     if (b.find(sub) != std::string::npos) return true;
   return false;
 }
+bool has_carrier_alloc(const IrModule& ir, const std::string& simple_name) {
+  auto scan_fn = [&](const IrFunction& fn) {
+    for (const IrBasicBlock& bb : fn.blocks)
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::Alloc) continue;
+        std::string last = in.class_name;
+        size_t dot = last.rfind('.');
+        if (dot != std::string::npos) last = last.substr(dot + 1);
+        size_t slash = last.rfind('/');
+        if (slash != std::string::npos) last = last.substr(slash + 1);
+        if (last == simple_name) return true;
+      }
+    return false;
+  };
+  for (const IrFunction& fn : ir.functions)
+    if (scan_fn(fn)) return true;
+  for (const IrCodeHolder& holder : ir.code_holders)
+    for (const IrFunction& fn : holder.methods)
+      if (scan_fn(fn)) return true;
+  for (const IrSyntheticClass& sc : ir.synthetic_classes)
+    for (const IrFunction& fn : sc.methods)
+      if (scan_fn(fn)) return true;
+  return false;
+}
 bool needs_webview_client(const IrModule& ir) {
   return has_event(ir, "网页加载完毕") || has_event(ir, "网页加载失败") ||
-         has_binding_ref(ir, "setWebViewClient");
+         has_binding_ref(ir, "setWebViewClient") ||
+         has_carrier_alloc(ir, "TieDirectWebViewClient");
 }
 bool needs_webchrome_client(const IrModule& ir) {
   return has_event(ir, "网页加载进度") || has_event(ir, "网页脚本弹窗") ||
-         has_binding_ref(ir, "setWebChromeClient");
+         has_binding_ref(ir, "setWebChromeClient") ||
+         has_carrier_alloc(ir, "TieDirectWebChromeClient");
 }
 bool needs_tts_init_listener(const IrModule& ir) {
   return has_event(ir, "语音合成就绪") ||
-         has_binding_ref(ir, "TextToSpeech");
+         has_binding_ref(ir, "TextToSpeech") ||
+         has_carrier_alloc(ir, "TieDirectTtsInitListener");
 }
 bool needs_tts_progress_listener(const IrModule& ir) {
   return has_event(ir, "语音朗读开始") || has_event(ir, "语音朗读完成") ||
          has_event(ir, "语音朗读失败") ||
-         has_binding_ref(ir, "setOnUtteranceProgressListener");
+         has_binding_ref(ir, "setOnUtteranceProgressListener") ||
+         has_carrier_alloc(ir, "TieDirectTtsProgressListener");
 }
 bool needs_overlay_listener(const IrModule& ir) {
   return has_event(ir, "悬浮窗触摸") ||
-         has_binding_ref(ir, "OnTouchListener");
+         has_binding_ref(ir, "OnTouchListener") ||
+         has_carrier_alloc(ir, "TieDirectOverlayListener");
 }
 bool has_js_interface(const IrModule& ir) {
   for (const IrFunction& fn : ir.functions)

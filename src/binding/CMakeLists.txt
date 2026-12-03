@@ -10,6 +10,7 @@ add_library(tiedirect_binding STATIC
   descriptor.cpp
   class_file.cpp
   binding_table.cpp
+  carrier_classes.cpp
   r_table.cpp
   resource_pool.cpp
   dt_parser.cpp

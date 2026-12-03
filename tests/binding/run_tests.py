@@ -64,6 +64,10 @@ def main() -> int:
     rc = build_and_run("test_binding", "test_binding.cpp", [])
     if rc != 0:
         return rc
+    rc = build_and_run("test_carrier_classes", "test_carrier_classes.cpp",
+                       ["carrier_classes.cpp"])
+    if rc != 0:
+        return rc
     return build_and_run("test_resources", "test_resources.cpp",
                          ["resource_pool.cpp"], ["axml.cpp"], CORPUS)
 

@@ -2642,6 +2642,11 @@ static void test_register_carrier_natives(void) {
 static void test_template_forwarders(void) {
   void* env = g_fake_jni_env_obj;
   setup_fake_jni();
+  // 第 3 段 W10：handle 0 的转发器回退到活动句柄——本测试断言
+  // “无活动时不分发”，须先把活动句柄清掉，否则前面的测试留下的
+  // 句柄会让回退分发（事件 10–18 在 W6 之前无人注册，当前仍为
+  // 0，但前提要钉死，不依赖测试顺序）。
+  td_set_activity_handle(NULL);
   td_on_page_finished(env, NULL, 0, NULL, NULL);
   td_on_received_error(env, NULL, 0, NULL, 404, NULL, NULL);
   CHECK(td_on_should_override_url_loading(env, NULL, 0, NULL, NULL) == 0);
@@ -2664,6 +2669,52 @@ static void test_template_forwarders(void) {
   td_on_tts_done(NULL, NULL, 0, NULL);
   td_on_tts_error(NULL, NULL, 0, NULL);
   CHECK(td_on_overlay_touch(NULL, NULL, 0, NULL, NULL) == 0);
+}
+
+// 第 3 段 W10：模板载体转发器的句柄回退（td_forwarder_handle）。
+// 用户代码 `new` 出的载体实例走无参 <init>()V，mNativeHandle 恒为
+// 0——转发器收到的 handle 因而为 0；单 Activity 应用里事件只属于
+// 当前活动，故 0 句柄回退到全局活动句柄。无活动时仍不分发（旧行为）。
+static void test_w10_forwarder_handle_fallback(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  static char h2_obj;
+  void* h2 = &h2_obj;  // 无订阅句柄
+  void* env = g_fake_jni_env_obj;
+  TdString cls = make_class_name("示例.应用.主窗口");
+  void* saved = td_activity_handle();  // 恢复现场，不影响后续测试
+  td_event_register(h1, &cls, TD_EVENT_PAGE_FINISHED,
+                    (void*)handler_record);
+  td_event_register(h1, &cls, TD_EVENT_JS_DIALOG, (void*)handler_record);
+
+  // 无活动句柄：handle 0 不分发。
+  td_set_activity_handle(NULL);
+  g_h_calls = 0;
+  td_on_page_finished(env, NULL, 0, FAKE_ACTIVITY_OBJ, FAKE_URI_STR);
+  CHECK(g_h_calls == 0);
+
+  // 有活动句柄：handle 0 回退到活动句柄，分发。
+  td_set_activity_handle(h1);
+  g_h_calls = 0;
+  td_on_page_finished(env, NULL, 0, FAKE_ACTIVITY_OBJ, FAKE_URI_STR);
+  CHECK(g_h_calls == 1);
+
+  // 布尔型转发器同样回退（包 [url, msg] 均为非空假字符串，
+  // handler_record 返回 a0+a1 != 0，js_alert 返回 1）。
+  g_h_calls = 0;
+  CHECK(td_on_js_alert(env, NULL, 0, FAKE_ACTIVITY_OBJ, FAKE_URI_STR,
+                       FAKE_URI_STR, NULL) == 1);
+  CHECK(g_h_calls == 1);
+
+  // 显式句柄不回退：h2 无订阅，仍不分发。
+  g_h_calls = 0;
+  td_on_page_finished(env, NULL, (int64_t)(intptr_t)h2, FAKE_ACTIVITY_OBJ,
+                      FAKE_URI_STR);
+  CHECK(g_h_calls == 0);
+
+  td_set_activity_handle(saved);
 }
 
 // 第 3 段 W6：11 个转发器的事件分发（设计 §7.1，事件 10–18）。
@@ -3547,6 +3598,7 @@ int main(void) {
   test_register_carrier_natives();
   test_template_forwarders();
   test_w6_forwarders();  // 第 3 段 W6：事件 10–18 分发
+  test_w10_forwarder_handle_fallback();  // 第 3 段 W10：句柄回退
   test_register_natives_for_class();
   test_js_interface_hold();
   test_register_receiver_api34();

@@ -1884,8 +1884,26 @@ std::vector<std::vector<uint8_t>> emit_dex_files(
   if (tables.methods.size() <= kMultidexLimit &&
       tables.fields.size() <= kMultidexLimit) {
     DexEmitStats one;
+    // W10（CLI 收尾补齐）：单 dex 也走类级增量缓存。W7 只在下
+    // 面的分包循环里接了缓存，单 dex 路径直接返回，缓存从不落盘，
+    // --verbose 的 `dex-cache:` 行对正常工程永远打不出来。指纹取
+    // 全表（单 dex 的表即全表）；命中语义与分包循环一致（lookup 内
+    // 逐字节核对，不一致按 miss）。
+    CarrierSet emit_set = carriers;
+    if (cache != nullptr && cache->enabled()) {
+      std::string fp = DexCache::tables_fingerprint(tables);
+      for (CarrierClass& cls : emit_set.classes) {
+        auto cached = cache->lookup(cls, fp, diags);
+        if (cached.has_value()) {
+          for (size_t i = 0; i < cls.methods.size(); ++i)
+            cls.methods[i].code = (*cached)[i];
+        } else {
+          cache->store(cls, fp);
+        }
+      }
+    }
     std::vector<uint8_t> bytes =
-        emit_dex_bytes(carriers, bindings, diags, &one);
+        emit_dex_bytes(emit_set, bindings, diags, &one);
     if (diags.has_errors() || bytes.empty()) return fail_empty();
     if (stats != nullptr) stats->push_back(one);
     return {std::move(bytes)};

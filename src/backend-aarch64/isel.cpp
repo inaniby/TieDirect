@@ -2140,6 +2140,16 @@ class FunctionEmitter {
       return;
     }
     const unsigned obj_reg = operand_reg(inst.operands[0], kScratchReg0);
+    // Stage-3 W10: CheckCast now carries a result temp (ir_builder).
+    // Materialize it BEFORE the check: the vtable load below writes
+    // kScratchReg0, which destroys a spilled operand (and a spilled
+    // result's dest IS kScratchReg0). Moving/storing first keeps the
+    // object pointer intact on every path; the trap path never returns.
+    if (inst.result.kind == IrValue::Kind::Temp) {
+      const unsigned dest = result_dest(inst, false);
+      if (dest != obj_reg) buf().mov_reg(dest, obj_reg, true);
+      finish_result(inst, dest, false);
+    }
     const uint32_t ok_label = buf().alloc_label();
     // Casting null is allowed (null is an instance of every class).
     buf().cbz_label(obj_reg, ok_label, true);

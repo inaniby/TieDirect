@@ -1,0 +1,96 @@
+// tiedirect:language=zh
+// WebView + JS 桥演示（第 3 段 W10；P3-8 (a)）。
+//
+// 形态（W8/W10 试探验证）：字段持有 WebView（stdlib/WebView.t 指代
+// 类），onCreate 覆写里建实例并 setContentView（创建完毕里的
+// #this.setContentView 不走——#this 的 Java 调用只在生命周期覆写里
+// 决议），创建完毕里把字段先拷到 Java 局部再调四个方法——#字段 作
+// addJavascriptInterface 的接收者时，W6 的拦截路径把 #网页 当局部变
+// 量查（TD-I-102 无槽位），拷局部是 W6 已知绕法（字段作实参同款）；
+// 桥对象须是普通标识符结绳局部变量，#桥对象不触发拦截。JS 默认
+// 是关的，须先 `getSettings().setJavaScriptEnabled(true)`（分两句
+// 写——链式调用中间返回值 sema 不回填），否则页内脚本不跑、V9 永
+// 不触发。加载的是 data URL 自带页（不依赖网络）：页面可见内容供
+// V8 截图，onload 脚本调 bridge.问候 供 V9（问候方法内打“JS桥调
+// 用”行），再调未标注的 bridge.普通方法——DEX 里根本无此方法，JS
+// 侧抛异常被 catch，页面显示“普通方法不可达”（V9 负向）。@code 字符串里不能用单引号
+// （词法器当字符字面量）与 `+` 串联（子集外），故页内字符串一律用
+// `\"` 转义双引号。资源取值复用本工程的合成 AAR
+// （R.string.app_name，首个 string 重编号后恒为 0x7f010000 =
+// 2130771968）。
+// INTERNET 为普通权限，安装即授，无须运行时申请。
+//
+// 与 `tiecc new --webview-demo` 模板的差别（同 permission-demo 的
+// 先例）：结绳包名用中文（示例.网页演示）、Android 包名去下划线
+// （com.example.webviewdemo）、另加资源取值行与 deps/demo-res.aar。
+//
+// 真机验收（W12 V8）：页面加载成功、JS 调 bridge.问候 得回值、无标
+// 注方法 JS 调不到、logcat 有“资源 app_name 2130771968”行。
+包名 示例.网页演示
+
+导入 结绳.安卓
+
+类 桥接
+    @JavascriptInterface
+    方法 问候(内容: 文本): 文本
+        文本.输出("JS桥调用 问候 " + 内容)
+        返回 "你好 " + 内容
+    结束 方法
+
+    方法 普通方法(内容: 文本): 文本
+        返回 "普通 " + 内容
+    结束 方法
+结束 类
+
+@外部依赖库("../deps/demo-res.aar")
+@附加权限("android.permission.INTERNET")
+类 网页演示 : 活动
+    变量 网页: WebView
+
+    方法 准备界面()
+        @code
+            protected void onCreate(android.os.Bundle savedInstanceState) {
+                super.onCreate(savedInstanceState);
+                #网页 = new android.webkit.WebView(#this);
+                #this.setContentView(#网页);
+            }
+        @end
+    结束 方法
+
+    事件 网页演示:创建完毕()
+        准备界面()
+        变量 标题编号: 整数 = R.string.app_name
+        如果 标题编号 == 2130771968 则
+            文本.输出("资源 app_name 2130771968")
+        否则
+            文本.输出("资源编号不对")
+        结束 如果
+        变量 桥对象: 桥接
+        @code
+            android.webkit.WebView wv = #网页;
+            wv.setWebViewClient(new com.example.webviewdemo.TieDirectWebViewClient());
+            wv.setWebChromeClient(new com.example.webviewdemo.TieDirectWebChromeClient());
+            android.webkit.WebSettings ws = wv.getSettings();
+            ws.setJavaScriptEnabled(true);
+            wv.addJavascriptInterface(桥对象, "bridge");
+            wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}</script>");
+        @end
+    结束 事件
+
+    事件 网页演示:网页加载完毕(网址: 文本)
+        文本.输出("网页加载完毕 " + 网址)
+    结束 事件
+
+    事件 网页演示:网页加载失败(网址: 文本, 错误码: 整数, 描述: 文本)
+        文本.输出("网页加载失败 " + 网址)
+    结束 事件
+
+    事件 网页演示:网页加载进度(网址: 文本, 进度: 整数)
+        文本.输出("网页加载进度 " + 网址)
+    结束 事件
+
+    事件 网页演示:网页脚本弹窗(网址: 文本, 消息: 文本): 逻辑型
+        文本.输出("网页脚本弹窗 " + 网址)
+        返回 真
+    结束 事件
+结束 类

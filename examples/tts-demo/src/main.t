@@ -1,0 +1,47 @@
+// tiedirect:language=zh
+// TTS 演示（第 3 段 W10；P3-8 (a)）。
+//
+// 形态（W10 试探 T1）：字段持有 TextToSpeech（stdlib/TextToSpeech.t
+// 指代类）；speak 用 new Bundle() 作第 3 参数——null 作 Bundle 实参
+// 在 #字段 接收者下会被当作局部变量名（TD-I-102），new Bundle() 避
+// 开。
+//
+// 与 `tiecc new --tts-demo` 模板的差别（同 permission-demo 的先
+// 例）：结绳包名用中文（示例.语音演示）、Android 包名去下划线
+// （com.example.ttsdemo）。
+//
+// 真机验收（W12 V9）：#语音合成就绪 → 朗读开始 → #语音朗读完成，
+// 失败时 #语音朗读失败。
+包名 示例.语音演示
+
+导入 结绳.安卓
+
+类 语音演示 : 活动
+    变量 语音: TextToSpeech
+
+    事件 语音演示:创建完毕()
+        @code
+            #语音 = new android.speech.tts.TextToSpeech(#this, new com.example.ttsdemo.TieDirectTtsInitListener());
+            #语音.setOnUtteranceProgressListener(new com.example.ttsdemo.TieDirectTtsProgressListener());
+        @end
+    结束 事件
+
+    事件 语音演示:语音合成就绪(状态: 整数)
+        文本.输出("语音合成就绪")
+        @code
+            #语音.speak("你好", 0, new android.os.Bundle(), "u1");
+        @end
+    结束 事件
+
+    事件 语音演示:语音朗读开始(话语编号: 文本)
+        文本.输出("语音朗读开始 " + 话语编号)
+    结束 事件
+
+    事件 语音演示:语音朗读完成(话语编号: 文本)
+        文本.输出("语音朗读完成 " + 话语编号)
+    结束 事件
+
+    事件 语音演示:语音朗读失败(话语编号: 文本)
+        文本.输出("语音朗读失败 " + 话语编号)
+    结束 事件
+结束 类

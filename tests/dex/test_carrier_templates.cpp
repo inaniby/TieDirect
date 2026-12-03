@@ -1362,6 +1362,78 @@ static void test_platform_no_jar_skips_verification() {
         nullptr);
 }
 
+static void test_carrier_alloc_trigger() {
+  // Stage 3 (W10): `new <pkg>.TieDirectXxx()` in user code must emit
+  // the carrier class even with no event subscription and no binding
+  // call -- otherwise the DEX references a class that does not exist
+  // (NoClassDefFoundError at runtime). The trigger scans Alloc
+  // instructions in functions, $code holders and synthetic classes.
+  auto with_alloc = [](const std::string& class_name) {
+    IrModule ir = make_ir({});
+    IrFunction fn;
+    fn.qualified_name = "活动.窗口.创建完毕";
+    fn.range = make_range(0, 42, 1);
+    IrBasicBlock bb;
+    bb.id = 0;
+    IrInstruction alloc;
+    alloc.op = IrOp::Alloc;
+    alloc.class_name = class_name;
+    alloc.range = make_range(0, 42, 1);
+    bb.instructions.push_back(alloc);
+    fn.blocks.push_back(bb);
+    ir.functions.push_back(fn);
+    return ir;
+  };
+  {
+    Diagnostics diags;
+    IrModule ir = with_alloc("com.example.demo.TieDirectWebViewClient");
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    CHECK(find_class(set, "com/example/demo/TieDirectWebViewClient") !=
+          nullptr);
+  }
+  {
+    Diagnostics diags;
+    IrModule ir = with_alloc("com.example.demo.TieDirectOverlayListener");
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    CHECK(find_class(set, "com/example/demo/TieDirectOverlayListener") !=
+          nullptr);
+  }
+  {
+    // Alloc in a $code holder method triggers too.
+    Diagnostics diags;
+    IrModule ir = make_ir({});
+    IrCodeHolder holder;
+    holder.qualified_name = "示例.主窗口$Code";
+    IrFunction fn;
+    fn.qualified_name = "示例.主窗口$Code.$code$0";
+    fn.range = make_range(0, 42, 1);
+    IrBasicBlock bb;
+    bb.id = 0;
+    IrInstruction alloc;
+    alloc.op = IrOp::Alloc;
+    alloc.class_name = "com.example.demo.TieDirectTtsInitListener";
+    alloc.range = make_range(0, 42, 1);
+    bb.instructions.push_back(alloc);
+    fn.blocks.push_back(bb);
+    holder.methods.push_back(fn);
+    ir.code_holders.push_back(holder);
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    CHECK(find_class(set, "com/example/demo/TieDirectTtsInitListener") !=
+          nullptr);
+  }
+  {
+    // Alloc of an unrelated class triggers nothing.
+    Diagnostics diags;
+    IrModule ir = with_alloc("java.util.ArrayList");
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    CHECK(set.classes.empty());
+  }
+}
+
 int main() {
   test_no_events_no_carriers();
   test_permission_event_builds_activity();
@@ -1369,6 +1441,7 @@ int main() {
   test_both_events_two_classes();
   test_static_receiver_flag_builds_receiver();  // 第 3 段 W9
   test_binding_ref_triggers();
+  test_carrier_alloc_trigger();  // 第 3 段 W10：`new` 载体类触发
   test_empty_package_reports_td_d_101();
   test_template_code_units();
   test_jni_export_name();

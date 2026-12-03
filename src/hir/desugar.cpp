@@ -1020,12 +1020,29 @@ std::string Desugar::type_descriptor(const Type* t) {
 const MethodInfo* Desugar::resolve_java_method(
     const ClassRecord& cls, const std::string& name,
     const std::vector<AstExpr*>& args) {
-  // Exact descriptor match on the argument types first.
+  // Exact descriptor match on the argument types first. (Stage-3 W10:
+  // the old form passed the params-only descriptor to
+  // BindingTable::find_method, whose keys are FULL descriptors
+  // (params + return type), so the exact step could never hit and
+  // every call fell through to the arity fallback -- which cannot
+  // tell apart same-arity overloads such as
+  // Context.getSystemService(String) vs getSystemService(Class).
+  // Compare the params section directly instead.)
   std::string desc = "(";
   for (const AstExpr* arg : args) desc += type_descriptor(expr_type(arg));
   desc += ")";
-  if (const MethodInfo* m = bindings_.find_method(cls, name, desc))
-    return m;
+  const MethodInfo* exact = nullptr;
+  for (const MethodInfo* m :
+       bindings_.find_methods_by_name(cls.binary_name, name)) {
+    if (m == nullptr) continue;
+    size_t open = m->descriptor.find('(');
+    size_t close = m->descriptor.find(')');
+    if (open == std::string::npos || close == std::string::npos) continue;
+    if (m->descriptor.substr(open, close - open + 1) != desc) continue;
+    if (exact != nullptr) return nullptr;  // duplicate params: ambiguous
+    exact = m;
+  }
+  if (exact != nullptr) return exact;
   // Fall back to a unique candidate by name + arity (covers null
   // arguments and numeric widening; full overload resolution is W4).
   std::vector<const MethodInfo*> cands =
