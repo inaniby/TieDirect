@@ -409,6 +409,300 @@ static void test_move_result_dest_wide() {
             "receiver legalization must be move-object/from16 v0, v19");
 }
 
+static IrValue string_lit(uint32_t id) {
+  IrValue v;
+  v.kind = IrValue::Kind::StringLit;
+  v.id = id;
+  IrType t;
+  t.kind = IrTypeKind::Text;
+  v.type = t;
+  return v;
+}
+
+// Find a 35c invoke with the given opcode and extract its argument
+// registers (in order). 35c: unit0 = op | (count << 12) | (reg4 << 8),
+// unit1 = method ref, unit2 = regs 0-3 in nibbles.
+static bool find_invoke_35c(const std::vector<uint16_t>& code, uint8_t op,
+                            size_t* at, std::vector<uint16_t>* regs) {
+  for (size_t i = 0; i + 2 < code.size(); ++i) {
+    if ((code[i] & 0xFF) != op) continue;
+    uint16_t u0 = code[i];
+    uint16_t u2 = code[i + 2];
+    int n = (u0 >> 12) & 0xF;
+    regs->clear();
+    regs->push_back(u2 & 0xF);
+    regs->push_back((u2 >> 4) & 0xF);
+    regs->push_back((u2 >> 8) & 0xF);
+    regs->push_back((u2 >> 12) & 0xF);
+    if (n >= 5) regs->push_back((u0 >> 8) & 0xF);
+    regs->resize(static_cast<size_t>(n));
+    if (at != nullptr) *at = i;
+    return true;
+  }
+  return false;
+}
+
+// D-INT-51 (tts $code$1): speak(CharSequence, int, Bundle, String)
+// with two string literals and one int literal. The old code
+// materialized every constant operand into v0, so the invoke read v0
+// three times and ART rejected $code$1 at 0xD ("register v0 has type
+// Reference: java.lang.String but expected Integer").
+static void test_invoke_mixed_const_args() {
+  IrFunction fn;
+  fn.qualified_name = "测试.说话";
+  fn.class_name = "测试";
+  fn.signature.return_type = i32_type();
+  fn.signature.is_static = true;
+  fn.signature.name = "说话";
+  fn.signature.qualified_name = "测试.说话";
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction alloc_tts;
+  alloc_tts.op = IrOp::Alloc;
+  alloc_tts.result = temp_val(0, class_type("android.speech.tts.TextToSpeech"));
+  alloc_tts.class_name = "android.speech.tts.TextToSpeech";
+  alloc_tts.range = make_range(0, 10, 1);
+  bb.instructions.push_back(alloc_tts);
+  IrInstruction alloc_bundle;
+  alloc_bundle.op = IrOp::Alloc;
+  alloc_bundle.result = temp_val(1, class_type("android.os.Bundle"));
+  alloc_bundle.class_name = "android.os.Bundle";
+  alloc_bundle.range = make_range(0, 10, 1);
+  bb.instructions.push_back(alloc_bundle);
+  IrInstruction call;
+  call.op = IrOp::CallVirtual;
+  call.symbol = "speak";
+  call.result = temp_val(2, i32_type());
+  call.operands = {temp_val(0, class_type("android.speech.tts.TextToSpeech")),
+                   string_lit(0), const_int(0),
+                   temp_val(1, class_type("android.os.Bundle")),
+                   string_lit(1)};
+  call.signature.params = {class_type("java.lang.CharSequence"), i32_type(),
+                           class_type("android.os.Bundle"),
+                           class_type("java.lang.String")};
+  call.signature.return_type = i32_type();
+  call.range = make_range(0, 10, 1);
+  bb.instructions.push_back(call);
+  bb.instructions.push_back(
+      insn(IrOp::Return, IrValue{}, {temp_val(2, i32_type())}));
+  fn.blocks.push_back(bb);
+  IrModule module;
+  module.module_name = "com.example.demo";
+  module.string_table = {"你好", "u1"};
+  Diagnostics diags;
+  CompiledMethod c = compile_ir_to_dalvik(fn, module, nullptr, diags);
+  CHECK(c.ok);
+  CHECK(!diags.has_errors());
+  if (!c.ok || c.code.empty()) return;
+  // The three constants must land in three distinct scratch registers
+  // (v0, v1, v2 in operand order): const-string "你好" -> v0,
+  // const/4 0 -> v1, const-string "u1" -> v2.
+  std::vector<uint16_t> const_dests;
+  for (size_t i = 0; i < c.code.size(); ++i) {
+    uint8_t op = static_cast<uint8_t>(c.code[i] & 0xFF);
+    if (op == 0x1a || op == 0x12)  // const-string / const/4
+      const_dests.push_back((c.code[i] >> 8) & 0xF);
+  }
+  CHECK_MSG(const_dests.size() == 3, "three consts emitted");
+  if (const_dests.size() == 3) {
+    CHECK_MSG(const_dests[0] == 0, "const-string 你好 must target v0");
+    CHECK_MSG(const_dests[1] == 1, "const/4 0 must target v1");
+    CHECK_MSG(const_dests[2] == 2, "const-string u1 must target v2");
+  }
+  // The invoke must read five pairwise distinct registers, in operand
+  // order: receiver v3, v0, v1, bundle v4, v2.
+  size_t inv = 0;
+  std::vector<uint16_t> regs;
+  CHECK_MSG(find_invoke_35c(c.code, 0x6e, &inv, &regs),
+            "invoke-virtual present");
+  if (regs.size() == 5) {
+    CHECK_MSG(regs[0] == 3 && regs[1] == 0 && regs[2] == 1 &&
+                  regs[3] == 4 && regs[4] == 2,
+              "invoke args must be {v3, v0, v1, v4, v2} (D-INT-51)");
+  } else {
+    CHECK_MSG(false, "invoke must have 5 args");
+  }
+}
+
+// D-INT-51 (overlay $code$0): getSystemService("window") where the
+// receiver lives in a register >= 16. The old code legalized the
+// receiver into v0, clobbering the const-string already sitting there,
+// so the invoke read v0 twice and ART rejected $code$0 at 0x29
+// ("register v0 has type Context but expected String").
+static void test_invoke_wide_receiver_plus_const() {
+  IrFunction fn;
+  fn.qualified_name = "测试.取服务";
+  fn.class_name = "测试";
+  fn.signature.return_type = class_type("java.lang.Object");
+  fn.signature.is_static = true;
+  fn.signature.name = "取服务";
+  fn.signature.qualified_name = "测试.取服务";
+  fn.params = {IrParam{"tv", class_type("android/widget/TextView"), 0}};
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  // 13 dummy temps push the param up (same layout as
+  // test_move_result_dest_wide): dummies v3-v15, getContext result
+  // temp 13 in v16, getSystemService result temp 14 in v17, return
+  // reg v18, invoke area v19-v20, param tv in v21.
+  for (uint32_t i = 0; i < 13; ++i) {
+    IrInstruction d;
+    d.op = IrOp::ConstInt;
+    d.result = temp_val(i, i32_type());
+    d.result.int_value = static_cast<int64_t>(i);
+    d.range = make_range(0, 10, 1);
+    bb.instructions.push_back(d);
+  }
+  IrInstruction get_ctx;
+  get_ctx.op = IrOp::CallVirtual;
+  get_ctx.symbol = "getContext";
+  get_ctx.result = temp_val(13, class_type("android/content/Context"));
+  get_ctx.operands = {param_val(0, class_type("android/widget/TextView"))};
+  get_ctx.signature.params = {};
+  get_ctx.signature.return_type = class_type("android/content/Context");
+  get_ctx.range = make_range(0, 10, 1);
+  bb.instructions.push_back(get_ctx);
+  IrInstruction get_svc;
+  get_svc.op = IrOp::CallVirtual;
+  get_svc.symbol = "getSystemService";
+  get_svc.result = temp_val(14, class_type("java.lang.Object"));
+  get_svc.operands = {temp_val(13, class_type("android/content/Context")),
+                      string_lit(0)};
+  get_svc.signature.params = {class_type("java.lang.String")};
+  get_svc.signature.return_type = class_type("java.lang.Object");
+  get_svc.range = make_range(0, 10, 1);
+  bb.instructions.push_back(get_svc);
+  bb.instructions.push_back(insn(
+      IrOp::Return, IrValue{}, {temp_val(14, class_type("java.lang.Object"))}));
+  fn.blocks.push_back(bb);
+  IrModule module;
+  module.module_name = "com.example.demo";
+  module.string_table = {"window"};
+  Diagnostics diags;
+  CompiledMethod c = compile_ir_to_dalvik(fn, module, nullptr, diags);
+  CHECK(c.ok);
+  CHECK(!diags.has_errors());
+  if (!c.ok || c.code.empty()) return;
+  // First invoke-virtual (getContext): receiver param v21 legalized
+  // into v0 (no constants in that call).
+  size_t inv1 = 0;
+  std::vector<uint16_t> regs1;
+  CHECK_MSG(find_invoke_35c(c.code, 0x6e, &inv1, &regs1),
+            "first invoke-virtual present");
+  if (regs1.size() == 1)
+    CHECK_MSG(regs1[0] == 0, "getContext receiver must legalize to v0");
+  // The const-string "window" must target v1 (receiver takes v0).
+  size_t inv2 = inv1 + 3;
+  std::vector<uint16_t> regs2;
+  bool found2 = false;
+  for (size_t i = inv1 + 3; i + 2 < c.code.size(); ++i) {
+    if ((c.code[i] & 0xFF) == 0x6e) {
+      found2 = find_invoke_35c(
+          std::vector<uint16_t>(c.code.begin() + static_cast<long>(i),
+                                 c.code.end()),
+          0x6e, nullptr, &regs2);
+      inv2 = i;
+      break;
+    }
+  }
+  CHECK_MSG(found2, "second invoke-virtual present");
+  if (regs2.size() == 2) {
+    // Scratch regs are assigned in operand order: the receiver (v16)
+    // legalizes into v0, the constant into v1 — pairwise distinct, so
+    // neither clobbers the other (D-INT-51).
+    CHECK_MSG(regs2[0] == 0 && regs2[1] == 1,
+              "getSystemService args must be {v0, v1} (D-INT-51)");
+  } else {
+    CHECK_MSG(false, "second invoke must have 2 args");
+  }
+  // const-string "window" -> v1, before the second invoke.
+  bool const_to_v0 = false;
+  for (size_t i = 0; i < inv2; ++i) {
+    if ((c.code[i] & 0xFF) == 0x1a) {
+      CHECK_MSG(((c.code[i] >> 8) & 0xF) == 1,
+                "const-string window must target v1");
+      const_to_v0 = true;
+    }
+  }
+  CHECK_MSG(const_to_v0, "const-string window present");
+  // Receiver legalization: move-object/from16 v0, v16 before the
+  // second invoke (unit0 = 0x08 | (0 << 8) = 0x0008, unit1 = 16).
+  bool has_recv_move = false;
+  for (size_t i = 0; i + 1 < inv2; ++i)
+    if (c.code[i] == 0x0008 && c.code[i + 1] == 0x0010)
+      has_recv_move = true;
+  CHECK_MSG(has_recv_move,
+            "receiver legalization must be move-object/from16 v0, v16");
+}
+
+// D-INT-51: a call with more constant operands than scratch registers
+// (5 constants, 6 operands) must fall back to /range, where each
+// constant is materialized and copied into the invoke area one at a
+// time instead of sharing v0.
+static void test_invoke_range_many_consts() {
+  IrFunction fn;
+  fn.qualified_name = "测试.多参";
+  fn.class_name = "测试";
+  fn.signature.return_type = void_type();
+  fn.signature.is_static = true;
+  fn.signature.name = "多参";
+  fn.signature.qualified_name = "测试.多参";
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction alloc;
+  alloc.op = IrOp::Alloc;
+  alloc.result = temp_val(0, class_type("android/widget/TextView"));
+  alloc.class_name = "android/widget/TextView";
+  alloc.range = make_range(0, 10, 1);
+  bb.instructions.push_back(alloc);
+  IrInstruction call;
+  call.op = IrOp::CallVirtual;
+  call.symbol = "mix";
+  call.result = IrValue{};
+  call.operands = {temp_val(0, class_type("android/widget/TextView")),
+                   string_lit(0), const_int(1), string_lit(1),
+                   const_int(2), string_lit(2)};
+  call.signature.params = {class_type("java.lang.String"), i32_type(),
+                           class_type("java.lang.String"), i32_type(),
+                           class_type("java.lang.String")};
+  call.signature.return_type = void_type();
+  call.range = make_range(0, 10, 1);
+  bb.instructions.push_back(call);
+  bb.instructions.push_back(insn(IrOp::Return, IrValue{}, {}));
+  fn.blocks.push_back(bb);
+  IrModule module;
+  module.module_name = "com.example.demo";
+  module.string_table = {"a", "b", "c"};
+  Diagnostics diags;
+  CompiledMethod c = compile_ir_to_dalvik(fn, module, nullptr, diags);
+  CHECK(c.ok);
+  CHECK(!diags.has_errors());
+  if (!c.ok || c.code.empty()) return;
+  // Must use invoke-virtual/range (0x74), not 35c invoke-virtual
+  // (0x6e): 6 operands and 5 constants exceed the 35c budget.
+  bool has_35c = false, has_range = false;
+  size_t range_at = 0;
+  for (size_t i = 0; i + 2 < c.code.size(); ++i) {
+    uint8_t op = static_cast<uint8_t>(c.code[i] & 0xFF);
+    if (op == 0x6e) has_35c = true;
+    if (op == 0x74) {
+      has_range = true;
+      range_at = i;
+    }
+  }
+  CHECK_MSG(!has_35c, "must not use 35c invoke with 5 constants");
+  CHECK_MSG(has_range, "must fall back to invoke-virtual/range");
+  if (has_range) {
+    // 3rc: unit0 = op | (count << 8); unit2 = invoke area base.
+    // Layout: receiver temp v3, invoke area base v4 (6 slots).
+    CHECK_MSG(((c.code[range_at] >> 8) & 0xFF) == 6,
+              "invoke-range arg count must be 6");
+    CHECK_MSG(c.code[range_at + 2] == 4, "invoke-range base must be v4");
+  }
+}
+
 int main() {
   test_compile_add();
   test_compile_branch();
@@ -416,6 +710,9 @@ int main() {
   test_compile_end_to_end();
   test_invoke_static_cross_class();
   test_move_result_dest_wide();
+  test_invoke_mixed_const_args();
+  test_invoke_wide_receiver_plus_const();
+  test_invoke_range_many_consts();
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

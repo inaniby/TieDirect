@@ -1651,17 +1651,11 @@ class Compiler {
                         op_range, is_static)) {
       return;  // error already reported
     }
-    // Argument registers (in order; operands[0] is the receiver for
-    // instance calls).
-    std::vector<uint16_t> arg_regs;
-    std::vector<IrType> arg_types;
-    for (const IrValue& v : inst.operands) {
-      uint16_t r = reg_for_value(v, kScratch0);
-      arg_regs.push_back(r);
-      arg_types.push_back(v.type);
-    }
+    // Argument registers are assigned inside emit_invoke_call (in order;
+    // operands[0] is the receiver for instance calls), because the
+    // materialization must stay adjacent to the invoke: see D-INT-51.
     emit_invoke_call(inst, class_desc, method_name, descriptor, op35,
-                     op_range, arg_regs, arg_types);
+                     op_range, inst.operands);
   }
 
   // Resolve an invoke instruction to a method ref. Returns false on
@@ -1917,54 +1911,112 @@ class Compiler {
                         const std::string& method_name,
                         const std::string& descriptor, uint16_t op35,
                         uint16_t op_range,
-                        const std::vector<uint16_t>& arg_regs,
-                        const std::vector<IrType>& arg_types) {
-    size_t n = arg_regs.size();
-    // 35c when <= 5 args, all < 16 (legalizing via scratch when <= 3
-    // need it); else /range with the contiguous invoke area.
-    bool use_35c = n <= 5;
-    std::vector<uint16_t> regs35;
-    if (use_35c) {
-      size_t need_scratch = 0;
-      for (uint16_t r : arg_regs) {
-        if (r >= 16) ++need_scratch;
+                        const std::vector<IrValue>& operands) {
+    // D-INT-51: the invoke's argument registers must be pairwise
+    // distinct at the invoke, each holding the value of its own
+    // operand. The old code materialized every operand through the
+    // single scratch v0 (reg_for_value(v, kScratch0)) before the
+    // invoke, so two constant operands overwrote each other in v0 —
+    // tts $code$1 speak("你好", 0, bundle, "u1") read v0 three times
+    // (const-string, const/4, const-string) and ART rejected the
+    // method at the invoke with "register v0 has type String but
+    // expected Integer" — and the 35c legalization of a >= 16 receiver
+    // into v0 clobbered a constant already sitting there (overlay
+    // $code$0 getSystemService("window"): "register v0 has type
+    // Context but expected String"). The host verifier does no
+    // register type tracking, so it never caught either.
+    // Only 3 scratch registers exist (v0-v2); a 35c invoke needs one
+    // per constant operand plus one per operand whose own register is
+    // >= 16 (35c legalization). When they do not suffice, use /range,
+    // where each operand is materialized and copied into the invoke
+    // area one at a time, so a single scratch register is enough.
+    // Materialization stays inside this function, adjacent to the
+    // invoke — never precomputed into arg_regs by the caller.
+    auto needs_scratch = [](const IrValue& v) {
+      switch (v.kind) {
+        case IrValue::Kind::ConstInt:
+        case IrValue::Kind::ConstBool:
+        case IrValue::Kind::ConstNull:
+        case IrValue::Kind::ConstFloat:
+        case IrValue::Kind::StringLit:
+          return true;
+        default:
+          return false;
       }
-      if (need_scratch > 3) use_35c = false;
+    };
+    size_t n = operands.size();
+    // Scratch plan for a 35c invoke: one scratch register per constant
+    // operand, one per operand whose own register is >= 16 (35c
+    // legalization); a wide value takes two consecutive scratch regs
+    // starting at an even register. Only v0-v2 exist, so the plan is a
+    // simulation over the operands in order; it fails when the cursor
+    // would run past v2. scratch_for[i] is the assigned scratch reg
+    // (or -1 when the operand needs none).
+    std::vector<int> scratch_for(n, -1);
+    bool use_35c = n <= 5;
+    if (use_35c) {
+      size_t cursor = 0;
+      for (size_t i = 0; i < n; ++i) {
+        bool wide = is_wide(operands[i].type);
+        bool need = needs_scratch(operands[i]);
+        if (!need) {
+          uint16_t r = reg_for_value(operands[i], kScratch0);
+          need = r >= 16;
+        }
+        if (!need) continue;
+        if (wide && (cursor & 1) != 0) ++cursor;
+        if (cursor + (wide ? 2 : 1) > 3) {
+          use_35c = false;
+          break;
+        }
+        scratch_for[i] = static_cast<int>(cursor);
+        cursor += wide ? 2 : 1;
+      }
     }
     uint32_t off = pc();
     if (use_35c) {
-      // Legalize >= 16 args into scratch v0-v2 (in order).
-      std::vector<uint16_t> regs;
-      size_t scratch_idx = 0;
+      // Materialize constants into their assigned scratch regs;
+      // Temp/Param/Slot keep their own register; >= 16 own registers
+      // are legalized into their assigned scratch regs. All scratch
+      // regs are pairwise distinct by construction.
+      std::vector<uint16_t> regs35;
       for (size_t i = 0; i < n; ++i) {
-        if (arg_regs[i] < 16) {
-          regs.push_back(arg_regs[i]);
+        uint16_t r = 0;
+        if (needs_scratch(operands[i])) {
+          r = reg_for_value(operands[i],
+                            static_cast<uint16_t>(scratch_for[i]));
         } else {
-          uint16_t s = static_cast<uint16_t>(kScratch0 + scratch_idx++);
-          emit_move(s, arg_regs[i], arg_types[i]);
-          regs.push_back(s);
+          r = reg_for_value(operands[i], kScratch0);
         }
+        if (scratch_for[i] >= 0 && !needs_scratch(operands[i])) {
+          emit_move(static_cast<uint16_t>(scratch_for[i]), r,
+                    operands[i].type);
+          r = static_cast<uint16_t>(scratch_for[i]);
+        }
+        regs35.push_back(r);
       }
       // Recompute the invoke offset (the legalizing moves shifted pc).
       off = pc();
-      uint16_t g = n >= 5 ? regs[4] : 0;
+      uint16_t g = n >= 5 ? regs35[4] : 0;
       emit(unit35c(op35, static_cast<int>(n), g));
       emit(0);  // method ref, patched by the fill step
-      uint16_t c = n >= 1 ? regs[0] : 0;
-      uint16_t d = n >= 2 ? regs[1] : 0;
-      uint16_t e = n >= 3 ? regs[2] : 0;
-      uint16_t f = n >= 4 ? regs[3] : 0;
+      uint16_t c = n >= 1 ? regs35[0] : 0;
+      uint16_t d = n >= 2 ? regs35[1] : 0;
+      uint16_t e = n >= 3 ? regs35[2] : 0;
+      uint16_t f = n >= 4 ? regs35[3] : 0;
       emit(unit35c_regs(c, d, e, f));
       ref_fixups_.push_back(DexRefFixup{DexRefFixup::Kind::Method, off + 1,
                                         class_desc, method_name, descriptor,
                                         ""});
     } else {
-      // /range: copy args contiguously into the invoke area (wide
-      // args occupy two consecutive registers).
+      // /range: materialize and copy one operand at a time into the
+      // invoke area (wide args occupy two consecutive registers).
       uint16_t area = invoke_area_base_;
       for (size_t i = 0; i < n; ++i) {
-        emit_move(area, arg_regs[i], arg_types[i]);
-        area = static_cast<uint16_t>(area + (is_wide(arg_types[i]) ? 2 : 1));
+        uint16_t r = reg_for_value(operands[i], kScratch0);
+        emit_move(area, r, operands[i].type);
+        area = static_cast<uint16_t>(
+            area + (is_wide(operands[i].type) ? 2 : 1));
       }
       uint16_t total = static_cast<uint16_t>(area - invoke_area_base_);
       off = pc();
@@ -2043,20 +2095,15 @@ class Compiler {
       desc += td;
     }
     desc += ")V";
-    // The <init> call: receiver = the new instance (dest), then the
-    // operands. Use the invoke path with an invoke-direct.
-    std::vector<uint16_t> arg_regs;
-    std::vector<IrType> arg_types;
-    arg_regs.push_back(dest);
-    arg_types.push_back(inst.result.type);
-    for (const IrValue& v : inst.operands) {
-      arg_regs.push_back(reg_for_value(v, kScratch0));
-      arg_types.push_back(v.type);
-    }
+    // The <init> call: receiver = the new instance (inst.result),
+    // then the operands. Use the invoke path with an invoke-direct.
+    std::vector<IrValue> init_operands;
+    init_operands.push_back(inst.result);
+    for (const IrValue& v : inst.operands) init_operands.push_back(v);
     IrInstruction fake = inst;
     fake.signature.return_type = IrType{IrTypeKind::Void, false, "", nullptr};
     emit_invoke_call(fake, class_desc, "<init>", desc, kOpInvokeDirect,
-                     kOpInvokeDirectRange, arg_regs, arg_types);
+                     kOpInvokeDirectRange, init_operands);
   }
 };
 

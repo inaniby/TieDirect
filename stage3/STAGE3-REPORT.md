@@ -3404,3 +3404,188 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
   未变、code-a-demo 84,905 字节 SHA `fba12e02…` 未变。D-INT-49 的 SHA
   （`5d19f09f…` / `03a05223…` / `3a0c6294…`）全部作废。
 - V14 冷启动已知风险未动；$code 的 `iget-object` 开放问题不动。
+
+## D-INT-51：$code 合成方法寄存器类型错配（VerifyError，tts/overlay 功能断）
+
+### 真机证据（两份）
+
+**第一份——tts-demo**（用户 2026-12-03 16:30 传完整 log
+`~/workspace/user/files/03_12-16-30-14_810_13_b2io.log`；装的是 16:23
+交付的新包 SHA `2f2d4648…`，全新安装目录
+`~~29JJcSvtZBMc_jxvXv6jQQ==`）：
+
+- D-INT-49 已修好：这次没有 SIGABRT，.so 正常加载（`Load .../libttsdemo.so
+  ...: ok`），`jni vm captured`，cache slot 0–9 全 ok，native 注册全成功
+  （`nativeOnPermissionResult`、`nativeOnActivityResult`、
+  `nativeOnTtsInit/Start/Done/Error` 四个 TTS 回调都注册了，
+  receiver/WebView/Overlay 类按预期 skipped），Activity 正常 resume、
+  前台约 5 秒后正常 pause/stop，全 log 无 FATAL。
+- 但 TTS 核心功能是断的：启动时打了一条 `W System.err:
+  java.lang.VerifyError: Verifier rejected class
+  示例.语音演示.语音演示$Code: void 示例.语音演示.语音演示$Code.$code$1(
+  示例.语音演示.语音演示) failed to verify: void
+  示例.语音演示.语音演示$Code.$code$1(示例.语音演示.语音演示): [0xD]
+  register v0 has type Reference: java.lang.String but expected
+  Integer`，调用链 `NativeActivity.loadNativeCode` ←
+  `NativeActivity.onCreate`。VerifyError 被打出来后应用继续跑（没闪退），
+  但 `$code$1` 这个合成方法永远执行不了——原生侧一调它就会在调用时抛
+  VerifyError。
+
+**第二份——overlay-demo**（用户 2026-12-03 16:32 传完整 log
+`~/workspace/user/files/03_12-16-31-58_588_14_2fcv.log`；装的是 16:23
+交付的新包 SHA `650b8b63…`，全新安装目录
+`~~FBTTx1hziPFrrodfjvhWKA==`）：
+
+- 与 tts-demo 同款：.so 正常加载，cache slot 0–9 全 ok，
+  `nativeOnOverlayTouch
+  (JLandroid/view/View;Landroid/view/MotionEvent;)Z` 注册成功，其余载体类
+  按预期 skipped，Activity 正常 resume，log 末尾仍在前台，全 log 无 FATAL。
+- 同一条 VerifyError，换了类型对：`Verifier rejected class
+  示例.悬浮演示.悬浮演示$Code: void
+  示例.悬浮演示.悬浮演示$Code.$code$0(示例.悬浮演示.悬浮演示) failed to
+  verify: void 示例.悬浮演示.悬浮演示$Code.$code$0(
+  示例.悬浮演示.悬浮演示): [0x29] register v0 has type Reference:
+  android.content.Context but expected Reference: java.lang.String`。
+- 即：tts 是 `$code$1` 的 0xD 处 v0 String vs Integer；overlay 是
+  `$code$0` 的 0x29 处 v0 Context vs String。两次都是 v0 的类型错配，
+  都是合成 $code 方法的 lowering 问题——**这是系统性 bug，不是 tts 个例**。
+  应用都能启动，但各自的 $code 方法都执行不了（悬浮窗功能断、TTS 功能断）。
+
+### 诊断（以包内 DEX 字节与反汇编为准）
+
+- tts `$code$1`（registers 13，ins 1）：`0008: const-string v0, "你好"`、
+  `000a: const/4 v0, #int 0`、`000b: const-string v0, "u1"`、
+  `000d: invoke-virtual {v5, v0, v0, v6, v0},
+  TextToSpeech.speak:(CharSequence, int, Bundle, String)I`——speak 的三
+  个常量实参全进了 v0，ART 在 0xD 处见 v0 最后是 String 而第二参须 Integer。
+- overlay `$code$0`（registers 34）：`0023: move-object/from16 v17, v4`
+  （Context）、`0025: const-string v0, "window"`、`0027:
+  move-object/from16 v0, v17`（接收者合法化进 v0，覆写了 "window"）、
+  `0029: invoke-virtual {v0, v0}, Context.getSystemService:(String)Object`
+  ——ART 在 0x29 处见 v0 是 Context 而参数须 String。
+- dexdump 交叉验证：发射器的 move 操作码表是对的（0x01 move、0x02
+  move/from16、0x04 move-wide、0x05 move-wide/from16、0x07 move-object、
+  0x08 move-object/from16、0x0a move-result、0x0b move-result-wide、0x0c
+  move-result-object、0x0d move-exception；0x03/0x06/0x09 是未用操作码）。
+  此前一度怀疑 move 表错位，dexdump 已证伪，勿再提。dexdump 在
+  tts/overlay/permission 上另报 `invalid stream - reg >= reg size (14 >= 1)`
+  与 `parameter iterator` 警告（debug_info 问题，非致命，待查或不修）。
+
+### 根因
+
+- `src/backend-dex/ir_to_dalvik.cpp` 的 `emit_invoke` 里每个实参都用
+  scratch=kScratch0=v0 物化；Temp/Param/Slot 返回自有寄存器所以无事，
+  但常量（ConstInt/ConstBool/ConstNull/ConstFloat/StringLit）在
+  `reg_for_value` 里是 `emit_const(..., scratch)` 后返回 scratch，于是
+  多个常量实参全进 v0、后写覆写先写；且 `emit_invoke_call` 的 35c 合法化
+  （>=16 的寄存器移进 scratch v0–v2）也从 v0 起，会覆写已在 v0 的常量。
+- 寄存器布局：v0–v2 是 scratch（`kScratch0/1/2 = 0/1/2`），v3+ 是值寄存器
+  （`kValueBase = 3`，locals/temps/return 单调分配），其后是 invoke area，
+  再上是 ins（参数在顶）。
+- 二元/比较/数组运算都用了不同 scratch（lhs→v0、rhs→v1，arr→v0、idx→v1、
+  val→v2），全仓扫 `reg_for_value` 调用点确认只有两处 invoke
+  （`emit_invoke` 与 `emit_synth_new`）把 N 个实参 funnel 进同一个
+  kScratch0。`emit_move` 会跳过自移动（`dest == src` 时 return），宽/引用
+  移动用 move/from16（W11 修过）。
+
+### 为什么主机没抓住
+
+- 项目的 dex_verify 只查指令长度、move-result 紧跟 invoke、return 与 proto
+  一致、try 范围——**没有任何寄存器类型追踪**（无逐寄存器类型状态，不按
+  被调方法 proto 核对 invoke 实参类型）。发射器自验同样没有类型模型。
+  一个 v0 类型冲突的 $code 方法能通过全部主机检查，只有做完整类型推断的
+  ART verifier 才拒它——且拒的是单个类（VerifyError），不是整个 dex。
+  与 D-INT-30/36/48/50 同族：主机检查与发射器共用盲区——这次盲区不是一
+  张错表，而是根本没有类型模型。
+
+### 为什么是功能断而非闪退
+
+- VerifyError 在类加载校验时抛出（`NativeActivity.loadNativeCode` →
+  `onCreate`），以 `W System.err` 打出后应用继续跑——但 `$Code` 类校验
+  失败，之后任何一次对 `$code$1`/`$code$0` 的调用都会在调用点抛
+  VerifyError。应用能启动（其余类正常），只有该 @code 功能是死的。
+  对照 D-INT-48/50（整个 dex 被拒 → ClassNotFoundException → Activity
+  实例化时闪退）与 D-INT-49（JNI abort）。
+
+### 修复
+
+- `emit_invoke_call` 改签为接受 `const std::vector<IrValue>& operands`，
+  物化移进函数内、紧贴 invoke 分路径处理——35c 路径：宽值感知的 scratch
+  分配模拟（按实参顺序，每常量一格、每需合法化（自有寄存器 >=16）一格；
+  宽值占 2 格且须从偶数格起；3 格 scratch 放不下时走 /range；
+  `scratch_for[i]` 记每实参的 scratch 号，-1 表示不用）；Temp/Param/Slot
+  保自有寄存器，>=16 的合法化从常量占完之后的 scratch 起；需 scratch 数
+  （常量数 + 需合法化数）>3 或实参 >5 时走 /range 路径：逐个实参物化即拷
+  进 invoke area（只需一个 scratch v0）。`emit_invoke` 改为直接传
+  `inst.operands`；`emit_synth_new` 改为 `init_operands = [inst.result] +
+  inst.operands` 后传（接收者即 new-instance 的 dest，其 Temp 寄存器与
+  `result_reg(inst)` 一致）。
+- 已知限制（不修，只记）：/range 路径本身有既有限制未修（invoke area
+  起始奇偶与宽实参对齐是旧代码同款问题，不属本次范围）。
+
+### 回归
+
+- 测试（`tests/dex/test_ir_to_dalvik.cpp`，三个新测试 + 辅助
+  `string_lit`、`find_invoke_35c`）：
+  1. `test_invoke_mixed_const_args`（tts 形：CallVirtual `speak`，实参
+     [Temp TextToSpeech, StringLit "你好", ConstInt 0, Temp Bundle,
+     StringLit "u1"]，断言 invoke-virtual 0x6e 的 5 个实参寄存器两两不同且
+     为 [v3, v0, v1, v4, v2]，const-string 分别进 v0/v2、const/4 进 v1）；
+  2. `test_invoke_wide_receiver_plus_const`（overlay 形：13 个哑 ConstInt
+     临时变量把参数顶到 v19 左右，`getContext()` 得 Context temp（v16），
+     再 `getSystemService("window")`，断言第二处 invoke 的两实参为 {v0,
+     v1}（按操作数顺序分配：接收者先占 v0、常量后占 v1）、const-string 在
+     v1、接收者合法化为 `move-object/from16 v0, v16`，第一处 invoke
+     （getContext）接收者合法化进 v0）；
+  3. `test_invoke_range_many_consts`（6 操作数、5 常量走 /range，断言出现
+     invoke-virtual/range **0x74** 而非 0x6e，arg count==6、base==v4；
+     注意 0x6f 是 invoke-super，不是 /range）。
+  测试独立于发射器——断言指令序列/寄存器分配。
+  `test_move_result_dest_wide` 的既有断言须保持通过（单实参调用时合法化
+  进 v0 的行为不变）。
+- `test_ir_to_dalvik` **67/67** 全过；负向对照（`git stash push
+  src/backend-dex/ir_to_dalvik.cpp` 回旧写法）62 passed、5 failed（测试 1
+  的 3 处 + 测试 2 的 2 处变红；测试 3 的 /range 在旧写法下也走 /range，
+  故仍绿——它防的是未来回归，不是本次 bug 的检出器；对照后已 `git stash
+  pop` 恢复修复）。
+- dex 套件 **1695/1695** 全过（基线 1672；分项 carrier_templates 362、
+  dex_emit 780、dex_verify 152、test_ir_to_dalvik 67、test_multidex 307、
+  test_resources 27）。
+
+### 六包 $code 全扫
+
+- 工具：`/tmp/dint51/sweep_code.py`（提 DEX、列全部 $Code 类的 $code$N
+  方法原始码元）与 `/tmp/dint51/verify_code.py`（迷你 ART 式寄存器类型
+  检查器：跟踪每寄存器类型 int/long/float/double/ref 描述符/zero，逐
+  invoke 核对实参寄存器与被调方法参数类型；类别错配为 ERROR，ref 描述符
+  不同但同为引用为 SUSPECT）。
+- 当前六包（D-INT-50 重打版）共有 **6 个 $code 方法**：webview-demo
+  $code$0（54 码元）、tts-demo $code$0（29）、$code$1（20，已知坏）、
+  overlay-demo $code$0（124，已知坏）、permission-demo 0 个、code-a-demo
+  $code$0（56）、$code$1（16）、res-e2e 0 个。
+- 扫查结果：tts $code$1@0xd 报 ERROR（v0 String vs int，与真机 log
+  一字不差）；overlay $code$0@0x29 报 SUSPECT（v0 Context vs String，即
+  已知 bug，判为 suspect 只因两者同为引用）；其余 SUSPECT 均为合法的子类/
+  接口赋值（TieDirectWebViewClient→WebViewClient、
+  TieDirectWebChromeClient→WebChromeClient、
+  TieDirectTtsProgressListener→UtteranceProgressListener，超类链在 DEX
+  内可证；TieDirectTtsInitListener→TextToSpeech$OnInitListener、
+  TieDirectOverlayListener→View$OnTouchListener、代码演示$1→Runnable 是
+  接口实现，超类链只到 Object，须按载体模板构造定性；TextView→View、
+  WindowManager$LayoutParams→ViewGroup$LayoutParams 是框架超类关系）。
+  webview $code$0 最初报的 6 个 ERROR 是扫查器自身解码错（move/from16
+  的 FMT_LEN 写成 1 码元，应为 2 码元：0x02/0x05/0x08 均 2 码元；已改，
+  重打后重扫确认）。
+
+### 套件与重打
+
+- 本修复改动 $code 发射，六个演示包 + 篡改包须全部重打；重打与
+  D-INT-52（D-INT-50 订正）、D-INT-53（try_item）合并进行，新 SHA 见
+  D-INT-53 节末的重打记录；重打后用 `/tmp/dint51/verify_code.py` 重扫六包
+  $code 方法（预期 0 ERROR；overlay $code$0@0x29 的 SUSPECT 应消失）。
+- V14 冷启动已知风险未动；本修复只消除 verifier 在 0xD/0x29 处的拒绝，
+  D-INT-49 报告里的 `iget-object` 开放问题（$code 方法体访问无 class_def
+  的 Tiecode 原生对象字段）未动——方法通过校验后能否在运行时执行，仍待
+  W12 真机验证，另立设计。
+- 另：dexdump 在 code-a-demo 上另报 `Invalid try_item start_addr: 80002`
+  （try/catch 表问题，W2 范畴），另立 D-INT-53，见后节，不属本节。
