@@ -1929,10 +1929,15 @@ static void test_native_window(void) {
   for (int i = 0; i < 16; ++i)
     CHECK(g_fake_window.pixels[i] == 0xFF000000u);
 
-  // Redraw needed: same window, re-draws (lock + unlock again).
+  // D-INT-73: Redraw needed 不再绘首帧黑帧。原生窗口与 View 层级
+  // 共用同一 surface，后提交的黑 buffer 会盖住 WebView 已渲染的
+  // 内容（V8 真机实证）。只更新窗口指针，不 lock/unlock。
   td_on_native_window_redraw_needed(&g_fake_activity, &g_fake_window);
-  CHECK(g_window_lock_count == 2);
-  CHECK(g_window_unlock_count == 2);
+  CHECK(td_native_window() == (void*)&g_fake_window);
+  CHECK(g_window_lock_count == 1);
+  CHECK(g_window_unlock_count == 1);
+  for (int i = 0; i < 16; ++i)
+    CHECK(g_fake_window.pixels[i] == 0xFF000000u);
 
   // RGB_565 8x4, stride 8: black is all zeros (memset path).
   memset(&g_fake_window, 0, sizeof(g_fake_window));
@@ -1942,8 +1947,8 @@ static void test_native_window(void) {
   g_fake_window.stride = 8;
   for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
-  CHECK(g_window_lock_count == 3);
-  CHECK(g_window_unlock_count == 3);
+  CHECK(g_window_lock_count == 2);
+  CHECK(g_window_unlock_count == 2);
   for (int i = 0; i < 16; ++i) CHECK(g_fake_window.pixels[i] == 0u);
 
   // Unknown format: lock + unlock still happen, but no fill (the
@@ -1955,8 +1960,8 @@ static void test_native_window(void) {
   g_fake_window.stride = 4;
   for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
-  CHECK(g_window_lock_count == 4);
-  CHECK(g_window_unlock_count == 4);
+  CHECK(g_window_lock_count == 3);
+  CHECK(g_window_unlock_count == 3);
   CHECK(g_fake_window.pixels[0] == 0xDEADBEEFu);
 
   // Lock failure: no unlock, no fill, no crash; the window is
@@ -1968,8 +1973,8 @@ static void test_native_window(void) {
   g_fake_window.stride = 4;
   g_fake_window.lock_ret = -11;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
-  CHECK(g_window_lock_count == 5);
-  CHECK(g_window_unlock_count == 4);
+  CHECK(g_window_lock_count == 4);
+  CHECK(g_window_unlock_count == 3);
   CHECK(td_native_window() == (void*)&g_fake_window);
 
   // Destroyed clears the stored window; a different window does not.

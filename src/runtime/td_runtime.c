@@ -1371,6 +1371,16 @@ static void td_on_input_queue_destroyed_android(ANativeActivity* activity,
 // step is a stock NDK native-activity sample to prove it. The
 // first frame is opaque black: the window shows black today
 // anyway, and a View (WebView) repaints over it on its next frame.
+// D-INT-73: 上面这句是错的——WebView 加载完后是静态的，不会持续
+// 重绘。原生窗口与 View 层级共用同一 window surface（同一
+// BufferQueue），后提交的 buffer 盖住先提交的。V8 log 实证：黑帧
+// 在 14:03:15.329/332（窗口创建）与 14:03:31.445/447/451
+// （redraw-needed）各绘一次，而 WebView 内容 14:03:15.364 已渲染
+// 完；截图 14:03:33 时最后提交的 buffer 是 14:03:31 的黑帧，故
+// 黑屏。修复：redraw 时不再绘首帧黑帧（View 应用由框架重绘 View；
+// 原生侧再绘不透明黑会盖住 WebView 已渲染的内容）。创建时仍绘
+// （窗口新建时 View 尚未渲染进该 surface，安全；且消启动窗口、
+// 达 HAS_DRAWN，保 D-INT-69 的初衷）。
 // ---------------------------------------------------------------------------
 static void* g_td_native_window = NULL;
 
@@ -1455,7 +1465,8 @@ void td_on_native_window_redraw_needed(void* activity, void* window) {
   (void)activity;
   if (window == NULL) return;
   g_td_native_window = window;
-  td_draw_first_frame(window);
+  // D-INT-73: redraw 时不再绘首帧黑帧。View 应用由框架重绘 View；
+  // 原生侧再绘不透明黑会盖住 WebView 已渲染的内容（V8 真机实证）。
 }
 
 #ifdef __ANDROID__
