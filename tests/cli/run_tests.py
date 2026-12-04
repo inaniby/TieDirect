@@ -343,6 +343,10 @@ def main():
           rc == 2 and "CLI-301" in err and "已知能力名" in err
           and "notify" in err and "wifi-scan" in err,
           f"rc={rc} err={err!r}")
+    # D-INT-80：--carrier 只接受 activity|native。
+    rc, out, err = run(["build-apk", "--carrier", "bogus"], cwd=proj)
+    check("build-apk-bad-carrier",
+          rc == 2 and "CLI-001" in err, f"rc={rc} err={err!r}")
     rc, out, err = run(["build-apk", "--release"], cwd=proj)
     check("build-apk-release-no-keystore",
           rc == 1 and "PKG-421" in err, f"rc={rc} err={err!r}")
@@ -374,6 +378,17 @@ def main():
     rc, out, err = run(["build-apk"], cwd=proj)
     apk = os.path.join(proj, "out", "myapp.apk")
     check("build-apk",
+          rc == 0 and os.path.isfile(apk) and os.path.getsize(apk) > 0,
+          f"rc={rc} err={err!r}")
+    # D-INT-80：--carrier activity|native 均能走完 build-apk（开关
+    # 本身不改问候工程的产物形态——问候无 DEX 载体；Activity 载体
+    # 的行为分支由 dex/runtime/backend 套件断言）。
+    rc, out, err = run(["build-apk", "--carrier", "activity"], cwd=proj)
+    check("build-apk-carrier-activity",
+          rc == 0 and os.path.isfile(apk) and os.path.getsize(apk) > 0,
+          f"rc={rc} err={err!r}")
+    rc, out, err = run(["build-apk", "--carrier", "native"], cwd=proj)
+    check("build-apk-carrier-native",
           rc == 0 and os.path.isfile(apk) and os.path.getsize(apk) > 0,
           f"rc={rc} err={err!r}")
 

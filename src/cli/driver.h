@@ -82,6 +82,7 @@ struct BuildOptions {
   int min_sdk = -1;     // -1 = 取工程配置
   int target_sdk = -1;  // -1 = 取工程配置
   bool sign = true;     // --sign / --no-sign（--no-sign 只许 debug）
+  std::string carrier;  // --carrier activity|native（D-INT-80）；空 = 默认 native
 };
 
 // 工程配置 tiedirect.proj（INI；见 STAGE1-DESIGN.md §7.7 与 DECISIONS.md

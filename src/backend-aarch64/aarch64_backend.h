@@ -53,6 +53,7 @@
 #include <string>
 #include <vector>
 
+#include "common/carrier_kind.h"  // D-INT-80：CarrierKind
 #include "common/diagnostics.h"  // Diagnostics (was transitively via provisional sema/ast.h; D-INT-6)
 #include "ir/ir.h"
 #include "packaging/artifact.h"  // canonical ObjectFile (see its header note)
@@ -76,6 +77,10 @@ class AArch64Backend {
   void set_app_package(const std::string& package) {
     app_package_ = package;
   }
+  // D-INT-80：载体种类（驱动层设定；默认 native）。Activity 模式下
+  // 不发 ANativeActivity_onCreate 包装器，改发新 JNI 入口
+  // nativeOnActivityCreate（见 aarch64_backend.cpp）。
+  void set_carrier_kind(CarrierKind kind) { carrier_kind_ = kind; }
   // IR -> ELF .o. On any diagnostic error the returned ObjectFile is
   // empty (fail-closed; the caller must check diags.has_errors()).
   ObjectFile emit_object();
@@ -85,6 +90,7 @@ class AArch64Backend {
   const BindingTable* bindings_;
   Diagnostics& diags_;
   std::string app_package_;
+  CarrierKind carrier_kind_ = CarrierKind::kNative;  // D-INT-80
 };
 
 }  // namespace tiedirect

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "common/carrier_kind.h"   // D-INT-80：CarrierKind
 #include "common/diagnostics.h"  // Diagnostics (was transitively via provisional sema/ast.h; D-INT-6)
 #include "backend-dex/carrier_templates.h"  // CarrierSet (carriers() accessor)
 #include "backend-dex/dex_cache.h"         // DexCacheStats (cache_stats())
@@ -54,6 +55,12 @@ class DexBackend {
   // in the DEX even when the IR never asks for it. The driver sets
   // this before emit_dex()/emit_dexes(); default false.
   void set_static_receiver(bool v) { static_receiver_ = v; }
+  // D-INT-80：载体种类与 .so 名（驱动层在 emit_dex 前设定）。种类
+  // 决定载体父类与 onCreate 形态；.so 名是 System.loadLibrary 要的
+  // ASCII 名（与清单 lib_name 的值相同），Activity 模式下由生成的
+  // onCreate 用 const-string 载入。默认 native / 空。
+  void set_carrier_kind(CarrierKind kind) { carrier_kind_ = kind; }
+  void set_so_name(const std::string& so_name) { so_name_ = so_name; }
   // CarrierSet built by the last emit_dex() call (empty before it).
   const CarrierSet& carriers() const { return carriers_; }
   // Last multidex partition (empty before emit_dexes(), single entry
@@ -68,6 +75,8 @@ class DexBackend {
   Diagnostics& diags_;
   std::string package_;
   bool static_receiver_ = false;  // stage 3 (W9): static <receiver>
+  CarrierKind carrier_kind_ = CarrierKind::kNative;  // D-INT-80
+  std::string so_name_;                             // D-INT-80
   CarrierSet carriers_;
   MultidexOptions multidex_opts_;
   std::string cache_dir_;

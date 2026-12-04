@@ -23,6 +23,7 @@
 #include <memory>
 #include <sstream>
 
+#include "common/carrier_kind.h"  // D-INT-80：CarrierKind
 #include "common/crypto.h"  // sha256_hex（产物 SHA-256）
 #include "options.h"
 
@@ -381,6 +382,21 @@ int Compilation::runPipeline(bool apk) {
   const BuildOptions& bo = options_.build;
   const ProjectConfig& cfg = options_.config;
 
+  // D-INT-80：载体种类（--carrier activity|native，空 = 默认 native）。
+  // validateBuildArgs 已校验合法性；此处再解析一次（防御性 fail-closed，
+  // 理论上到不了错误分支）。
+  CarrierKind carrier_kind = CarrierKind::kNative;
+  if (!bo.carrier.empty() &&
+      !carrier_kind_from_string(bo.carrier, &carrier_kind)) {
+    Diagnostic d;
+    d.level = Diagnostic::Level::Error;
+    d.code = "CLI-001";
+    d.message = "--carrier 值非法：" + bo.carrier;
+    d.hint = "只接受 activity|native";
+    diags_.report(d);
+    return 1;
+  }
+
   // ---- 前端：全部 .t 文件先词法→解析，再共享一个 Sema（D-INT-1） ----
   // .d.t 只校验不进 IR（校验须等绑定表建好，见下）。
   auto compile_start = std::chrono::steady_clock::now();
@@ -459,6 +475,7 @@ int Compilation::runPipeline(bool apk) {
   // assigned to manifest_decl.package_name below (IrModule.module_name
   // is the first file's package and may fork from it; never use it).
   backend.set_app_package(cfg.package);
+  backend.set_carrier_kind(carrier_kind);  // D-INT-80
   ObjectFile obj = backend.emit_object();
   if (diags_.has_errors()) return 1;
   std::vector<std::vector<uint8_t>> objects;
@@ -518,6 +535,10 @@ int Compilation::runPipeline(bool apk) {
   DexBackend dex_backend(*ir_module, &bindings, diags_);
   dex_backend.set_package(cfg.package);
   dex_backend.set_static_receiver(!static_receivers.empty());
+  dex_backend.set_carrier_kind(carrier_kind);  // D-INT-80
+  // D-INT-80：.so 名（Activity 模式下生成的 onCreate 用它调
+  // System.loadLibrary；与清单 lib_name 的值相同）。
+  dex_backend.set_so_name(deriveAsciiSoName(cfg.package, out_name));
   {
     MultidexOptions mdx;
     mdx.no_multidex = bo.no_multidex;
@@ -605,6 +626,7 @@ int Compilation::runPipeline(bool apk) {
   // lib_name 含非 ASCII，Android 16 安装器直接跳过该条目、.so 从不
   // 落盘），改用包名最后一段（ASCII 清洗兜底）；清单 label 仍是中文。
   manifest_decl.so_name = deriveAsciiSoName(cfg.package, out_name);
+  manifest_decl.carrier_kind = carrier_kind;  // D-INT-80
   manifest_decl.version_name = cfg.version_name;
   manifest_decl.version_code = cfg.version_code;
   std::vector<uint8_t> manifest_axml =
