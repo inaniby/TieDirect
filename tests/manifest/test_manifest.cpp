@@ -394,6 +394,70 @@ int main(int argc, char** argv) {
     }
   }
 
+  // 3c. D-INT-80: android.app.lib_name follows the carrier kind.
+  // Native mode writes it (NativeActivity.loadNativeCode reads it);
+  // Activity mode writes none (no NativeActivity reads it; the .so
+  // is loaded by the generated onCreate through System.loadLibrary).
+  // The main activity name is the carrier subclass in both modes.
+  {
+    auto has_lib_name = [](const AxmlElement& root) {
+      bool found = false;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "meta-data" &&
+                e.attr_value(kAndroidNamespace, "name") ==
+                    "android.app.lib_name")
+              found = true;
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return found;
+    };
+    auto lib_name_value = [](const AxmlElement& root) {
+      std::string v;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "meta-data" &&
+                e.attr_value(kAndroidNamespace, "name") ==
+                    "android.app.lib_name")
+              v = e.attr_value(kAndroidNamespace, "value");
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return v;
+    };
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      decl.carrier_kind = CarrierKind::kNative;
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      Check(!axml.empty() && !d.has_errors(),
+            "carrier: native lib_name generates");
+      AxmlElement root;
+      Diagnostics d2;
+      Check(read_axml(axml, &root, d2), "carrier: native AXML parses");
+      Check(has_lib_name(root), "carrier: native has lib_name");
+      Check(lib_name_value(root) == decl.effective_so_name(),
+            "carrier: native lib_name value is the so name");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      decl.carrier_kind = CarrierKind::kActivity;
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      Check(!axml.empty() && !d.has_errors(),
+            "carrier: activity lib_name generates");
+      AxmlElement root;
+      Diagnostics d2;
+      Check(read_axml(axml, &root, d2), "carrier: activity AXML parses");
+      Check(!has_lib_name(root), "carrier: activity has no lib_name");
+    }
+  }
+
   // 4. Fragment whitelist: uses-sdk is forbidden anywhere.
   {
     ManifestDecl decl = BasicDecl();

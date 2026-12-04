@@ -978,13 +978,19 @@ std::vector<uint8_t> generate_manifest_axml(
       AxmlAttribute::Int(kAndroidNamespace, "launchMode", 1));
   activity.attrs.push_back(
       AxmlAttribute::Int(kAndroidNamespace, "screenOrientation", -1));
-  AxmlElement lib_name;
-  lib_name.name = "meta-data";
-  lib_name.attrs.push_back(AxmlAttribute::String(kAndroidNamespace, "name",
-                                                 "android.app.lib_name"));
-  lib_name.attrs.push_back(AxmlAttribute::String(
-      kAndroidNamespace, "value", decl.effective_so_name()));
-  activity.children.push_back(std::move(lib_name));
+  // D-INT-80: Activity mode writes no android.app.lib_name meta-data
+  // — no NativeActivity reads it, and the .so is loaded by the
+  // generated onCreate through System.loadLibrary. Native mode keeps
+  // it (NativeActivity.loadNativeCode reads it to find the .so).
+  if (decl.carrier_kind == CarrierKind::kNative) {
+    AxmlElement lib_name;
+    lib_name.name = "meta-data";
+    lib_name.attrs.push_back(AxmlAttribute::String(kAndroidNamespace, "name",
+                                                   "android.app.lib_name"));
+    lib_name.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "value", decl.effective_so_name()));
+    activity.children.push_back(std::move(lib_name));
+  }
   AxmlElement intent_filter;
   intent_filter.name = "intent-filter";
   AxmlElement action_main;
