@@ -1323,6 +1323,27 @@ int32_t ANativeWindow_getFormat(ANativeWindow* window) {
   return ((const FakeWindow*)window)->format;
 }
 
+// D-INT-78: stub for ANativeWindow_setBuffersGeometry. Records the
+// call (count + last args) and mutates the fake window's format, the
+// way the real call changes what a later getFormat reports.
+static int g_window_set_geometry_count;
+static int32_t g_window_set_geometry_w;
+static int32_t g_window_set_geometry_h;
+static int32_t g_window_set_geometry_format;
+static int g_window_set_geometry_ret;  // 0 = ok, nonzero = fail
+
+int32_t ANativeWindow_setBuffersGeometry(ANativeWindow* window,
+                                         int32_t width, int32_t height,
+                                         int32_t format) {
+  ++g_window_set_geometry_count;
+  g_window_set_geometry_w = width;
+  g_window_set_geometry_h = height;
+  g_window_set_geometry_format = format;
+  if (g_window_set_geometry_ret != 0) return g_window_set_geometry_ret;
+  ((FakeWindow*)window)->format = format;
+  return 0;
+}
+
 int32_t ANativeWindow_lock(ANativeWindow* window,
                            ANativeWindow_Buffer* outBuffer,
                            ARect* inOutDirtyBounds) {
@@ -1932,6 +1953,7 @@ static void test_native_window(void) {
   g_fake_window.stride = 4;
   g_window_lock_count = 0;
   g_window_unlock_count = 0;
+  g_window_set_geometry_count = 0;
   for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
   CHECK(td_native_window() == (void*)&g_fake_window);
@@ -1939,16 +1961,29 @@ static void test_native_window(void) {
   CHECK(g_window_unlock_count == 0);
   for (int i = 0; i < 16; ++i)
     CHECK(g_fake_window.pixels[i] == 0xDEADBEEFu);
+  // D-INT-78: the window format is set to RGBA_8888 on creation
+  // (0, 0 keeps the size; format 1). Already RGBA here, so the
+  // format is unchanged — but the call still happens.
+  CHECK(g_window_set_geometry_count == 1);
+  CHECK(g_window_set_geometry_w == 0);
+  CHECK(g_window_set_geometry_h == 0);
+  CHECK(g_window_set_geometry_format == 1);
+  CHECK(g_fake_window.format == 1);
 
   // Redraw needed: same — only the stored pointer is refreshed.
+  // The format is a property of the window, not of a draw, so
+  // redraw does NOT re-set the geometry.
   td_on_native_window_redraw_needed(&g_fake_activity, &g_fake_window);
   CHECK(td_native_window() == (void*)&g_fake_window);
   CHECK(g_window_lock_count == 0);
   CHECK(g_window_unlock_count == 0);
   for (int i = 0; i < 16; ++i)
     CHECK(g_fake_window.pixels[i] == 0xDEADBEEFu);
+  CHECK(g_window_set_geometry_count == 1);
 
-  // RGB_565 8x4, stride 8: still no lock/unlock, no fill.
+  // RGB_565 8x4, stride 8: still no lock/unlock, no fill — but the
+  // D-INT-78 geometry call reformats the window to RGBA_8888 (the
+  // device case: 1216x2688 format 4 -> format 1).
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 8;
   g_fake_window.height = 4;
@@ -1960,9 +1995,13 @@ static void test_native_window(void) {
   CHECK(g_window_unlock_count == 0);
   for (int i = 0; i < 16; ++i)
     CHECK(g_fake_window.pixels[i] == 0xDEADBEEFu);
+  CHECK(g_window_set_geometry_count == 2);
+  CHECK(g_window_set_geometry_format == 1);
+  CHECK(g_fake_window.format == 1);
 
   // Unknown format: same — the window is stored, the buffer is
-  // never touched, no crash.
+  // never touched, no crash. The geometry call normalizes the
+  // format to RGBA_8888 instead of leaving the unknown value.
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 4;
   g_fake_window.height = 4;
@@ -1973,9 +2012,12 @@ static void test_native_window(void) {
   CHECK(g_window_lock_count == 0);
   CHECK(g_window_unlock_count == 0);
   CHECK(g_fake_window.pixels[0] == 0xDEADBEEFu);
+  CHECK(g_window_set_geometry_count == 3);
+  CHECK(g_fake_window.format == 1);
 
   // A lock that would fail is never attempted: no lock, no unlock,
-  // no fill, no crash; the window is still stored.
+  // no fill, no crash; the window is still stored. The geometry
+  // call still happens first (it does not touch the buffer).
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 4;
   g_fake_window.height = 4;
@@ -1986,6 +2028,22 @@ static void test_native_window(void) {
   CHECK(g_window_lock_count == 0);
   CHECK(g_window_unlock_count == 0);
   CHECK(td_native_window() == (void*)&g_fake_window);
+  CHECK(g_window_set_geometry_count == 4);
+  CHECK(g_fake_window.format == 1);
+
+  // Geometry failure is fail-open: a warning is logged, the window
+  // is still stored, the format is left as-is (no crash).
+  memset(&g_fake_window, 0, sizeof(g_fake_window));
+  g_fake_window.width = 4;
+  g_fake_window.height = 4;
+  g_fake_window.format = 4;  // RGB_565
+  g_fake_window.stride = 4;
+  g_window_set_geometry_ret = -22;
+  td_on_native_window_created(&g_fake_activity, &g_fake_window);
+  CHECK(g_window_set_geometry_count == 5);
+  CHECK(g_fake_window.format == 4);
+  CHECK(td_native_window() == (void*)&g_fake_window);
+  g_window_set_geometry_ret = 0;
 
   // Destroyed clears the stored window; a different window does not.
   td_on_native_window_destroyed(&g_fake_activity, (void*)0x1234);
@@ -4119,6 +4177,13 @@ int main(void) {
   // D-INT-77: window geometry + buffer format ARE logged on creation
   // (the fake window is 4x4 RGBA_8888 at the first created call).
   CHECK(strstr(logbuf, "native window: 4 x 4 format 1") != NULL);
+  // D-INT-78: the RGB_565 8x4 window is reformatted to RGBA_8888
+  // before the log line, so it reports format 1 too; a failed
+  // geometry call logs a warning and leaves the format as-is.
+  CHECK(strstr(logbuf, "native window: 8 x 4 format 1") != NULL);
+  CHECK(strstr(logbuf,
+               "native window: setBuffersGeometry RGBA_8888 failed "
+               "-22") != NULL);
   CHECK(strstr(logbuf, "register receiver action=") != NULL);
   CHECK(strstr(logbuf, "broadcast receiver registered") != NULL);
   CHECK(strstr(logbuf,

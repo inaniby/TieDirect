@@ -133,6 +133,10 @@ typedef struct ANativeWindow_Buffer {
 __attribute__((weak)) int32_t ANativeWindow_getWidth(ANativeWindow* window);
 __attribute__((weak)) int32_t ANativeWindow_getHeight(ANativeWindow* window);
 __attribute__((weak)) int32_t ANativeWindow_getFormat(ANativeWindow* window);
+// D-INT-78: set the window buffer format to RGBA_8888 on creation
+// (same weak pattern; the NDK link resolves it against -landroid).
+__attribute__((weak)) int32_t ANativeWindow_setBuffersGeometry(
+    ANativeWindow* window, int32_t width, int32_t height, int32_t format);
 __attribute__((weak)) int32_t ANativeWindow_lock(ANativeWindow* window,
     ANativeWindow_Buffer* outBuffer, ARect* inOutDirtyBounds);
 __attribute__((weak)) void ANativeWindow_unlockAndPost(ANativeWindow* window);
@@ -1404,6 +1408,31 @@ void td_on_native_window_created(void* activity, void* window) {
   (void)activity;
   if (window == NULL) return;
   g_td_native_window = window;
+  // D-INT-78: V8 root cause (device evidence 2026-12-04 17:27) —
+  // ViewRootImpl renders 0 frames in a NativeActivity whose window
+  // format is RGB_565 (format 4); the native surface itself is fine
+  // (a red native frame presents). Both gfxinfo dumps show
+  // Pipeline=Skia (Vulkan) and Total frames rendered: 0. AsterUI
+  // sets RGBA_8888 explicitly at window creation
+  // (ANativeWindow_setBuffersGeometry(win, 0, 0, 1), aui_impl.ast:
+  // 22039) and its Views draw; TieDirect never touched the format.
+  // Hypothesis: the Skia/Vulkan hardware renderer cannot draw into
+  // an RGB_565 window surface, so ViewRootImpl never produces a
+  // frame. Set the format BEFORE the first frame / View draw and
+  // before the diagnostic log below, so the log reports the new
+  // format (device criterion 1: the line must read "format 1").
+  // Width/height 0 keep the current size. Weak symbol: a host build
+  // without libandroid skips the call (format stays as-is, fail-open).
+  // WINDOW_FORMAT_RGBA_8888 = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM
+  // = 1 (NDK native_window.h / hardware_buffer.h); RGB_565 = 4.
+  if (ANativeWindow_setBuffersGeometry != NULL) {
+    int32_t rc = ANativeWindow_setBuffersGeometry((ANativeWindow*)window,
+                                                  0, 0, 1);
+    if (rc != 0) {
+      td_log(1, "native window: setBuffersGeometry RGBA_8888 failed %d",
+             (int)rc);
+    }
+  }
   // D-INT-77: log the window geometry + buffer format on creation.
   // The format was only visible in the old first-frame log (D-INT-69:
   // the device window reads RGB_565 = 4); with the first frame gone

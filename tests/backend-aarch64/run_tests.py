@@ -65,8 +65,12 @@ ALLOWED_UNDEFINED = {
     # D-INT-77: ANativeWindow_getFormat joins them (weak in
     # td_runtime.c, null-checked; the window-geometry diagnostic
     # logs the buffer format on creation).
+    # D-INT-78: ANativeWindow_setBuffersGeometry joins them (weak
+    # in td_runtime.c, null-checked; the window format is set to
+    # RGBA_8888 on creation).
     "ANativeWindow_getWidth", "ANativeWindow_getHeight",
     "ANativeWindow_getFormat",
+    "ANativeWindow_setBuffersGeometry",
     "ANativeWindow_lock", "ANativeWindow_unlockAndPost",
 }
 
