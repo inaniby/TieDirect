@@ -1867,6 +1867,24 @@ static void test_activity_carrier_dex_verifies() {
   CHECK(dex.method_ref_count > 0);
 }
 
+// D-INT-80：Activity 模式下用户 onCreate 改名 onCreate$td 后的 DEX
+// 全程须通过发射器自验项 64 与校验器项 133（$td 是合法合成形态）。
+static void test_activity_carrier_td_dex_verifies() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();  // 自带空体 onCreate 覆写 → 改名 onCreate$td
+  DexBackend backend(ir, nullptr, diags);
+  backend.set_package("com.example.demo");
+  backend.set_carrier_kind(CarrierKind::kActivity);
+  backend.set_so_name("demo");
+  DexFile dex = backend.emit_dex();
+  CHECK(!diags.has_errors());
+  CHECK(!dex.bytes.empty());
+  if (dex.bytes.empty()) return;
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+            "含 onCreate$td 的 DEX 须通过校验器项 133");
+}
+
 int main() {
   test_no_events_no_carriers();
   test_permission_event_builds_activity();
@@ -1911,6 +1929,7 @@ int main() {
   test_activity_carrier_user_oncreate_renamed();  // D-INT-80
   test_platform_verification_skips_td_renamed();  // D-INT-80
   test_activity_carrier_dex_verifies();  // D-INT-80
+  test_activity_carrier_td_dex_verifies();  // D-INT-80
   std::printf("carrier_templates: %d/%d passed\n", g_checks - g_failures,
               g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",

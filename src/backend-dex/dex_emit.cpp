@@ -912,9 +912,14 @@ bool self_check(const std::vector<uint8_t>& bytes, const CarrierSet& carriers,
       }
       for (const CarrierMethod& m : cls.methods) {
         if (m.name.find('$') == std::string::npos) continue;
-        if (m.name.rfind("$code$", 0) != 0 ||
-            !is_digits(m.name.substr(6)))
-          return bad(64, "方法名含 $ 但不是 $code$<数字> 形态：" + m.name);
+        // D-INT-80: "<名>$td" 亦合法——Activity 模式下改名让位的
+        // 用户体（attach_synthetic_classes），不是 $code 合成方法。
+        bool is_code = m.name.rfind("$code$", 0) == 0 &&
+                       is_digits(m.name.substr(6));
+        bool is_td = m.name.size() > 3 &&
+                     m.name.compare(m.name.size() - 3, 3, "$td") == 0;
+        if (!is_code && !is_td)
+          return bad(64, "方法名含 $ 但不是 $code$<数字>/$td 形态：" + m.name);
       }
     }
   }

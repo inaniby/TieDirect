@@ -1504,7 +1504,8 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   }
   // -- 第 3 段 W5，校验项 133：合成命名形态。定义类中含 '$' 的类名
   // 末段须为 "$Code"（持有类）或 "$<数字>"（合成内部类）；定义方法
-  // 中含 '$' 的方法名须为 "$code$<数字>"。第 3 段 W8：R$<白名单
+  // 中含 '$' 的方法名须为 "$code$<数字>" 或 "<名>$td"（D-INT-80：
+  // Activity 模式下改名让位的用户体）。第 3 段 W8：R$<白名单
   // 类型>（R 类内部类形态，与发射器自验项 64 同款放行）亦合法。
   // 只查定义类/定义方法：平台类型（如 TextToSpeech$OnInitListener）
   // 在类型表里同样含 '$'，但不是本文件定义的类，不得误判。
@@ -1535,8 +1536,13 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     }
     for (const std::string& n : defined_method_names) {
       if (n.find('$') == std::string::npos) continue;
-      if (n.rfind("$code$", 0) != 0 || !is_digits(n.substr(6))) {
-        return fail(133, "方法名含 $ 但不是 $code$<数字> 形态：" + n);
+      // D-INT-80: "<名>$td" 亦合法——Activity 模式下改名让位的用户体
+      // （与发射器自验项 64 同款放行）。
+      bool is_code = n.rfind("$code$", 0) == 0 && is_digits(n.substr(6));
+      bool is_td =
+          n.size() > 3 && n.compare(n.size() - 3, 3, "$td") == 0;
+      if (!is_code && !is_td) {
+        return fail(133, "方法名含 $ 但不是 $code$<数字>/$td 形态：" + n);
       }
     }
   }

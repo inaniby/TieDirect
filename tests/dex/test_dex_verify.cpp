@@ -1521,6 +1521,10 @@ static void test_synthetic_naming_assertions() {
     refix(bad);
     CHECK_MSG(verify_fails_item(bad, 133), "类名 Foo$Ba -> 133");
   }
+  // 注：$td 尾缀的项 133 放行不走等长补丁——$code$12（$ 排最前）改
+  // 成 onCre$td（o）会打乱 string_ids 的 UTF-16 排序、先撞项 24。
+  // 真实 onCreate$td 的项 64 + 项 133 覆盖在
+  // test_activity_carrier_td_dex_verifies（carrier_templates）。
 }
 
 // 134：debug_info 行号倒退（首个特殊操作码 0x0e → 0x0d，
