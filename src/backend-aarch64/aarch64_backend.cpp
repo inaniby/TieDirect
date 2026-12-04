@@ -435,6 +435,20 @@ ObjectFile AArch64Backend::emit_object() {
     buf.push_fp_lr();
     buf.mov_reg(kFramePointerReg, kStackPointerReg, true);
     buf.sub_imm(kStackPointerReg, kStackPointerReg, 16, true);
+    // D-INT-64: reset the 创建完毕 once-flag for this new activity
+    // instance. The flag lives in process-global .bss; without a
+    // reset a second entry in the same process (activity recreated
+    // after BACK, or a new instance on top of a live one) never
+    // re-runs 创建完毕 on its onStart, so the new instance never
+    // registers its receiver or requests permission (V19
+    // second-entry log: only "jni vm captured" + "activity handle
+    // set", no receiver, no permission). The wrapper runs once per
+    // ANativeActivity_onCreate, i.e. once per instance; a restart
+    // (onStop -> onStart) does not come through here, so the
+    // exactly-once-per-instance guarantee is preserved.
+    buf.adrp_add(9, ".bss.__td_created_dispatched", 0);
+    buf.mov_const64(10, 0);
+    buf.str_imm(10, 9, 0, ir_type(IrTypeKind::I64));
     // Stage 2 input-pump wiring (§5.2 step 1): activity->callbacks->
     // onInputQueueCreated/Destroyed = td_on_input_queue_created/
     // destroyed. ANativeActivityCallbacks layout (NDK

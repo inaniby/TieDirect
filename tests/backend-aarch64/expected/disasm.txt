@@ -274,36 +274,40 @@ Disassembly of section .text.ANativeActivity_onCreate:
    0:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
    4:	910003fd 	mov	x29, sp
    8:	d10043ff 	sub	sp, sp, #0x10
-   c:	d2800009 	mov	x9, #0x0                   	// #0
-  10:	f90007e9 	str	x9, [sp, #8]
-  14:	b40001a0 	cbz	x0, 48 <ANativeActivity_onCreate+0x48>
-  18:	90000009 	adrp	x9, 0 <ANativeActivity_onCreate>
-  1c:	91000129 	add	x9, x9, #0x0
-  20:	f940012a 	ldr	x10, [x9]
-  24:	f940052b 	ldr	x11, [x9, #8]
-  28:	f940092d 	ldr	x13, [x9, #16]
-  2c:	f940000c 	ldr	x12, [x0]
-  30:	b40000cc 	cbz	x12, 48 <ANativeActivity_onCreate+0x48>
-  34:	f9002d8a 	str	x10, [x12, #88]
-  38:	f900318b 	str	x11, [x12, #96]
-  3c:	f900018d 	str	x13, [x12]
-  40:	d2800029 	mov	x9, #0x1                   	// #1
-  44:	f90007e9 	str	x9, [sp, #8]
-  48:	94000000 	bl	0 <td_input_init>
-  4c:	d2800200 	mov	x0, #0x10                  	// #16
-  50:	94000000 	bl	0 <td_alloc>
-  54:	90000010 	adrp	x16, 0 <ANativeActivity_onCreate>
-  58:	91000210 	add	x16, x16, #0x0
-  5c:	f9000010 	str	x16, [x0]
-  60:	f90003e0 	str	x0, [sp]
-  64:	94000000 	bl	0 <td_set_activity_handle>
-  68:	f94003e0 	ldr	x0, [sp]
-  6c:	f94007e9 	ldr	x9, [sp, #8]
-  70:	b5000049 	cbnz	x9, 78 <ANativeActivity_onCreate+0x78>
-  74:	94000000 	bl	0 <ANativeActivity_onCreate>
-  78:	910043ff 	add	sp, sp, #0x10
-  7c:	a8c17bfd 	ldp	x29, x30, [sp], #16
-  80:	d65f03c0 	ret
+   c:	90000009 	adrp	x9, 0 <ANativeActivity_onCreate>
+  10:	91000129 	add	x9, x9, #0x0
+  14:	d280000a 	mov	x10, #0x0                   	// #0
+  18:	f900012a 	str	x10, [x9]
+  1c:	d2800009 	mov	x9, #0x0                   	// #0
+  20:	f90007e9 	str	x9, [sp, #8]
+  24:	b40001a0 	cbz	x0, 58 <ANativeActivity_onCreate+0x58>
+  28:	90000009 	adrp	x9, 0 <ANativeActivity_onCreate>
+  2c:	91000129 	add	x9, x9, #0x0
+  30:	f940012a 	ldr	x10, [x9]
+  34:	f940052b 	ldr	x11, [x9, #8]
+  38:	f940092d 	ldr	x13, [x9, #16]
+  3c:	f940000c 	ldr	x12, [x0]
+  40:	b40000cc 	cbz	x12, 58 <ANativeActivity_onCreate+0x58>
+  44:	f9002d8a 	str	x10, [x12, #88]
+  48:	f900318b 	str	x11, [x12, #96]
+  4c:	f900018d 	str	x13, [x12]
+  50:	d2800029 	mov	x9, #0x1                   	// #1
+  54:	f90007e9 	str	x9, [sp, #8]
+  58:	94000000 	bl	0 <td_input_init>
+  5c:	d2800200 	mov	x0, #0x10                  	// #16
+  60:	94000000 	bl	0 <td_alloc>
+  64:	90000010 	adrp	x16, 0 <ANativeActivity_onCreate>
+  68:	91000210 	add	x16, x16, #0x0
+  6c:	f9000010 	str	x16, [x0]
+  70:	f90003e0 	str	x0, [sp]
+  74:	94000000 	bl	0 <td_set_activity_handle>
+  78:	f94003e0 	ldr	x0, [sp]
+  7c:	f94007e9 	ldr	x9, [sp, #8]
+  80:	b5000049 	cbnz	x9, 88 <ANativeActivity_onCreate+0x88>
+  84:	94000000 	bl	0 <ANativeActivity_onCreate>
+  88:	910043ff 	add	sp, sp, #0x10
+  8c:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  90:	d65f03c0 	ret
 
 Disassembly of section .text.td_on_start_dispatch_created:
 

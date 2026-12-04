@@ -1436,6 +1436,31 @@ static void test_input_pump(void) {
   CHECK(g_finish_event_count == 1);
   CHECK(g_finish_event_handled == 1);
 
+  // D-INT-64: second entry in the same process — td_input_init for
+  // the new activity instance must reset the BACK guard, or the new
+  // instance can never finish via BACK (V19 second-entry ANR: BACK
+  // pressed twice, no finish, no onDestroy, app stuck). The guard is
+  // per-instance; the JNI cache / native registration stay
+  // process-scoped and are not reset here.
+  static ANativeActivity g_fake_activity2;
+  static ANativeActivityCallbacks g_fake_callbacks2;
+  memset(&g_fake_callbacks2, 0, sizeof(g_fake_callbacks2));
+  memset(&g_fake_activity2, 0, sizeof(g_fake_activity2));
+  g_fake_activity2.callbacks = &g_fake_callbacks2;
+  g_fake_activity2.clazz = FAKE_ACTIVITY_OBJ;
+  td_input_init(&g_fake_activity2);
+  CHECK(g_fake_callbacks2.onInputQueueCreated ==
+        td_on_input_queue_created);
+  g_event_script[0] = &back_down;
+  g_event_script_len = 1;
+  g_event_script_pos = 0;
+  g_finish_event_count = 0;
+  CHECK(td_on_input(1, 0, NULL) == 1);
+  CHECK(g_activity_finish_count == 2);  // finish called again
+  CHECK(g_activity_finish_arg == &g_fake_activity2);
+  CHECK(g_finish_event_count == 1);
+  CHECK(g_finish_event_handled == 1);
+
   // BACK up, another key, and motion: no finish, finished unconsumed.
   static FakeEvent back_up = {1, 1, 4, 0.0f, 0.0f};
   static FakeEvent other_key = {1, 0, 66, 0.0f, 0.0f};
@@ -1447,7 +1472,7 @@ static void test_input_pump(void) {
   g_event_script_pos = 0;
   g_finish_event_count = 0;
   CHECK(td_on_input(1, 0, NULL) == 1);
-  CHECK(g_activity_finish_count == 1);
+  CHECK(g_activity_finish_count == 2);  // D-INT-64: still 2
   CHECK(g_finish_event_count == 3);
   CHECK(g_finish_event_handled == 0);
 
@@ -1458,7 +1483,7 @@ static void test_input_pump(void) {
   g_predispatch_ret = 1;
   g_finish_event_count = 0;
   CHECK(td_on_input(1, 0, NULL) == 1);
-  CHECK(g_activity_finish_count == 1);  // not finished again
+  CHECK(g_activity_finish_count == 2);  // not finished again
   CHECK(g_finish_event_count == 0);
   g_predispatch_ret = 0;
 
@@ -1476,7 +1501,7 @@ static void test_input_pump(void) {
   g_finish_event_count = 0;
   CHECK(td_on_input(1, 0, NULL) == 1);
   CHECK(g_finish_event_count == 0);
-  CHECK(g_activity_finish_count == 1);  // not finished again
+  CHECK(g_activity_finish_count == 2);  // not finished again
 
   // Queue destroyed: detach; the pump then no-ops.
   td_on_input_queue_destroyed(&g_fake_activity, FAKE_QUEUE);
@@ -1486,7 +1511,7 @@ static void test_input_pump(void) {
   g_event_script_len = 1;
   g_event_script_pos = 0;
   CHECK(td_on_input(1, 0, NULL) == 1);
-  CHECK(g_activity_finish_count == 1);
+  CHECK(g_activity_finish_count == 2);
 
   // td_set_activity_handle publishes the handle and best-effort
   // writes the carrier mNativeHandle field via JNI.
@@ -1637,9 +1662,12 @@ static void test_input_pump_w6(void) {
   CHECK(g_h_args[1] == 6);
   CHECK(g_finish_event_handled == 1);
 
-  // BACK DOWN: still consumed, but finish is guarded (test_input_pump
-  // already finished once; no second ANativeActivity_finish) and no
-  // key handler fires for it.
+  // BACK DOWN: consumed and finishes. test_input_pump already
+  // finished once, but this test called td_input_init for its own
+  // (new) instance, which resets the guard (D-INT-64: the guard is
+  // per-instance, not per-process — the old "already finished once,
+  // no second finish" reading was the second-entry leak). No key
+  // handler fires for it.
   int finish_before = g_activity_finish_count;
   static FakeEvent back_down2 = {1, 0, 4, 0.0f, 0.0f};
   g_event_script[0] = &back_down2;
@@ -1647,7 +1675,7 @@ static void test_input_pump_w6(void) {
   g_event_script_pos = 0;
   g_finish_event_count = 0;
   CHECK(td_on_input(1, 0, NULL) == 1);
-  CHECK(g_activity_finish_count == finish_before);
+  CHECK(g_activity_finish_count == finish_before + 1);
   CHECK(g_finish_event_count == 1);
   CHECK(g_finish_event_handled == 1);
   CHECK(g_ev_calls[5] == 1);
@@ -3193,6 +3221,71 @@ static void test_receiver_unregister_on_destroy(void) {
   td_test_reset_receiver();
 }
 
+// D-INT-64: second entry in the same process — the receiver belongs
+// to the Context that registered it. A new activity instance starting
+// on top of a live one must not unregister the first instance's
+// receiver when the second instance is destroyed (on device that
+// throws IllegalArgumentException, "Receiver not registered", V19
+// second-entry log 08:36:36.513). Only the owning instance's destroy
+// unregisters, on the owner's own Context.
+static void test_receiver_unregister_owner(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;  // device-loader model (D-INT-42)
+  static ANativeActivity g_fake_activity2;
+  static ANativeActivityCallbacks g_fake_callbacks2;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  memset(&g_fake_callbacks2, 0, sizeof(g_fake_callbacks2));
+  memset(&g_fake_activity2, 0, sizeof(g_fake_activity2));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  g_fake_activity2.callbacks = &g_fake_callbacks2;
+  g_fake_activity2.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity2.vm = &g_vm_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString action = make_td_string("com.example.demo.PING");
+  void* lookup_handle = NULL;
+  int32_t lookup_event = -1;
+
+  // First instance: init + register. It owns the registration.
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(g_fake_callbacks.onDestroy != NULL);
+  CHECK(td_register_receiver(h1, &action, 9) == 1);
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 1);
+
+  // Second entry: a new instance starts on top of the live one.
+  td_input_init(&g_fake_activity2);
+  CHECK(g_fake_callbacks2.onDestroy != NULL);
+
+  // (a) The second instance is destroyed first: it must NOT
+  // unregister the first instance's receiver. No JNI call, no
+  // global-ref release, table entry intact.
+  int call_void_before = g_call_void_count;
+  int delete_global_before = g_delete_global_ref_count;
+  g_fake_callbacks2.onDestroy(&g_fake_activity2);
+  CHECK(g_call_void_count == call_void_before);
+  CHECK(g_delete_global_ref_count == delete_global_before);
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 1);
+
+  // (b) The owning first instance is destroyed: exactly one
+  // unregisterReceiver, on the owner's Context, table cleared.
+  g_fake_callbacks.onDestroy(&g_fake_activity);
+  CHECK(g_call_void_count == call_void_before + 1);
+  CHECK(g_call_void_obj == FAKE_ACTIVITY_OBJ);
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 0);
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_receiver();
+}
+
 // 第 3 段 W6：多动作接收器与用户注销（设计 §7.3）。同一接收
 // 器实例挂多个动作：第二次注册重建 IntentFilter（NewObject +
 // addAction）并用同一实例重注册；重复动作失败；按动作分发；注
@@ -3619,6 +3712,7 @@ int main(void) {
   test_js_interface_hold();
   test_register_receiver_api34();
   test_receiver_unregister_on_destroy();
+  test_receiver_unregister_owner();  // D-INT-64: 二次进入归属
   test_receiver_multi_action();  // 第 3 段 W6：多动作接收器
   test_receiver_static_and_dynamic_both_fire();  // 第 3 段 W9：静态+动态两路
   test_start_activity_for_result();  // 第 3 段 W6
@@ -3666,6 +3760,9 @@ int main(void) {
   CHECK(strstr(logbuf,
                "broadcast receiver unregistered com.example.demo.PING") !=
         NULL);
+  CHECK(strstr(logbuf,
+               "broadcast unregister skipped: receiver owned by another "
+               "instance") != NULL);
   CHECK(strstr(logbuf,
                "request permission android.permission.CAMERA code=43") !=
         NULL);

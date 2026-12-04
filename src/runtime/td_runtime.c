@@ -1449,6 +1449,17 @@ void td_input_init(void* activity) {
   if (activity == NULL) return;
   ANativeActivity* act = (ANativeActivity*)activity;
   g_td_activity = act;
+  // D-INT-64: a second activity instance in the same process (relaunch
+  // after BACK, or a new instance on top of a live one) must start
+  // with a clean per-instance finish guard. The guard is process
+  // global: the first instance's BACK set it to 1, and without a
+  // reset the new instance's BACK DOWN is consumed but never calls
+  // ANativeActivity_finish — the app will not exit and the user sees
+  // an ANR (V19 second-entry log: two BACK UPs, no finish, no
+  // onDestroy). The JNI cache / native registration guards below stay
+  // process-scoped (per-VM / per-class, still valid); only the
+  // per-instance finish guard resets here.
+  g_td_finished = 0;
   // D-INT-41: take the JavaVM from the activity struct and fill the
   // JNI cache now. NativeActivity loads the .so with
   // android_dlopen_ext (class-loader namespace), never via
@@ -1708,6 +1719,15 @@ static TdReceiverEntry g_td_receivers[TD_RECEIVER_MAX_ACTIONS];
 // until then the receiver must stay alive, or a broadcast arriving
 // while the app runs would fire into a collected object.
 static void* g_td_receiver_obj = NULL;
+// D-INT-64: the activity instance whose Context registered the
+// receiver (the ANativeActivity* at registration time). The system
+// registration belongs to that Context: unregistering it from a
+// different activity instance's Context throws
+// IllegalArgumentException ("Receiver not registered"). A second
+// entry in the same process must not unregister the first
+// instance's receiver when the second instance is destroyed; the
+// owner unregisters on its own destroy.
+static void* g_td_receiver_owner = NULL;
 // Global ref to the live IntentFilter (all registered actions). The
 // system copies the filter at registerReceiver time, so every
 // add/remove rebuilds this filter and re-registers the same instance
@@ -3100,6 +3120,11 @@ int32_t td_register_receiver(void* handle, const TdString* action,
     free(action_bytes);
     return 0;
   }
+  // D-INT-64: the registering activity owns this system registration
+  // (its Context is the one unregisterReceiver must be called on).
+  // Re-registration by the same instance re-asserts the same owner;
+  // a new instance after the table was cleared takes ownership.
+  g_td_receiver_owner = (void*)g_td_activity;
   // Only now commit: swap the live filter, record the table entry.
   if (g_td_receiver_filter_obj != NULL)
     td_jni_delete_global_ref(env, g_td_receiver_filter_obj);
@@ -3221,6 +3246,7 @@ static void td_receiver_clear_state(void) {
   }
   g_td_receiver_obj = NULL;
   g_td_receiver_filter_obj = NULL;
+  g_td_receiver_owner = NULL;  // D-INT-64: ownership dies with the table
 }
 
 // D-INT-47: unregister the broadcast receiver from the system
@@ -3234,20 +3260,31 @@ static void td_receiver_clear_state(void) {
 // already gone, and destroy never runs twice); only the "cannot even
 // attempt" paths (no JNIEnv/activity) return early and leave the
 // state, since there is nothing to clean up with.
-static void td_unregister_receiver(void) {
+// D-INT-64: `activity` is the ANativeActivity* being destroyed. The
+// unregister must be issued on THAT instance's Context, not the
+// process-global current activity (td_activity_jobject()): a second
+// entry overwrites g_td_activity, so the global would point at the
+// new instance while the registration belongs to the old one's
+// Context.
+static void td_unregister_receiver(void* activity) {
   if (td_receiver_action_count() == 0) return;
   void* env = td_jni_env();
   if (env == NULL) {
     td_log(1, "broadcast unregister: no JNIEnv");
     return;
   }
-  void* activity = td_activity_jobject();
-  if (activity == NULL) {
+  void* activity_obj = NULL;
+  if (activity != NULL) {
+    ANativeActivity* act = (ANativeActivity*)activity;
+    activity_obj = act->clazz;
+  }
+  if (activity_obj == NULL) activity_obj = td_activity_jobject();
+  if (activity_obj == NULL) {
     td_log(1, "broadcast unregister: no activity");
     return;
   }
   void* receiver = g_td_receiver_obj;
-  if (td_system_unregister_receiver(env, activity, receiver)) {
+  if (td_system_unregister_receiver(env, activity_obj, receiver)) {
     // One line per action (the D-INT-47 device log asserted this
     // shape for the single-action demo).
     for (int i = 0; i < TD_RECEIVER_MAX_ACTIONS; ++i) {
@@ -3273,8 +3310,19 @@ static void td_unregister_receiver(void) {
 // Stage-3 W5: also release every held JS interface global ref (same
 // hook as the receiver unregister, C-8).
 static void td_on_destroy(void* activity) {
-  (void)activity;
-  td_unregister_receiver();
+  // D-INT-64: only unregister the receiver when the instance being
+  // destroyed owns the registration. A second entry in the same
+  // process leaves the first instance's receiver registered (its
+  // Context owns it); the second instance's destroy must not
+  // unregister it from the second instance's Context — that throws
+  // IllegalArgumentException ("Receiver not registered", V19
+  // second-entry log 08:36:36.513). The owner unregisters on its own
+  // destroy; with no owner tracked, unregister defensively.
+  if (g_td_receiver_owner == NULL || g_td_receiver_owner == activity) {
+    td_unregister_receiver(activity);
+  } else {
+    td_log(0, "broadcast unregister skipped: receiver owned by another instance");
+  }
   td_js_interface_release_all();
 }
 

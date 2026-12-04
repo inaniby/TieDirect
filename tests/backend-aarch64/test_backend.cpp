@@ -1763,9 +1763,15 @@ void test_stage2_native_wiring() {
     bool saw_input_init = false, saw_set_handle = false, saw_init = false;
     bool saw_dispatch = false;
     bool saw_cb_table = false;
-    size_t cbs_index = 0;
+    // D-INT-64: the wrapper resets the 创建完毕 once-flag for the
+    // new instance (adrp to .bss.__td_created_dispatched) so a
+    // second entry in the same process re-runs 创建完毕.
+    bool saw_flag_reset = false;
+    size_t cbs_index = 0, flag_index = 0;
     for (size_t i = 0; i < elf.sections.size(); ++i) {
       if (elf.sections[i].name == ".data.rel.ro.tdinputcbs") cbs_index = i;
+      if (elf.sections[i].name == ".bss.__td_created_dispatched")
+        flag_index = i;
     }
     for (const ElfReloc& r : relocs) {
       if (r.type == 283 && r.sym < syms.size()) {  // CALL26
@@ -1787,12 +1793,19 @@ void test_stage2_native_wiring() {
           syms[r.sym].shndx == cbs_index) {
         saw_cb_table = true;
       }
+      if (r.type == 275 &&  // ADR_PREL_PG_HI21, section symbol
+          r.sym < syms.size() &&
+          syms[r.sym].type == 3 /* STT_SECTION */ &&
+          syms[r.sym].shndx == flag_index) {
+        saw_flag_reset = true;
+      }
     }
     CHECK(saw_input_init);
     CHECK(saw_set_handle);
     CHECK(!saw_init);
     CHECK(saw_dispatch);
     CHECK(saw_cb_table);
+    CHECK(saw_flag_reset);
     std::vector<uint8_t> code = elf.section_bytes(*wrap);
     std::vector<uint32_t> words;
     for (size_t i = 0; i + 4 <= code.size(); i += 4) {
