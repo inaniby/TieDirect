@@ -1777,6 +1777,57 @@ static void test_input_pump_w6(void) {
   td_set_activity_handle(NULL);
 }
 
+// D-INT-67 探针：motion 到达即打 "input pump: motion event
+// action=N"，被 preDispatch 消费则打 "input pump: motion event
+// consumed by preDispatch"。主机已证实泵逻辑正确（W6 的 DOWN/MOVE/
+// UP 分发），探针只为下次真机区分 (a) motion 没进队列与 (b)
+// preDispatch 吃掉 motion；两条 log 行由 main 末尾断言。
+static void test_input_pump_motion_probe(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString cls = make_class_name("示例.应用.主窗口");
+
+  td_input_init(&g_fake_activity);
+  td_on_input_queue_created(&g_fake_activity, FAKE_QUEUE);
+  td_set_activity_handle(h1);
+  td_event_register(h1, &cls, TD_EVENT_TOUCH_DOWN, (void*)handler_ev7);
+  memset(g_ev_calls, 0, sizeof(g_ev_calls));
+
+  // MOTION DOWN, preDispatch 放行：event 7 分发一次，finish 一次。
+  g_predispatch_ret = 0;
+  static FakeEvent touch_down = {2, 0, 0, 120.7f, 80.9f};
+  g_event_script[0] = &touch_down;
+  g_event_script_len = 1;
+  g_event_script_pos = 0;
+  g_finish_event_count = 0;
+  CHECK(td_on_input(1, 0, NULL) == 1);
+  CHECK(g_ev_calls[7] == 1);
+  CHECK(g_finish_event_count == 1);
+
+  // MOTION DOWN, preDispatch 消费：不分发、不 finish（native_app_glue
+  // 形态，框架已消费的事件不得再 finish），但探针 log 须打出
+  // "consumed by preDispatch"。
+  g_predispatch_ret = 1;
+  g_event_script[0] = &touch_down;
+  g_event_script_len = 1;
+  g_event_script_pos = 0;
+  g_finish_event_count = 0;
+  CHECK(td_on_input(1, 0, NULL) == 1);
+  CHECK(g_ev_calls[7] == 1);  // 仍为 1：未分发
+  CHECK(g_finish_event_count == 0);  // 未 finish
+
+  td_on_input_queue_destroyed(&g_fake_activity, FAKE_QUEUE);
+  td_set_activity_handle(NULL);
+}
+
 // ---------------------------------------------------------------------------
 // Java->native forwarders (W3, §2.3) + request/receiver tables.
 // ---------------------------------------------------------------------------
@@ -3835,6 +3886,7 @@ int main(void) {
   test_jni_cache();
   test_input_pump();
   test_input_pump_w6();  // 第 3 段 W6：按键/触摸分发
+  test_input_pump_motion_probe();  // D-INT-67：motion 探针 log
   test_forwarders();
   test_permission_builtins();
   test_input_init_vm();
@@ -3888,6 +3940,10 @@ int main(void) {
                "(JLjava/lang/String;)Ljava/lang/String;") != NULL);
   CHECK(strstr(logbuf, "activity handle set") != NULL);
   CHECK(strstr(logbuf, "event 1 dispatched") != NULL);
+  CHECK(strstr(logbuf, "input pump: motion event action=0") != NULL);
+  CHECK(strstr(logbuf,
+               "input pump: motion event consumed by preDispatch") !=
+        NULL);
   CHECK(strstr(logbuf, "register receiver action=") != NULL);
   CHECK(strstr(logbuf, "broadcast receiver registered") != NULL);
   CHECK(strstr(logbuf,

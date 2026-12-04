@@ -1686,11 +1686,30 @@ int32_t td_on_input(int32_t fd, int32_t events, void* data) {
       td_log(1, "input pump: getEvent returned NULL event, stop draining");
       break;
     }
+    // D-INT-67 探针：V16 真机上触摸按下（event 7）0 行、连
+    // "no handler" 都没有，而按键走同一泵正常；主机已核对订阅
+    // （event 7 已注册）、事件号映射、MOTION 分支、队列挂接、
+    // 清单均无误。motion 只能在两处静默丢：(a) 根本没进队列
+    // （窗口/分发层问题），(b) preDispatch 消费（continue 不打
+    // log、不 finish）。这两条 log 区分二者：下次真机 log 里
+    // 若无 "motion event action=" 即 (a)，若有 action 但随后
+    // "consumed by preDispatch" 即 (b)。只打 motion，key 已有
+    // 自己的分发 log。
+    int32_t ev_type = AInputEvent_getType(ev);
+    if (ev_type == 2 /* AINPUT_EVENT_TYPE_MOTION */) {
+      td_log(0, "input pump: motion event action=%d",
+             (int)(AMotionEvent_getAction(ev) & 0xff));
+    }
     // Pre-dispatched by the framework (e.g. IME): already consumed,
     // do not finish it again (native_app_glue shape).
-    if (AInputQueue_preDispatchEvent(queue, ev) != 0) continue;
+    if (AInputQueue_preDispatchEvent(queue, ev) != 0) {
+      if (ev_type == 2 /* AINPUT_EVENT_TYPE_MOTION */) {
+        td_log(0, "input pump: motion event consumed by preDispatch");
+      }
+      continue;
+    }
     int32_t handled = 0;
-    if (AInputEvent_getType(ev) == 1 /* AINPUT_EVENT_TYPE_KEY */) {
+    if (ev_type == 1 /* AINPUT_EVENT_TYPE_KEY */) {
       int32_t action = AKeyEvent_getAction(ev);
       int32_t code = AKeyEvent_getKeyCode(ev);
       if (code == 4 /* AKEYCODE_BACK */ && action == 0 /* ACTION_DOWN */) {
@@ -1717,7 +1736,7 @@ int32_t td_on_input(int32_t fd, int32_t events, void* data) {
           handled = 1;
       }
       // Other key actions (e.g. ACTION_MULTIPLE): not consumed.
-    } else if (AInputEvent_getType(ev) == 2 /* AINPUT_EVENT_TYPE_MOTION */) {
+    } else if (ev_type == 2 /* AINPUT_EVENT_TYPE_MOTION */) {
       // 第 3 段 W6：触摸分发（§7.1，P3-7 (b) 点按形态：DOWN/MOVE/
       // UP；手势不做）。动作取低字节（高字节是指针索引）；坐标经
       // NDK 直读 float 后截断为整数（事件包只传 int64 槽）。
