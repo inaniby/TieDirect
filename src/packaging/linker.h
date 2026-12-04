@@ -29,6 +29,15 @@ struct LinkOptions {
   bool gc_sections = false;
   std::vector<std::string> gc_keep;
   std::string abi = "arm64-v8a";
+  // D-INT-80: the link GC root symbol for a shared library (the
+  // entry point kept alive with -u, and verified present after the
+  // link). Default is the NativeActivity entry. The driver sets it
+  // to the Activity-carrier JNI entry
+  // (Java_<pkg>_TieDirectActivity_nativeOnActivityCreate) in
+  // Activity mode: hardcoding ANativeActivity_onCreate there would
+  // force an undefined symbol that does not exist in the object and
+  // trip V-S10 (PKG-454). Empty means the default.
+  std::string entry_symbol = "ANativeActivity_onCreate";
   // D-INT-24：APK .so 链接用的 minSdk，同时决定 NDK clang wrapper
   // 的 API 级别（aarch64-linux-android<min_sdk>-clang）。控制台
   // 可执行文件不走 NDK，此值只在 shared_library 时生效。

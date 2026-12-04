@@ -2011,6 +2011,203 @@ void test_stage2_native_wiring() {
     }
   }
 }
+
+// D-INT-80: Activity-carrier JNI entry. With --carrier activity the
+// backend emits Java_<pkg>_TieDirectActivity_nativeOnActivityCreate
+// (not ANativeActivity_onCreate), calls td_activity_init (not
+// td_input_init), emits no .data.rel.ro.tdinputcbs table, and adds
+// the nativeOnStart/nativeOnDestroy forwarders. The dispatch
+// function td_on_start_dispatch_created is still emitted (both
+// carriers dispatch 创建完毕 from onStart).
+void test_activity_carrier_entry() {
+  const std::string kEntry =
+      "Java_com_example_demo_TieDirectActivity_nativeOnActivityCreate";
+  IrModule mod = make_greeting_module();
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  backend.set_app_package("com.example.demo");
+  backend.set_carrier_kind(CarrierKind::kActivity);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+
+  // Entry symbol present, native wrapper absent.
+  CHECK(vec_contains(obj.exported_symbols, kEntry));
+  CHECK(!vec_contains(obj.exported_symbols, "ANativeActivity_onCreate"));
+  const ElfSectionInfo* entry_sec = elf.find(".text." + kEntry);
+  CHECK(entry_sec != nullptr);
+  CHECK(elf.find(".text.ANativeActivity_onCreate") == nullptr);
+  // No input-pump table on the Activity path.
+  CHECK(elf.find(".data.rel.ro.tdinputcbs") == nullptr);
+
+  // Entry body: CALL26 to td_activity_init (not td_input_init),
+  // td_set_activity_handle and the onStart dispatch; the once-flag
+  // reset (adrp to .bss.__td_created_dispatched) is shared with the
+  // native wrapper. The plain greeting module has no __td_init.
+  if (entry_sec != nullptr) {
+    std::vector<ElfReloc> relocs =
+        read_relocs(elf, ".rela.text." + kEntry);
+    bool saw_activity_init = false, saw_input_init = false;
+    bool saw_set_handle = false, saw_init = false, saw_dispatch = false;
+    bool saw_flag_reset = false;
+    size_t flag_index = 0;
+    for (size_t i = 0; i < elf.sections.size(); ++i) {
+      if (elf.sections[i].name == ".bss.__td_created_dispatched")
+        flag_index = i;
+    }
+    for (const ElfReloc& r : relocs) {
+      if (r.type == 283 && r.sym < syms.size()) {  // CALL26
+        if (syms[r.sym].name == "td_activity_init")
+          saw_activity_init = true;
+        if (syms[r.sym].name == "td_input_init") saw_input_init = true;
+        if (syms[r.sym].name == "td_set_activity_handle")
+          saw_set_handle = true;
+        if (syms[r.sym].name ==
+            mangle_name(std::string(kWindow) + ".__td_init"))
+          saw_init = true;
+        if (syms[r.sym].name == "td_on_start_dispatch_created")
+          saw_dispatch = true;
+      }
+      if (r.type == 275 &&  // ADR_PREL_PG_HI21, section symbol
+          r.sym < syms.size() &&
+          syms[r.sym].type == 3 /* STT_SECTION */ &&
+          syms[r.sym].shndx == flag_index) {
+        saw_flag_reset = true;
+      }
+    }
+    CHECK(saw_activity_init);
+    CHECK(!saw_input_init);
+    CHECK(saw_set_handle);
+    CHECK(!saw_init);
+    CHECK(saw_dispatch);
+    CHECK(saw_flag_reset);
+    std::vector<uint8_t> code = elf.section_bytes(*entry_sec);
+    std::vector<uint32_t> words;
+    for (size_t i = 0; i + 4 <= code.size(); i += 4) {
+      words.push_back(read_u32(code, i));
+    }
+    bool saw_sub16 = false, saw_add16 = false;
+    for (uint32_t w : words) {
+      if (w == 0xD10043FF) saw_sub16 = true;  // sub sp, sp, #16
+      if (w == 0x910043FF) saw_add16 = true;  // add sp, sp, #16
+    }
+    CHECK(saw_sub16);
+    CHECK(saw_add16);
+  }
+
+  // Entry with a __td_init function: the entry calls it.
+  {
+    IrModule mod2 = make_greeting_module();
+    IrFunction init_fn;
+    init_fn.qualified_name = std::string(kWindow) + ".__td_init";
+    init_fn.class_name = kWindow;
+    init_fn.signature =
+        sig(ty(IrTypeKind::Void), {}, true, class_ty(kWindow));
+    init_fn.range = range(0, 12);
+    IrParam self;
+    self.name = "本对象";
+    self.type = class_ty(kWindow);
+    self.slot = 0;
+    init_fn.params = {self};
+    std::vector<IrInstruction> insts = entry_stores(init_fn);
+    insts.push_back(instr(IrOp::Return, range(0, 12)));
+    init_fn.blocks = {block(0, insts)};
+    mod2.functions.push_back(init_fn);
+    Diagnostics d2;
+    AArch64Backend b2(mod2, nullptr, d2);
+    b2.set_app_package("com.example.demo");
+    b2.set_carrier_kind(CarrierKind::kActivity);
+    ObjectFile o2 = b2.emit_object();
+    CHECK(!d2.has_errors());
+    ElfFile e2;
+    CHECK(e2.parse(o2.bytes));
+    std::vector<ElfSymbolInfo> s2 = read_symbols(e2);
+    const ElfSectionInfo* entry2 = e2.find(".text." + kEntry);
+    CHECK(entry2 != nullptr);
+    if (entry2 != nullptr) {
+      std::vector<ElfReloc> relocs =
+          read_relocs(e2, ".rela.text." + kEntry);
+      bool saw_init = false;
+      for (const ElfReloc& r : relocs) {
+        if (r.type == 283 && r.sym < s2.size() &&
+            s2[r.sym].name ==
+                mangle_name(std::string(kWindow) + ".__td_init")) {
+          saw_init = true;
+        }
+      }
+      CHECK(saw_init);
+    }
+  }
+
+  // The two Activity-only forwarders, each a one-word B stub to its
+  // helper (nativeOnStart -> the backend-generated dispatch,
+  // nativeOnDestroy -> the runtime helper), all exported.
+  {
+    const char* kJava[2] = {
+        "Java_com_example_demo_TieDirectActivity_nativeOnStart",
+        "Java_com_example_demo_TieDirectActivity_nativeOnDestroy"};
+    const char* kHelpers[2] = {"td_on_start_dispatch_created",
+                               "td_activity_destroy"};
+    for (int i = 0; i < 2; ++i) {
+      CHECK(vec_contains(obj.exported_symbols, kJava[i]));
+      const ElfSectionInfo* sec = elf.find(std::string(".text.") + kJava[i]);
+      CHECK(sec != nullptr);
+      if (sec != nullptr) {
+        CHECK(sec->size == 4);
+        std::vector<uint8_t> code = elf.section_bytes(*sec);
+        CHECK(code.size() == 4);
+        if (code.size() == 4) CHECK(read_u32(code, 0) == 0x14000000);
+        std::vector<ElfReloc> relocs =
+            read_relocs(elf, ".rela.text." + std::string(kJava[i]));
+        CHECK(relocs.size() == 1);
+        if (relocs.size() == 1) {
+          CHECK(relocs[0].type == 282);  // R_AARCH64_JUMP26
+          CHECK(relocs[0].offset == 0);
+          if (relocs[0].sym < syms.size()) {
+            CHECK(syms[relocs[0].sym].name == kHelpers[i]);
+          }
+        }
+      }
+      bool found = false;
+      for (const ElfSymbolInfo& s : syms) {
+        if (s.name == kJava[i]) {
+          found = true;
+          CHECK(s.bind == 1);  // STB_GLOBAL
+          CHECK(s.type == 2);  // STT_FUNC
+        }
+      }
+      CHECK(found);
+    }
+  }
+
+  // Empty package + Activity: hard error (no JNI name can be formed).
+  {
+    IrModule mod3 = make_greeting_module();
+    Diagnostics d3;
+    AArch64Backend b3(mod3, nullptr, d3);
+    b3.set_carrier_kind(CarrierKind::kActivity);
+    ObjectFile o3 = b3.emit_object();
+    CHECK(d3.has_errors());
+    CHECK(o3.bytes.empty());
+    bool found = false;
+    for (const Diagnostic& d : d3.all()) {
+      if (d.code == "TD-N-301") found = true;
+    }
+    CHECK(found);
+  }
+
+  // activity_carrier_entry_symbol: the driver root, same bytes the
+  // backend emits (underscore escapes to _1).
+  CHECK(activity_carrier_entry_symbol("com.example.demo") == kEntry);
+  CHECK(activity_carrier_entry_symbol("com.example.my_app") ==
+        "Java_com_example_my_1app_TieDirectActivity_"
+        "nativeOnActivityCreate");
+  CHECK(activity_carrier_entry_symbol("").empty());
+}
+
 void test_permission_builtin_emit() {
   // W5/W6: the lowered permission builtins carry the event number
   // (and request code) as extra constant operands; the backend must
@@ -2360,6 +2557,7 @@ int main(int argc, char** argv) {
   test_jni_null_mid(out_dir);
   test_dint60_jni_cache_single_bss();  // D-INT-60
   test_stage2_native_wiring();
+  test_activity_carrier_entry();  // D-INT-80: Activity 载体 JNI 入口
   test_permission_builtin_emit();
   test_js_trampoline_emit();
   std::cout << "backend-aarch64: " << g_pass << " passed, " << g_fail

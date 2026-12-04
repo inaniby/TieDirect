@@ -498,6 +498,13 @@ int Compilation::runPipeline(bool apk) {
   for (const std::string& sym : obj.exported_symbols) {
     if (sym.rfind("Java_", 0) == 0) link_opts.gc_keep.push_back(sym);
   }
+  // D-INT-80: the link GC root follows the carrier. Activity mode
+  // has no ANativeActivity_onCreate in the object; the root is the
+  // JNI entry the generated onCreate calls (it is also in
+  // obj.exported_symbols, hence in gc_keep above — this only moves
+  // the -u root and the post-link check to the same symbol).
+  if (carrier_kind == CarrierKind::kActivity)
+    link_opts.entry_symbol = activity_carrier_entry_symbol(cfg.package);
   link_opts.abi = bo.abi;
   // D-INT-24：minSdk 决定 NDK clang wrapper 的 API 级别。
   link_opts.min_sdk = manifest_decl.min_sdk;

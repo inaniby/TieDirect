@@ -93,4 +93,11 @@ class AArch64Backend {
   CarrierKind carrier_kind_ = CarrierKind::kNative;  // D-INT-80
 };
 
+// D-INT-80: the Activity-carrier JNI entry symbol for an app package:
+// Java_<escaped pkg>_TieDirectActivity_nativeOnActivityCreate. The
+// driver uses it as the link GC root (LinkOptions.entry_symbol) in
+// Activity mode; the backend emits a function under exactly this
+// symbol. Empty package -> empty string (no valid JNI name exists).
+std::string activity_carrier_entry_symbol(const std::string& package);
+
 }  // namespace tiedirect

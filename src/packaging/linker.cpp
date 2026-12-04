@@ -584,9 +584,15 @@ std::vector<uint8_t> link_objects(
     // GC roots: GNU ld has no --gc-keep flag; -u forces the symbol
     // undefined, which keeps it (and its closure) as a root.
     // (NDK clang 用 lld，同样接受 -Wl,-u,<sym>。)
+    // D-INT-80: the root is opts.entry_symbol (default
+    // ANativeActivity_onCreate); the Activity carrier has no such
+    // symbol, so hardcoding it would force a strong undefined.
     std::vector<std::string> roots = opts.gc_keep;
-    roots.push_back(opts.shared_library ? "ANativeActivity_onCreate"
-                                        : "main");
+    roots.push_back(opts.shared_library
+                        ? (opts.entry_symbol.empty()
+                               ? "ANativeActivity_onCreate"
+                               : opts.entry_symbol)
+                        : "main");
     if (opts.gc_sections) {
       for (const auto& r : roots) {
         args.push_back("-Wl,-u," + r);
@@ -636,8 +642,13 @@ std::vector<uint8_t> link_objects(
     return {};
   }
   cleanup();
+  // D-INT-80: same root as the -u list above (opts.entry_symbol,
+  // default ANativeActivity_onCreate).
   const std::string root =
-      opts.shared_library ? "ANativeActivity_onCreate" : "main";
+      opts.shared_library
+          ? (opts.entry_symbol.empty() ? "ANativeActivity_onCreate"
+                                       : opts.entry_symbol)
+          : "main";
   if (!elf_has_symbol(result, root)) {
     ReportError(diags, "PKG-432",
                 "链接产物缺少根符号: " + root);

@@ -116,6 +116,18 @@ std::string js_bridge_dotted_name(const std::string& package,
 
 }  // namespace
 
+// D-INT-80: the Activity-carrier JNI entry symbol (see the header).
+// The generated onCreate calls nativeOnActivityCreate(this); ART
+// resolves it by this exact name, and the driver uses it as the
+// link GC root in Activity mode (LinkOptions.entry_symbol). Defined
+// at tiedirect scope (not the anonymous namespace above) so the
+// driver and the tests can link against it.
+std::string activity_carrier_entry_symbol(const std::string& package) {
+  if (package.empty()) return "";
+  return "Java_" + jni_escape_package(package) +
+         "_TieDirectActivity_nativeOnActivityCreate";
+}
+
 AArch64Backend::AArch64Backend(const IrModule& ir,
                                const BindingTable* bindings,
                                Diagnostics& diags)
@@ -412,9 +424,28 @@ ObjectFile AArch64Backend::emit_object() {
     }
   }
   EmittedFunction wrapper;
-  wrapper.name = "ANativeActivity_onCreate";
-  wrapper.symbol = "ANativeActivity_onCreate";
-  wrapper.section_name = ".text.ANativeActivity_onCreate";
+  // D-INT-80: the entry point follows the carrier kind. Native mode
+  // keeps ANativeActivity_onCreate (the framework calls it through
+  // loadNativeCode). Activity mode emits the JNI entry the generated
+  // onCreate calls (nativeOnActivityCreate): it needs the app
+  // package for the JNI name, so an empty package is a hard error
+  // (the DEX side will reference a package-qualified name the
+  // backend cannot form — a silent fallback would link a .so ART
+  // can never resolve).
+  const bool is_activity = carrier_kind_ == CarrierKind::kActivity;
+  const std::string entry_symbol =
+      is_activity ? activity_carrier_entry_symbol(app_package_)
+                  : "ANativeActivity_onCreate";
+  if (is_activity && entry_symbol.empty()) {
+    report_diag(diags_, ir_, kErrMissingEntry,
+                "Activity 载体需要应用包名以生成 JNI 入口 "
+                "nativeOnActivityCreate，但未传入包名",
+                handler->range);
+    return out;
+  }
+  wrapper.name = entry_symbol;
+  wrapper.symbol = entry_symbol;
+  wrapper.section_name = ".text." + entry_symbol;
   wrapper.is_external = true;
   wrapper.has_frame = true;
   // Stage 2: 16 bytes of spill below the frame for the instance
@@ -449,30 +480,44 @@ ObjectFile AArch64Backend::emit_object() {
     buf.adrp_add(9, ".bss.__td_created_dispatched", 0);
     buf.mov_const64(10, 0);
     buf.str_imm(10, 9, 0, ir_type(IrTypeKind::I64));
-    // Stage 2 input-pump wiring (§5.2 step 1): activity->callbacks->
-    // onInputQueueCreated/Destroyed = td_on_input_queue_created/
-    // destroyed. ANativeActivityCallbacks layout (NDK
-    // native_activity.h): callbacks at activity+0,
-    // onInputQueueCreated at +88, onInputQueueDestroyed at +96. The
-    // addresses come from the .data.rel.ro.tdinputcbs pointer table
-    // (ABS64 relocs: PIC code cannot take a function address with
-    // adrp+add, there is no GOT load in the encoder). Guarded: the
-    // qemu harness calls the wrapper with activity == 0, and a null
-    // callbacks table must not fault.
-    // D-INT-59: also wire activity->callbacks->onStart (offset 0) to
-    // td_on_start_dispatch_created (third table entry, offset 16).
-    // 创建完毕 must NOT run here: this wrapper runs inside
-    // super.onCreate (NativeActivity.onCreate -> loadNativeCode ->
-    // ANativeActivity_onCreate), i.e. before the carrier's onCreate
-    // (DEX) override body — so any field the override writes (e.g.
-    // the WebView the onCreate @code creates) is still null when
-    // 创建完毕 / $code reads it, and the resulting NPE is silently
-    // cleared by emit_jni_call (black screen, no log). Dispatching
-    // 创建完毕 from onStart (framework calls NativeActivity.onStart
-    // after the whole onCreate returns) makes the override's field
-    // writes visible first. The dispatch function guards itself to
-    // run exactly once (onStart may repeat on restart).
-    {
+    // D-INT-80 (Activity path): no input-queue wiring — the
+    // Activity path has no AInputQueue and no native window. The
+    // deferred flag ([sp, 8]) is 1 whenever the framework called
+    // the entry with a real activity (onStart will fire after
+    // onCreate returns), 0 only when activity == NULL (the qemu
+    // harness, where onStart never fires and the handler must be
+    // dispatched inline below).
+    if (is_activity) {
+      buf.mov_const64(9, 1);
+      const uint32_t activity_ok = buf.alloc_label();
+      buf.cbnz_label(2, activity_ok, true);  // cbnz x2, activity_ok
+      buf.mov_const64(9, 0);
+      buf.bind_label(activity_ok);
+      buf.str_imm(9, kStackPointerReg, 8, ir_type(IrTypeKind::I64));
+    } else {
+      // Stage 2 input-pump wiring (§5.2 step 1): activity->callbacks->
+      // onInputQueueCreated/Destroyed = td_on_input_queue_created/
+      // destroyed. ANativeActivityCallbacks layout (NDK
+      // native_activity.h): callbacks at activity+0,
+      // onInputQueueCreated at +88, onInputQueueDestroyed at +96. The
+      // addresses come from the .data.rel.ro.tdinputcbs pointer table
+      // (ABS64 relocs: PIC code cannot take a function address with
+      // adrp+add, there is no GOT load in the encoder). Guarded: the
+      // qemu harness calls the wrapper with activity == 0, and a null
+      // callbacks table must not fault.
+      // D-INT-59: also wire activity->callbacks->onStart (offset 0) to
+      // td_on_start_dispatch_created (third table entry, offset 16).
+      // 创建完毕 must NOT run here: this wrapper runs inside
+      // super.onCreate (NativeActivity.onCreate -> loadNativeCode ->
+      // ANativeActivity_onCreate), i.e. before the carrier's onCreate
+      // (DEX) override body — so any field the override writes (e.g.
+      // the WebView the onCreate @code creates) is still null when
+      // 创建完毕 / $code reads it, and the resulting NPE is silently
+      // cleared by emit_jni_call (black screen, no log). Dispatching
+      // 创建完毕 from onStart (framework calls NativeActivity.onStart
+      // after the whole onCreate returns) makes the override's field
+      // writes visible first. The dispatch function guards itself to
+      // run exactly once (onStart may repeat on restart).
       const uint32_t skip_wiring = buf.alloc_label();
       // Deferred flag ([sp, 8]) starts at 0 (not deferred: dispatch
       // the handler here). Set to 1 only when onStart is wired.
@@ -493,9 +538,17 @@ ObjectFile AArch64Backend::emit_object() {
       buf.str_imm(9, kStackPointerReg, 8, ir_type(IrTypeKind::I64));
       buf.bind_label(skip_wiring);
     }
-    // td_input_init(activity): remember the activity for
-    // ANativeActivity_finish (x0 still holds activity).
-    buf.bl_symbol("td_input_init");
+    // D-INT-80: Activity path — td_activity_init(env, activity):
+    // x0 is already the JNIEnv*, x1 takes the activity from x2.
+    // Native path — td_input_init(activity) with x0 = activity.
+    if (is_activity) {
+      buf.mov_reg(1, 2, true);  // mov x1, x2
+      buf.bl_symbol("td_activity_init");
+    } else {
+      // td_input_init(activity): remember the activity for
+      // ANativeActivity_finish (x0 still holds activity).
+      buf.bl_symbol("td_input_init");
+    }
     if (handler->signature.has_this) {
       const ClassLayout* owner_layout = nullptr;
       auto it = layouts.find(owner->qualified_name);
@@ -526,9 +579,11 @@ ObjectFile AArch64Backend::emit_object() {
       buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));
     }
     // D-INT-59: do NOT call the 创建完毕 handler here when onStart
-    // was wired (deferred flag [sp, 8] == 1). This wrapper runs
-    // inside super.onCreate, before the carrier's onCreate override
-    // body; the handler now runs from the onStart callback
+    // was wired (deferred flag [sp, 8] == 1). This entry runs
+    // inside super.onCreate (native: NativeActivity.onCreate ->
+    // loadNativeCode; Activity: the generated onCreate, before the
+    // user onCreate$td body), before the carrier's onCreate
+    // override body; the handler now runs from the onStart callback
     // (td_on_start_dispatch_created), after onCreate returns, so the
     // override's field writes are visible. The instance handle is
     // already published, so the dispatch function can find it via
@@ -557,8 +612,10 @@ ObjectFile AArch64Backend::emit_object() {
   emitted.push_back(std::move(wrapper));
 
   // ---------------------------------------------------------- onStart dispatch
-  // D-INT-59: td_on_start_dispatch_created — the ANativeActivity
-  // onStart callback (wired by the wrapper above, callbacks+0).
+  // D-INT-59: td_on_start_dispatch_created — the onStart callback.
+  // Native mode: wired by the wrapper above (callbacks+0). Activity
+  // mode: reached through the Java_* nativeOnStart forwarder (the
+  // generated onStart calls it). Emitted for both carriers.
   // Dispatches the 创建完毕 handler exactly once, on the first
   // onStart. At that point the carrier's onCreate (DEX) override
   // has run to completion, so the fields it writes (e.g. the
@@ -626,12 +683,28 @@ ObjectFile AArch64Backend::emit_object() {
       const char* carrier;
       const char* method;
       const char* helper;
+      // D-INT-80: true = only emitted in Activity mode (the
+      // Activity-carrier natives; the native DEX carrier does not
+      // declare them, and the 14-forwarder count test pins the
+      // native table exactly).
+      bool activity_only = false;
     };
     const Forwarder kForwarders[] = {
         {"TieDirectActivity", "nativeOnPermissionResult",
          "td_on_permission_result"},
         {"TieDirectActivity", "nativeOnActivityResult",
          "td_on_activity_result"},
+        // D-INT-80: Activity-carrier natives. nativeOnStart branches
+        // to the backend-generated td_on_start_dispatch_created (the
+        // D-INT-59 onStart dispatch, emitted for both carriers);
+        // nativeOnDestroy branches to the runtime td_activity_destroy.
+        // Neither is registered via RegisterNatives for the start
+        // entry (its C body is backend-generated); both resolve
+        // through these static exports, like the other natives.
+        {"TieDirectActivity", "nativeOnStart",
+         "td_on_start_dispatch_created", true},
+        {"TieDirectActivity", "nativeOnDestroy", "td_activity_destroy",
+         true},
         {"TieDirectReceiver", "nativeOnBroadcast", "td_on_broadcast"},
         // 第 3 段 W6：5 个模板载体类的 11 个 native 转发（与第 2 段
         // 载体同形态：单指令尾分支到 td_on_* 运行时 helper）。W5 只
@@ -663,6 +736,9 @@ ObjectFile AArch64Backend::emit_object() {
          "td_on_overlay_touch"},
     };
     for (const Forwarder& fwd : kForwarders) {
+      // D-INT-80: Activity-only natives are skipped in native mode.
+      if (fwd.activity_only && carrier_kind_ != CarrierKind::kActivity)
+        continue;
       const std::string symbol = "Java_" + jni_pkg + "_" + fwd.carrier +
                                  "_" + fwd.method;
       EmittedFunction stub;
@@ -709,7 +785,11 @@ ObjectFile AArch64Backend::emit_object() {
   // loads td_on_input_queue_created/destroyed from here (ABS64
   // relocs, resolved at dynamic link time). The two runtime symbols
   // are undefined here and resolved against td_runtime.o at link.
-  {
+  // D-INT-80: native mode only. The Activity path has no input
+  // queue and no native window, so nothing reads this table; emitting
+  // it would also pull td_on_input_queue_created/destroyed in as
+  // undefined symbols for no consumer.
+  if (carrier_kind_ == CarrierKind::kNative) {
     ElfSection cbs;
     cbs.name = ".data.rel.ro.tdinputcbs";
     cbs.type = kShtProgbits;
@@ -1044,7 +1124,13 @@ ObjectFile AArch64Backend::emit_object() {
   }
 
   out.bytes = write_elf_object(sections, symbols);
-  out.exported_symbols.push_back("ANativeActivity_onCreate");
+  // D-INT-80: the entry root is the carrier entry symbol — native
+  // mode exports ANativeActivity_onCreate; Activity mode exports the
+  // JNI entry (added by the EmittedFunction loop below, since it
+  // starts with "Java_"), and ANativeActivity_onCreate does not
+  // exist in the object at all.
+  if (carrier_kind_ == CarrierKind::kNative)
+    out.exported_symbols.push_back("ANativeActivity_onCreate");
   for (const IrFunction& fn : ir_.functions) {
     // 第 3 段 W4：生命周期覆写原生侧不编译，故不导出（符号不存在）。
     if (fn.is_lifecycle_override) continue;
