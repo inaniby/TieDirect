@@ -123,6 +123,7 @@ static char g_fake_action_jstr;
 static char g_fake_ping_jstr;  // 第 3 段 W6：多动作分发测试用
 static char g_fake_pong_jstr;
 static char g_fake_activity_obj;
+static char g_fake_activity_obj2;  // D-INT-80: second instance's clazz
 static char g_fake_activity_class;
 static char g_fake_class_name_jstr;
 static char g_fake_new_obj;
@@ -147,6 +148,7 @@ static char g_fake_js_class_obj;
 #define FAKE_PING_JSTR ((void*)&g_fake_ping_jstr)  // 第 3 段 W6
 #define FAKE_PONG_JSTR ((void*)&g_fake_pong_jstr)
 #define FAKE_ACTIVITY_OBJ ((void*)&g_fake_activity_obj)
+#define FAKE_ACTIVITY_OBJ2 ((void*)&g_fake_activity_obj2)
 #define FAKE_ACTIVITY_CLASS ((void*)&g_fake_activity_class)
 #define FAKE_CLASS_NAME_JSTR ((void*)&g_fake_class_name_jstr)
 #define FAKE_NEW_OBJ ((void*)&g_fake_new_obj)
@@ -203,6 +205,13 @@ static void* g_gety_mid;
 static void* g_confirm_mid;
 static void* g_addaction_mid;
 static void* g_geturl_mid;
+// D-INT-80: KeyEvent.getAction/getKeyCode mids. fake_call_int_method
+// dispatches on them (like getX/getY for floats): getAction returns
+// g_call_int_ret, getKeyCode returns g_key_code_ret, so a key test
+// can set action and code independently.
+static void* g_getaction_mid;
+static void* g_getkeycode_mid;
+static int32_t g_key_code_ret = -1;
 static float g_float_x;
 static float g_float_y;
 // Stage-3 W2: the exception class name the fake reports for
@@ -214,6 +223,10 @@ static const char* g_fake_class_name_override;
 // asserts the exact method id + signature the hook called with.
 static void* g_unregister_mid;
 static const char* g_unregister_sig;
+// D-INT-80: Activity.finish probe recording (same pattern):
+// td_activity_finish resolves it lazily on the Activity path.
+static void* g_finish_mid;
+static const char* g_finish_sig;
 static void* g_last_global_ref_input;
 static int g_exception_pending;
 static int g_exception_clear_count;
@@ -257,7 +270,9 @@ static int32_t g_register_natives_ret;  // 0 = success (JNI_OK)
 // declare the method (a plain NativeActivity app has no DEX carrier).
 // D-INT-46: the same list gates fake_get_static_method_id -- a
 // carrier-less app declares none of the three static natives either.
-static const char* g_get_method_id_null_names[16];
+// D-INT-80: sized 32 (was 16): the null list now holds all 19
+// natives + 2 JS methods.
+static const char* g_get_method_id_null_names[32];
 static int g_get_method_id_null_count;
 // D-INT-46: ART's static/instance split, modelled. The carrier native
 // methods are static (DEX access_flags 0x109); GetMethodID resolves
@@ -300,6 +315,12 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
      "(JLjava/lang/String;)V"},
     {FAKE_OVERLAY_CLASS, "nativeOnOverlayTouch",
      "(JLandroid/view/View;Landroid/view/MotionEvent;)Z"},
+    // D-INT-80: the Activity-carrier destroy + input natives
+    // (signatures match td_runtime.c kActivityNatives).
+    {FAKE_ACTIVITY_CLASS, "nativeOnDestroy", "(Landroid/app/Activity;)V"},
+    {FAKE_ACTIVITY_CLASS, "nativeOnTouchEvent",
+     "(JLandroid/view/MotionEvent;)Z"},
+    {FAKE_ACTIVITY_CLASS, "nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z"},
     // 第 3 段 W5：JS 接口类测试用的两个 nativeJs_* 方法（设计 §4.3）。
     {FAKE_JS_CLASS, "nativeJs_greet",
      "(JLjava/lang/String;)Ljava/lang/String;"},
@@ -505,12 +526,18 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
     // 第 3 段 W6：记录转发器/接收器断言用的方法 id。
     if (strcmp(name, "getX") == 0) g_getx_mid = r;
     if (strcmp(name, "getY") == 0) g_gety_mid = r;
+    if (strcmp(name, "getAction") == 0) g_getaction_mid = r;  // D-INT-80
+    if (strcmp(name, "getKeyCode") == 0) g_getkeycode_mid = r;  // D-INT-80
     if (strcmp(name, "confirm") == 0) g_confirm_mid = r;
     if (strcmp(name, "addAction") == 0) g_addaction_mid = r;
     if (strcmp(name, "getUrl") == 0) g_geturl_mid = r;
     if (strcmp(name, "unregisterReceiver") == 0) {  // D-INT-47
       g_unregister_mid = r;
       g_unregister_sig = sig;
+    }
+    if (strcmp(name, "finish") == 0) {  // D-INT-80
+      g_finish_mid = r;
+      g_finish_sig = sig;
     }
     if (strcmp(name, "getClassLoader") == 0) g_getclassloader_mid = r;
     if (strcmp(name, "loadClass") == 0) g_loadclass_mid = r;
@@ -878,6 +905,10 @@ static int32_t fake_call_int_method(void* env, void* obj, void* method,
   g_call_int_obj = obj;
   g_call_int_method = method;
   g_call_int_arg = arg;
+  // D-INT-80: KeyEvent.getKeyCode reads its own return value, so a
+  // key test can set action and code independently (getAction still
+  // returns g_call_int_ret).
+  if (method != NULL && method == g_getkeycode_mid) return g_key_code_ret;
   return g_call_int_ret;
 }
 
@@ -2412,12 +2443,14 @@ static void test_input_init_vm(void) {
   // + 3 receiver-class resolutions + 5 x 3 template-class resolutions
   // (getName/getClassLoader/loadClass each) + 2 x 2 JS-class loads
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
-  // walk). D-INT-46: the 14 carrier native-method probes moved from
+  // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 16 static probes are
-  // the 14 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // static), so they no longer count here; the 19 static probes are
+  // the 17 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
+  // 11 template).
   CHECK(g_get_method_count == method_before + 32);
-  CHECK(g_get_static_method_count == static_before + 16);
+  CHECK(g_get_static_method_count == static_before + 19);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -2567,12 +2600,14 @@ static void test_jni_env_deref(void) {
   // + 3 receiver-class resolutions + 5 x 3 template-class resolutions
   // (getName/getClassLoader/loadClass each) + 2 x 2 JS-class loads
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
-  // walk). D-INT-46: the 14 carrier native-method probes moved from
+  // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 16 static probes are
-  // the 14 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // static), so they no longer count here; the 19 static probes are
+  // the 17 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
+  // 11 template).
   CHECK(g_get_method_count == method_before + 32);
-  CHECK(g_get_static_method_count == static_before + 16);
+  CHECK(g_get_static_method_count == static_before + 19);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -2750,10 +2785,10 @@ static void test_register_carrier_natives(void) {
   CHECK(fake_art_resolve(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
                          "(JLjava/lang/String;Landroid/content/Intent;)V") == NULL);
 
-  // (2) The device sequence: td_input_init registers all fourteen
+  // (2) The device sequence: td_input_init registers all seventeen
   // carrier natives, with the exact DEX names/signatures and the C
   // function pointers, plus the two JS methods from the
-  // __td_js_methods table (第 3 段 W6) -- sixteen in all -- and
+  // __td_js_methods table (第 3 段 W6) -- nineteen in all -- and
   // nothing else (no FindClass beyond the 10 cache slots: the
   // registration path uses GetObjectClass only).
   int reg_before = g_register_natives_count;
@@ -2761,7 +2796,7 @@ static void test_register_carrier_natives(void) {
   int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_register_natives_count == reg_before + 16);
+  CHECK(g_register_natives_count == reg_before + 19);
   CHECK(g_find_class_count == find_before + 10);
   // Activity natives, in table order.
   CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_ACTIVITY_CLASS);
@@ -2777,13 +2812,30 @@ static void test_register_carrier_natives(void) {
   CHECK(strcmp(g_reg_native_sigs[reg_before + 1],
                "(JIILandroid/content/Intent;)V") == 0);
   CHECK(g_reg_native_fns[reg_before + 1] == (void*)td_on_activity_result);
-  // Receiver native, resolved through the activity's class loader.
-  CHECK(g_reg_native_clazz[reg_before + 2] == FAKE_RECEIVER_CLASS);
-  CHECK(strcmp(g_reg_native_names[reg_before + 2], "nativeOnBroadcast") ==
-        0);
+  // D-INT-80: the Activity-carrier destroy + input natives.
+  CHECK(g_reg_native_clazz[reg_before + 2] == FAKE_ACTIVITY_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 2], "nativeOnDestroy") == 0);
   CHECK(strcmp(g_reg_native_sigs[reg_before + 2],
+               "(Landroid/app/Activity;)V") == 0);
+  CHECK(g_reg_native_fns[reg_before + 2] == (void*)td_activity_destroy);
+  CHECK(g_reg_native_clazz[reg_before + 3] == FAKE_ACTIVITY_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 3],
+               "nativeOnTouchEvent") == 0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 3],
+               "(JLandroid/view/MotionEvent;)Z") == 0);
+  CHECK(g_reg_native_fns[reg_before + 3] == (void*)td_on_touch_event);
+  CHECK(g_reg_native_clazz[reg_before + 4] == FAKE_ACTIVITY_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 4], "nativeOnKeyEvent") == 0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 4],
+               "(JLandroid/view/KeyEvent;)Z") == 0);
+  CHECK(g_reg_native_fns[reg_before + 4] == (void*)td_on_key_event);
+  // Receiver native, resolved through the activity's class loader.
+  CHECK(g_reg_native_clazz[reg_before + 5] == FAKE_RECEIVER_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 5], "nativeOnBroadcast") ==
+        0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 5],
                "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
-  CHECK(g_reg_native_fns[reg_before + 2] == (void*)td_on_broadcast);
+  CHECK(g_reg_native_fns[reg_before + 5] == (void*)td_on_broadcast);
   // Stage-3 W5: the five template carrier classes, in registration
   // order (WebViewClient, WebChromeClient, TTS init, TTS progress,
   // overlay). This table is the sync check of design §4.4: it must
@@ -2828,7 +2880,7 @@ static void test_register_carrier_natives(void) {
   };
   for (size_t i = 0;
        i < sizeof(kTemplateNatives) / sizeof(kTemplateNatives[0]); ++i) {
-    int k = reg_before + 3 + (int)i;
+    int k = reg_before + 6 + (int)i;  // D-INT-80: 5 activity + 1 receiver
     CHECK(g_reg_native_clazz[k] == kTemplateNatives[i].clazz);
     CHECK(strcmp(g_reg_native_names[k], kTemplateNatives[i].name) == 0);
     CHECK(strcmp(g_reg_native_sigs[k], kTemplateNatives[i].sig) == 0);
@@ -2846,13 +2898,23 @@ static void test_register_carrier_natives(void) {
   // overlay listener.
   CHECK(strcmp(g_loadclass_name, "com.example.demo.JsBridge") == 0);
 
-  // (3) After registration, ART resolves all fourteen to the C functions.
+  // (3) After registration, ART resolves all seventeen to the C functions.
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                          "(JI[Ljava/lang/String;[I)V") ==
         (void*)td_on_permission_result);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnActivityResult",
                          "(JIILandroid/content/Intent;)V") ==
         (void*)td_on_activity_result);
+  // D-INT-80: the three new carrier natives resolve too.
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDestroy",
+                         "(Landroid/app/Activity;)V") ==
+        (void*)td_activity_destroy);
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnTouchEvent",
+                         "(JLandroid/view/MotionEvent;)Z") ==
+        (void*)td_on_touch_event);
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnKeyEvent",
+                         "(JLandroid/view/KeyEvent;)Z") ==
+        (void*)td_on_key_event);
   CHECK(fake_art_resolve(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
                          "(JLjava/lang/String;Landroid/content/Intent;)V") == (void*)td_on_broadcast);
   for (size_t i = 0;
@@ -2935,7 +2997,7 @@ static void test_register_carrier_natives(void) {
   // (5) A second init is idempotent: no further registrations
   // (the carrier once-guard and the JS once-guard, 第 3 段 W6).
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_before + 16);
+  CHECK(g_register_natives_count == reg_before + 19);
 
   // (6) Registration failure is loud: RegisterNatives returns -1, the
   // warn line is logged (asserted in main), and the failed pass binds
@@ -2951,7 +3013,7 @@ static void test_register_carrier_natives(void) {
   g_register_natives_ret = 0;
 
   // (7) Greeting-like app: the carrier declares none of the native
-  // methods, so all fourteen are skipped and nothing is registered;
+  // methods, so all seventeen are skipped and nothing is registered;
   // the probe misses are expected, not JNI errors. The two JS
   // methods are in the null list too (第 3 段 W6): the app declares
   // no JS interface either, so the __td_js_methods walk binds nothing.
@@ -2959,6 +3021,7 @@ static void test_register_carrier_natives(void) {
   td_set_last_jni_error(0);
   static const char* kAllNatives[] = {
       "nativeOnPermissionResult", "nativeOnActivityResult",
+      "nativeOnDestroy", "nativeOnTouchEvent", "nativeOnKeyEvent",
       "nativeOnBroadcast", "nativeOnPageFinished", "nativeOnReceivedError",
       "nativeShouldOverrideUrlLoading", "nativeOnProgressChanged",
       "nativeOnJsAlert", "nativeOnJsConfirm", "nativeOnTtsInit",
@@ -2966,7 +3029,7 @@ static void test_register_carrier_natives(void) {
       "nativeOnOverlayTouch", "nativeJs_greet", "nativeJs_add"};
   for (size_t i = 0; i < sizeof(kAllNatives) / sizeof(kAllNatives[0]); ++i)
     g_get_method_id_null_names[i] = kAllNatives[i];
-  g_get_method_id_null_count = 16;
+  g_get_method_id_null_count = 19;
   int reg_skip_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
   CHECK(g_register_natives_count == reg_skip_before);
@@ -2974,7 +3037,7 @@ static void test_register_carrier_natives(void) {
   g_get_method_id_null_count = 0;
 
   // (8) No receiver class in the DEX: loadClass fails, the broadcast
-  // native is skipped, but the two activity natives still register.
+  // native is skipped, but the five activity natives still register.
   // Scoped to this pass: the broadcast entry from (2) stays in the
   // table, so only the absence of a NEW broadcast entry proves the
   // skip. The receiver miss itself is quiet (D-INT-45); the JS
@@ -2986,7 +3049,7 @@ static void test_register_carrier_natives(void) {
   g_loadclass_fail = 1;
   int reg_norecv_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_norecv_before + 2);
+  CHECK(g_register_natives_count == reg_norecv_before + 5);
   CHECK(find_reg_entry(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                        "(JI[Ljava/lang/String;[I)V", reg_norecv_before) >=
         0);
@@ -3023,7 +3086,7 @@ static void test_register_carrier_natives(void) {
                                   "(JLjava/lang/String;Landroid/content/Intent;)V") != NULL);
   // (9d) The (2) pass's probes went through GetStaticMethodID, on
   // the right classes, with the exact DEX names/signatures.
-  CHECK(g_get_static_method_count >= static_before + 14);
+  CHECK(g_get_static_method_count >= static_before + 17);
   CHECK(g_get_static_method_clazzes[static_before + 0] ==
         FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 0] != NULL &&
@@ -3042,15 +3105,44 @@ static void test_register_carrier_natives(void) {
         strcmp(g_get_static_method_sigs[static_before + 1],
                "(JIILandroid/content/Intent;)V") == 0);
   CHECK(g_get_static_method_rets[static_before + 1] != NULL);
+  // D-INT-80: the three new carrier natives are probed next, in
+  // table order, on the activity class.
   CHECK(g_get_static_method_clazzes[static_before + 2] ==
-        FAKE_RECEIVER_CLASS);
+        FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 2] != NULL &&
         strcmp(g_get_static_method_names[static_before + 2],
-               "nativeOnBroadcast") == 0);
+               "nativeOnDestroy") == 0);
   CHECK(g_get_static_method_sigs[static_before + 2] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 2],
-               "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
+               "(Landroid/app/Activity;)V") == 0);
   CHECK(g_get_static_method_rets[static_before + 2] != NULL);
+  CHECK(g_get_static_method_clazzes[static_before + 3] ==
+        FAKE_ACTIVITY_CLASS);
+  CHECK(g_get_static_method_names[static_before + 3] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 3],
+               "nativeOnTouchEvent") == 0);
+  CHECK(g_get_static_method_sigs[static_before + 3] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 3],
+               "(JLandroid/view/MotionEvent;)Z") == 0);
+  CHECK(g_get_static_method_rets[static_before + 3] != NULL);
+  CHECK(g_get_static_method_clazzes[static_before + 4] ==
+        FAKE_ACTIVITY_CLASS);
+  CHECK(g_get_static_method_names[static_before + 4] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 4],
+               "nativeOnKeyEvent") == 0);
+  CHECK(g_get_static_method_sigs[static_before + 4] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 4],
+               "(JLandroid/view/KeyEvent;)Z") == 0);
+  CHECK(g_get_static_method_rets[static_before + 4] != NULL);
+  CHECK(g_get_static_method_clazzes[static_before + 5] ==
+        FAKE_RECEIVER_CLASS);
+  CHECK(g_get_static_method_names[static_before + 5] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 5],
+               "nativeOnBroadcast") == 0);
+  CHECK(g_get_static_method_sigs[static_before + 5] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 5],
+               "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
+  CHECK(g_get_static_method_rets[static_before + 5] != NULL);
 }
 
 // 第 3 段 W5：模板 5 类的 11 个转发桩。W5 的桩体只记日志（事件
@@ -3671,7 +3763,11 @@ static void test_receiver_unregister_owner(void) {
   g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
   g_fake_activity.vm = &g_vm_obj;
   g_fake_activity2.callbacks = &g_fake_callbacks2;
-  g_fake_activity2.clazz = FAKE_ACTIVITY_OBJ;
+  // D-INT-80: the second instance's jobject must differ from the
+  // first's — the receiver owner token is the jobject now (not the
+  // ANativeActivity*), so a shared clazz would make both instances
+  // the same owner and item (a) would fail.
+  g_fake_activity2.clazz = FAKE_ACTIVITY_OBJ2;
   g_fake_activity2.vm = &g_vm_obj;
   static char h1_obj;
   void* h1 = &h1_obj;
@@ -4113,6 +4209,257 @@ static void test_request_table(void) {
   CHECK(td_request_register(TD_REQUEST_PERMISSION, 999, h, 1) == 0);
 }
 
+// D-INT-80: Activity-carrier entry (td_activity_init). The pure
+// Activity path has no ANativeActivity: the VM comes from JNI_OnLoad
+// (System.loadLibrary runs it), the activity is a jobject global ref,
+// and td_activity_jobject() returns that ref (never the native
+// clazz). NULL env / NULL activity / no VM all fail closed.
+static void test_activity_carrier_init(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  td_test_reset_activity();  // pure Activity state: no native activity
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;  // device-loader model (D-INT-42)
+  g_register_natives_count = 0;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  void* env = g_fake_jni_env_obj;
+
+  // No VM yet (JNI_OnLoad never ran): fail-closed, no ref taken.
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(td_activity_jobject() == NULL);
+  CHECK(td_activity_init(NULL, FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(td_activity_init(env, NULL) == 0);
+
+  // JNI_OnLoad (System.loadLibrary) saves the VM + fills the cache.
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  // The activity jobject is the NewGlobalRef result (input + 0x1000
+  // in the fake), not the raw jobject.
+  void* activity_ref = (void*)((uintptr_t)FAKE_ACTIVITY_OBJ + 0x1000);
+  CHECK(g_last_global_ref_input == FAKE_ACTIVITY_OBJ);
+  CHECK(td_activity_jobject() == activity_ref);
+
+  // The three new carrier natives are registered (the fake declares
+  // them static): destroy + dispatchTouchEvent/dispatchKeyEvent.
+  // nativeOnActivityCreate / nativeOnStart are backend-generated and
+  // resolve through the static Java_* exports, so they are not here.
+  int found_destroy = 0, found_touch = 0, found_key = 0;
+  for (int i = 0; i < g_register_natives_count; ++i) {
+    if (strcmp(g_reg_native_names[i], "nativeOnDestroy") == 0) {
+      CHECK(strcmp(g_reg_native_sigs[i], "(Landroid/app/Activity;)V") == 0);
+      CHECK(g_reg_native_fns[i] == (void*)td_activity_destroy);
+      found_destroy = 1;
+    }
+    if (strcmp(g_reg_native_names[i], "nativeOnTouchEvent") == 0) {
+      CHECK(strcmp(g_reg_native_sigs[i],
+                   "(JLandroid/view/MotionEvent;)Z") == 0);
+      CHECK(g_reg_native_fns[i] == (void*)td_on_touch_event);
+      found_touch = 1;
+    }
+    if (strcmp(g_reg_native_names[i], "nativeOnKeyEvent") == 0) {
+      CHECK(strcmp(g_reg_native_sigs[i],
+                   "(JLandroid/view/KeyEvent;)Z") == 0);
+      CHECK(g_reg_native_fns[i] == (void*)td_on_key_event);
+      found_key = 1;
+    }
+  }
+  CHECK(found_destroy && found_touch && found_key);
+
+  // mNativeHandle write targets the activity jobject (the global
+  // ref), not a native clazz: GetObjectClass saw the ref.
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  td_set_activity_handle(h1);
+  CHECK(g_get_object_class_arg == activity_ref);
+  CHECK(td_activity_handle() == h1);
+
+  // Second instance: the stored ref is updated, the old one
+  // released (one DeleteGlobalRef of the old ref).
+  int del_before = g_delete_global_ref_count;
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ2) == 1);
+  void* activity_ref2 = (void*)((uintptr_t)FAKE_ACTIVITY_OBJ2 + 0x1000);
+  CHECK(td_activity_jobject() == activity_ref2);
+  CHECK(g_delete_global_ref_count == del_before + 1);
+  CHECK(g_delete_global_ref_obj == activity_ref);
+
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_activity();  // leave a clean slate for later tests
+}
+
+// D-INT-80: dispatchTouchEvent / dispatchKeyEvent native halves.
+// Same event numbers and pack shapes as the input pump (td_on_input):
+// touch DOWN/MOVE/UP -> events 7/8/9 with a 2-slot (x, y) pack,
+// key DOWN/UP -> events 5/6 with a 1-slot keyCode pack. BACK DOWN
+// finishes once via Activity.finish() (no ANativeActivity on this
+// path) and never fires #按键按下.
+static void test_activity_carrier_dispatch(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  td_test_reset_activity();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  void* env = g_fake_jni_env_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  static char h2_obj;
+  void* h2 = &h2_obj;  // unregistered handle
+  TdString cls = make_class_name("示例.应用.主窗口");
+  int64_t h1i = (int64_t)(intptr_t)h1;
+  int64_t h2i = (int64_t)(intptr_t)h2;
+
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  td_set_activity_handle(h1);
+  td_event_register(h1, &cls, TD_EVENT_KEY_DOWN, (void*)handler_ev5);
+  td_event_register(h1, &cls, TD_EVENT_KEY_UP, (void*)handler_ev6);
+  td_event_register(h1, &cls, TD_EVENT_TOUCH_DOWN, (void*)handler_ev7);
+  td_event_register(h1, &cls, TD_EVENT_TOUCH_MOVE, (void*)handler_ev8);
+  td_event_register(h1, &cls, TD_EVENT_TOUCH_UP, (void*)handler_ev9);
+  memset(g_ev_calls, 0, sizeof(g_ev_calls));
+
+  // Touch DOWN (120.7, 80.2) -> event 7, truncated (120, 80).
+  g_call_int_ret = 0;  // ACTION_DOWN
+  g_float_x = 120.7f;
+  g_float_y = 80.2f;
+  CHECK(td_on_touch_event(env, NULL, h1i, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_ev_calls[7] == 1);
+  CHECK(g_h_args[0] == 120);
+  CHECK(g_h_args[1] == 80);
+
+  // Touch MOVE -> event 8; UP -> event 9.
+  g_call_int_ret = 2;  // ACTION_MOVE
+  g_float_x = 10.9f;
+  g_float_y = 20.9f;
+  CHECK(td_on_touch_event(env, NULL, h1i, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_ev_calls[8] == 1);
+  CHECK(g_h_args[0] == 10);
+  CHECK(g_h_args[1] == 20);
+  g_call_int_ret = 1;  // ACTION_UP
+  CHECK(td_on_touch_event(env, NULL, h1i, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_ev_calls[9] == 1);
+
+  // Unknown action (3 = ACTION_CANCEL): not consumed, no event.
+  g_call_int_ret = 3;
+  CHECK(td_on_touch_event(env, NULL, h1i, FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(g_ev_calls[7] == 1 && g_ev_calls[8] == 1 && g_ev_calls[9] == 1);
+
+  // NULL env / NULL event: no-op, not consumed.
+  CHECK(td_on_touch_event(NULL, NULL, h1i, FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(td_on_touch_event(env, NULL, h1i, NULL) == 0);
+
+  // Key DOWN 66 -> event 5, arg keyCode; UP 67 -> event 6.
+  g_call_int_ret = 0;  // ACTION_DOWN
+  g_key_code_ret = 66;
+  CHECK(td_on_key_event(env, NULL, h1i, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_ev_calls[5] == 1);
+  CHECK(g_h_args[0] == 66);
+  g_call_int_ret = 1;  // ACTION_UP
+  g_key_code_ret = 67;
+  CHECK(td_on_key_event(env, NULL, h1i, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_ev_calls[6] == 1);
+  CHECK(g_h_args[0] == 67);
+
+  // handle 0 falls back to the activity handle (h1): fires event 5.
+  g_call_int_ret = 0;
+  g_key_code_ret = 66;
+  CHECK(td_on_key_event(env, NULL, 0, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_ev_calls[5] == 2);
+
+  // Unregistered handle: the fire finds nothing, not consumed.
+  g_call_int_ret = 0;
+  g_key_code_ret = 66;
+  CHECK(td_on_key_event(env, NULL, h2i, FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(g_ev_calls[5] == 2);
+
+  // BACK DOWN: consumed, finishes via Activity.finish() (the JNI
+  // branch: no ANativeActivity on this path, so the native finish
+  // count does not move), no #按键按下. Second BACK: still consumed,
+  // but no second finish (g_td_finished guard, D-INT-64).
+  int finish_before = g_activity_finish_count;
+  int call_void_before = g_call_void_count;
+  g_call_int_ret = 0;  // ACTION_DOWN
+  g_key_code_ret = 4;  // AKEYCODE_BACK
+  CHECK(td_on_key_event(env, NULL, h1i, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_activity_finish_count == finish_before);
+  CHECK(g_ev_calls[5] == 2);
+  CHECK(g_call_void_count == call_void_before + 1);  // Activity.finish()
+  CHECK(g_call_void_obj == td_activity_jobject());
+  CHECK(g_finish_mid != NULL);
+  CHECK(g_call_void_method == g_finish_mid);
+  CHECK(g_finish_sig != NULL && strcmp(g_finish_sig, "()V") == 0);
+  g_call_int_ret = 0;
+  g_key_code_ret = 4;
+  CHECK(td_on_key_event(env, NULL, h1i, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_call_void_count == call_void_before + 1);
+
+  g_call_int_ret = -1;
+  g_key_code_ret = -1;
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_activity();
+}
+
+// D-INT-80: nativeOnDestroy runtime half (td_activity_destroy).
+// Registers a receiver on the Activity path (owner = the activity
+// jobject), then destroys: exactly one unregisterReceiver on the
+// owner's Context, table cleared; a second destroy is a no-op.
+static void test_activity_carrier_destroy(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  td_test_reset_activity();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  void* env = g_fake_jni_env_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString action = make_td_string("com.example.demo.PING");
+
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  void* activity_ref = td_activity_jobject();
+  CHECK(activity_ref != NULL);
+  CHECK(td_register_receiver(h1, &action, 9) == 1);
+  void* lookup_handle = NULL;
+  int32_t lookup_event = -1;
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 1);
+
+  int call_void_before = g_call_void_count;
+  int delete_global_before = g_delete_global_ref_count;
+  td_activity_destroy(env, NULL, activity_ref);
+  CHECK(g_call_void_count == call_void_before + 1);
+  CHECK(g_call_void_obj == activity_ref);
+  CHECK(g_call_void_method == g_unregister_mid);
+  CHECK(g_delete_global_ref_count == delete_global_before + 2);
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 0);
+
+  // Second destroy: no-op (table already cleared).
+  td_activity_destroy(env, NULL, activity_ref);
+  CHECK(g_call_void_count == call_void_before + 1);
+  CHECK(g_delete_global_ref_count == delete_global_before + 2);
+
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_receiver();
+  td_test_reset_activity();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -4149,6 +4496,9 @@ int main(void) {
   test_js_w6();  // 第 3 段 W6：JS per-app 接线
   test_request_table();
   test_exception_code();
+  test_activity_carrier_init();  // D-INT-80: Activity 载体入口
+  test_activity_carrier_dispatch();  // D-INT-80: dispatch 触摸/按键
+  test_activity_carrier_destroy();  // D-INT-80: nativeOnDestroy
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);

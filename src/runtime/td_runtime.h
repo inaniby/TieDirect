@@ -255,6 +255,18 @@ void* td_jni_load_app_class(const char* dotted_name);
 //     or no activity is known — the global handle is the fallback,
 //     stage-2 §2.3).
 void td_input_init(void* activity);
+// D-INT-80: Activity-carrier entry (runtime half of
+// nativeOnActivityCreate, the JNI method the generated onCreate
+// calls after System.loadLibrary). env is the JNIEnv* of the
+// calling thread, activity the carrier Activity jobject. Stores
+// the activity (global ref, updated per instance), fills the JNI
+// cache and registers the carrier natives (D-INT-41/45), and resets
+// the per-instance BACK guard (D-INT-64). Returns 1 on success, 0
+// when the VM/env/activity is missing (fail-closed). Does NOT
+// install input-queue or native-window callbacks: the Activity
+// path has no AInputQueue and no native window (dispatchTouchEvent
+// / dispatchKeyEvent replace the pump).
+int32_t td_activity_init(void* env, void* activity);
 void td_on_input_queue_created(void* activity, void* queue);
 void td_on_input_queue_destroyed(void* activity, void* queue);
 int32_t td_on_input(int32_t fd, int32_t events, void* data);
@@ -318,6 +330,30 @@ void td_on_activity_result(void* env, void* clazz, int64_t handle,
                            void* data);
 void td_on_broadcast(void* env, void* clazz, int64_t handle,
                      void* action, void* intent);
+// D-INT-80: Activity-carrier forwarders. The backend emits the
+// Java_* symbols as one-instruction branches to these helpers
+// (nativeOnStart branches to the backend-generated
+// td_on_start_dispatch_created instead — it is not a runtime
+// function, so it is not registered here; nativeOnActivityCreate
+// is a backend-generated full function for the same reason).
+//   td_activity_destroy(env, clazz, activity): nativeOnDestroy
+//     half — runs the destroy teardown (receiver unregister on
+//     the owner's Context + JS ref release) on the carrier
+//     Activity jobject.
+//   td_on_touch_event(env, clazz, handle, event):
+//     dispatchTouchEvent half — same event numbers (7/8/9) and
+//     2-slot (x, y) pack as the input pump's MOTION branch.
+//   td_on_key_event(env, clazz, handle, event):
+//     dispatchKeyEvent half — BACK DOWN finishes once
+//     (g_td_finished guard, Activity.finish() via JNI); other
+//     DOWN/UP fire #按键按下/#按键抬起 (5/6) with a 1-slot
+//     keyCode pack, same as the pump's KEY branch.
+// Boolean forwarders return 1 when the event was consumed.
+void td_activity_destroy(void* env, void* clazz, void* activity);
+unsigned char td_on_touch_event(void* env, void* clazz, int64_t handle,
+                                void* event);
+unsigned char td_on_key_event(void* env, void* clazz, int64_t handle,
+                              void* event);
 // Stage-3 W5 forwarders (design §4.2/§4.3): the five template carrier
 // classes' native methods. Same shape as the three above; W6 bodies
 // dispatch the matching 活动 event (event numbers TD_EVENT_* above);
@@ -550,6 +586,13 @@ void td_test_reset_receiver(void);
 // slots (simulates a fresh process in which JNI_OnLoad never ran, i.e.
 // the NativeActivity load path, D-INT-41). Never called by app code.
 void td_test_reset_jni(void);
+
+// Test-only state reset: forget the activity-instance state (D-INT-80).
+// Simulates a process in which no activity instance was ever
+// installed, so a test can start from the pure Activity path
+// (td_activity_init only, no ANativeActivity). Never called by app
+// code.
+void td_test_reset_activity(void);
 
 #ifdef __cplusplus
 }

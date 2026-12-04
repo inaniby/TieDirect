@@ -1323,6 +1323,12 @@ static ALooper* g_td_looper = NULL;
 static AInputQueue* g_td_input_queue = NULL;
 static volatile int g_td_finished = 0;
 static void* g_td_activity_handle = NULL;
+// D-INT-80: the Activity-carrier instance (android.app.Activity
+// path). A global ref to the carrier Activity jobject, set by
+// td_activity_init and updated on every new instance. The native
+// path leaves it NULL and td_activity_jobject() falls back to
+// g_td_activity->clazz.
+static void* g_td_activity_jobject = NULL;
 
 #ifdef __ANDROID__
 // On Android the functions come from the NDK headers (strong refs;
@@ -1681,6 +1687,18 @@ void td_register_carrier_natives(void) {
        (void*)td_on_permission_result},
       {"nativeOnActivityResult", "(JIILandroid/content/Intent;)V",
        (void*)td_on_activity_result},
+      // D-INT-80: the Activity-carrier destroy + input natives.
+      // nativeOnActivityCreate and nativeOnStart are NOT listed
+      // here: their C bodies are backend-generated (the full JNI
+      // entry, resp. a branch to td_on_start_dispatch_created), so
+      // the runtime cannot take their address; ART resolves them
+      // through the static Java_* exports the backend emits.
+      {"nativeOnDestroy", "(Landroid/app/Activity;)V",
+       (void*)td_activity_destroy},
+      {"nativeOnTouchEvent", "(JLandroid/view/MotionEvent;)Z",
+       (void*)td_on_touch_event},
+      {"nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z",
+       (void*)td_on_key_event},
   };
   for (size_t i = 0;
        i < sizeof(kActivityNatives) / sizeof(kActivityNatives[0]); ++i) {
@@ -1809,9 +1827,11 @@ void td_register_carrier_natives(void) {
 
 // Forward: the destroy hook (D-INT-47), defined next to
 // td_register_receiver; td_input_init wires it into the callbacks.
-static void td_on_destroy(void* activity);
+static void td_on_destroy(void* activity_obj);
 #ifdef __ANDROID__
 static void td_on_destroy_android(ANativeActivity* activity);
+#else
+static void td_on_destroy_host(void* activity);
 #endif
 
 void td_input_init(void* activity) {
@@ -1890,8 +1910,45 @@ void td_input_init(void* activity) {
   act->callbacks->onNativeWindowDestroyed = td_on_native_window_destroyed;
   act->callbacks->onNativeWindowRedrawNeeded =
       td_on_native_window_redraw_needed;
-  act->callbacks->onDestroy = td_on_destroy;
+  act->callbacks->onDestroy = td_on_destroy_host;
 #endif
+}
+
+// D-INT-80: Activity-carrier entry (runtime half of
+// nativeOnActivityCreate). System.loadLibrary runs JNI_OnLoad
+// (saving g_td_java_vm) before any native method can be called,
+// so the VM is already saved here; if it is not, there is no way
+// to recover a JavaVM* from a JNIEnv* alone — fail-closed. The
+// per-instance state reset mirrors td_input_init (D-INT-64): a
+// second activity instance in the same process must start with a
+// clean BACK guard and the new instance as the activity object.
+// No input-queue or native-window callbacks are installed: the
+// Activity path has no AInputQueue and no native window.
+int32_t td_activity_init(void* env, void* activity) {
+  if (env == NULL || activity == NULL) {
+    td_log(1, "activity init: NULL env or activity");
+    return 0;
+  }
+  if (g_td_java_vm == NULL) {
+    td_log(1, "activity init: no JavaVM (JNI_OnLoad never ran)");
+    return 0;
+  }
+  g_td_finished = 0;
+  if (g_td_activity_jobject != NULL)
+    td_jni_delete_global_ref(env, g_td_activity_jobject);
+  g_td_activity_jobject = td_jni_new_global_ref(env, activity);
+  if (g_td_activity_jobject == NULL) {
+    td_log(1, "activity init: NewGlobalRef failed");
+    return 0;
+  }
+  // JNI cache (idempotent) + carrier natives (once-guarded) + JS
+  // methods (once-guarded). Same three calls td_input_init makes
+  // after capturing the VM (D-INT-41/45, W6).
+  td_jni_init_cache();
+  td_register_carrier_natives();
+  td_register_js_methods();
+  td_log(0, "activity init ok");
+  return 1;
 }
 
 void td_on_input_queue_created(void* activity, void* queue) {
@@ -2010,7 +2067,12 @@ int32_t td_on_input(int32_t fd, int32_t events, void* data) {
 
 void td_set_activity_handle(void* handle) {
   g_td_activity_handle = handle;
-  if (handle == NULL || g_td_activity == NULL) return;
+  // D-INT-80: the activity object is td_activity_jobject() in both
+  // paths (native: g_td_activity->clazz; Activity: the stored
+  // global ref). The old g_td_activity == NULL check would skip
+  // the write entirely on the Activity path.
+  void* activity_obj = td_activity_jobject();
+  if (handle == NULL || activity_obj == NULL) return;
   // Best-effort mNativeHandle write (stage-2 §2.3, main path): the
   // carrier class is resolved from the activity instance itself
   // (GetObjectClass), so no app package is needed. Any failure leaves
@@ -2020,8 +2082,6 @@ void td_set_activity_handle(void* handle) {
     td_log(1, "activity handle: no JNIEnv, mNativeHandle not written");
     return;
   }
-  void* activity_obj = g_td_activity->clazz;
-  if (activity_obj == NULL) return;
   void* cls = td_jni_get_object_class(env, activity_obj);
   if (td_jni_failed(env, cls, "GetObjectClass (activity)")) return;
   void* fid = td_jni_get_field_id(env, cls, "mNativeHandle", "J");
@@ -2671,6 +2731,136 @@ unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
 }
 
 // ---------------------------------------------------------------------------
+// D-INT-80: Activity-carrier input forwarders (dispatchTouchEvent /
+// dispatchKeyEvent native halves). Same event numbers and pack
+// shapes as the input pump (td_on_input), so handlers see identical
+// events; the only difference is the event source (a Java
+// MotionEvent/KeyEvent object instead of an AInputEvent).
+// ---------------------------------------------------------------------------
+
+// Finish the Activity. Native path: ANativeActivity_finish on the
+// stored activity. Activity path: Activity.finish() via JNI on the
+// carrier instance (there is no ANativeActivity to finish). The
+// g_td_finished guard lives in the callers (td_on_input /
+// td_on_key_event), not here.
+static void td_activity_finish(void) {
+  if (g_td_activity != NULL) {
+    ANativeActivity_finish(g_td_activity);
+    return;
+  }
+  void* activity = td_activity_jobject();
+  if (activity == NULL) return;
+  void* env = td_jni_env();
+  if (env == NULL) return;
+  void* cls = td_jni_get_object_class(env, activity);
+  if (td_jni_failed(env, cls, "GetObjectClass (activity)")) return;
+  void* mid = td_jni_get_method_id(env, cls, "finish", "()V");
+  if (!td_jni_failed(env, mid, "GetMethodID Activity.finish")) {
+    td_jni_call_void_method0(env, activity, mid);
+    td_jni_check_exception(env);
+  }
+  td_jni_delete_local_ref(env, cls);
+}
+
+unsigned char td_on_touch_event(void* env, void* clazz, int64_t handle,
+                                void* event) {
+  (void)clazz;
+  if (env == NULL || event == NULL) return 0;
+  // Action via the MotionEvent.getAction cache slot (W5); coords
+  // via lazy getX()/getY() (W6), same as td_on_overlay_touch.
+  int32_t action = 0;
+  float fx = 0.0f;
+  float fy = 0.0f;
+  void* mid = td_jni_cached_method(TD_JNI_CACHE_MOTION_EVENT_GET_ACTION);
+  if (mid != NULL) {
+    action = td_jni_call_int_method0(env, event, mid);
+    if (td_jni_check_exception(env)) action = 0;
+    void* ev_cls = td_jni_get_object_class(env, event);
+    if (!td_jni_failed(env, ev_cls, "GetObjectClass (MotionEvent)")) {
+      void* get_x = td_jni_get_method_id(env, ev_cls, "getX", "()F");
+      void* get_y = td_jni_get_method_id(env, ev_cls, "getY", "()F");
+      if (!td_jni_failed(env, get_x, "GetMethodID MotionEvent.getX") &&
+          !td_jni_failed(env, get_y, "GetMethodID MotionEvent.getY")) {
+        fx = td_jni_call_float_method(env, event, get_x);
+        if (!td_jni_check_exception(env))
+          fy = td_jni_call_float_method(env, event, get_y);
+        td_jni_check_exception(env);
+      }
+      td_jni_delete_local_ref(env, ev_cls);
+    }
+  }
+  int32_t act = action & 0xff;
+  int32_t event_no = 0;
+  if (act == 0 /* ACTION_DOWN */) event_no = TD_EVENT_TOUCH_DOWN;
+  else if (act == 2 /* ACTION_MOVE */) event_no = TD_EVENT_TOUCH_MOVE;
+  else if (act == 1 /* ACTION_UP */) event_no = TD_EVENT_TOUCH_UP;
+  if (event_no == 0) return 0;
+  TdArray* pack = td_make_pack(2);
+  int64_t* slots = (int64_t*)pack->elems;
+  slots[0] = (int64_t)fx;
+  slots[1] = (int64_t)fy;
+  td_log(0, "dispatch touch action %d (%d, %d)", act, (int)fx, (int)fy);
+  int64_t answer =
+      td_event_fire(td_forwarder_handle(handle), event_no, pack);
+  return answer != 0 ? 1 : 0;
+}
+
+unsigned char td_on_key_event(void* env, void* clazz, int64_t handle,
+                              void* event) {
+  (void)clazz;
+  if (env == NULL || event == NULL) return 0;
+  // Action + key code via lazy GetMethodID (KeyEvent has no fixed
+  // cache slot; same lazy pattern as MotionEvent.getX/getY above).
+  int32_t action = 0;
+  int32_t code = 0;
+  void* ev_cls = td_jni_get_object_class(env, event);
+  if (!td_jni_failed(env, ev_cls, "GetObjectClass (KeyEvent)")) {
+    void* get_action =
+        td_jni_get_method_id(env, ev_cls, "getAction", "()I");
+    void* get_code =
+        td_jni_get_method_id(env, ev_cls, "getKeyCode", "()I");
+    if (!td_jni_failed(env, get_action,
+                       "GetMethodID KeyEvent.getAction") &&
+        !td_jni_failed(env, get_code, "GetMethodID KeyEvent.getKeyCode")) {
+      action = td_jni_call_int_method0(env, event, get_action);
+      if (!td_jni_check_exception(env))
+        code = td_jni_call_int_method0(env, event, get_code);
+      td_jni_check_exception(env);
+    }
+    td_jni_delete_local_ref(env, ev_cls);
+  }
+  // BACK DOWN finishes once (g_td_finished guard, D-INT-26/64) and
+  // is consumed without firing #按键按下 — same as td_on_input.
+  if (code == 4 /* AKEYCODE_BACK */ && action == 0 /* ACTION_DOWN */) {
+    if (g_td_finished == 0) {
+      g_td_finished = 1;
+      td_activity_finish();
+    }
+    return 1;
+  }
+  if (action != 0 /* ACTION_DOWN */ && action != 1 /* ACTION_UP */)
+    return 0;
+  int32_t event_no = (action == 0) ? TD_EVENT_KEY_DOWN : TD_EVENT_KEY_UP;
+  TdArray* pack = td_make_pack(1);
+  int64_t* slots = (int64_t*)pack->elems;
+  slots[0] = code;
+  td_log(0, "dispatch key code %d action %d", (int)code, (int)action);
+  int64_t answer =
+      td_event_fire(td_forwarder_handle(handle), event_no, pack);
+  return answer != 0 ? 1 : 0;
+}
+
+// D-INT-80: nativeOnDestroy runtime half (the backend's Java_*
+// forwarder branches here). Runs the destroy teardown on the given
+// carrier Activity jobject (receiver unregister on the owner's
+// Context + JS ref release).
+void td_activity_destroy(void* env, void* clazz, void* activity) {
+  (void)env;
+  (void)clazz;
+  td_on_destroy(activity);
+}
+
+// ---------------------------------------------------------------------------
 // Permission / broadcast builtins (stage-2 §3, W5/W6). The compiler
 // resolves the 活动 methods to these; see td_runtime.h.
 // ---------------------------------------------------------------------------
@@ -2684,6 +2874,11 @@ unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
 // pointer (which is not a Java object and segfaults inside framework
 // constructors, e.g. TextToSpeech.<init>).
 void* td_activity_jobject(void) {
+  // D-INT-80: the Activity path stores the carrier jobject
+  // (g_td_activity_jobject); the native path falls back to the
+  // ANativeActivity's clazz. Both are the same Java object
+  // identity — the carrier Activity instance, also a Context.
+  if (g_td_activity_jobject != NULL) return g_td_activity_jobject;
   return (g_td_activity != NULL) ? g_td_activity->clazz : NULL;
 }
 
@@ -3738,7 +3933,12 @@ int32_t td_register_receiver(void* handle, const TdString* action,
   // (its Context is the one unregisterReceiver must be called on).
   // Re-registration by the same instance re-asserts the same owner;
   // a new instance after the table was cleared takes ownership.
-  g_td_receiver_owner = (void*)g_td_activity;
+  // D-INT-80: the owner token is the activity jobject (the Java
+  // object identity), not the ANativeActivity* — the Activity path
+  // has no ANativeActivity, and two instances of one process have
+  // distinct jobjects either way. `activity` here is the
+  // td_activity_jobject() value fetched above.
+  g_td_receiver_owner = activity;
   // Only now commit: swap the live filter, record the table entry.
   if (g_td_receiver_filter_obj != NULL)
     td_jni_delete_global_ref(env, g_td_receiver_filter_obj);
@@ -3874,23 +4074,23 @@ static void td_receiver_clear_state(void) {
 // already gone, and destroy never runs twice); only the "cannot even
 // attempt" paths (no JNIEnv/activity) return early and leave the
 // state, since there is nothing to clean up with.
-// D-INT-64: `activity` is the ANativeActivity* being destroyed. The
-// unregister must be issued on THAT instance's Context, not the
-// process-global current activity (td_activity_jobject()): a second
-// entry overwrites g_td_activity, so the global would point at the
-// new instance while the registration belongs to the old one's
-// Context.
-static void td_unregister_receiver(void* activity) {
+// D-INT-64: `activity_obj` is the jobject of the activity instance
+// being destroyed. The unregister must be issued on THAT instance's
+// Context, not the process-global current activity
+// (td_activity_jobject()): a second entry overwrites the global, so
+// the global would point at the new instance while the registration
+// belongs to the old one's Context.
+// D-INT-80: the parameter is the activity jobject (the Context),
+// not an ANativeActivity* — the Activity path has no native
+// activity struct, and the owner token is a jobject in both paths
+// (see g_td_receiver_owner). NULL falls back to the current
+// activity (defensive: destroy always passes an instance).
+static void td_unregister_receiver(void* activity_obj) {
   if (td_receiver_action_count() == 0) return;
   void* env = td_jni_env();
   if (env == NULL) {
     td_log(1, "broadcast unregister: no JNIEnv");
     return;
-  }
-  void* activity_obj = NULL;
-  if (activity != NULL) {
-    ANativeActivity* act = (ANativeActivity*)activity;
-    activity_obj = act->clazz;
   }
   if (activity_obj == NULL) activity_obj = td_activity_jobject();
   if (activity_obj == NULL) {
@@ -3923,7 +4123,9 @@ static void td_unregister_receiver(void* activity) {
 // looper through onInputQueueDestroyed, which runs before this.
 // Stage-3 W5: also release every held JS interface global ref (same
 // hook as the receiver unregister, C-8).
-static void td_on_destroy(void* activity) {
+// D-INT-80: `activity_obj` is the activity jobject (the Context),
+// not an ANativeActivity* — see td_unregister_receiver.
+static void td_on_destroy(void* activity_obj) {
   // D-INT-64: only unregister the receiver when the instance being
   // destroyed owns the registration. A second entry in the same
   // process leaves the first instance's receiver registered (its
@@ -3932,8 +4134,8 @@ static void td_on_destroy(void* activity) {
   // IllegalArgumentException ("Receiver not registered", V19
   // second-entry log 08:36:36.513). The owner unregisters on its own
   // destroy; with no owner tracked, unregister defensively.
-  if (g_td_receiver_owner == NULL || g_td_receiver_owner == activity) {
-    td_unregister_receiver(activity);
+  if (g_td_receiver_owner == NULL || g_td_receiver_owner == activity_obj) {
+    td_unregister_receiver(activity_obj);
   } else {
     td_log(0, "broadcast unregister skipped: receiver owned by another instance");
   }
@@ -3945,9 +4147,32 @@ static void td_on_destroy(void* activity) {
 // function takes void*, so this shim bridges the two spellings (same
 // pattern as the input-queue shims above td_input_init).
 static void td_on_destroy_android(ANativeActivity* activity) {
-  td_on_destroy((void*)activity);
+  td_on_destroy(activity != NULL ? activity->clazz : NULL);
+}
+#else
+// Host/test build: the fake ANativeActivityCallbacks declares
+// onDestroy as void (*)(void*); extract the jobject the same way
+// as the Android shim (the runtime function takes the jobject).
+static void td_on_destroy_host(void* activity) {
+  ANativeActivity* act = (ANativeActivity*)activity;
+  td_on_destroy(act != NULL ? act->clazz : NULL);
 }
 #endif
+
+// Test-only: forget the activity-instance state (D-INT-80). Simulates
+// a process in which no activity instance was ever installed, so a
+// test can start from the pure Activity path (td_activity_init only,
+// no ANativeActivity) and verify the Activity branches of
+// td_activity_finish / td_activity_jobject / td_set_activity_handle.
+// Follows td_test_reset_jni; never called by app code. Does NOT touch
+// the input-pump queue/looper (those belong to the native path) and
+// does NOT clear the receiver table (td_test_reset_receiver owns it).
+void td_test_reset_activity(void) {
+  g_td_activity = NULL;
+  g_td_activity_jobject = NULL;
+  g_td_finished = 0;
+  g_td_activity_handle = NULL;
+}
 
 void td_test_reset_receiver(void) {
   td_receiver_clear_state();
