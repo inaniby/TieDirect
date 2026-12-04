@@ -1786,6 +1786,44 @@ static void test_activity_carrier_super_and_wrappers() {
   CHECK(find_method(set2.classes[0], "dispatchTouchEvent") == nullptr);
 }
 
+// D-INT-81：dispatch 覆写的寄存器布局须合 DEX 的 ins 规则——
+// ins 必须是最高的 ins_size 个寄存器（this = registers_size -
+// ins_size，事件 = registers_size - 1），结果须用局部寄存器。
+// 旧版把 this 写成 v2（入口未定义的局部寄存器），ART 在 [0x0]
+// 首条 iget 即拒载整个类。本测试直接断言该规则，不只断言字节，
+// 今后模板改布局而违规则时仍会失败。
+static void test_dispatch_method_ins_registers() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                  false, CarrierKind::kActivity, "demo");
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  for (const char* name : {"dispatchTouchEvent", "dispatchKeyEvent"}) {
+    const CarrierMethod* d = find_method(*cls, name);
+    CHECK(d != nullptr);
+    if (d == nullptr) continue;
+    const int this_reg = d->registers_size - d->ins_size;
+    const int event_reg = d->registers_size - 1;
+    CHECK(d->code.size() == 13);
+    if (d->code.size() != 13) continue;
+    // iget-wide v0, this（B 字段，bits 12-15）
+    CHECK(((d->code[0] >> 12) & 0xF) == this_reg);
+    // invoke-static {v0, v1, event}（unit2 的 E 字段，bits 8-11）
+    CHECK(((d->code[4] >> 8) & 0xF) == event_reg);
+    // move-result / if-nez / return 的目标须是局部寄存器（< this_reg）
+    CHECK(((d->code[5] >> 8) & 0xF) < this_reg);
+    CHECK(((d->code[6] >> 8) & 0xF) < this_reg);
+    CHECK(((d->code[12] >> 8) & 0xF) < this_reg);
+    // invoke-super {this, event}（unit2 的 C、D 字段）
+    CHECK((d->code[10] & 0xF) == this_reg);
+    CHECK(((d->code[10] >> 4) & 0xF) == event_reg);
+  }
+}
+
 // D-INT-80：Activity 模式下用户 onCreate 改名 onCreate$td，包装体
 // 经 invoke-virtual 调它（make_synth_ir 自带空体 onCreate 覆写）。
 static void test_activity_carrier_user_oncreate_renamed() {
@@ -2005,6 +2043,7 @@ int main() {
   test_platform_missing_super_td_d_111();
   test_platform_no_jar_skips_verification();
   test_activity_carrier_super_and_wrappers();  // D-INT-80
+  test_dispatch_method_ins_registers();  // D-INT-81
   test_activity_carrier_user_oncreate_renamed();  // D-INT-80
   test_platform_verification_skips_td_renamed();  // D-INT-80
   test_activity_carrier_dex_verifies();  // D-INT-80
