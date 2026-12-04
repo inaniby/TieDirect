@@ -73,6 +73,15 @@
         变量 桥对象: 桥接
         @code
             android.webkit.WebView wv = #网页;
+            // D-INT-70：V8/V9 黑屏——WebView 有尺寸、可见、页面已加载、
+            // JS 桥已调通，但屏幕仍黑。首帧绘制（D-INT-69）负责去启动
+            // 窗口；此处再把 WebView 设为软件渲染层
+            // （LAYER_TYPE_SOFTWARE=1），让网页内容经 CPU 画进视图层
+            // 级，绕过 GPU 合成路径（NativeActivity 窗口里的硬件层不
+            // 合成是另一嫌疑点）。setLayerType 是 View 的方法，须先转
+            // 型（D-INT-68 绕法：方法决议只查本类）。
+            android.view.View wvView = (android.view.View) wv;
+            wvView.setLayerType(1, null);
             wv.setWebViewClient(new com.example.webviewdemo.TieDirectWebViewClient());
             wv.setWebChromeClient(new com.example.webviewdemo.TieDirectWebChromeClient());
             android.webkit.WebSettings ws = wv.getSettings();
@@ -80,6 +89,7 @@
             wv.addJavascriptInterface(桥对象, "bridge");
             wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}</script>");
         @end
+        文本.输出("WebView 软件渲染已设置")
     结束 事件
 
     事件 网页演示:网页加载完毕(网址: 文本)
