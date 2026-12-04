@@ -258,10 +258,13 @@ void td_input_init(void* activity);
 void td_on_input_queue_created(void* activity, void* queue);
 void td_on_input_queue_destroyed(void* activity, void* queue);
 int32_t td_on_input(int32_t fd, int32_t events, void* data);
-// Native window lifecycle (D-INT-69): created stores the window and
-// draws the first frame (opaque black, format-aware); destroyed
-// clears it; redraw_needed re-draws. td_native_window returns the
-// stored ANativeWindow* (NULL when none), for future drawing (V3).
+// Native window lifecycle (D-INT-69): created stores the window;
+// destroyed clears it; redraw_needed only refreshes the stored
+// pointer. D-INT-75: no first frame is drawn anywhere any more
+// (the opaque-black frame was the V8 black-screen suspect; the
+// 15:01 log exonerated the redraw frame, this round tests the
+// creation frame). td_native_window returns the stored
+// ANativeWindow* (NULL when none), for future drawing (V3).
 void td_on_native_window_created(void* activity, void* window);
 void td_on_native_window_destroyed(void* activity, void* window);
 void td_on_native_window_redraw_needed(void* activity, void* window);

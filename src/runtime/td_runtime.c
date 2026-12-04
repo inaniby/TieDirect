@@ -1381,70 +1381,21 @@ static void td_on_input_queue_destroyed_android(ANativeActivity* activity,
 // 原生侧再绘不透明黑会盖住 WebView 已渲染的内容）。创建时仍绘
 // （窗口新建时 View 尚未渲染进该 surface，安全；且消启动窗口、
 // 达 HAS_DRAWN，保 D-INT-69 的初衷）。
+// D-INT-75: D-INT-73 的“redraw 黑帧是盖子”也被真机否了。15:01
+// 的 V8 log 里首帧只出现 1 行（15:01:13.770，创建时），页面
+// 15:01:13.837 才加载完——黑帧在页面渲染之前提交，redraw 黑帧
+// 已无，屏幕仍黑。故 redraw 黑帧不是盖子。剩下两种可能：
+// (1) 创建时那一次不透明黑首帧本身就是盖子；(2) WebView 软件
+// 渲染的像素根本没到 surface。决定性实验：创建与 redraw 都不
+// 再绘首帧——运行时只接管窗口（记指针、供输入泵与窗口查询用），
+// 不再向 surface 提交任何 buffer。若 WebView 出现，黑帧即盖子；
+// 若仍黑，黑帧无罪，下一步查 View/surface 管线。
+// 注意：首帧本是 D-INT-69 为去 DRAW_PENDING 而绘（触摸）。本轮
+// 只重打 webview-demo（不依赖触摸），keytouch-demo 不重打、
+// 不受影响；若实验证实黑帧是盖子、正式修为不绘，须另案处理纯
+// 原生活动的 DRAW_PENDING（例如仅无 View 时绘首帧）。
 // ---------------------------------------------------------------------------
 static void* g_td_native_window = NULL;
-
-#ifdef __ANDROID__
-static int td_native_window_fns_available(void) { return 1; }
-#else
-static int td_native_window_fns_available(void) {
-  return ANativeWindow_getWidth != NULL && ANativeWindow_getHeight != NULL &&
-         ANativeWindow_lock != NULL && ANativeWindow_unlockAndPost != NULL;
-}
-#endif
-
-// Fill the window's current buffer with opaque black and post it.
-// Unknown pixel format: skip (log), never crash. Returns 1 on a
-// posted frame, 0 otherwise.
-static int td_draw_first_frame(void* window) {
-  if (window == NULL || !td_native_window_fns_available()) return 0;
-  ANativeWindow* w = (ANativeWindow*)window;
-  int32_t width = ANativeWindow_getWidth(w);
-  int32_t height = ANativeWindow_getHeight(w);
-  if (width <= 0 || height <= 0) {
-    td_log(1, "native window: bad size %d x %d, skip first frame",
-           (int)width, (int)height);
-    return 0;
-  }
-  ANativeWindow_Buffer buf;
-  memset(&buf, 0, sizeof(buf));
-  if (ANativeWindow_lock(w, &buf, NULL) != 0 || buf.bits == NULL) {
-    td_log(1, "native window: lock failed, skip first frame");
-    return 0;
-  }
-  // The buffer's format decides the fill: RGB_565/RGB_888 black is
-  // all zeros; RGBA_8888/RGBX_8888 needs an opaque alpha byte
-  // (0xFF000000 per pixel) or the window stays transparent and the
-  // starting window shows through. Stride is in pixels; rows are
-  // filled width-wide, padding left untouched.
-  int drawn = 0;
-  if (buf.format == 4 /* WINDOW_FORMAT_RGB_565 */ ||
-      buf.format == 3 /* WINDOW_FORMAT_RGB_888 */) {
-    int bpp = (buf.format == 4) ? 2 : 3;
-    for (int32_t y = 0; y < buf.height; ++y) {
-      memset((char*)buf.bits + (size_t)y * (size_t)buf.stride * (size_t)bpp,
-             0, (size_t)buf.width * (size_t)bpp);
-    }
-    drawn = 1;
-  } else if (buf.format == 1 /* WINDOW_FORMAT_RGBA_8888 */ ||
-             buf.format == 2 /* WINDOW_FORMAT_RGBX_8888 */) {
-    for (int32_t y = 0; y < buf.height; ++y) {
-      uint32_t* row = (uint32_t*)((char*)buf.bits +
-                                  (size_t)y * (size_t)buf.stride * 4);
-      for (int32_t x = 0; x < buf.width; ++x) row[x] = 0xFF000000u;
-    }
-    drawn = 1;
-  } else {
-    td_log(1, "native window: unknown format %d, skip first frame",
-           (int)buf.format);
-  }
-  ANativeWindow_unlockAndPost(w);
-  if (drawn) {
-    td_log(0, "native window: first frame %d x %d format %d",
-           (int)width, (int)height, (int)buf.format);
-  }
-  return drawn;
-}
 
 void* td_native_window(void) { return g_td_native_window; }
 
@@ -1452,7 +1403,7 @@ void td_on_native_window_created(void* activity, void* window) {
   (void)activity;
   if (window == NULL) return;
   g_td_native_window = window;
-  td_draw_first_frame(window);
+  // D-INT-75: 不再绘首帧（见上）。只记指针，不 lock/unlock。
 }
 
 void td_on_native_window_destroyed(void* activity, void* window) {
@@ -1465,8 +1416,9 @@ void td_on_native_window_redraw_needed(void* activity, void* window) {
   (void)activity;
   if (window == NULL) return;
   g_td_native_window = window;
-  // D-INT-73: redraw 时不再绘首帧黑帧。View 应用由框架重绘 View；
-  // 原生侧再绘不透明黑会盖住 WebView 已渲染的内容（V8 真机实证）。
+  // D-INT-73/75: 创建与 redraw 均不再绘首帧黑帧。View 应用由框架
+  // 重绘 View；原生侧再绘不透明黑会盖住 WebView 已渲染的内容，
+  // 而 15:01 的 V8 log 证明 redraw 黑帧不是盖子（见上）。
 }
 
 #ifdef __ANDROID__
@@ -1792,9 +1744,10 @@ void td_input_init(void* activity) {
   act->callbacks->onInputQueueCreated = td_on_input_queue_created_android;
   act->callbacks->onInputQueueDestroyed =
       td_on_input_queue_destroyed_android;
-  // D-INT-69: take the native window and draw the first frame (the
-  // runtime never wired these: the window stayed DRAW_PENDING and
-  // the starting window never dismissed).
+  // D-INT-69: take the native window (the runtime never wired
+  // these: the window stayed DRAW_PENDING and the starting window
+  // never dismissed). D-INT-75: the first frame is no longer drawn
+  // (see the window-lifecycle comment above).
   act->callbacks->onNativeWindowCreated =
       td_on_native_window_created_android;
   act->callbacks->onNativeWindowDestroyed =

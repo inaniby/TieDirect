@@ -1912,8 +1912,15 @@ static void test_native_window(void) {
   td_on_native_window_created(&g_fake_activity, NULL);
   CHECK(td_native_window() == NULL);
 
-  // RGBA_8888 4x4, stride 4: created stores the window, locks,
-  // fills opaque black (0xFF000000), posts.
+  // D-INT-75: created stores the window and draws NOTHING. The
+  // opaque-black first frame was the V8 black-screen suspect; the
+  // 15:01 log exonerated the redraw frame (only 1 frame line, at
+  // creation, before the page finished, yet still black), so this
+  // round removes the creation frame too as the decisive experiment:
+  // if the WebView appears on device, the frame was the cover; if
+  // still black, the frame is exonerated and the View/surface
+  // plumbing is next. No lock/unlock, no fill, whatever the format.
+  // RGBA_8888 4x4, stride 4: poison stays untouched.
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 4;
   g_fake_window.height = 4;
@@ -1924,22 +1931,20 @@ static void test_native_window(void) {
   for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
   CHECK(td_native_window() == (void*)&g_fake_window);
-  CHECK(g_window_lock_count == 1);
-  CHECK(g_window_unlock_count == 1);
+  CHECK(g_window_lock_count == 0);
+  CHECK(g_window_unlock_count == 0);
   for (int i = 0; i < 16; ++i)
-    CHECK(g_fake_window.pixels[i] == 0xFF000000u);
+    CHECK(g_fake_window.pixels[i] == 0xDEADBEEFu);
 
-  // D-INT-73: Redraw needed 不再绘首帧黑帧。原生窗口与 View 层级
-  // 共用同一 surface，后提交的黑 buffer 会盖住 WebView 已渲染的
-  // 内容（V8 真机实证）。只更新窗口指针，不 lock/unlock。
+  // Redraw needed: same — only the stored pointer is refreshed.
   td_on_native_window_redraw_needed(&g_fake_activity, &g_fake_window);
   CHECK(td_native_window() == (void*)&g_fake_window);
-  CHECK(g_window_lock_count == 1);
-  CHECK(g_window_unlock_count == 1);
+  CHECK(g_window_lock_count == 0);
+  CHECK(g_window_unlock_count == 0);
   for (int i = 0; i < 16; ++i)
-    CHECK(g_fake_window.pixels[i] == 0xFF000000u);
+    CHECK(g_fake_window.pixels[i] == 0xDEADBEEFu);
 
-  // RGB_565 8x4, stride 8: black is all zeros (memset path).
+  // RGB_565 8x4, stride 8: still no lock/unlock, no fill.
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 8;
   g_fake_window.height = 4;
@@ -1947,12 +1952,13 @@ static void test_native_window(void) {
   g_fake_window.stride = 8;
   for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
-  CHECK(g_window_lock_count == 2);
-  CHECK(g_window_unlock_count == 2);
-  for (int i = 0; i < 16; ++i) CHECK(g_fake_window.pixels[i] == 0u);
+  CHECK(g_window_lock_count == 0);
+  CHECK(g_window_unlock_count == 0);
+  for (int i = 0; i < 16; ++i)
+    CHECK(g_fake_window.pixels[i] == 0xDEADBEEFu);
 
-  // Unknown format: lock + unlock still happen, but no fill (the
-  // poison stays), no crash.
+  // Unknown format: same — the window is stored, the buffer is
+  // never touched, no crash.
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 4;
   g_fake_window.height = 4;
@@ -1960,12 +1966,12 @@ static void test_native_window(void) {
   g_fake_window.stride = 4;
   for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
-  CHECK(g_window_lock_count == 3);
-  CHECK(g_window_unlock_count == 3);
+  CHECK(g_window_lock_count == 0);
+  CHECK(g_window_unlock_count == 0);
   CHECK(g_fake_window.pixels[0] == 0xDEADBEEFu);
 
-  // Lock failure: no unlock, no fill, no crash; the window is
-  // still stored (a later redraw can retry).
+  // A lock that would fail is never attempted: no lock, no unlock,
+  // no fill, no crash; the window is still stored.
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 4;
   g_fake_window.height = 4;
@@ -1973,8 +1979,8 @@ static void test_native_window(void) {
   g_fake_window.stride = 4;
   g_fake_window.lock_ret = -11;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
-  CHECK(g_window_lock_count == 4);
-  CHECK(g_window_unlock_count == 3);
+  CHECK(g_window_lock_count == 0);
+  CHECK(g_window_unlock_count == 0);
   CHECK(td_native_window() == (void*)&g_fake_window);
 
   // Destroyed clears the stored window; a different window does not.
@@ -4103,7 +4109,9 @@ int main(void) {
   CHECK(strstr(logbuf,
                "input pump: motion event consumed by preDispatch") !=
         NULL);
-  CHECK(strstr(logbuf, "native window: first frame") != NULL);
+  // D-INT-75: no first frame is drawn any more, so the log line is
+  // gone; its absence is the regression assertion.
+  CHECK(strstr(logbuf, "native window: first frame") == NULL);
   CHECK(strstr(logbuf, "register receiver action=") != NULL);
   CHECK(strstr(logbuf, "broadcast receiver registered") != NULL);
   CHECK(strstr(logbuf,
