@@ -38,6 +38,7 @@ constexpr uint16_t kOpInvokeVirtual = 0x6e;  // 格式 35c
 constexpr uint16_t kOpInvokeSuper = 0x6f;    // 格式 35c
 constexpr uint16_t kOpInvokeDirect = 0x70;   // 格式 35c
 constexpr uint16_t kOpInvokeStatic = 0x71;   // 格式 35c
+constexpr uint16_t kOpIfNez = 0x39;          // if-nez (21t)，D-INT-80
 
 constexpr uint32_t kAccPublic = 0x1;
 constexpr uint32_t kAccPrivate = 0x2;
@@ -46,9 +47,11 @@ constexpr uint32_t kAccNative = 0x100;
 constexpr uint32_t kAccConstructor = 0x10000;
 
 constexpr const char* kActivitySuper = "android/app/NativeActivity";
+constexpr const char* kActivityCarrierSuper = "android/app/Activity";  // D-INT-80
 constexpr const char* kActivityResultSuper = "android/app/Activity";
 constexpr const char* kReceiverSuper = "android/content/BroadcastReceiver";
 constexpr const char* kIntentClass = "android/content/Intent";
+constexpr uint16_t kOpConstString = 0x1a;  // const-string (21c)，D-INT-80
 
 // 35c 格式（invoke-*）：3 个码元。对照 Dalvik 字节码规范：
 //   unit0 = opcode | (G << 8) | (A << 12)，A = 参数寄存器数（0–5，
@@ -79,6 +82,12 @@ uint16_t field22c_unit0(uint16_t opcode, int reg_a, int reg_b) {
 }
 // 11x 格式（move-result-* / return）：1 个码元，opcode | (A << 8)。
 uint16_t reg11x(uint16_t opcode, int reg_a) {
+  return static_cast<uint16_t>(opcode | (reg_a << 8));
+}
+// 21t 格式（if-eqz/if-nez，D-INT-80）：2 个码元，unit0 = opcode |
+// (A << 8)，A = 寄存器；unit1 = 有符号 16 位偏移，相对分支指令自身
+// 地址（offset = target - branch_pc，与 ir_to_dalvik 的约定一致）。
+uint16_t branch21t_unit0(uint16_t opcode, int reg_a) {
   return static_cast<uint16_t>(opcode | (reg_a << 8));
 }
 
@@ -946,6 +955,159 @@ CarrierMethod build_on_receive_method(const std::string& receiver_desc,
   return m;
 }
 
+// ---- D-INT-80：android.app.Activity 载体包装方法体 ----
+// Activity 模式下用户定义的生命周期覆写在 attach_synthetic_classes
+// 里改名（onCreate → onCreate$td 等），此处生成真正覆写同名方法的
+// 包装体；无用户覆写时包装体直接调 super。引用全走 fixup
+// （D-INT-63）。has_user_body 由 fill 循环按类内是否存在
+// "<名>$td" 方法判定（attach 已跑完，改名后的方法已在类内）。
+// 顺序与原生路径一致：onCreate 是原生初始化在先、用户体在后；
+// onStart/onDestroy 是用户体在先（内含 super）、native 在后。
+
+// onCreate 包装：const-string 库名 → System.loadLibrary →
+// nativeOnActivityCreate(this) → 用户体 onCreate$td（有）或
+// super.onCreate（无）。寄存器：v0 = 库名字符串（临时），v1 = this，
+// v2 = Bundle；registers_size=3、ins_size=2、outs_size=2。
+CarrierMethod build_activity_on_create(const std::string& activity_desc,
+                                       const std::string& super_desc,
+                                       const std::string& so_name,
+                                       bool has_user_body,
+                                       uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = "onCreate";
+  m.descriptor = "(Landroid/os/Bundle;)V";
+  m.access_flags = kAccPublic;
+  m.registers_size = 3;
+  m.ins_size = 2;
+  m.outs_size = 2;
+  m.debug_line = debug_line;
+  m.code = {reg11x(kOpConstString, 0), 0x0000,
+            invoke_unit0(kOpInvokeStatic, 1, 0), 0x0000,
+            invoke_unit2(0, 0, 0, 0),
+            invoke_unit0(kOpInvokeStatic, 1, 0), 0x0000,
+            invoke_unit2(1, 0, 0, 0),
+            invoke_unit0(has_user_body ? kOpInvokeVirtual : kOpInvokeSuper,
+                         2, 0),
+            0x0000, invoke_unit2(1, 2, 0, 0), kOpReturnVoid};
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::String, 1,
+                                     "", "", "", so_name});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 3,
+                                     "Ljava/lang/System;", "loadLibrary",
+                                     "(Ljava/lang/String;)V", ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 6,
+                                     activity_desc, "nativeOnActivityCreate",
+                                     "(Landroid/app/Activity;)V", ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 9,
+                                     has_user_body ? activity_desc : super_desc,
+                                     has_user_body ? "onCreate$td" : "onCreate",
+                                     "(Landroid/os/Bundle;)V", ""});
+  return m;
+}
+
+// onStart 包装：用户体 onStart$td（有）或 super.onStart（无）→
+// iget-wide mNativeHandle → nativeOnStart(handle)。寄存器：v0-v1 =
+// handle，v2 = this；registers_size=3、ins_size=1、outs_size=2。
+CarrierMethod build_activity_on_start(const std::string& activity_desc,
+                                      const std::string& super_desc,
+                                      bool has_user_body,
+                                      uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = "onStart";
+  m.descriptor = "()V";
+  m.access_flags = kAccPublic;
+  m.registers_size = 3;
+  m.ins_size = 1;
+  m.outs_size = 2;
+  m.debug_line = debug_line;
+  m.code = {invoke_unit0(has_user_body ? kOpInvokeVirtual : kOpInvokeSuper,
+                         1, 0),
+            0x0000, invoke_unit2(2, 0, 0, 0),
+            field22c_unit0(kOpIgetWide, 0, 2), 0x0000,
+            invoke_unit0(kOpInvokeStatic, 2, 0), 0x0000,
+            invoke_unit2(0, 1, 0, 0), kOpReturnVoid};
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
+                                     has_user_body ? activity_desc : super_desc,
+                                     has_user_body ? "onStart$td" : "onStart",
+                                     "()V", ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field, 4,
+                                     activity_desc, "mNativeHandle", "J",
+                                     ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 6,
+                                     activity_desc, "nativeOnStart", "(J)V",
+                                     ""});
+  return m;
+}
+
+// onDestroy 包装：用户体 onDestroy$td（有）或 super.onDestroy（无）→
+// nativeOnDestroy(this)。只用 this（v0）；registers_size=1、
+// ins_size=1、outs_size=1。
+CarrierMethod build_activity_on_destroy(const std::string& activity_desc,
+                                        const std::string& super_desc,
+                                        bool has_user_body,
+                                        uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = "onDestroy";
+  m.descriptor = "()V";
+  m.access_flags = kAccPublic;
+  m.registers_size = 1;
+  m.ins_size = 1;
+  m.outs_size = 1;
+  m.debug_line = debug_line;
+  m.code = {invoke_unit0(has_user_body ? kOpInvokeVirtual : kOpInvokeSuper,
+                         1, 0),
+            0x0000, invoke_unit2(0, 0, 0, 0),
+            invoke_unit0(kOpInvokeStatic, 1, 0), 0x0000,
+            invoke_unit2(0, 0, 0, 0), kOpReturnVoid};
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
+                                     has_user_body ? activity_desc : super_desc,
+                                     has_user_body ? "onDestroy$td" : "onDestroy",
+                                     "()V", ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 4,
+                                     activity_desc, "nativeOnDestroy",
+                                     "(Landroid/app/Activity;)V", ""});
+  return m;
+}
+
+// dispatchTouchEvent / dispatchKeyEvent 覆写（同形，事件类型不同）：
+// iget-wide mNativeHandle → nativeOn*Event(handle, event) → 已消费
+// （结果非零）则跳过 super 直接返回，否则调 super.dispatch*Event
+// 并返回其结果。寄存器：v0-v1 = handle，v2 = this，v3 = 事件，
+// v4 = 结果；registers_size=5、ins_size=2、outs_size=3。
+// 单一出口（自验项 32：return 须是末指令）：if-nez 在 code[6]，
+// 已消费时跳到 code[12] 的 return，偏移 = 12 - 6 = 6。
+CarrierMethod build_dispatch_method(const std::string& activity_desc,
+                                    const std::string& super_desc,
+                                    const std::string& name,
+                                    const std::string& event_desc,
+                                    const std::string& native_name,
+                                    const std::string& native_desc,
+                                    uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = name;
+  m.descriptor = "(" + event_desc + ")Z";
+  m.access_flags = kAccPublic;
+  m.registers_size = 5;
+  m.ins_size = 2;
+  m.outs_size = 3;
+  m.debug_line = debug_line;
+  m.code = {field22c_unit0(kOpIgetWide, 0, 2), 0x0000,
+            invoke_unit0(kOpInvokeStatic, 3, 0), 0x0000,
+            invoke_unit2(0, 1, 3, 0), reg11x(kOpMoveResult, 4),
+            branch21t_unit0(kOpIfNez, 4), 6,
+            invoke_unit0(kOpInvokeSuper, 2, 0), 0x0000,
+            invoke_unit2(2, 3, 0, 0), reg11x(kOpMoveResult, 4),
+            reg11x(kOpReturn, 4)};
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field, 1,
+                                     activity_desc, "mNativeHandle", "J",
+                                     ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 3,
+                                     activity_desc, native_name, native_desc,
+                                     ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 9,
+                                     super_desc, name, m.descriptor, ""});
+  return m;
+}
+
 bool needs_activity(const IrModule& ir) {
   for (const IrClass& cls : ir.classes) {
     for (const IrEventInfo& e : cls.events) {
@@ -1454,7 +1616,8 @@ std::vector<std::string> activity_chain_classes(const IrModule& ir) {
 
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                           const BindingTable* bindings, Diagnostics& diags,
-                          bool static_receiver) {
+                          bool static_receiver, CarrierKind carrier_kind,
+                          const std::string& so_name) {
   // 第 3 段 W3：bindings 供 attach_synthetic_classes 作 TD-D-121 类名
   // 冲突核对；第 3 段 W5：bindings 另供 verify_carrier_platform 作
   // 父类/接口存在（TD-D-111）与平台方法签名（BND-134/TD-D-117）核对。
@@ -1521,7 +1684,12 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
   if (want_activity) {
     CarrierClass cls;
     cls.binary_name = prefix + "/TieDirectActivity";
-    cls.super_name = kActivitySuper;
+    // D-INT-80：Activity 模式下载体父类为 android/app/Activity
+    // （原生模式仍为 NativeActivity）。
+    const bool is_activity =
+        carrier_kind == CarrierKind::kActivity;
+    cls.super_name =
+        is_activity ? kActivityCarrierSuper : kActivitySuper;
     cls.fields = {{"mNativeHandle", "J", kAccPrivate, false, 0, {}}};
     // D-INT-56: 活动类的 DEX 可见实例字段物化为载体 Activity 的
     // 实例字段——$code 方法与生命周期覆写在 DEX 侧读写它们，而结
@@ -1550,12 +1718,71 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
         }
       }
     }
-    cls.methods = {make_init(class_descriptor(kActivitySuper)),
+    cls.methods = {make_init(class_descriptor(cls.super_name)),
                    CarrierMethod{}, CarrierMethod{},
                    make_native("nativeOnPermissionResult",
                                "(JI[Ljava/lang/String;[I)V"),
                    make_native("nativeOnActivityResult",
                                "(JIILandroid/content/Intent;)V")};
+    // D-INT-80：Activity 模式下加 native 声明与包装方法占位（体由
+    // fill 循环生成；用户覆写在 attach_synthetic_classes 里改名，
+    // 故此处同名方法即包装体，不冲突）。
+    if (is_activity) {
+      cls.methods.push_back(make_native(
+          "nativeOnActivityCreate", "(Landroid/app/Activity;)V"));
+      cls.methods.push_back(make_native("nativeOnStart", "(J)V"));
+      cls.methods.push_back(make_native(
+          "nativeOnDestroy", "(Landroid/app/Activity;)V"));
+      cls.methods.push_back(make_native(
+          "nativeOnTouchEvent", "(JLandroid/view/MotionEvent;)Z"));
+      cls.methods.push_back(make_native(
+          "nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z"));
+      CarrierMethod on_create;
+      on_create.name = "onCreate";
+      on_create.descriptor = "(Landroid/os/Bundle;)V";
+      on_create.access_flags = kAccPublic;
+      on_create.registers_size = 3;
+      on_create.ins_size = 2;
+      on_create.outs_size = 2;
+      on_create.debug_line = 1;
+      cls.methods.push_back(on_create);
+      CarrierMethod on_start;
+      on_start.name = "onStart";
+      on_start.descriptor = "()V";
+      on_start.access_flags = kAccPublic;
+      on_start.registers_size = 3;
+      on_start.ins_size = 1;
+      on_start.outs_size = 2;
+      on_start.debug_line = 1;
+      cls.methods.push_back(on_start);
+      CarrierMethod on_destroy;
+      on_destroy.name = "onDestroy";
+      on_destroy.descriptor = "()V";
+      on_destroy.access_flags = kAccPublic;
+      on_destroy.registers_size = 1;
+      on_destroy.ins_size = 1;
+      on_destroy.outs_size = 1;
+      on_destroy.debug_line = 1;
+      cls.methods.push_back(on_destroy);
+      CarrierMethod dispatch_touch;
+      dispatch_touch.name = "dispatchTouchEvent";
+      dispatch_touch.descriptor = "(Landroid/view/MotionEvent;)Z";
+      dispatch_touch.access_flags = kAccPublic;
+      dispatch_touch.registers_size = 5;
+      dispatch_touch.ins_size = 2;
+      dispatch_touch.outs_size = 3;
+      dispatch_touch.debug_line = 1;
+      cls.methods.push_back(dispatch_touch);
+      CarrierMethod dispatch_key;
+      dispatch_key.name = "dispatchKeyEvent";
+      dispatch_key.descriptor = "(Landroid/view/KeyEvent;)Z";
+      dispatch_key.access_flags = kAccPublic;
+      dispatch_key.registers_size = 5;
+      dispatch_key.ins_size = 2;
+      dispatch_key.outs_size = 3;
+      dispatch_key.debug_line = 1;
+      cls.methods.push_back(dispatch_key);
+    }
     cls.methods[1].name = "onRequestPermissionsResult";
     cls.methods[1].descriptor = "(I[Ljava/lang/String;[I)V";
     cls.methods[1].access_flags = kAccPublic;
@@ -1613,7 +1840,7 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
   // 第 3 段 W3：合成内部类与生命周期覆写进骨架（<init> 体留空，待排
   // 表后由 fill_synthetic_methods 填码元并挂 fixup；其余方法在 attach
   // 时已完整；D-INT-63：全部引用由 patch_carrier_refs 按表回填）。
-  if (!attach_synthetic_classes(ir, skeleton, bindings, diags))
+  if (!attach_synthetic_classes(ir, skeleton, bindings, diags, carrier_kind))
     return CarrierSet{};
 
   // 第 3 段 W5：平台校验（TD-D-111/BND-134/TD-D-117）。失败的类整
@@ -1630,13 +1857,12 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
   // VerifyError）。无资源池/无已打包库时本调用是空操作。
   append_resource_carriers(&skeleton, bindings);
 
-  DexRefTables tables = build_ref_tables(skeleton, diags);
-  if (diags.has_errors()) return CarrierSet{};
-
   // 填方法体：<init> 与模板方法（forward/perm/activity/onReceive）的
   // 引用全走 fixup（只写占位 0），由下面的 patch_carrier_refs 按表
   // 解析。D-INT-63：回填须在填体之后（填体产生 fixup），且 <init>
   // 不再跳过——直接写全表索引会在 multidex 子 dex 里指错方法/字段。
+  // D-INT-80：排表亦须在填体之后（见下）——包装体的 fixup 引用只
+  // 在填体时产生。
   auto is_synthetic_class = [&ir](const std::string& binary_name) {
     for (const IrSyntheticClass& sc : ir.synthetic_classes)
       if (synthetic_binary_name(sc.qualified_name) == binary_name)
@@ -1649,6 +1875,13 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     if (is_synthetic_class(cls.binary_name)) continue;
     std::string desc = class_descriptor(cls.binary_name);
     std::string super_desc = class_descriptor(cls.super_name);
+    // D-INT-80：Activity 模式下用户覆写已改名 "<名>$td"（见
+    // attach_synthetic_classes），类内有该名方法即包装体须调用户体。
+    auto has_renamed = [&cls](const std::string& base) {
+      for (const CarrierMethod& x : cls.methods)
+        if (x.name == base + "$td") return true;
+      return false;
+    };
     for (CarrierMethod& m : cls.methods) {
       if (m.name == "<init>") {
         if (m.descriptor == "(J)V" && cls.is_js_interface_class) {
@@ -1666,9 +1899,44 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
         m = build_activity_result_method(desc, m.debug_line);
       } else if (m.name == "onReceive") {
         m = build_on_receive_method(desc, m.debug_line);
+      } else if (m.name == "onCreate" &&
+                 cls.super_name == kActivityCarrierSuper) {
+        // D-INT-80：Activity 载体 onCreate 包装（原生模式的同名
+        // 方法是用户覆写实码，父类不同，不进此分支）。
+        m = build_activity_on_create(desc, super_desc, so_name,
+                                     has_renamed("onCreate"), m.debug_line);
+      } else if (m.name == "onStart" &&
+                 cls.super_name == kActivityCarrierSuper) {
+        m = build_activity_on_start(desc, super_desc,
+                                    has_renamed("onStart"), m.debug_line);
+      } else if (m.name == "onDestroy" &&
+                 cls.super_name == kActivityCarrierSuper) {
+        m = build_activity_on_destroy(desc, super_desc,
+                                      has_renamed("onDestroy"), m.debug_line);
+      } else if (m.name == "dispatchTouchEvent" &&
+                 cls.super_name == kActivityCarrierSuper) {
+        m = build_dispatch_method(desc, super_desc, "dispatchTouchEvent",
+                                  "Landroid/view/MotionEvent;",
+                                  "nativeOnTouchEvent",
+                                  "(JLandroid/view/MotionEvent;)Z",
+                                  m.debug_line);
+      } else if (m.name == "dispatchKeyEvent" &&
+                 cls.super_name == kActivityCarrierSuper) {
+        m = build_dispatch_method(desc, super_desc, "dispatchKeyEvent",
+                                  "Landroid/view/KeyEvent;",
+                                  "nativeOnKeyEvent",
+                                  "(JLandroid/view/KeyEvent;)Z",
+                                  m.debug_line);
       }
     }
   }
+  if (diags.has_errors()) return CarrierSet{};
+  // D-INT-80：排表须在填体之后——Activity 包装体（onCreate/onStart/
+  // onDestroy/dispatch）的 fixup 引用（System.loadLibrary、super
+  // 生命周期方法、.so 名字符串）只在填体时产生；先排表会使这些引用
+  // 不在表里，patch_carrier_refs 报 TD-D-109。R 类追加仍在排表之前
+  // （D-INT-54：排表前载体集须最终确定）。
+  DexRefTables tables = build_ref_tables(skeleton, diags);
   if (diags.has_errors()) return CarrierSet{};
   // 第 3 段 W4（D-INT-63）：回填全部 fixup（功能方法、生命周期覆写、
   // $code 方法、<init>、模板方法）的引用索引。须在填体之后（填体产生
@@ -1680,7 +1948,8 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
 
 CarrierSet build_carriers(const IrModule& ir, const ManifestDecl& decl,
                           const BindingTable* bindings, Diagnostics& diags) {
-  return build_carriers(ir, decl.package_name, bindings, diags);
+  return build_carriers(ir, decl.package_name, bindings, diags, false,
+                        decl.carrier_kind, decl.so_name);
 }
 
 std::string jni_export_name(const std::string& package_name,

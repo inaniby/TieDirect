@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "backend-dex/carrier_templates.h"
+#include "backend-dex/dex_backend.h"  // D-INT-80：DexBackend 全程出 DEX 测试
 #include "backend-dex/dex_emit.h"
 #include "backend-dex/dex_verify.h"
 #include "binding/binding_table.h"
@@ -1619,6 +1620,217 @@ static void test_carrier_alloc_trigger() {
   }
 }
 
+static const DexRefFixup* find_fixup(const CarrierMethod& m,
+                                      uint32_t code_offset) {
+  for (const DexRefFixup& f : m.ref_fixups)
+    if (f.code_offset == code_offset) return &f;
+  return nullptr;
+}
+
+// D-INT-80：Activity 载体（--carrier activity）：父类、native 声明、
+// 包装方法体形态（无用户覆写时包装体调 super）。
+static void test_activity_carrier_super_and_wrappers() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"申请权限完毕"});
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                  false, CarrierKind::kActivity, "webviewdemo");
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 1);
+  const CarrierClass& cls = set.classes[0];
+  CHECK(cls.binary_name == "com/example/demo/TieDirectActivity");
+  CHECK(cls.super_name == "android/app/Activity");
+  // <init> + onRequestPermissionsResult + onActivityResult +
+  // 2 旧 native + 5 新 native + 5 包装 = 15。
+  CHECK(cls.methods.size() == 15);
+  const CarrierMethod* nat_create = find_method(cls, "nativeOnActivityCreate");
+  const CarrierMethod* nat_start = find_method(cls, "nativeOnStart");
+  const CarrierMethod* nat_destroy = find_method(cls, "nativeOnDestroy");
+  const CarrierMethod* nat_touch = find_method(cls, "nativeOnTouchEvent");
+  const CarrierMethod* nat_key = find_method(cls, "nativeOnKeyEvent");
+  CHECK(nat_create != nullptr && nat_start != nullptr &&
+        nat_destroy != nullptr && nat_touch != nullptr && nat_key != nullptr);
+  if (!nat_create || !nat_start || !nat_destroy || !nat_touch || !nat_key)
+    return;
+  CHECK(nat_create->descriptor == "(Landroid/app/Activity;)V");
+  CHECK(nat_create->access_flags == 0x109);  // PUBLIC|STATIC|NATIVE
+  CHECK(nat_create->code.empty());
+  CHECK(nat_start->descriptor == "(J)V");
+  CHECK(nat_start->access_flags == 0x109);
+  CHECK(nat_start->code.empty());
+  CHECK(nat_destroy->descriptor == "(Landroid/app/Activity;)V");
+  CHECK(nat_destroy->access_flags == 0x109);
+  CHECK(nat_destroy->code.empty());
+  CHECK(nat_touch->descriptor == "(JLandroid/view/MotionEvent;)Z");
+  CHECK(nat_touch->access_flags == 0x109);
+  CHECK(nat_touch->code.empty());
+  CHECK(nat_key->descriptor == "(JLandroid/view/KeyEvent;)Z");
+  CHECK(nat_key->access_flags == 0x109);
+  CHECK(nat_key->code.empty());
+  // onCreate 包装（无用户体 → 调 super）：const-string v0；
+  // invoke-static {v0} loadLibrary；invoke-static {v1}
+  // nativeOnActivityCreate；invoke-super {v1,v2} onCreate；return-void。
+  const CarrierMethod* on_create = find_method(cls, "onCreate");
+  CHECK(on_create != nullptr);
+  if (on_create != nullptr) {
+    CHECK(on_create->descriptor == "(Landroid/os/Bundle;)V");
+    CHECK(on_create->access_flags == 0x1);
+    CHECK(on_create->registers_size == 3);
+    CHECK(on_create->ins_size == 2);
+    CHECK(on_create->outs_size == 2);
+    CHECK(on_create->code.size() == 12);
+    if (on_create->code.size() == 12) {
+      CHECK(on_create->code[0] == 0x001a);  // const-string v0
+      CHECK(on_create->code[2] == 0x1071);  // invoke-static {v0}
+      CHECK(on_create->code[5] == 0x1071);  // invoke-static {v1}
+      CHECK(on_create->code[8] == 0x206f);  // invoke-super {v1,v2}
+      CHECK(on_create->code[10] == 0x0021);  // unit2 {v1,v2}
+      CHECK(on_create->code[11] == 0x000e);  // return-void
+    }
+    CHECK(on_create->ref_fixups.size() == 4);
+    const DexRefFixup* f_str = find_fixup(*on_create, 1);
+    const DexRefFixup* f_lib = find_fixup(*on_create, 3);
+    const DexRefFixup* f_nat = find_fixup(*on_create, 6);
+    const DexRefFixup* f_sup = find_fixup(*on_create, 9);
+    CHECK(f_str != nullptr && f_str->kind == DexRefFixup::Kind::String &&
+          f_str->value == "webviewdemo");
+    CHECK(f_lib != nullptr && f_lib->kind == DexRefFixup::Kind::Method &&
+          f_lib->class_desc == "Ljava/lang/System;" &&
+          f_lib->name == "loadLibrary" &&
+          f_lib->proto == "(Ljava/lang/String;)V");
+    CHECK(f_nat != nullptr && f_nat->kind == DexRefFixup::Kind::Method &&
+          f_nat->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_nat->name == "nativeOnActivityCreate" &&
+          f_nat->proto == "(Landroid/app/Activity;)V");
+    CHECK(f_sup != nullptr && f_sup->kind == DexRefFixup::Kind::Method &&
+          f_sup->class_desc == "Landroid/app/Activity;" &&
+          f_sup->name == "onCreate" &&
+          f_sup->proto == "(Landroid/os/Bundle;)V");
+  }
+  // onStart 包装（无用户体 → 调 super 后调 nativeOnStart）。
+  const CarrierMethod* on_start = find_method(cls, "onStart");
+  CHECK(on_start != nullptr);
+  if (on_start != nullptr) {
+    CHECK(on_start->descriptor == "()V");
+    CHECK(on_start->registers_size == 3);
+    CHECK(on_start->ins_size == 1);
+    CHECK(on_start->outs_size == 2);
+    CHECK(on_start->code.size() == 9);
+    if (on_start->code.size() == 9) {
+      CHECK(on_start->code[0] == 0x106f);  // invoke-super {v2}
+      CHECK(on_start->code[3] == 0x2053);  // iget-wide v0, v2
+      CHECK(on_start->code[5] == 0x2071);  // invoke-static {v0,v1}
+      CHECK(on_start->code[8] == 0x000e);  // return-void
+    }
+    const DexRefFixup* f_nat = find_fixup(*on_start, 6);
+    CHECK(f_nat != nullptr && f_nat->name == "nativeOnStart" &&
+          f_nat->proto == "(J)V");
+  }
+  // onDestroy 包装（无用户体 → 调 super 后调 nativeOnDestroy）。
+  const CarrierMethod* on_destroy = find_method(cls, "onDestroy");
+  CHECK(on_destroy != nullptr);
+  if (on_destroy != nullptr) {
+    CHECK(on_destroy->descriptor == "()V");
+    CHECK(on_destroy->registers_size == 1);
+    CHECK(on_destroy->ins_size == 1);
+    CHECK(on_destroy->outs_size == 1);
+    CHECK(on_destroy->code.size() == 7);
+    if (on_destroy->code.size() == 7) {
+      CHECK(on_destroy->code[0] == 0x106f);  // invoke-super {v0}
+      CHECK(on_destroy->code[3] == 0x1071);  // invoke-static {v0}
+      CHECK(on_destroy->code[6] == 0x000e);  // return-void
+    }
+    const DexRefFixup* f_nat = find_fixup(*on_destroy, 4);
+    CHECK(f_nat != nullptr && f_nat->name == "nativeOnDestroy" &&
+          f_nat->proto == "(Landroid/app/Activity;)V");
+  }
+  // dispatchTouchEvent / dispatchKeyEvent（同形）：iget-wide →
+  // native → if-nez（已消费跳 return）→ super → return。
+  const CarrierMethod* dt = find_method(cls, "dispatchTouchEvent");
+  const CarrierMethod* dk = find_method(cls, "dispatchKeyEvent");
+  CHECK(dt != nullptr && dk != nullptr);
+  if (dt != nullptr && dk != nullptr) {
+    CHECK(dt->descriptor == "(Landroid/view/MotionEvent;)Z");
+    CHECK(dk->descriptor == "(Landroid/view/KeyEvent;)Z");
+    CHECK(dt->registers_size == 5 && dk->registers_size == 5);
+    CHECK(dt->ins_size == 2 && dk->ins_size == 2);
+    CHECK(dt->outs_size == 3 && dk->outs_size == 3);
+    CHECK(dt->code.size() == 13 && dk->code.size() == 13);
+    for (const CarrierMethod* d : {dt, dk}) {
+      CHECK(d->code[0] == 0x2053);   // iget-wide v0, v2
+      CHECK(d->code[2] == 0x3071);   // invoke-static {v0,v1,v3}
+      CHECK(d->code[5] == 0x040a);   // move-result v4
+      CHECK(d->code[6] == 0x0439);   // if-nez v4
+      CHECK(d->code[7] == 6);        // 偏移：code[6] → code[12]
+      CHECK(d->code[8] == 0x206f);   // invoke-super {v2,v3}
+      CHECK(d->code[11] == 0x040a);  // move-result v4
+      CHECK(d->code[12] == 0x040f);  // return v4（唯一出口）
+      const DexRefFixup* f_sup = find_fixup(*d, 9);
+      CHECK(f_sup != nullptr &&
+            f_sup->class_desc == "Landroid/app/Activity;" &&
+            f_sup->name == d->name);
+    }
+  }
+  // 原生模式对照：同一 IR 默认仍是 NativeActivity，且无新方法。
+  Diagnostics diags2;
+  CarrierSet set2 = build_carriers(ir, ir.module_name, nullptr, diags2);
+  CHECK(!diags2.has_errors());
+  CHECK(set2.classes.size() == 1);
+  CHECK(set2.classes[0].super_name == "android/app/NativeActivity");
+  CHECK(set2.classes[0].methods.size() == 5);
+  CHECK(find_method(set2.classes[0], "nativeOnActivityCreate") == nullptr);
+  CHECK(find_method(set2.classes[0], "onCreate") == nullptr);
+  CHECK(find_method(set2.classes[0], "dispatchTouchEvent") == nullptr);
+}
+
+// D-INT-80：Activity 模式下用户 onCreate 改名 onCreate$td，包装体
+// 经 invoke-virtual 调它（make_synth_ir 自带空体 onCreate 覆写）。
+static void test_activity_carrier_user_oncreate_renamed() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                  false, CarrierKind::kActivity, "demo");
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls = find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  CHECK(cls->super_name == "android/app/Activity");
+  const CarrierMethod* user = find_method(*cls, "onCreate$td");
+  CHECK(user != nullptr);
+  if (user != nullptr) {
+    CHECK(user->descriptor == "(Landroid/os/Bundle;)V");
+    CHECK(!user->code.empty());  // 用户体实码（空体编译为 return-void）
+  }
+  const CarrierMethod* wrap = find_method(*cls, "onCreate");
+  CHECK(wrap != nullptr);
+  if (wrap != nullptr) {
+    CHECK(wrap->code.size() == 12);
+    if (wrap->code.size() == 12) {
+      // 有用户体 → invoke-virtual {v1,v2} onCreate$td（不是 super）。
+      CHECK(wrap->code[8] == 0x206e);  // invoke-virtual
+    }
+    const DexRefFixup* f_user = find_fixup(*wrap, 9);
+    CHECK(f_user != nullptr && f_user->kind == DexRefFixup::Kind::Method &&
+          f_user->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_user->name == "onCreate$td" &&
+          f_user->proto == "(Landroid/os/Bundle;)V");
+  }
+}
+
+// D-INT-80：Activity 载体经 DexBackend 全程出 DEX 且自验通过
+// （fixup 全解析、分支偏移与字符串引用合法）。
+static void test_activity_carrier_dex_verifies() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"申请权限完毕"});
+  DexBackend backend(ir, nullptr, diags);
+  backend.set_package("com.example.demo");
+  backend.set_carrier_kind(CarrierKind::kActivity);
+  backend.set_so_name("demo");
+  DexFile dex = backend.emit_dex();
+  CHECK(!diags.has_errors());
+  CHECK(!dex.bytes.empty());
+  CHECK(dex.method_ref_count > 0);
+}
+
 int main() {
   test_no_events_no_carriers();
   test_permission_event_builds_activity();
@@ -1659,6 +1871,9 @@ int main() {
   test_platform_signature_mismatch_td_d_117();
   test_platform_missing_super_td_d_111();
   test_platform_no_jar_skips_verification();
+  test_activity_carrier_super_and_wrappers();  // D-INT-80
+  test_activity_carrier_user_oncreate_renamed();  // D-INT-80
+  test_activity_carrier_dex_verifies();  // D-INT-80
   std::printf("carrier_templates: %d/%d passed\n", g_checks - g_failures,
               g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",

@@ -23,6 +23,7 @@
 #include "backend-dex/dex_debug.h"
 #include "backend-dex/dex_try.h"
 #include "backend-dex/ir_to_dalvik.h"
+#include "common/carrier_kind.h"  // D-INT-80：CarrierKind
 #include "common/diagnostics.h"
 #include "ir/ir.h"
 #include "manifest/manifest_decl.h"
@@ -123,9 +124,14 @@ class BindingTable;  // 前置声明（见 dex_backend.h，D-BE-5）
 // #获得广播/调 注册广播接收器()，清单指向的类也必须在 DEX 里存在，
 // 否则 C5（MFT-341）会让构建失败。驱动层经 collect_static_receivers
 // 算出该标志（manifest_gen.h）；直接调本函数时默认 false（只看 IR）。
+// D-INT-80：carrier_kind 决定载体父类与 onCreate 形态（默认 native）；
+// so_name 是 System.loadLibrary 要的 ASCII 名（Activity 模式下生成的
+// onCreate 用 const-string 载入；驱动层由 deriveAsciiSoName 算出）。
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                           const BindingTable* bindings, Diagnostics& diags,
-                          bool static_receiver = false);
+                          bool static_receiver = false,
+                          CarrierKind carrier_kind = CarrierKind::kNative,
+                          const std::string& so_name = "");
 // D-INT-56: 活动类链。返回从最派生活动类起、沿 base_name 走到结绳
 // 父类链的点式类名（最派生在前，不含 结绳.安卓.活动/活动 本身）；
 // 无活动类时返回空。活动类 = base 链到达 结绳.安卓.活动（或 活动）
@@ -133,7 +139,8 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
 // （synth_classes 经 DexCodeContext 传进 ir_to_dalvik）。
 std::vector<std::string> activity_chain_classes(const IrModule& ir);
 
-// ManifestDecl 重载：包名取 decl.package_name，其余与上同。
+// ManifestDecl 重载：包名取 decl.package_name，载体种类与 .so 名取
+// decl.carrier_kind / decl.so_name（D-INT-80）。其余与上同。
 CarrierSet build_carriers(const IrModule& ir, const ManifestDecl& decl,
                           const BindingTable* bindings, Diagnostics& diags);
 

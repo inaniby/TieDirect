@@ -31,6 +31,7 @@
 
 #include "backend-dex/carrier_templates.h"
 #include "binding/binding_table.h"
+#include "common/carrier_kind.h"  // D-INT-80：CarrierKind
 #include "common/diagnostics.h"
 #include "ir/ir.h"
 
@@ -42,9 +43,12 @@ std::string synthetic_binary_name(const std::string& qualified_name);
 // Append synthetic CarrierClasses (placeholder <init> bodies) and
 // lifecycle override methods (complete stubs) to the skeleton.
 // Returns false when diags has errors (TD-D-121 name conflict).
+// D-INT-80：carrier_kind 决定 onCreate/onStart/onDestroy 是否改名
+// （Activity 模式下改名 "<名>$td"，供 build_carriers 的包装体调用）。
 bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
                               const BindingTable* bindings,
-                              Diagnostics& diags);
+                              Diagnostics& diags,
+                              CarrierKind carrier_kind = CarrierKind::kNative);
 
 // Fill the synthetic <init> bodies with real indices (invoke-direct
 // super <init> + iput* per captured field). Call after

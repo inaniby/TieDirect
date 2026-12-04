@@ -14,6 +14,7 @@
 #include <algorithm>
 
 #include "backend-dex/ir_to_dalvik.h"
+#include "common/carrier_kind.h"  // D-INT-80：CarrierKind
 #include "common/lifecycle_table.h"
 
 namespace tiedirect {
@@ -137,7 +138,8 @@ std::string synthetic_binary_name(const std::string& qualified_name) {
 
 bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
                               const BindingTable* bindings,
-                              Diagnostics& diags) {
+                              Diagnostics& diags,
+                              CarrierKind carrier_kind) {
   // Lifecycle overrides go to the TieDirectActivity carrier (the app
   // entry / class-loader host). A program with only synthetic classes
   // still gets the Activity (needs_activity, W3). The Activity is
@@ -322,7 +324,16 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
         compile_ir_to_dalvik(fn, ir, bindings, diags, &ctx);
     if (!compiled.ok) return false;
     CarrierMethod m;
-    m.name = name;
+    // D-INT-80：Activity 模式下 onCreate/onStart/onDestroy 由
+    // build_carriers 生成包装体（同名覆写），用户体须改名
+    // "<名>$td" 供包装体调用；其余生命周期覆写（onResume 等）无
+    // 包装体，直接同名覆写。D-INT-55 的 super 目标仍取
+    // activity->super_name（Activity 模式下自动为 android/app/Activity）。
+    if (carrier_kind == CarrierKind::kActivity &&
+        (name == "onCreate" || name == "onStart" || name == "onDestroy"))
+      m.name = name + "$td";
+    else
+      m.name = name;
     m.descriptor = lc->descriptor;
     m.access_flags = lc->access == LifecycleAccess::kPublic ? kAccPublic
                                                             : kAccProtected;
