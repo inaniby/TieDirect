@@ -1945,7 +1945,9 @@ static void test_native_window(void) {
   // if the WebView appears on device, the frame was the cover; if
   // still black, the frame is exonerated and the View/surface
   // plumbing is next. No lock/unlock, no fill, whatever the format.
-  // RGBA_8888 4x4, stride 4: poison stays untouched.
+  // D-INT-78: creation frame restored (the D-INT-75 experiment
+  // exonerated it). RGBA_8888 4x4, stride 4: created stores the
+  // window, locks, fills opaque black (0xFF000000), posts.
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 4;
   g_fake_window.height = 4;
@@ -1957,10 +1959,10 @@ static void test_native_window(void) {
   for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
   CHECK(td_native_window() == (void*)&g_fake_window);
-  CHECK(g_window_lock_count == 0);
-  CHECK(g_window_unlock_count == 0);
+  CHECK(g_window_lock_count == 1);
+  CHECK(g_window_unlock_count == 1);
   for (int i = 0; i < 16; ++i)
-    CHECK(g_fake_window.pixels[i] == 0xDEADBEEFu);
+    CHECK(g_fake_window.pixels[i] == 0xFF000000u);
   // D-INT-78: the window format is set to RGBA_8888 on creation
   // (0, 0 keeps the size; format 1). Already RGBA here, so the
   // format is unchanged — but the call still happens.
@@ -1970,20 +1972,21 @@ static void test_native_window(void) {
   CHECK(g_window_set_geometry_format == 1);
   CHECK(g_fake_window.format == 1);
 
-  // Redraw needed: same — only the stored pointer is refreshed.
-  // The format is a property of the window, not of a draw, so
-  // redraw does NOT re-set the geometry.
+  // Redraw needed: no frame (D-INT-73) — only the stored pointer
+  // is refreshed. The format is a property of the window, not of
+  // a draw, so redraw does NOT re-set the geometry either.
   td_on_native_window_redraw_needed(&g_fake_activity, &g_fake_window);
   CHECK(td_native_window() == (void*)&g_fake_window);
-  CHECK(g_window_lock_count == 0);
-  CHECK(g_window_unlock_count == 0);
+  CHECK(g_window_lock_count == 1);
+  CHECK(g_window_unlock_count == 1);
   for (int i = 0; i < 16; ++i)
-    CHECK(g_fake_window.pixels[i] == 0xDEADBEEFu);
+    CHECK(g_fake_window.pixels[i] == 0xFF000000u);
   CHECK(g_window_set_geometry_count == 1);
 
-  // RGB_565 8x4, stride 8: still no lock/unlock, no fill — but the
-  // D-INT-78 geometry call reformats the window to RGBA_8888 (the
-  // device case: 1216x2688 format 4 -> format 1).
+  // RGB_565 8x4, stride 8: the D-INT-78 geometry call reformats
+  // the window to RGBA_8888 BEFORE the draw (the device case:
+  // 1216x2688 format 4 -> format 1), so the first frame fills as
+  // RGBA (0xFF000000), not the RGB_565 all-zeros path.
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 8;
   g_fake_window.height = 4;
@@ -1991,17 +1994,18 @@ static void test_native_window(void) {
   g_fake_window.stride = 8;
   for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
-  CHECK(g_window_lock_count == 0);
-  CHECK(g_window_unlock_count == 0);
+  CHECK(g_window_lock_count == 2);
+  CHECK(g_window_unlock_count == 2);
   for (int i = 0; i < 16; ++i)
-    CHECK(g_fake_window.pixels[i] == 0xDEADBEEFu);
+    CHECK(g_fake_window.pixels[i] == 0xFF000000u);
   CHECK(g_window_set_geometry_count == 2);
   CHECK(g_window_set_geometry_format == 1);
   CHECK(g_fake_window.format == 1);
 
-  // Unknown format: same — the window is stored, the buffer is
-  // never touched, no crash. The geometry call normalizes the
-  // format to RGBA_8888 instead of leaving the unknown value.
+  // Unknown format: the geometry call normalizes it to RGBA_8888,
+  // so the frame fills as RGBA (the unknown-format no-fill branch
+  // in td_draw_first_frame is now only reachable when the weak
+  // setBuffersGeometry symbol is missing — defense in depth).
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 4;
   g_fake_window.height = 4;
@@ -2009,15 +2013,16 @@ static void test_native_window(void) {
   g_fake_window.stride = 4;
   for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
-  CHECK(g_window_lock_count == 0);
-  CHECK(g_window_unlock_count == 0);
-  CHECK(g_fake_window.pixels[0] == 0xDEADBEEFu);
+  CHECK(g_window_lock_count == 3);
+  CHECK(g_window_unlock_count == 3);
+  CHECK(g_fake_window.pixels[0] == 0xFF000000u);
   CHECK(g_window_set_geometry_count == 3);
   CHECK(g_fake_window.format == 1);
 
-  // A lock that would fail is never attempted: no lock, no unlock,
-  // no fill, no crash; the window is still stored. The geometry
-  // call still happens first (it does not touch the buffer).
+  // A lock that would fail: the lock IS attempted (once), no
+  // unlock, no fill, no crash; the window is still stored. The
+  // geometry call still happens first (it does not touch the
+  // buffer).
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 4;
   g_fake_window.height = 4;
@@ -2025,24 +2030,32 @@ static void test_native_window(void) {
   g_fake_window.stride = 4;
   g_fake_window.lock_ret = -11;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
-  CHECK(g_window_lock_count == 0);
-  CHECK(g_window_unlock_count == 0);
+  CHECK(g_window_lock_count == 4);
+  CHECK(g_window_unlock_count == 3);
   CHECK(td_native_window() == (void*)&g_fake_window);
   CHECK(g_window_set_geometry_count == 4);
   CHECK(g_fake_window.format == 1);
 
   // Geometry failure is fail-open: a warning is logged, the window
-  // is still stored, the format is left as-is (no crash).
+  // is still stored, the format is left as-is — and the first frame
+  // is then drawn in the ORIGINAL format (RGB_565 all-zeros path).
   memset(&g_fake_window, 0, sizeof(g_fake_window));
   g_fake_window.width = 4;
   g_fake_window.height = 4;
   g_fake_window.format = 4;  // RGB_565
   g_fake_window.stride = 4;
   g_window_set_geometry_ret = -22;
+  for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
   td_on_native_window_created(&g_fake_activity, &g_fake_window);
   CHECK(g_window_set_geometry_count == 5);
   CHECK(g_fake_window.format == 4);
   CHECK(td_native_window() == (void*)&g_fake_window);
+  CHECK(g_window_lock_count == 5);
+  CHECK(g_window_unlock_count == 4);
+  // RGB_565 fill writes width*bpp = 8 bytes per row, 4 rows = 32
+  // bytes = 8 uint32 entries; the rest keeps the poison.
+  for (int i = 0; i < 8; ++i) CHECK(g_fake_window.pixels[i] == 0u);
+  CHECK(g_fake_window.pixels[8] == 0xDEADBEEFu);
   g_window_set_geometry_ret = 0;
 
   // Destroyed clears the stored window; a different window does not.
@@ -4171,9 +4184,11 @@ int main(void) {
   CHECK(strstr(logbuf,
                "input pump: motion event consumed by preDispatch") !=
         NULL);
-  // D-INT-75: no first frame is drawn any more, so the log line is
-  // gone; its absence is the regression assertion.
-  CHECK(strstr(logbuf, "native window: first frame") == NULL);
+  // D-INT-78: the creation first frame is back (the D-INT-75
+  // experiment exonerated it) — the log line is present again,
+  // drawn in the new RGBA_8888 format.
+  CHECK(strstr(logbuf, "native window: first frame 4 x 4 format 1") !=
+        NULL);
   // D-INT-77: window geometry + buffer format ARE logged on creation
   // (the fake window is 4x4 RGBA_8888 at the first created call).
   CHECK(strstr(logbuf, "native window: 4 x 4 format 1") != NULL);

@@ -1395,12 +1395,85 @@ static void td_on_input_queue_destroyed_android(ANativeActivity* activity,
 // 再绘首帧——运行时只接管窗口（记指针、供输入泵与窗口查询用），
 // 不再向 surface 提交任何 buffer。若 WebView 出现，黑帧即盖子；
 // 若仍黑，黑帧无罪，下一步查 View/surface 管线。
+// D-INT-78: 实验结果是黑帧无罪（15:34 复验仍黑屏），且真因已定
+// （ViewRootImpl 在 RGB_565 窗口里 0 帧，与首帧无关）。故创建时
+// 的首帧恢复绘制：它是 D-INT-69 为去 DRAW_PENDING 而设的，纯
+// 原生活动（keytouch，无 View、无 ViewRootImpl 首绘）靠它消启
+// 动窗口、拿到输入焦点；D-INT-75 把它拿掉后重打 keytouch 会丢
+// 触摸。创建时仍绘的安全性见 D-INT-73（窗口新建时 View 尚未渲
+// 染进该 surface；且 webview 在页面加载完后强制 invalidate/
+// requestLayout，首帧是瞬态的）。redraw 时仍不绘（D-INT-73）。
 // 注意：首帧本是 D-INT-69 为去 DRAW_PENDING 而绘（触摸）。本轮
 // 只重打 webview-demo（不依赖触摸），keytouch-demo 不重打、
 // 不受影响；若实验证实黑帧是盖子、正式修为不绘，须另案处理纯
 // 原生活动的 DRAW_PENDING（例如仅无 View 时绘首帧）。
 // ---------------------------------------------------------------------------
 static void* g_td_native_window = NULL;
+
+#ifdef __ANDROID__
+static int td_native_window_fns_available(void) { return 1; }
+#else
+static int td_native_window_fns_available(void) {
+  return ANativeWindow_getWidth != NULL && ANativeWindow_getHeight != NULL &&
+         ANativeWindow_lock != NULL && ANativeWindow_unlockAndPost != NULL;
+}
+#endif
+
+// Fill the window's current buffer with opaque black and post it.
+// Unknown pixel format: skip (log), never crash. Returns 1 on a
+// posted frame, 0 otherwise. (D-INT-78: restored from the D-INT-75
+// removal — the experiment exonerated the frame, and pure-native
+// activities need it to dismiss the starting window; see the
+// header comment above.)
+static int td_draw_first_frame(void* window) {
+  if (window == NULL || !td_native_window_fns_available()) return 0;
+  ANativeWindow* w = (ANativeWindow*)window;
+  int32_t width = ANativeWindow_getWidth(w);
+  int32_t height = ANativeWindow_getHeight(w);
+  if (width <= 0 || height <= 0) {
+    td_log(1, "native window: bad size %d x %d, skip first frame",
+           (int)width, (int)height);
+    return 0;
+  }
+  ANativeWindow_Buffer buf;
+  memset(&buf, 0, sizeof(buf));
+  if (ANativeWindow_lock(w, &buf, NULL) != 0 || buf.bits == NULL) {
+    td_log(1, "native window: lock failed, skip first frame");
+    return 0;
+  }
+  // The buffer's format decides the fill: RGB_565/RGB_888 black is
+  // all zeros; RGBA_8888/RGBX_8888 needs an opaque alpha byte
+  // (0xFF000000 per pixel) or the window stays transparent and the
+  // starting window shows through. Stride is in pixels; rows are
+  // filled width-wide, padding left untouched.
+  int drawn = 0;
+  if (buf.format == 4 /* WINDOW_FORMAT_RGB_565 */ ||
+      buf.format == 3 /* WINDOW_FORMAT_RGB_888 */) {
+    int bpp = (buf.format == 4) ? 2 : 3;
+    for (int32_t y = 0; y < buf.height; ++y) {
+      memset((char*)buf.bits + (size_t)y * (size_t)buf.stride * (size_t)bpp,
+             0, (size_t)buf.width * (size_t)bpp);
+    }
+    drawn = 1;
+  } else if (buf.format == 1 /* WINDOW_FORMAT_RGBA_8888 */ ||
+             buf.format == 2 /* WINDOW_FORMAT_RGBX_8888 */) {
+    for (int32_t y = 0; y < buf.height; ++y) {
+      uint32_t* row = (uint32_t*)((char*)buf.bits +
+                                  (size_t)y * (size_t)buf.stride * 4);
+      for (int32_t x = 0; x < buf.width; ++x) row[x] = 0xFF000000u;
+    }
+    drawn = 1;
+  } else {
+    td_log(1, "native window: unknown format %d, skip first frame",
+           (int)buf.format);
+  }
+  ANativeWindow_unlockAndPost(w);
+  if (drawn) {
+    td_log(0, "native window: first frame %d x %d format %d",
+           (int)width, (int)height, (int)buf.format);
+  }
+  return drawn;
+}
 
 void* td_native_window(void) { return g_td_native_window; }
 
@@ -1435,12 +1508,12 @@ void td_on_native_window_created(void* activity, void* window) {
   }
   // D-INT-77: log the window geometry + buffer format on creation.
   // The format was only visible in the old first-frame log (D-INT-69:
-  // the device window reads RGB_565 = 4); with the first frame gone
-  // (D-INT-75) it vanished from logs. It is the one window property
-  // AsterUI explicitly sets (RGBA_8888 = 1 via setBuffersGeometry)
-  // and TieDirect never touches, so it belongs in every device log
-  // while V8 is diagnosed. Weak symbols are NULL-checked: a host
-  // build without libandroid simply skips the line.
+  // the device window reads RGB_565 = 4). It is the one window
+  // property AsterUI explicitly sets (RGBA_8888 = 1 via
+  // setBuffersGeometry) and TieDirect only started touching in
+  // D-INT-78, so it belongs in every device log while V8 is
+  // diagnosed. Weak symbols are NULL-checked: a host build without
+  // libandroid simply skips the line.
   if (ANativeWindow_getWidth != NULL && ANativeWindow_getHeight != NULL &&
       ANativeWindow_getFormat != NULL) {
     td_log(0, "native window: %d x %d format %d",
@@ -1448,7 +1521,11 @@ void td_on_native_window_created(void* activity, void* window) {
            (int)ANativeWindow_getHeight((ANativeWindow*)window),
            (int)ANativeWindow_getFormat((ANativeWindow*)window));
   }
-  // D-INT-75: 不再绘首帧（见上）。只记指针，不 lock/unlock。
+  // D-INT-78: draw the creation first frame again (restored; the
+  // D-INT-75 experiment exonerated it). After the D-INT-78 geometry
+  // call above the buffer is RGBA_8888, so the fill is opaque black
+  // 0xFF000000. Creation only — redraw stays frame-free (D-INT-73).
+  td_draw_first_frame(window);
 }
 
 void td_on_native_window_destroyed(void* activity, void* window) {
@@ -1461,9 +1538,9 @@ void td_on_native_window_redraw_needed(void* activity, void* window) {
   (void)activity;
   if (window == NULL) return;
   g_td_native_window = window;
-  // D-INT-73/75: 创建与 redraw 均不再绘首帧黑帧。View 应用由框架
-  // 重绘 View；原生侧再绘不透明黑会盖住 WebView 已渲染的内容，
-  // 而 15:01 的 V8 log 证明 redraw 黑帧不是盖子（见上）。
+  // D-INT-73: redraw 时不再绘首帧黑帧（创建时仍绘，见上）。
+  // View 应用由框架重绘 View；原生侧再绘不透明黑会盖住 WebView
+  // 已渲染的内容（V8 真机实证：redraw 黑帧曾是盖子）。
 }
 
 #ifdef __ANDROID__
