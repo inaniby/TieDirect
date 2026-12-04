@@ -1068,6 +1068,66 @@ static void test_emit_synthetic_classes() {
   CHECK(bytes == bytes2);
 }
 
+// D-INT-74: 匿名类捕获包围活动实例（__capref_<N>）时，捕获字段类型、
+// 构造器形参与 <init> 描述符里的活动链类必须改写为载体二进制名，
+// 否则 ART 校验 run() 时无法对无 class_def 的 Tiecode 活动类证
+// assignability，+10 落不到计数字段（V17 探针 2 = 0）。
+static IrModule make_synth_ir_activity_capture() {
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"主.t"};
+  // 活动类（在活动链内）：示例.代码演示.代码演示 : 结绳.安卓.活动。
+  IrClass activity;
+  activity.qualified_name = "示例.代码演示.代码演示";
+  activity.base_name = "结绳.安卓.活动";
+  ir.classes.push_back(activity);
+  IrSyntheticClass sc;
+  sc.qualified_name = "示例.代码演示.代码演示$1";
+  sc.super_name = "java.lang.Object";
+  sc.interfaces = {"java.lang.Runnable"};
+  IrField capref;
+  capref.name = "__capref_0";
+  capref.type = w3_class_type("示例.代码演示.代码演示");
+  sc.captured_fields = {capref};
+  IrFunction run;
+  run.qualified_name = "示例.代码演示.代码演示$1.run";
+  run.class_name = "示例.代码演示.代码演示$1";
+  run.signature.return_type = w3_void_type();
+  run.signature.has_this = true;
+  run.signature.this_type = w3_class_type("示例.代码演示.代码演示$1");
+  run.signature.name = "run";
+  run.signature.qualified_name = "示例.代码演示.代码演示$1.run";
+  run.params = {
+      IrParam{"本对象", w3_class_type("示例.代码演示.代码演示$1"), 0}};
+  run.range = make_range(0, 10, 1);
+  sc.methods.push_back(run);
+  ir.synthetic_classes.push_back(sc);
+  return ir;
+}
+
+static void test_dint74_activity_capture_carrier() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir_activity_capture();
+  DexBackend backend(ir, nullptr, diags);
+  DexFile dex = backend.emit_dex();
+  CHECK(!diags.has_errors());
+  if (diags.has_errors()) return;
+  CHECK(!dex.bytes.empty());
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+            "D-INT-74 DEX must pass the independent verifier");
+  std::vector<dextest::TestMethod> methods =
+      dextest::parse_methods(dex.bytes);
+  const dextest::TestMethod* init = find_class_method(
+      methods, "L示例/代码演示/代码演示$1;", "<init>");
+  CHECK(init != nullptr);
+  if (init == nullptr) return;
+  // 捕获字段类型与构造器形参均为载体（非 Tiecode 源码类）。
+  CHECK_MSG(init->descriptor ==
+                "(Lcom/example/demo/TieDirectActivity;)V",
+            "D-INT-74: __capref_0 / <init> param must be the carrier");
+}
+
 static void test_emit_iput_self_check() {
   // <init> 的 iput 字段索引越界 → 发射器自验项 61（TD-D-114）。
   Diagnostics diags;
@@ -1597,6 +1657,7 @@ int main() {
   test_emit_try();
   test_emit_try_self_check();
   test_emit_synthetic_classes();
+  test_dint74_activity_capture_carrier();  // D-INT-74：捕获字段改载体
   test_emit_iput_self_check();
   // 第 3 段 W5：E-1–E-7 查漏补缺。
   test_debug_info_encoder_multi_point();

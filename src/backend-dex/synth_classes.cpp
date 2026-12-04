@@ -37,6 +37,28 @@ constexpr uint32_t kAccProtected = 0x4;
 constexpr uint32_t kAccStatic = 0x8;
 constexpr uint32_t kAccConstructor = 0x10000;
 
+// D-INT-74: 活动链类 -> 载体类的类型描述符重映射。包围实例经
+// __capref_<N> 捕获（D-INT-65 按引用捕获），在运行期是载体
+// Activity 对象；但语义层给的类型是 Tiecode 源码活动类（DEX 里
+// 无 class_def），描述符写成 L示例/...; 后，ART 校验匿名类 run()
+// 时无法对未解析类型证 assignability（iget
+// TieDirectActivity.计数 的对象类型未解析），类/方法被拒、+10
+// 落不到计数字段（V17 探针 2 = 0）。与 D-INT-56 的字段声明类改
+// 写同理：捕获字段类型与构造器形参里的活动链类一律改写为载体二
+// 进制名。$code 方法签名不改写（native JNI 描述符须与之匹配，
+// 字符串表由 IR builder 填充、不知载体；$code 传 Tiecode 类型
+// 值给载体类型构造器形参时，ART 对未解析类型无法证伪即放行、
+// 运行期实查）。非活动链类原样返回；无载体上下文时不改写
+// （fail-closed）。
+std::string carrier_type_descriptor(const IrType& t,
+                                    const DexCodeContext& ctx) {
+  if (t.kind == IrTypeKind::Class && !ctx.carrier_binary.empty()) {
+    for (const std::string& a : ctx.activity_classes)
+      if (a == t.qualified_name) return "L" + ctx.carrier_binary + ";";
+  }
+  return ir_type_descriptor(t);
+}
+
 // 35c invoke: unit0 = opcode | (G << 8) | (A << 12); unit2 holds the
 // first four argument registers (C-13 half-byte rule, D-INT-38).
 uint16_t invoke_unit0(uint16_t opcode, int arg_count, int reg_g) {
@@ -175,7 +197,9 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
     for (const std::string& iface : sc.interfaces)
       cls.interfaces.push_back(dotted_to_binary(iface));
     for (const IrField& f : sc.captured_fields) {
-      std::string desc = ir_type_descriptor(f.type);
+      // D-INT-74: 捕获字段类型走载体重映射（__capref_<N> 是载体
+      // Activity 对象，不得写成无 class_def 的 Tiecode 源码类）。
+      std::string desc = carrier_type_descriptor(f.type, activity_ctx);
       if (desc.empty()) {
         diags.error("TD-D-107",
                     "合成字段类型无 DEX 描述符： " + binary + "." + f.name,
@@ -192,17 +216,17 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
     // 字段（顺序即参数顺序）。
     std::string super_ctor_desc = "(";
     for (const IrType& t : sc.super_ctor_arg_types)
-      super_ctor_desc += ir_type_descriptor(t);
+      super_ctor_desc += carrier_type_descriptor(t, activity_ctx);
     super_ctor_desc += ")V";
     {
       std::string desc = "(";
       std::vector<IrType> all_params;
       for (const IrType& t : sc.super_ctor_arg_types) {
-        desc += ir_type_descriptor(t);
+        desc += carrier_type_descriptor(t, activity_ctx);
         all_params.push_back(t);
       }
       for (const IrField& f : sc.captured_fields) {
-        desc += ir_type_descriptor(f.type);
+        desc += carrier_type_descriptor(f.type, activity_ctx);
         all_params.push_back(f.type);
       }
       desc += ")V";
@@ -227,6 +251,8 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
     // Functional method(s): compiled from the IR body (第 3 段 W4;
     // W3 桩体已替换为真 Dalvik 码）。
     for (const IrFunction& fn : sc.methods) {
+      // D-INT-74: 功能方法签名不改写（接口方法签名须与接口一致；
+      // run() 本无类参数）。捕获字段与构造器形参的改写见上。
       std::string desc = ir_signature_descriptor(fn.signature);
       if (desc.empty()) {
         diags.error("TD-D-107",
@@ -337,6 +363,12 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
     cls.binary_name = binary;
     cls.super_name = "java/lang/Object";
     for (const IrFunction& fn : holder.methods) {
+      // D-INT-74: $code 方法签名不改写（包围形参仍为 Tiecode
+      // 类）。native 侧 JNI 查表描述符由 IR 签名生成，字符串表由
+      // IR builder 填充（不知载体），改写后 native 侧查不到新描
+      // 述符串。$code$N 调构造器时传 Tiecode 类型值给载体类型形
+      // 参——ART 校验器对未解析类型无法证伪即放行（运行期实查，
+      // 实参确为载体）。捕获字段与构造器形参的改写见上。
       std::string desc = ir_signature_descriptor(fn.signature);
       if (desc.empty()) {
         diags.error("TD-D-107",
@@ -374,6 +406,23 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
 // Field fixup。找不到引用由 patch_carrier_refs 报 TD-D-109。
 bool fill_synthetic_methods(CarrierSet& skeleton, const IrModule& ir,
                             Diagnostics& diags) {
+  // D-INT-74: 捕获字段的 <init> 体 fixup 须与字段定义一致——活动
+  // 链类改写为载体（上下文与 attach_synthetic_classes 同理）。
+  DexCodeContext activity_ctx;
+  {
+    std::vector<std::string> chain = activity_chain_classes(ir);
+    if (!chain.empty()) {
+      for (const CarrierClass& cls : skeleton.classes) {
+        const std::string& b = cls.binary_name;
+        if (b.size() >= 18 &&
+            b.compare(b.size() - 18, 18, "/TieDirectActivity") == 0) {
+          activity_ctx.activity_classes = chain;
+          activity_ctx.carrier_binary = b;
+          break;
+        }
+      }
+    }
+  }
   for (CarrierClass& cls : skeleton.classes) {
     const IrSyntheticClass* sc = find_synthetic(ir, cls.binary_name);
     if (sc == nullptr) continue;
@@ -443,11 +492,12 @@ bool fill_synthetic_methods(CarrierSet& skeleton, const IrModule& ir,
       for (size_t i = 0; i < sc->captured_fields.size(); ++i) {
         const IrField& f = sc->captured_fields[i];
         code.push_back(field22c_unit0(iput_opcode(f.type), reg, 0));
+        // D-INT-74: 字段引用类型走载体重映射（与字段定义一致）。
         m.ref_fixups.push_back(DexRefFixup{
             DexRefFixup::Kind::Field,
             static_cast<uint32_t>(code.size()),
             class_descriptor(cls.binary_name), f.name,
-            ir_type_descriptor(f.type), ""});
+            carrier_type_descriptor(f.type, activity_ctx), ""});
         code.push_back(0);  // 字段引用占位
         reg += ir_type_width(f.type);
       }

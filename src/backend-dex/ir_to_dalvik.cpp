@@ -353,6 +353,23 @@ class Compiler {
     return class_descriptor(dotted_to_binary(dotted));
   }
 
+  // D-INT-74: the DEX type descriptor for a field access's value
+  // type. A captured enclosing instance (__capref_<N>) is a carrier
+  // Activity object at runtime, but the IR type is the Tiecode
+  // activity class (no class_def); the field reference's type must
+  // name the carrier, matching the field definition emitted by
+  // attach_synthetic_classes (same remap). Non-activity types are
+  // unchanged; no context = no rewrite (fail-closed).
+  std::string field_type_descriptor(const IrType& t) const {
+    if (context_ != nullptr && t.kind == IrTypeKind::Class &&
+        !context_->carrier_binary.empty()) {
+      for (const std::string& a : context_->activity_classes)
+        if (a == t.qualified_name)
+          return "L" + context_->carrier_binary + ";";
+    }
+    return ir_type_descriptor(t);
+  }
+
   // ---- register allocation ----
   std::map<uint32_t, uint16_t> slot_reg_;
   std::map<uint32_t, uint16_t> temp_reg_;
@@ -1253,7 +1270,9 @@ class Compiler {
     } else {
       value_type = inst.operands[1].type;
     }
-    field_type = ir_type_descriptor(value_type);
+    // D-INT-74: 字段类型走载体重映射（与字段定义一致；见
+    // field_type_descriptor）。
+    field_type = field_type_descriptor(value_type);
     if (field_type.empty()) {
       error(inst.range, "字段类型无 DEX 描述符");
       return;
@@ -2172,11 +2191,13 @@ class Compiler {
     for (size_t i = 0; i < inst.operands.size(); ++i) {
       std::string td;
       if (i < sc->super_ctor_arg_types.size()) {
-        td = ir_type_descriptor(sc->super_ctor_arg_types[i]);
+        // D-INT-74: 构造器描述符走载体重映射（与构造器定义一致；
+        // 捕获实参是载体对象，父类构造实参亦然）。
+        td = field_type_descriptor(sc->super_ctor_arg_types[i]);
       }
       // 记录类型为 void（sema 未写回，极罕见）时退回实参类型。
       if (td.empty() || td == "V") {
-        td = ir_type_descriptor(inst.operands[i].type);
+        td = field_type_descriptor(inst.operands[i].type);
       }
       if (td.empty()) {
         error(inst.range, "合成类构造器参数无 DEX 描述符");
