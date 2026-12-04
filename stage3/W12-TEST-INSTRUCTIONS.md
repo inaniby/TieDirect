@@ -16,7 +16,7 @@
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 99,389 | `b9938f79a868fb13` | `com.example.webviewdemo` |
+| `webview-demo.apk` | 98,261 | `24c9bd69b18d3501` | `com.example.webviewdemo` |
 | `tts-demo.apk` | 93,342 | `bb7abe631473fd40` | `com.example.ttsdemo` |
 | `overlay-demo.apk` | 85,122 | `7d2563a3e1b48d48` | `com.example.overlaydemo` |
 | `permission-demo.apk` | 88,706 | `eca7f0d91e1d6b9` | `com.example.permissiondemo` |
@@ -36,11 +36,11 @@
 
 ## 暂缓（不要测）
 
-- **V10 TTS 正常路径**：NX789J 无 TTS 引擎（负向路径已过）。用户另有一台有“文字转语音输出”的手机，但 2026-12-04 12:55 在那台上测仍是 `tts init status -1` → `语音合成失败`。根因已定（D-INT-72）：清单缺 Android 11+ 包可见性 `<queries>`（旧包 aapt2 验得 queries 出现 0 次），TextToSpeech 绑不上引擎。修复：新增 `@附加能力("语音合成")` 语法（capabilities.def 的 tts 行把 `<queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>` 写进清单），并修 driver 用 CLI `--capability` 覆盖源码能力的 bug（源码能力曾被整个丢掉）。新包 SHA `bb7abe63…`（93,342 字节），主机已验清单含 TTS_SERVICE。**请在有 TTS 引擎的那台手机上重测**：装新包、启动、抓 log，预期 `语音合成就绪` → `语音朗读开始` → `语音朗读完成`（不再是 `tts init status -1` / `语音合成失败`）。
+- **V10 TTS 正常路径**：NX789J 无 TTS 引擎（负向路径已过）。用户另有一台有“文字转语音输出”的手机，但 2026-12-04 12:55 在那台上测仍是 `tts init status -1` → `语音合成失败`。根因已定（D-INT-72）：清单缺 Android 11+ 包可见性 `<queries>`（旧包 aapt2 验得 queries 出现 0 次），TextToSpeech 绑不上引擎。修复：新增 `@附加能力("语音合成")` 语法（capabilities.def 的 tts 行把 `<queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>` 写进清单），并修 driver 用 CLI `--capability` 覆盖源码能力的 bug（源码能力曾被整个丢掉）。新包 SHA `bb7abe63…`（93,342 字节），主机已验清单含 TTS_SERVICE。**请在有 TTS 引擎的那台手机上重测**：装新包、启动、抓 log，预期 `语音合成就绪` → `语音朗读开始` → `语音朗读完成`（不再是 `tts init status -1` / `语音合成失败`）。2026-12-04 15:08 用户在有引擎的手机上测：**已过**——log：`tts init status 0` → `语音合成就绪` → `语音朗读开始 u1` → `语音朗读完成 u1`，用户听到“你好”语音播报。D-INT-72 真机确认修好。
 
 ## 现在能测的
 
-### V8/V9 — WebView + JS 桥（`webview-demo.apk`）【待测，D-INT-73 修复新包】
+### V8/V9 — WebView + JS 桥（`webview-demo.apk`）【待测，D-INT-75 诊断新包】
 
 测什么：WebView 显示 data: URL 页面、JS 桥调通。
 
@@ -49,7 +49,7 @@
 3. 屏幕应有大标题 `你好TieDirect`，下面 `你好 世界|普通方法不可达`；log 里找 `网页加载完毕` 与 `JS桥调用 问候 世界`。
 
 过：屏幕两行字都有、log 两行都有、无崩溃。
-当前状态：未过——2026-12-04 08:40 用户确认屏幕还是黑屏（此前凭 log 行判“已过”是错的，屏幕才是判据）。探针结果（D-INT-68，V8 log 11:54）：`探针 宽非零`、`探针 高非零`、`探针 可见` 三行全有，页面已加载、JS 桥已调通——不是布局、不是可见性，是渲染/合成问题（WebView 有尺寸、可见、内容已加载，但像素没到屏幕）。D-INT-70（`49f33a8`）：双保险——运行时首帧绘制（D-INT-69，`90d475f`，去启动窗口）+ WebView 设软件渲染层（`setLayerType(1, null)`，网页内容经 CPU 画进视图层级，绕过 GPU 合成路径）；log 里新增 `WebView 软件渲染已设置` 行确认新包在跑。等新包真机复验，仍以屏幕出现两行字为准，不只看 log。2026-12-04 14:10 复验：仍黑屏（截图 14:03:33 全黑）；log 证实两项修复都在包里（`WebView 软件渲染已设置`、`native window: first frame 1216 x 2688 format 4` 共 5 行），页面已加载、JS 桥已调通、探针宽非零/高非零/可见——均未见效。D-INT-73（`4d63e47`）：根因是 D-INT-69 的首帧黑帧与 WebView 共用同一 window surface、后提交的 buffer 盖住先提交的——黑帧在窗口创建与每次 `onNativeWindowRedrawNeeded` 都绘，而 WebView 内容 14:03:15.364 已渲染完，截图 14:03:33 时最后提交的 buffer 是 14:03:31 的黑帧。修为 `onNativeWindowRedrawNeeded` 不再绘黑帧（只更新窗口指针，由框架重绘 View）；窗口创建时仍绘（View 尚未渲染进 surface，安全）。新包 99,389 字节 SHA `b9938f79…`，待真机复验，仍以屏幕出现两行字为准。
+当前状态：未过——2026-12-04 08:40 用户确认屏幕还是黑屏（此前凭 log 行判“已过”是错的，屏幕才是判据）。探针结果（D-INT-68，V8 log 11:54）：`探针 宽非零`、`探针 高非零`、`探针 可见` 三行全有，页面已加载、JS 桥已调通——不是布局、不是可见性，是渲染/合成问题（WebView 有尺寸、可见、内容已加载，但像素没到屏幕）。D-INT-70（`49f33a8`）：双保险——运行时首帧绘制（D-INT-69，`90d475f`，去启动窗口）+ WebView 设软件渲染层（`setLayerType(1, null)`，网页内容经 CPU 画进视图层级，绕过 GPU 合成路径）；log 里新增 `WebView 软件渲染已设置` 行确认新包在跑。等新包真机复验，仍以屏幕出现两行字为准，不只看 log。2026-12-04 14:10 复验：仍黑屏（截图 14:03:33 全黑）；log 证实两项修复都在包里（`WebView 软件渲染已设置`、`native window: first frame 1216 x 2688 format 4` 共 5 行），页面已加载、JS 桥已调通、探针宽非零/高非零/可见——均未见效。D-INT-73（`4d63e47`）：根因是 D-INT-69 的首帧黑帧与 WebView 共用同一 window surface、后提交的 buffer 盖住先提交的——黑帧在窗口创建与每次 `onNativeWindowRedrawNeeded` 都绘，而 WebView 内容 14:03:15.364 已渲染完，截图 14:03:33 时最后提交的 buffer 是 14:03:31 的黑帧。修为 `onNativeWindowRedrawNeeded` 不再绘黑帧（只更新窗口指针，由框架重绘 View）；窗口创建时仍绘（View 尚未渲染进 surface，安全）。新包 99,389 字节 SHA `b9938f79…`，待真机复验，仍以屏幕出现两行字为准。2026-12-04 15:04 真机复验：仍黑屏；log 证实 D-INT-73 已生效（`native window: first frame` 只剩 1 行创建时的，redraw 黑帧没了），页面已加载、JS 桥已调通、探针宽非零/高非零/可见——仍未见效。诊断中（D-INT-75：须判定创建时那一次黑首帧是否就是盖子，或 WebView 像素根本没到 surface）。2026-12-04 15:31 诊断包已出（D-INT-75，提交 `f3585ac`）：创建与 redraw 均不再绘首帧——运行时只接管窗口（记指针）、不再向 surface 提交任何 buffer；新包 98,261 字节 SHA `24c9bd69…`。log 里将不再有任何 `native window: first frame` 行（可据此确认新包在跑；其余 log 行不变）。判据：屏幕出现两行字 → 创建时那一次黑首帧就是盖子；仍黑屏 → 黑帧无罪，下一步查 View/surface 管线。注意：keytouch-demo 未重打（仍为 `ff7d79c6…`，含首帧），V16 不受影响。
 
 ### V12 — multidex（`multidex-demo.apk`）【已过】
 
@@ -113,7 +113,7 @@
 
 当前状态：未过——2026-12-04 12:03 真机 log：探针结果已定性，`input pump: motion event action=...` 行完全没有、也没有 `consumed by preDispatch` 行，而按键 `按键按下` 正常分发 3 次。结论：motion 根本没到泵，不是泵的 MOTION 分支问题，也不是 preDispatch 吃掉，丢在窗口/输入通道层。D-INT-69（`90d475f`）：AOSP 源码核查——`Layer::fillInputInfo` 明确允许 layer 在首个 buffer 提交前接收输入（`canReceiveInput()` 而非 `isVisible()`）、`ViewRootImpl` 管线无条件把 motion 发进原生队列、模态窗口的可触摸区是整个显示区；故应用内管线无误，断点在设备分发器/ROM 层。修复：运行时接管原生窗口（onNativeWindowCreated/Destroyed/RedrawNeeded）并绘制首帧不透明黑（去掉最后一个异常的应用内状态：窗口此前从未被接管、从未绘制、恒处 DRAW_PENDING，启动窗口永不消失；同时该首帧也是 V8 黑屏的同一嫌疑点）。另备有标准 NDK 对照样例 `~/workspace/dint69/stock-sample/stocktouch-demo.apk`（33,214 字节，SHA `cb7e65b4…`，纯 native_app_glue，无 TieDirect 代码，同清单形态）：若此包点屏有 `stock: motion` 行而 keytouch 仍无，则断点在 TieDirect 侧；若此包也无 motion 行，则断点确认为设备/ROM 侧。2026-12-04 14:10：用户称“应该是可以了”，且传回的 keytouch-demo APK 经 SHA 核对与新包（ff7d79c6…）逐字节同，确是新包；但无 V16 log，无法确认 `触摸按下`，已请用户补发 log 再判。2026-12-04 14:12 用户补发 V16-1 log：**已过**——`input pump: motion event action=0` 到泵，`触摸按下` 共 9 次（每次点按一行），音量键 `按键按下` 4 次，BACK 退出。D-INT-69 真机确认修好（运行时接管原生窗口并绘首帧后 motion 到泵）。
 
-### V17 — @code A（`code-a-demo.apk`）【待测，修复新包】
+### V17 — @code A（`code-a-demo.apk`）【已过】
 
 测什么：含 try-catch、匿名类、生命周期覆写的 @code 程序在真机上跑通。
 
@@ -123,7 +123,7 @@
 
 过：有 `计数 11`、无崩溃。
 
-当前状态：未过——2026-12-04 12:03 真机 log：仍只有 `计数不对`，没有 `计数 11`，无 VerifyError、无崩溃。D-INT-65 + D-INT-66 的主机反汇编曾称计数链 0→-1→0→10→11，但真机不同意，以真机为准。D-INT-71 已加探针（新包 SHA `d043b06a…`，92,993 字节）：演示源码在 try-catch-finally 之后打 `探针1 计数X`（应为 0）、在 Runnable run 之后打 `探针2 计数X`（应为 10）、最终检查扩展为 `计数不对 实际X`。请回传完整 log（含两行探针），按探针值定位偏离的一步：探针1≠0 → 块1（try-catch-finally）有问题；探针1=0、探针2≠10 → 块2（Runnable 捕获/run）有问题；探针2=10 但最终≠11 → 结绳 +1 或最终检查有问题。主机侧已核：DEX 的 $code$0/$code$1 逻辑正确、原生调 $code 的 JNI 调用正确无异常、原生字段读写（载体）正确、实例一致——主机反汇编不能当修好的证据，以探针真机值为准。2026-12-04 14:10 真机 log（V17-1）：探针定性——`探针1 计数0`（块1 正确，应为 0）、`探针2 计数0`（块2 错误，应为 10）、`计数不对 实际1`（最终 +1 正常，0+1=1）。结论：Runnable 的 +10 没落到计数字段上，D-INT-65 的按引用捕获修在真机上没生效。D-INT-74：根因是匿名类 `__capref_0` 捕获字段的类型写成了 DEX 里无 class_def 的 Tiecode 源码活动类（`L示例/代码演示/代码演示;`），ART 校验 run() 时无法对未解析类型证 assignability，`iget TieDirectActivity.计数` 的对象类型未解析，类/方法被拒、+10 落不到字段。修为捕获字段类型、构造器形参、`<init>` 体 fixup 与方法体内字段引用里的活动链类一律改写为载体二进制名（`Lcom/example/codeademo/TieDirectActivity;`）；$code 方法签名不改写（native JNI 描述符须与之匹配，字符串表由 IR builder 填充、不知载体；$code 传 Tiecode 类型值给载体类型构造器形参时 ART 对未解析类型无法证伪即放行、运行期实查）。主机 dexdump 已核：字段定义/引用/`<init>` 描述符均为载体，run() 读载体字段，$code$1 签名仍 Tiecode。新包 93,005 字节 SHA `81364770…`，待真机复验，预期 `探针2 计数10` + `计数 11`。
+当前状态：未过——2026-12-04 12:03 真机 log：仍只有 `计数不对`，没有 `计数 11`，无 VerifyError、无崩溃。D-INT-65 + D-INT-66 的主机反汇编曾称计数链 0→-1→0→10→11，但真机不同意，以真机为准。D-INT-71 已加探针（新包 SHA `d043b06a…`，92,993 字节）：演示源码在 try-catch-finally 之后打 `探针1 计数X`（应为 0）、在 Runnable run 之后打 `探针2 计数X`（应为 10）、最终检查扩展为 `计数不对 实际X`。请回传完整 log（含两行探针），按探针值定位偏离的一步：探针1≠0 → 块1（try-catch-finally）有问题；探针1=0、探针2≠10 → 块2（Runnable 捕获/run）有问题；探针2=10 但最终≠11 → 结绳 +1 或最终检查有问题。主机侧已核：DEX 的 $code$0/$code$1 逻辑正确、原生调 $code 的 JNI 调用正确无异常、原生字段读写（载体）正确、实例一致——主机反汇编不能当修好的证据，以探针真机值为准。2026-12-04 14:10 真机 log（V17-1）：探针定性——`探针1 计数0`（块1 正确，应为 0）、`探针2 计数0`（块2 错误，应为 10）、`计数不对 实际1`（最终 +1 正常，0+1=1）。结论：Runnable 的 +10 没落到计数字段上，D-INT-65 的按引用捕获修在真机上没生效。D-INT-74：根因是匿名类 `__capref_0` 捕获字段的类型写成了 DEX 里无 class_def 的 Tiecode 源码活动类（`L示例/代码演示/代码演示;`），ART 校验 run() 时无法对未解析类型证 assignability，`iget TieDirectActivity.计数` 的对象类型未解析，类/方法被拒、+10 落不到字段。修为捕获字段类型、构造器形参、`<init>` 体 fixup 与方法体内字段引用里的活动链类一律改写为载体二进制名（`Lcom/example/codeademo/TieDirectActivity;`）；$code 方法签名不改写（native JNI 描述符须与之匹配，字符串表由 IR builder 填充、不知载体；$code 传 Tiecode 类型值给载体类型构造器形参时 ART 对未解析类型无法证伪即放行、运行期实查）。主机 dexdump 已核：字段定义/引用/`<init>` 描述符均为载体，run() 读载体字段，$code$1 签名仍 Tiecode。新包 93,005 字节 SHA `81364770…`，待真机复验，预期 `探针2 计数10` + `计数 11`。2026-12-04 15:04 真机 log（V17_69）：**已过**——`探针1 计数0`、`探针2 计数10`、`计数 11` 全对。D-INT-74 真机确认修好。
 
 ### V18 — v2/v3 验签（`tampered-v2.apk`）【此机不可测，关闭】
 
