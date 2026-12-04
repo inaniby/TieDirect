@@ -62,7 +62,11 @@ ALLOWED_UNDEFINED = {
     # (ANativeWindow_getWidth/getHeight/lock/unlockAndPost, weak in
     # td_runtime.c, null-checked before use like the input-pump
     # calls above); the NDK link resolves them against -landroid.
+    # D-INT-77: ANativeWindow_getFormat joins them (weak in
+    # td_runtime.c, null-checked; the window-geometry diagnostic
+    # logs the buffer format on creation).
     "ANativeWindow_getWidth", "ANativeWindow_getHeight",
+    "ANativeWindow_getFormat",
     "ANativeWindow_lock", "ANativeWindow_unlockAndPost",
 }
 

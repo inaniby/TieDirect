@@ -132,6 +132,7 @@ typedef struct ANativeWindow_Buffer {
 } ANativeWindow_Buffer;
 __attribute__((weak)) int32_t ANativeWindow_getWidth(ANativeWindow* window);
 __attribute__((weak)) int32_t ANativeWindow_getHeight(ANativeWindow* window);
+__attribute__((weak)) int32_t ANativeWindow_getFormat(ANativeWindow* window);
 __attribute__((weak)) int32_t ANativeWindow_lock(ANativeWindow* window,
     ANativeWindow_Buffer* outBuffer, ARect* inOutDirtyBounds);
 __attribute__((weak)) void ANativeWindow_unlockAndPost(ANativeWindow* window);
@@ -1403,6 +1404,21 @@ void td_on_native_window_created(void* activity, void* window) {
   (void)activity;
   if (window == NULL) return;
   g_td_native_window = window;
+  // D-INT-77: log the window geometry + buffer format on creation.
+  // The format was only visible in the old first-frame log (D-INT-69:
+  // the device window reads RGB_565 = 4); with the first frame gone
+  // (D-INT-75) it vanished from logs. It is the one window property
+  // AsterUI explicitly sets (RGBA_8888 = 1 via setBuffersGeometry)
+  // and TieDirect never touches, so it belongs in every device log
+  // while V8 is diagnosed. Weak symbols are NULL-checked: a host
+  // build without libandroid simply skips the line.
+  if (ANativeWindow_getWidth != NULL && ANativeWindow_getHeight != NULL &&
+      ANativeWindow_getFormat != NULL) {
+    td_log(0, "native window: %d x %d format %d",
+           (int)ANativeWindow_getWidth((ANativeWindow*)window),
+           (int)ANativeWindow_getHeight((ANativeWindow*)window),
+           (int)ANativeWindow_getFormat((ANativeWindow*)window));
+  }
   // D-INT-75: 不再绘首帧（见上）。只记指针，不 lock/unlock。
 }
 

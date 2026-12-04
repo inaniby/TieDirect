@@ -1319,6 +1319,10 @@ int32_t ANativeWindow_getHeight(ANativeWindow* window) {
   return ((const FakeWindow*)window)->height;
 }
 
+int32_t ANativeWindow_getFormat(ANativeWindow* window) {
+  return ((const FakeWindow*)window)->format;
+}
+
 int32_t ANativeWindow_lock(ANativeWindow* window,
                            ANativeWindow_Buffer* outBuffer,
                            ARect* inOutDirtyBounds) {
@@ -4112,6 +4116,9 @@ int main(void) {
   // D-INT-75: no first frame is drawn any more, so the log line is
   // gone; its absence is the regression assertion.
   CHECK(strstr(logbuf, "native window: first frame") == NULL);
+  // D-INT-77: window geometry + buffer format ARE logged on creation
+  // (the fake window is 4x4 RGBA_8888 at the first created call).
+  CHECK(strstr(logbuf, "native window: 4 x 4 format 1") != NULL);
   CHECK(strstr(logbuf, "register receiver action=") != NULL);
   CHECK(strstr(logbuf, "broadcast receiver registered") != NULL);
   CHECK(strstr(logbuf,
