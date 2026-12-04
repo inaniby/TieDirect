@@ -232,7 +232,11 @@ void* td_jni_load_app_class(const char* dotted_name);
 // here so this header needs no Android types on the host).
 //   td_input_init: remember the activity (for ANativeActivity_finish)
 //     and install td_on_input_queue_created/destroyed as the activity's
-//     input-queue callbacks. NULL activity is a no-op. Also captures
+//     input-queue callbacks, plus td_on_native_window_created/
+//     destroyed/redraw_needed as the native-window callbacks
+//     (D-INT-69: the window was never taken and never drew a frame,
+//     so it stayed DRAW_PENDING and the starting window never
+//     dismissed). NULL activity is a no-op. Also captures
 //     act->vm and fills the JNI cache (D-INT-41: JNI_OnLoad never runs
 //     under NativeActivity, so the VM must come from the activity).
 //   td_on_input_queue_created/destroyed: looper attach/detach.
@@ -254,6 +258,14 @@ void td_input_init(void* activity);
 void td_on_input_queue_created(void* activity, void* queue);
 void td_on_input_queue_destroyed(void* activity, void* queue);
 int32_t td_on_input(int32_t fd, int32_t events, void* data);
+// Native window lifecycle (D-INT-69): created stores the window and
+// draws the first frame (opaque black, format-aware); destroyed
+// clears it; redraw_needed re-draws. td_native_window returns the
+// stored ANativeWindow* (NULL when none), for future drawing (V3).
+void td_on_native_window_created(void* activity, void* window);
+void td_on_native_window_destroyed(void* activity, void* window);
+void td_on_native_window_redraw_needed(void* activity, void* window);
+void* td_native_window(void);
 void td_set_activity_handle(void* handle);
 void* td_activity_handle(void);
 // The running Activity instance as a jobject (its clazz); NULL when

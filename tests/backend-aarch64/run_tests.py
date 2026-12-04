@@ -58,6 +58,12 @@ ALLOWED_UNDEFINED = {
     # walk is skipped (count == NULL -> 0 entries).
     "AMotionEvent_getAction", "AMotionEvent_getX", "AMotionEvent_getY",
     "__td_js_methods", "__td_js_method_count",
+    # D-INT-69: the native-window lifecycle draws the first frame
+    # (ANativeWindow_getWidth/getHeight/lock/unlockAndPost, weak in
+    # td_runtime.c, null-checked before use like the input-pump
+    # calls above); the NDK link resolves them against -landroid.
+    "ANativeWindow_getWidth", "ANativeWindow_getHeight",
+    "ANativeWindow_lock", "ANativeWindow_unlockAndPost",
 }
 
 PASS = 0

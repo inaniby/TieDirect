@@ -1279,6 +1279,66 @@ void ANativeActivity_finish(ANativeActivity* activity) {
   g_activity_finish_arg = activity;
 }
 
+// D-INT-69: fake ANativeWindow (strong stubs for the runtime's weak
+// ANativeWindow_* declarations; struct layouts copied from the NDK
+// headers, same as td_runtime.c's host stand-ins).
+typedef struct ANativeWindow ANativeWindow;
+typedef struct ARect {
+  int32_t left;
+  int32_t top;
+  int32_t right;
+  int32_t bottom;
+} ARect;
+typedef struct ANativeWindow_Buffer {
+  int32_t width;
+  int32_t height;
+  int32_t stride;
+  int32_t format;
+  void* bits;
+  uint32_t reserved[6];
+} ANativeWindow_Buffer;
+
+typedef struct FakeWindow {
+  int32_t width;
+  int32_t height;
+  int32_t format;
+  int32_t stride;
+  int32_t lock_ret;  // 0 = ok, nonzero = lock fails
+  uint32_t pixels[64];  // backing store (4x4 RGBA / 8x4 RGB565)
+} FakeWindow;
+
+static FakeWindow g_fake_window;
+static int g_window_lock_count;
+static int g_window_unlock_count;
+
+int32_t ANativeWindow_getWidth(ANativeWindow* window) {
+  return ((const FakeWindow*)window)->width;
+}
+
+int32_t ANativeWindow_getHeight(ANativeWindow* window) {
+  return ((const FakeWindow*)window)->height;
+}
+
+int32_t ANativeWindow_lock(ANativeWindow* window,
+                           ANativeWindow_Buffer* outBuffer,
+                           ARect* inOutDirtyBounds) {
+  (void)inOutDirtyBounds;
+  ++g_window_lock_count;
+  FakeWindow* w = (FakeWindow*)window;
+  if (w->lock_ret != 0) return w->lock_ret;
+  outBuffer->width = w->width;
+  outBuffer->height = w->height;
+  outBuffer->stride = w->stride;
+  outBuffer->format = w->format;
+  outBuffer->bits = w->pixels;
+  return 0;
+}
+
+void ANativeWindow_unlockAndPost(ANativeWindow* window) {
+  (void)window;
+  ++g_window_unlock_count;
+}
+
 // ---------------------------------------------------------------------------
 // Dispatcher (W4).
 // ---------------------------------------------------------------------------
@@ -1826,6 +1886,99 @@ static void test_input_pump_motion_probe(void) {
 
   td_on_input_queue_destroyed(&g_fake_activity, FAKE_QUEUE);
   td_set_activity_handle(NULL);
+}
+
+// ---------------------------------------------------------------------------
+// Native window lifecycle (D-INT-69).
+// ---------------------------------------------------------------------------
+static void test_native_window(void) {
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+
+  // td_input_init installs the window callbacks (same idempotent
+  // wiring as the input-queue pair).
+  td_input_init(&g_fake_activity);
+  CHECK(g_fake_callbacks.onNativeWindowCreated ==
+        td_on_native_window_created);
+  CHECK(g_fake_callbacks.onNativeWindowDestroyed ==
+        td_on_native_window_destroyed);
+  CHECK(g_fake_callbacks.onNativeWindowRedrawNeeded ==
+        td_on_native_window_redraw_needed);
+  CHECK(td_native_window() == NULL);
+
+  // NULL window is a no-op.
+  td_on_native_window_created(&g_fake_activity, NULL);
+  CHECK(td_native_window() == NULL);
+
+  // RGBA_8888 4x4, stride 4: created stores the window, locks,
+  // fills opaque black (0xFF000000), posts.
+  memset(&g_fake_window, 0, sizeof(g_fake_window));
+  g_fake_window.width = 4;
+  g_fake_window.height = 4;
+  g_fake_window.format = 1;  // RGBA_8888
+  g_fake_window.stride = 4;
+  g_window_lock_count = 0;
+  g_window_unlock_count = 0;
+  for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
+  td_on_native_window_created(&g_fake_activity, &g_fake_window);
+  CHECK(td_native_window() == (void*)&g_fake_window);
+  CHECK(g_window_lock_count == 1);
+  CHECK(g_window_unlock_count == 1);
+  for (int i = 0; i < 16; ++i)
+    CHECK(g_fake_window.pixels[i] == 0xFF000000u);
+
+  // Redraw needed: same window, re-draws (lock + unlock again).
+  td_on_native_window_redraw_needed(&g_fake_activity, &g_fake_window);
+  CHECK(g_window_lock_count == 2);
+  CHECK(g_window_unlock_count == 2);
+
+  // RGB_565 8x4, stride 8: black is all zeros (memset path).
+  memset(&g_fake_window, 0, sizeof(g_fake_window));
+  g_fake_window.width = 8;
+  g_fake_window.height = 4;
+  g_fake_window.format = 4;  // RGB_565
+  g_fake_window.stride = 8;
+  for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
+  td_on_native_window_created(&g_fake_activity, &g_fake_window);
+  CHECK(g_window_lock_count == 3);
+  CHECK(g_window_unlock_count == 3);
+  for (int i = 0; i < 16; ++i) CHECK(g_fake_window.pixels[i] == 0u);
+
+  // Unknown format: lock + unlock still happen, but no fill (the
+  // poison stays), no crash.
+  memset(&g_fake_window, 0, sizeof(g_fake_window));
+  g_fake_window.width = 4;
+  g_fake_window.height = 4;
+  g_fake_window.format = 99;
+  g_fake_window.stride = 4;
+  for (int i = 0; i < 64; ++i) g_fake_window.pixels[i] = 0xDEADBEEFu;
+  td_on_native_window_created(&g_fake_activity, &g_fake_window);
+  CHECK(g_window_lock_count == 4);
+  CHECK(g_window_unlock_count == 4);
+  CHECK(g_fake_window.pixels[0] == 0xDEADBEEFu);
+
+  // Lock failure: no unlock, no fill, no crash; the window is
+  // still stored (a later redraw can retry).
+  memset(&g_fake_window, 0, sizeof(g_fake_window));
+  g_fake_window.width = 4;
+  g_fake_window.height = 4;
+  g_fake_window.format = 1;
+  g_fake_window.stride = 4;
+  g_fake_window.lock_ret = -11;
+  td_on_native_window_created(&g_fake_activity, &g_fake_window);
+  CHECK(g_window_lock_count == 5);
+  CHECK(g_window_unlock_count == 4);
+  CHECK(td_native_window() == (void*)&g_fake_window);
+
+  // Destroyed clears the stored window; a different window does not.
+  td_on_native_window_destroyed(&g_fake_activity, (void*)0x1234);
+  CHECK(td_native_window() == (void*)&g_fake_window);
+  td_on_native_window_destroyed(&g_fake_activity, &g_fake_window);
+  CHECK(td_native_window() == NULL);
+  td_on_native_window_destroyed(&g_fake_activity, NULL);
+  CHECK(td_native_window() == NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -3887,6 +4040,7 @@ int main(void) {
   test_input_pump();
   test_input_pump_w6();  // 第 3 段 W6：按键/触摸分发
   test_input_pump_motion_probe();  // D-INT-67：motion 探针 log
+  test_native_window();  // D-INT-69：窗口生命周期 + 首帧绘制
   test_forwarders();
   test_permission_builtins();
   test_input_init_vm();
@@ -3944,6 +4098,7 @@ int main(void) {
   CHECK(strstr(logbuf,
                "input pump: motion event consumed by preDispatch") !=
         NULL);
+  CHECK(strstr(logbuf, "native window: first frame") != NULL);
   CHECK(strstr(logbuf, "register receiver action=") != NULL);
   CHECK(strstr(logbuf, "broadcast receiver registered") != NULL);
   CHECK(strstr(logbuf,

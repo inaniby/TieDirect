@@ -47,6 +47,7 @@
 #include <android/input.h>
 #include <android/looper.h>
 #include <android/native_activity.h>
+#include <android/native_window.h>
 #else
 // Host build: minimal ABI-compatible stand-ins (field order copied
 // from the NDK headers; only the fields the runtime touches are
@@ -110,6 +111,30 @@ __attribute__((weak)) float AMotionEvent_getX(const AInputEvent* event,
 __attribute__((weak)) float AMotionEvent_getY(const AInputEvent* event,
                                               size_t pointer_index);
 __attribute__((weak)) void ANativeActivity_finish(ANativeActivity* activity);
+// D-INT-69: native window (ANativeWindow_*). Same weak pattern as the
+// input-queue functions: the host build has no libandroid, the
+// runtime tests provide strong stubs. Struct layouts copied from
+// the NDK headers (native_window.h, rect.h).
+typedef struct ANativeWindow ANativeWindow;
+typedef struct ARect {
+  int32_t left;
+  int32_t top;
+  int32_t right;
+  int32_t bottom;
+} ARect;
+typedef struct ANativeWindow_Buffer {
+  int32_t width;
+  int32_t height;
+  int32_t stride;
+  int32_t format;
+  void* bits;
+  uint32_t reserved[6];
+} ANativeWindow_Buffer;
+__attribute__((weak)) int32_t ANativeWindow_getWidth(ANativeWindow* window);
+__attribute__((weak)) int32_t ANativeWindow_getHeight(ANativeWindow* window);
+__attribute__((weak)) int32_t ANativeWindow_lock(ANativeWindow* window,
+    ANativeWindow_Buffer* outBuffer, ARect* inOutDirtyBounds);
+__attribute__((weak)) void ANativeWindow_unlockAndPost(ANativeWindow* window);
 #endif
 // JNIEnv* function-table slot indices (jni.h order; see file header).
 enum {
@@ -1328,6 +1353,129 @@ static void td_on_input_queue_destroyed_android(ANativeActivity* activity,
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// Native window lifecycle (D-INT-69). The runtime wired only the
+// input queue + onDestroy: the app never took its ANativeWindow and
+// never drew a frame, so the window stayed DRAW_PENDING — the launch
+// (starting) window never dismisses and the window never reaches
+// HAS_DRAWN. AOSP's own source says the input path must still work
+// for an undrawn window (Layer::fillInputInfo uses canReceiveInput(),
+// not isVisible(), so a layer receives input before its first
+// buffer; ViewRootImpl forwards motion to the native queue
+// unconditionally), so drawing alone is not proven to fix V16
+// touch — but taking the window and drawing the first frame is the
+// one remaining abnormal in-app state, it is what every working
+// NativeActivity app does, and it is the precondition for the
+// starting window to dismiss. If touch still fails after this, the
+// break is confirmed device-side (dispatcher/ROM), and the next
+// step is a stock NDK native-activity sample to prove it. The
+// first frame is opaque black: the window shows black today
+// anyway, and a View (WebView) repaints over it on its next frame.
+// ---------------------------------------------------------------------------
+static void* g_td_native_window = NULL;
+
+#ifdef __ANDROID__
+static int td_native_window_fns_available(void) { return 1; }
+#else
+static int td_native_window_fns_available(void) {
+  return ANativeWindow_getWidth != NULL && ANativeWindow_getHeight != NULL &&
+         ANativeWindow_lock != NULL && ANativeWindow_unlockAndPost != NULL;
+}
+#endif
+
+// Fill the window's current buffer with opaque black and post it.
+// Unknown pixel format: skip (log), never crash. Returns 1 on a
+// posted frame, 0 otherwise.
+static int td_draw_first_frame(void* window) {
+  if (window == NULL || !td_native_window_fns_available()) return 0;
+  ANativeWindow* w = (ANativeWindow*)window;
+  int32_t width = ANativeWindow_getWidth(w);
+  int32_t height = ANativeWindow_getHeight(w);
+  if (width <= 0 || height <= 0) {
+    td_log(1, "native window: bad size %d x %d, skip first frame",
+           (int)width, (int)height);
+    return 0;
+  }
+  ANativeWindow_Buffer buf;
+  memset(&buf, 0, sizeof(buf));
+  if (ANativeWindow_lock(w, &buf, NULL) != 0 || buf.bits == NULL) {
+    td_log(1, "native window: lock failed, skip first frame");
+    return 0;
+  }
+  // The buffer's format decides the fill: RGB_565/RGB_888 black is
+  // all zeros; RGBA_8888/RGBX_8888 needs an opaque alpha byte
+  // (0xFF000000 per pixel) or the window stays transparent and the
+  // starting window shows through. Stride is in pixels; rows are
+  // filled width-wide, padding left untouched.
+  int drawn = 0;
+  if (buf.format == 4 /* WINDOW_FORMAT_RGB_565 */ ||
+      buf.format == 3 /* WINDOW_FORMAT_RGB_888 */) {
+    int bpp = (buf.format == 4) ? 2 : 3;
+    for (int32_t y = 0; y < buf.height; ++y) {
+      memset((char*)buf.bits + (size_t)y * (size_t)buf.stride * (size_t)bpp,
+             0, (size_t)buf.width * (size_t)bpp);
+    }
+    drawn = 1;
+  } else if (buf.format == 1 /* WINDOW_FORMAT_RGBA_8888 */ ||
+             buf.format == 2 /* WINDOW_FORMAT_RGBX_8888 */) {
+    for (int32_t y = 0; y < buf.height; ++y) {
+      uint32_t* row = (uint32_t*)((char*)buf.bits +
+                                  (size_t)y * (size_t)buf.stride * 4);
+      for (int32_t x = 0; x < buf.width; ++x) row[x] = 0xFF000000u;
+    }
+    drawn = 1;
+  } else {
+    td_log(1, "native window: unknown format %d, skip first frame",
+           (int)buf.format);
+  }
+  ANativeWindow_unlockAndPost(w);
+  if (drawn) {
+    td_log(0, "native window: first frame %d x %d format %d",
+           (int)width, (int)height, (int)buf.format);
+  }
+  return drawn;
+}
+
+void* td_native_window(void) { return g_td_native_window; }
+
+void td_on_native_window_created(void* activity, void* window) {
+  (void)activity;
+  if (window == NULL) return;
+  g_td_native_window = window;
+  td_draw_first_frame(window);
+}
+
+void td_on_native_window_destroyed(void* activity, void* window) {
+  (void)activity;
+  if (window == NULL) return;
+  if (g_td_native_window == window) g_td_native_window = NULL;
+}
+
+void td_on_native_window_redraw_needed(void* activity, void* window) {
+  (void)activity;
+  if (window == NULL) return;
+  g_td_native_window = window;
+  td_draw_first_frame(window);
+}
+
+#ifdef __ANDROID__
+// The NDK callback fields take (ANativeActivity*, ANativeWindow*);
+// the public runtime functions take void* so the header needs no
+// Android types. These shims bridge the two spellings.
+static void td_on_native_window_created_android(ANativeActivity* activity,
+                                                ANativeWindow* window) {
+  td_on_native_window_created((void*)activity, (void*)window);
+}
+static void td_on_native_window_destroyed_android(ANativeActivity* activity,
+                                                  ANativeWindow* window) {
+  td_on_native_window_destroyed((void*)activity, (void*)window);
+}
+static void td_on_native_window_redraw_needed_android(
+    ANativeActivity* activity, ANativeWindow* window) {
+  td_on_native_window_redraw_needed((void*)activity, (void*)window);
+}
+#endif
+
 // Forward: resolves a carrier class by suffix swap from the Activity
 // runtime class name, defined next to td_register_receiver (D-INT-42).
 static void* td_carrier_class_by_suffix(void* env, void* activity_class,
@@ -1633,6 +1781,15 @@ void td_input_init(void* activity) {
   act->callbacks->onInputQueueCreated = td_on_input_queue_created_android;
   act->callbacks->onInputQueueDestroyed =
       td_on_input_queue_destroyed_android;
+  // D-INT-69: take the native window and draw the first frame (the
+  // runtime never wired these: the window stayed DRAW_PENDING and
+  // the starting window never dismissed).
+  act->callbacks->onNativeWindowCreated =
+      td_on_native_window_created_android;
+  act->callbacks->onNativeWindowDestroyed =
+      td_on_native_window_destroyed_android;
+  act->callbacks->onNativeWindowRedrawNeeded =
+      td_on_native_window_redraw_needed_android;
   // D-INT-47: the destroy hook unregisters the broadcast receiver
   // (V6 back-key exit leaked it: IntentReceiverLeaked ERROR on every
   // exit, 16th device log). The framework calls onDestroy after
@@ -1642,6 +1799,11 @@ void td_input_init(void* activity) {
 #else
   act->callbacks->onInputQueueCreated = td_on_input_queue_created;
   act->callbacks->onInputQueueDestroyed = td_on_input_queue_destroyed;
+  // D-INT-69: native window lifecycle (see above).
+  act->callbacks->onNativeWindowCreated = td_on_native_window_created;
+  act->callbacks->onNativeWindowDestroyed = td_on_native_window_destroyed;
+  act->callbacks->onNativeWindowRedrawNeeded =
+      td_on_native_window_redraw_needed;
   act->callbacks->onDestroy = td_on_destroy;
 #endif
 }
