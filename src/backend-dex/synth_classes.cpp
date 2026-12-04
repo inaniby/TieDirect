@@ -320,8 +320,35 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
     // 上），再叠加 D-INT-55 的 super 目标。
     DexCodeContext ctx = activity_ctx;
     ctx.lifecycle_super_binary = activity->super_name;
+    // D-INT-80: Activity 模式下 onCreate/onStart/onDestroy 的用户
+    // 体改名 "<名>$td"（包装体调用），体内对同名方法的 super 调用
+    // 须一并去掉：invoke-super 要求调用方与目标同名同 proto（校验
+    // 项 66，ART 本身亦然），而 onCreate$td 并不覆写 onCreate——
+    // 留着会产出 ART 拒载的 DEX。包装体已在用户体之前恰好调一次
+    // super.<名>，故去掉是语义保持的。在编译前从函数副本的 IR 里
+    // 删 void CallSuper（只删 symbol == <名> 的；其余 super 调用
+    // 保留；块 id 与 try 区不受影响）。
+    const IrFunction* fn_to_compile = &fn;
+    IrFunction stripped;
+    bool renamed = carrier_kind == CarrierKind::kActivity &&
+                   (name == "onCreate" || name == "onStart" ||
+                    name == "onDestroy");
+    if (renamed) {
+      stripped = fn;
+      for (IrBasicBlock& bb : stripped.blocks) {
+        bb.instructions.erase(
+            std::remove_if(bb.instructions.begin(), bb.instructions.end(),
+                           [&](const IrInstruction& inst) {
+                             return inst.op == IrOp::CallSuper &&
+                                    inst.symbol == name &&
+                                    !inst.result.has_value();
+                           }),
+            bb.instructions.end());
+      }
+      fn_to_compile = &stripped;
+    }
     CompiledMethod compiled =
-        compile_ir_to_dalvik(fn, ir, bindings, diags, &ctx);
+        compile_ir_to_dalvik(*fn_to_compile, ir, bindings, diags, &ctx);
     if (!compiled.ok) return false;
     CarrierMethod m;
     // D-INT-80：Activity 模式下 onCreate/onStart/onDestroy 由
@@ -329,8 +356,7 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
     // "<名>$td" 供包装体调用；其余生命周期覆写（onResume 等）无
     // 包装体，直接同名覆写。D-INT-55 的 super 目标仍取
     // activity->super_name（Activity 模式下自动为 android/app/Activity）。
-    if (carrier_kind == CarrierKind::kActivity &&
-        (name == "onCreate" || name == "onStart" || name == "onDestroy"))
+    if (renamed)
       m.name = name + "$td";
     else
       m.name = name;

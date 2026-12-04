@@ -1867,6 +1867,81 @@ static void test_activity_carrier_dex_verifies() {
   CHECK(dex.method_ref_count > 0);
 }
 
+// D-INT-80：Activity 模式下改名用户体内的 super.<名> 调用须去掉——
+// invoke-super 要求调用方与目标同名同 proto（校验项 66，ART 本身
+// 亦然），onCreate$td 并不覆写 onCreate；包装体已在用户体之前恰好
+// 调一次 super.onCreate，故去掉是语义保持的。webview-demo 准备界
+// 面 @code 块即此形态（首句 super.onCreate）。
+static void test_activity_carrier_td_super_call_stripped() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();
+  // 给 onCreate 体加 super.onCreate 调用 + return。
+  for (IrFunction& fn : ir.functions) {
+    if (!fn.is_lifecycle_override) continue;
+    IrBasicBlock bb;
+    bb.id = 0;
+    IrInstruction call;
+    call.op = IrOp::CallSuper;
+    call.symbol = "onCreate";
+    IrValue this_val;
+    this_val.kind = IrValue::Kind::Param;
+    this_val.id = 0;
+    this_val.type = class_type("示例.演示.主窗口");
+    IrValue arg_val;
+    arg_val.kind = IrValue::Kind::Param;
+    arg_val.id = 1;
+    arg_val.type = class_type("android/os/Bundle");
+    call.operands = {this_val, arg_val};
+    call.signature.return_type = void_type();
+    call.signature.params = {class_type("android/os/Bundle")};
+    call.has_signature = true;
+    call.range = make_range(0, 20, 1);
+    bb.instructions.push_back(call);
+    IrInstruction ret;
+    ret.op = IrOp::Return;
+    ret.range = make_range(0, 20, 1);
+    bb.instructions.push_back(ret);
+    fn.blocks.push_back(bb);
+  }
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                  false, CarrierKind::kActivity, "demo");
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  const CarrierMethod* user = find_method(*cls, "onCreate$td");
+  CHECK(user != nullptr);
+  if (user == nullptr) return;
+  // 用户体内不得有指向 onCreate 的方法引用（super 调用已去掉）；
+  // 且不得含 invoke-super（0x6f/0x75）指令；体以 return-void 结尾。
+  // （注：块结构体编译后体前会多一条 goto/16 跳向返回块，故不对
+  // code.size() 作精确断言。）
+  for (const DexRefFixup& f : user->ref_fixups) CHECK(f.name != "onCreate");
+  for (uint16_t u : user->code) {
+    uint16_t op = static_cast<uint16_t>(u & 0xFF);
+    CHECK(op != 0x6f && op != 0x75);
+  }
+  CHECK(!user->code.empty());
+  if (!user->code.empty()) CHECK(user->code.back() == 0x000e);
+  // 全程出 DEX 且自验通过（项 66 不再触发）。
+  {
+    Diagnostics d2;
+    DexBackend backend(ir, nullptr, d2);
+    backend.set_package("com.example.demo");
+    backend.set_carrier_kind(CarrierKind::kActivity);
+    backend.set_so_name("demo");
+    DexFile dex = backend.emit_dex();
+    CHECK(!d2.has_errors());
+    CHECK(!dex.bytes.empty());
+    if (!dex.bytes.empty()) {
+      Diagnostics vdiags;
+      CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+                "去 super 后的 DEX 须通过校验（含项 66）");
+    }
+  }
+}
+
 // D-INT-80：Activity 模式下用户 onCreate 改名 onCreate$td 后的 DEX
 // 全程须通过发射器自验项 64 与校验器项 133（$td 是合法合成形态）。
 static void test_activity_carrier_td_dex_verifies() {
@@ -1930,6 +2005,7 @@ int main() {
   test_platform_verification_skips_td_renamed();  // D-INT-80
   test_activity_carrier_dex_verifies();  // D-INT-80
   test_activity_carrier_td_dex_verifies();  // D-INT-80
+  test_activity_carrier_td_super_call_stripped();  // D-INT-80
   std::printf("carrier_templates: %d/%d passed\n", g_checks - g_failures,
               g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
