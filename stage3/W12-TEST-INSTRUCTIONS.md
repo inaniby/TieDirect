@@ -16,16 +16,16 @@
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 97,429 | `e8c70867214a06a5` | `com.example.webviewdemo` |
-| `tts-demo.apk` | 87,542 | `9d5699f2ca81176b` | `com.example.ttsdemo` |
+| `webview-demo.apk` | 99,389 | `b9938f79a868fb13` | `com.example.webviewdemo` |
+| `tts-demo.apk` | 93,342 | `bb7abe631473fd40` | `com.example.ttsdemo` |
 | `overlay-demo.apk` | 85,122 | `7d2563a3e1b48d48` | `com.example.overlaydemo` |
 | `permission-demo.apk` | 88,706 | `eca7f0d91e1d6b9` | `com.example.permissiondemo` |
-| `code-a-demo.apk` | 89,889 | `a914ba40fdc01e0d` | `com.example.codeademo` |
+| `code-a-demo.apk` | 93,005 | `813647706e5a4ffd` | `com.example.codeademo` |
 | `res-e2e.apk` | 82,876 | `eba620d461916405` | `com.example.resapp` |
 | `multidex-demo.apk` | 34,581,058 | `1fd5b24e680bbde3` | `com.example.multidexapp` |
 | `recvapp.apk` | 82,715 | `1636476810feaf9a` | `com.example.recvapp` |
 | `actresult-demo.apk` | 88,588 | `49b66126d00d290a` | `com.example.actresultapp` |
-| `keytouch-demo.apk` | 86,405 | `b56104be3ca530cc` | `com.example.keytouch` |
+| `keytouch-demo.apk` | 88,165 | `ff7d79c672b468455` | `com.example.keytouch` |
 | `tampered-v2.apk`（V18 篡改包） | 91,309 | `541861d50c8877d5` | `com.example.webviewdemo` |
 
 ## 已完成的（不用重测）
@@ -36,11 +36,11 @@
 
 ## 暂缓（不要测）
 
-- **V10 TTS 正常路径**：这台手机无 TTS 引擎，改天换其他手机再测。
+- **V10 TTS 正常路径**：NX789J 无 TTS 引擎（负向路径已过）。用户另有一台有“文字转语音输出”的手机，但 2026-12-04 12:55 在那台上测仍是 `tts init status -1` → `语音合成失败`。根因已定（D-INT-72）：清单缺 Android 11+ 包可见性 `<queries>`（旧包 aapt2 验得 queries 出现 0 次），TextToSpeech 绑不上引擎。修复：新增 `@附加能力("语音合成")` 语法（capabilities.def 的 tts 行把 `<queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>` 写进清单），并修 driver 用 CLI `--capability` 覆盖源码能力的 bug（源码能力曾被整个丢掉）。新包 SHA `bb7abe63…`（93,342 字节），主机已验清单含 TTS_SERVICE。**请在有 TTS 引擎的那台手机上重测**：装新包、启动、抓 log，预期 `语音合成就绪` → `语音朗读开始` → `语音朗读完成`（不再是 `tts init status -1` / `语音合成失败`）。
 
 ## 现在能测的
 
-### V8/V9 — WebView + JS 桥（`webview-demo.apk`）【待测，探针新包】
+### V8/V9 — WebView + JS 桥（`webview-demo.apk`）【待测，D-INT-73 修复新包】
 
 测什么：WebView 显示 data: URL 页面、JS 桥调通。
 
@@ -49,7 +49,7 @@
 3. 屏幕应有大标题 `你好TieDirect`，下面 `你好 世界|普通方法不可达`；log 里找 `网页加载完毕` 与 `JS桥调用 问候 世界`。
 
 过：屏幕两行字都有、log 两行都有、无崩溃。
-当前状态：未过——2026-12-04 08:40 用户确认新包屏幕还是黑屏。此前凭 log 行判“已过”是错的：log 里 `JS桥调用 问候 世界` + `网页加载完毕`（progress 10→100）只能证明加载与桥接，屏幕才是 V8 的判定标准。WebView 已创建、setContentView 已调（源码可验）、页面已加载，黑屏是显示/层叠问题。已加诊断探针（D-INT-68）：新包 webview-demo SHA `e8c70867…`（97,429 字节），load 完成后打四行探针——`探针 宽非零/宽为零`、`探针 高非零/高为零`、`探针 可见/不可见`。重测时把这四行与屏幕情况一起回传：若宽/高为零是布局问题，若不可见是可见性问题，若宽高非零且可见但屏幕仍黑是渲染/合成问题。仍以屏幕出现两行字为准，不只看 log。
+当前状态：未过——2026-12-04 08:40 用户确认屏幕还是黑屏（此前凭 log 行判“已过”是错的，屏幕才是判据）。探针结果（D-INT-68，V8 log 11:54）：`探针 宽非零`、`探针 高非零`、`探针 可见` 三行全有，页面已加载、JS 桥已调通——不是布局、不是可见性，是渲染/合成问题（WebView 有尺寸、可见、内容已加载，但像素没到屏幕）。D-INT-70（`49f33a8`）：双保险——运行时首帧绘制（D-INT-69，`90d475f`，去启动窗口）+ WebView 设软件渲染层（`setLayerType(1, null)`，网页内容经 CPU 画进视图层级，绕过 GPU 合成路径）；log 里新增 `WebView 软件渲染已设置` 行确认新包在跑。等新包真机复验，仍以屏幕出现两行字为准，不只看 log。2026-12-04 14:10 复验：仍黑屏（截图 14:03:33 全黑）；log 证实两项修复都在包里（`WebView 软件渲染已设置`、`native window: first frame 1216 x 2688 format 4` 共 5 行），页面已加载、JS 桥已调通、探针宽非零/高非零/可见——均未见效。D-INT-73（`4d63e47`）：根因是 D-INT-69 的首帧黑帧与 WebView 共用同一 window surface、后提交的 buffer 盖住先提交的——黑帧在窗口创建与每次 `onNativeWindowRedrawNeeded` 都绘，而 WebView 内容 14:03:15.364 已渲染完，截图 14:03:33 时最后提交的 buffer 是 14:03:31 的黑帧。修为 `onNativeWindowRedrawNeeded` 不再绘黑帧（只更新窗口指针，由框架重绘 View）；窗口创建时仍绘（View 尚未渲染进 surface，安全）。新包 99,389 字节 SHA `b9938f79…`，待真机复验，仍以屏幕出现两行字为准。
 
 ### V12 — multidex（`multidex-demo.apk`）【已过】
 
@@ -87,7 +87,7 @@
 冷启动前半（先杀进程再发广播）是已知缺口，本轮不测、不用判——等冷启动设计立项后复验。
 当前状态：已过——2026-12-04 08:40 用户用 `-p` 命令重测，log 有两行 `广播 ...PING`（同时间戳），静态+动态两路都通了。冷启动前半仍为已知缺口，不测。
 
-### V15 — 启动活动并等待返回（`actresult-demo.apk`）【待测，修复新包】
+### V15 — 启动活动并等待返回（`actresult-demo.apk`）【已过】
 
 测什么：调系统选择器（PICK），选一项返回或按返回键取消，应用收到返回数据。
 
@@ -98,9 +98,9 @@
 
 过：有 `返回数据`、无崩溃。
 
-当前状态：已修复待复验——D-INT-66：根因是原生对象与 DEX 载体持有两份互不同步的活动字段，@code 写载体字段、native 读原生对象内存（恒 null），`启动活动并等待返回` 在入口因 intent 为 null 提前返回、选择器根本没调。修为 native 活动字段读写走载体（经 JNI）。新包 actresult-demo SHA `49b66126…`（88,588 字节），按上面步骤重测。
+当前状态：已过——2026-12-04 12:03 真机 log：选择器已调（`start activity for result code=7 sent`）、返回到达（`activity result code=7 result=0`，result=0 是用户按返回键取消）、`返回数据` 已打。12:07 更新 log（V15_58）：选一项返回的路径也通了——`activity result code=7 result=-1 data=file:///data/user/0/iiec.pyramide.python/app_HOME/.shrc`，`返回数据` 已打。取消与选择两条路全过。D-INT-66 真机确认修好。
 
-### V16 — 按键/触摸分发（`keytouch-demo.apk`）【待测，探针新包】
+### V16 — 按键/触摸分发（`keytouch-demo.apk`）【已过】
 
 测什么：音量键与点屏分发到事件，BACK 键退出。
 
@@ -111,7 +111,7 @@
 
 过：音量键每次一行 `按键按下`、每次点按一行 `触摸按下`、BACK 退出，无崩溃。
 
-当前状态：未过——2026-12-04 08:40 用户确认点了屏幕、没反应、应用没崩溃。主机已核对订阅、事件号映射、MOTION 分支、队列挂接、清单均无误，motion 根本没到泵。已加诊断探针（D-INT-67）：新包 keytouch-demo SHA `b56104be…`（86,405 字节），点屏后泵里打 `input pump: motion event action=0`（DOWN）行、被 preDispatch 吃掉则打 `consumed by preDispatch` 行。重测时把点屏前后的 log 全发来：若无 action 行是窗口/分发层问题，若有 consumed 行是 preDispatch 消费，届时按实测定真修。
+当前状态：未过——2026-12-04 12:03 真机 log：探针结果已定性，`input pump: motion event action=...` 行完全没有、也没有 `consumed by preDispatch` 行，而按键 `按键按下` 正常分发 3 次。结论：motion 根本没到泵，不是泵的 MOTION 分支问题，也不是 preDispatch 吃掉，丢在窗口/输入通道层。D-INT-69（`90d475f`）：AOSP 源码核查——`Layer::fillInputInfo` 明确允许 layer 在首个 buffer 提交前接收输入（`canReceiveInput()` 而非 `isVisible()`）、`ViewRootImpl` 管线无条件把 motion 发进原生队列、模态窗口的可触摸区是整个显示区；故应用内管线无误，断点在设备分发器/ROM 层。修复：运行时接管原生窗口（onNativeWindowCreated/Destroyed/RedrawNeeded）并绘制首帧不透明黑（去掉最后一个异常的应用内状态：窗口此前从未被接管、从未绘制、恒处 DRAW_PENDING，启动窗口永不消失；同时该首帧也是 V8 黑屏的同一嫌疑点）。另备有标准 NDK 对照样例 `~/workspace/dint69/stock-sample/stocktouch-demo.apk`（33,214 字节，SHA `cb7e65b4…`，纯 native_app_glue，无 TieDirect 代码，同清单形态）：若此包点屏有 `stock: motion` 行而 keytouch 仍无，则断点在 TieDirect 侧；若此包也无 motion 行，则断点确认为设备/ROM 侧。2026-12-04 14:10：用户称“应该是可以了”，且传回的 keytouch-demo APK 经 SHA 核对与新包（ff7d79c6…）逐字节同，确是新包；但无 V16 log，无法确认 `触摸按下`，已请用户补发 log 再判。2026-12-04 14:12 用户补发 V16-1 log：**已过**——`input pump: motion event action=0` 到泵，`触摸按下` 共 9 次（每次点按一行），音量键 `按键按下` 4 次，BACK 退出。D-INT-69 真机确认修好（运行时接管原生窗口并绘首帧后 motion 到泵）。
 
 ### V17 — @code A（`code-a-demo.apk`）【待测，修复新包】
 
@@ -123,7 +123,7 @@
 
 过：有 `计数 11`、无崩溃。
 
-当前状态：已修复待复验——D-INT-65 + D-INT-66 两项：D-INT-65 是 Runnable 捕获 `#计数` 时拷了值副本、run 里写副本不写原始字段，修为 #引用点捕获传包围实例、体内读写直达原始字段；D-INT-66 是 native 代码读 `本对象.计数` 读的是原生对象副本（0→1），修为 native 活动字段读写走载体。两项都到位才可能打出 `计数 11`。新包 code-a-demo SHA `a914ba40…`（89,889 字节），按上面步骤重测。
+当前状态：未过——2026-12-04 12:03 真机 log：仍只有 `计数不对`，没有 `计数 11`，无 VerifyError、无崩溃。D-INT-65 + D-INT-66 的主机反汇编曾称计数链 0→-1→0→10→11，但真机不同意，以真机为准。D-INT-71 已加探针（新包 SHA `d043b06a…`，92,993 字节）：演示源码在 try-catch-finally 之后打 `探针1 计数X`（应为 0）、在 Runnable run 之后打 `探针2 计数X`（应为 10）、最终检查扩展为 `计数不对 实际X`。请回传完整 log（含两行探针），按探针值定位偏离的一步：探针1≠0 → 块1（try-catch-finally）有问题；探针1=0、探针2≠10 → 块2（Runnable 捕获/run）有问题；探针2=10 但最终≠11 → 结绳 +1 或最终检查有问题。主机侧已核：DEX 的 $code$0/$code$1 逻辑正确、原生调 $code 的 JNI 调用正确无异常、原生字段读写（载体）正确、实例一致——主机反汇编不能当修好的证据，以探针真机值为准。2026-12-04 14:10 真机 log（V17-1）：探针定性——`探针1 计数0`（块1 正确，应为 0）、`探针2 计数0`（块2 错误，应为 10）、`计数不对 实际1`（最终 +1 正常，0+1=1）。结论：Runnable 的 +10 没落到计数字段上，D-INT-65 的按引用捕获修在真机上没生效。D-INT-74：根因是匿名类 `__capref_0` 捕获字段的类型写成了 DEX 里无 class_def 的 Tiecode 源码活动类（`L示例/代码演示/代码演示;`），ART 校验 run() 时无法对未解析类型证 assignability，`iget TieDirectActivity.计数` 的对象类型未解析，类/方法被拒、+10 落不到字段。修为捕获字段类型、构造器形参、`<init>` 体 fixup 与方法体内字段引用里的活动链类一律改写为载体二进制名（`Lcom/example/codeademo/TieDirectActivity;`）；$code 方法签名不改写（native JNI 描述符须与之匹配，字符串表由 IR builder 填充、不知载体；$code 传 Tiecode 类型值给载体类型构造器形参时 ART 对未解析类型无法证伪即放行、运行期实查）。主机 dexdump 已核：字段定义/引用/`<init>` 描述符均为载体，run() 读载体字段，$code$1 签名仍 Tiecode。新包 93,005 字节 SHA `81364770…`，待真机复验，预期 `探针2 计数10` + `计数 11`。
 
 ### V18 — v2/v3 验签（`tampered-v2.apk`）【此机不可测，关闭】
 
@@ -137,7 +137,7 @@
 
 注意：旧篡改包（SHA `b228c3b8…`）作废——它只改了 v2 签名块本身，内容一个字节没动，v3 完好，Android 16 用 v3 校验就通过了，所以装上了；那次安装成功不算过。新包改的是 classes.dex 里的一个字节，v2 与 v3 同时失效（apksigner 已验：v3 摘要不匹配；verify-apk 已验：v2/v3 签名 FAIL）。即使绕过安装器装上，启动也会崩（ART 发现 dex 校验和不对，拒载整个 dex，篡改代码一行跑不起来）——那是第二道防线，不是 V18 的判定标准。2026-12-04 01:57 用户用 `adb install` 装 SHA 已确认的新包也成功了——文件管理器旁路、系统安装器、adb 三路全放行，手机验签确定被禁用（疑 Core Patch 模块），“安装被拒”项此机不可测。用户 01:58 确认手机上有核心破解类模块，同意此项不用测了。当前篡改包为 D-INT-62 重打版，SHA `541861d5…`（91,309 字节），配方与验法不变。主机侧证据已齐：apksigner 验不过、verify-apk 报 v2/v3 签名 FAIL、文件管理器红字“校验不通过”、ART 拒载 dex（启动即崩，篡改代码一行跑不起来）。这个包和 webview-demo 同包名；测完 V18 如需再测 V8/V9，须重装 webview-demo。
 
-### V19 — 回归（`permission-demo.apk`）【待测，修复新包】
+### V19 — 回归（`permission-demo.apk`）【已过】
 
 测什么：第 2 段的 V1–V7 在最终包上还过不过，重点是权限路径与接收器路径。
 
@@ -150,7 +150,7 @@
 
 过：V3/V4/V6/V7 四项全有（V1/V2/V5 随上述步骤附带过：能装、能启动、弹窗出现即过）。
 
-当前状态：已修复待复验——D-INT-64：根因是同一进程内 activity 第二次实例化时运行时没为新实例重建状态（三症状同一根：`g_td_finished` 在第一次 BACK 后恒为 1 挡掉新实例 BACK、`__td_created_dispatched` once-flag 使新实例不重跑创建完毕、receiver 注册在第一实例 Context 上、第二实例销毁时注销抛异常）。修为每新实例必经的 `ANativeActivity_onCreate` 单点复位（`g_td_finished=0`、once-flag 清零、receiver 归属实例才注销）。新包 permission-demo SHA `eca7f0d9…`（88,706 字节）。重测口径仍为“广播→返回键退出全程无 ANR”，但注意：触发条件不只 `am start` 重进——返回键退出后点图标重进也会触发；重测时须先杀进程再走全流程，并加测“退出后点图标重进再按 BACK 应正常退出、创建完毕重跑”。（V19-1 重测里 V3/V4/V7 已过：权限 `真 假`、`假 假`、`假 真`、广播 `广播 ...PING`，只剩二次进入后按 BACK 这一项。）
+当前状态：已过——2026-12-04 12:03 真机 log（V19-2）：V3/V4 全过（权限 `真 假`、`假 假`、`假 真`）；二次进入后新实例重注册 receiver、重跑创建完毕（权限重请求）、BACK 干净退出 5 次、无 `unregisterReceiver failed` 异常、全程无 ANR。D-INT-64 真机确认修好。（广播 V7 上轮 V19-1 已过：`广播 ...PING`。）
 
 ## 正在构造
 
