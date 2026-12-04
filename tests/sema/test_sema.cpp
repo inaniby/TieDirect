@@ -1157,6 +1157,31 @@ void test_manifest_capability_needs_permission() {
   check(collector2.validate(), "manifest_capability_with_permission");
 }
 
+// D-INT-72: @附加能力("语音合成") 经收集器进 decl.capabilities；
+// TTS 不需权限，validate() 通过（能力本身不带权限时不报 MFT-321）。
+void test_manifest_capability_collected() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("语音演示");
+  c->annotations.push_back(
+      b.annotation("附加能力", {b.string_arg("语音合成")}));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok && r.sema->manifest_decl().has_capability("语音合成"),
+        "manifest_capability_collected");
+}
+
+void test_manifest_capability_no_arg() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("语音演示");
+  c->annotations.push_back(b.annotation("附加能力", {}));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "MFT-301"),
+        "manifest_capability_no_arg");
+}
+
 void test_code_unresolved_ref() {
   Builder b;
   AstCompilationUnit* cu = b.unit("示例");
@@ -3725,6 +3750,8 @@ int main() {
   test_manifest_permission();
   test_manifest_bad_permission();
   test_manifest_capability_needs_permission();
+  test_manifest_capability_collected();
+  test_manifest_capability_no_arg();
   test_code_unresolved_ref();
   test_event_unsubscribed();
   test_event_block_in_method_body();

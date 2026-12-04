@@ -583,7 +583,15 @@ int Compilation::runPipeline(bool apk) {
   // 工程配置填——manifest_decl.h 注明 so_name 须由 driver 显式设置） ----
   manifest_decl.min_sdk = cfg.min_sdk;
   manifest_decl.target_sdk = cfg.target_sdk;
-  manifest_decl.capabilities = bo.capabilities;
+  // D-INT-72: CLI --capability 与源码 @附加能力 合并（去重），不得
+  // 覆盖。旧写法 `manifest_decl.capabilities = bo.capabilities` 把
+  // sema 已收集的源码能力（@附加能力("语音合成")）整个丢掉，清单
+  // 缺 <queries>，Android 11+ 上 TextToSpeech 绑不上引擎、onInit 回
+  // -1。CLI 未传 --capability 时 bo.capabilities 为空，旧写法等于
+  // 清空源码能力。
+  for (const std::string& cap : bo.capabilities)
+    if (!manifest_decl.has_capability(cap))
+      manifest_decl.capabilities.push_back(cap);
   manifest_decl.package_name = cfg.package;
   manifest_decl.has_code = has_dex;  // C9: 与 DEX 存在性一致
   // Stage 2 (W7 integration): carrier classes for manifest self-check

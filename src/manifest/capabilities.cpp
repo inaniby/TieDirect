@@ -143,7 +143,25 @@ const CapabilityEntry* find_capability(
     const std::vector<CapabilityEntry>& table, const std::string& name) {
   for (const auto& e : table)
     if (e.name == name) return &e;
+  // D-INT-72: 中文能力名 → capabilities.def 英文键。源码是中文，
+  // @附加能力 写中文名（"语音合成"），而 .def 用英文键（"tts"）；
+  // validate() 侧的 capability_permissions 也用中文键，故此处以
+  // 中文名为准做别名映射。无别名的中文名（如"定位"/"相机"/
+  // "传感器"，.def 里无对应行）返回空，由调用方报 CLI-301。
+  const std::string& key = capability_def_key(name);
+  if (key != name)
+    for (const auto& e : table)
+      if (e.name == key) return &e;
   return nullptr;
+}
+
+// D-INT-72: 中文能力名 → capabilities.def 英文键。只含 .def 里有
+// 行的能力；其余中文名原样返回（find_capability 查不到即 CLI-301）。
+std::string capability_def_key(const std::string& name) {
+  if (name == "通知") return "notify";
+  if (name == "Wifi" || name == "无线网络") return "wifi-scan";
+  if (name == "语音合成") return "tts";
+  return name;
 }
 
 std::vector<std::string> known_capability_names(

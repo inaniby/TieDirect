@@ -268,7 +268,8 @@ def main():
           "网页加载完毕", "网页脚本弹窗"]),
         ("--tts-demo", "tts-demo", "com.example.tts_demo",
          ["TieDirectTtsInitListener", "TieDirectTtsProgressListener",
-          "语音合成就绪", "语音朗读完成", "new android.os.Bundle()"]),
+          "语音合成就绪", "语音朗读完成", "new android.os.Bundle()",
+          "@附加能力(\"语音合成\")"]),
         ("--overlay-demo", "overlay-demo", "com.example.overlay_demo",
          ["SYSTEM_ALERT_WINDOW", "TieDirectOverlayListener",
           "悬浮窗触摸", "WindowManager$LayoutParams"]),
@@ -300,6 +301,22 @@ def main():
                     check(f"new-{dname}-verify-apk",
                           rc == 0 and "verify-apk: PASS" in out,
                           f"rc={rc} out={out!r} err={err!r}")
+                    # D-INT-72: tts-demo 清单须含 TTS <queries>（Android
+                    # 11+ 包可见性）。AXML 字符串池是 UTF-16LE，直接
+                    # 搜字节。覆盖源码 @附加能力 -> driver 合并 -> 清单
+                    # 生成全链路（driver 曾用 CLI --capability 覆盖掉
+                    # 源码能力，清单缺 queries、onInit 回 -1）。
+                    if dname == "tts-demo":
+                        try:
+                            zf = zipfile.ZipFile(demo_apk)
+                            mdata = zf.read("AndroidManifest.xml")
+                            has_q = ("android.intent.action.TTS_SERVICE"
+                                     .encode("utf-16-le") in mdata)
+                        except Exception as e:
+                            has_q = False
+                            err = repr(e)
+                        check("new-tts-demo-manifest-queries",
+                              has_q, f"err={err!r}")
             else:
                 skip(f"new-{dname}-builds", "no android.jar on this machine")
     # 多模板同用 → CLI-001。

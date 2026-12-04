@@ -634,7 +634,7 @@ bool Sema::is_known_annotation(const std::string& name) const {
       "虚拟方法", "虚拟事件", "属性读", "属性写", "运算符重载",
       "隐式操作", "异步方法", "编译条件", "组件配置", "布局属性",
       "指代类", "导入Java", "外部依赖库", "外部动态库", "附加权限",
-      "附加清单", "废弃使用", "禁止继承", "属性需求",
+      "附加清单", "附加能力", "废弃使用", "禁止继承", "属性需求",
       "JavascriptInterface"};  // 第 3 段 W5：JS 接口方法标注
   for (const char* k : kKnown)
     if (name == k) return true;

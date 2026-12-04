@@ -318,6 +318,9 @@ std::string ttsDemoMainT(const std::string& package_segment,
          "\n"
          "导入 结绳.安卓\n"
          "\n"
+         // D-INT-72：Android 11+ 包可见性——无 <queries> 声明时
+         // TextToSpeech 绑不上引擎、onInit 回 -1。
+         "@附加能力(\"语音合成\")\n"
          "类 语音演示 : 活动\n"
          "    变量 语音: TextToSpeech\n"
          "\n"

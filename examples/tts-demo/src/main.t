@@ -12,10 +12,17 @@
 //
 // 真机验收（W12 V9）：#语音合成就绪 → 朗读开始 → #语音朗读完成，
 // 失败时 #语音朗读失败。
+//
+// D-INT-72：Android 11+ 包可见性——无 <queries> 声明时应用解析不到
+// TTS 引擎服务，new TextToSpeech 绑不上引擎、onInit 回 -1（有引擎
+// 的手机上亦然）。@附加能力("语音合成") 经 capabilities.def 的 tts
+// 行（queries intent:android.intent.action.TTS_SERVICE）把 <queries>
+// 写进清单；无此声明时清单里 queries 出现 0 次。
 包名 示例.语音演示
 
 导入 结绳.安卓
 
+@附加能力("语音合成")
 类 语音演示 : 活动
     变量 语音: TextToSpeech
 

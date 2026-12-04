@@ -179,6 +179,20 @@ int main(int argc, char** argv) {
           "caps: webview -> INTERNET");
     Check(find_capability(table, "no-such-cap") == nullptr,
           "caps: unknown capability not found");
+    // D-INT-72: 中文能力名 -> .def 英文键（@附加能力 写中文名）。
+    const CapabilityEntry* tts_zh = find_capability(table, "语音合成");
+    Check(tts_zh != nullptr && tts_zh == tts,
+          "caps: 语音合成 -> tts (D-INT-72)");
+    const CapabilityEntry* notify_zh = find_capability(table, "通知");
+    Check(notify_zh != nullptr && notify_zh == notify,
+          "caps: 通知 -> notify (D-INT-72)");
+    const CapabilityEntry* wifi_zh = find_capability(table, "无线网络");
+    Check(wifi_zh != nullptr && wifi_zh == wifi,
+          "caps: 无线网络 -> wifi-scan (D-INT-72)");
+    Check(capability_def_key("语音合成") == "tts" &&
+              capability_def_key("通知") == "notify" &&
+              capability_def_key("tts") == "tts",
+          "caps: capability_def_key mapping (D-INT-72)");
     Diagnostics d2;
     std::vector<CapabilityEntry> bad_table;
     Check(!parse_capabilities_text("this is not a row\n", &bad_table, d2) &&
@@ -568,6 +582,41 @@ int main(int argc, char** argv) {
               std::string::npos)
         listed = true;
     Check(listed, "w7: CLI-301 message lists known capabilities");
+  }
+
+  // D-INT-72: @附加能力("语音合成") -> 清单含 TTS <queries>（Android
+  // 11+ 包可见性；缺了它 TextToSpeech 绑不上引擎、onInit 回 -1）。
+  // 此前 add_capability 无调用方、.def 的 tts 行是死代码。
+  {
+    ManifestDecl decl = BasicDecl();
+    decl.capabilities = {"语音合成"};
+    Diagnostics d;
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, EmptyBindings(), d);
+    Check(!axml.empty() && !d.has_errors(),
+          "dint72: 语音合成 capability generates");
+    AxmlElement root;
+    Diagnostics d2;
+    Check(read_axml(axml, &root, d2), "dint72: generated AXML parses back");
+    bool has_tts_query = false;
+    std::function<void(const AxmlElement&)> walk =
+        [&](const AxmlElement& e) {
+          if (e.name == "queries") {
+            for (const auto& intent : e.children) {
+              if (intent.name != "intent") continue;
+              for (const auto& action : intent.children) {
+                if (action.name == "action" &&
+                    action.attr_value(kAndroidNamespace, "name") ==
+                        "android.intent.action.TTS_SERVICE")
+                  has_tts_query = true;
+              }
+            }
+          }
+          for (const auto& c : e.children) walk(c);
+        };
+    walk(root);
+    Check(has_tts_query,
+          "dint72: manifest has <queries> TTS_SERVICE intent");
   }
 
   // 12. Stage 2 (W7): AAR manifest parsing extension (§6.3) —
