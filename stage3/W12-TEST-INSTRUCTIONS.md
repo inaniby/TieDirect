@@ -12,11 +12,12 @@
 4. 抓 log：`adb logcat -d -s TieDirect > Vxx.log`（xx 换成项号，如 `V17.log`）
 5. 回传：每项把 log 文件发给我；屏幕有变化的再加截图；按项说“过了 / 没过”（没过贴关键 log 行）
 
-## 当前各包（D-INT-64/65/66/67/68 重打，以此为准；其余包仍为 D-INT-62 版）
+## 当前各包（以此为准）
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 98,261 | `24c9bd69b18d3501` | `com.example.webviewdemo` |
+| `webview-demo.apk` | 100,517 | `942241dace3fedeeb` | `com.example.webviewdemo` |
+| `stockview-demo.apk`（D-INT-76 对照样例，见 `~/workspace/dint76/stock-view/`） | 20,925 | `4fd0adf273a2c85d` | `com.example.stockview` |
 | `tts-demo.apk` | 93,342 | `bb7abe631473fd40` | `com.example.ttsdemo` |
 | `overlay-demo.apk` | 85,122 | `7d2563a3e1b48d48` | `com.example.overlaydemo` |
 | `permission-demo.apk` | 88,706 | `eca7f0d91e1d6b9` | `com.example.permissiondemo` |
@@ -49,7 +50,7 @@
 3. 屏幕应有大标题 `你好TieDirect`，下面 `你好 世界|普通方法不可达`；log 里找 `网页加载完毕` 与 `JS桥调用 问候 世界`。
 
 过：屏幕两行字都有、log 两行都有、无崩溃。
-当前状态：未过——2026-12-04 08:40 用户确认屏幕还是黑屏（此前凭 log 行判“已过”是错的，屏幕才是判据）。探针结果（D-INT-68，V8 log 11:54）：`探针 宽非零`、`探针 高非零`、`探针 可见` 三行全有，页面已加载、JS 桥已调通——不是布局、不是可见性，是渲染/合成问题（WebView 有尺寸、可见、内容已加载，但像素没到屏幕）。D-INT-70（`49f33a8`）：双保险——运行时首帧绘制（D-INT-69，`90d475f`，去启动窗口）+ WebView 设软件渲染层（`setLayerType(1, null)`，网页内容经 CPU 画进视图层级，绕过 GPU 合成路径）；log 里新增 `WebView 软件渲染已设置` 行确认新包在跑。等新包真机复验，仍以屏幕出现两行字为准，不只看 log。2026-12-04 14:10 复验：仍黑屏（截图 14:03:33 全黑）；log 证实两项修复都在包里（`WebView 软件渲染已设置`、`native window: first frame 1216 x 2688 format 4` 共 5 行），页面已加载、JS 桥已调通、探针宽非零/高非零/可见——均未见效。D-INT-73（`4d63e47`）：根因是 D-INT-69 的首帧黑帧与 WebView 共用同一 window surface、后提交的 buffer 盖住先提交的——黑帧在窗口创建与每次 `onNativeWindowRedrawNeeded` 都绘，而 WebView 内容 14:03:15.364 已渲染完，截图 14:03:33 时最后提交的 buffer 是 14:03:31 的黑帧。修为 `onNativeWindowRedrawNeeded` 不再绘黑帧（只更新窗口指针，由框架重绘 View）；窗口创建时仍绘（View 尚未渲染进 surface，安全）。新包 99,389 字节 SHA `b9938f79…`，待真机复验，仍以屏幕出现两行字为准。2026-12-04 15:04 真机复验：仍黑屏；log 证实 D-INT-73 已生效（`native window: first frame` 只剩 1 行创建时的，redraw 黑帧没了），页面已加载、JS 桥已调通、探针宽非零/高非零/可见——仍未见效。诊断中（D-INT-75：须判定创建时那一次黑首帧是否就是盖子，或 WebView 像素根本没到 surface）。2026-12-04 15:31 诊断包已出（D-INT-75，提交 `f3585ac`）：创建与 redraw 均不再绘首帧——运行时只接管窗口（记指针）、不再向 surface 提交任何 buffer；新包 98,261 字节 SHA `24c9bd69…`。log 里将不再有任何 `native window: first frame` 行（可据此确认新包在跑；其余 log 行不变）。判据：屏幕出现两行字 → 创建时那一次黑首帧就是盖子；仍黑屏 → 黑帧无罪，下一步查 View/surface 管线。注意：keytouch-demo 未重打（仍为 `ff7d79c6…`，含首帧），V16 不受影响。
+当前状态：未过——2026-12-04 08:40 用户确认屏幕还是黑屏（此前凭 log 行判“已过”是错的，屏幕才是判据）。探针结果（D-INT-68，V8 log 11:54）：`探针 宽非零`、`探针 高非零`、`探针 可见` 三行全有，页面已加载、JS 桥已调通——不是布局、不是可见性，是渲染/合成问题（WebView 有尺寸、可见、内容已加载，但像素没到屏幕）。D-INT-70（`49f33a8`）：双保险——运行时首帧绘制（D-INT-69，`90d475f`，去启动窗口）+ WebView 设软件渲染层（`setLayerType(1, null)`，网页内容经 CPU 画进视图层级，绕过 GPU 合成路径）；log 里新增 `WebView 软件渲染已设置` 行确认新包在跑。等新包真机复验，仍以屏幕出现两行字为准，不只看 log。2026-12-04 14:10 复验：仍黑屏（截图 14:03:33 全黑）；log 证实两项修复都在包里（`WebView 软件渲染已设置`、`native window: first frame 1216 x 2688 format 4` 共 5 行），页面已加载、JS 桥已调通、探针宽非零/高非零/可见——均未见效。D-INT-73（`4d63e47`）：根因是 D-INT-69 的首帧黑帧与 WebView 共用同一 window surface、后提交的 buffer 盖住先提交的——黑帧在窗口创建与每次 `onNativeWindowRedrawNeeded` 都绘，而 WebView 内容 14:03:15.364 已渲染完，截图 14:03:33 时最后提交的 buffer 是 14:03:31 的黑帧。修为 `onNativeWindowRedrawNeeded` 不再绘黑帧（只更新窗口指针，由框架重绘 View）；窗口创建时仍绘（View 尚未渲染进 surface，安全）。新包 99,389 字节 SHA `b9938f79…`，待真机复验，仍以屏幕出现两行字为准。2026-12-04 15:04 真机复验：仍黑屏；log 证实 D-INT-73 已生效（`native window: first frame` 只剩 1 行创建时的，redraw 黑帧没了），页面已加载、JS 桥已调通、探针宽非零/高非零/可见——仍未见效。诊断中（D-INT-75：须判定创建时那一次黑首帧是否就是盖子，或 WebView 像素根本没到 surface）。2026-12-04 15:31 诊断包已出（D-INT-75，提交 `f3585ac`）：创建与 redraw 均不再绘首帧——运行时只接管窗口（记指针）、不再向 surface 提交任何 buffer；新包 98,261 字节 SHA `24c9bd69…`。log 里将不再有任何 `native window: first frame` 行（可据此确认新包在跑；其余 log 行不变）。判据：屏幕出现两行字 → 创建时那一次黑首帧就是盖子；仍黑屏 → 黑帧无罪，下一步查 View/surface 管线。注意：keytouch-demo 未重打（仍为 `ff7d79c6…`，含首帧），V16 不受影响。2026-12-04 15:34 真机复验：仍黑屏；log 证实新包在跑（`first frame` 行 0 行），页面已加载、JS 桥已调通、探针宽非零/高非零/可见——**黑帧无罪**。诊断中（D-INT-76：查 View/surface 管线；先出最小原生对照样例——NativeActivity + 普通 TextView，看是不是所有 View 都不显示）。2026-12-04 15:41 诊断包已出（D-INT-76，提交 `8582371`）：（1）对照样例 `stockview-demo.apk`（20,925 字节，SHA `4fd0adf2…`，纯 NDK NativeActivity + JNI setContentView 普通 TextView，白底黑字“你好视图”，不绘任何原生帧；log 标签 `StockView`，约 1.5 秒后打探针行）：屏幕出现白底黑字 → View 层级能画，是 WebView 特有的；仍黑屏（但 log 有 TextView 探针行、宽高非零、可见、已附加、已显示）→ 所有 View 都不显示，断点在 View/surface 层。（2）`webview-demo` 新包 100,517 字节 SHA `942241da…`：加 View 层级状态探针（`探针 已附加/已显示/窗口可见/有焦点/装饰可见`）+ 强制 `invalidate`/`requestLayout`（打 `探针 已强制重绘`）。判据：新探针行全“好”（已附加、已显示、窗口可见、有焦点、装饰可见）但屏幕仍黑 → View 画了但像素没到 surface；若某探针行“坏”（如未附加）→ View 根本没进绘制管线。注意：keytouch-demo 未重打（仍为 `ff7d79c6…`，含首帧），V16 不受影响。
 
 ### V12 — multidex（`multidex-demo.apk`）【已过】
 
