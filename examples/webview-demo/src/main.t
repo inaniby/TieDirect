@@ -51,6 +51,14 @@
     变量 探针宽: 整数
     变量 探针高: 整数
     变量 探针可见: 整数
+    // D-INT-76 探针字段：View 层级状态（是否已附加到窗口、是否显示、
+    // 窗口可见性、是否有焦点、DecorView 可见性），区分“View 没画”
+    // 还是“画了但没到 surface”。
+    变量 探针已附加: 整数
+    变量 探针已显示: 整数
+    变量 探针窗口可见: 整数
+    变量 探针有焦点: 整数
+    变量 探针装饰可见: 整数
 
     方法 准备界面()
         @code
@@ -108,6 +116,44 @@
             #探针宽 = w;
             #探针高 = h;
             #探针可见 = v;
+            // D-INT-76：View 层级状态探针。isAttachedToWindow/isShown/
+            // hasWindowFocus/getWindowVisibility 是 View 的方法（接收
+            // 者已转为 View）；DecorView 经 getRootView 取（同为 View
+            // 的方法）。@code 既有限制（D-INT-68“拷局部”规则）：方法调
+            // 用结果须先存 Java 局部再赋给 #字段，直接 `#字段 =
+            // vw.方法()` 或把方法调用写进 if/三元条件都会报 TD-I-102
+            // “局部变量无槽位”；布尔值用 if/else 转 1/0。
+            boolean attached = vw.isAttachedToWindow();
+            if (attached) {
+                #探针已附加 = 1;
+            } else {
+                #探针已附加 = 0;
+            }
+            boolean shown = vw.isShown();
+            if (shown) {
+                #探针已显示 = 1;
+            } else {
+                #探针已显示 = 0;
+            }
+            int wv = vw.getWindowVisibility();
+            #探针窗口可见 = wv;
+            boolean focused = vw.hasWindowFocus();
+            if (focused) {
+                #探针有焦点 = 1;
+            } else {
+                #探针有焦点 = 0;
+            }
+            // DecorView 经 getRootView 取（View 的方法）：#this 的方法
+            // 调用只在生命周期覆写里决议（见文件头注释），在事件的
+            // @code 里 #this.getWindow() 报 TD-I-102；getRootView 返回
+            // 层级顶的 View 即 DecorView。
+            android.view.View decor = vw.getRootView();
+            int dv = decor.getVisibility();
+            #探针装饰可见 = dv;
+            // 强制重绘：若 View 只是缺一次失效通知，invalidate +
+            // requestLayout 会让它画；屏幕是否变化由用户报。
+            vw.invalidate();
+            vw.requestLayout();
         @end
         如果 本对象.探针宽 == 0 则
             文本.输出("探针 宽为零")
@@ -124,6 +170,32 @@
         否则
             文本.输出("探针 不可见")
         结束 如果
+        如果 本对象.探针已附加 == 1 则
+            文本.输出("探针 已附加")
+        否则
+            文本.输出("探针 未附加")
+        结束 如果
+        如果 本对象.探针已显示 == 1 则
+            文本.输出("探针 已显示")
+        否则
+            文本.输出("探针 未显示")
+        结束 如果
+        如果 本对象.探针窗口可见 == 0 则
+            文本.输出("探针 窗口可见")
+        否则
+            文本.输出("探针 窗口不可见")
+        结束 如果
+        如果 本对象.探针有焦点 == 1 则
+            文本.输出("探针 有焦点")
+        否则
+            文本.输出("探针 无焦点")
+        结束 如果
+        如果 本对象.探针装饰可见 == 0 则
+            文本.输出("探针 装饰可见")
+        否则
+            文本.输出("探针 装饰不可见")
+        结束 如果
+        文本.输出("探针 已强制重绘")
     结束 事件
 
     事件 网页演示:网页加载失败(网址: 文本, 错误码: 整数, 描述: 文本)
