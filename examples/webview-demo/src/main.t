@@ -59,6 +59,12 @@
     变量 探针窗口可见: 整数
     变量 探针有焦点: 整数
     变量 探针装饰可见: 整数
+    // D-INT-79 探针字段④：主线程 Looper 是否驱动 Choreographer。
+    // postOnAnimation 经 Choreographer 申请 VSYNC，下一帧才跑；
+    // View.post 只走主 Looper 消息队列。两者都用匿名 Runnable
+    // （code-a 已验证形态），run 里置 #字段，网页加载完毕里读。
+    变量 探针帧回调: 整数
+    变量 探针主线程回调: 整数
 
     方法 准备界面()
         @code
@@ -95,6 +101,26 @@
             android.webkit.WebSettings ws = wv.getSettings();
             ws.setJavaScriptEnabled(true);
             wv.addJavascriptInterface(桥对象, "bridge");
+            // D-INT-79 探针④：主线程 Looper 是否驱动 Choreographer。
+            // postOnAnimation 经 Choreographer 申请 VSYNC，下一帧才
+            // 跑；View.post 只走主 Looper 消息队列。两个 Runnable 都
+            // 在创建完毕里挂（loadUrl 之前，留足到网页加载完毕的
+            // 60ms 窗口给回调触发）；run 里置 #字段，加载完毕里读。
+            // 接收者已是 View（wvView），post/postOnAnimation 是
+            // View 的方法；post 返回 boolean 存 Java 局部（D-INT-68
+            // 拷局部规则），postOnAnimation 返回 void 直接调。
+            Runnable frameProbe = new Runnable() {
+                public void run() {
+                    #探针帧回调 = 1;
+                }
+            };
+            wvView.postOnAnimation(frameProbe);
+            Runnable looperProbe = new Runnable() {
+                public void run() {
+                    #探针主线程回调 = 1;
+                }
+            };
+            boolean okLooper = wvView.post(looperProbe);
             wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}</script>");
         @end
         文本.输出("WebView 软件渲染已设置")
@@ -194,6 +220,23 @@
             文本.输出("探针 装饰可见")
         否则
             文本.输出("探针 装饰不可见")
+        结束 如果
+        // D-INT-79 探针④读数：帧回调触发 = VSYNC 到达主 Looper 的
+        // Choreographer；主线程回调触发 = 主 Looper 在泵消息。
+        // 两者都触发 → ④（全局 Looper/vsync 坏）排除，断点在
+        // NativeActivity 窗口的 ViewRootImpl 绘制步骤；
+        // 只主线程回调触发 → Looper 在泵、VSYNC 未送达，④确认；
+        // 两者都未触发 → 主 Looper 被堵（与 onPageFinished 已投递
+        // 的证据矛盾，若出现须重新评估）。
+        如果 本对象.探针帧回调 == 1 则
+            文本.输出("探针 帧回调触发")
+        否则
+            文本.输出("探针 帧回调未触发")
+        结束 如果
+        如果 本对象.探针主线程回调 == 1 则
+            文本.输出("探针 主线程回调触发")
+        否则
+            文本.输出("探针 主线程回调未触发")
         结束 如果
         文本.输出("探针 已强制重绘")
     结束 事件
