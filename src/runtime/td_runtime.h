@@ -262,6 +262,20 @@ void* td_activity_handle(void);
 // method receives a legal Java object (the carrier Activity, also a
 // Context) instead of the native Tiecode activity struct pointer.
 void* td_activity_jobject(void);
+// D-INT-66: carrier field access for native code. An Activity `this`
+// field read/write in a native function is lowered to these helpers
+// (by string-table id: field name + JNI descriptor) instead of a
+// plain load/store on the native object, so native code and @code
+// see one value -- the carrier's. The generic pair moves the raw JNI
+// value as int64_t (object ref / integer / bool; float/double as raw
+// bits); the _text pair converts between java.lang.String and
+// TdString*. Fail-closed: a missing JNI/env/carrier/field logs and
+// returns 0 / no-ops.
+int64_t td_activity_field_get(int32_t name_id, int32_t sig_id);
+void td_activity_field_set(int32_t name_id, int32_t sig_id, int64_t value);
+int64_t td_activity_field_get_text(int32_t name_id, int32_t sig_id);
+void td_activity_field_set_text(int32_t name_id, int32_t sig_id,
+                                int64_t value);
 
 // Java->native forwarders (stage-2 §2.3). The backend emits the
 // Java_* symbols as one-instruction branches to these helpers; all

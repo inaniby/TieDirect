@@ -170,6 +170,30 @@ static const char* g_get_method_sigs[16];
 static void* g_get_method_rets[16];
 static int g_get_method_count;
 static void* g_getname_mid;  // method id of Class.getName, if resolved
+// D-INT-66: module string table for the carrier-field helpers
+// (td_activity_field_get/set take the field name + JNI descriptor by
+// table id). Defined here (strong) so the runtime's weak extern
+// resolves to it. No other test reads the table (nothing calls
+// td_string_from_utf8), so this is inert for them. Ids: 0 计数, 1 I,
+// 2 意图对象, 3 Landroid/content/Intent;, 4 标题,
+// 5 Ljava/lang/String;.
+static const char kDint66NameCount[] = "计数";
+static const char kDint66SigInt[] = "I";
+static const char kDint66NameIntent[] = "意图对象";
+static const char kDint66SigIntent[] = "Landroid/content/Intent;";
+static const char kDint66NameTitle[] = "标题";
+static const char kDint66SigString[] = "Ljava/lang/String;";
+const TdStringEntry __td_string_table[] = {
+    {kDint66NameCount, (int64_t)sizeof(kDint66NameCount) - 1},
+    {kDint66SigInt, (int64_t)sizeof(kDint66SigInt) - 1},
+    {kDint66NameIntent, (int64_t)sizeof(kDint66NameIntent) - 1},
+    {kDint66SigIntent, (int64_t)sizeof(kDint66SigIntent) - 1},
+    {kDint66NameTitle, (int64_t)sizeof(kDint66NameTitle) - 1},
+    {kDint66SigString, (int64_t)sizeof(kDint66SigString) - 1},
+};
+const int64_t __td_string_table_count =
+    (int64_t)(sizeof(__td_string_table) / sizeof(__td_string_table[0]));
+
 // 第 3 段 W6：方法 id 记录（与 g_getname_mid 同款，供转发器/接收器
 // 断言用）：MotionEvent.getX/getY（float 读数）、JsResult.confirm
 // （脚本弹窗接受）、IntentFilter.addAction（多动作重建）、
@@ -628,6 +652,60 @@ static void fake_set_long_field(void* env, void* obj, void* field,
   ++g_set_long_field_count;
 }
 
+// D-INT-66: fake carrier field accessors (Get/Set*Field slots 95,
+// 100, 104, 109). The get fakes return a configured value; the set
+// fakes record (obj, field, value) for the assertions.
+static void* g_get_object_field_obj;
+static void* g_get_object_field_id;
+static int g_get_object_field_count;
+static void* g_get_object_field_ret;
+static int32_t g_get_int_field_ret;
+static void* g_get_int_field_obj;
+static void* g_get_int_field_id;
+static int g_get_int_field_count;
+static void* g_set_object_field_obj;
+static void* g_set_object_field_id;
+static void* g_set_object_field_value;
+static int g_set_object_field_count;
+static void* g_set_int_field_obj;
+static void* g_set_int_field_id;
+static int32_t g_set_int_field_value;
+static int g_set_int_field_count;
+
+static void* fake_get_object_field(void* env, void* obj, void* field) {
+  (void)env;
+  g_get_object_field_obj = obj;
+  g_get_object_field_id = field;
+  ++g_get_object_field_count;
+  return g_get_object_field_ret;
+}
+
+static int32_t fake_get_int_field(void* env, void* obj, void* field) {
+  (void)env;
+  g_get_int_field_obj = obj;
+  g_get_int_field_id = field;
+  ++g_get_int_field_count;
+  return g_get_int_field_ret;
+}
+
+static void fake_set_object_field(void* env, void* obj, void* field,
+                                  void* value) {
+  (void)env;
+  g_set_object_field_obj = obj;
+  g_set_object_field_id = field;
+  g_set_object_field_value = value;
+  ++g_set_object_field_count;
+}
+
+static void fake_set_int_field(void* env, void* obj, void* field,
+                               int32_t value) {
+  (void)env;
+  g_set_int_field_obj = obj;
+  g_set_int_field_id = field;
+  g_set_int_field_value = value;
+  ++g_set_int_field_count;
+}
+
 static void* fake_exception_occurred(void* env) {
   (void)env;
   return g_exception_pending ? (void*)1 : NULL;
@@ -944,6 +1022,10 @@ static void setup_fake_jni(void) {
   g_env_table[55] = fake_call_float_method;  // 第 3 段 W6：getX/getY
   g_env_table[61] = fake_call_void_method;
   g_env_table[94] = fake_get_field_id;
+  g_env_table[95] = fake_get_object_field;  // D-INT-66
+  g_env_table[100] = fake_get_int_field;    // D-INT-66
+  g_env_table[104] = fake_set_object_field;  // D-INT-66
+  g_env_table[109] = fake_set_int_field;     // D-INT-66
   g_env_table[110] = fake_set_long_field;
   g_env_table[113] = fake_get_static_method_id;  // D-INT-46
   g_env_table[167] = fake_new_string_utf;
@@ -3221,6 +3303,61 @@ static void test_receiver_unregister_on_destroy(void) {
   td_test_reset_receiver();
 }
 
+// D-INT-66: carrier field access (td_activity_field_get/set). The
+// native `this` field read/write goes to the carrier (the canonical
+// store), not the native object's stale copy: an int field round-trips
+// through Get/SetIntField, an object field through Get/SetObjectField,
+// and a bad table id fail-closes to 0 / no-op instead of crashing.
+static void test_activity_field_carrier(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  g_get_field_name = NULL;
+  g_get_field_sig = NULL;
+  g_get_int_field_ret = 42;
+  g_get_int_field_count = 0;
+  g_set_int_field_count = 0;
+  g_set_int_field_value = 0;
+  g_get_object_field_ret = FAKE_INTENT;
+  g_get_object_field_count = 0;
+  g_set_object_field_count = 0;
+  g_set_object_field_value = NULL;
+  // Int field get: 计数 (table 0, sig "I" table 1) -> 42; the
+  // GetFieldID probe must carry the resolved name + descriptor.
+  CHECK(td_activity_field_get(0, 1) == 42);
+  CHECK(g_get_field_name != NULL &&
+        strcmp(g_get_field_name, "计数") == 0);
+  CHECK(g_get_field_sig != NULL && strcmp(g_get_field_sig, "I") == 0);
+  CHECK(g_get_int_field_count == 1);
+  // Int field set: 计数 = 7.
+  td_activity_field_set(0, 1, 7);
+  CHECK(g_set_int_field_count == 1);
+  CHECK(g_set_int_field_value == 7);
+  CHECK(g_set_int_field_id == FAKE_FIELD_ID);
+  // Object field get/set: 意图对象 (table 2, sig table 3).
+  CHECK(td_activity_field_get(2, 3) == (int64_t)(intptr_t)FAKE_INTENT);
+  CHECK(g_get_object_field_count == 1);
+  CHECK(g_get_field_name != NULL &&
+        strcmp(g_get_field_name, "意图对象") == 0);
+  CHECK(g_get_field_sig != NULL &&
+        strcmp(g_get_field_sig, "Landroid/content/Intent;") == 0);
+  td_activity_field_set(2, 3, (int64_t)(intptr_t)FAKE_INTENT);
+  CHECK(g_set_object_field_count == 1);
+  CHECK(g_set_object_field_value == FAKE_INTENT);
+  CHECK(g_set_object_field_id == FAKE_FIELD_ID);
+  // Fail-closed: a bad name id returns 0 and never reaches the
+  // field slots.
+  int before = g_get_int_field_count;
+  CHECK(td_activity_field_get(99, 1) == 0);
+  CHECK(g_get_int_field_count == before);
+}
+
 // D-INT-64: second entry in the same process — the receiver belongs
 // to the Context that registered it. A new activity instance starting
 // on top of a live one must not unregister the first instance's
@@ -3713,6 +3850,7 @@ int main(void) {
   test_register_receiver_api34();
   test_receiver_unregister_on_destroy();
   test_receiver_unregister_owner();  // D-INT-64: 二次进入归属
+  test_activity_field_carrier();  // D-INT-66: 载体字段读写
   test_receiver_multi_action();  // 第 3 段 W6：多动作接收器
   test_receiver_static_and_dynamic_both_fire();  // 第 3 段 W9：静态+动态两路
   test_start_activity_for_result();  // 第 3 段 W6

@@ -137,7 +137,30 @@ enum {
   TD_JNI_IDX_CALL_FLOAT_METHOD = 55,
   TD_JNI_IDX_CALL_VOID_METHOD = 61,
   TD_JNI_IDX_GET_FIELD_ID = 94,
+  // D-INT-66: JNI Get/Set*Field (jni.h order, verified against the
+  // NDK sysroot jni.h: GetFieldID 94, Get*Field 95-103, Set*Field
+  // 104-112). The carrier is the canonical store for Activity
+  // fields; native code reads/writes them through these slots
+  // (td_activity_field_get/set), so the native object's stale copy
+  // is never consulted.
+  TD_JNI_IDX_GET_OBJECT_FIELD = 95,
+  TD_JNI_IDX_GET_BOOLEAN_FIELD = 96,
+  TD_JNI_IDX_GET_BYTE_FIELD = 97,
+  TD_JNI_IDX_GET_CHAR_FIELD = 98,
+  TD_JNI_IDX_GET_SHORT_FIELD = 99,
+  TD_JNI_IDX_GET_INT_FIELD = 100,
+  TD_JNI_IDX_GET_LONG_FIELD = 101,
+  TD_JNI_IDX_GET_FLOAT_FIELD = 102,
+  TD_JNI_IDX_GET_DOUBLE_FIELD = 103,
+  TD_JNI_IDX_SET_OBJECT_FIELD = 104,
+  TD_JNI_IDX_SET_BOOLEAN_FIELD = 105,
+  TD_JNI_IDX_SET_BYTE_FIELD = 106,
+  TD_JNI_IDX_SET_CHAR_FIELD = 107,
+  TD_JNI_IDX_SET_SHORT_FIELD = 108,
+  TD_JNI_IDX_SET_INT_FIELD = 109,
   TD_JNI_IDX_SET_LONG_FIELD = 110,
+  TD_JNI_IDX_SET_FLOAT_FIELD = 111,
+  TD_JNI_IDX_SET_DOUBLE_FIELD = 112,
   TD_JNI_IDX_NEW_STRING_UTF = 167,
   TD_JNI_IDX_GET_STRING_UTF_LENGTH = 168,
   TD_JNI_IDX_GET_STRING_UTF_CHARS = 169,
@@ -623,6 +646,119 @@ static void td_jni_set_long_field(void* env, void* obj, void* field,
                                   int64_t value) {
   typedef void (*Fn)(void*, void*, void*, int64_t);
   Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_LONG_FIELD, Fn);
+  if (f != NULL) f(env, obj, field, value);
+}
+
+// D-INT-66: JNI field accessors for the carrier-field helpers below.
+// One wrapper per JNI slot (Get*Field 95-103, Set*Field 104-112);
+// the helpers dispatch on the field descriptor's first char.
+static void* td_jni_get_object_field(void* env, void* obj, void* field) {
+  typedef void* (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_OBJECT_FIELD, Fn);
+  return f == NULL ? NULL : f(env, obj, field);
+}
+
+static int32_t td_jni_get_boolean_field(void* env, void* obj, void* field) {
+  typedef int32_t (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_BOOLEAN_FIELD, Fn);
+  return f == NULL ? 0 : f(env, obj, field);
+}
+
+static int32_t td_jni_get_byte_field(void* env, void* obj, void* field) {
+  typedef int32_t (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_BYTE_FIELD, Fn);
+  return f == NULL ? 0 : f(env, obj, field);
+}
+
+static int32_t td_jni_get_char_field(void* env, void* obj, void* field) {
+  typedef int32_t (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_CHAR_FIELD, Fn);
+  return f == NULL ? 0 : f(env, obj, field);
+}
+
+static int32_t td_jni_get_short_field(void* env, void* obj, void* field) {
+  typedef int32_t (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_SHORT_FIELD, Fn);
+  return f == NULL ? 0 : f(env, obj, field);
+}
+
+static int32_t td_jni_get_int_field(void* env, void* obj, void* field) {
+  typedef int32_t (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_INT_FIELD, Fn);
+  return f == NULL ? 0 : f(env, obj, field);
+}
+
+static int64_t td_jni_get_long_field(void* env, void* obj, void* field) {
+  typedef int64_t (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_LONG_FIELD, Fn);
+  return f == NULL ? 0 : f(env, obj, field);
+}
+
+static float td_jni_get_float_field(void* env, void* obj, void* field) {
+  typedef float (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_FLOAT_FIELD, Fn);
+  return f == NULL ? 0.0f : f(env, obj, field);
+}
+
+static double td_jni_get_double_field(void* env, void* obj, void* field) {
+  typedef double (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_DOUBLE_FIELD, Fn);
+  return f == NULL ? 0.0 : f(env, obj, field);
+}
+
+static void td_jni_set_object_field(void* env, void* obj, void* field,
+                                    void* value) {
+  typedef void (*Fn)(void*, void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_OBJECT_FIELD, Fn);
+  if (f != NULL) f(env, obj, field, value);
+}
+
+static void td_jni_set_boolean_field(void* env, void* obj, void* field,
+                                     int32_t value) {
+  typedef void (*Fn)(void*, void*, void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_BOOLEAN_FIELD, Fn);
+  if (f != NULL) f(env, obj, field, value);
+}
+
+static void td_jni_set_byte_field(void* env, void* obj, void* field,
+                                  int32_t value) {
+  typedef void (*Fn)(void*, void*, void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_BYTE_FIELD, Fn);
+  if (f != NULL) f(env, obj, field, value);
+}
+
+static void td_jni_set_char_field(void* env, void* obj, void* field,
+                                  int32_t value) {
+  typedef void (*Fn)(void*, void*, void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_CHAR_FIELD, Fn);
+  if (f != NULL) f(env, obj, field, value);
+}
+
+static void td_jni_set_short_field(void* env, void* obj, void* field,
+                                   int32_t value) {
+  typedef void (*Fn)(void*, void*, void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_SHORT_FIELD, Fn);
+  if (f != NULL) f(env, obj, field, value);
+}
+
+static void td_jni_set_int_field(void* env, void* obj, void* field,
+                                 int32_t value) {
+  typedef void (*Fn)(void*, void*, void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_INT_FIELD, Fn);
+  if (f != NULL) f(env, obj, field, value);
+}
+
+static void td_jni_set_float_field(void* env, void* obj, void* field,
+                                   float value) {
+  typedef void (*Fn)(void*, void*, void*, float);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_FLOAT_FIELD, Fn);
+  if (f != NULL) f(env, obj, field, value);
+}
+
+static void td_jni_set_double_field(void* env, void* obj, void* field,
+                                    double value) {
+  typedef void (*Fn)(void*, void*, void*, double);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_SET_DOUBLE_FIELD, Fn);
   if (f != NULL) f(env, obj, field, value);
 }
 
@@ -2282,6 +2418,217 @@ unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
 // constructors, e.g. TextToSpeech.<init>).
 void* td_activity_jobject(void) {
   return (g_td_activity != NULL) ? g_td_activity->clazz : NULL;
+}
+
+// ---------------------------------------------------------------------------
+// D-INT-66: carrier field access for native code. The carrier is the
+// canonical store for Activity fields (D-INT-56 materialises them
+// there); the native object's copy is stale whenever @code wrote the
+// field -- V15: @code stored the Intent in the carrier, native code
+// read NULL from its own copy and the startActivityForResult
+// intrinsic silently returned 0 (no picker); V17: native
+// 本对象.计数 read the native copy 0->1 while $code updated the
+// carrier 0->10, so the count never reached 11. The IR builder
+// redirects an Activity `this` field access in a native function to
+// these helpers (by string-table id: name + JNI descriptor), so both
+// sides see one value. Fail-closed: any missing JNI/env/carrier/
+// field logs and returns 0 (get) / no-ops (set); the caller then
+// sees the field's zero value instead of crashing. Float/double
+// values travel as raw bits in the int64_t (the IR builder does not
+// redirect them yet -- no bitcast op -- so in practice only the
+// integer/bool/object/Text paths are used).
+// ---------------------------------------------------------------------------
+
+static const char* td_field_name_from_table(int32_t id) {
+  if (id < 0 || __td_string_table == NULL) return NULL;
+  if (&__td_string_table_count != NULL &&
+      id >= __td_string_table_count) {
+    return NULL;
+  }
+  return __td_string_table[id].data;
+}
+
+// Resolve (env, carrier, fid) for a carrier field access. Returns 0
+// (after logging) when anything is missing; the caller then
+// fail-closes. The fid is a jfieldID (not a local ref): the class
+// local ref is released here.
+static int td_activity_field_resolve(int32_t name_id, int32_t sig_id,
+                                     void** env_out, void** carrier_out,
+                                     void** fid_out) {
+  const char* name = td_field_name_from_table(name_id);
+  const char* sig = td_field_name_from_table(sig_id);
+  if (name == NULL || sig == NULL || name[0] == '\0' ||
+      sig[0] == '\0') {
+    td_log(1, "activity field: bad name/sig id (%d, %d)", (int)name_id,
+           (int)sig_id);
+    return 0;
+  }
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "activity field %s: no JNIEnv", name);
+    return 0;
+  }
+  void* carrier = td_activity_jobject();
+  if (carrier == NULL) {
+    td_log(1, "activity field %s: no activity", name);
+    return 0;
+  }
+  void* cls = td_jni_get_object_class(env, carrier);
+  if (td_jni_failed(env, cls, "GetObjectClass (activity field)")) {
+    return 0;
+  }
+  void* fid = td_jni_get_field_id(env, cls, name, sig);
+  td_jni_delete_local_ref(env, cls);
+  if (td_jni_failed(env, fid, "GetFieldID (activity field)")) {
+    td_log(1, "activity field %s: no such field (%s)", name, sig);
+    return 0;
+  }
+  *env_out = env;
+  *carrier_out = carrier;
+  *fid_out = fid;
+  return 1;
+}
+
+int64_t td_activity_field_get(int32_t name_id, int32_t sig_id) {
+  void* env = NULL;
+  void* carrier = NULL;
+  void* fid = NULL;
+  if (!td_activity_field_resolve(name_id, sig_id, &env, &carrier, &fid))
+    return 0;
+  const char* sig = td_field_name_from_table(sig_id);
+  int64_t out = 0;
+  switch (sig[0]) {
+    case 'L':
+    case '[':
+      out = (int64_t)(intptr_t)td_jni_get_object_field(env, carrier, fid);
+      break;
+    case 'Z':
+      out = td_jni_get_boolean_field(env, carrier, fid);
+      break;
+    case 'B':
+      out = td_jni_get_byte_field(env, carrier, fid);
+      break;
+    case 'C':
+      out = td_jni_get_char_field(env, carrier, fid);
+      break;
+    case 'S':
+      out = td_jni_get_short_field(env, carrier, fid);
+      break;
+    case 'I':
+      out = td_jni_get_int_field(env, carrier, fid);
+      break;
+    case 'J':
+      out = td_jni_get_long_field(env, carrier, fid);
+      break;
+    case 'F': {
+      float f = td_jni_get_float_field(env, carrier, fid);
+      uint32_t bits = 0;
+      memcpy(&bits, &f, sizeof(bits));
+      out = (int64_t)bits;
+      break;
+    }
+    case 'D': {
+      double d = td_jni_get_double_field(env, carrier, fid);
+      uint64_t bits = 0;
+      memcpy(&bits, &d, sizeof(bits));
+      out = (int64_t)bits;
+      break;
+    }
+    default:
+      td_log(1, "activity field get: bad descriptor %s", sig);
+      return 0;
+  }
+  if (td_jni_check_exception_logged(env, "activity field get")) return 0;
+  return out;
+}
+
+void td_activity_field_set(int32_t name_id, int32_t sig_id, int64_t value) {
+  void* env = NULL;
+  void* carrier = NULL;
+  void* fid = NULL;
+  if (!td_activity_field_resolve(name_id, sig_id, &env, &carrier, &fid))
+    return;
+  const char* sig = td_field_name_from_table(sig_id);
+  switch (sig[0]) {
+    case 'L':
+    case '[':
+      td_jni_set_object_field(env, carrier, fid, (void*)(intptr_t)value);
+      break;
+    case 'Z':
+      td_jni_set_boolean_field(env, carrier, fid, (int32_t)value);
+      break;
+    case 'B':
+      td_jni_set_byte_field(env, carrier, fid, (int32_t)value);
+      break;
+    case 'C':
+      td_jni_set_char_field(env, carrier, fid, (int32_t)value);
+      break;
+    case 'S':
+      td_jni_set_short_field(env, carrier, fid, (int32_t)value);
+      break;
+    case 'I':
+      td_jni_set_int_field(env, carrier, fid, (int32_t)value);
+      break;
+    case 'J':
+      td_jni_set_long_field(env, carrier, fid, value);
+      break;
+    case 'F': {
+      uint32_t bits = (uint32_t)value;
+      float f = 0.0f;
+      memcpy(&f, &bits, sizeof(f));
+      td_jni_set_float_field(env, carrier, fid, f);
+      break;
+    }
+    case 'D': {
+      uint64_t bits = (uint64_t)value;
+      double d = 0.0;
+      memcpy(&d, &bits, sizeof(d));
+      td_jni_set_double_field(env, carrier, fid, d);
+      break;
+    }
+    default:
+      td_log(1, "activity field set: bad descriptor %s", sig);
+      return;
+  }
+  td_jni_check_exception_logged(env, "activity field set");
+}
+
+// Text field get: the carrier stores a java.lang.String; native code
+// wants a TdString*. Fetch the jstring via the generic get, then
+// convert (NULL field -> NULL text).
+int64_t td_activity_field_get_text(int32_t name_id, int32_t sig_id) {
+  int64_t raw = td_activity_field_get(name_id, sig_id);
+  if (raw == 0) return 0;
+  void* env = td_jni_env();
+  if (env == NULL) return 0;
+  TdString* text = td_text_from_jstr(env, (void*)(intptr_t)raw);
+  td_jni_check_exception(env);
+  return (int64_t)(intptr_t)text;
+}
+
+// Text field set: convert the TdString* to a jstring, then store it.
+// A NULL text stores a NULL String.
+void td_activity_field_set_text(int32_t name_id, int32_t sig_id,
+                                int64_t value) {
+  if (value == 0) {
+    td_activity_field_set(name_id, sig_id, 0);
+    return;
+  }
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "activity field set text: no JNIEnv");
+    return;
+  }
+  const TdString* text = (const TdString*)(intptr_t)value;
+  char* bytes = td_cstr_from_td(text);
+  if (bytes == NULL) {
+    td_activity_field_set(name_id, sig_id, 0);
+    return;
+  }
+  void* jstr = td_jni_new_string_utf(env, bytes);
+  if (td_jni_check_exception(env)) jstr = NULL;
+  td_activity_field_set(name_id, sig_id, (int64_t)(intptr_t)jstr);
+  if (jstr != NULL) td_jni_delete_local_ref(env, jstr);
 }
 
 int32_t td_request_permission(void* handle, const TdString* permission,

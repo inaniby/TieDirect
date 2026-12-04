@@ -114,6 +114,11 @@
   `TieDirectReceiver` 与本阶段新增的 WebView/TTS/悬浮窗/JS 接口类）；
   “合成方法/合成内部类”为编译器为 `@code` 生成的 DEX 方法/类（§3.4–§3.6）；
   “主 dex”为 `classes.dex`，“从 dex”为 `classes2.dex`、`classes3.dex`……。
+  Activity 字段的规范存储是载体（D-INT-56 物化整条活动链的实例字段；
+  D-INT-66：native 函数里 `本对象.字段` 的读/写经运行时 helper
+  `td_activity_field_get/set[_text]` 走载体 JNI 字段访问，不再直读原生
+  对象内存——原生副本与载体不同步是 V15/V17 的根因；float/double 字段
+  暂不重定向，见 §3.6 注）。
 
 ---
 

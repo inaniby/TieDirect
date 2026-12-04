@@ -94,6 +94,28 @@ class IrBuilder {
   // natively as Tiecode structs, not as Java objects. A $code call
   // inside such a class must not hand the native `this` to DEX.
   bool class_is_activity(const std::string& qualified_name) const;
+  // D-INT-66: true when an Activity `this` field access in the
+  // current function must be redirected to the carrier (the canonical
+  // store for Activity fields). Only native functions (not DEX
+  // methods, where iget/iput already target the carrier) whose class
+  // is an Activity qualify; float/double fields are excluded (no
+  // bitcast op yet to move their raw bits through an i64).
+  bool activity_field_redirectable(const FuncState& st,
+                                   const IrType& field_type) const;
+  // D-INT-66: emit a carrier field read (CallNative
+  // td_activity_field_get[_text]) for `field_name` of `field_type`.
+  // The caller has established activity_field_redirectable.
+  IrValue emit_carrier_field_get(FuncState& st,
+                                 const std::string& field_name,
+                                 const IrType& field_type,
+                                 const SourceRange& range);
+  // D-INT-66: emit a carrier field write (CallNative
+  // td_activity_field_set[_text]). `value` is the field value (of the
+  // field's IR type); integers are widened to i64 first so the helper
+  // reads a clean 64-bit value.
+  void emit_carrier_field_set(FuncState& st, const std::string& field_name,
+                              const IrType& field_type, IrValue value,
+                              const SourceRange& range);
   int event_number_for(const std::string& class_name,
                        const std::string& event_name);
 

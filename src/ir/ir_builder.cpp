@@ -444,6 +444,119 @@ bool IrBuilder::class_is_activity(const std::string& qualified_name) const {
   return false;
 }
 
+// D-INT-66: an Activity `this` field access in a native function must
+// go to the carrier (the canonical store for Activity fields), not
+// the native object's stale copy. Only native functions whose class
+// is an Activity qualify; DEX methods already target the carrier
+// (iget/iput), and float/double fields are excluded (no bitcast op
+// yet to move their raw bits through an i64).
+bool IrBuilder::activity_field_redirectable(
+    const FuncState& st, const IrType& field_type) const {
+  if (st.is_dex) return false;
+  if (st.fn == nullptr) return false;
+  if (!class_is_activity(st.fn->class_name)) return false;
+  if (field_type.kind == IrTypeKind::F32 ||
+      field_type.kind == IrTypeKind::F64) {
+    return false;
+  }
+  return true;
+}
+
+IrValue IrBuilder::emit_carrier_field_get(FuncState& st,
+                                          const std::string& field_name,
+                                          const IrType& field_type,
+                                          const SourceRange& range) {
+  uint32_t name_id = intern_string(field_name);
+  std::string sig = ir_type_descriptor(field_type);
+  uint32_t sig_id = intern_string(sig);
+  bool is_text = field_type.kind == IrTypeKind::Text;
+  std::string helper =
+      is_text ? "td_activity_field_get_text" : "td_activity_field_get";
+  IrInstruction call;
+  call.op = IrOp::CallNative;
+  call.symbol = helper;
+  call.result = new_temp(st, field_type, range);
+  IrValue name_v;
+  name_v.kind = IrValue::Kind::ConstInt;
+  name_v.type = i32_type();
+  name_v.int_value = static_cast<int64_t>(name_id);
+  IrValue sig_v;
+  sig_v.kind = IrValue::Kind::ConstInt;
+  sig_v.type = i32_type();
+  sig_v.int_value = static_cast<int64_t>(sig_id);
+  call.operands.push_back(name_v);
+  call.operands.push_back(sig_v);
+  IrSignature csig;
+  csig.name = helper;
+  csig.return_type = field_type;
+  csig.params.push_back(i32_type());
+  csig.params.push_back(i32_type());
+  call.signature = csig;
+  call.has_signature = true;
+  call.range = range;
+  IrValue out = call.result;
+  emit(st, call);
+  return out;
+}
+
+void IrBuilder::emit_carrier_field_set(FuncState& st,
+                                       const std::string& field_name,
+                                       const IrType& field_type, IrValue value,
+                                       const SourceRange& range) {
+  uint32_t name_id = intern_string(field_name);
+  std::string sig = ir_type_descriptor(field_type);
+  uint32_t sig_id = intern_string(sig);
+  bool is_text = field_type.kind == IrTypeKind::Text;
+  std::string helper =
+      is_text ? "td_activity_field_set_text" : "td_activity_field_set";
+  // Widen integers to i64 so the helper (which takes an int64_t)
+  // reads a clean 64-bit value: a bare i32 in a w register leaves
+  // the upper half of x2 unspecified (AAPCS64). Pointers and i64
+  // already fill the register.
+  IrValue wide = value;
+  if (field_type.kind == IrTypeKind::Bool ||
+      field_type.kind == IrTypeKind::I8 ||
+      field_type.kind == IrTypeKind::U8 ||
+      field_type.kind == IrTypeKind::I16 ||
+      field_type.kind == IrTypeKind::U16 ||
+      field_type.kind == IrTypeKind::I32 ||
+      field_type.kind == IrTypeKind::U32) {
+    IrType i64;
+    i64.kind = IrTypeKind::I64;
+    IrInstruction conv;
+    conv.op = IrOp::Conv;
+    conv.result = new_temp(st, i64, range);
+    conv.operands.push_back(value);
+    conv.range = range;
+    wide = conv.result;
+    emit(st, conv);
+  }
+  IrInstruction call;
+  call.op = IrOp::CallNative;
+  call.symbol = helper;
+  IrValue name_v;
+  name_v.kind = IrValue::Kind::ConstInt;
+  name_v.type = i32_type();
+  name_v.int_value = static_cast<int64_t>(name_id);
+  IrValue sig_v;
+  sig_v.kind = IrValue::Kind::ConstInt;
+  sig_v.type = i32_type();
+  sig_v.int_value = static_cast<int64_t>(sig_id);
+  call.operands.push_back(name_v);
+  call.operands.push_back(sig_v);
+  call.operands.push_back(wide);
+  IrSignature csig;
+  csig.name = helper;
+  csig.return_type.kind = IrTypeKind::Void;
+  csig.params.push_back(i32_type());
+  csig.params.push_back(i32_type());
+  csig.params.push_back(wide.type);
+  call.signature = csig;
+  call.has_signature = true;
+  call.range = range;
+  emit(st, call);
+}
+
 void IrBuilder::build_class_table() {
   for (const auto& cls : hir_->classes)
     module_->classes.push_back(build_class(*cls));
@@ -961,6 +1074,21 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
         return;
       }
       if (stmt.target->kind == HirExpr::Kind::FieldRead) {
+        // D-INT-66: an Activity `this` field write in a native
+        // function goes to the carrier, not the native object's
+        // stale copy (V15/V17). The carrier helper needs no object
+        // value, so skip the object lowering + null check here.
+        // The field's type comes from the assigned value: the
+        // target's own type is Void (an assignment has no value),
+        // so ir_type_from(stmt.target->type) would give "V".
+        if (stmt.target->object != nullptr &&
+            stmt.target->object->kind == HirExpr::Kind::Local &&
+            stmt.target->object->name == "本对象" &&
+            activity_field_redirectable(st, value.type)) {
+          emit_carrier_field_set(st, stmt.target->name, value.type, value,
+                                 stmt.range);
+          return;
+        }
         IrValue object = lower_expr(*stmt.target->object, st);
         if (failed_) return;
         check_null(st, object, stmt.range);
@@ -1783,6 +1911,17 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       return load_local(st, slot, ir_type_from(e.type), e.range);
     }
     case HirExpr::Kind::FieldRead: {
+      // D-INT-66: an Activity `this` field read in a native function
+      // goes to the carrier, not the native object's stale copy
+      // (V15/V17). The carrier helper needs no object value, so skip
+      // the object lowering + null check here.
+      if (e.object != nullptr &&
+          e.object->kind == HirExpr::Kind::Local &&
+          e.object->name == "本对象" &&
+          activity_field_redirectable(st, ir_type_from(e.type))) {
+        return emit_carrier_field_get(st, e.name, ir_type_from(e.type),
+                                      e.range);
+      }
       IrValue object = lower_expr(*e.object, st);
       if (failed_) return IrValue{};
       check_null(st, object, e.range);
@@ -2074,6 +2213,12 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
             return load_local(st, slot, ir_type_from(e.type), e.range);
           }
           if (sym->kind == SymbolKind::Field) {
+            // D-INT-66: an Activity `this` field read in a native
+            // function goes to the carrier (this_value is `this`).
+            if (activity_field_redirectable(st, ir_type_from(e.type))) {
+              return emit_carrier_field_get(st, sym->name,
+                                            ir_type_from(e.type), e.range);
+            }
             IrValue object = this_value(st, e.range);
             if (failed_) return IrValue{};
             check_null(st, object, e.range);
@@ -2154,6 +2299,12 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
             error(e.range,
                   "内部错误：#mem 引用未决议到字段（Sema 应已报错）");
             return IrValue{};
+          }
+          // D-INT-66: an Activity `this` field read in a native
+          // function goes to the carrier (this_value is `this`).
+          if (activity_field_redirectable(st, ir_type_from(e.type))) {
+            return emit_carrier_field_get(st, sym->name,
+                                          ir_type_from(e.type), e.range);
           }
           IrValue object = this_value(st, e.range);
           if (failed_) return IrValue{};
@@ -2468,19 +2619,28 @@ IrValue IrBuilder::lower_code_call(const HirStmt& stmt, FuncState& st) {
         receiver = load_local(st, slot, ir_type_from(rs->type), stmt.range);
         has_receiver = true;
       } else if (rs->kind == SymbolKind::Field) {
-        IrValue object = this_value(st, stmt.range);
-        if (failed_) return IrValue{};
-        check_null(st, object, stmt.range);
-        IrInstruction ld;
-        ld.op = IrOp::LoadField;
-        ld.result = new_temp(st, ir_type_from(rs->type), stmt.range);
-        ld.operands.push_back(object);
-        ld.field_name = rs->name;
-        ld.class_name = st.fn->class_name;
-        ld.range = stmt.range;
-        receiver = ld.result;
-        emit(st, ld);
-        has_receiver = true;
+        // D-INT-66: an Activity `this` field read (as a call
+        // receiver) in a native function goes to the carrier.
+        if (activity_field_redirectable(st, ir_type_from(rs->type))) {
+          receiver = emit_carrier_field_get(st, rs->name,
+                                            ir_type_from(rs->type),
+                                            stmt.range);
+          has_receiver = true;
+        } else {
+          IrValue object = this_value(st, stmt.range);
+          if (failed_) return IrValue{};
+          check_null(st, object, stmt.range);
+          IrInstruction ld;
+          ld.op = IrOp::LoadField;
+          ld.result = new_temp(st, ir_type_from(rs->type), stmt.range);
+          ld.operands.push_back(object);
+          ld.field_name = rs->name;
+          ld.class_name = st.fn->class_name;
+          ld.range = stmt.range;
+          receiver = ld.result;
+          emit(st, ld);
+          has_receiver = true;
+        }
       }
       // Class/BindingClass receiver = static call: no receiver operand.
     }

@@ -2096,6 +2096,68 @@ void test_java_bare_field_td_i_102() {
         "java_bare_field_td_i_102", r.detail);
 }
 
+// D-INT-66: an Activity `this` field access in a native function is
+// lowered to a carrier field call (CallNative td_activity_field_get/
+// set[_text]), not a plain LoadField/StoreField on the native object
+// (whose copy is stale whenever @code wrote the field -- V15: the
+// @code Intent never reached the native read; V17: the native count
+// never saw the $code updates).
+void test_activity_this_field_carrier_ir() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // Minimal 活动.t library so the base resolves (sema) and the base
+  // chain reaches 活动 (class_is_activity).
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  cu_lib->classes.push_back(act);
+  AstCompilationUnit* cu = b.unit("示例");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  VarDecl* count_decl = b.var_decl("计数", b.tref("整数"));
+  count_decl->is_field = true;
+  c->members.push_back(count_decl);
+  VarDecl* title_decl = b.var_decl("标题", b.tref("文本"));
+  title_decl->is_field = true;
+  c->members.push_back(title_decl);
+  // Native method: 本对象.计数 = 本对象.计数 + 1; 本对象.标题 = "演示";
+  auto* inc = b.mk<BinaryExpr>();
+  inc->op = BinaryOp::Assign;
+  inc->lhs = b.field(b.this_expr(), "计数");
+  inc->rhs = java_binary(b, BinaryOp::Add,
+                         b.field(b.this_expr(), "计数"), b.lit(1));
+  auto* set_title = b.mk<BinaryExpr>();
+  set_title->op = BinaryOp::Assign;
+  set_title->lhs = b.field(b.this_expr(), "标题");
+  set_title->rhs = b.lit_str("演示");
+  c->members.push_back(b.method(
+      "加一", {}, nullptr,
+      b.block({b.expr_stmt(inc), b.expr_stmt(set_title)})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(
+      b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(r.ok, "activity_this_field_carrier_ir", r.detail);
+  if (r.ok) {
+    check(r.verified, "activity_this_field_carrier_ir_verify", r.detail);
+    // The native method must call the carrier helpers, not load/store
+    // the native object's fields.
+    check(r.dump.find("td_activity_field_get") != std::string::npos,
+          "activity_this_field_carrier_ir_get", r.detail);
+    check(r.dump.find("td_activity_field_set") != std::string::npos,
+          "activity_this_field_carrier_ir_set", r.detail);
+    check(r.dump.find("td_activity_field_set_text") != std::string::npos,
+          "activity_this_field_carrier_ir_set_text", r.detail);
+    // No plain field access on 计数/标题 may remain in the native
+    // method (the carrier is the only store now).
+    check(r.dump.find("LoadField") == std::string::npos &&
+              r.dump.find("StoreField") == std::string::npos,
+          "activity_this_field_carrier_ir_no_plain_field", r.detail);
+  }
+}
+
 void test_java_js_wrap_nested_td_i_102() {
   Builder b;
   BindingTable bindings = make_java_bindings();
@@ -2604,6 +2666,8 @@ int main() {
   test_java_string_plus_int_td_i_103();
   test_java_string_plus_hash_ref_td_i_103();
   test_java_bare_field_td_i_102();
+  // D-INT-66：Activity 本对象字段读写走载体。
+  test_activity_this_field_carrier_ir();
   test_java_js_wrap_nested_td_i_102();
   test_java_chained_call_td_i_102();
   test_java_char_to_string_td_i_103();  // 第 3 段 W11：P6
