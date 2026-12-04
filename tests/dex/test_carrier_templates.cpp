@@ -1745,6 +1745,8 @@ static void test_activity_carrier_super_and_wrappers() {
   }
   // dispatchTouchEvent / dispatchKeyEvent（同形）：iget-wide →
   // native → if-nez（已消费跳 return）→ super → return。
+  // D-INT-81：寄存器须合 DEX 的 ins 规则（this = v3、事件 = v4、
+  // 结果 = 局部 v2）；旧断言写的是错的 v2/v3/v4，ART 在 [0x0] 拒载。
   const CarrierMethod* dt = find_method(cls, "dispatchTouchEvent");
   const CarrierMethod* dk = find_method(cls, "dispatchKeyEvent");
   CHECK(dt != nullptr && dk != nullptr);
@@ -1756,14 +1758,16 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(dt->outs_size == 3 && dk->outs_size == 3);
     CHECK(dt->code.size() == 13 && dk->code.size() == 13);
     for (const CarrierMethod* d : {dt, dk}) {
-      CHECK(d->code[0] == 0x2053);   // iget-wide v0, v2
-      CHECK(d->code[2] == 0x3071);   // invoke-static {v0,v1,v3}
-      CHECK(d->code[5] == 0x040a);   // move-result v4
-      CHECK(d->code[6] == 0x0439);   // if-nez v4
+      CHECK(d->code[0] == 0x3053);   // iget-wide v0, v3（this）
+      CHECK(d->code[2] == 0x3071);   // invoke-static，3 个参数
+      CHECK(d->code[4] == 0x0410);   // invoke-static {v0,v1,v4}
+      CHECK(d->code[5] == 0x020a);   // move-result v2
+      CHECK(d->code[6] == 0x0239);   // if-nez v2
       CHECK(d->code[7] == 6);        // 偏移：code[6] → code[12]
-      CHECK(d->code[8] == 0x206f);   // invoke-super {v2,v3}
-      CHECK(d->code[11] == 0x040a);  // move-result v4
-      CHECK(d->code[12] == 0x040f);  // return v4（唯一出口）
+      CHECK(d->code[8] == 0x206f);   // invoke-super，2 个参数
+      CHECK(d->code[10] == 0x0043);  // invoke-super {v3,v4}
+      CHECK(d->code[11] == 0x020a);  // move-result v2
+      CHECK(d->code[12] == 0x020f);  // return v2（唯一出口）
       const DexRefFixup* f_sup = find_fixup(*d, 9);
       CHECK(f_sup != nullptr &&
             f_sup->class_desc == "Landroid/app/Activity;" &&

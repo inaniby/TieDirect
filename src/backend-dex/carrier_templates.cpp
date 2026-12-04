@@ -1071,8 +1071,12 @@ CarrierMethod build_activity_on_destroy(const std::string& activity_desc,
 // dispatchTouchEvent / dispatchKeyEvent 覆写（同形，事件类型不同）：
 // iget-wide mNativeHandle → nativeOn*Event(handle, event) → 已消费
 // （结果非零）则跳过 super 直接返回，否则调 super.dispatch*Event
-// 并返回其结果。寄存器：v0-v1 = handle，v2 = this，v3 = 事件，
-// v4 = 结果；registers_size=5、ins_size=2、outs_size=3。
+// 并返回其结果。寄存器：v0-v1 = handle，v2 = 结果，v3 = this，
+// v4 = 事件；registers_size=5、ins_size=2、outs_size=3。
+// D-INT-81：DEX 规定 ins 必须是最高的 ins_size 个寄存器
+// （this = registers_size - ins_size = v3，事件 = v4）；结果须用
+// 局部寄存器 v2。旧版把 this 写成 v2（入口时未定义的局部寄存器），
+// ART 在 [0x0] 首条 iget 即报 VerifyError、拒载整个类。
 // 单一出口（自验项 32：return 须是末指令）：if-nez 在 code[6]，
 // 已消费时跳到 code[12] 的 return，偏移 = 12 - 6 = 6。
 CarrierMethod build_dispatch_method(const std::string& activity_desc,
@@ -1090,13 +1094,13 @@ CarrierMethod build_dispatch_method(const std::string& activity_desc,
   m.ins_size = 2;
   m.outs_size = 3;
   m.debug_line = debug_line;
-  m.code = {field22c_unit0(kOpIgetWide, 0, 2), 0x0000,
+  m.code = {field22c_unit0(kOpIgetWide, 0, 3), 0x0000,
             invoke_unit0(kOpInvokeStatic, 3, 0), 0x0000,
-            invoke_unit2(0, 1, 3, 0), reg11x(kOpMoveResult, 4),
-            branch21t_unit0(kOpIfNez, 4), 6,
+            invoke_unit2(0, 1, 4, 0), reg11x(kOpMoveResult, 2),
+            branch21t_unit0(kOpIfNez, 2), 6,
             invoke_unit0(kOpInvokeSuper, 2, 0), 0x0000,
-            invoke_unit2(2, 3, 0, 0), reg11x(kOpMoveResult, 4),
-            reg11x(kOpReturn, 4)};
+            invoke_unit2(3, 4, 0, 0), reg11x(kOpMoveResult, 2),
+            reg11x(kOpReturn, 2)};
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field, 1,
                                      activity_desc, "mNativeHandle", "J",
                                      ""});
