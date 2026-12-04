@@ -1816,6 +1816,42 @@ static void test_activity_carrier_user_oncreate_renamed() {
   }
 }
 
+// D-INT-80：Activity 模式下改名让位的用户体 onCreate$td 不是平台
+// 覆写——平台里本就没有该名方法，平台核对须跳过它（否则 BND-134
+// 挡住整个 webview-demo 构建）；包装体 onCreate 仍须核对通过。
+static void test_platform_verification_skips_td_renamed() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();  // 自带空体 onCreate 覆写 → 改名 onCreate$td
+  BindingTable bindings;
+  add_platform_class(bindings, "java/lang/Object", "", {},
+                     {parsed_method("<init>", "()V")});
+  add_platform_class(bindings, "android/app/Activity", "java/lang/Object", {},
+                     {parsed_method("<init>", "()V"),
+                      parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
+                      parsed_method("onStart", "()V"),
+                      parsed_method("onDestroy", "()V"),
+                      parsed_method("dispatchTouchEvent",
+                                    "(Landroid/view/MotionEvent;)Z"),
+                      parsed_method("dispatchKeyEvent",
+                                    "(Landroid/view/KeyEvent;)Z"),
+                      parsed_method("onRequestPermissionsResult",
+                                    "(I[Ljava/lang/String;[I)V"),
+                      parsed_method("onActivityResult",
+                                    "(IILandroid/content/Intent;)V")});
+  add_platform_class(bindings, "android/app/NativeActivity",
+                     "android/app/Activity", {},
+                     {parsed_method("<init>", "()V")});
+  CarrierSet set = build_carriers(ir, ir.module_name, &bindings, diags,
+                                  false, CarrierKind::kActivity, "demo");
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  CHECK(find_method(*cls, "onCreate$td") != nullptr);
+  CHECK(find_method(*cls, "onCreate") != nullptr);
+}
+
 // D-INT-80：Activity 载体经 DexBackend 全程出 DEX 且自验通过
 // （fixup 全解析、分支偏移与字符串引用合法）。
 static void test_activity_carrier_dex_verifies() {
@@ -1873,6 +1909,7 @@ int main() {
   test_platform_no_jar_skips_verification();
   test_activity_carrier_super_and_wrappers();  // D-INT-80
   test_activity_carrier_user_oncreate_renamed();  // D-INT-80
+  test_platform_verification_skips_td_renamed();  // D-INT-80
   test_activity_carrier_dex_verifies();  // D-INT-80
   std::printf("carrier_templates: %d/%d passed\n", g_checks - g_failures,
               g_checks);

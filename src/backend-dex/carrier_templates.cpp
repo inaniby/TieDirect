@@ -1448,6 +1448,13 @@ bool verify_carrier_platform(CarrierSet& skeleton, const IrModule& ir,
       for (const CarrierMethod& m : cls.methods) {
         if (m.name == "<init>") continue;
         if ((m.access_flags & 0x100) != 0) continue;  // native 方法是我们自己的
+        // D-INT-80: "<名>$td" 是 Activity 模式下改名让位的用户体
+        // （attach_synthetic_classes），不是平台覆写——平台里本就
+        // 没有该名方法，不核对。包装体（同名 onCreate/onStart/
+        // onDestroy）仍正常核对。
+        if (m.name.size() > 3 &&
+            m.name.compare(m.name.size() - 3, 3, "$td") == 0)
+          continue;
         bool ok = false;
         bool name_found_any = false;
         for (const std::string& iface : cls.interfaces) {
