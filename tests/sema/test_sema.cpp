@@ -2675,6 +2675,16 @@ void test_java_anon_capture_ref_ok() {
             nw->anon_captures[0].field_name == "__capref_0",
         "java_anon_capture_ref_writeback",
         "captures=" + std::to_string(nw->anon_captures.size()));
+  // D-INT-65 (Direction B): #引用点捕获的合成字段类型为包围类
+  // （示例.主窗口），而非字段类型（文本）——创建点传包围实例。
+  const Type* cap_type =
+      static_cast<const Type*>(nw->anon_captures[0].type);
+  check(nw->anon_captures.size() == 1 && cap_type != nullptr &&
+            cap_type->qualified_name == "示例.主窗口",
+        "java_anon_capture_ref_type_enclosing",
+        "capture type=" + (cap_type != nullptr
+                               ? cap_type->qualified_name
+                               : std::string("null")));
 }
 
 void test_java_anon_capture_local_shadow() {

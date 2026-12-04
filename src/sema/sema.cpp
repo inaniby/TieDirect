@@ -2524,6 +2524,19 @@ void Sema::java_capture_record_ref(AstExpr* node, const CodeRef& ref,
                                    const Type* type, Ctx& ctx) {
   JavaCaptureTracker* tr = ctx.java_captures;
   if (tr == nullptr || tr->stack.empty()) return;
+  // D-INT-65 (Direction B): #引用点捕获改为捕获包围实例（按引用），
+  // 而非拷贝字段值。合成字段的类型取字段所属类（包围类），体内对该
+  // 字段的读/写都经捕获的实例直达原始字段（写通）。`type` 形参是字段
+  // 本身的类型；此处改存包围类类型——字段所属类由引用解析到的符号
+  // 的 owner_class 给出（#引用点必解析到包围类成员）；解析不到时
+  // 回退到字段类型（旧行为，防卫）。标识符捕获
+  // （java_capture_record_ident）不受影响，仍拷贝 + effectively-final。
+  const Type* capture_type = type;
+  if (const Symbol* sym = code_ref_symbol(ref)) {
+    if (sym->owner_class != nullptr && sym->owner_class->type != nullptr) {
+      capture_type = sym->owner_class->type;
+    }
+  }
   // 由内向外登记：每层匿名体都记一笔；节点标注取最内层（首个命中）
   // 的合成字段（"__capref_<N>"，N 为该体捕获 #引用点的序号）。
   bool annotated = false;
@@ -2543,12 +2556,13 @@ void Sema::java_capture_record_ref(AstExpr* node, const CodeRef& ref,
     }
     if (!seen) {
       entry->captured_refs.push_back(JavaCaptureTracker::RefCapture{
-          ref.kind, ref.text, type, ref.range, tr->next_seq++, &ref});
+          ref.kind, ref.text, capture_type, ref.range, tr->next_seq++,
+          &ref});
     }
     if (!annotated && node != nullptr) {
       node->is_java_capture = true;
       node->java_capture_field = "__capref_" + std::to_string(index);
-      node->java_capture_type = type;
+      node->java_capture_type = capture_type;
       annotated = true;
     }
   }

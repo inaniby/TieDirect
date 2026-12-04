@@ -527,13 +527,16 @@ struct JavaAnonMethod : AstNode {
 };
 
 // 匿名类/lambda 捕获的一项（第 3 段 W3，sema 写回、HIR 消费）：
-// 捕获的变量提升为合成内部类的合成字段（final 语义，捕获时拷贝值）。
-// field_name 为合成字段名（标识符捕获 "__cap_<名>"、#引用点捕获
-// "__capref_<N>"——第 6 字符为 'r'，与标识符捕获的 "__cap_<名>"（第 6
-// 字符为 '_'）永不重合）；type 为捕获值的语义类型（const Type*，void*
-// 存放，与 AstExpr::resolved_type 同例）；is_ref 为真时 ref 指向体内引
-// 用点的 CodeRef（即 JavaRefExpr::ref，供 HIR 在创建点求值与在体内改
-// 写为字段读）。captures 按首次引用源码顺序排列（确定性字段顺序）。
+// 捕获的变量提升为合成内部类的合成字段（final 语义；标识符捕获在
+// 创建点拷贝值，#引用点捕获在创建点传包围实例——D-INT-65 Direction B，
+// 体内读/写经捕获的实例直达原始字段）。field_name 为合成字段名
+// （标识符捕获 "__cap_<名>"、#引用点捕获 "__capref_<N>"——第 6 字符
+// 为 'r'，与标识符捕获的 "__cap_<名>"（第 6 字符为 '_'）永不重合）；
+// type 为合成字段的语义类型（const Type*，void* 存放，与
+// AstExpr::resolved_type 同例）：标识符捕获取变量类型，#引用点捕获
+// 取包围类类型；is_ref 为真时 ref 指向体内引用点的 CodeRef（即
+// JavaRefExpr::ref，供 HIR 在创建点求值与在体内改写为字段读）。
+// captures 按首次引用源码顺序排列（确定性字段顺序）。
 struct JavaCapture {
   std::string name;          // 标识符捕获：变量名；#引用点捕获：空
   const void* type = nullptr;  // 捕获值的语义类型（const Type*）

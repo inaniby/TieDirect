@@ -6,15 +6,15 @@ class 示例.主窗口 {
     code 示例.主窗口$Code.$code$0(本对象) ; @0:1:1
 }
 synthetic class 示例.主窗口$1 : java.lang.Object implements android.view.View$OnClickListener {
-  field __capref_0: 文本 [final]
+  field __capref_0: 示例.主窗口 [final]
   field __cap_n: 整数 [final]
   func 示例.主窗口$1.onClick(本对象: android.view.View, v) -> 空 ; @0:1:1
-    本对象.__capref_0 ; @0:1:1
+    本对象.__capref_0.标题 ; @0:1:1
     本对象.__cap_n ; @0:1:1
 }
 code holder 示例.主窗口$Code {
   func 示例.主窗口$Code.$code$0(本对象: 示例.主窗口) -> 空 [静态] ; @0:1:1
     变量 n: 整数 = 3 ; @0:1:1
     变量 view: android.view.View ; @0:1:1
-    binding bind3:setOnClickListener(合成创建 示例.主窗口$1(本对象.标题, n)) ; @0:1:1
+    binding bind3:setOnClickListener(合成创建 示例.主窗口$1(本对象, n)) ; @0:1:1
 }

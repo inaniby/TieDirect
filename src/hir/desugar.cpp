@@ -1585,8 +1585,18 @@ std::unique_ptr<HirExpr> Desugar::capture_value_expr(const JavaCapture& cap,
       out->object = std::move(recv);
       return out;
     }
-    // #引用点捕获：在创建点求值（拷贝语义）。
-    return lower_code_ref(*cap.ref, ctx);
+    // D-INT-65 (Direction B): #引用点捕获改为捕获包围实例（按引用）：
+    // 创建点传 本对象（包围实例），而非读字段值（拷贝语义）。体内
+    // 对该字段的读/写经捕获的实例直达原始字段（写通）。cap.type 在
+    // sema 已是包围类类型（java_capture_record_ref），与合成字段
+    // 类型一致；嵌套情形（上支）读包围合成实例的同名捕获字段，本身
+    // 已是包围实例，无须改。
+    auto out = std::make_unique<HirExpr>();
+    out->kind = HirExpr::Kind::Local;
+    out->name = "本对象";
+    out->range = range;
+    out->type = static_cast<const Type*>(cap.type);
+    return out;
   }
   auto cap_it = ctx.java_captured_names.find(cap.name);
   if (cap_it != ctx.java_captured_names.end()) {
@@ -1907,11 +1917,27 @@ std::unique_ptr<HirExpr> Desugar::desugar_java_expr(
   // 合成实例字段的读（W3）；其余（#错误 等）由 lower_code_ref 处理。
   if (auto* jr = dynamic_cast<const JavaRefExpr*>(e)) {
     if (jr->is_java_capture) {
-      auto out = std::make_unique<HirExpr>();
-      out->kind = HirExpr::Kind::FieldRead;
-      out->range = e->range;
-      out->name = jr->java_capture_field;
-      out->type = static_cast<const Type*>(jr->java_capture_type);
+      // D-INT-65 (Direction B): #引用点捕获持有包围实例。体内引用
+      // 改写为两级字段读：外层读原始字段（经捕获的包围实例），内层
+      // 读合成实例的 __capref_<N>（包围实例）。外层字段名/类型取
+      // 引用解析到的字段符号（回退到引用原文/解析类型）；内层类型
+      // 取 java_capture_type（sema 已改存包围类类型）。读与写
+      // （lower_assign_java 的左值同样走此分支）都直达原始字段。
+      const Symbol* sym = code_ref_symbol(jr->ref);
+      const Type* field_type = nullptr;
+      std::string field_name;
+      if (sym != nullptr) {
+        field_name = sym->name;
+        field_type = sym->type;
+      }
+      if (field_name.empty()) field_name = jr->ref.text;
+      if (field_type == nullptr) field_type = code_ref_type(jr->ref);
+      if (field_type == nullptr) field_type = expr_type(e);
+      auto inner = std::make_unique<HirExpr>();
+      inner->kind = HirExpr::Kind::FieldRead;
+      inner->range = e->range;
+      inner->name = jr->java_capture_field;
+      inner->type = static_cast<const Type*>(jr->java_capture_type);
       auto recv = std::make_unique<HirExpr>();
       recv->kind = HirExpr::Kind::Local;
       recv->name = "本对象";
@@ -1920,7 +1946,13 @@ std::unique_ptr<HirExpr> Desugar::desugar_java_expr(
       recv->type = !ctx.java_synthetic_class.empty()
                        ? interner_.class_type(ctx.java_synthetic_class)
                        : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
-      out->object = std::move(recv);
+      inner->object = std::move(recv);
+      auto out = std::make_unique<HirExpr>();
+      out->kind = HirExpr::Kind::FieldRead;
+      out->range = e->range;
+      out->name = field_name;
+      out->type = field_type;
+      out->object = std::move(inner);
       return out;
     }
     // 类名作值（第 3 段 W4）：#名称 解析到类时，值为限定名文本
