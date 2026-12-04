@@ -78,6 +78,13 @@ class Packaging {
     project_classes_ = std::move(project_classes);
   }
   void set_bindings(const BindingTable* bindings) { bindings_ = bindings; }
+  // D-INT-80: the .so root symbol the PKG-432 check looks for follows
+  // the carrier — "ANativeActivity_onCreate" in native mode, the JNI
+  // entry (Java_<pkg>_TieDirectActivity_nativeOnActivityCreate) in
+  // Activity mode. Default is the native name.
+  void set_entry_symbol(std::string entry_symbol) {
+    entry_symbol_ = std::move(entry_symbol);
+  }
 
   // Full pipeline. Returns an empty ApkFile (bytes empty) + diagnostic
   // on any failure; nothing is written to disk by this class.
@@ -98,6 +105,8 @@ class Packaging {
   bool dex_classes_known_ = false;
   std::vector<std::string> project_classes_;
   const BindingTable* bindings_ = nullptr;
+  // D-INT-80: root symbol for the PKG-432 check (see set_entry_symbol).
+  std::string entry_symbol_ = "ANativeActivity_onCreate";
 };
 
 }  // namespace tiedirect

@@ -380,13 +380,15 @@ def main():
     check("build-apk",
           rc == 0 and os.path.isfile(apk) and os.path.getsize(apk) > 0,
           f"rc={rc} err={err!r}")
-    # D-INT-80：--carrier activity|native 均能走完 build-apk（开关
-    # 本身不改问候工程的产物形态——问候无 DEX 载体；Activity 载体
-    # 的行为分支由 dex/runtime/backend 套件断言）。
+    # D-INT-80：--carrier activity|native 均能走完 build-apk 的前提是
+    # 工程有 DEX 载体类；问候工程无 @code 内容、不发 DEX，Activity
+    # 载体无载体类可继承（主 Activity 仍是 NativeActivity，而它靠
+    # lib_name 找 .so，Activity 模式又不写 lib_name），故报 CLI-305
+    # fail-fast；native 仍正常出包。Activity 载体的行为分支由
+    # dex/runtime/backend/packaging 套件断言。
     rc, out, err = run(["build-apk", "--carrier", "activity"], cwd=proj)
     check("build-apk-carrier-activity",
-          rc == 0 and os.path.isfile(apk) and os.path.getsize(apk) > 0,
-          f"rc={rc} err={err!r}")
+          rc == 1 and "CLI-305" in err, f"rc={rc} err={err!r}")
     rc, out, err = run(["build-apk", "--carrier", "native"], cwd=proj)
     check("build-apk-carrier-native",
           rc == 0 and os.path.isfile(apk) and os.path.getsize(apk) > 0,

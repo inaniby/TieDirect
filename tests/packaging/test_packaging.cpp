@@ -529,6 +529,21 @@ int main(int argc, char** argv) {
     packaging2.set_signing_config(signing);
     ApkFile apk2 = packaging2.build_apk();
     Check(apk2.bytes == apk.bytes, "apk: rebuild with reused key is identical");
+    // D-INT-80: the PKG-432 root-symbol check follows the carrier.
+    // The same .so (which has ANativeActivity_onCreate but no JNI
+    // entry) must fail when the expected root is the Activity JNI
+    // entry symbol.
+    {
+      Diagnostics dp3;
+      Packaging packaging3(so, decl, axml, dp3);
+      packaging3.set_signing_config(signing);
+      packaging3.set_entry_symbol(
+          "Java_com_example_myapp_TieDirectActivity_"
+          "nativeOnActivityCreate");
+      ApkFile apk3 = packaging3.build_apk();
+      Check(apk3.bytes.empty() && HasCode(dp3, "PKG-432"),
+            "apk: activity entry symbol missing -> PKG-432");
+    }
   }
 
   // 11b. V-S10 (D-INT-58): .so 强未定义符号必须可解析。

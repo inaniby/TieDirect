@@ -588,6 +588,23 @@ int Compilation::runPipeline(bool apk) {
     }
   }
   bool has_dex = !dexes.empty();
+  // D-INT-80: the Activity carrier needs a DEX carrier class
+  // (TieDirectActivity extends android/app/Activity); a project with
+  // no DEX has no carrier class, and its main activity would still be
+  // android.app.NativeActivity — which reads the .so name from
+  // android.app.lib_name that Activity mode does not write. Fail fast
+  // instead of producing an APK that can never load its .so. (The
+  // CLI suite's greeting project is such a no-DEX project; it must
+  // stay on --carrier native.)
+  if (carrier_kind == CarrierKind::kActivity && !has_dex) {
+    Diagnostic d;
+    d.level = Diagnostic::Level::Error;
+    d.code = "CLI-305";
+    d.message = "--carrier activity 需要 DEX 载体类：工程无 @code 内容、"
+                "不发 DEX；无 DEX 的工程请用 --carrier native";
+    diags_.report(d);
+    return 1;
+  }
   if (has_dex) {
     // 行号映射写 <工程>/.tie/line-map.txt，不进 APK（设计 §2.7）。
     std::string tie_dir = bo.project_dir;
@@ -683,6 +700,13 @@ int Compilation::runPipeline(bool apk) {
   signing.project_dir = bo.project_dir;
   packaging.set_signing_config(signing);
   packaging.set_abi(bo.abi);
+  // D-INT-80: the .so root-symbol check follows the carrier too —
+  // Activity mode has no ANativeActivity_onCreate; the root is the
+  // JNI entry (same symbol as link_opts.entry_symbol, which is empty
+  // in native mode and falls back to ANativeActivity_onCreate there).
+  packaging.set_entry_symbol(link_opts.entry_symbol.empty()
+                                 ? "ANativeActivity_onCreate"
+                                 : link_opts.entry_symbol);
   packaging.set_page_size(static_cast<size_t>(bo.page_size));
   {
     std::vector<std::vector<uint8_t>> dex_bytes;

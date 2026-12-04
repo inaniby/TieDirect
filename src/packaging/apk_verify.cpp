@@ -297,6 +297,11 @@ bool ParseSigner(const uint8_t* data, size_t len, bool is_v3,
 struct DexInfo {
   bool ok = false;
   std::vector<std::string> class_names;  // binary names, "a/b/C"
+  // D-INT-80: superclass per class_def (binary name -> super binary
+  // name; absent = no superclass, e.g. java/lang/Object). V-S5 uses
+  // it to tell the Activity carrier (super android/app/Activity)
+  // from the NativeActivity carrier without a lib_name.
+  std::map<std::string, std::string> class_supers;
   // (binary class name, method name) for ACC_NATIVE methods.
   std::vector<std::pair<std::string, std::string>> native_methods;
   uint32_t method_ref_count = 0;
@@ -571,6 +576,13 @@ DexInfo ReadDexInfo(const std::vector<uint8_t>& dex) {
     std::string binary;
     if (!descriptor_to_binary(types[class_idx], &binary)) return info;
     info.class_names.push_back(binary);
+    // D-INT-80: superclass_idx is class_def+8 (0xFFFFFFFF = none).
+    uint32_t super_idx = DexU32(dex, off + 8);
+    if (super_idx != 0xFFFFFFFFu && super_idx < types.size()) {
+      std::string super_binary;
+      if (descriptor_to_binary(types[super_idx], &super_binary))
+        info.class_supers[binary] = super_binary;
+    }
     if (class_data_off == 0) continue;
     if (class_data_off >= dex.size()) return info;
     size_t pos = class_data_off;
@@ -1324,32 +1336,94 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
               }
               if (!has_main) {
                 detail = "主 Activity 缺失（无 MAIN + LAUNCHER 的 activity）";
-              } else if (manifest_lib_name.empty()) {
-                detail = "缺 android.app.lib_name";
               } else {
-                std::string so_path =
-                    "lib/arm64-v8a/lib" + manifest_lib_name + ".so";
-                const ZipCentralEntry* so_entry = FindEntry(cd, so_path);
-                if (so_entry == nullptr) {
-                  detail = "android.app.lib_name 指向的 .so 不在包内：" +
-                           so_path;
-                } else if (HasNonAsciiBytes(manifest_lib_name) &&
-                           ((so_entry->flags & kZipFlagUtf8) == 0 ||
-                            (so_entry->local_flags & kZipFlagUtf8) == 0)) {
-                  // D-INT-39: the entry bytes match lib_name, but a
-                  // non-ASCII name needs bit 11 per the ZIP spec.
-                  // D-INT-40 correction: the CP437-misread mechanism
-                  // once written here is falsified — the installer
-                  // skips non-ASCII .so entries entirely (device `ls`
-                  // showed no lib/ dir at all), so a non-ASCII
-                  // lib_name can never load. V-S8 now fails any
-                  // non-ASCII lib_name outright; this branch stays as
-                  // defense-in-depth for foreign APKs.
-                  detail = "lib_name 为 " + manifest_lib_name +
-                           "（非 ASCII），但 .so 条目 " + so_path +
-                           " 未置 UTF-8 标志（bit 11，ZIP 规范要求）；"
-                           "且安装器会跳过非 ASCII 的 .so 条目，"
-                           "loadLibrary 找不到库";
+                // The .so linkage check follows the carrier (D-INT-80).
+                // Native mode needs android.app.lib_name pointing at
+                // an in-package .so; Activity mode writes no lib_name
+                // (the .so is loaded by the generated onCreate through
+                // System.loadLibrary) and is coherent iff classes.dex
+                // holds the carrier class whose superclass is
+                // android/app/Activity, plus at least one .so under
+                // lib/arm64-v8a/.
+                std::string link_detail;
+                bool activity_carrier = false;
+                if (manifest_lib_name.empty()) {
+                  std::string carrier_binary = manifest_package;
+                  for (char& c : carrier_binary)
+                    if (c == '.') c = '/';
+                  carrier_binary += "/TieDirectActivity";
+                  const ZipCentralEntry* dex_entry =
+                      FindEntry(cd, "classes.dex");
+                  std::vector<uint8_t> dex_bytes;
+                  bool dex_skip = false;
+                  if (dex_entry == nullptr ||
+                      !ZipEntryRawData(apk, *dex_entry, &dex_bytes,
+                                       &dex_skip)) {
+                    link_detail =
+                        "缺 android.app.lib_name（且无 classes.dex 可核对载体）";
+                  } else {
+                    DexInfo dex_info = ReadDexInfo(dex_bytes);
+                    auto sup = dex_info.ok
+                                   ? dex_info.class_supers.find(
+                                         carrier_binary)
+                                   : dex_info.class_supers.end();
+                    if (!dex_info.ok ||
+                        sup == dex_info.class_supers.end()) {
+                      link_detail = "缺 android.app.lib_name（且 "
+                                    "classes.dex 里无载体类 " +
+                                    carrier_binary + "）";
+                    } else if (sup->second != "android/app/Activity") {
+                      link_detail = "缺 android.app.lib_name（载体超类为 " +
+                                    sup->second +
+                                    "，不是 android/app/Activity）";
+                    } else {
+                      bool has_so = false;
+                      for (const auto& e : cd.entries) {
+                        if (e.name.rfind("lib/arm64-v8a/", 0) == 0 &&
+                            e.name.size() > 4 &&
+                            e.name.compare(e.name.size() - 3, 3,
+                                           ".so") == 0) {
+                          has_so = true;
+                          break;
+                        }
+                      }
+                      if (!has_so) {
+                        link_detail =
+                            "Activity 载体但包内无 lib/arm64-v8a/*.so";
+                      } else {
+                        activity_carrier = true;
+                      }
+                    }
+                  }
+                } else {
+                  std::string so_path =
+                      "lib/arm64-v8a/lib" + manifest_lib_name + ".so";
+                  const ZipCentralEntry* so_entry = FindEntry(cd, so_path);
+                  if (so_entry == nullptr) {
+                    link_detail =
+                        "android.app.lib_name 指向的 .so 不在包内：" +
+                        so_path;
+                  } else if (HasNonAsciiBytes(manifest_lib_name) &&
+                             ((so_entry->flags & kZipFlagUtf8) == 0 ||
+                              (so_entry->local_flags & kZipFlagUtf8) == 0)) {
+                    // D-INT-39: the entry bytes match lib_name, but a
+                    // non-ASCII name needs bit 11 per the ZIP spec.
+                    // D-INT-40 correction: the CP437-misread mechanism
+                    // once written here is falsified — the installer
+                    // skips non-ASCII .so entries entirely (device `ls`
+                    // showed no lib/ dir at all), so a non-ASCII
+                    // lib_name can never load. V-S8 now fails any
+                    // non-ASCII lib_name outright; this branch stays as
+                    // defense-in-depth for foreign APKs.
+                    link_detail = "lib_name 为 " + manifest_lib_name +
+                                  "（非 ASCII），但 .so 条目 " + so_path +
+                                  " 未置 UTF-8 标志（bit 11，ZIP 规范要求）；"
+                                  "且安装器会跳过非 ASCII 的 .so 条目，"
+                                  "loadLibrary 找不到库";
+                  }
+                }
+                if (!link_detail.empty()) {
+                  detail = link_detail;
                 } else {
                   pass = true;
                   detail = "package=" + manifest_package;
@@ -1379,8 +1453,11 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
                                 std::to_string(tgt_attr->int_value);
                     }
                   }
-                  detail += "，主 Activity 存在，lib_name=" +
-                            manifest_lib_name;
+                  detail += "，主 Activity 存在，";
+                  if (activity_carrier)
+                    detail += "Activity 载体（无 lib_name）";
+                  else
+                    detail += "lib_name=" + manifest_lib_name;
                   if (!permissions.empty()) {
                     detail += "，权限：";
                     for (size_t i = 0; i < permissions.size(); ++i) {

@@ -41,9 +41,9 @@ ApkFile Packaging::build_apk() {
     ReportError(diags_, "PKG-432", "主 .so 不是 AArch64 ELF");
     return empty;
   }
-  if (!elf_has_symbol(so_.bytes, "ANativeActivity_onCreate")) {
+  if (!elf_has_symbol(so_.bytes, entry_symbol_)) {
     ReportError(diags_, "PKG-432",
-                "主 .so 缺少根符号 ANativeActivity_onCreate");
+                "主 .so 缺少根符号 " + entry_symbol_);
     return empty;
   }
 
