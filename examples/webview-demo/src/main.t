@@ -100,6 +100,12 @@
     // 标题栏以覆盖式盖在内容上。
     变量 探针屏上Y: 整数
     变量 探针高满屏: 整数
+    // D-INT-89 探针字段：$code$0 是否跑到。代码已跑：创建完毕 @code
+    // 首行置 1（$code$0 从未跑则为 0）；加载已调：loadUrl 前置 1
+    //（$code$0 跑了但在 loadUrl 前抛异常则代码已跑=1、加载已调=0）。
+    // 两者皆 1 = $code$0 走完 loadUrl，加载失败在 WebView/回调层。
+    变量 探针代码已跑: 整数
+    变量 探针加载已调: 整数
 
     方法 准备界面()
         @code
@@ -121,6 +127,9 @@
         结束 如果
         变量 桥对象: 桥接
         @code
+            // D-INT-89：$code$0 存活标记。首行置 #探针代码已跑，
+            // loadUrl 前置 #探针加载已调（见字段注释）。
+            #探针代码已跑 = 1;
             android.webkit.WebView wv = #网页;
             // D-INT-84：去掉 D-INT-70 的软件渲染层
             // （setLayerType(1, null)，LAYER_TYPE_SOFTWARE）。
@@ -163,6 +172,8 @@
             // scrollHeight / window.innerHeight）：度量 > 0 = 渲染器
             // 布局跑了（断点在绘制/合成或 Java 侧内容高更新）；全
             // 为 0 = 渲染器布局从未跑。
+            // D-INT-89：loadUrl 前置 #探针加载已调（见字段注释）。
+            #探针加载已调 = 1;
             wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}bridge.报告(document.body.innerHTML);setTimeout(function(){bridge.报告(\"度量体高=\" + document.body.offsetHeight + \" 文档高=\" + document.documentElement.scrollHeight + \" 窗口高=\" + window.innerHeight);},1000);</script>");
             // D-INT-87：延时 5 秒重读内容高 + 加载静态对照页。
             // Runnable 里只读 #字段、不拷 Java 局部（run 里现读
@@ -185,6 +196,18 @@
             };
             wvView.postDelayed(delayedProbe, 5000L);
         @end
+        // D-INT-89：$code$0 存活读数（见字段注释）。@code 返回后打，
+        // fail 路径下也会打（CallCode 失败静默返零值）。
+        如果 本对象.探针代码已跑 == 1 则
+            文本.输出("探针 代码已跑")
+        否则
+            文本.输出("探针 代码未跑")
+        结束 如果
+        如果 本对象.探针加载已调 == 1 则
+            文本.输出("探针 加载已调")
+        否则
+            文本.输出("探针 加载未调")
+        结束 如果
         文本.输出("WebView 设置完毕")
     结束 事件
 

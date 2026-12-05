@@ -1601,19 +1601,24 @@ class Compiler {
     uint16_t lhs = reg_for_value(inst.operands[0], kScratch0);
     uint16_t rhs = reg_for_value(inst.operands[1], kScratch1);
     uint16_t if_op = compare_branch_opcode(inst.op);
-    // const/4 dest, 0. D-INT-57: dest 是纯写（比较写结果），用
+    // D-INT-89: 比较结果极性。先假定真（const/4 dest, 1），条件
+    // 成立时分支跳过 const/4 dest, 0，dest 保持 1；条件不成立时
+    // 落到 const/4 dest, 0。旧版先写 0 再写 1，条件成立时跳过
+    // 1 得 0、条件不成立得 1，整个比较取反（$code$1 的 sy==0 /
+    // vh==dh 与 $3.run 的 ch2==0 在真机上读数全反）。
+    // const/4 dest, 1. D-INT-57: dest 是纯写（比较写结果），用
     // legalize_dest。
     uint16_t d = legalize_dest(dest, kScratch2);
-    emit(unit11n(kOpConst4, d, 0));
+    emit(unit11n(kOpConst4, d, 1));
     // if-<cond> lhs, rhs, L1 (2 units, fixup to the next pc + 1)
     uint16_t l = legalize4(lhs, lt, kScratch0);
     uint16_t r = legalize4(rhs, inst.operands[1].type, kScratch1);
     uint32_t branch_off = pc();
     emit(unit22t(if_op, l, r));
     emit(0);
-    // const/4 dest, 1
-    emit(unit11n(kOpConst4, d, 1));
-    // Patch the branch to here (the instruction after const/4 1).
+    // const/4 dest, 0
+    emit(unit11n(kOpConst4, d, 0));
+    // Patch the branch to here (the instruction after const/4 0).
     uint32_t target = pc();
     int32_t off = static_cast<int32_t>(target) -
                   static_cast<int32_t>(branch_off);
@@ -1660,16 +1665,18 @@ class Compiler {
     emit(static_cast<uint16_t>(lhs | (rhs << 8)));
     // Now compare tmp against 0 with the integer branch.
     uint16_t if_op = compare_branch_opcode(inst.op);
+    // D-INT-89: 极性同 emit_compare（先假定真写 1，条件成立跳过
+    // 写 0）。旧版先写 0 再写 1，比较结果取反。
     // D-INT-57: dest 是纯写（cmp 比较写结果），用 legalize_dest。
     uint16_t d = legalize_dest(dest, kScratch1);
-    emit(unit11n(kOpConst4, d, 0));
+    emit(unit11n(kOpConst4, d, 1));
     // if-<cond> tmp, 0, L1 — but if-* compares two registers; use
     // a zero register (const/4 v0, 0 is already there... use scratch).
     emit(unit11n(kOpConst4, kScratch0, 0));
     uint32_t branch_off = pc();
     emit(unit22t(if_op, tmp, kScratch0));
     emit(0);
-    emit(unit11n(kOpConst4, d, 1));
+    emit(unit11n(kOpConst4, d, 0));
     uint32_t target = pc();
     int32_t off = static_cast<int32_t>(target) -
                   static_cast<int32_t>(branch_off);

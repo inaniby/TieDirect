@@ -1109,6 +1109,90 @@ static void test_dint61_synth_new_outs_size() {
   CHECK_MSG(saw_init, "must emit invoke-direct <init>");
 }
 
+// D-INT-89: 比较极性回归。emit_compare / emit_cmp_compare 必须在
+// 条件成立时得 1、不成立时得 0（先 const/4 dest, 1，条件成立跳过
+// const/4 dest, 0）。旧版先写 0 再写 1，条件成立跳过 1 得 0，
+// 整个比较取反；$code$1 的 sy==0 / vh==dh 与 $3.run 的 ch2==0
+// 在真机上读数全反。断言：if-<op> 的偏移为 3（跳过 const/4 0），
+// 分支后一码元是 const/4 dest, 0，分支前最近的 const/4 同 dest
+// 值为 1。
+static bool check_compare_polarity(const std::vector<uint16_t>& code,
+                                   uint16_t if_op) {
+  for (size_t i = 0; i + 2 < code.size(); ++i) {
+    if ((code[i] & 0xFF) != if_op) continue;
+    // 偏移（i+1）必须为 3：分支指令 2 码元 + const/4 0 一码元。
+    if (code[i + 1] != 3) return false;
+    // 分支后一码元：const/4 dest, 0。
+    if ((code[i + 2] & 0xFF) != 0x12) return false;
+    if (((code[i + 2] >> 12) & 0xF) != 0) return false;
+    uint16_t dest = (code[i + 2] >> 8) & 0xF;
+    // 分支前找同 dest 的 const/4：其值须为 1。cmp-long 路径在分支
+    // 前还有 const/4 scratch, 0（不同 dest），须跳过它继续往前找。
+    for (size_t j = i; j-- > 0;) {
+      if ((code[j] & 0xFF) == 0x12 && ((code[j] >> 8) & 0xF) == dest) {
+        return ((code[j] >> 12) & 0xF) == 1;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+static IrFunction make_cmp_fn(IrOp op, const IrType& t) {
+  IrFunction fn;
+  fn.qualified_name = "测试.cmp";
+  fn.class_name = "测试";
+  fn.signature.return_type = i32_type();
+  fn.signature.params = {t, t};
+  fn.signature.is_static = true;
+  fn.signature.name = "cmp";
+  fn.signature.qualified_name = "测试.cmp";
+  fn.params = {IrParam{"a", t, 0}, IrParam{"b", t, 1}};
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  bb.instructions.push_back(insn(op, temp_val(0, i32_type()),
+                                 {param_val(0, t), param_val(1, t)}));
+  bb.instructions.push_back(
+      insn(IrOp::Return, IrValue{}, {temp_val(0, i32_type())}));
+  fn.blocks.push_back(bb);
+  return fn;
+}
+
+static void test_dint89_compare_polarity() {
+  // 六种整数比较：Eq if-eq 0x32、Ne 0x33、Lt 0x34、Ge 0x35、
+  // Gt 0x36、Le 0x37。
+  static const struct {
+    IrOp op;
+    uint16_t if_op;
+  } kCases[] = {{IrOp::Eq, 0x32}, {IrOp::Ne, 0x33}, {IrOp::Lt, 0x34},
+                {IrOp::Ge, 0x35}, {IrOp::Gt, 0x36}, {IrOp::Le, 0x37}};
+  for (const auto& c : kCases) {
+    IrModule module;
+    module.module_name = "com.example.demo";
+    Diagnostics diags;
+    CompiledMethod m =
+        compile_ir_to_dalvik(make_cmp_fn(c.op, i32_type()), module,
+                             nullptr, diags);
+    CHECK(m.ok);
+    CHECK(!diags.has_errors());
+    CHECK_MSG(check_compare_polarity(m.code, c.if_op),
+              "compare polarity (int)");
+  }
+  // 长整型 Eq 走 emit_cmp_compare（cmp-long + if-eq）。
+  IrType i64;
+  i64.kind = IrTypeKind::I64;
+  IrModule module;
+  module.module_name = "com.example.demo";
+  Diagnostics diags;
+  CompiledMethod m = compile_ir_to_dalvik(make_cmp_fn(IrOp::Eq, i64),
+                                          module, nullptr, diags);
+  CHECK(m.ok);
+  CHECK(!diags.has_errors());
+  CHECK_MSG(check_compare_polarity(m.code, 0x32),
+            "compare polarity (i64 Eq)");
+}
+
 int main() {
   test_compile_add();
   test_compile_branch();
@@ -1126,6 +1210,7 @@ int main() {
   test_alloc_high_reg_no_preread();
   test_neg_high_reg_no_preread();
   test_dint61_synth_new_outs_size();
+  test_dint89_compare_polarity();
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
