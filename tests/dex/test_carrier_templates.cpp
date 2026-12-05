@@ -1845,16 +1845,145 @@ static void test_activity_carrier_user_oncreate_renamed() {
   const CarrierMethod* wrap = find_method(*cls, "onCreate");
   CHECK(wrap != nullptr);
   if (wrap != nullptr) {
-    CHECK(wrap->code.size() == 12);
-    if (wrap->code.size() == 12) {
-      // 有用户体 → invoke-virtual {v1,v2} onCreate$td（不是 super）。
-      CHECK(wrap->code[8] == 0x206e);  // invoke-virtual
+    // D-INT-82：有用户体时包装体 15 码元——先 invoke-super {v1,v2}
+    // onCreate（必调一次，否则 SuperNotCalledException），再
+    // invoke-virtual {v1,v2} onCreate$td。
+    CHECK(wrap->code.size() == 15);
+    if (wrap->code.size() == 15) {
+      CHECK(wrap->code[8] == 0x206f);   // invoke-super
+      CHECK(wrap->code[11] == 0x206e);  // invoke-virtual
     }
-    const DexRefFixup* f_user = find_fixup(*wrap, 9);
+    const DexRefFixup* f_sup = find_fixup(*wrap, 9);
+    CHECK(f_sup != nullptr && f_sup->kind == DexRefFixup::Kind::Method &&
+          f_sup->class_desc == "Landroid/app/Activity;" &&
+          f_sup->name == "onCreate" &&
+          f_sup->proto == "(Landroid/os/Bundle;)V");
+    const DexRefFixup* f_user = find_fixup(*wrap, 12);
     CHECK(f_user != nullptr && f_user->kind == DexRefFixup::Kind::Method &&
           f_user->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_user->name == "onCreate$td" &&
           f_user->proto == "(Landroid/os/Bundle;)V");
+  }
+}
+
+// D-INT-82：带 onStart/onDestroy 用户覆写的 IR（onCreate 已在
+// make_synth_ir 里），用于验证三包装体有用户体时都先调一次 super。
+static IrModule make_synth_ir_with_start_destroy() {
+  IrModule ir = make_synth_ir();
+  for (const char* name : {"onStart", "onDestroy"}) {
+    IrFunction fn;
+    fn.qualified_name = std::string("示例.演示.主窗口.") + name;
+    fn.class_name = "示例.演示.主窗口";
+    fn.is_lifecycle_override = true;
+    fn.signature.return_type = void_type();
+    fn.signature.has_this = true;
+    fn.signature.this_type = class_type("示例.演示.主窗口");
+    fn.signature.params = {};
+    fn.signature.name = name;
+    fn.signature.qualified_name = fn.qualified_name;
+    fn.params = {IrParam{"本对象", class_type("示例.演示.主窗口"), 0}};
+    fn.range = make_range(0, 20, 1);
+    ir.functions.push_back(fn);
+  }
+  return ir;
+}
+
+// D-INT-82：onStart/onDestroy 有用户体时，包装体同样必先调一次
+// super（与 onCreate 同款；旧版“用户体或 super 二选一”会漏调
+// super.onStart/super.onDestroy，mCalled 检查同款崩溃）。同时验证
+// 用户体内的 super 已去掉（校验项 66）且 DEX 全程自验通过。
+static void test_activity_carrier_wrappers_call_super_with_user_body() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir_with_start_destroy();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                  false, CarrierKind::kActivity, "demo");
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  // onCreate 包装（有用户体）：15 码元，super 在 [8]、用户体在 [11]。
+  const CarrierMethod* on_create = find_method(*cls, "onCreate");
+  CHECK(on_create != nullptr);
+  if (on_create != nullptr) {
+    CHECK(on_create->code.size() == 15);
+    if (on_create->code.size() == 15) {
+      CHECK(on_create->code[8] == 0x206f);   // invoke-super {v1,v2}
+      CHECK(on_create->code[11] == 0x206e);  // invoke-virtual {v1,v2}
+    }
+  }
+  // onStart 包装（有用户体）：12 码元，super 在 [0]、用户体在 [3]。
+  const CarrierMethod* on_start = find_method(*cls, "onStart");
+  CHECK(on_start != nullptr);
+  if (on_start != nullptr) {
+    CHECK(on_start->code.size() == 12);
+    if (on_start->code.size() == 12) {
+      CHECK(on_start->code[0] == 0x106f);  // invoke-super {v2}
+      CHECK(on_start->code[3] == 0x106e);  // invoke-virtual {v2}
+      CHECK(on_start->code[6] == 0x2053);  // iget-wide v0, v2
+      CHECK(on_start->code[8] == 0x2071);  // invoke-static {v0,v1}
+      CHECK(on_start->code[11] == 0x000e);  // return-void
+    }
+    const DexRefFixup* f_sup = find_fixup(*on_start, 1);
+    CHECK(f_sup != nullptr && f_sup->kind == DexRefFixup::Kind::Method &&
+          f_sup->class_desc == "Landroid/app/Activity;" &&
+          f_sup->name == "onStart" && f_sup->proto == "()V");
+    const DexRefFixup* f_user = find_fixup(*on_start, 4);
+    CHECK(f_user != nullptr && f_user->kind == DexRefFixup::Kind::Method &&
+          f_user->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_user->name == "onStart$td" && f_user->proto == "()V");
+    const DexRefFixup* f_nat = find_fixup(*on_start, 9);
+    CHECK(f_nat != nullptr && f_nat->name == "nativeOnStart" &&
+          f_nat->proto == "(J)V");
+  }
+  // onDestroy 包装（有用户体）：10 码元，super 在 [0]、用户体在 [3]。
+  const CarrierMethod* on_destroy = find_method(*cls, "onDestroy");
+  CHECK(on_destroy != nullptr);
+  if (on_destroy != nullptr) {
+    CHECK(on_destroy->code.size() == 10);
+    if (on_destroy->code.size() == 10) {
+      CHECK(on_destroy->code[0] == 0x106f);  // invoke-super {v0}
+      CHECK(on_destroy->code[3] == 0x106e);  // invoke-virtual {v0}
+      CHECK(on_destroy->code[6] == 0x1071);  // invoke-static {v0}
+      CHECK(on_destroy->code[9] == 0x000e);  // return-void
+    }
+    const DexRefFixup* f_sup = find_fixup(*on_destroy, 1);
+    CHECK(f_sup != nullptr && f_sup->kind == DexRefFixup::Kind::Method &&
+          f_sup->class_desc == "Landroid/app/Activity;" &&
+          f_sup->name == "onDestroy" && f_sup->proto == "()V");
+    const DexRefFixup* f_user = find_fixup(*on_destroy, 4);
+    CHECK(f_user != nullptr && f_user->kind == DexRefFixup::Kind::Method &&
+          f_user->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_user->name == "onDestroy$td" && f_user->proto == "()V");
+    const DexRefFixup* f_nat = find_fixup(*on_destroy, 7);
+    CHECK(f_nat != nullptr && f_nat->name == "nativeOnDestroy" &&
+          f_nat->proto == "(Landroid/app/Activity;)V");
+  }
+  // 三用户体存在且体内无 invoke-super（super 已由包装体调，校验项 66）。
+  for (const char* td : {"onCreate$td", "onStart$td", "onDestroy$td"}) {
+    const CarrierMethod* user = find_method(*cls, td);
+    CHECK(user != nullptr);
+    if (user == nullptr) continue;
+    for (uint16_t u : user->code) {
+      uint16_t op = static_cast<uint16_t>(u & 0xFF);
+      CHECK(op != 0x6f && op != 0x75);
+    }
+  }
+  // 全程出 DEX 且自验通过。
+  {
+    Diagnostics d2;
+    DexBackend backend(ir, nullptr, d2);
+    backend.set_package("com.example.demo");
+    backend.set_carrier_kind(CarrierKind::kActivity);
+    backend.set_so_name("demo");
+    DexFile dex = backend.emit_dex();
+    CHECK(!d2.has_errors());
+    CHECK(!dex.bytes.empty());
+    if (!dex.bytes.empty()) {
+      Diagnostics vdiags;
+      CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+                "含三用户体的 DEX 须通过校验");
+    }
   }
 }
 
@@ -2045,6 +2174,7 @@ int main() {
   test_activity_carrier_super_and_wrappers();  // D-INT-80
   test_dispatch_method_ins_registers();  // D-INT-81
   test_activity_carrier_user_oncreate_renamed();  // D-INT-80
+  test_activity_carrier_wrappers_call_super_with_user_body();  // D-INT-82
   test_platform_verification_skips_td_renamed();  // D-INT-80
   test_activity_carrier_dex_verifies();  // D-INT-80
   test_activity_carrier_td_dex_verifies();  // D-INT-80
