@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 
 #include "binding/class_file.h"
 #include "binding/r_table.h"
@@ -294,6 +295,50 @@ std::string BindingTable::binding_id(const ClassRecord& cls,
   return "bind?:" + member_name;
 }
 
+// Normalise an exception name to slash-separated binary form.
+static std::string exception_binary_key(const std::string& name) {
+  std::string out = name;
+  std::replace(out.begin(), out.end(), '.', '/');
+  return out;
+}
+
+bool BindingTable::is_subtype_of(const std::string& binary_name,
+                                 const std::string& ancestor_binary_name) const {
+  std::string cur = exception_binary_key(binary_name);
+  std::string ancestor = exception_binary_key(ancestor_binary_name);
+  std::set<std::string> seen;
+  while (!cur.empty() && seen.insert(cur).second) {
+    if (cur == ancestor) return true;
+    const ClassRecord* rec = find_class(cur);
+    if (rec == nullptr) return false;  // chain breaks: cannot prove
+    cur = rec->super_name;
+  }
+  return false;
+}
+
+bool BindingTable::is_exception_type(const std::string& binary_name) const {
+  return is_subtype_of(binary_name, "java/lang/Throwable");
+}
+
+int32_t BindingTable::exception_error_code(
+    const std::string& binary_name) const {
+  std::string key = exception_binary_key(binary_name);
+  for (const ExceptionMapping& m : exception_mappings_) {
+    if (exception_binary_key(m.exception_binary_name) == key)
+      return m.error_code;
+  }
+  return kGenericExceptionErrorCode;
+}
+
+bool BindingTable::has_exception_mapping(
+    const std::string& binary_name) const {
+  std::string key = exception_binary_key(binary_name);
+  for (const ExceptionMapping& m : exception_mappings_) {
+    if (exception_binary_key(m.exception_binary_name) == key) return true;
+  }
+  return false;
+}
+
 BindingTable BindingTable::load(const std::vector<std::string>& archives,
                                 Diagnostics& diags) {
   return load(archives, BindingOptions{}, diags);
@@ -360,12 +405,13 @@ BindingTable BindingTable::load_from_dependencies(
         continue;
       }
       const ZipEntryInfo* rt = zip.Find("R.txt");
+      bool has_rtable = false;
       if (rt != nullptr) {
         std::vector<uint8_t> rbytes;
         if (zip.Extract(*rt, &rbytes, diags)) {
           if (!RTable::LoadFromBytes(rbytes, path, &rtable, diags))
             continue;
-          table.rtables.push_back(std::move(rtable));
+          has_rtable = true;
         }
       }
       for (const auto& e : zip.entries()) {
@@ -377,6 +423,30 @@ BindingTable BindingTable::load_from_dependencies(
           binding_detail::ReportWarning(diags, "BND-192",
                         "AAR 内 jni .so 第 1 阶段不处理: " + e.name, path);
       }
+      // W8（设计 §6.2）：资源输入（R.txt + res/ + manifest 原字节）。
+      // 包名（R 类包名）由驱动在建池前经 read_axml 从 manifest_bytes
+      // 提取（binding 不直接依赖 manifest，避免循环依赖）；此处只
+      // 存原字节，package 留空由建池兜底。
+      AarResources ar;
+      ar.aar_path = path;
+      ar.packaged = packaged;
+      if (has_rtable) table.rtables.push_back(rtable);
+      ar.rtable = std::move(rtable);
+      const ZipEntryInfo* mf_entry = zip.Find("AndroidManifest.xml");
+      if (mf_entry != nullptr) {
+        std::vector<uint8_t> mbytes;
+        if (zip.Extract(*mf_entry, &mbytes, diags))
+          ar.manifest_bytes = std::move(mbytes);
+      }
+      for (const auto& e : zip.entries()) {
+        if (e.name.rfind("res/", 0) != 0) continue;
+        if (!e.name.empty() && e.name.back() == '/') continue;  // 目录条目
+        std::vector<uint8_t> bytes;
+        if (!zip.Extract(e, &bytes, diags)) continue;
+        ar.res_files.push_back(
+            ResFileEntry{e.name.substr(4), std::move(bytes)});
+      }
+      table.aar_resources.push_back(std::move(ar));
     }
     // Multi-release detection.
     bool multi_release = false;

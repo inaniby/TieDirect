@@ -24,6 +24,7 @@ BINDING = [
     "class_file.cpp",
     "binding_table.cpp",
     "r_table.cpp",
+    "resource_pool.cpp",
     "dt_parser.cpp",
     "dt_validator.cpp",
     "dependency.cpp",
@@ -41,9 +42,12 @@ PACKAGING = [
 ]
 # V-S7 needs the DEX emitter + independent verifier (W8). The emitter
 # reads carrier templates, which reference IrModule (build_carriers),
-# so ir.cpp comes along; leb128 is header-only.
+# so ir.cpp comes along; leb128 is header-only. 第 3 段 W4:
+# synth_classes.cpp calls compile_ir_to_dalvik, so ir_to_dalvik.cpp
+# comes along too.
 DEX = ["dex_emit.cpp", "dex_verify.cpp", "dex_debug.cpp",
-       "carrier_templates.cpp"]
+       "carrier_templates.cpp", "synth_classes.cpp", "ir_to_dalvik.cpp",
+       "multidex.cpp", "dex_cache.cpp"]
 IR = ["ir.cpp"]
 # D-INT-40 §23c: deriveAsciiSoName lives in cli/options.cpp (it only
 # needs the project-config helpers; capabilities.cpp is already in

@@ -62,6 +62,11 @@ class HirBuilder {
       const LowerCtx& ctx);
   std::unique_ptr<HirExpr> lower_expr(const AstExpr* e, const LowerCtx& ctx);
   std::unique_ptr<HirStmt> lower_stmt(const AstStmt* s, const LowerCtx& ctx);
+  // @code 合成方法抽取（第 3 段 W4）：把结绳方法体内的 @code 块抽为
+  // 持有类中的静态合成方法，返回调用它的 CodeMethodCall 语句；
+  // 非 @code 块（或不抽取的形态）返回 nullptr，调用方走正常降低。
+  std::unique_ptr<HirStmt> extract_code_block(const AstStmt* s,
+                                              const LowerCtx& ctx);
   // Local variable / constant declaration statement (shared by VarDecl
   // and ConstDecl).
   std::unique_ptr<HirStmt> lower_var_decl(const AstStmt& s,

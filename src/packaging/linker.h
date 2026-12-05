@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "common/diagnostics.h"
@@ -28,6 +29,15 @@ struct LinkOptions {
   bool gc_sections = false;
   std::vector<std::string> gc_keep;
   std::string abi = "arm64-v8a";
+  // D-INT-80: the link GC root symbol for a shared library (the
+  // entry point kept alive with -u, and verified present after the
+  // link). Default is the NativeActivity entry. The driver sets it
+  // to the Activity-carrier JNI entry
+  // (Java_<pkg>_TieDirectActivity_nativeOnActivityCreate) in
+  // Activity mode: hardcoding ANativeActivity_onCreate there would
+  // force an undefined symbol that does not exist in the object and
+  // trip V-S10 (PKG-454). Empty means the default.
+  std::string entry_symbol = "ANativeActivity_onCreate";
   // D-INT-24：APK .so 链接用的 minSdk，同时决定 NDK clang wrapper
   // 的 API 级别（aarch64-linux-android<min_sdk>-clang）。控制台
   // 可执行文件不走 NDK，此值只在 shared_library 时生效。
@@ -75,6 +85,15 @@ bool elf_has_symbol(const std::vector<uint8_t>& bytes,
                     const std::string& name);
 // Undefined (SHN_UNDEF) symbol names in an ELF object.
 std::vector<std::string> elf_undefined_symbols(
+    const std::vector<uint8_t>& bytes);
+// D-INT-58 (V-S10)：强未定义符号（SHN_UNDEF 且绑定非弱）。弱未定义
+// （STB_WEAK）在加载时解为 0，不拦 dlopen；强未定义必须能在本 .so
+// 或其 DT_NEEDED 库里解析到，否则真机 dlopen 失败。
+std::vector<std::string> elf_undefined_strong_symbols(
+    const std::vector<uint8_t>& bytes);
+// D-INT-58 (V-S10)：已定义符号名集合（SYMTAB / DYNSYM 中 shndx != 0
+// 的条目），供未定义符号解析用。
+std::unordered_set<std::string> elf_defined_symbols(
     const std::vector<uint8_t>& bytes);
 // D-INT-24：.dynamic 段里的 DT_NEEDED 库名（按出现顺序，去重）。
 // 无 .dynamic 段时返回空。

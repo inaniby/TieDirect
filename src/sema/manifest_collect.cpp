@@ -112,6 +112,28 @@ bool ManifestCollector::collect_annotation(const Annotation& ann,
     return ok;
   }
   if (ann.name == "附加清单") return collect_fragment(ann, range, file_path);
+  // D-INT-72: @附加能力("语音合成") 等——声明 capabilities.def 里的
+  // 能力（中文名，见 capability_permissions 的中文键）。此前只有
+  // add_capability 定义、无任何调用方，capabilities.def 的 tts 行
+  // （queries TTS_SERVICE）是死代码，tts-demo 清单缺 <queries>，
+  // Android 11+ 上 TextToSpeech 绑不上引擎、onInit 回 -1。
+  if (ann.name == "附加能力") {
+    std::vector<std::string> args = annotation_args_texts(ann);
+    if (args.empty()) {
+      diags_.error("MFT-301", "@附加能力须带一个能力名字符串", range,
+                   file_path);
+      return false;
+    }
+    for (const std::string& arg : args) {
+      std::string name = unquote(arg);
+      if (name.empty()) {
+        diags_.error("MFT-301", "@附加能力能力名为空", range, file_path);
+        return false;
+      }
+      add_capability(name, range, file_path);
+    }
+    return true;
+  }
   return true;  // other annotations are not Manifest business
 }
 

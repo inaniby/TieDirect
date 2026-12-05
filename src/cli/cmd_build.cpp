@@ -16,6 +16,7 @@
 #include <iostream>
 
 #include "cmd_new.h"  // ensureDebugKeystore
+#include "common/carrier_kind.h"  // D-INT-80：--carrier 校验
 #include "driver.h"
 #include "options.h"
 
@@ -153,6 +154,20 @@ int parseBuildArgs(const std::vector<std::string>& args, bool apk,
       int rc = needValue(a, v);
       if (rc != 0) return rc;
       bo.android_jar = v;
+    } else if (a == "--carrier") {
+      // D-INT-80：载体种类（activity|native，默认 native）。只记值，
+      // 合法性由 validateBuildArgs 校验（CLI-001）。
+      std::string v;
+      int rc = needValue(a, v);
+      if (rc != 0) return rc;
+      bo.carrier = v;
+    } else if (a == "--no-multidex") {
+      bo.no_multidex = true;
+    } else if (a == "--multidex-keep") {
+      std::string v;
+      int rc = needValue(a, v);
+      if (rc != 0) return rc;
+      bo.multidex_keep = v;
     } else if (a == "--keystore-password-file") {
       std::string v;
       int rc = needValue(a, v);
@@ -193,9 +208,9 @@ int parseBuildArgs(const std::vector<std::string>& args, bool apk,
            "--language", "--no-registry-sharing", "--strip", "--no-strip",
            "--gc-sections", "--no-gc-sections", "--gc-keep", "--capability",
            "--keystore", "--key-alias", "--keystore-password-file",
-           "--android-jar",
+           "--android-jar", "--no-multidex", "--multidex-keep",
            "--page-size", "--min-sdk", "--target-sdk", "--sign", "--no-sign",
-           "--help"});
+           "--carrier", "--help"});
       if (!sug.empty()) d.hint = "是否指 " + sug + "？";
       printDiagnostic(d, true);  // CLI-001 的“是否指”提示须默认可见（§7.1）
       return 2;
@@ -211,6 +226,23 @@ int parseBuildArgs(const std::vector<std::string>& args, bool apk,
 // 参数校验（用法类 → 2；构建类 → 1）。顺序：先报用法错，再报构建错。
 int validateBuildArgs(const BuildOptions& bo, bool apk,
                       const ProjectConfig& cfg) {
+  // W7: --multidex-keep 与 --no-multidex 同用报 CLI-304（keep 文件在
+  // 不分包时无意义，设计 §8.1）。
+  if (bo.no_multidex && !bo.multidex_keep.empty()) {
+    printCliError("CLI-304",
+                  "--multidex-keep 与 --no-multidex 不能同用",
+                  "keep 文件只在分包时有意义；去掉其中一个选项");
+    return 2;
+  }
+  // D-INT-80：--carrier 只接受 activity|native（空 = 默认 native）。
+  if (!bo.carrier.empty()) {
+    CarrierKind kind;
+    if (!carrier_kind_from_string(bo.carrier, &kind)) {
+      printCliError("CLI-001", "--carrier 值非法：" + bo.carrier,
+                    "只接受 activity|native");
+      return 2;
+    }
+  }
   if (bo.jobs > 1) {
     printCliError("CLI-036", "--jobs > 1：第 1 阶段只支持串行构建",
                   "并行编译是第 4 阶段的事");
@@ -390,7 +422,9 @@ void printBuildHelp(bool apk) {
         << "            [--keystore-password-file <文件>] "
            "[--page-size 4096|16384]\n"
         << "            [--min-sdk N] [--target-sdk N] [--sign|--no-sign]\n"
-        << "            [--android-jar <路径>]\n";
+        << "            [--android-jar <路径>]\n"
+        << "            [--no-multidex] [--multidex-keep <文件>]\n"
+        << "            [--carrier activity|native]\n";
   }
   std::cout << "  缺省：build 用 --no-strip、--no-gc-sections；build-apk 用 "
                "--strip、--gc-sections\n"

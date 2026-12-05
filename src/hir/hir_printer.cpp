@@ -84,10 +84,22 @@ struct Printer {
           out += "builtin " + e.builtin_name + "(";
         } else if (e.is_binding) {
           out += "binding " + e.binding_id + "(";
+        } else if (e.is_super_call) {
+          // super.<方法>(…)：接收者是本对象（W3 生命周期体内）。
+          out += "super." + e.name + "(";
         } else {
           if (e.object != nullptr) print_expr(*e.object);
           out += "." + e.name + "(";
         }
+        for (size_t i = 0; i < e.args.size(); ++i) {
+          if (i != 0) out += ", ";
+          print_expr(*e.args[i]);
+        }
+        out += ")";
+        return;
+      }
+      case HirExpr::Kind::SyntheticNew: {
+        out += "合成创建 " + e.name + "(";
         for (size_t i = 0; i < e.args.size(); ++i) {
           if (i != 0) out += ", ";
           print_expr(*e.args[i]);
@@ -355,6 +367,24 @@ struct Printer {
         line(text + " ; " + at(s.range));
         return;
       }
+      case HirStmt::Kind::CodeMethodCall: {
+        std::string text = "code ";
+        if (s.code_method_call != nullptr) {
+          text += s.code_method_call->holder_name + "." +
+                  s.code_method_call->method_name + "(";
+          for (size_t i = 0; i < s.code_method_call->args.size(); ++i) {
+            if (i != 0) text += ", ";
+            std::string saved = out;
+            out.clear();
+            print_expr(*s.code_method_call->args[i]);
+            text += out;
+            out = saved;
+          }
+          text += ")";
+        }
+        line(text + " ; " + at(s.range));
+        return;
+      }
       case HirStmt::Kind::StoreField: {
         std::string saved = out;
         out.clear();
@@ -389,6 +419,33 @@ struct Printer {
         std::string text = out;
         out = saved;
         line(text + " ; " + at(s.range));
+        return;
+      }
+      case HirStmt::Kind::Try: {
+        line("try ; " + at(s.range));
+        if (s.try_block != nullptr) print_stmt(*s.try_block);
+        for (const auto& c : s.catches) {
+          std::string types;
+          for (size_t i = 0; i < c.type_descs.size(); ++i) {
+            if (i != 0) types += " | ";
+            types += c.type_descs[i];
+          }
+          line("catch (" + types + " " + c.var_name + ")");
+          if (c.block != nullptr) print_stmt(*c.block);
+        }
+        if (s.finally_block != nullptr) {
+          line("finally");
+          print_stmt(*s.finally_block);
+        }
+        return;
+      }
+      case HirStmt::Kind::Throw: {
+        std::string saved = out;
+        out.clear();
+        if (s.expr != nullptr) print_expr(*s.expr);
+        std::string text = out;
+        out = saved;
+        line("throw " + text + " ; " + at(s.range));
         return;
       }
     }
@@ -438,6 +495,70 @@ std::string print_hir(const HirModule& module) {
       sig += ") -> ";
       sig += type_str(fn->signature.return_type);
       if (fn->is_event_handler) sig += " [事件处理]";
+      if (fn->is_lifecycle_override) sig += " [生命周期覆写]";
+      if (fn->is_js_interface) sig += " [JS 接口]";
+      if (fn->is_static) sig += " [静态]";
+      sig += " ; " + at(fn->range);
+      p.line(sig);
+      p.indent += 1;
+      for (const auto& st : fn->body) p.print_stmt(*st);
+      p.indent -= 1;
+    }
+    p.indent -= 1;
+    p.line("}");
+  }
+  // 合成内部类（第 3 段 W3：匿名类/lambda 降法产物）。
+  for (const auto& sc_ptr : module.synthetic_classes) {
+    const HirSyntheticClass& sc = *sc_ptr;
+    std::string header = "synthetic class " + sc.name;
+    if (!sc.super_name.empty()) header += " : " + sc.super_name;
+    for (const auto& iface : sc.interfaces) header += " implements " + iface;
+    p.line(header + " {");
+    p.indent += 1;
+    for (const HirSyntheticClass::CapturedField& f : sc.captured_fields) {
+      p.line("field " + f.name + ": " + type_str(f.type) + " [final]");
+    }
+    for (const auto& fn : sc.methods) {
+      std::string sig = "func " + fn->qualified_name + "(";
+      for (size_t i = 0; i < fn->param_names.size(); ++i) {
+        if (i != 0) sig += ", ";
+        sig += fn->param_names[i];
+        if (i < fn->signature.params.size() &&
+            fn->signature.params[i].type != nullptr) {
+          sig += ": ";
+          sig += type_str(fn->signature.params[i].type);
+        }
+      }
+      sig += ") -> ";
+      sig += type_str(fn->signature.return_type);
+      sig += " ; " + at(fn->range);
+      p.line(sig);
+      p.indent += 1;
+      for (const auto& st : fn->body) p.print_stmt(*st);
+      p.indent -= 1;
+    }
+    p.indent -= 1;
+    p.line("}");
+  }
+  // @code 合成方法持有类（第 3 段 W4）：每持有类一个 "code holder" 节，
+  // 方法为 static 的 $code$<N>。
+  for (const auto& holder_ptr : module.code_holders) {
+    const HirCodeHolder& holder = *holder_ptr;
+    p.line("code holder " + holder.name + " {");
+    p.indent += 1;
+    for (const auto& fn : holder.methods) {
+      std::string sig = "func " + fn->qualified_name + "(";
+      for (size_t i = 0; i < fn->param_names.size(); ++i) {
+        if (i != 0) sig += ", ";
+        sig += fn->param_names[i];
+        if (i < fn->signature.params.size() &&
+            fn->signature.params[i].type != nullptr) {
+          sig += ": ";
+          sig += type_str(fn->signature.params[i].type);
+        }
+      }
+      sig += ") -> ";
+      sig += type_str(fn->signature.return_type);
       if (fn->is_static) sig += " [静态]";
       sig += " ; " + at(fn->range);
       p.line(sig);

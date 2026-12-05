@@ -1,8 +1,8 @@
-// tests/parser：parser + @code 方案 B 单元测试。
+// tests/parser：parser + @code 方案 A 单元测试。
 // 用法：无参数 → 跑全部断言；--dump-ast <文件> → 打印 AST 或诊断
 //（供 run_tests.py 做黄金文件比对）。
 // 断言覆盖：导入/包名、类/方法/事件/属性解析、循环四形态、
-// @code B 三类形态与 TD-F-504/TD-F-201、首错模式。
+// @code A 子集（表达式/语句/声明）与 TD-F-504/TD-F-510/TD-F-512/TD-F-201、首错模式。
 
 #include <fstream>
 #include <iostream>
@@ -101,6 +101,25 @@ const tiedirect::AstNode* find_member(const tiedirect::ClassDecl* cls,
     }
   }
   return nullptr;
+}
+
+// 取首个类首个方法体内首条 @code 的语句表：多条时解开 BlockStmt，
+// 单条时包一层（parse_statements_top 单条直接返回，与 B 一致）。
+// W1 的 @code 测试均以“类 T / 方法 M / @code … @end”形态写出，空安全。
+std::vector<const tiedirect::AstStmt*> code_stmts(
+    tiedirect::AstCompilationUnit* unit) {
+  const tiedirect::ClassDecl* cls = first_class(unit);
+  if (cls == nullptr) return {};
+  const tiedirect::MethodDecl* m =
+      dynamic_cast<const tiedirect::MethodDecl*>(find_member(cls, "M"));
+  const tiedirect::BlockStmt* body = method_body(m);
+  if (body == nullptr || body->stmts.empty()) return {};
+  const tiedirect::AstStmt* first = body->stmts[0];
+  if (auto* block = dynamic_cast<const tiedirect::BlockStmt*>(first)) {
+    return std::vector<const tiedirect::AstStmt*>(block->stmts.begin(),
+                                                  block->stmts.end());
+  }
+  return {first};
 }
 
 void test_greeting_and_decls() {
@@ -599,9 +618,10 @@ void test_control_flow() {
   }
 }
 
-void test_code_b() {
+void test_code_a() {
   using namespace tiedirect;
-  // 块式三行：调用 / 赋值 / return
+  // ---- B 迁移：B 接受的形态 A 必须全接受（W1-MIGRATION.md 逐例对照）----
+  // 块式三行：调用 / 赋值 / return（B 用例 1，原样保留）
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -613,32 +633,31 @@ void test_code_b() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    AstCompilationUnit* unit = expect_ok(r, "code_b block");
+    AstCompilationUnit* unit = expect_ok(r, "code_a block");
     const ClassDecl* cls = first_class(unit);
     const MethodDecl* m = dynamic_cast<const MethodDecl*>(find_member(cls, "M"));
     const BlockStmt* body = method_body(m);
-    check(stmt_count(body) == 1, "code_b: one block stmt");
-    const BlockStmt* code_block = dynamic_cast<const BlockStmt*>(stmt_at(body, 0));
-    check(code_block != nullptr && code_block->stmts.size() == 3,
-          "code_b: three code stmts");
-    const CodeStmt* call = dynamic_cast<const CodeStmt*>(code_block->stmts[0]);
+    check(stmt_count(body) == 1, "code_a: one block stmt");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 3, "code_a: three code stmts");
+    const CodeStmt* call = dynamic_cast<const CodeStmt*>(stmts[0]);
     check(call != nullptr && call->form == CodeForm::CallExpr,
-          "code_b: call form");
+          "code_a: call form");
     check(call != nullptr && call->fragment.refs.size() == 2,
-          "code_b: call has 2 refs");
+          "code_a: call has 2 refs");
     check(call != nullptr && call->fragment.refs[0].kind == CodeRefKind::This,
-          "code_b: ref #this");
+          "code_a: ref #this");
     check(call != nullptr && call->fragment.refs[1].kind == CodeRefKind::Name &&
               call->fragment.refs[1].text == "标题",
-          "code_b: ref #标题");
-    const CodeStmt* assign = dynamic_cast<const CodeStmt*>(code_block->stmts[1]);
+          "code_a: ref #标题");
+    const CodeStmt* assign = dynamic_cast<const CodeStmt*>(stmts[1]);
     check(assign != nullptr && assign->form == CodeForm::Assign,
-          "code_b: assign form");
-    const CodeStmt* ret = dynamic_cast<const CodeStmt*>(code_block->stmts[2]);
+          "code_a: assign form");
+    const CodeStmt* ret = dynamic_cast<const CodeStmt*>(stmts[2]);
     check(ret != nullptr && ret->form == CodeForm::ReturnCall,
-          "code_b: return form");
+          "code_a: return form");
   }
-  // 行内 code：变量初始化与单行方法
+  // 行内 code：变量初始化与单行方法（B 用例 2，原样保留）
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -648,29 +667,29 @@ void test_code_b() {
         "    结束 方法\n"
         "    方法 原生(): 整数 = code nativeCall()\n"
         "结束 类\n");
-    AstCompilationUnit* unit = expect_ok(r, "code_b inline");
+    AstCompilationUnit* unit = expect_ok(r, "code_a inline");
     const ClassDecl* cls = first_class(unit);
     const MethodDecl* m = dynamic_cast<const MethodDecl*>(find_member(cls, "M"));
     const BlockStmt* body = method_body(m);
-    check(stmt_count(body) == 2, "code_b inline: two stmts");
+    check(stmt_count(body) == 2, "code_a inline: two stmts");
     const VarDecl* v = dynamic_cast<const VarDecl*>(stmt_at(body, 0));
     const CodeExpr* init = v != nullptr ? dynamic_cast<const CodeExpr*>(v->init)
                                         : nullptr;
     check(init != nullptr && init->form == CodeForm::CallExpr,
-          "code_b inline: var init is CodeExpr call");
+          "code_a inline: var init is CodeExpr call");
     const CodeStmt* stmt = dynamic_cast<const CodeStmt*>(stmt_at(body, 1));
     check(stmt != nullptr && stmt->form == CodeForm::CallExpr,
-          "code_b inline: code statement call");
+          "code_a inline: code statement call");
     const MethodDecl* native =
         dynamic_cast<const MethodDecl*>(find_member(cls, "原生"));
     check(native != nullptr && native->is_single_line,
-          "code_b inline: single-line method");
+          "code_a inline: single-line method");
     const ReturnStmt* ret =
         native != nullptr ? dynamic_cast<const ReturnStmt*>(native->body) : nullptr;
     check(ret != nullptr && dynamic_cast<const CodeExpr*>(ret->expr) != nullptr,
-          "code_b inline: single-line body is CodeExpr");
+          "code_a inline: single-line body is CodeExpr");
   }
-  // # 引用点形态：cls / mem / get / set / sys / expr
+  // # 引用点形态：cls / mem / get / set / sys / expr（B 用例 3，原样保留）
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -684,25 +703,25 @@ void test_code_b() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    AstCompilationUnit* unit = expect_ok(r, "code_b refs");
+    AstCompilationUnit* unit = expect_ok(r, "code_a refs");
     const ClassDecl* cls = first_class(unit);
     const MethodDecl* m = dynamic_cast<const MethodDecl*>(find_member(cls, "M"));
-    const BlockStmt* body = method_body(m);
-    const BlockStmt* code_block = dynamic_cast<const BlockStmt*>(stmt_at(body, 0));
-    check(code_block != nullptr && code_block->stmts.size() == 5,
-          "code_b refs: five stmts");
+    (void)m;
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 5, "code_a refs: five stmts");
     auto ref_kind = [&](size_t stmt_index) {
-      const CodeStmt* s = dynamic_cast<const CodeStmt*>(code_block->stmts[stmt_index]);
+      const CodeStmt* s = dynamic_cast<const CodeStmt*>(stmts[stmt_index]);
       if (s == nullptr || s->fragment.refs.empty()) return CodeRefKind::Name;
       return s->fragment.refs[0].kind;
     };
-    check(ref_kind(0) == CodeRefKind::Class, "code_b refs: #cls");
-    check(ref_kind(1) == CodeRefKind::Member, "code_b refs: #mem");
-    check(ref_kind(2) == CodeRefKind::Get, "code_b refs: #get");
-    check(ref_kind(3) == CodeRefKind::Set, "code_b refs: #set");
-    check(ref_kind(4) == CodeRefKind::Sys, "code_b refs: #sys");
+    check(ref_kind(0) == CodeRefKind::Class, "code_a refs: #cls");
+    check(ref_kind(1) == CodeRefKind::Member, "code_a refs: #mem");
+    check(ref_kind(2) == CodeRefKind::Get, "code_a refs: #get");
+    check(ref_kind(3) == CodeRefKind::Set, "code_a refs: #set");
+    check(ref_kind(4) == CodeRefKind::Sys, "code_a refs: #sys");
   }
-  // TD-F-504：try-catch / if / 局部变量 / 一行多语句
+  // ---- B 的 5 个旧 TD-F-504 拒绝用例：A 全部接受（B 限制取消）----
+  // try-catch（B 用例 4）→ JavaTryStmt
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -712,8 +731,21 @@ void test_code_b() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-504", "code_b TD-F-504 try-catch");
+    AstCompilationUnit* unit = expect_ok(r, "code_a try-catch accepted");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    const JavaTryStmt* try_stmt =
+        dynamic_cast<const JavaTryStmt*>(stmts[0]);
+    check(try_stmt != nullptr && try_stmt->catches.size() == 1,
+          "code_a try: one catch");
+    check(try_stmt != nullptr && try_stmt->catches[0].var_name == "e",
+          "code_a try: catch var e");
+    check(try_stmt != nullptr && try_stmt->catches[0].types.size() == 1 &&
+              try_stmt->catches[0].types[0]->name == "Exception",
+          "code_a try: catch type Exception");
+    check(try_stmt != nullptr && try_stmt->finally_block == nullptr,
+          "code_a try: no finally");
   }
+  // if（B 用例 5）→ JavaIfStmt
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -723,8 +755,12 @@ void test_code_b() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-504", "code_b TD-F-504 if");
+    AstCompilationUnit* unit = expect_ok(r, "code_a if accepted");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(dynamic_cast<const JavaIfStmt*>(stmts[0]) != nullptr,
+          "code_a if: JavaIfStmt");
   }
+  // 局部变量（B 用例 6）→ JavaVarDecl
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -734,8 +770,16 @@ void test_code_b() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-504", "code_b TD-F-504 local var");
+    AstCompilationUnit* unit = expect_ok(r, "code_a local var accepted");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    const JavaVarDecl* var = dynamic_cast<const JavaVarDecl*>(stmts[0]);
+    check(var != nullptr && var->name == "x" && var->type->name == "int",
+          "code_a local var: int x");
+    check(var != nullptr &&
+              dynamic_cast<const IntLiteral*>(var->init) != nullptr,
+          "code_a local var: init 5");
   }
+  // 一行多语句（B 用例 7）→ 2 条 CodeStmt
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -745,8 +789,14 @@ void test_code_b() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-504", "code_b TD-F-504 multi-stmt one line");
+    AstCompilationUnit* unit = expect_ok(r, "code_a multi-stmt one line accepted");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 2, "code_a multi-stmt: two stmts");
+    check(dynamic_cast<const CodeStmt*>(stmts[0]) != nullptr &&
+              dynamic_cast<const CodeStmt*>(stmts[1]) != nullptr,
+          "code_a multi-stmt: both CodeStmt");
   }
+  // 纯 Java 赋值（B 用例 8）→ JavaExprStmt / BinaryExpr Assign
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -756,9 +806,355 @@ void test_code_b() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-504", "code_b TD-F-504 plain assign no ref");
+    AstCompilationUnit* unit = expect_ok(r, "code_a plain assign accepted");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    const JavaExprStmt* es =
+        dynamic_cast<const JavaExprStmt*>(stmts[0]);
+    const BinaryExpr* assign =
+        es != nullptr ? dynamic_cast<const BinaryExpr*>(es->expr) : nullptr;
+    check(assign != nullptr && assign->op == BinaryOp::Assign,
+          "code_a plain assign: BinaryExpr Assign");
   }
-  // TD-F-201：@code 未闭合 / 行内 code 无内容
+  // ---- A 新形态：表达式 ----
+  // 三元 / instanceof / 类型转换 / 移位 / ~ / ! / ++ -- 前后缀 / 复合赋值
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            int a = x > 0 ? 1 : 2;\n"
+        "            boolean b = obj instanceof String;\n"
+        "            String s = (String) obj;\n"
+        "            int c = (x << 2) | (y >> 1);\n"
+        "            int d = ~x + -y;\n"
+        "            int e = !flag ? 0 : 1;\n"
+        "            i++;\n"
+        "            ++j;\n"
+        "            k--;\n"
+        "            --m;\n"
+        "            n += 3;\n"
+        "            p *= 2;\n"
+        "            String t = \"a\" + \"b\";\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a expr forms");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 13, "code_a expr: 13 stmts");
+    auto var_init = [&](size_t i) -> const AstExpr* {
+      const JavaVarDecl* v = dynamic_cast<const JavaVarDecl*>(stmts[i]);
+      return v != nullptr ? v->init : nullptr;
+    };
+    check(dynamic_cast<const JavaTernaryExpr*>(var_init(0)) != nullptr,
+          "code_a expr: ternary");
+    const BelongsExpr* belongs =
+        dynamic_cast<const BelongsExpr*>(var_init(1));
+    check(belongs != nullptr && belongs->target->name == "String",
+          "code_a expr: instanceof String");
+    check(dynamic_cast<const CastExpr*>(var_init(2)) != nullptr,
+          "code_a expr: cast");
+    const BinaryExpr* shift = dynamic_cast<const BinaryExpr*>(var_init(3));
+    check(shift != nullptr && shift->op == BinaryOp::BitOr,
+          "code_a expr: shift |");
+    const BinaryExpr* tilde = dynamic_cast<const BinaryExpr*>(var_init(4));
+    check(tilde != nullptr && tilde->op == BinaryOp::Add &&
+              dynamic_cast<const UnaryExpr*>(tilde->lhs) != nullptr &&
+              dynamic_cast<const UnaryExpr*>(tilde->lhs)->op == "~",
+          "code_a expr: ~x + -y");
+    check(dynamic_cast<const JavaTernaryExpr*>(var_init(5)) != nullptr,
+          "code_a expr: !flag ternary");
+    auto expr_stmt_expr = [&](size_t i) -> const AstExpr* {
+      const JavaExprStmt* es =
+          dynamic_cast<const JavaExprStmt*>(stmts[i]);
+      return es != nullptr ? es->expr : nullptr;
+    };
+    const UnaryExpr* post = dynamic_cast<const UnaryExpr*>(expr_stmt_expr(6));
+    check(post != nullptr && post->is_postfix && post->op == "++",
+          "code_a expr: i++ postfix");
+    const UnaryExpr* pre = dynamic_cast<const UnaryExpr*>(expr_stmt_expr(7));
+    check(pre != nullptr && !pre->is_postfix && pre->op == "++",
+          "code_a expr: ++j prefix");
+    const UnaryExpr* post_dec = dynamic_cast<const UnaryExpr*>(expr_stmt_expr(8));
+    check(post_dec != nullptr && post_dec->is_postfix && post_dec->op == "--",
+          "code_a expr: k-- postfix");
+    const UnaryExpr* pre_dec = dynamic_cast<const UnaryExpr*>(expr_stmt_expr(9));
+    check(pre_dec != nullptr && !pre_dec->is_postfix && pre_dec->op == "--",
+          "code_a expr: --m prefix");
+    const BinaryExpr* compound =
+        dynamic_cast<const BinaryExpr*>(expr_stmt_expr(10));
+    check(compound != nullptr && compound->op == BinaryOp::AddAssign,
+          "code_a expr: n += 3");
+    const BinaryExpr* compound2 =
+        dynamic_cast<const BinaryExpr*>(expr_stmt_expr(11));
+    check(compound2 != nullptr && compound2->op == BinaryOp::MulAssign,
+          "code_a expr: p *= 2");
+    const BinaryExpr* concat = dynamic_cast<const BinaryExpr*>(var_init(12));
+    check(concat != nullptr && concat->op == BinaryOp::Add &&
+              dynamic_cast<const StringLiteral*>(concat->lhs) != nullptr,
+          "code_a expr: string + concat");
+  }
+  // new 对象 / 数组 / 数组初始化器 / 链式调用 / 数组访问 / 长度
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            Object o = new Object();\n"
+        "            int[] arr = new int[3];\n"
+        "            int[] lit = new int[] {1, 2, 3};\n"
+        "            int len = arr.length;\n"
+        "            int v = arr[0] + foo().bar(1);\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a new and access");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 5, "code_a new: 5 stmts");
+    auto var_init = [&](size_t i) -> const AstExpr* {
+      const JavaVarDecl* v = dynamic_cast<const JavaVarDecl*>(stmts[i]);
+      return v != nullptr ? v->init : nullptr;
+    };
+    const JavaNewExpr* obj = dynamic_cast<const JavaNewExpr*>(var_init(0));
+    check(obj != nullptr && !obj->is_array && obj->type->name == "Object",
+          "code_a new: new Object()");
+    const JavaNewExpr* arr = dynamic_cast<const JavaNewExpr*>(var_init(1));
+    check(arr != nullptr && arr->is_array && arr->array_sizes.size() == 1 &&
+              arr->array_sizes[0] != nullptr,
+          "code_a new: new int[3]");
+    const JavaNewExpr* lit = dynamic_cast<const JavaNewExpr*>(var_init(2));
+    check(lit != nullptr && lit->is_array && lit->array_init != nullptr,
+          "code_a new: new int[] {…}");
+    const FieldAccessExpr* len =
+        dynamic_cast<const FieldAccessExpr*>(var_init(3));
+    check(len != nullptr && len->field == "length", "code_a new: arr.length");
+    const BinaryExpr* mixed = dynamic_cast<const BinaryExpr*>(var_init(4));
+    check(mixed != nullptr && mixed->op == BinaryOp::Add &&
+              dynamic_cast<const IndexExpr*>(mixed->lhs) != nullptr &&
+              dynamic_cast<const CallExpr*>(mixed->rhs) != nullptr,
+          "code_a new: arr[0] + foo().bar(1)");
+  }
+  // ---- A 新形态：语句 ----
+  // var / final / 多声明项 / for 传统三段式与增强 for / while / do-while /
+  // break / continue / try-catch-finally / 多 catch / throw new / return
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            var x = 5;\n"
+        "            final int y = 6;\n"
+        "            int a = 1, b = 2;\n"
+        "            for (int i = 0; i < 3; i++) { break; }\n"
+        "            for (String s : 列表) { continue; }\n"
+        "            while (x > 0) { x--; }\n"
+        "            do { x++; } while (x < 10);\n"
+        "            try { foo(); } catch (IOException | RuntimeException e) { }\n"
+        "                finally { bar(); }\n"
+        "            throw new RuntimeException(\"错\");\n"
+        "            return;\n"
+        "            return 1 + 2;\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a stmt forms");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 11, "code_a stmt: 11 stmts");
+    const JavaVarDecl* var = dynamic_cast<const JavaVarDecl*>(stmts[0]);
+    check(var != nullptr && var->is_var && var->name == "x",
+          "code_a stmt: var x = 5");
+    const JavaVarDecl* fin = dynamic_cast<const JavaVarDecl*>(stmts[1]);
+    check(fin != nullptr && fin->is_final && fin->name == "y",
+          "code_a stmt: final int y");
+    const BlockStmt* multi =
+        dynamic_cast<const BlockStmt*>(stmts[2]);
+    check(multi != nullptr && multi->stmts.size() == 2,
+          "code_a stmt: int a = 1, b = 2");
+    const JavaForStmt* classic =
+        dynamic_cast<const JavaForStmt*>(stmts[3]);
+    check(classic != nullptr && !classic->is_enhanced &&
+              classic->inits.size() == 1 && classic->updates.size() == 1,
+          "code_a stmt: classic for");
+    const JavaForStmt* enhanced =
+        dynamic_cast<const JavaForStmt*>(stmts[4]);
+    check(enhanced != nullptr && enhanced->is_enhanced &&
+              enhanced->enhanced_var != nullptr &&
+              enhanced->enhanced_var->name == "s",
+          "code_a stmt: enhanced for");
+    check(dynamic_cast<const JavaWhileStmt*>(stmts[5]) != nullptr,
+          "code_a stmt: while");
+    check(dynamic_cast<const JavaDoWhileStmt*>(stmts[6]) != nullptr,
+          "code_a stmt: do-while");
+    const JavaTryStmt* try2 =
+        dynamic_cast<const JavaTryStmt*>(stmts[7]);
+    check(try2 != nullptr && try2->catches.size() == 1 &&
+              try2->catches[0].types.size() == 2 &&
+              try2->finally_block != nullptr,
+          "code_a stmt: multi-catch + finally");
+    const JavaThrowStmt* throw_stmt =
+        dynamic_cast<const JavaThrowStmt*>(stmts[8]);
+    check(throw_stmt != nullptr &&
+              dynamic_cast<const JavaNewExpr*>(throw_stmt->expr) != nullptr,
+          "code_a stmt: throw new");
+    const JavaReturnStmt* ret_bare =
+        dynamic_cast<const JavaReturnStmt*>(stmts[9]);
+    check(ret_bare != nullptr && ret_bare->expr == nullptr,
+          "code_a stmt: bare return");
+    const JavaReturnStmt* ret_expr =
+        dynamic_cast<const JavaReturnStmt*>(stmts[10]);
+    check(ret_expr != nullptr && ret_expr->expr != nullptr,
+          "code_a stmt: return 1 + 2");
+    check(try2 != nullptr && try2->try_block != nullptr,
+          "code_a stmt: try block present");
+  }
+  // if / else-if / else
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            if (a) { foo(); } else if (b) { bar(); } else { baz(); }\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a if-else chain");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    const JavaIfStmt* if_stmt =
+        dynamic_cast<const JavaIfStmt*>(stmts[0]);
+    check(if_stmt != nullptr && if_stmt->else_ifs.size() == 1 &&
+              if_stmt->else_block != nullptr,
+          "code_a if: else-if + else");
+  }
+  // 语句末尾缺分号（行尾宽容）与多行调用
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            int x = 5\n"
+        "            foo(\n"
+        "                1,\n"
+        "                2);\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a missing semi at line end");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 2, "code_a missing semi: two stmts");
+  }
+  // ---- A 新形态：声明 ----
+  // 匿名类（单方法监听器）与 lambda（表达式体 / 块体）
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            按钮.setOnClickListener(new View.OnClickListener() {\n"
+        "                public void onClick(View v) {\n"
+        "                    #this.setTitle(#标题);\n"
+        "                }\n"
+        "            });\n"
+        "            按钮.setOnClickListener(v -> #this.setTitle(#标题));\n"
+        "            按钮.setOnClickListener(v -> { #this.setTitle(#标题); });\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a anon class and lambda");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 3, "code_a anon/lambda: three stmts");
+    auto call_arg = [&](size_t i) -> const AstExpr* {
+      const JavaExprStmt* es =
+          dynamic_cast<const JavaExprStmt*>(stmts[i]);
+      const CallExpr* call =
+          es != nullptr ? dynamic_cast<const CallExpr*>(es->expr) : nullptr;
+      return call != nullptr && !call->args.empty() ? call->args[0] : nullptr;
+    };
+    const JavaNewExpr* anon = dynamic_cast<const JavaNewExpr*>(call_arg(0));
+    check(anon != nullptr && anon->is_anonymous &&
+              anon->anon_methods.size() == 1 &&
+              anon->anon_methods[0]->name == "onClick",
+          "code_a anon: single onClick method");
+    const JavaLambdaExpr* lambda_expr =
+        dynamic_cast<const JavaLambdaExpr*>(call_arg(1));
+    check(lambda_expr != nullptr && lambda_expr->body_expr != nullptr &&
+              lambda_expr->params.size() == 1,
+          "code_a lambda: expr body");
+    const JavaLambdaExpr* lambda_block =
+        dynamic_cast<const JavaLambdaExpr*>(call_arg(2));
+    check(lambda_block != nullptr && lambda_block->body_block != nullptr,
+          "code_a lambda: block body");
+  }
+  // 生命周期覆写 onCreate（解析层只做形态接受）
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            protected void onCreate(Bundle savedInstanceState) {\n"
+        "                #this.setTitle(#标题);\n"
+        "            }\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a lifecycle onCreate");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    const JavaLifecycleMethod* method =
+        dynamic_cast<const JavaLifecycleMethod*>(stmts[0]);
+    check(method != nullptr && method->name == "onCreate" &&
+              method->params.size() == 1,
+          "code_a lifecycle: onCreate with one param");
+  }
+  // # 引用点在 Java 表达式内
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            int n = #getCount() + 1;\n"
+        "            String s = #cls<安卓窗口>.取实例().getTitle();\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a refs in java exprs");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    const JavaVarDecl* v0 = dynamic_cast<const JavaVarDecl*>(stmts[0]);
+    const BinaryExpr* add =
+        v0 != nullptr ? dynamic_cast<const BinaryExpr*>(v0->init) : nullptr;
+    const CallExpr* ref_call =
+        add != nullptr ? dynamic_cast<const CallExpr*>(add->lhs) : nullptr;
+    check(ref_call != nullptr &&
+              dynamic_cast<const JavaRefExpr*>(ref_call->callee) != nullptr,
+          "code_a refs: #getCount() + 1");
+    const JavaVarDecl* v1 = dynamic_cast<const JavaVarDecl*>(stmts[1]);
+    const CallExpr* chain =
+        v1 != nullptr ? dynamic_cast<const CallExpr*>(v1->init) : nullptr;
+    check(chain != nullptr, "code_a refs: #cls<…>.取实例().getTitle()");
+  }
+  // ---- 行内 code 新形态 ----
+  // 行内多条语句（同一行分号分隔）与值位置 Java 表达式
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        code foo(); bar();\n"
+        "        变量 w: 整数 = code a + b\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a inline multi-stmt and expr");
+    const ClassDecl* cls = first_class(unit);
+    const MethodDecl* m = dynamic_cast<const MethodDecl*>(find_member(cls, "M"));
+    const BlockStmt* body = method_body(m);
+    check(stmt_count(body) == 2, "code_a inline multi: two stmts");
+    const BlockStmt* inline_block =
+        dynamic_cast<const BlockStmt*>(stmt_at(body, 0));
+    check(inline_block != nullptr && inline_block->stmts.size() == 2,
+          "code_a inline multi: two CodeStmts");
+    const VarDecl* w = dynamic_cast<const VarDecl*>(stmt_at(body, 1));
+    const CodeExpr* init = w != nullptr ? dynamic_cast<const CodeExpr*>(w->init)
+                                        : nullptr;
+    check(init != nullptr && init->form == CodeForm::JavaExpr,
+          "code_a inline: value expr is CodeExpr java");
+  }
+  // TD-F-201：@code 未闭合 / 行内 code 无内容（B 用例 9/10，原样保留）
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -767,7 +1163,7 @@ void test_code_b() {
         "            foo();\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-201", "code_b TD-F-201 unclosed block");
+    expect_error(r, "TD-F-201", "code_a TD-F-201 unclosed block");
   }
   {
     ParseResult r = parse_source(
@@ -776,9 +1172,9 @@ void test_code_b() {
         "        code\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-201", "code_b TD-F-201 inline empty");
+    expect_error(r, "TD-F-201", "code_a TD-F-201 inline empty");
   }
-  // TD-F-402：#mem 两层嵌套 / 未知 #sys
+  // TD-F-402：#mem 两层嵌套 / 未知 #sys（B 用例 11/12，原样保留）
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -788,7 +1184,7 @@ void test_code_b() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-402", "code_b TD-F-402 nested mem");
+    expect_error(r, "TD-F-402", "code_a TD-F-402 nested mem");
   }
   {
     ParseResult r = parse_source(
@@ -799,9 +1195,9 @@ void test_code_b() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-402", "code_b TD-F-402 unknown sys");
+    expect_error(r, "TD-F-402", "code_a TD-F-402 unknown sys");
   }
-  // TD-F-403：@code 标记
+  // TD-F-403：@code 标记（B 用例 13，原样保留）
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -811,7 +1207,232 @@ void test_code_b() {
         "        @end\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-403", "code_b TD-F-403 marker");
+    expect_error(r, "TD-F-403", "code_a TD-F-403 marker");
+  }
+  // ---- TD-F-504：A 子集外形态（整块报，文案含“第 3 阶段仍不支持该形态”）----
+  {
+    const char* cases[][2] = {
+        {"switch", "switch (x) { case 1: foo(); }"},
+        {"generic-new", "new ArrayList<String>();"},
+        {"diamond", "new ArrayList<>();"},
+        {"throws", "void foo() throws Exception { }"},
+        {"field-decl", "private int x;"},
+        {"method-decl", "void foo() { }"},
+        {"class-decl", "class Foo { }"},
+        {"annotation", "@Override\n            foo();"},
+        {"synchronized", "synchronized (x) { foo(); }"},
+        {"assert", "assert x > 0;"},
+        {"native-method", "native void foo();"},
+        {"bare-block", "{ foo(); }"},
+        {"try-with-resources", "try (InputStream in = open()) { foo(); }"},
+        {"shift-assign", "x <<= 2;"},
+    };
+    for (const auto& c : cases) {
+      std::string src = std::string("类 T\n    方法 M()\n        @code\n            ") +
+                        c[1] + "\n        @end\n    结束 方法\n结束 类\n";
+      ParseResult r = parse_source(src);
+      expect_error(r, "TD-F-504", std::string("code_a TD-F-504 ") + c[0]);
+    }
+  }
+  // TD-F-504：花括号不平衡的块（P3-2 (a)，不缝合）
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            if (x) {\n"
+        "                foo();\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_error(r, "TD-F-504", "code_a TD-F-504 unbalanced braces");
+  }
+  // TD-F-504：throw 非 new 形态
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            throw e;\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_error(r, "TD-F-504", "code_a TD-F-504 throw non-new");
+  }
+  // P3-3 拓宽：匿名类多方法在解析期接受（个数边界移到 sema，按基类型
+  // 判定）；此处只断言解析通过且方法数为 2。OnClickListener 只有 1 个
+  // 抽象方法，sema 仍报 TD-F-510（见 sema 套件）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            按钮.setOnClickListener(new View.OnClickListener() {\n"
+        "                public void onClick(View v) { }\n"
+        "                public void onLongClick(View v) { }\n"
+        "            });\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit =
+        expect_ok(r, "code_a anon two methods parses");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 1, "code_a anon two methods: one stmt");
+    const JavaExprStmt* es =
+        !stmts.empty() ? dynamic_cast<const JavaExprStmt*>(stmts[0])
+                       : nullptr;
+    const CallExpr* call =
+        es != nullptr ? dynamic_cast<const CallExpr*>(es->expr) : nullptr;
+    const JavaNewExpr* anon =
+        call != nullptr && !call->args.empty()
+            ? dynamic_cast<const JavaNewExpr*>(call->args[0])
+            : nullptr;
+    check(anon != nullptr && anon->is_anonymous &&
+              anon->anon_methods.size() == 2 &&
+              anon->anon_methods[0]->name == "onClick" &&
+              anon->anon_methods[1]->name == "onLongClick",
+          "code_a anon: two methods kept");
+  }
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            按钮.setOnClickListener(v -> {\n"
+        "                按钮.setOnClickListener(w -> {\n"
+        "                    按钮.setOnClickListener(u -> { foo(); });\n"
+        "                });\n"
+        "            });\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    // 外层 lambda 内再套两层 lambda：最深 3 层，超一层嵌套 → TD-F-510。
+    expect_error(r, "TD-F-510", "code_a TD-F-510 nested lambda");
+  }
+  // TD-F-512：var 无初始化器
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            var x;\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_error(r, "TD-F-512", "code_a TD-F-512 var no init");
+  }
+  // TD-F-201：循环外 break
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            break;\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_error(r, "TD-F-201", "code_a TD-F-201 break outside loop");
+  }
+  // ---- 第 3 段 W11：@code 限制（解析层）----
+  // 多字符字面量 'ab' → TD-F-201“字符字面量只能含一个字符”。
+  // W10 报告称“单引号当字符字面量”报 TD-F-201，实测须多字符才触发
+  // （单字符 'x' 合法；见 W11 报告 P6/P13）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            char c = 'ab';\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_error(r, "TD-F-201", "code_a TD-F-201 multi-char literal");
+  }
+  // 链式 #引用调用在解析层即被归为 B 形态 CodeStmt（call_tail_ok 允
+  // 许链式尾巴，try_b_shape 以接收者含 # 为据接纳）——错切发生在
+  // desugar，不在解析器；此处只钉解析形态。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            #标题.getContext().getSystemService(\"window\");\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a chained hash call");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 1, "code_a chained: one code stmt");
+    const CodeStmt* call = stmts.empty()
+                               ? nullptr
+                               : dynamic_cast<const CodeStmt*>(stmts[0]);
+    check(call != nullptr && call->form == CodeForm::CallExpr,
+          "code_a chained: B form CallExpr");
+    check(call != nullptr &&
+              call->fragment.text.find("getSystemService") !=
+                  std::string::npos,
+          "code_a chained: fragment keeps getSystemService");
+  }
+  // 双引号字符串内的单引号合法（P6c 正向）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            String s = \"it's\";\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_ok(r, "code_a single quote in string");
+  }
+  // 空字符字面量 '' → TD-F-201（与 'ab' 同码，字符数须恰为一）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            char c = '';\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_error(r, "TD-F-201", "code_a TD-F-201 empty char literal");
+  }
+  // 单字符字面量 'x' 解析通过（P6b 正向，解析层）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            char c = 'x';\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_ok(r, "code_a single char literal ok");
+  }
+  // 字符串串联解析通过（P2 正向，解析层）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            String s = \"a\" + \"b\";\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_ok(r, "code_a string concat ok");
+  }
+  // 字符串 + 变量解析通过（P2b 正向，解析层）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            String a = \"你好\";\n"
+        "            String s = \"问候：\" + a;\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    expect_ok(r, "code_a string concat with var ok");
   }
 }
 
@@ -994,7 +1615,7 @@ int main(int argc, char** argv) {
   test_greeting_and_decls();
   test_expressions();
   test_control_flow();
-  test_code_b();
+  test_code_a();
   test_errors();
   std::cout << "PASS " << g_passed << "/" << g_total << " assertions\n";
   return g_passed == g_total ? 0 : 1;

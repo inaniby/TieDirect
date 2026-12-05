@@ -1,0 +1,14 @@
+; module 测试
+; file 0 = 主.t
+class 示例.主窗口 {
+  func 示例.主窗口.创建完毕(本对象) -> 空 ; @0:1:1
+    code 示例.主窗口$Code.$code$0() ; @0:1:1
+}
+synthetic class 示例.主窗口$1 : java.lang.Object implements com.example.TwoMethod {
+  func 示例.主窗口$1.a(本对象) -> 空 ; @0:1:1
+  func 示例.主窗口$1.b(本对象) -> 空 ; @0:1:1
+}
+code holder 示例.主窗口$Code {
+  func 示例.主窗口$Code.$code$0() -> 空 [静态] ; @0:1:1
+    合成创建 示例.主窗口$1() ; @0:1:1
+}

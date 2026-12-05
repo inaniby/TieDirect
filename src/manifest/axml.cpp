@@ -224,6 +224,62 @@ uint32_t AndroidAttrResId(const std::string& name) {
 }
 }  // namespace
 
+// D-INT-88: framework style resource ids (android.R.style). Verified
+// against API 35 android.jar (javap -constants android.R$style);
+// Theme.NoTitleBar.Fullscreen cross-checked against aapt2 output
+// (0x01030007). Only app-theme-plausible styles are listed (no dialog /
+// panel / input-method variants); unknown names/ids are not in the table
+// and callers fall back to the string form (previous behaviour).
+const std::pair<const char*, int32_t> kFrameworkStyles[] = {
+    {"Theme", 0x01030005},
+    {"Theme.NoTitleBar", 0x01030006},
+    {"Theme.NoTitleBar.Fullscreen", 0x01030007},
+    {"Theme.Black", 0x01030008},
+    {"Theme.Black.NoTitleBar", 0x01030009},
+    {"Theme.Black.NoTitleBar.Fullscreen", 0x0103000a},
+    {"Theme.Light", 0x0103000c},
+    {"Theme.Light.NoTitleBar", 0x0103000d},
+    {"Theme.Light.NoTitleBar.Fullscreen", 0x0103000e},
+    {"Theme.Holo", 0x0103006b},
+    {"Theme.Holo.NoActionBar", 0x0103006c},
+    {"Theme.Holo.NoActionBar.Fullscreen", 0x0103006d},
+    {"Theme.Holo.Light", 0x0103006e},
+    {"Theme.Holo.Light.NoActionBar", 0x010300f0},
+    {"Theme.Holo.Light.NoActionBar.Fullscreen", 0x010300f1},
+    {"Theme.DeviceDefault", 0x01030128},
+    {"Theme.DeviceDefault.NoActionBar", 0x01030129},
+    {"Theme.DeviceDefault.NoActionBar.Fullscreen", 0x0103012a},
+    {"Theme.DeviceDefault.Light", 0x0103012b},
+    {"Theme.DeviceDefault.Light.NoActionBar", 0x0103012c},
+    {"Theme.DeviceDefault.Light.NoActionBar.Fullscreen", 0x0103012d},
+    {"Theme.Material", 0x01030224},
+    {"Theme.Material.NoActionBar", 0x0103022e},
+    {"Theme.Material.NoActionBar.Fullscreen", 0x0103022f},
+    {"Theme.Material.Light", 0x01030237},
+    {"Theme.Material.Light.NoActionBar", 0x01030241},
+    {"Theme.Material.Light.NoActionBar.Fullscreen", 0x01030242},
+};
+
+bool FrameworkStyleId(const std::string& style_name, int32_t* out_id) {
+  for (const auto& kv : kFrameworkStyles) {
+    if (style_name == kv.first) {
+      *out_id = kv.second;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool FrameworkStyleName(int32_t res_id, std::string* out_canonical) {
+  for (const auto& kv : kFrameworkStyles) {
+    if (res_id == kv.second) {
+      *out_canonical = std::string("@android:style/") + kv.first;
+      return true;
+    }
+  }
+  return false;
+}
+
 bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
                 Diagnostics& diags) {
   if (root.name.empty()) {
@@ -343,6 +399,12 @@ bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
           if (a.kind == AxmlAttribute::Kind::String) {
             dtype = 0x03;
             data = Idx(index, a.value);
+          } else if (a.kind == AxmlAttribute::Kind::Reference) {
+            // D-INT-88: TYPE_REFERENCE (0x01); raw value is absent
+            // (0xFFFFFFFF), like aapt2. The value string is NOT in
+            // the pool (only Kind::String values are pooled above).
+            dtype = 0x01;
+            data = static_cast<uint32_t>(a.ref_value);
           } else if (a.kind == AxmlAttribute::Kind::IntDec) {
             dtype = 0x10;
             data = static_cast<uint32_t>(a.int_value);
@@ -464,6 +526,20 @@ bool read_axml(const std::vector<uint8_t>& bytes, AxmlElement* root,
         if (v_type == 0x03) {
           attr.kind = AxmlAttribute::Kind::String;
           attr.value = pool.get(v_data);
+        } else if (v_type == 0x01) {
+          // D-INT-88: TYPE_REFERENCE. Keep the id; recover the
+          // canonical "@android:style/<Name>" when it is a known
+          // framework style, else render "@0x........" (aapt2 form).
+          attr.kind = AxmlAttribute::Kind::Reference;
+          attr.ref_value = static_cast<int32_t>(v_data);
+          std::string nm;
+          if (FrameworkStyleName(attr.ref_value, &nm)) {
+            attr.value = nm;
+          } else {
+            char tmp[16];
+            snprintf(tmp, sizeof(tmp), "@0x%08x", v_data);
+            attr.value = tmp;
+          }
         } else if (v_type == 0x10) {
           attr.kind = AxmlAttribute::Kind::IntDec;
           attr.int_value = static_cast<int32_t>(v_data);

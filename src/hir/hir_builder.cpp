@@ -1,6 +1,8 @@
 // hir_builder.cpp -- Annotated AST -> HIR.
 #include "hir_builder.h"
 
+#include <algorithm>
+#include <set>
 #include <utility>
 
 #include "sema/ast_util.h"
@@ -94,6 +96,64 @@ bool HirBuilder::is_window_class(const Symbol* cls) const {
 
 bool HirBuilder::class_has_init(const std::string& qualified_name) const {
   return classes_with_init_.count(qualified_name) != 0;
+}
+
+// 收集语句树内的生命周期覆写声明（第 3 段 W3）：方法体 @code 块内
+// 的声明是方法体的直接子语句（或含它的 BlockStmt 的子语句）；为稳
+// 妥起见递归进复合语句（If/循环/Match/Java if/for/while/try）。
+void collect_lifecycle_methods(
+    const AstStmt* s, std::vector<const JavaLifecycleMethod*>* out) {
+  if (s == nullptr) return;
+  if (auto* lm = dynamic_cast<const JavaLifecycleMethod*>(s)) {
+    out->push_back(lm);
+    return;
+  }
+  if (auto* b = dynamic_cast<const BlockStmt*>(s)) {
+    for (const AstStmt* sub : b->stmts) collect_lifecycle_methods(sub, out);
+    return;
+  }
+  if (auto* is = dynamic_cast<const IfStmt*>(s)) {
+    collect_lifecycle_methods(is->then_block, out);
+    for (const auto& ei : is->else_ifs)
+      collect_lifecycle_methods(ei.block, out);
+    collect_lifecycle_methods(is->else_block, out);
+    return;
+  }
+  if (auto* l = dynamic_cast<const LoopStmt*>(s)) {
+    collect_lifecycle_methods(l->body, out);
+    return;
+  }
+  if (auto* m = dynamic_cast<const MatchStmt*>(s)) {
+    for (const auto& arm : m->arms)
+      collect_lifecycle_methods(arm.block, out);
+    collect_lifecycle_methods(m->else_block, out);
+    return;
+  }
+  if (auto* jis = dynamic_cast<const JavaIfStmt*>(s)) {
+    collect_lifecycle_methods(jis->then_block, out);
+    for (const auto& ei : jis->else_ifs)
+      collect_lifecycle_methods(ei.block, out);
+    collect_lifecycle_methods(jis->else_block, out);
+    return;
+  }
+  if (auto* jf = dynamic_cast<const JavaForStmt*>(s)) {
+    collect_lifecycle_methods(jf->body, out);
+    return;
+  }
+  if (auto* jw = dynamic_cast<const JavaWhileStmt*>(s)) {
+    collect_lifecycle_methods(jw->body, out);
+    return;
+  }
+  if (auto* jdw = dynamic_cast<const JavaDoWhileStmt*>(s)) {
+    collect_lifecycle_methods(jdw->body, out);
+    return;
+  }
+  if (auto* jt = dynamic_cast<const JavaTryStmt*>(s)) {
+    collect_lifecycle_methods(jt->try_block, out);
+    for (const auto& c : jt->catches) collect_lifecycle_methods(c.block, out);
+    collect_lifecycle_methods(jt->finally_block, out);
+    return;
+  }
 }
 
 std::unique_ptr<HirClass> HirBuilder::lower_class(
@@ -368,6 +428,43 @@ std::unique_ptr<HirClass> HirBuilder::lower_class(
         table_.interner().class_type(hc->qualified_name);
     hc->methods.push_back(std::move(fn));
   }
+  // 生命周期覆写方法（第 3 段 W3）：类体 @code 块（直接的
+  // JavaLifecycleMethod 成员，或含它的 BlockStmt 成员）与方法体 @code
+  // 块内的声明，降为带 is_lifecycle_override 标志的同名方法（DEX 侧
+  // 直接发射到 TieDirectActivity，不进合成方法）。Sema 已核对归属与
+  // 签名（TD-F-511）；此处失败即 TD-I-102。
+  {
+    std::vector<const JavaLifecycleMethod*> lifecycle_methods;
+    for (AstNode* member : cls.members) {
+      if (auto* lm = dynamic_cast<JavaLifecycleMethod*>(member)) {
+        lifecycle_methods.push_back(lm);
+      } else if (auto* b = dynamic_cast<BlockStmt*>(member)) {
+        collect_lifecycle_methods(b, &lifecycle_methods);
+      } else if (auto* m = dynamic_cast<MethodDecl*>(member)) {
+        collect_lifecycle_methods(m->body, &lifecycle_methods);
+      } else if (auto* pr = dynamic_cast<PropertyReadDecl*>(member)) {
+        collect_lifecycle_methods(pr->body, &lifecycle_methods);
+      } else if (auto* pw = dynamic_cast<PropertyWriteDecl*>(member)) {
+        collect_lifecycle_methods(pw->body, &lifecycle_methods);
+      } else if (auto* eb = dynamic_cast<EventBlockDecl*>(member)) {
+        // 事件块内的生命周期声明（第 3 段 W4）：W3 漏扫，声明被静默丢
+        // 弃；此处补扫，与方法体/属性体同口径。
+        collect_lifecycle_methods(eb->body, &lifecycle_methods);
+      }
+    }
+    for (const JavaLifecycleMethod* lm : lifecycle_methods) {
+      auto fn = desugar_.desugar_lifecycle_override(
+          *lm, ctx,
+          [this](const AstStmt* s, const LowerCtx& c) {
+            return lower_stmt(s, c);
+          });
+      if (fn == nullptr) {
+        failed_ = true;
+        continue;
+      }
+      hc->methods.push_back(std::move(fn));
+    }
+  }
   if (failed_) return nullptr;
   return hc;
 }
@@ -466,6 +563,7 @@ std::unique_ptr<HirFunction> HirBuilder::lower_callable(
   fn->class_name = ctx.cls != nullptr ? ctx.cls->qualified_name : "";
   fn->range = sym->range;
   fn->is_static = sym->is_static;
+  fn->is_js_interface = sym->is_js_interface;  // 第 3 段 W5
   fn->signature = sym->signature;
   fn->signature.name = sym->name;
   fn->signature.qualified_name = fn->qualified_name;
@@ -595,6 +693,11 @@ std::unique_ptr<HirExpr> HirBuilder::apply_conversion(
 std::unique_ptr<HirStmt> HirBuilder::lower_stmt(const AstStmt* s,
                                                 const LowerCtx& ctx) {
   if (s == nullptr) return nullptr;
+  // ---- @code 合成方法抽取（第 3 段 W4）----
+  // @code 块在结绳方法体内抽为持有类静态方法（调用点留 CodeMethodCall
+  // 语句）；非 @code 块或不抽取的形态返回 nullptr，走正常降低。
+  if (auto extracted = extract_code_block(s, ctx)) return extracted;
+  if (failed_) return nullptr;
   if (auto* b = dynamic_cast<const BlockStmt*>(s)) {
     auto out = std::make_unique<HirStmt>();
     out->kind = HirStmt::Kind::Block;
@@ -713,6 +816,35 @@ std::unique_ptr<HirStmt> HirBuilder::lower_stmt(const AstStmt* s,
   }
   if (auto* cs = dynamic_cast<const CodeStmt*>(s)) {
     auto lowered = desugar_.desugar_code(*cs, ctx);
+    if (lowered == nullptr) failed_ = true;
+    return lowered;
+  }
+  // ---- @code Java 子集（第 3 段 W2）----
+  // 生命周期覆写（W3）：方法体 @code 块内的声明不在此方法的 HIR 体
+  // 内（它是类的一个方法）；lower_class 收集方法体与类体中的声明并
+  // 降为带 is_lifecycle_override 标志的 HirFunction。此处跳过。
+  if (dynamic_cast<const JavaLifecycleMethod*>(s) != nullptr) {
+    return nullptr;
+  }
+  if (dynamic_cast<const JavaTryStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaThrowStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaVarDecl*>(s) != nullptr ||
+      dynamic_cast<const JavaExprStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaReturnStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaIfStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaForStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaWhileStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaDoWhileStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaBreakStmt*>(s) != nullptr ||
+      dynamic_cast<const JavaContinueStmt*>(s) != nullptr) {
+    auto lowered = desugar_.desugar_java_stmt(
+        s, ctx,
+        [this](const AstExpr* e, const LowerCtx& c) {
+          return lower_expr(e, c);
+        },
+        [this](const AstStmt* st, const LowerCtx& c) {
+          return lower_stmt(st, c);
+        });
     if (lowered == nullptr) failed_ = true;
     return lowered;
   }
@@ -928,9 +1060,861 @@ std::unique_ptr<HirStmt> HirBuilder::build_assign_stmt(
   return stmt;
 }
 
+
+// ---- @code 合成方法抽取（第 3 段 W4）----
+
+// 判断一条语句是否为 @code A 形态的 Java 语句（不含生命周期方法
+// JavaLifecycleMethod——它由 lower_class 另行收集为覆写方法）。
+bool is_java_code_stmt(const AstStmt* s) {
+  return dynamic_cast<const JavaVarDecl*>(s) != nullptr ||
+         dynamic_cast<const JavaExprStmt*>(s) != nullptr ||
+         dynamic_cast<const JavaReturnStmt*>(s) != nullptr ||
+         dynamic_cast<const JavaIfStmt*>(s) != nullptr ||
+         dynamic_cast<const JavaForStmt*>(s) != nullptr ||
+         dynamic_cast<const JavaWhileStmt*>(s) != nullptr ||
+         dynamic_cast<const JavaDoWhileStmt*>(s) != nullptr ||
+         dynamic_cast<const JavaTryStmt*>(s) != nullptr ||
+         dynamic_cast<const JavaThrowStmt*>(s) != nullptr ||
+         dynamic_cast<const JavaBreakStmt*>(s) != nullptr ||
+         dynamic_cast<const JavaContinueStmt*>(s) != nullptr;
+}
+
+// 判断一条语句是否为可抽取的 @code 块：单条 Java 语句，或子语句全为
+// Java 语句的块。空块与含生命周期方法/非 Java 语句的块不可抽取
+// （前者另行收集，后者走正常降低）。
+bool is_extractable_code_block(const AstStmt* s) {
+  if (is_java_code_stmt(s)) return true;
+  auto* b = dynamic_cast<const BlockStmt*>(s);
+  if (b == nullptr || b->stmts.empty()) return false;
+  for (const AstStmt* sub : b->stmts) {
+    if (!is_java_code_stmt(sub)) return false;
+  }
+  return true;
+}
+
+// @code 块是否含带值 return（不下探匿名类/lambda 体——那些 return
+// 属于各自的方法体）。带值 return + 非 void 包围方法时不抽取
+// （return 语义归包围方法，见 extract_code_block）。
+bool code_block_has_valued_return(const AstStmt* s) {
+  if (s == nullptr) return false;
+  if (auto* rs = dynamic_cast<const JavaReturnStmt*>(s)) {
+    return rs->expr != nullptr;
+  }
+  if (auto* b = dynamic_cast<const BlockStmt*>(s)) {
+    for (const AstStmt* sub : b->stmts) {
+      if (code_block_has_valued_return(sub)) return true;
+    }
+    return false;
+  }
+  if (auto* ifs = dynamic_cast<const JavaIfStmt*>(s)) {
+    if (code_block_has_valued_return(ifs->then_block)) return true;
+    for (const auto& ei : ifs->else_ifs) {
+      if (code_block_has_valued_return(ei.block)) return true;
+    }
+    return code_block_has_valued_return(ifs->else_block);
+  }
+  if (auto* fs = dynamic_cast<const JavaForStmt*>(s)) {
+    return code_block_has_valued_return(fs->body);
+  }
+  if (auto* ws = dynamic_cast<const JavaWhileStmt*>(s)) {
+    return code_block_has_valued_return(ws->body);
+  }
+  if (auto* dws = dynamic_cast<const JavaDoWhileStmt*>(s)) {
+    return code_block_has_valued_return(dws->body);
+  }
+  if (auto* ts = dynamic_cast<const JavaTryStmt*>(s)) {
+    if (code_block_has_valued_return(ts->try_block)) return true;
+    for (const auto& c : ts->catches) {
+      if (code_block_has_valued_return(c.block)) return true;
+    }
+    return code_block_has_valued_return(ts->finally_block);
+  }
+  return false;
+}
+
+// @code 合成方法参数收集（第 3 段 W4）：源序遍历 @code 块 AST，收集
+// 合成方法的参数（首次出现顺序，去重）与引用点->参数映射。参数 =
+// (a) 每个 #引用点（#this 除外，它是接收者）；(b) 每个解析到包围方
+// 法局部/参数的普通标识符；(c) 接收者（body 用到 plain this/本对象、
+// this.xxx 字段访问或字段引用时）。#sys 折为常量、#错误 是 catch
+// 局部变量，均不进参数；#名称 解析到字段时在体内经接收者读（不进
+// 参数），解析到类时体内折为限定名字符串常量（不进参数）。
+struct CodeParamCollector {
+  const LowerCtx& ctx;
+  Diagnostics& diags;
+  TypeInterner& interner;
+
+  struct Param {
+    std::string name;
+    const Type* type = nullptr;
+    enum class Source { Ref, Ident, Receiver };
+    Source source = Source::Ref;
+    const CodeRef* ref = nullptr;   // Source::Ref：#引用点
+    const AstExpr* expr = nullptr;  // Source::Ident：标识符节点
+  };
+  std::vector<Param> params;
+  std::map<const CodeRef*, std::string> ref_to_param;
+  bool failed = false;
+  // 包围局部/参数被重绑定（赋值/++/--）时置真——参数是按值拷贝，
+  // 写回包围局部会丢失，抽取须放弃、改内联降低（见报告 W4 偏差）。
+  bool has_enclosing_rebind = false;
+
+  // 去重：符号指针（局部/参数/字段/存取器）、#cls 二进制名。
+  std::map<const Symbol*, size_t> by_symbol;
+  std::map<std::string, size_t> by_class;
+  bool has_receiver = false;
+  int cls_counter = 0;
+  // Java 局部作用域栈（块内声明的 Java 局部名；源序维护）。
+  std::vector<std::set<std::string>> scopes;
+
+  CodeParamCollector(const LowerCtx& c, Diagnostics& d, TypeInterner& i)
+      : ctx(c), diags(d), interner(i) {}
+
+  bool in_java_scope(const std::string& name) const {
+    for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+      if (it->count(name) != 0) return true;
+    }
+    return false;
+  }
+
+  void ensure_receiver() {
+    if (has_receiver) return;
+    has_receiver = true;
+    Param p;
+    p.name = "本对象";
+    p.type = ctx.cls != nullptr ? ctx.cls->type : nullptr;
+    p.source = Param::Source::Receiver;
+    params.push_back(std::move(p));
+  }
+
+  // 包围局部/参数/字段/存取器符号编为参数（按符号去重）。#mem 字段
+  // 与 #get 存取器走此口（类型见调用方）。
+  void add_symbol_param(const Symbol* sym, const Type* type,
+                        const CodeRef* ref, const AstExpr* expr) {
+    auto it = by_symbol.find(sym);
+    if (it != by_symbol.end()) {
+      if (ref != nullptr) ref_to_param[ref] = params[it->second].name;
+      return;
+    }
+    size_t idx = params.size();
+    Param p;
+    p.name = sym->name;
+    p.type = type;
+    p.source = ref != nullptr ? Param::Source::Ref : Param::Source::Ident;
+    p.ref = ref;
+    p.expr = expr;
+    params.push_back(std::move(p));
+    by_symbol[sym] = idx;
+    if (ref != nullptr) ref_to_param[ref] = p.name;
+  }
+
+  // #引用点编为参数（或确保接收者、或 TD-F-402，见 S3-N4 与 W4 边界）。
+  void add_ref(const CodeRef& ref) {
+    switch (ref.kind) {
+      case CodeRefKind::This:
+        ensure_receiver();
+        return;
+      case CodeRefKind::Sys:
+      case CodeRefKind::Error:
+        return;  // 编译期常量 / catch 局部变量，不进参数
+      case CodeRefKind::Class:
+      case CodeRefKind::NativeClass: {
+        const Symbol* sym = code_ref_symbol(ref);
+        std::string binary;
+        if (sym != nullptr) {
+          binary = sym->qualified_name;
+          std::replace(binary.begin(), binary.end(), '.', '/');
+        } else {
+          binary = ref.text;  // 未解析（sema 已报错）；按原文去重
+        }
+        auto it = by_class.find(binary);
+        if (it != by_class.end()) {
+          ref_to_param[&ref] = params[it->second].name;
+          return;
+        }
+        std::string name = "$cls$" + std::to_string(cls_counter++);
+        size_t idx = params.size();
+        Param p;
+        p.name = name;
+        p.type = interner.class_type("java.lang.Class");
+        p.source = Param::Source::Ref;
+        p.ref = &ref;
+        params.push_back(std::move(p));
+        by_class[binary] = idx;
+        ref_to_param[&ref] = name;
+        return;
+      }
+      case CodeRefKind::Name: {
+        const Symbol* sym = code_ref_symbol(ref);
+        if (sym == nullptr) return;  // sema 已报错
+        if (sym->kind == SymbolKind::LocalVar ||
+            sym->kind == SymbolKind::Param) {
+          if (in_java_scope(sym->name)) return;  // 块内 Java 局部
+          add_symbol_param(sym, sym->type, &ref, nullptr);
+          return;
+        }
+        if (sym->kind == SymbolKind::Field) {
+          ensure_receiver();  // 体内经接收者读，不进参数
+          return;
+        }
+        return;  // 类：体内折为限定名字符串常量，不进参数
+      }
+      case CodeRefKind::Member: {
+        const Symbol* sym = code_ref_symbol(ref);
+        if (sym != nullptr && sym->kind == SymbolKind::Field) {
+          add_symbol_param(sym, sym->type, &ref, nullptr);
+          return;
+        }
+        diags.error("TD-F-402",
+                    "#mem 引用点暂只支持包围类的结绳字段（W4 边界）",
+                    ref.range, ctx.file_path);
+        failed = true;
+        return;
+      }
+      case CodeRefKind::Expr: {
+        const Symbol* sym = code_ref_symbol(ref);
+        if (sym != nullptr &&
+            (sym->kind == SymbolKind::LocalVar ||
+             sym->kind == SymbolKind::Param)) {
+          if (in_java_scope(sym->name)) return;
+          add_symbol_param(sym, sym->type, &ref, nullptr);
+          return;
+        }
+        if (sym != nullptr && sym->kind == SymbolKind::Field) {
+          ensure_receiver();
+          return;
+        }
+        diags.error("TD-F-402", "#expr 引用点暂只支持裸标识符（W4 边界）",
+                    ref.range, ctx.file_path);
+        failed = true;
+        return;
+      }
+      case CodeRefKind::Get: {
+        const Symbol* sym = code_ref_symbol(ref);
+        if (sym != nullptr && sym->kind == SymbolKind::Method) {
+          const Type* t = sym->signature.return_type;
+          if (t == nullptr) t = sym->type;
+          add_symbol_param(sym, t, &ref, nullptr);
+          return;
+        }
+        diags.error("TD-F-402",
+                    "#get 引用点暂只支持包围类的结绳存取器（W4 边界）",
+                    ref.range, ctx.file_path);
+        failed = true;
+        return;
+      }
+      case CodeRefKind::Set:
+        diags.error("TD-F-402",
+                    "#set 引用点不能作 @code 合成方法参数（写不是值，W4 边界）",
+                    ref.range, ctx.file_path);
+        failed = true;
+        return;
+    }
+  }
+
+  // 普通标识符：包围局部/参数 -> 参数；字段 -> 接收者；类/方法名 ->
+  // 不进参数；Java 局部（块内声明）-> 不进参数。
+  void add_ident(const IdentifierExpr* id) {
+    if (id == nullptr) return;
+    if (id->name == "this" || id->name == "本对象") {
+      ensure_receiver();
+      return;
+    }
+    if (in_java_scope(id->name)) return;
+    const Symbol* sym = expr_symbol(id);
+    if (sym == nullptr) return;  // sema 已报错
+    if (sym->kind == SymbolKind::LocalVar ||
+        sym->kind == SymbolKind::Param) {
+      add_symbol_param(sym, sym->type, nullptr, id);
+      return;
+    }
+    if (sym->kind == SymbolKind::Field) {
+      ensure_receiver();
+      return;
+    }
+    // 类/方法名：不作值，不进参数。
+  }
+
+  // 匿名类/lambda 捕获（sema 写回，首次引用顺序）：包围局部/参数
+  // 的捕获进参数（创建点求值）；字段捕获确保接收者；类捕获不进参数。
+  void add_captures(const std::vector<JavaCapture>& caps) {
+    for (const JavaCapture& cap : caps) {
+      if (cap.is_ref) {
+        if (cap.ref != nullptr) add_ref(*cap.ref);
+        continue;
+      }
+      if (in_java_scope(cap.name)) continue;
+      // 捕获的标识符：按名在包围方法作用域找对应局部/参数。捕获写回
+      // 只记名与类型（type 即该局部/参数的类型）；调用点实参按名读包
+      // 围局部——与体内 Local(名) 的槽位一致（expr 为空时按名建实参）。
+      const Type* t = static_cast<const Type*>(cap.type);
+      // 按名去重（同一包围局部多次捕获只一个参数）。
+      bool found = false;
+      for (const Param& p : params) {
+        if (p.source == Param::Source::Ident && p.name == cap.name) {
+          found = true;
+          break;
+        }
+      }
+      if (found) continue;
+      Param p;
+      p.name = cap.name;
+      p.type = t;
+      p.source = Param::Source::Ident;
+      p.expr = nullptr;  // 调用点实参按名读包围局部
+      params.push_back(std::move(p));
+    }
+  }
+
+  void walk_block(const BlockStmt* b) {
+    if (b == nullptr) return;
+    scopes.push_back(std::set<std::string>());
+    for (const AstStmt* s : b->stmts) walk_stmt(s);
+    scopes.pop_back();
+  }
+
+  void walk_stmt(const AstStmt* s) {
+    if (s == nullptr) return;
+    if (auto* b = dynamic_cast<const BlockStmt*>(s)) {
+      walk_block(b);
+      return;
+    }
+    if (auto* vd = dynamic_cast<const JavaVarDecl*>(s)) {
+      if (vd->init != nullptr) walk_expr(vd->init);
+      if (!scopes.empty()) scopes.back().insert(vd->name);
+      return;
+    }
+    if (auto* es = dynamic_cast<const JavaExprStmt*>(s)) {
+      walk_expr(es->expr);
+      return;
+    }
+    if (auto* rs = dynamic_cast<const JavaReturnStmt*>(s)) {
+      walk_expr(rs->expr);
+      return;
+    }
+    if (auto* ifs = dynamic_cast<const JavaIfStmt*>(s)) {
+      walk_expr(ifs->cond);
+      walk_block(ifs->then_block);
+      for (const auto& ei : ifs->else_ifs) {
+        walk_expr(ei.cond);
+        walk_block(ei.block);
+      }
+      walk_block(ifs->else_block);
+      return;
+    }
+    if (auto* fs = dynamic_cast<const JavaForStmt*>(s)) {
+      scopes.push_back(std::set<std::string>());
+      for (const AstStmt* init : fs->inits) walk_stmt(init);
+      walk_expr(fs->cond);
+      for (const AstStmt* upd : fs->updates) walk_stmt(upd);
+      if (fs->enhanced_var != nullptr) {
+        walk_expr(fs->iterable);
+        scopes.back().insert(fs->enhanced_var->name);
+      }
+      walk_block(fs->body);
+      scopes.pop_back();
+      return;
+    }
+    if (auto* ws = dynamic_cast<const JavaWhileStmt*>(s)) {
+      walk_expr(ws->cond);
+      walk_block(ws->body);
+      return;
+    }
+    if (auto* dws = dynamic_cast<const JavaDoWhileStmt*>(s)) {
+      walk_block(dws->body);
+      walk_expr(dws->cond);
+      return;
+    }
+    if (auto* ts = dynamic_cast<const JavaTryStmt*>(s)) {
+      walk_block(ts->try_block);
+      for (const auto& c : ts->catches) {
+        scopes.push_back(std::set<std::string>());
+        scopes.back().insert(c.var_name);
+        walk_block(c.block);
+        scopes.pop_back();
+      }
+      walk_block(ts->finally_block);
+      return;
+    }
+    if (auto* th = dynamic_cast<const JavaThrowStmt*>(s)) {
+      walk_expr(th->expr);
+      return;
+    }
+    // JavaBreak/JavaContinue/JavaLifecycleMethod：无引用点，不下探。
+  }
+
+  // 赋值族算符（含交换）：左值是包围局部/参数的重绑定（写回丢失），
+  // 记 has_enclosing_rebind；字段/下标写是经引用变异，不记。
+  static bool is_assign_op(BinaryOp op) {
+    return op == BinaryOp::Assign || op == BinaryOp::Swap ||
+           op == BinaryOp::AddAssign || op == BinaryOp::SubAssign ||
+           op == BinaryOp::MulAssign || op == BinaryOp::DivAssign ||
+           op == BinaryOp::ModAssign || op == BinaryOp::BitAndAssign ||
+           op == BinaryOp::BitOrAssign || op == BinaryOp::BitXorAssign;
+  }
+
+  void walk_expr(const AstExpr* e) {
+    if (e == nullptr) return;
+    if (auto* jr = dynamic_cast<const JavaRefExpr*>(e)) {
+      add_ref(jr->ref);
+      return;
+    }
+    if (auto* id = dynamic_cast<const IdentifierExpr*>(e)) {
+      add_ident(id);
+      return;
+    }
+    if (auto* fa = dynamic_cast<const FieldAccessExpr*>(e)) {
+      walk_expr(fa->object);
+      return;
+    }
+    if (auto* call = dynamic_cast<const CallExpr*>(e)) {
+      // 裸调用的 callee 是方法名（不作值）；字段访问接收者走对象。
+      if (auto* fa = dynamic_cast<const FieldAccessExpr*>(call->callee)) {
+        walk_expr(fa->object);
+      } else if (dynamic_cast<const IdentifierExpr*>(call->callee) ==
+                 nullptr) {
+        walk_expr(call->callee);
+      }
+      for (auto* arg : call->args) walk_expr(arg);
+      for (auto* arg : call->filled_args) walk_expr(arg);
+      return;
+    }
+    if (auto* bin = dynamic_cast<const BinaryExpr*>(e)) {
+      if (is_assign_op(bin->op)) {
+        // 左值是包围局部/参数标识符 -> 重绑定（写回丢失，放弃抽取）。
+        if (auto* lhs_id = dynamic_cast<const IdentifierExpr*>(bin->lhs)) {
+          if (!in_java_scope(lhs_id->name)) {
+            const Symbol* sym = expr_symbol(lhs_id);
+            if (sym != nullptr &&
+                (sym->kind == SymbolKind::LocalVar ||
+                 sym->kind == SymbolKind::Param)) {
+              has_enclosing_rebind = true;
+            }
+          }
+        } else {
+          walk_expr(bin->lhs);
+        }
+        walk_expr(bin->rhs);
+        return;
+      }
+      walk_expr(bin->lhs);
+      walk_expr(bin->rhs);
+      return;
+    }
+    if (auto* un = dynamic_cast<const UnaryExpr*>(e)) {
+      if (un->op == "++" || un->op == "--") {
+        if (auto* op_id =
+                dynamic_cast<const IdentifierExpr*>(un->operand)) {
+          if (!in_java_scope(op_id->name)) {
+            const Symbol* sym = expr_symbol(op_id);
+            if (sym != nullptr &&
+                (sym->kind == SymbolKind::LocalVar ||
+                 sym->kind == SymbolKind::Param)) {
+              has_enclosing_rebind = true;
+            }
+          }
+          return;
+        }
+      }
+      walk_expr(un->operand);
+      return;
+    }
+    if (auto* te = dynamic_cast<const JavaTernaryExpr*>(e)) {
+      walk_expr(te->cond);
+      walk_expr(te->then_expr);
+      walk_expr(te->else_expr);
+      return;
+    }
+    if (auto* nw = dynamic_cast<const JavaNewExpr*>(e)) {
+      for (auto* arg : nw->args) walk_expr(arg);
+      for (auto* sz : nw->array_sizes) walk_expr(sz);
+      walk_expr(nw->array_init);
+      // 匿名类体不下探；捕获按 sema 写回进参数（创建点求值）。
+      if (nw->is_anonymous) add_captures(nw->anon_captures);
+      return;
+    }
+    if (auto* lam = dynamic_cast<const JavaLambdaExpr*>(e)) {
+      // lambda 体不下探；捕获按 sema 写回进参数（创建点求值）。
+      add_captures(lam->lambda_captures);
+      return;
+    }
+    if (auto* ix = dynamic_cast<const IndexExpr*>(e)) {
+      walk_expr(ix->object);
+      walk_expr(ix->index);
+      return;
+    }
+    if (auto* ce = dynamic_cast<const CastExpr*>(e)) {
+      walk_expr(ce->expr);
+      return;
+    }
+    if (auto* be = dynamic_cast<const BelongsExpr*>(e)) {
+      walk_expr(be->expr);
+      return;
+    }
+    if (auto* te = dynamic_cast<const TupleExpr*>(e)) {
+      for (auto* el : te->elements) walk_expr(el);
+      return;
+    }
+    if (auto* al = dynamic_cast<const ArrayLiteralExpr*>(e)) {
+      for (auto* el : al->elements) walk_expr(el);
+      return;
+    }
+    if (auto* aw = dynamic_cast<const AwaitExpr*>(e)) {
+      walk_expr(aw->call);
+      return;
+    }
+    if (auto* et = dynamic_cast<const EventTriggerExpr*>(e)) {
+      for (auto* arg : et->args) walk_expr(arg);
+      return;
+    }
+    if (auto* ce = dynamic_cast<const CodeExpr*>(e)) {
+      for (const CodeRef& ref : ce->fragment.refs) add_ref(ref);
+      return;
+    }
+    // 字面量 / CreateExpr（无参数构造）等：无引用点。
+  }
+};
+
+// @code 块的 return 收集（第 3 段 W4）：首个非 null return 表达式的
+// 类型 + 是否只含 return null（不下探匿名体；与
+// code_block_has_valued_return 同构）。
+void collect_code_block_returns(const AstStmt* s, const Type** first,
+                                bool* saw_null) {
+  if (s == nullptr) return;
+  if (auto* rs = dynamic_cast<const JavaReturnStmt*>(s)) {
+    if (rs->expr == nullptr) return;  // return;（void，已由 TD-F-515 核对）
+    if (dynamic_cast<const NullLiteral*>(rs->expr) != nullptr) {
+      *saw_null = true;
+      return;
+    }
+    if (*first == nullptr) *first = expr_type(rs->expr);
+    return;
+  }
+  if (auto* b = dynamic_cast<const BlockStmt*>(s)) {
+    for (const AstStmt* sub : b->stmts)
+      collect_code_block_returns(sub, first, saw_null);
+    return;
+  }
+  if (auto* ifs = dynamic_cast<const JavaIfStmt*>(s)) {
+    collect_code_block_returns(ifs->then_block, first, saw_null);
+    for (const auto& ei : ifs->else_ifs)
+      collect_code_block_returns(ei.block, first, saw_null);
+    collect_code_block_returns(ifs->else_block, first, saw_null);
+    return;
+  }
+  if (auto* fs = dynamic_cast<const JavaForStmt*>(s)) {
+    collect_code_block_returns(fs->body, first, saw_null);
+    return;
+  }
+  if (auto* ws = dynamic_cast<const JavaWhileStmt*>(s)) {
+    collect_code_block_returns(ws->body, first, saw_null);
+    return;
+  }
+  if (auto* dws = dynamic_cast<const JavaDoWhileStmt*>(s)) {
+    collect_code_block_returns(dws->body, first, saw_null);
+    return;
+  }
+  if (auto* ts = dynamic_cast<const JavaTryStmt*>(s)) {
+    collect_code_block_returns(ts->try_block, first, saw_null);
+    for (const auto& c : ts->catches)
+      collect_code_block_returns(c.block, first, saw_null);
+    collect_code_block_returns(ts->finally_block, first, saw_null);
+    return;
+  }
+}
+
+// Stage-3 W6: collect the standalone `recv.addJavascriptInterface(
+// bridge, name)` calls in an extractable statement (the statement
+// itself, or a block of Java statements -- the whole body block is
+// commonly extracted as one $code method). Only top-level Java
+// expression statements are scanned; calls nested inside if/for/try
+// bodies are left unwrapped (documented W6 limitation: assign the
+// bridge to a local and call at the top level).
+void collect_add_js_interface_calls(
+    const AstStmt* s, std::vector<const CallExpr*>& out) {
+  if (auto* b = dynamic_cast<const BlockStmt*>(s)) {
+    for (const AstStmt* sub : b->stmts)
+      collect_add_js_interface_calls(sub, out);
+    return;
+  }
+  auto* js = dynamic_cast<const JavaExprStmt*>(s);
+  if (js == nullptr || js->expr == nullptr) return;
+  auto* call = dynamic_cast<const CallExpr*>(js->expr);
+  if (call == nullptr) return;
+  auto* fa = dynamic_cast<const FieldAccessExpr*>(call->callee);
+  if (fa == nullptr || fa->field != "addJavascriptInterface") return;
+  if (call->args.empty()) return;
+  out.push_back(call);
+}
+
+// Simple name of the JS bridge class for a Tie object type: the first
+// class up the base chain that declares an @JavascriptInterface
+// method (the DEX morph is generated per declaring class). "" when
+// the type is not such a class.
+std::string js_bridge_simple_name(const SymbolTable& table,
+                                  const Type* type) {
+  if (type == nullptr || type->kind != TypeKind::Class) return "";
+  const Symbol* cls = table.lookup_class(type->qualified_name);
+  for (const Symbol* c = cls; c != nullptr; c = c->base_class) {
+    for (const Symbol* m : c->members)
+      if (m->is_js_interface) {
+        size_t dot = c->qualified_name.rfind('.');
+        return dot == std::string::npos
+                   ? c->qualified_name
+                   : c->qualified_name.substr(dot + 1);
+      }
+  }
+  return "";
+}
+
+std::unique_ptr<HirStmt> HirBuilder::extract_code_block(const AstStmt* s,
+                                                        const LowerCtx& ctx) {
+  if (ctx.in_java_code) return nullptr;  // 已在合成方法/生命周期/匿名体内
+  if (ctx.cls == nullptr) return nullptr;  // 不在类内（顶层函数无持有类）
+  if (!is_extractable_code_block(s)) return nullptr;
+  // 带值 return + 非 void 包围方法：不抽取——return 语义归包围方法
+  // （W4 前行为；带值 return 的 @code 块在非 void 方法内以内联降低，
+  // return 穿透到包围方法；要取 @code 块的返回值请用 B 形态）。
+  const Type* enclosing_ret = ctx.return_type;
+  bool enclosing_void =
+      enclosing_ret == nullptr || enclosing_ret->kind == TypeKind::Void;
+  if (!enclosing_void && code_block_has_valued_return(s)) return nullptr;
+  // 参数收集（源序，首次出现顺序）。
+  CodeParamCollector collector(ctx, diags_, table_.interner());
+  collector.walk_stmt(s);
+  if (collector.failed) {
+    failed_ = true;
+    return nullptr;
+  }
+  if (collector.has_enclosing_rebind) return nullptr;  // 内联降低
+  // Stage-3 W6: addJavascriptInterface with a Tie JS bridge argument.
+  // The bridge must cross into the $code DEX method as the real DEX
+  // shadow instance (java.lang.Object), not the raw Tie handle: the
+  // $code method's parameter for the bridge is retyped to Object here
+  // (its DEX descriptor becomes Ljava/lang/Object;, and the body's
+  // CallBinding takes a genuine Object), and the call-site argument
+  // is replaced with td_js_interface_wrap(bridge, <simple class
+  // name>) below. Only for a standalone call statement with a
+  // local/parameter bridge (the common shape); a field bridge has no
+  // call-site value to wrap (the body reads it via the receiver), so
+  // it keeps the old shape -- the pre-existing W4 hole for Tie
+  // objects in $code methods (see the report).
+  struct JsWrapInfo {
+    std::string simple;
+    const Type* bridge_type = nullptr;
+  };
+  std::map<std::string, JsWrapInfo> js_wrap_params;  // param name -> wrap
+  {
+    std::vector<const CallExpr*> js_calls;
+    collect_add_js_interface_calls(s, js_calls);
+    for (const CallExpr* js_call : js_calls) {
+      std::string simple =
+          js_bridge_simple_name(table_, expr_type(js_call->args[0]));
+      if (simple.empty()) continue;
+      for (auto& cp : collector.params) {
+        if (cp.source == CodeParamCollector::Param::Source::Ident &&
+            cp.expr == js_call->args[0]) {
+          // Class java.lang.Object, not object_type(): the binding
+          // signature (built from the Java descriptor) declares the
+          // parameter as a Class, and the IR verifier treats the
+          // Object kind as a different type from that Class.
+          cp.type = table_.interner().class_type("java.lang.Object");
+          js_wrap_params[cp.name] = JsWrapInfo{simple,
+                                                expr_type(js_call->args[0])};
+          break;
+        }
+      }
+    }
+  }
+  // 返回类型：首个非 null return 表达式的类型（sema 已以 TD-F-515
+  // 核对一致）；无 return 即 void；只 return null 即 Object。
+  const Type* first_ret = nullptr;
+  bool saw_null_ret = false;
+  collect_code_block_returns(s, &first_ret, &saw_null_ret);
+  const Type* ret_type =
+      first_ret != nullptr
+          ? desugar_.subst_type(first_ret, ctx)
+          : (saw_null_ret ? table_.interner().object_type()
+                          : table_.interner().void_type());
+  // 持有类（每类一个，按源码顺序建；方法按 @code 块源码位置编号）。
+  const std::string cls_name =
+      ctx.class_qualified_name.empty() ? ctx.cls->qualified_name
+                                       : ctx.class_qualified_name;
+  const std::string holder_name = cls_name + "$Code";
+  HirCodeHolder* holder = nullptr;
+  for (auto& h : module_->code_holders) {
+    if (h->name == holder_name) {
+      holder = h.get();
+      break;
+    }
+  }
+  if (holder == nullptr) {
+    auto h = std::make_unique<HirCodeHolder>();
+    h->name = holder_name;
+    h->range = ctx.cls->range;
+    holder = h.get();
+    module_->code_holders.push_back(std::move(h));
+  }
+  const std::string method_name =
+      "$code$" + std::to_string(holder->methods.size());
+  // 合成方法（static；参数 = 收集器顺序；返回类型见上）。
+  auto fn = std::make_unique<HirFunction>();
+  fn->qualified_name = holder_name + "." + method_name;
+  fn->class_name = holder_name;
+  fn->range = s->range;
+  fn->is_static = true;
+  fn->signature.name = method_name;
+  fn->signature.qualified_name = fn->qualified_name;
+  fn->signature.return_type = ret_type;
+  fn->signature.is_static = true;
+  for (const auto& p : collector.params) {
+    ParamSig ps;
+    ps.name = p.name;
+    ps.type = desugar_.subst_type(p.type, ctx);
+    fn->signature.params.push_back(ps);
+    fn->param_names.push_back(p.name);
+  }
+  // 方法体：in_java_code 下降低（Java 语句内联，不再抽取），引用点
+  // 按参数映射改写为参数读（见 LowerCtx::code_param_for_ref）。
+  LowerCtx body_ctx = ctx;
+  body_ctx.in_java_code = true;
+  body_ctx.return_type = ret_type;
+  body_ctx.code_param_for_ref = collector.ref_to_param;
+  // Stage-3 W6: body identifiers take the (possibly retyped) $code
+  // parameter types (see code_param_types in desugar.h).
+  for (const auto& p : collector.params)
+    body_ctx.code_param_types[p.name] = desugar_.subst_type(p.type, ctx);
+  auto lowered = lower_stmt(s, body_ctx);
+  if (lowered == nullptr) {
+    failed_ = true;
+    return nullptr;
+  }
+  if (lowered->kind == HirStmt::Kind::Block) {
+    for (auto& sub : lowered->stmts) fn->body.push_back(std::move(sub));
+  } else {
+    fn->body.push_back(std::move(lowered));
+  }
+  FunctionSignature code_sig = fn->signature;
+  holder->methods.push_back(std::move(fn));
+  // 调用点：CodeMethodCall 语句（参数按首次出现顺序求值）。
+  auto call = std::make_unique<HirStmt>();
+  call->kind = HirStmt::Kind::CodeMethodCall;
+  call->range = s->range;
+  auto data = std::make_unique<HirStmt::CodeMethodCallData>();
+  data->holder_name = holder_name;
+  data->method_name = method_name;
+  data->signature = code_sig;
+  for (const auto& p : collector.params) {
+    std::unique_ptr<HirExpr> arg;
+    auto js_wrap_it = js_wrap_params.find(p.name);
+    if (js_wrap_it != js_wrap_params.end() &&
+        p.source == CodeParamCollector::Param::Source::Ident) {
+      // Stage-3 W6 (see above): the bridge crosses as the wrapped DEX
+      // shadow instance. The wrap is a builtin call lowered in the
+      // enclosing native method; its result is a java.lang.Object.
+      auto bridge = lower_expr(p.expr, ctx);
+      if (bridge == nullptr) {
+        failed_ = true;
+        return nullptr;
+      }
+      auto name_lit = std::make_unique<HirExpr>();
+      name_lit->kind = HirExpr::Kind::StringLit;
+      name_lit->range = s->range;
+      name_lit->string_value = js_wrap_it->second.simple;
+      name_lit->string_id = module_->intern_string(js_wrap_it->second.simple);
+      name_lit->type = table_.interner().text_type();
+      auto wrap = std::make_unique<HirExpr>();
+      wrap->kind = HirExpr::Kind::Call;
+      wrap->range = s->range;
+      wrap->is_builtin = true;
+      wrap->builtin_name = "td_js_interface_wrap";
+      // Builtin calls take all operands from args (the HIR object is
+      // not an operand for CallBuiltin -- see ir_builder lower_call_expr).
+      wrap->args.push_back(std::move(bridge));
+      wrap->args.push_back(std::move(name_lit));
+      FunctionSignature wsig;
+      wsig.return_type = table_.interner().class_type("java.lang.Object");
+      ParamSig wp0;
+      wp0.type = js_wrap_it->second.bridge_type;
+      ParamSig wp1;
+      wp1.type = table_.interner().text_type();
+      wsig.params.push_back(wp0);
+      wsig.params.push_back(wp1);
+      wrap->signature = wsig;
+      wrap->type = table_.interner().class_type("java.lang.Object");
+      arg = std::move(wrap);
+    } else if (p.source == CodeParamCollector::Param::Source::Receiver) {
+      arg = std::make_unique<HirExpr>();
+      arg->kind = HirExpr::Kind::Local;
+      arg->name = "本对象";
+      arg->range = s->range;
+      arg->type = ctx.cls != nullptr ? ctx.cls->type : nullptr;
+    } else if (p.source == CodeParamCollector::Param::Source::Ref) {
+      // #引用点在包围上下文求值（无参数映射；#cls 降为 CodeRefValue，
+      // IR 段发 LoadClass）。
+      arg = desugar_.desugar_code_ref(*p.ref, ctx);
+      if (arg == nullptr) {
+        failed_ = true;
+        return nullptr;
+      }
+    } else {  // Ident
+      if (p.expr != nullptr) {
+        arg = lower_expr(p.expr, ctx);
+      } else {
+        // 匿名捕获（expr 为空）：按名读包围局部。
+        arg = std::make_unique<HirExpr>();
+        arg->kind = HirExpr::Kind::Local;
+        arg->name = p.name;
+        arg->range = s->range;
+        arg->type = p.type;
+      }
+      if (arg == nullptr) {
+        failed_ = true;
+        return nullptr;
+      }
+    }
+    data->args.push_back(std::move(arg));
+  }
+  call->code_method_call = std::move(data);
+  return call;
+}
+
 std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
                                                 const LowerCtx& ctx) {
   if (e == nullptr) return nullptr;
+  // ---- @code Java 子集（第 3 段 W2）----
+  // Java 专属节点走 Desugar。`++` / `--` 只在 Java 子集出现（主语言
+  // 无此算符），同样走 Desugar 的自增脱糖。Java 方法调用（接收者为
+  // 已绑定 Java 类）在下面的 CallExpr 分支内拦截。
+  if (dynamic_cast<const JavaRefExpr*>(e) != nullptr ||
+      dynamic_cast<const JavaTernaryExpr*>(e) != nullptr ||
+      dynamic_cast<const JavaNewExpr*>(e) != nullptr ||
+      dynamic_cast<const JavaLambdaExpr*>(e) != nullptr) {
+    auto lowered = desugar_.desugar_java_expr(
+        e, ctx,
+        [this](const AstExpr* ex, const LowerCtx& c) {
+          return lower_expr(ex, c);
+        },
+        [this](const AstStmt* st, const LowerCtx& c) {
+          return lower_stmt(st, c);
+        });
+    if (lowered == nullptr) failed_ = true;
+    return lowered;
+  }
+  if (auto* un = dynamic_cast<const UnaryExpr*>(e)) {
+    if (un->op == "++" || un->op == "--") {
+      auto lowered = desugar_.desugar_java_expr(
+          e, ctx,
+          [this](const AstExpr* ex, const LowerCtx& c) {
+            return lower_expr(ex, c);
+          },
+          [this](const AstStmt* st, const LowerCtx& c) {
+            return lower_stmt(st, c);
+          });
+      if (lowered == nullptr) failed_ = true;
+      return lowered;
+    }
+  }
   if (auto* lit = dynamic_cast<const IntLiteral*>(e)) {
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::IntLit;
@@ -983,21 +1967,76 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     return out;
   }
   if (auto* id = dynamic_cast<const IdentifierExpr*>(e)) {
+    // 匿名体内的捕获变量（sema 已在节点上标注，节点精确——同名局部
+    // 遮挡不误改）改写为对合成实例字段的读（W3）。
+    if (id->is_java_capture) {
+      auto out = std::make_unique<HirExpr>();
+      out->kind = HirExpr::Kind::FieldRead;
+      out->range = e->range;
+      out->name = id->java_capture_field;
+      out->type = desugar_.subst_type(
+          static_cast<const Type*>(id->java_capture_type), ctx);
+      auto recv = std::make_unique<HirExpr>();
+      recv->kind = HirExpr::Kind::Local;
+      recv->name = "本对象";
+      recv->range = e->range;
+      // 接收者类型取合成类（IR 按它找字段）；不在匿名体内时取包围类。
+      recv->type = !ctx.java_synthetic_class.empty()
+                       ? table_.interner().class_type(
+                             ctx.java_synthetic_class)
+                       : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
+      out->object = std::move(recv);
+      return out;
+    }
     auto out = std::make_unique<HirExpr>();
     out->kind = HirExpr::Kind::Local;
     out->range = e->range;
-    if (id->name == "本对象") {
+    // `this` 与 `本对象` 同为本对象（W3：Java `this` 解析为包围类类型）。
+    if (id->name == "本对象" || id->name == "this") {
       out->name = "本对象";
     } else {
       const Symbol* sym = expr_symbol(e);
+      // 裸字段标识符（第 3 段 W4）：$code 合成方法体 / 生命周期体内，
+      // 裸标识符解析到字段时读接收者字段（FieldRead on 本对象）。裸
+      // Local(字段名) 在 IR 无槽位（TD-I-102）；匿名体内不改（合成实
+      // 例的字段由捕获机制处理）。
+      if (sym != nullptr && sym->kind == SymbolKind::Field &&
+          ctx.in_java_code && ctx.java_synthetic_class.empty()) {
+        out->kind = HirExpr::Kind::FieldRead;
+        out->name = id->name;
+        out->type = desugar_.subst_type(expr_type(e), ctx);
+        auto recv = std::make_unique<HirExpr>();
+        recv->kind = HirExpr::Kind::Local;
+        recv->name = "本对象";
+        recv->range = e->range;
+        recv->type = ctx.cls != nullptr ? ctx.cls->type : nullptr;
+        out->object = std::move(recv);
+        return out;
+      }
       out->name = (sym != nullptr && sym->kind == SymbolKind::Class)
                       ? sym->qualified_name
                       : id->name;
     }
     out->type = desugar_.subst_type(expr_type(e), ctx);
+    // $code 合成方法体内：标识符若是收集器参数，取参数的改型后类型
+    // （W6：JS 桥参数改型为 Object；其余参数与 AST 类型一致）。
+    if (ctx.in_java_code) {
+      auto pit = ctx.code_param_types.find(id->name);
+      if (pit != ctx.code_param_types.end()) out->type = pit->second;
+    }
     return out;
   }
   if (auto* fa = dynamic_cast<const FieldAccessExpr*>(e)) {
+    // W8 资源引用：sema 已决议为编译期常量，HIR 折叠为 IntLit
+    //（两后端共用；数组形态由外层 IndexExpr 折叠，此处只折标量）。
+    if (fa->is_resource_ref && !fa->is_resource_array) {
+      auto out = std::make_unique<HirExpr>();
+      out->kind = HirExpr::Kind::IntLit;
+      out->range = e->range;
+      out->int_value = static_cast<int64_t>(fa->resource_id);
+      out->type = desugar_.subst_type(expr_type(e), ctx);
+      return out;
+    }
     auto object = lower_expr(fa->object, ctx);
     if (object == nullptr) {
       failed_ = true;
@@ -1014,6 +2053,26 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     return out;
   }
   if (auto* call_e = dynamic_cast<const CallExpr*>(e)) {
+    // Java 调用：Sema 未决议为结绳调用（expr_callee 为空）且接收者为
+    // 字段访问时，一律走 Desugar 的 Java 路径——绑定调用（接收者为已
+    // 绑定 Java 类）、super 调用（生命周期体内）、其余未绑定接收者
+    // （this./结绳类等）在 lower_java_call 内报 TD-I-102（W4 接手）。
+    // 只按已绑定类拦截会把 this.foo() 漏进下面的结绳通用路径，产出
+    // 无 callee 的残 Call（W3 修）。
+    if (expr_callee(e) == nullptr) {
+      if (dynamic_cast<const FieldAccessExpr*>(call_e->callee) != nullptr) {
+        auto lowered = desugar_.desugar_java_expr(
+            e, ctx,
+            [this](const AstExpr* ex, const LowerCtx& c) {
+              return lower_expr(ex, c);
+            },
+            [this](const AstStmt* st, const LowerCtx& c) {
+              return lower_stmt(st, c);
+            });
+        if (lowered == nullptr) failed_ = true;
+        return lowered;
+      }
+    }
     // Receiver: bare Ident = implicit this; FieldAccess = its object.
     std::unique_ptr<HirExpr> receiver;
     const Type* receiver_type = nullptr;
@@ -1139,6 +2198,28 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     return seq;
   }
   if (auto* ix = dynamic_cast<const IndexExpr*>(e)) {
+    // W8 资源数组：R.<类型>.<名>[下标] 折叠为 IntLit（下标已由
+    // sema 校验为常量且在范围内；此处只作防御性检查）。
+    if (auto* fa = dynamic_cast<const FieldAccessExpr*>(ix->object)) {
+      if (fa->is_resource_array) {
+        const auto* lit = ix->index == nullptr
+                              ? nullptr
+                              : dynamic_cast<const IntLiteral*>(ix->index);
+        if (lit == nullptr || lit->value < 0 ||
+            static_cast<uint64_t>(lit->value) >=
+                fa->resource_array_values.size()) {
+          failed_ = true;
+          return nullptr;
+        }
+        auto out = std::make_unique<HirExpr>();
+        out->kind = HirExpr::Kind::IntLit;
+        out->range = e->range;
+        out->int_value = static_cast<int64_t>(
+            fa->resource_array_values[static_cast<size_t>(lit->value)]);
+        out->type = desugar_.subst_type(expr_type(e), ctx);
+        return out;
+      }
+    }
     if (expr_callee(e) != nullptr) {
       // [] overload -> method call.
       auto call = std::make_unique<HirExpr>();
@@ -1182,6 +2263,12 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     if (be->target != nullptr) {
       NameContext nctx{ctx.unit, ctx.cls, nullptr, ctx.file_path};
       target_type = checker_.resolve_type_ref(*be->target, nctx);
+      // 第 3 段 W11：绑定类简单名（Context / TextView）不在
+      // resolve_type_ref 的搜索域内（同 Cast 分支的 java_type_from_ref
+      // 先行），须回退到绑定表；否则 target_type 为空、IR 建造器在
+      // Belongs 分支解引用崩溃（W11 测试暴露）。
+      if (target_type == nullptr)
+        target_type = desugar_.java_type_from_ref(be->target);
     }
     out->target_type = desugar_.subst_type(target_type, ctx);
     if (be->expr != nullptr) out->object = lower_expr(be->expr, ctx);

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "binding/class_file.h"
 #include "binding/descriptor.h"
 #include "binding/r_table.h"
+#include "binding/resource_pool.h"
 #include "common/diagnostics.h"
 
 namespace tiedirect {
@@ -166,11 +168,47 @@ class BindingTable {
                              const std::string& name) const {
     return find_field(class_name, name);
   }
+  // Is `binary_name` the same class as `ancestor_binary_name`, or a
+  // subclass of it (super-chain walk)? A chain that breaks early (a
+  // parent missing from the table) returns false: subtyping cannot be
+  // proven. Both names may use '/' or '.' separators.
+  bool is_subtype_of(const std::string& binary_name,
+                     const std::string& ancestor_binary_name) const;
+  // Is `binary_name` java/lang/Throwable or a subclass of it?
+  bool is_exception_type(const std::string& binary_name) const;
   // Stable id for IR call_binding nodes: "bind<N>:member" (sema stub
   // compatibility; N is the class insertion index).
   std::string binding_id(const ClassRecord& cls,
                          const std::string& member_name) const;
   size_t size() const { return classes_.size(); }
+
+  // ---- Exception -> error-code mapping (stage-3 W2, design §3.5) ----
+  // Merged from all validated .d.t files' @异常映射 declarations (the
+  // validator commits them; duplicates across files are DT-226). The
+  // generic code for an unmapped exception is 1: the stage-1 §4.5
+  // convention already used by td_runtime.c's td_jni_check_exception
+  // (td_set_last_jni_error(1)) and td_jni_describe_exception.
+  static constexpr int32_t kGenericExceptionErrorCode = 1;
+  struct ExceptionMapping {
+    std::string exception_binary_name;  // e.g. "java/io/IOException"
+    int32_t error_code = 0;
+  };
+  // Error code for `binary_name`, or kGenericExceptionErrorCode when
+  // the exception has no mapping. `binary_name` may use '/' or '.'
+  // separators (both spellings are normalised before lookup).
+  int32_t exception_error_code(const std::string& binary_name) const;
+  // True when `binary_name` has an explicit mapping.
+  bool has_exception_mapping(const std::string& binary_name) const;
+  const std::vector<ExceptionMapping>& exception_mappings() const {
+    return exception_mappings_;
+  }
+  // Append one file's mappings (called by dt_validator after the file
+  // validates; the validator has already checked duplicates).
+  void add_exception_mappings(
+      const std::vector<ExceptionMapping>& mappings) {
+    exception_mappings_.insert(exception_mappings_.end(), mappings.begin(),
+                               mappings.end());
+  }
 
   // Chinese-name reverse indexes (filled by dt_validator, §5.6).
   // Mutable so the validator can fill them through a const table ref.
@@ -184,6 +222,22 @@ class BindingTable {
   // R.txt tables read from each AAR, in load order (§5.7).
   std::vector<RTable> rtables;
 
+  // Per-AAR resource inputs (R.txt + res/ files + package), in load
+  // order (W8, design §6.2). JARs (incl. the platform android.jar)
+  // contribute nothing here.
+  std::vector<AarResources> aar_resources;
+
+  // Merged resource pool, attached by the driver after load (W8):
+  // sema / both backends / packaging share it. Null when no AAR was
+  // loaded (or the driver did not attach one).
+  void set_resource_pool(std::shared_ptr<ResourcePool> pool) {
+    resource_pool_ = std::move(pool);
+  }
+  const ResourcePool* resource_pool() const { return resource_pool_.get(); }
+  bool has_resources() const {
+    return resource_pool_ != nullptr && !resource_pool_->empty();
+  }
+
   // Insert one parsed class (used by Load and by tests). Handles the
   // duplicate-class rule; returns false + diagnostic on conflict.
   // The (class, method, descriptor) index is updated incrementally for
@@ -196,6 +250,10 @@ class BindingTable {
   std::vector<ClassRecord> classes_;
   std::unordered_map<std::string, size_t> by_binary_name_;
   std::unordered_map<std::string, std::pair<size_t, size_t>> by_method_key_;
+  // Exception -> error-code mappings from validated .d.t files.
+  std::vector<ExceptionMapping> exception_mappings_;
+  // Merged resource pool (W8; attached by the driver, see above).
+  std::shared_ptr<ResourcePool> resource_pool_;
 
   static std::string MethodKey(const std::string& cls, const std::string& name,
                                const std::string& desc);

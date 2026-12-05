@@ -23,6 +23,10 @@ inline void wr32(std::vector<uint8_t>& b, size_t off, uint32_t v) {
   b[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFF);
   b[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFF);
 }
+inline void wr16(std::vector<uint8_t>& b, size_t off, uint16_t v) {
+  b[off] = static_cast<uint8_t>(v & 0xFF);
+  b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+}
 inline bool read_uleb(const std::vector<uint8_t>& b, size_t& pos, uint64_t& v) {
   v = 0;
   unsigned shift = 0;

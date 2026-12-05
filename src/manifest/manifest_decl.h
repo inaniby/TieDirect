@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/carrier_kind.h"  // D-INT-80：CarrierKind
 #include "common/source_table.h"
 
 namespace tiedirect {
@@ -88,6 +89,11 @@ struct ManifestDecl {
   // Stage 2: true when a classes.dex is emitted (driver sets it from
   // DexFile emptiness before manifest generation); false = no DEX.
   bool has_code = false;
+
+  // D-INT-80：载体种类（驱动层从 --carrier 设定；默认 native）。
+  // Activity 模式下清单不写 android.app.lib_name（无 NativeActivity
+  // 会读它；.so 由生成的 onCreate 经 System.loadLibrary 加载）。
+  CarrierKind carrier_kind = CarrierKind::kNative;
 
   // Stage 2 (§6.1, W7): carrier class binary names (slash form, e.g.
   // "com/example/app/TieDirectActivity"), filled by the driver from

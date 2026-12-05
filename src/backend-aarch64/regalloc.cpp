@@ -12,7 +12,12 @@ namespace {
 bool is_call_op(IrOp op) {
   return op == IrOp::Call || op == IrOp::CallVirtual ||
          op == IrOp::CallBuiltin || op == IrOp::CallNative ||
-         op == IrOp::CallBinding;
+         op == IrOp::CallBinding ||
+         // D-INT-49: CallCode / LoadClass / NewArray / Alloc lower
+         // to BLs (see aarch64_backend.cpp); a live temp must not
+         // survive them in a caller-saved register.
+         op == IrOp::CallCode || op == IrOp::LoadClass ||
+         op == IrOp::NewArray || op == IrOp::Alloc;
 }
 
 // Linearized view of one function: (instruction, global index).

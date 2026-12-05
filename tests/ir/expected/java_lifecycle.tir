@@ -1,0 +1,29 @@
+; module 测试
+; ir_version 1
+; file 0 = 活动.t
+; file 1 = 主.t
+class 示例.演示.主窗口 : 结绳.安卓.活动 {
+  field 标题: text
+  method 创建完毕 (this: 示例.演示.主窗口) -> 空 [vtable 0]
+  method onCreate (this: 示例.演示.主窗口, android.os.Bundle) -> 空 [vtable 1]
+}
+class 结绳.安卓.Intent {
+}
+class 结绳.安卓.活动 {
+}
+func 示例.演示.主窗口.onCreate(本对象: 示例.演示.主窗口, savedInstanceState: android.os.Bundle) -> void [生命周期覆写] ; @0:1:1
+bb0: ; @0:1:1
+  store_local slot0:本对象 = param0 ; @0:1:1
+  store_local slot1:savedInstanceState = param1 ; @0:1:1
+  %t0: 示例.演示.主窗口 = load_local slot0:本对象 ; @0:1:1
+  check_null %t0 ; @0:1:1
+  %t1: android.os.Bundle = load_local slot1:savedInstanceState ; @0:1:1
+  call_super onCreate %t0, %t1 (this: 示例.演示.主窗口, android.os.Bundle) -> 空 ; @0:1:1
+  %t2: 示例.演示.主窗口 = load_local slot0:本对象 ; @0:1:1
+  check_null %t2 ; @0:1:1
+  %t3: text = load_field %t2 .标题 ; 示例.演示.主窗口 ; @0:1:1
+  return ; @0:1:1
+func 示例.演示.主窗口.创建完毕(本对象: 示例.演示.主窗口) -> void ; @0:1:1
+bb0: ; @0:1:1
+  store_local slot0:本对象 = param0 ; @0:1:1
+  return ; @0:1:1

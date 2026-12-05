@@ -3,10 +3,14 @@
 // Builds ASTs by hand with an Arena (the parser route is not this lane's),
 // runs Sema, and checks diagnostics / write-backs. Run via run_tests.py.
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "common/arena.h"
+#include "binding/binding_table.h"
+#include "binding/class_file.h"
+#include "binding/descriptor.h"
 #include "parser/ast.h"
 #include "sema/ast_util.h"
 #include "sema/code_b_resolve.h"
@@ -244,6 +248,126 @@ SemaResult run_sema(Builder& b, std::vector<SemaFile> files) {
 SemaResult run_sema1(Builder& b, AstCompilationUnit* cu,
                      const std::string& path = "主.t") {
   return run_sema(b, {{cu, path}});
+}
+
+SemaResult run_sema_with_bindings(Builder& b,
+                                  std::vector<SemaFile> files,
+                                  const BindingTable& bindings) {
+  SemaResult r;
+  r.unit = files.empty() ? nullptr : files[0].unit;
+  auto sema = std::make_unique<Sema>(files, b.arena, bindings, r.diags);
+  r.ok = sema->run();
+  r.sema = std::move(sema);
+  return r;
+}
+
+// Exception bindings for the stage-3 W2 Java-try tests: a Throwable
+// chain (Throwable.getMessage included: #错误<信息> needs it) plus a
+// non-exception class; IOException maps to error code 2.
+BindingTable make_exception_bindings() {
+  BindingTable t;
+  Diagnostics d;
+  BindingOptions opts;
+  auto add = [&](const std::string& name, const std::string& super,
+                 std::vector<ParsedMethod> methods = {}) {
+    ParsedClass pc;
+    pc.binary_name = name;
+    pc.super_name = super;
+    pc.access_flags = 0x0021;
+    pc.major = 52;
+    pc.methods = std::move(methods);
+    pc.sha256 = "test-" + name;
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = name + ".class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  };
+  ParsedMethod get_message;
+  get_message.name = "getMessage";
+  get_message.descriptor = "()Ljava/lang/String;";
+  get_message.access_flags = 0x0001;
+  JvmTypeRef str_ret;
+  str_ret.kind = JvmTypeRef::Kind::Object;
+  str_ret.binary_name = "java/lang/String";
+  get_message.return_type = str_ret;
+  add("java/lang/Throwable", "java/lang/Object", {get_message});
+  add("java/lang/Exception", "java/lang/Throwable");
+  add("java/io/IOException", "java/lang/Exception");
+  add("java/lang/NullPointerException", "java/lang/Exception");
+  add("com/example/Foo", "java/lang/Object");
+  t.add_exception_mappings({{"java/io/IOException", 2}});
+  return t;
+}
+
+// --- Java-try AST builders (stage-3 W2) -----------------------------------
+
+JavaNewExpr* java_new(Builder& b, const std::string& type) {
+  auto* e = b.mk<JavaNewExpr>();
+  e->type = b.tref(type);
+  return e;
+}
+
+JavaThrowStmt* java_throw(Builder& b, AstExpr* expr) {
+  auto* s = b.mk<JavaThrowStmt>();
+  s->expr = expr;
+  return s;
+}
+
+JavaTryStmt::CatchClause catch_clause(
+    Builder& b, std::vector<std::string> types, const std::string& var,
+    BlockStmt* block) {
+  JavaTryStmt::CatchClause c;
+  for (const auto& t : types) c.types.push_back(b.tref(t));
+  c.var_name = var;
+  c.block = block;
+  return c;
+}
+
+JavaTryStmt* java_try(
+    Builder& b, BlockStmt* try_block,
+    std::vector<JavaTryStmt::CatchClause> catches,
+    BlockStmt* finally_block = nullptr) {
+  auto* s = b.mk<JavaTryStmt>();
+  s->try_block = try_block;
+  s->catches = std::move(catches);
+  s->finally_block = finally_block;
+  return s;
+}
+
+JavaRefExpr* java_error_ref(Builder& b, const std::string& which) {
+  auto* e = b.mk<JavaRefExpr>();
+  e->ref.kind = CodeRefKind::Error;
+  e->ref.text = which;
+  return e;
+}
+
+JavaExprStmt* java_expr_stmt(Builder& b, AstExpr* e) {
+  auto* s = b.mk<JavaExprStmt>();
+  s->expr = e;
+  return s;
+}
+
+JavaReturnStmt* java_return(Builder& b, AstExpr* e) {
+  auto* s = b.mk<JavaReturnStmt>();
+  s->expr = e;
+  return s;
+}
+
+// Run sema on one method whose body holds the given Java statements.
+SemaResult run_java(Builder& b, std::vector<AstStmt*> stmts,
+                    BindingTable& bindings) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(stmts))));
+  cu->classes.push_back(c);
+  return run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+}
+
+JavaTryStmt* first_try_stmt(SemaResult& r) {
+  MethodDecl* m = method_at(r.unit, 0, 0);
+  return dynamic_cast<JavaTryStmt*>(body_of(m)->stmts[0]);
 }
 
 // --- tests ------------------------------------------------------------------
@@ -590,13 +714,17 @@ void test_text_output_static_stdlib() {
 }
 
 // W5/W6: 活动权限/广播方法决议为 CallBuiltin（设计 §3.1/§1.2.8）。
-// stdlib 活动.t 形态：@虚拟事件 创建完毕/申请权限完毕/获得返回数据/
-// 获得广播（声明顺序即事件号 1..4）+ 四个占位方法。
+// stdlib 活动.t 形态：@虚拟事件 18 个（声明顺序即事件号 1..18，
+// 设计 §7.1）+ 六个占位方法。Intent 替身：真实 stdlib 在 Intent.t
+// （包 android.content）声明；本夹具只用一个包，借同名空类使意图
+// 参数类型可决议。
 static AstCompilationUnit* permission_lib_unit(Builder& b) {
   AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  cu_lib->classes.push_back(b.klass("Intent"));
   ClassDecl* act = b.klass("活动");
-  auto virt = [&](const std::string& name, std::vector<Param> params) {
-    MethodDecl* m = b.method(name, std::move(params));
+  auto virt = [&](const std::string& name, std::vector<Param> params,
+                  TypeRef* ret = nullptr) {
+    MethodDecl* m = b.method(name, std::move(params), ret);
     m->annotations.push_back(b.annotation("虚拟事件"));
     m->is_placeholder = true;
     act->members.push_back(m);
@@ -609,12 +737,50 @@ static AstCompilationUnit* permission_lib_unit(Builder& b) {
   virt("获得返回数据",
        params_of(b.param("请求码", b.tref("整数")),
                  b.param("结果码", b.tref("整数")),
-                 b.param("数据", b.tref("文本"))));
-  virt("获得广播", params_of(b.param("动作", b.tref("文本"))));
+                 b.param("数据", b.tref("文本")),
+                 b.param("意图", b.tref("Intent"))));
+  virt("获得广播",
+       params_of(b.param("动作", b.tref("文本")),
+                 b.param("意图", b.tref("Intent"))));
+  virt("按键按下", params_of(b.param("按键码", b.tref("整数"))));
+  virt("按键抬起", params_of(b.param("按键码", b.tref("整数"))));
+  virt("触摸按下",
+       params_of(b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
+  virt("触摸移动",
+       params_of(b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
+  virt("触摸抬起",
+       params_of(b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
+  virt("网页加载完毕", params_of(b.param("网址", b.tref("文本"))));
+  virt("网页加载失败",
+       params_of(b.param("网址", b.tref("文本")),
+                 b.param("错误码", b.tref("整数")),
+                 b.param("描述", b.tref("文本"))));
+  virt("网页加载进度",
+       params_of(b.param("网址", b.tref("文本")),
+                 b.param("进度", b.tref("整数"))));
+  virt("网页脚本弹窗",
+       params_of(b.param("网址", b.tref("文本")),
+                 b.param("消息", b.tref("文本"))),
+       b.tref("逻辑型"));
+  virt("语音合成就绪", params_of(b.param("状态", b.tref("整数"))));
+  virt("语音朗读开始", params_of(b.param("话语编号", b.tref("文本"))));
+  virt("语音朗读完成", params_of(b.param("话语编号", b.tref("文本"))));
+  virt("语音朗读失败", params_of(b.param("话语编号", b.tref("文本"))));
+  virt("悬浮窗触摸",
+       params_of(b.param("动作", b.tref("整数")),
+                 b.param("x", b.tref("整数")),
+                 b.param("y", b.tref("整数"))));
   auto perm_method = [&](const std::string& name) {
     MethodDecl* m = b.method(
-        name, params_of(b.param(name == "注册广播接收器" ? "动作" : "权限名",
-                                 b.tref("文本"))),
+        name,
+        params_of(b.param(
+            (name == "注册广播接收器" || name == "注销广播接收器")
+                ? "动作"
+                : "权限名",
+            b.tref("文本"))),
         b.tref("逻辑型"));
     m->is_placeholder = true;
     act->members.push_back(m);
@@ -623,6 +789,14 @@ static AstCompilationUnit* permission_lib_unit(Builder& b) {
   perm_method("权限已授予");
   perm_method("应显示权限说明");
   perm_method("注册广播接收器");
+  perm_method("注销广播接收器");
+  MethodDecl* start = b.method(
+      "启动活动并等待返回",
+      params_of(b.param("意图", b.tref("Intent")),
+                b.param("请求码", b.tref("整数"), b.lit(-1))),
+      b.tref("逻辑型"));
+  start->is_placeholder = true;
+  act->members.push_back(start);
   cu_lib->classes.push_back(act);
   return cu_lib;
 }
@@ -705,6 +879,219 @@ void test_permission_builtins_non_activity() {
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
+// 第 3 段 W6：18 个事件的事件号与运行时 TdActivityEvent 常量对照
+// （设计 §7.1 顺序，1..18；事件号 = 声明顺序，见 Sema
+// event_number_in_chain）。
+void test_w6_event_numbers() {
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  c->members.push_back(b.method("创建完毕", {}, nullptr, b.block({})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  bool ok = r.ok;
+  const SymbolTable& table = r.sema->symbol_table();
+  const Symbol* act = table.lookup_class("结绳.安卓.活动");
+  ok = ok && act != nullptr;
+  static const std::pair<const char*, int> kEvents[] = {
+      {"创建完毕", 1},     {"申请权限完毕", 2}, {"获得返回数据", 3},
+      {"获得广播", 4},     {"按键按下", 5},     {"按键抬起", 6},
+      {"触摸按下", 7},     {"触摸移动", 8},     {"触摸抬起", 9},
+      {"网页加载完毕", 10}, {"网页加载失败", 11}, {"网页加载进度", 12},
+      {"网页脚本弹窗", 13}, {"语音合成就绪", 14}, {"语音朗读开始", 15},
+      {"语音朗读完成", 16}, {"语音朗读失败", 17}, {"悬浮窗触摸", 18},
+  };
+  for (const auto& kv : kEvents) {
+    if (!ok) break;
+    int no = table.event_number_in_chain(act, kv.first);
+    if (no != kv.second) {
+      ok = false;
+      break;
+    }
+  }
+  // 派生类的事件号沿基链查找：主窗口继承活动，获得返回数据仍为 3。
+  if (ok) {
+    const Symbol* win = table.lookup_class("示例.演示.主窗口");
+    ok = win != nullptr &&
+         table.event_number_in_chain(win, "获得返回数据") == 3 &&
+         table.event_number_in_chain(win, "悬浮窗触摸") == 18;
+  }
+  check(ok, "w6_event_numbers",
+        r.ok ? "event number mismatch" : dump_diags(r.diags));
+}
+
+// 第 3 段 W6：启动活动并等待返回决议 + 请求码分配（设计 §7.2）：
+// 省略（默认 -1）按调用点顺序分配 1、2；显式码原样采用（含边界
+// 0 与 65535）；注销广播接收器决议且不带事件号/请求码。
+void test_start_activity_for_result_builtins() {
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "启动活动并等待返回", {b.ident("意图")})));
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "启动活动并等待返回", {b.ident("意图")})));
+  body.push_back(b.expr_stmt(b.call(nullptr, "启动活动并等待返回",
+                                    {b.ident("意图"), b.lit(7)})));
+  body.push_back(b.expr_stmt(b.call(nullptr, "启动活动并等待返回",
+                                    {b.ident("意图"), b.lit(65535)})));
+  body.push_back(b.expr_stmt(b.call(nullptr, "启动活动并等待返回",
+                                    {b.ident("意图"), b.lit(0)})));
+  body.push_back(b.expr_stmt(b.call(
+      nullptr, "注销广播接收器", {b.lit_str("com.example.demo.PING")})));
+  c->members.push_back(b.method(
+      "执行", params_of(b.param("意图", b.tref("Intent"))), nullptr,
+      b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  MethodDecl* m = method_at(cu, 0, 0);
+  auto call_at = [&](size_t i) {
+    auto* es = dynamic_cast<ExprStmt*>(body_of(m)->stmts[i]);
+    return es == nullptr ? nullptr
+                         : dynamic_cast<const CallExpr*>(es->expr);
+  };
+  const CallExpr* c0 = call_at(0);
+  const CallExpr* c1 = call_at(1);
+  const CallExpr* c2 = call_at(2);
+  const CallExpr* c3 = call_at(3);
+  const CallExpr* c4 = call_at(4);
+  const CallExpr* c5 = call_at(5);
+  bool ok = r.ok && c0 != nullptr && c1 != nullptr && c2 != nullptr &&
+            c3 != nullptr && c4 != nullptr && c5 != nullptr;
+  // 两次省略：按调用点分配 1、2；事件号 3（获得返回数据）。
+  // 请求码实参已由 builtin_request_code 承载并从 filled_args 弹出，
+  // 只剩意图一个实参。
+  for (const CallExpr* cc : {c0, c1, c2, c3, c4}) {
+    ok = ok && cc->is_builtin_call &&
+         cc->builtin_name == "td_start_activity_for_result" &&
+         cc->builtin_event_no == 3 && cc->filled_args.size() == 1;
+  }
+  ok = ok && c0->builtin_request_code == 1;
+  ok = ok && c1->builtin_request_code == 2;
+  ok = ok && c2->builtin_request_code == 7;
+  ok = ok && c3->builtin_request_code == 65535;
+  ok = ok && c4->builtin_request_code == 0;
+  ok = ok && c5->is_builtin_call &&
+       c5->builtin_name == "td_unregister_receiver_action" &&
+       c5->builtin_event_no == 0 && c5->builtin_request_code == 0;
+  check(ok, "start_activity_for_result_builtins",
+        r.ok ? "builtin resolution wrong" : dump_diags(r.diags));
+}
+
+// 第 3 段 W6：启动活动并等待返回的请求码越界/非字面量报 TD-F-516。
+void test_start_activity_for_result_bad_codes() {
+  auto run_case = [](const std::string& name, AstExpr* code_arg,
+                     const std::string& tag) {
+    Builder b;
+    AstCompilationUnit* cu_lib = permission_lib_unit(b);
+    AstCompilationUnit* cu = b.unit("示例.演示");
+    auto* imp = b.mk<ImportDecl>();
+    imp->target = "结绳.安卓";
+    imp->is_symbol = false;
+    cu->imports.push_back(imp);
+    ClassDecl* c = b.klass("主窗口");
+    c->base = b.tref("活动");
+    std::vector<Param> params;
+    params.push_back(b.param("意图", b.tref("Intent")));
+    if (name == "变量") params.push_back(b.param("码", b.tref("整数")));
+    std::vector<AstStmt*> body;
+    body.push_back(b.expr_stmt(b.call(nullptr, "启动活动并等待返回",
+                                      {b.ident("意图"), code_arg})));
+    c->members.push_back(b.method("执行", std::move(params), nullptr,
+                                  b.block(std::move(body))));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+    check(!r.ok && has_code(r.diags, "TD-F-516"), tag,
+          r.ok ? "no error" : dump_diags(r.diags));
+  };
+  {
+    Builder b;
+    run_case("越界", b.lit(65536), "start_activity_code_65536");
+  }
+  {
+    Builder b;
+    run_case("负值", b.lit(-2), "start_activity_code_minus2");
+  }
+  {
+    Builder b;
+    run_case("变量", b.ident("码"), "start_activity_code_variable");
+  }
+}
+
+// 第 3 段 W6：#网页脚本弹窗 事件块（返回 逻辑型）：带返回通过；
+  // 缺返回报 TD-F-308（与方法同码；运行时读处理块返回值作 JsResult
+  // 是否 confirm 的判定，缺返回会读到未定义值）。
+void test_w6_js_alert_event_block() {
+  auto build = [](bool with_return) {
+    Builder b;
+    AstCompilationUnit* cu_lib = permission_lib_unit(b);
+    AstCompilationUnit* cu = b.unit("示例.演示");
+    auto* imp = b.mk<ImportDecl>();
+    imp->target = "结绳.安卓";
+    imp->is_symbol = false;
+    cu->imports.push_back(imp);
+    ClassDecl* c = b.klass("主窗口");
+    c->base = b.tref("活动");
+    auto* eb = b.mk<EventBlockDecl>();
+    eb->target = b.this_expr();
+    eb->event_name = "网页脚本弹窗";
+    eb->params = params_of(b.param("网址", b.tref("文本")),
+                           b.param("消息", b.tref("文本")));
+    eb->return_type = b.tref("逻辑型");
+    std::vector<AstStmt*> ebody;
+    if (with_return) {
+      auto* t = b.mk<BoolLiteral>();
+      t->value = true;
+      ebody.push_back(b.ret(t));
+    }
+    eb->body = b.block(std::move(ebody));
+    c->members.push_back(eb);
+    cu->classes.push_back(c);
+    return run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  };
+  SemaResult ok_r = build(true);
+  check(ok_r.ok, "w6_js_alert_event_block_ok",
+        ok_r.ok ? "" : dump_diags(ok_r.diags));
+  SemaResult bad_r = build(false);
+  check(!bad_r.ok && has_code(bad_r.diags, "TD-F-308"),
+        "w6_js_alert_event_block_missing_return",
+        bad_r.ok ? "no error" : dump_diags(bad_r.diags));
+}
+
+// 第 3 段 W6：接收者不是活动时，启动活动并等待返回与注销广播接收器
+// 均不决议为内置（普通类上没有这两个方法，报 TD-F-301）。
+void test_w6_start_activity_non_activity() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  ClassDecl* c = b.klass("工具");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "启动活动并等待返回", {b.ident("意图")})));
+  body.push_back(b.expr_stmt(b.call(
+      nullptr, "注销广播接收器", {b.lit_str("com.example.demo.PING")})));
+  c->members.push_back(
+      b.method("执行", params_of(b.param("意图", b.tref("文本"))), nullptr,
+               b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "w6_start_activity_non_activity",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
 void test_language_en() {
   Diagnostics diags;
   LanguageInputs in;
@@ -768,6 +1155,31 @@ void test_manifest_capability_needs_permission() {
   decl2.add_permission("android.permission.POST_NOTIFICATIONS");
   collector2.add_capability("通知", range, "");
   check(collector2.validate(), "manifest_capability_with_permission");
+}
+
+// D-INT-72: @附加能力("语音合成") 经收集器进 decl.capabilities；
+// TTS 不需权限，validate() 通过（能力本身不带权限时不报 MFT-321）。
+void test_manifest_capability_collected() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("语音演示");
+  c->annotations.push_back(
+      b.annotation("附加能力", {b.string_arg("语音合成")}));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok && r.sema->manifest_decl().has_capability("语音合成"),
+        "manifest_capability_collected");
+}
+
+void test_manifest_capability_no_arg() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("语音演示");
+  c->annotations.push_back(b.annotation("附加能力", {}));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "MFT-301"),
+        "manifest_capability_no_arg");
 }
 
 void test_code_unresolved_ref() {
@@ -887,6 +1299,2428 @@ void test_async_return_type_declared() {
 
 }  // namespace
 
+// --- Java try-catch-finally (stage-3 W2) -----------------------------------
+
+void test_java_try_single_catch_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(r.ok, "java_try_single_catch_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  JavaTryStmt* t = first_try_stmt(r);
+  check(t != nullptr && t->catches.size() == 1 &&
+            t->catches[0].type_binaries.size() == 1 &&
+            t->catches[0].type_binaries[0] == "java/io/IOException",
+        "java_try_catch_type_binaries_filled");
+}
+
+void test_java_try_multi_catch_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException", "NullPointerException"},
+                              "e", b.block({}))})},
+      bindings);
+  check(r.ok, "java_try_multi_catch_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  JavaTryStmt* t = first_try_stmt(r);
+  check(t != nullptr && t->catches.size() == 1 &&
+            t->catches[0].type_binaries.size() == 2 &&
+            t->catches[0].type_binaries[0] == "java/io/IOException" &&
+            t->catches[0].type_binaries[1] ==
+                "java/lang/NullPointerException",
+        "java_try_multi_catch_type_binaries_filled");
+}
+
+void test_java_try_finally_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException"}, "e", b.block({}))},
+                b.block({}))},
+      bindings);
+  check(r.ok, "java_try_finally_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_try_unreachable_subtype() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"Exception"}, "e", b.block({})),
+                 catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-513"),
+        "java_try_unreachable_subtype",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_try_unreachable_equal() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException"}, "e", b.block({})),
+                 catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-513"),
+        "java_try_unreachable_equal",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_try_multi_duplicate() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException", "IOException"}, "e",
+                              b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-513"),
+        "java_try_multi_duplicate",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_try_catch_unbound() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"NoSuchException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-514"),
+        "java_try_catch_unbound",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_try_catch_non_exception() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"Foo"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-514"),
+        "java_try_catch_non_exception",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_throw_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b, {java_try(b, b.block({java_throw(b, java_new(b, "IOException"))}),
+                   {catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(r.ok, "java_throw_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_throw_null_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  auto* null_lit = b.mk<NullLiteral>();
+  SemaResult r = run_java(
+      b, {java_try(b, b.block({java_throw(b, null_lit)}),
+                   {catch_clause(b, {"NullPointerException"}, "e",
+                                 b.block({}))})},
+      bindings);
+  check(r.ok, "java_throw_null_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_throw_non_exception() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b, {java_try(b, b.block({java_throw(b, java_new(b, "Foo"))}),
+                   {catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-514"),
+        "java_throw_non_exception",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_throw_unbound() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  SemaResult r = run_java(
+      b, {java_try(b, b.block({java_throw(b, java_new(b, "NoSuch"))}),
+                   {catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-301") &&
+            !has_code(r.diags, "TD-F-514"),
+        "java_throw_unbound",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// #错误<码> folds to the mapped code (2); unmapped folds to generic 1.
+void test_java_error_code_mapped() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* ref = java_error_ref(b, "码");
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException"}, "e",
+                              b.block({java_expr_stmt(b, ref)}))})},
+      bindings);
+  check(r.ok && ref->ref.const_value == "2", "java_error_code_mapped",
+        r.ok ? ("const_value=" + ref->ref.const_value)
+             : dump_diags(r.diags));
+}
+
+void test_java_error_code_unmapped() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* ref = java_error_ref(b, "码");
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"NullPointerException"}, "e",
+                              b.block({java_expr_stmt(b, ref)}))})},
+      bindings);
+  check(r.ok && ref->ref.const_value == "1", "java_error_code_unmapped",
+        r.ok ? ("const_value=" + ref->ref.const_value)
+             : dump_diags(r.diags));
+}
+
+void test_java_error_code_multi() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* ref = java_error_ref(b, "码");
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException", "NullPointerException"},
+                              "e", b.block({java_expr_stmt(b, ref)}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-402"),
+        "java_error_code_multi",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_error_info_ok() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* ref = java_error_ref(b, "信息");
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({}),
+                {catch_clause(b, {"IOException"}, "e",
+                              b.block({java_expr_stmt(b, ref)}))})},
+      bindings);
+  check(r.ok && !ref->ref.binding_id.empty(), "java_error_info_ok",
+        r.ok ? ("binding_id=" + ref->ref.binding_id)
+             : dump_diags(r.diags));
+}
+
+void test_java_error_outside_catch() {
+  Builder b;
+  BindingTable bindings = make_exception_bindings();
+  JavaRefExpr* ref = java_error_ref(b, "码");
+  SemaResult r = run_java(
+      b,
+      {java_try(b, b.block({java_expr_stmt(b, ref)}),
+                {catch_clause(b, {"IOException"}, "e", b.block({}))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-402"),
+        "java_error_outside_catch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// --- Java 匿名类/lambda/生命周期覆写 (stage-3 W3) -------------------------
+
+// Java 匿名类/lambda/生命周期覆写绑定：Runnable 与 OnClickListener
+// （单方法接口）、View（setOnClickListener）、Worker（类基：work 重载
+// + final/static 方法 + 两个构造器）、TwoMethod（双方法接口，负向）、
+// FinalBox（final 类，负向）、Bundle/Intent/Configuration（生命周期
+// 参数类型）。
+BindingTable make_java_bindings() {
+  BindingTable t;
+  Diagnostics d;
+  BindingOptions opts;
+  auto add = [&](const std::string& name, const std::string& super,
+                 std::vector<ParsedMethod> methods = {},
+                 uint16_t flags = 0x0021,
+                 std::vector<std::string> interfaces = {}) {
+    ParsedClass pc;
+    pc.binary_name = name;
+    pc.super_name = super;
+    pc.interfaces = std::move(interfaces);
+    pc.access_flags = flags;
+    pc.major = 52;
+    pc.methods = std::move(methods);
+    pc.sha256 = "test-" + name;
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.entry_path = name + ".class";
+    src.major = 52;
+    t.AddParsedClass(pc, src, opts, d);
+  };
+  auto meth = [&](const std::string& name, const std::string& desc,
+                  uint16_t flags = 0x0001) {
+    ParsedMethod m;
+    m.name = name;
+    m.descriptor = desc;
+    m.access_flags = flags;
+    std::vector<JvmTypeRef> params;
+    JvmTypeRef ret;
+    std::string err;
+    if (!ParseMethodDescriptor(desc, &params, &ret, &err)) {
+      std::cerr << "bad test descriptor " << desc << "\n";
+      std::abort();
+    }
+    m.param_types = std::move(params);
+    m.return_type = ret;
+    return m;
+  };
+  add("java/lang/Object", "");
+  add("java/lang/Runnable", "java/lang/Object",
+      {meth("run", "()V", 0x0401)}, 0x0601);
+  add("android/view/View$OnClickListener", "java/lang/Object",
+      {meth("onClick", "(Landroid/view/View;)V", 0x0401)}, 0x0601);
+  add("android/view/View", "java/lang/Object",
+      {meth("setOnClickListener",
+            "(Landroid/view/View$OnClickListener;)V"),
+       meth("getContext", "()Landroid/content/Context;")});
+  add("com/example/Worker", "java/lang/Object",
+      {meth("<init>", "()V"),
+       meth("<init>", "(Ljava/lang/Runnable;)V"),
+       meth("work", "()V"),
+       meth("work", "(I)V"),
+       meth("stop", "()V", 0x0011),    // public + final
+       meth("helper", "()V", 0x0009),  // public + static
+       meth("takeTwo", "(Lcom/example/TwoMethod;)V")});
+  add("com/example/TwoMethod", "java/lang/Object",
+      {meth("a", "()V", 0x0401), meth("b", "()V", 0x0401)}, 0x0601);
+  add("com/example/FinalBox", "java/lang/Object", {}, 0x0031);
+  add("android/os/Bundle", "java/lang/Object");
+  add("android/content/Intent", "java/lang/Object");
+  add("android/content/res/Configuration", "java/lang/Object");
+  // 第 3 段 W11 追加（须在表尾：binding_id 是类表序号，前插会改写
+  // 既有黄金文件的 bind<N>）。getContext 补在既有 View 条目上。
+  add("java/lang/String", "java/lang/Object");
+  add("java/lang/CharSequence", "java/lang/Object", {}, 0x0601);
+  add("java/lang/Class", "java/lang/Object");
+  add("android/content/Context", "java/lang/Object",
+      {meth("getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"),
+       meth("getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;")});
+  add("android/widget/TextView", "android/view/View",
+      {meth("<init>", "()V"),
+       meth("setText", "(Ljava/lang/CharSequence;)V"),
+       meth("setText", "(I)V"),
+       meth("append", "(Ljava/lang/CharSequence;)V")});
+  add("android/view/WindowManager", "java/lang/Object");
+  add("android/view/WindowManager$LayoutParams", "java/lang/Object",
+      {meth("<init>", "()V"), meth("<init>", "(IIIII)V")});
+  // 第二个同名内部类：真 android.jar 里 WindowManager/ViewGroup 等
+  // 多个 *$LayoutParams 并存，点号形简单名回退遇歧义 → TD-F-301。
+  add("android/view/ViewGroup$LayoutParams", "java/lang/Object",
+      {meth("<init>", "()V")});
+  // ---- P3-3 拓宽（用户 2026-12-03 定）：17 处多方法监听器接口的夹具
+  // 模型（方法集按真实 Android API / 语料站点的覆写集建模；追加在表尾，
+  // binding_id 是类表序号，前插会改写既有黄金文件的 bind<N>）。
+  // 参数类型桩（空类/接口，仅供描述符决议）。
+  add("android/text/Editable", "java/lang/Object", {}, 0x0601);
+  add("java/security/cert/X509Certificate", "java/lang/Object");
+  add("android/hardware/SensorEvent", "java/lang/Object");
+  add("android/hardware/Sensor", "java/lang/Object");
+  add("android/location/Location", "java/lang/Object");
+  add("android/widget/AdapterView", "java/lang/Object");
+  add("android/animation/Animator", "java/lang/Object");
+  add("android/view/animation/Animation", "java/lang/Object");
+  add("android/view/MotionEvent", "java/lang/Object");
+  add("android/view/ScaleGestureDetector", "java/lang/Object");
+  add("android/app/Activity", "java/lang/Object");
+  add("android/widget/SeekBar", "java/lang/Object");
+  // 回调接口（android.jar 真实方法集；LocationListener 的
+  // onStatusChanged/onProviderEnabled/onProviderDisabled 在 API 35
+  // 是默认方法，语料站点覆写了它们，故建模为默认方法 0x0001；
+  // AnimatorListener 另有 2 个默认方法 onAnimationStart/End
+  // (Animator, boolean)，站点未覆写，此处不建模）。
+  add("android/text/TextWatcher", "java/lang/Object",
+      {meth("beforeTextChanged", "(Ljava/lang/CharSequence;III)V", 0x0401),
+       meth("onTextChanged", "(Ljava/lang/CharSequence;III)V", 0x0401),
+       meth("afterTextChanged", "(Landroid/text/Editable;)V", 0x0401)},
+      0x0601);
+  add("javax/net/ssl/X509TrustManager", "java/lang/Object",
+      {meth("checkClientTrusted",
+            "([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V",
+            0x0401),
+       meth("checkServerTrusted",
+            "([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V",
+            0x0401),
+       meth("getAcceptedIssuers",
+            "()[Ljava/security/cert/X509Certificate;", 0x0401)},
+      0x0601);
+  add("android/hardware/SensorEventListener", "java/lang/Object",
+      {meth("onSensorChanged", "(Landroid/hardware/SensorEvent;)V", 0x0401),
+       meth("onAccuracyChanged", "(Landroid/hardware/Sensor;I)V", 0x0401)},
+      0x0601);
+  add("android/location/LocationListener", "java/lang/Object",
+      {meth("onLocationChanged", "(Landroid/location/Location;)V", 0x0401),
+       meth("onStatusChanged",
+            "(Ljava/lang/String;ILandroid/os/Bundle;)V"),
+       meth("onProviderEnabled", "(Ljava/lang/String;)V"),
+       meth("onProviderDisabled", "(Ljava/lang/String;)V")},
+      0x0601);
+  add("android/widget/AdapterView$OnItemSelectedListener",
+      "java/lang/Object",
+      {meth("onItemSelected",
+            "(Landroid/widget/AdapterView;Landroid/view/View;IJ)V", 0x0401),
+       meth("onNothingSelected", "(Landroid/widget/AdapterView;)V", 0x0401)},
+      0x0601);
+  add("android/animation/Animator$AnimatorListener", "java/lang/Object",
+      {meth("onAnimationStart", "(Landroid/animation/Animator;)V", 0x0401),
+       meth("onAnimationEnd", "(Landroid/animation/Animator;)V", 0x0401),
+       meth("onAnimationCancel", "(Landroid/animation/Animator;)V", 0x0401),
+       meth("onAnimationRepeat", "(Landroid/animation/Animator;)V", 0x0401)},
+      0x0601);
+  add("android/view/animation/Animation$AnimationListener",
+      "java/lang/Object",
+      {meth("onAnimationStart", "(Landroid/view/animation/Animation;)V",
+            0x0401),
+       meth("onAnimationEnd", "(Landroid/view/animation/Animation;)V",
+            0x0401),
+       meth("onAnimationRepeat", "(Landroid/view/animation/Animation;)V",
+            0x0401)},
+      0x0601);
+  add("android/view/GestureDetector$OnGestureListener", "java/lang/Object",
+      {meth("onDown", "(Landroid/view/MotionEvent;)Z", 0x0401),
+       meth("onShowPress", "(Landroid/view/MotionEvent;)V", 0x0401),
+       meth("onSingleTapUp", "(Landroid/view/MotionEvent;)Z", 0x0401),
+       meth("onScroll",
+            "(Landroid/view/MotionEvent;Landroid/view/MotionEvent;FF)Z",
+            0x0401),
+       meth("onLongPress", "(Landroid/view/MotionEvent;)V", 0x0401),
+       meth("onFling",
+            "(Landroid/view/MotionEvent;Landroid/view/MotionEvent;FF)Z",
+            0x0401)},
+      0x0601);
+  add("android/view/GestureDetector$OnDoubleTapListener", "java/lang/Object",
+      {meth("onSingleTapConfirmed", "(Landroid/view/MotionEvent;)Z", 0x0401),
+       meth("onDoubleTap", "(Landroid/view/MotionEvent;)Z", 0x0401),
+       meth("onDoubleTapEvent", "(Landroid/view/MotionEvent;)Z", 0x0401)},
+      0x0601);
+  add("android/view/GestureDetector$OnContextClickListener",
+      "java/lang/Object",
+      {meth("onContextClick", "(Landroid/view/MotionEvent;)Z", 0x0401)},
+      0x0601);
+  add("android/view/GestureDetector$SimpleOnGestureListener",
+      "java/lang/Object",
+      {meth("onDown", "(Landroid/view/MotionEvent;)Z"),
+       meth("onShowPress", "(Landroid/view/MotionEvent;)V"),
+       meth("onSingleTapUp", "(Landroid/view/MotionEvent;)Z"),
+       meth("onScroll",
+            "(Landroid/view/MotionEvent;Landroid/view/MotionEvent;FF)Z"),
+       meth("onLongPress", "(Landroid/view/MotionEvent;)V"),
+       meth("onFling",
+            "(Landroid/view/MotionEvent;Landroid/view/MotionEvent;FF)Z"),
+       meth("onSingleTapConfirmed", "(Landroid/view/MotionEvent;)Z"),
+       meth("onDoubleTap", "(Landroid/view/MotionEvent;)Z"),
+       meth("onDoubleTapEvent", "(Landroid/view/MotionEvent;)Z"),
+       meth("onContextClick", "(Landroid/view/MotionEvent;)Z")},
+      0x0021,
+      {"android/view/GestureDetector$OnGestureListener",
+       "android/view/GestureDetector$OnDoubleTapListener",
+       "android/view/GestureDetector$OnContextClickListener"});
+  add("android/view/ScaleGestureDetector$OnScaleGestureListener",
+      "java/lang/Object",
+      {meth("onScale", "(Landroid/view/ScaleGestureDetector;)Z", 0x0401),
+       meth("onScaleBegin", "(Landroid/view/ScaleGestureDetector;)Z",
+            0x0401),
+       meth("onScaleEnd", "(Landroid/view/ScaleGestureDetector;)V", 0x0401)},
+      0x0601);
+  add("android/os/CountDownTimer", "java/lang/Object",
+      {meth("onTick", "(J)V", 0x0401), meth("onFinish", "()V", 0x0401)},
+      0x0421);
+  add("android/app/Application$ActivityLifecycleCallbacks",
+      "java/lang/Object",
+      {meth("onActivityCreated",
+            "(Landroid/app/Activity;Landroid/os/Bundle;)V", 0x0401),
+       meth("onActivityStarted", "(Landroid/app/Activity;)V", 0x0401),
+       meth("onActivityResumed", "(Landroid/app/Activity;)V", 0x0401),
+       meth("onActivityPaused", "(Landroid/app/Activity;)V", 0x0401),
+       meth("onActivityStopped", "(Landroid/app/Activity;)V", 0x0401),
+       meth("onActivitySaveInstanceState",
+            "(Landroid/app/Activity;Landroid/os/Bundle;)V", 0x0401),
+       meth("onActivityDestroyed", "(Landroid/app/Activity;)V", 0x0401)},
+      0x0601);
+  add("android/widget/SeekBar$OnSeekBarChangeListener", "java/lang/Object",
+      {meth("onProgressChanged", "(Landroid/widget/SeekBar;IZ)V", 0x0401),
+       meth("onStartTrackingTouch", "(Landroid/widget/SeekBar;)V", 0x0401),
+       meth("onStopTrackingTouch", "(Landroid/widget/SeekBar;)V", 0x0401)},
+      0x0601);
+  // 语料自定义类型（不在 android.jar 内，按语料定义建模）。
+  add("com/example/PageView$OnPageChangeListener", "java/lang/Object",
+      {meth("onPageChange", "(Landroid/view/View;I)V", 0x0401),
+       meth("onPageScrolled", "(IFI)V", 0x0401),
+       meth("onPageSelected", "(I)V", 0x0401),
+       meth("onPageScrollStateChanged", "(I)V", 0x0401)},
+      0x0601);
+  add("com/example/FPListener", "java/lang/Object",
+      {meth("onAcquired", "()V", 0x0401), meth("onStart", "()V", 0x0401),
+       meth("onSuccess", "()V", 0x0401), meth("onFailed", "()V", 0x0401)},
+      0x0601);
+  add("com/example/DrawerListener", "java/lang/Object",
+      {meth("onDrawerSlide", "(Landroid/view/View;F)V", 0x0401),
+       meth("onDrawerOpened", "(Landroid/view/View;)V", 0x0401),
+       meth("onDrawerClosed", "(Landroid/view/View;)V", 0x0401),
+       meth("onDrawerStateChanged", "(I)V", 0x0401)},
+      0x0601);
+  add("com/example/SimpleDrawerListener", "java/lang/Object",
+      {meth("onDrawerSlide", "(Landroid/view/View;F)V"),
+       meth("onDrawerOpened", "(Landroid/view/View;)V"),
+       meth("onDrawerClosed", "(Landroid/view/View;)V"),
+       meth("onDrawerStateChanged", "(I)V")},
+      0x0421, {"com/example/DrawerListener"});
+  add("com/example/OnItemTouchListener", "java/lang/Object",
+      {meth("onInterceptTouchEvent",
+            "(Landroid/view/View;Landroid/view/MotionEvent;)Z", 0x0401),
+       meth("onTouchEvent",
+            "(Landroid/view/View;Landroid/view/MotionEvent;)V", 0x0401),
+       meth("onRequestDisallowInterceptTouchEvent", "(Z)V", 0x0401)},
+      0x0601);
+  add("com/example/SimpleOnItemTouchListener", "java/lang/Object",
+      {meth("onInterceptTouchEvent",
+            "(Landroid/view/View;Landroid/view/MotionEvent;)Z"),
+       meth("onTouchEvent",
+            "(Landroid/view/View;Landroid/view/MotionEvent;)V"),
+       meth("onRequestDisallowInterceptTouchEvent", "(Z)V")},
+      0x0021, {"com/example/OnItemTouchListener"});
+  add("com/example/ItemClickListener",
+      "com/example/SimpleOnItemTouchListener",
+      {meth("onItemClick", "(Landroid/view/View;I)V"),
+       meth("onItemLongClick", "(Landroid/view/View;I)V")});
+  // 拒收夹具（P3-3 拓宽的边界对照）：PlainBox 为具体类、其方法不在
+  // 任何回调接口内；ActionModeLike 为抽象类、含一个具体方法 c1。
+  add("com/example/PlainBox", "java/lang/Object",
+      {meth("draw", "()V"), meth("measure", "()V")});
+  add("com/example/ActionModeLike", "java/lang/Object",
+      {meth("a1", "()V", 0x0401), meth("a2", "()V", 0x0401),
+       meth("c1", "()V")},
+      0x0421);
+  return t;
+}
+
+JavaVarDecl* java_var_decl(Builder& b, const std::string& type,
+                           const std::string& name, AstExpr* init = nullptr) {
+  auto* d = b.mk<JavaVarDecl>();
+  d->type = b.tref(type);
+  d->name = name;
+  d->init = init;
+  return d;
+}
+
+BinaryExpr* java_binary(Builder& b, BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+  auto* e = b.mk<BinaryExpr>();
+  e->op = op;
+  e->lhs = lhs;
+  e->rhs = rhs;
+  return e;
+}
+
+JavaAnonMethod* java_anon_method(Builder& b, const std::string& name,
+                                 std::vector<Param> params,
+                                 BlockStmt* body,
+                                 const std::string& ret = "void") {
+  auto* m = b.mk<JavaAnonMethod>();
+  m->modifiers = {"public"};
+  m->return_type = b.tref(ret);
+  m->name = name;
+  m->params = std::move(params);
+  m->body = body;
+  return m;
+}
+
+// 数组类型引用（X509Certificate[] 等）与带 TypeRef 返回的匿名方法。
+TypeRef* tref_array(Builder& b, const std::string& elem) {
+  auto* t = b.mk<TypeRef>();
+  t->array_element = b.tref(elem);
+  return t;
+}
+
+JavaAnonMethod* java_anon_method_ret(Builder& b, const std::string& name,
+                                     std::vector<Param> params,
+                                     BlockStmt* body, TypeRef* ret) {
+  auto* m = b.mk<JavaAnonMethod>();
+  m->modifiers = {"public"};
+  m->return_type = ret;
+  m->name = name;
+  m->params = std::move(params);
+  m->body = body;
+  return m;
+}
+
+JavaNewExpr* java_anon_new(Builder& b, const std::string& type,
+                           std::vector<JavaAnonMethod*> methods,
+                           std::vector<AstExpr*> args = {}) {
+  auto* e = b.mk<JavaNewExpr>();
+  e->type = b.tref(type);
+  e->args = std::move(args);
+  e->is_anonymous = true;
+  e->anon_methods = std::move(methods);
+  return e;
+}
+
+JavaLambdaExpr::LambdaParam lambda_param(Builder& b, const std::string& name,
+                                        const std::string& type = "") {
+  JavaLambdaExpr::LambdaParam p;
+  p.name = name;
+  p.type = type.empty() ? nullptr : b.tref(type);
+  return p;
+}
+
+JavaLambdaExpr* java_lambda_expr(
+    Builder& b, std::vector<JavaLambdaExpr::LambdaParam> params,
+    AstExpr* body_expr) {
+  auto* e = b.mk<JavaLambdaExpr>();
+  e->params = std::move(params);
+  e->body_expr = body_expr;
+  return e;
+}
+
+JavaLambdaExpr* java_lambda_block(
+    Builder& b, std::vector<JavaLambdaExpr::LambdaParam> params,
+    BlockStmt* body_block) {
+  auto* e = b.mk<JavaLambdaExpr>();
+  e->params = std::move(params);
+  e->body_block = body_block;
+  return e;
+}
+
+JavaRefExpr* java_ref_name(Builder& b, const std::string& name) {
+  auto* e = b.mk<JavaRefExpr>();
+  e->ref.kind = CodeRefKind::Name;
+  e->ref.text = name;
+  return e;
+}
+
+JavaLifecycleMethod* java_lifecycle(
+    Builder& b, const std::string& name, std::vector<Param> params,
+    BlockStmt* body, std::vector<std::string> modifiers = {"protected"},
+    const std::string& ret = "void") {
+  auto* m = b.mk<JavaLifecycleMethod>();
+  m->modifiers = std::move(modifiers);
+  m->return_type = b.tref(ret);
+  m->name = name;
+  m->params = std::move(params);
+  m->body = body;
+  return m;
+}
+
+// run_java 的变体：类带一个文本字段（#引用点捕获测试用）。
+SemaResult run_java_field(Builder& b, std::vector<AstStmt*> stmts,
+                          BindingTable& bindings) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(stmts))));
+  cu->classes.push_back(c);
+  return run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+}
+
+// 在 Activity 派生类的方法体 @code 块内跑生命周期声明（方法体形态）。
+SemaResult run_lifecycle_body(Builder& b, std::vector<AstStmt*> stmts,
+                              BindingTable& bindings,
+                              bool with_title_field = false) {
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  if (with_title_field) {
+    VarDecl* field_decl = b.var_decl("标题", b.tref("文本"));
+    field_decl->is_field = true;
+    c->members.push_back(field_decl);
+  }
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(stmts))));
+  cu->classes.push_back(c);
+  return run_sema_with_bindings(b, {{cu_lib, "活动.t"}, {cu, "主.t"}},
+                                bindings);
+}
+
+// 在 Activity 派生类的类体 @code 块内跑生命周期声明（类体形态）。
+SemaResult run_lifecycle_class(Builder& b, std::vector<AstStmt*> members,
+                               BindingTable& bindings) {
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  for (AstStmt* m : members) c->members.push_back(m);
+  cu->classes.push_back(c);
+  return run_sema_with_bindings(b, {{cu_lib, "活动.t"}, {cu, "主.t"}},
+                                bindings);
+}
+
+void test_java_anon_runnable_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable", {java_anon_method(b, "run", {}, b.block({}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_runnable_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_base_binary == "java/lang/Runnable" &&
+            nw->anon_method_name == "run" &&
+            nw->anon_method_descriptor == "()V" &&
+            nw->anon_captures.empty(),
+        "java_anon_runnable_writeback",
+        nw->anon_base_binary + "/" + nw->anon_method_name + "/" +
+            nw->anon_method_descriptor);
+}
+
+void test_java_anon_onclick_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 语料主形态：内部类用点号拼写（View.OnClickListener），须经
+  // simple_name 解析（resolve_java_type_name 的 W3 修复）。
+  JavaNewExpr* nw = java_anon_new(
+      b, "View.OnClickListener",
+      {java_anon_method(b, "onClick",
+                        params_of(b.param("v", b.tref("View"))),
+                        b.block({}))});
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "View", "view", java_new(b, "View")),
+       java_expr_stmt(
+           b, b.call(b.ident("view"), "setOnClickListener", {nw}))},
+      bindings);
+  check(r.ok, "java_anon_onclick_ok", r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_base_binary == "android/view/View$OnClickListener" &&
+            nw->anon_method_name == "onClick" &&
+            nw->anon_method_descriptor == "(Landroid/view/View;)V",
+        "java_anon_onclick_writeback",
+        nw->anon_base_binary + "/" + nw->anon_method_name + "/" +
+            nw->anon_method_descriptor);
+}
+
+void test_java_anon_multi_method_interface_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "TwoMethod",
+      {java_anon_method(b, "a", {}, b.block({})),
+       java_anon_method(b, "b", {}, b.block({}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_multi_method_interface_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_method_targets.size() == 2,
+        "java_anon_multi_method_interface_ok_targets",
+        std::to_string(nw->anon_method_targets.size()));
+}
+
+// P3-3 拓宽辅助：跑一个匿名类 new 表达式，断言接受并核对逐方法写回。
+JavaNewExpr* expect_anon_ok(Builder& b, BindingTable& bindings,
+                            const std::string& type,
+                            std::vector<JavaAnonMethod*> methods,
+                            const std::string& test_name) {
+  JavaNewExpr* nw = java_anon_new(b, type, std::move(methods));
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, test_name, r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_method_targets.size() == nw->anon_methods.size(),
+        test_name + "_targets",
+        std::to_string(nw->anon_method_targets.size()) + " vs " +
+            std::to_string(nw->anon_methods.size()));
+  return nw;
+}
+
+void expect_anon_reject(Builder& b, BindingTable& bindings,
+                        const std::string& type,
+                        std::vector<JavaAnonMethod*> methods,
+                        const std::string& test_name) {
+  SemaResult r = run_java(
+      b, {java_expr_stmt(b, java_anon_new(b, type, std::move(methods)))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"), test_name,
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// ---- P3-3 拓宽：17 处多方法监听器接口逐处接受覆盖 -------------------------
+// 方法集按语料站点实际覆写集建模（见 stage3/W0-PROBE-REPORT.md §2.2）。
+
+void test_java_anon_textwatcher_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "TextWatcher",
+      {java_anon_method(b, "beforeTextChanged",
+                        params_of(b.param("s", b.tref("CharSequence")),
+                                  b.param("start", b.tref("int")),
+                                  b.param("count", b.tref("int")),
+                                  b.param("after", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "onTextChanged",
+                        params_of(b.param("s", b.tref("CharSequence")),
+                                  b.param("start", b.tref("int")),
+                                  b.param("before", b.tref("int")),
+                                  b.param("count", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "afterTextChanged",
+                        params_of(b.param("s", b.tref("Editable"))),
+                        b.block({}))},
+      "java_anon_textwatcher_ok");
+}
+
+void test_java_anon_x509trustmanager_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "X509TrustManager",
+      {java_anon_method(b, "checkClientTrusted",
+                        params_of(b.param("chain",
+                                          tref_array(b, "X509Certificate")),
+                                  b.param("authType", b.tref("String"))),
+                        b.block({})),
+       java_anon_method(b, "checkServerTrusted",
+                        params_of(b.param("chain",
+                                          tref_array(b, "X509Certificate")),
+                                  b.param("authType", b.tref("String"))),
+                        b.block({})),
+       java_anon_method_ret(b, "getAcceptedIssuers", {},
+                            b.block({}),
+                            tref_array(b, "X509Certificate"))},
+      "java_anon_x509trustmanager_ok");
+}
+
+void test_java_anon_sensoreventlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "SensorEventListener",
+      {java_anon_method(b, "onSensorChanged",
+                        params_of(b.param("event", b.tref("SensorEvent"))),
+                        b.block({})),
+       java_anon_method(b, "onAccuracyChanged",
+                        params_of(b.param("sensor", b.tref("Sensor")),
+                                  b.param("accuracy", b.tref("int"))),
+                        b.block({}))},
+      "java_anon_sensoreventlistener_ok");
+}
+
+void test_java_anon_locationlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // onLocationChanged 是唯一抽象方法；其余 3 个是 API 35 默认方法，
+  // 语料站点覆写了它们——接口规则须允许覆写默认方法。
+  expect_anon_ok(
+      b, bindings, "LocationListener",
+      {java_anon_method(b, "onLocationChanged",
+                        params_of(b.param("location", b.tref("Location"))),
+                        b.block({})),
+       java_anon_method(b, "onStatusChanged",
+                        params_of(b.param("provider", b.tref("String")),
+                                  b.param("status", b.tref("int")),
+                                  b.param("extras", b.tref("Bundle"))),
+                        b.block({})),
+       java_anon_method(b, "onProviderEnabled",
+                        params_of(b.param("provider", b.tref("String"))),
+                        b.block({})),
+       java_anon_method(b, "onProviderDisabled",
+                        params_of(b.param("provider", b.tref("String"))),
+                        b.block({}))},
+      "java_anon_locationlistener_ok");
+}
+
+void test_java_anon_onitemselectedlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "AdapterView.OnItemSelectedListener",
+      {java_anon_method(b, "onItemSelected",
+                        params_of(b.param("p1", b.tref("AdapterView")),
+                                  b.param("p2", b.tref("View")),
+                                  b.param("p3", b.tref("int")),
+                                  b.param("p4", b.tref("long"))),
+                        b.block({})),
+       java_anon_method(b, "onNothingSelected",
+                        params_of(b.param("p1", b.tref("AdapterView"))),
+                        b.block({}))},
+      "java_anon_onitemselectedlistener_ok");
+}
+
+void test_java_anon_animatorlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "Animator.AnimatorListener",
+      {java_anon_method(b, "onAnimationStart",
+                        params_of(b.param("p1", b.tref("Animator"))),
+                        b.block({})),
+       java_anon_method(b, "onAnimationEnd",
+                        params_of(b.param("p1", b.tref("Animator"))),
+                        b.block({})),
+       java_anon_method(b, "onAnimationCancel",
+                        params_of(b.param("p1", b.tref("Animator"))),
+                        b.block({})),
+       java_anon_method(b, "onAnimationRepeat",
+                        params_of(b.param("p1", b.tref("Animator"))),
+                        b.block({}))},
+      "java_anon_animatorlistener_ok");
+}
+
+void test_java_anon_animationlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "Animation.AnimationListener",
+      {java_anon_method(b, "onAnimationStart",
+                        params_of(b.param("p1", b.tref("Animation"))),
+                        b.block({})),
+       java_anon_method(b, "onAnimationEnd",
+                        params_of(b.param("p1", b.tref("Animation"))),
+                        b.block({})),
+       java_anon_method(b, "onAnimationRepeat",
+                        params_of(b.param("p1", b.tref("Animation"))),
+                        b.block({}))},
+      "java_anon_animationlistener_ok");
+}
+
+void test_java_anon_simpleongesturelistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 具体类基：4 个方法全是基类所实现的回调接口
+  // （OnGestureListener / OnDoubleTapListener）的方法。
+  expect_anon_ok(
+      b, bindings, "GestureDetector.SimpleOnGestureListener",
+      {java_anon_method(b, "onSingleTapConfirmed",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onDoubleTap",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onScroll",
+                        params_of(b.param("e1", b.tref("MotionEvent")),
+                                  b.param("e2", b.tref("MotionEvent")),
+                                  b.param("distanceX", b.tref("float")),
+                                  b.param("distanceY", b.tref("float"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onFling",
+                        params_of(b.param("e1", b.tref("MotionEvent")),
+                                  b.param("e2", b.tref("MotionEvent")),
+                                  b.param("p3", b.tref("float")),
+                                  b.param("p4", b.tref("float"))),
+                        b.block({}), "boolean")},
+      "java_anon_simpleongesturelistener_ok");
+}
+
+void test_java_anon_simpledrawerlistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 抽象适配类基：无未实现抽象方法，2 个方法全是 DrawerListener
+  // 接口方法。
+  expect_anon_ok(
+      b, bindings, "SimpleDrawerListener",
+      {java_anon_method(b, "onDrawerOpened",
+                        params_of(b.param("drawerView", b.tref("View"))),
+                        b.block({})),
+       java_anon_method(b, "onDrawerClosed",
+                        params_of(b.param("drawerView", b.tref("View"))),
+                        b.block({}))},
+      "java_anon_simpledrawerlistener_ok");
+}
+
+void test_java_anon_onpagechangelistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "PageView.OnPageChangeListener",
+      {java_anon_method(b, "onPageChange",
+                        params_of(b.param("view", b.tref("View")),
+                                  b.param("position", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "onPageScrolled",
+                        params_of(b.param("position", b.tref("int")),
+                                  b.param("positionOffset", b.tref("float")),
+                                  b.param("positionOffsetPixels",
+                                          b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "onPageSelected",
+                        params_of(b.param("position", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "onPageScrollStateChanged",
+                        params_of(b.param("state", b.tref("int"))),
+                        b.block({}))},
+      "java_anon_onpagechangelistener_ok");
+}
+
+void test_java_anon_onscalegesturelistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "ScaleGestureDetector.OnScaleGestureListener",
+      {java_anon_method(b, "onScale",
+                        params_of(b.param("detector",
+                                          b.tref("ScaleGestureDetector"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onScaleBegin",
+                        params_of(b.param("detector",
+                                          b.tref("ScaleGestureDetector"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onScaleEnd",
+                        params_of(b.param("detector",
+                                          b.tref("ScaleGestureDetector"))),
+                        b.block({}))},
+      "java_anon_onscalegesturelistener_ok");
+}
+
+void test_java_anon_countdowntimer_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "CountDownTimer",
+      {java_anon_method(b, "onTick",
+                        params_of(b.param("p1", b.tref("long"))),
+                        b.block({})),
+       java_anon_method(b, "onFinish", {}, b.block({}))},
+      "java_anon_countdowntimer_ok");
+}
+
+void test_java_anon_ongesturelistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "GestureDetector.OnGestureListener",
+      {java_anon_method(b, "onDown",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onShowPress",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({})),
+       java_anon_method(b, "onSingleTapUp",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onScroll",
+                        params_of(b.param("e1", b.tref("MotionEvent")),
+                                  b.param("e2", b.tref("MotionEvent")),
+                                  b.param("distanceX", b.tref("float")),
+                                  b.param("distanceY", b.tref("float"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "onLongPress",
+                        params_of(b.param("e", b.tref("MotionEvent"))),
+                        b.block({})),
+       java_anon_method(b, "onFling",
+                        params_of(b.param("e1", b.tref("MotionEvent")),
+                                  b.param("e2", b.tref("MotionEvent")),
+                                  b.param("velocityX", b.tref("float")),
+                                  b.param("velocityY", b.tref("float"))),
+                        b.block({}), "boolean")},
+      "java_anon_ongesturelistener_ok");
+}
+
+void test_java_anon_fplistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "FPListener",
+      {java_anon_method(b, "onAcquired", {}, b.block({})),
+       java_anon_method(b, "onStart", {}, b.block({})),
+       java_anon_method(b, "onSuccess", {}, b.block({})),
+       java_anon_method(b, "onFailed", {}, b.block({}))},
+      "java_anon_fplistener_ok");
+}
+
+void test_java_anon_activitylifecyclecallbacks_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "ActivityLifecycleCallbacks",
+      {java_anon_method(b, "onActivityCreated",
+                        params_of(b.param("activity", b.tref("Activity")),
+                                  b.param("savedInstanceState",
+                                          b.tref("Bundle"))),
+                        b.block({})),
+       java_anon_method(b, "onActivityStarted",
+                        params_of(b.param("activity", b.tref("Activity"))),
+                        b.block({})),
+       java_anon_method(b, "onActivityResumed",
+                        params_of(b.param("activity", b.tref("Activity"))),
+                        b.block({})),
+       java_anon_method(b, "onActivityPaused",
+                        params_of(b.param("activity", b.tref("Activity"))),
+                        b.block({})),
+       java_anon_method(b, "onActivityStopped",
+                        params_of(b.param("activity", b.tref("Activity"))),
+                        b.block({})),
+       java_anon_method(b, "onActivitySaveInstanceState",
+                        params_of(b.param("activity", b.tref("Activity")),
+                                  b.param("outState", b.tref("Bundle"))),
+                        b.block({})),
+       java_anon_method(b, "onActivityDestroyed",
+                        params_of(b.param("activity", b.tref("Activity"))),
+                        b.block({}))},
+      "java_anon_activitylifecyclecallbacks_ok");
+}
+
+void test_java_anon_onseekbarchangelistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  expect_anon_ok(
+      b, bindings, "SeekBar.OnSeekBarChangeListener",
+      {java_anon_method(b, "onProgressChanged",
+                        params_of(b.param("p1", b.tref("SeekBar")),
+                                  b.param("p2", b.tref("int")),
+                                  b.param("p3", b.tref("boolean"))),
+                        b.block({})),
+       java_anon_method(b, "onStartTrackingTouch",
+                        params_of(b.param("p1", b.tref("SeekBar"))),
+                        b.block({})),
+       java_anon_method(b, "onStopTrackingTouch",
+                        params_of(b.param("p1", b.tref("SeekBar"))),
+                        b.block({}))},
+      "java_anon_onseekbarchangelistener_ok");
+}
+
+// ---- P3-3 拓宽：TD-F-510 仍有拒收覆盖（非回调匿名类）--------------------
+
+void test_java_anon_two_methods_one_abstract() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // Runnable 只有 1 个抽象方法，匿名类写 2 个方法 → 覆盖不匹配。
+  expect_anon_reject(
+      b, bindings, "Runnable",
+      {java_anon_method(b, "run", {}, b.block({})),
+       java_anon_method(b, "extra", {}, b.block({}))},
+      "java_anon_two_methods_one_abstract");
+}
+
+void test_java_anon_plainbox_multi_reject() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 具体类基多方法：draw/measure 不在任何回调接口内 → TD-F-510
+  // （View.onDraw 等同形）。
+  expect_anon_reject(
+      b, bindings, "PlainBox",
+      {java_anon_method(b, "draw", {}, b.block({})),
+       java_anon_method(b, "measure", {}, b.block({}))},
+      "java_anon_plainbox_multi_reject");
+}
+
+void test_java_anon_actionmodelike_multi_reject() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 抽象类基多方法：c1 是具体方法，不在允许集内 → TD-F-510
+  // （语料 ActionMode 站点同形：12 个抽象方法 + 1 个具体方法）。
+  expect_anon_reject(
+      b, bindings, "ActionModeLike",
+      {java_anon_method(b, "a1", {}, b.block({})),
+       java_anon_method(b, "a2", {}, b.block({})),
+       java_anon_method(b, "c1", {}, b.block({}))},
+      "java_anon_actionmodelike_multi_reject");
+}
+
+void test_java_anon_simpleongesture_non_interface_reject() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 具体类基多方法：foo 不在基类实现的任何回调接口内 → TD-F-510。
+  expect_anon_reject(
+      b, bindings, "GestureDetector.SimpleOnGestureListener",
+      {java_anon_method(b, "onScroll",
+                        params_of(b.param("e1", b.tref("MotionEvent")),
+                                  b.param("e2", b.tref("MotionEvent")),
+                                  b.param("distanceX", b.tref("float")),
+                                  b.param("distanceY", b.tref("float"))),
+                        b.block({}), "boolean"),
+       java_anon_method(b, "foo", {}, b.block({}))},
+      "java_anon_simpleongesture_non_interface_reject");
+}
+
+void test_java_anon_itemclicklistener_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 名字白名单（用户 2026-12-03 定）：ItemClickListener 是具体自定义类，
+  // onItemClick/onItemLongClick 是它自身的具体钩子方法，不在任何回调
+  // 接口内；结构上与 View.onDraw 等无法区分，结构规则仍拒，白名单按
+  // 简单名放行（见 sema.cpp is_anon_class_name_whitelisted）。
+  expect_anon_ok(
+      b, bindings, "ItemClickListener",
+      {java_anon_method(b, "onItemClick",
+                        params_of(b.param("v", b.tref("View")),
+                                  b.param("p", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "onItemLongClick",
+                        params_of(b.param("v", b.tref("View")),
+                                  b.param("p", b.tref("int"))),
+                        b.block({}))},
+      "java_anon_itemclicklistener_ok");
+}
+
+void test_java_anon_itemclicklistener_non_chain_reject() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 白名单只取消“须属回调接口”这一条：不在链上的方法仍报 TD-F-510
+  // （白名单不会放行凭空捏造的方法）。
+  expect_anon_reject(
+      b, bindings, "ItemClickListener",
+      {java_anon_method(b, "onItemClick",
+                        params_of(b.param("v", b.tref("View")),
+                                  b.param("p", b.tref("int"))),
+                        b.block({})),
+       java_anon_method(b, "foo", {}, b.block({}))},
+      "java_anon_itemclicklistener_non_chain_reject");
+}
+
+void test_java_anon_multi_method_interface() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "TwoMethod",
+                            {java_anon_method(b, "a", {}, b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_multi_method_interface",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_signature_mismatch_name() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "Runnable",
+                            {java_anon_method(b, "execute", {},
+                                             b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_signature_mismatch_name",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_signature_mismatch_params() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "Runnable",
+                            {java_anon_method(
+                                b, "run",
+                                params_of(b.param("x", b.tref("int"))),
+                                b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_signature_mismatch_params",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_final_base() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "FinalBox",
+                            {java_anon_method(b, "run", {}, b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_final_base",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_class_base_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Worker", {java_anon_method(b, "work", {}, b.block({}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_class_base_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_base_binary == "com/example/Worker" &&
+            nw->anon_method_name == "work" &&
+            nw->anon_method_descriptor == "()V",
+        "java_anon_class_base_writeback",
+        nw->anon_base_binary + "/" + nw->anon_method_name + "/" +
+            nw->anon_method_descriptor);
+}
+
+void test_java_anon_class_base_overload_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Worker",
+      {java_anon_method(b, "work", params_of(b.param("x", b.tref("int"))),
+                        b.block({}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_class_base_overload_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_method_name == "work" &&
+            nw->anon_method_descriptor == "(I)V",
+        "java_anon_class_base_overload_writeback",
+        nw->anon_method_descriptor);
+}
+
+void test_java_anon_class_base_no_such_method() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "Worker",
+                            {java_anon_method(b, "nope", {}, b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_class_base_no_such_method",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_class_base_final_method() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "Worker",
+                            {java_anon_method(b, "stop", {}, b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_class_base_final_method",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_class_base_static_method() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, java_anon_new(
+                            b, "Worker",
+                            {java_anon_method(b, "helper", {},
+                                             b.block({}))}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_class_base_static_method",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_nesting_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* inner = java_anon_new(
+      b, "Runnable", {java_anon_method(b, "run", {}, b.block({}))});
+  JavaNewExpr* outer = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(b, "run", {}, b.block({java_expr_stmt(b, inner)}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, outer)}, bindings);
+  check(r.ok, "java_anon_nesting_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_anon_nesting_too_deep() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* inner = java_anon_new(
+      b, "Runnable", {java_anon_method(b, "run", {}, b.block({}))});
+  JavaNewExpr* mid = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(b, "run", {}, b.block({java_expr_stmt(b, inner)}))});
+  JavaNewExpr* outer = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(b, "run", {}, b.block({java_expr_stmt(b, mid)}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, outer)}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_nesting_too_deep",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_capture_readonly_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {},
+          b.block({java_var_decl(b, "int", "y",
+                                 java_binary(b, BinaryOp::Add, b.ident("x"),
+                                             b.lit(1)))}))});
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)), java_expr_stmt(b, nw)},
+      bindings);
+  check(r.ok, "java_anon_capture_readonly_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_captures.size() == 1 &&
+            !nw->anon_captures[0].is_ref &&
+            nw->anon_captures[0].name == "x" &&
+            nw->anon_captures[0].field_name == "__cap_x",
+        "java_anon_capture_readonly_writeback",
+        "captures=" + std::to_string(nw->anon_captures.size()));
+}
+
+void test_java_anon_capture_none_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {}, b.block({java_var_decl(b, "int", "y", b.lit(1))}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_capture_none_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_captures.empty(), "java_anon_capture_none_writeback",
+        "captures=" + std::to_string(nw->anon_captures.size()));
+}
+
+void test_java_anon_capture_ref_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {}, b.block({java_expr_stmt(b, java_ref_name(b, "标题"))}))});
+  SemaResult r = run_java_field(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_anon_capture_ref_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_captures.size() == 1 &&
+            nw->anon_captures[0].is_ref &&
+            nw->anon_captures[0].field_name == "__capref_0",
+        "java_anon_capture_ref_writeback",
+        "captures=" + std::to_string(nw->anon_captures.size()));
+  // D-INT-65 (Direction B): #引用点捕获的合成字段类型为包围类
+  // （示例.主窗口），而非字段类型（文本）——创建点传包围实例。
+  const Type* cap_type =
+      static_cast<const Type*>(nw->anon_captures[0].type);
+  check(nw->anon_captures.size() == 1 && cap_type != nullptr &&
+            cap_type->qualified_name == "示例.主窗口",
+        "java_anon_capture_ref_type_enclosing",
+        "capture type=" + (cap_type != nullptr
+                               ? cap_type->qualified_name
+                               : std::string("null")));
+}
+
+void test_java_anon_capture_local_shadow() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {},
+          b.block({java_var_decl(b, "int", "x", b.lit(1)),
+                   java_var_decl(b, "int", "y", b.ident("x"))}))});
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)), java_expr_stmt(b, nw)},
+      bindings);
+  check(r.ok, "java_anon_capture_local_shadow",
+        r.ok ? "" : dump_diags(r.diags));
+  check(nw->anon_captures.empty(), "java_anon_capture_local_shadow_writeback",
+        "captures=" + std::to_string(nw->anon_captures.size()));
+}
+
+void test_java_anon_capture_writeback() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {},
+          b.block({java_expr_stmt(
+              b, java_binary(b, BinaryOp::Assign, b.ident("x"), b.lit(6)))}))});
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)), java_expr_stmt(b, nw)},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_capture_writeback",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_anon_capture_post_assign() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {},
+          b.block({java_var_decl(b, "int", "y", b.ident("x"))}))});
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)), java_expr_stmt(b, nw),
+       java_expr_stmt(
+           b, java_binary(b, BinaryOp::Assign, b.ident("x"), b.lit(6)))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_anon_capture_post_assign",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_this_in_anon_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaNewExpr* nw = java_anon_new(
+      b, "Runnable",
+      {java_anon_method(
+          b, "run", {}, b.block({java_expr_stmt(b, b.ident("this"))}))});
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_this_in_anon_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_super_as_value() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b, {java_var_decl(b, "Object", "o", b.ident("super"))}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-301"), "java_super_as_value",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_call_arg_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(
+      b, {lambda_param(b, "v", "View")}, b.ident("v"));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "View", "view", java_new(b, "View")),
+       java_expr_stmt(
+           b, b.call(b.ident("view"), "setOnClickListener", {lam}))},
+      bindings);
+  check(r.ok, "java_lambda_call_arg_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(lam->lambda_target_binary == "android/view/View$OnClickListener" &&
+            lam->lambda_method_name == "onClick" &&
+            lam->lambda_method_descriptor == "(Landroid/view/View;)V",
+        "java_lambda_call_arg_writeback",
+        lam->lambda_target_binary + "/" + lam->lambda_method_name + "/" +
+            lam->lambda_method_descriptor);
+}
+
+void test_java_lambda_call_arg_untyped_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  IdentifierExpr* body_ident = b.ident("v");
+  JavaLambdaExpr* lam =
+      java_lambda_expr(b, {lambda_param(b, "v")}, body_ident);
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "View", "view", java_new(b, "View")),
+       java_expr_stmt(
+           b, b.call(b.ident("view"), "setOnClickListener", {lam}))},
+      bindings);
+  const Symbol* sym = expr_symbol(body_ident);
+  check(r.ok && sym != nullptr && sym->type != nullptr &&
+            sym->type->qualified_name == "android.view.View",
+        "java_lambda_call_arg_untyped_ok",
+        r.ok ? "param type not inferred from interface"
+             : dump_diags(r.diags));
+}
+
+void test_java_lambda_var_init_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(b, {}, b.lit(1));
+  SemaResult r = run_java(
+      b, {java_var_decl(b, "Runnable", "r", lam)}, bindings);
+  check(r.ok, "java_lambda_var_init_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(lam->lambda_target_binary == "java/lang/Runnable" &&
+            lam->lambda_method_name == "run" &&
+            lam->lambda_method_descriptor == "()V",
+        "java_lambda_var_init_writeback",
+        lam->lambda_target_binary + "/" + lam->lambda_method_name);
+}
+
+void test_java_lambda_block_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_block(
+      b, {}, b.block({java_var_decl(b, "int", "y", b.lit(1))}));
+  SemaResult r = run_java(
+      b, {java_var_decl(b, "Runnable", "r", lam)}, bindings);
+  check(r.ok, "java_lambda_block_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lambda_unknown_target() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(b, {}, b.lit(1));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "y",
+                     java_binary(b, BinaryOp::Add, b.lit(1), lam))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_lambda_unknown_target",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_param_count_mismatch() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(
+      b,
+      {lambda_param(b, "v", "View"), lambda_param(b, "i", "int")},
+      b.ident("v"));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "View", "view", java_new(b, "View")),
+       java_expr_stmt(
+           b, b.call(b.ident("view"), "setOnClickListener", {lam}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_lambda_param_count_mismatch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_param_type_mismatch() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam =
+      java_lambda_expr(b, {lambda_param(b, "v", "int")}, b.ident("v"));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "View", "view", java_new(b, "View")),
+       java_expr_stmt(
+           b, b.call(b.ident("view"), "setOnClickListener", {lam}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_lambda_param_type_mismatch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_multi_method_target() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(b, {lambda_param(b, "x")}, b.ident("x"));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "Worker", "w", java_new(b, "Worker")),
+       java_expr_stmt(b, b.call(b.ident("w"), "takeTwo", {lam}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_lambda_multi_method_target",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_capture_readonly_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(
+      b, {},
+      java_binary(b, BinaryOp::Add, b.ident("x"), b.lit(1)));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)),
+       java_var_decl(b, "Runnable", "r", lam)},
+      bindings);
+  check(r.ok, "java_lambda_capture_readonly_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(lam->lambda_captures.size() == 1 &&
+            !lam->lambda_captures[0].is_ref &&
+            lam->lambda_captures[0].name == "x" &&
+            lam->lambda_captures[0].field_name == "__cap_x",
+        "java_lambda_capture_readonly_writeback",
+        "captures=" + std::to_string(lam->lambda_captures.size()));
+}
+
+void test_java_lambda_capture_writeback() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_block(
+      b, {},
+      b.block({java_expr_stmt(
+          b, java_binary(b, BinaryOp::Assign, b.ident("x"), b.lit(6)))}));
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "int", "x", b.lit(5)),
+       java_var_decl(b, "Runnable", "r", lam)},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-510"),
+        "java_lambda_capture_writeback",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lambda_ctor_arg_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLambdaExpr* lam = java_lambda_expr(b, {}, b.lit(1));
+  JavaNewExpr* nw = b.mk<JavaNewExpr>();
+  nw->type = b.tref("Worker");
+  nw->args = {lam};
+  SemaResult r = run_java(b, {java_expr_stmt(b, nw)}, bindings);
+  check(r.ok, "java_lambda_ctor_arg_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  check(lam->lambda_target_binary == "java/lang/Runnable" &&
+            lam->lambda_method_name == "run",
+        "java_lambda_ctor_arg_writeback", lam->lambda_target_binary);
+}
+
+void test_java_lifecycle_oncreate_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("savedInstanceState", b.tref("Bundle"))),
+      b.block({}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(r.ok, "java_lifecycle_oncreate_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_super_call_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  CallExpr* super_call = b.call(b.ident("super"), "onCreate",
+                                {b.ident("savedInstanceState")});
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("savedInstanceState", b.tref("Bundle"))),
+      b.block({java_expr_stmt(b, super_call)}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(r.ok, "java_lifecycle_super_call_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_ref_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("savedInstanceState", b.tref("Bundle"))),
+      b.block({java_expr_stmt(b, java_ref_name(b, "标题"))}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings, true);
+  check(r.ok, "java_lifecycle_ref_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_class_member_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("savedInstanceState", b.tref("Bundle"))),
+      b.block({}));
+  SemaResult r = run_lifecycle_class(b, {lm}, bindings);
+  check(r.ok, "java_lifecycle_class_member_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_param_type_mismatch() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("x", b.tref("int"))), b.block({}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_param_type_mismatch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_two_param() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate",
+      params_of(b.param("b", b.tref("Bundle")),
+                b.param("p", b.tref("PersistableBundle"))),
+      b.block({}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_two_param",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_non_void_return() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}),
+      {"protected"}, "int");
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_non_void_return",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_narrowed_visibility() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}),
+      {"private"});
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_narrowed_visibility",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_public_widening_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}),
+      {"public"});
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(r.ok, "java_lifecycle_public_widening_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_duplicate() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm1 = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}));
+  JavaLifecycleMethod* lm2 = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}));
+  SemaResult r = run_lifecycle_class(b, {b.block({lm1, lm2})}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_duplicate",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_non_activity() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))), b.block({}));
+  SemaResult r = run_java(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_non_activity",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_super_outside() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  CallExpr* super_call =
+      b.call(b.ident("super"), "onCreate", {b.ident("x")});
+  SemaResult r = run_java(b, {java_expr_stmt(b, super_call)}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_super_outside",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_super_wrong_arity() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  CallExpr* super_call = b.call(b.ident("super"), "onCreate", {});
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))),
+      b.block({java_expr_stmt(b, super_call)}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_super_wrong_arity",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// ---- 第 3 段 W4：合成方法返回类型（TD-F-515）与生命周期局部引用 ----
+
+void test_java_synth_return_mismatch() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {b.block({java_return(b, b.lit(1)), java_return(b, b.lit_str("甲"))})},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-515"),
+        "java_synth_return_mismatch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_synth_return_same_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  SemaResult r = run_java(
+      b,
+      {b.block({java_return(b, b.lit(1)), java_return(b, b.lit(2))})},
+      bindings);
+  check(r.ok, "java_synth_return_same_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_synth_return_lone_if_mismatch() {
+  // 孤立的 JavaIfStmt 作 @code 块（单条语句，非 BlockStmt）：两分支
+  // return 类型不一致仍报 TD-F-515（check_stmt 守卫路径）。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  auto* cond_lit = b.mk<BoolLiteral>();
+  cond_lit->value = true;
+  auto* jis = b.mk<JavaIfStmt>();
+  jis->cond = cond_lit;
+  jis->then_block = b.block({java_return(b, b.lit(1))});
+  jis->else_block = b.block({java_return(b, b.lit_str("甲"))});
+  SemaResult r = run_java(b, {jis}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-515"),
+        "java_synth_return_lone_if_mismatch",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_synth_return_null_ok() {
+  // `return null;` 不约束返回类型，与文本 return 共存不报错。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  auto* null_lit = b.mk<NullLiteral>();
+  SemaResult r = run_java(
+      b,
+      {b.block(
+          {java_return(b, null_lit), java_return(b, b.lit_str("甲"))})},
+      bindings);
+  check(r.ok, "java_synth_return_null_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_ref_name_local_ok() {
+  // #名称 解析到包围方法的局部变量（W4：合成方法参数来源），不再
+  // 报 TD-F-301；写回符号为该局部变量。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaRefExpr* ref = java_ref_name(b, "n");
+  SemaResult r = run_java(
+      b,
+      {b.var_decl("n", b.tref("整数"), b.lit(3)),
+       java_expr_stmt(b, ref)},
+      bindings);
+  check(r.ok && code_ref_symbol(ref->ref) != nullptr &&
+            code_ref_symbol(ref->ref)->kind == SymbolKind::LocalVar,
+        "java_ref_name_local_ok",
+        r.ok ? "resolved to non-local" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_local_ref() {
+  // 生命周期体内引用包围方法的局部变量 → TD-F-511（无槽位，fail-closed）。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onResume", params_of(),
+      b.block({java_expr_stmt(b, b.ident("n"))}));
+  SemaResult r = run_lifecycle_body(
+      b,
+      {b.var_decl("n", b.tref("整数"), b.lit(3)), lm},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_local_ref",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_param_ok() {
+  // 生命周期体内引用自身参数 → 通过（自身参数有槽位）。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onCreate", params_of(b.param("b", b.tref("Bundle"))),
+      b.block({java_expr_stmt(b, b.ident("b"))}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(r.ok, "java_lifecycle_param_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_lifecycle_valued_return() {
+  // 生命周期体内带值 return → TD-F-511（生命周期方法须为 void）。
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  JavaLifecycleMethod* lm = java_lifecycle(
+      b, "onResume", params_of(),
+      b.block({java_return(b, b.lit(1))}));
+  SemaResult r = run_lifecycle_body(b, {lm}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-511"),
+        "java_lifecycle_valued_return",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// 第 3 段 W5：@JavascriptInterface 只在方法上置位 is_js_interface；
+// 未标注的方法不置位；未知注解仍报 TD-F-303。
+void test_js_interface_annotation_flag() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例.桥接");
+  ClassDecl* c = b.klass("JsBridge");
+  std::vector<AstStmt*> body;
+  body.push_back(b.ret(b.lit_str("你好")));
+  MethodDecl* greet = b.method(
+      "问候", params_of(b.param("内容", b.tref("文本"))), b.tref("文本"),
+      b.block(std::move(body)));
+  greet->annotations.push_back(b.annotation("JavascriptInterface"));
+  c->members.push_back(greet);
+  c->members.push_back(b.method("内部", {}, nullptr, b.block({})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "js_interface_annotation_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  std::vector<const Symbol*> found =
+      r.sema->symbol_table().lookup_class_by_short_name("JsBridge");
+  check(found.size() == 1, "js_interface_class_found",
+        found.empty() ? "no JsBridge symbol" : "ambiguous JsBridge");
+  if (found.size() != 1) return;
+  const Symbol* cls = found[0];
+  const Symbol* greet_sym = nullptr;
+  const Symbol* plain_sym = nullptr;
+  for (const Symbol* m :
+       r.sema->symbol_table().lookup_member_local(cls, "问候"))
+    greet_sym = m;
+  for (const Symbol* m :
+       r.sema->symbol_table().lookup_member_local(cls, "内部"))
+    plain_sym = m;
+  check(greet_sym != nullptr && greet_sym->is_js_interface,
+        "js_interface_flag_set", greet_sym == nullptr ? "no symbol"
+                                                      : "flag not set");
+  check(plain_sym != nullptr && !plain_sym->is_js_interface,
+        "js_interface_flag_not_set_on_plain",
+        plain_sym == nullptr ? "no symbol" : "flag wrongly set");
+}
+
+void test_unknown_annotation_still_td_f_303() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("窗口");
+  MethodDecl* m = b.method("问候", {}, nullptr, b.block({}));
+  m->annotations.push_back(b.annotation("不存在的注解"));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-303"),
+        "unknown_annotation_td_f_303",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// 第 3 段 W8：资源引用 R.<类型>.<名>。合成资源池：string app_name /
+// hello、layout main、styleable MyView 数组 + attr title；values
+// 声明齐全。仅标量 int 行消耗 type_id：string=1、layout=2、attr=3，
+// 故 app_name 最终 ID 为 0x7f010000、main 为 0x7f020000。
+std::shared_ptr<ResourcePool> make_test_resource_pool(bool packaged = true) {
+  auto pool = std::make_shared<ResourcePool>();
+  AarResources lib;
+  lib.aar_path = "test.aar";
+  lib.package = "com.example.test";
+  lib.packaged = packaged;
+  Diagnostics d;
+  const std::string rtxt =
+      "int string app_name 0x0\n"
+      "int string hello 0x0\n"
+      "int layout main 0x0\n"
+      "int[] styleable MyView { 0x0, 0x0 }\n"
+      "int styleable MyView_title 0\n"
+      "int styleable MyView_android_layout_width 1\n"
+      "int attr title 0x0\n";
+  std::vector<uint8_t> rbytes(rtxt.begin(), rtxt.end());
+  if (!RTable::LoadFromBytes(rbytes, "test.aar", &lib.rtable, d))
+    return nullptr;
+  const std::string values =
+      "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+      "<resources>\n"
+      "    <string name=\"app_name\">Demo</string>\n"
+      "    <string name=\"hello\">Hi</string>\n"
+      "    <attr name=\"title\" format=\"string\" />\n"
+      "    <declare-styleable name=\"MyView\">\n"
+      "        <attr name=\"title\" />\n"
+      "        <attr name=\"android:layout_width\" />\n"
+      "    </declare-styleable>\n"
+      "</resources>\n";
+  lib.res_files.push_back(ResFileEntry{
+      "values/values.xml",
+      std::vector<uint8_t>(values.begin(), values.end())});
+  const std::string layout =
+      "<?xml version=\"1.0\"?><LinearLayout />\n";
+  lib.res_files.push_back(ResFileEntry{
+      "layout/main.xml",
+      std::vector<uint8_t>(layout.begin(), layout.end())});
+  Diagnostics bd;
+  if (!pool->Build({lib}, bd)) return nullptr;
+  return pool;
+}
+
+BindingTable make_resource_bindings(bool packaged = true) {
+  BindingTable t;
+  auto pool = make_test_resource_pool(packaged);
+  if (pool) t.set_resource_pool(pool);
+  return t;
+}
+
+// 含一个 `变量 x: 整数 = <init>` 的方法体，跑 sema。
+SemaResult run_res_expr(Builder& b, AstExpr* init,
+                        const BindingTable& bindings) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("整数"), init));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  return run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+}
+
+FieldAccessExpr* res_ref_of(Builder& b, const std::string& type,
+                            const std::string& name) {
+  return b.field(b.field(b.ident("R"), type), name);
+}
+
+void test_res_scalar_ok() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  auto* ref = res_ref_of(b, "string", "app_name");
+  SemaResult r = run_res_expr(b, ref, bindings);
+  const FinalResource* want = bindings.resource_pool()->Find("string", "app_name");
+  check(r.ok && ref->is_resource_ref && !ref->is_resource_array &&
+            want != nullptr && ref->resource_id == want->final_id &&
+            ref->resource_id == 0x7f010000u,
+        "res_scalar_ok", r.ok ? "annotation mismatch" : dump_diags(r.diags));
+}
+
+void test_res_layout_ok() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  auto* ref = res_ref_of(b, "layout", "main");
+  SemaResult r = run_res_expr(b, ref, bindings);
+  check(r.ok && ref->is_resource_ref && ref->resource_id == 0x7f020000u,
+        "res_layout_ok", r.ok ? "annotation mismatch" : dump_diags(r.diags));
+}
+
+void test_res_array_index_ok() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  auto* ref = res_ref_of(b, "styleable", "MyView");
+  auto* idx = b.mk<IndexExpr>();
+  idx->object = ref;
+  idx->index = b.lit(0);
+  SemaResult r = run_res_expr(b, idx, bindings);
+  const FinalResource* attr =
+      bindings.resource_pool()->Find("attr", "title");
+  check(r.ok && ref->is_resource_array && ref->resource_array_values.size() == 2 &&
+            attr != nullptr &&
+            ref->resource_array_values[0] == attr->final_id &&
+            ref->resource_array_values[1] == 0,
+        "res_array_index_ok",
+        r.ok ? "array annotation mismatch" : dump_diags(r.diags));
+}
+
+void test_res_missing() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  SemaResult r = run_res_expr(b, res_ref_of(b, "string", "no_such"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_missing",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_no_pool() {
+  Builder b;
+  BindingTable bindings;  // 未挂资源池。
+  SemaResult r = run_res_expr(b, res_ref_of(b, "string", "app_name"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_no_pool",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_bare_r() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  SemaResult r = run_res_expr(b, b.ident("R"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_bare_r",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_bare_type() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  SemaResult r = run_res_expr(b, b.field(b.ident("R"), "string"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_bare_type",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_bad_type() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  SemaResult r = run_res_expr(b, res_ref_of(b, "mipmap", "icon"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_bad_type",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_define_class_r() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(b.klass("R"));
+  BindingTable bindings = make_resource_bindings();
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_define_class_r",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_define_var_r() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("R", b.tref("整数"), b.lit(1)));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_define_var_r",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_unpackaged() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings(false);
+  SemaResult r = run_res_expr(b, res_ref_of(b, "string", "app_name"), bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_unpackaged",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_index_nonconst() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("i", b.tref("整数"), b.lit(0)));
+  auto* ref = res_ref_of(b, "styleable", "MyView");
+  auto* idx = b.mk<IndexExpr>();
+  idx->object = ref;
+  idx->index = b.ident("i");
+  body.push_back(b.var_decl("x", b.tref("整数"), idx));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_index_nonconst",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_index_oob() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  auto* ref = res_ref_of(b, "styleable", "MyView");
+  auto* idx = b.mk<IndexExpr>();
+  idx->object = ref;
+  idx->index = b.lit(2);
+  SemaResult r = run_res_expr(b, idx, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_index_oob",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_res_assign_target() {
+  Builder b;
+  BindingTable bindings = make_resource_bindings();
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(java_binary(
+      b, BinaryOp::Assign, res_ref_of(b, "string", "app_name"), b.lit(5))));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-517"), "res_assign_target",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// --- 第 3 段 W11：@code 限制清单与 W4 遗留口径（sema 层）------------------
+// 每条限制至少一个用例：负向钉死当前诊断码，正向钉死已支持的形态。
+// 诊断码以 2026-12-03 真机探针实测为准（见 W11 报告偏差节）：
+// W10 报告称静态字段报 TD-F-301、`+` 串联子集外，均与实测不符。
+
+void test_java_subtype_no_implicit() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L4：无 Java 子类型隐式转换。View v = #标题（文本字段）→ TD-F-302。
+  SemaResult r = run_java_field(
+      b, {java_var_decl(b, "View", "v", java_ref_name(b, "标题"))}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-302"), "java_subtype_no_implicit",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_null_no_type() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L8：null 字面量无类型。Object o = null → TD-F-302。
+  SemaResult r =
+      run_java(b, {java_var_decl(b, "Object", "o", b.mk<NullLiteral>())},
+               bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-302"), "java_null_no_type",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_bare_static_call_td_f_301() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // W4 遗留：裸 Java 静态调用 sema 未解析。Integer.parseInt("42")
+  // → TD-F-301（未找到符号“Integer”）；不要擅自修语义，只钉口径。
+  SemaResult r = run_java(
+      b,
+      {java_expr_stmt(b, b.call(b.ident("Integer"), "parseInt",
+                                {b.lit_str("42")}))},
+      bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "java_bare_static_call_td_f_301",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_java_inner_class_dot_form_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L10a（D-INT-94 修订）：点号拼写的嵌套类名现可解析，与 $ 形等价。
+  // 旧口径“内部类须 $ 形，点号形报 TD-F-301”已废止——演示须写
+  // android.view.WindowInsets.Type.statusBars() 这类点号静态调用。
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "android.view.WindowManager$LayoutParams", "lp",
+                     java_new(b, "android.view.WindowManager.LayoutParams"))},
+      bindings);
+  check(r.ok, "java_inner_class_dot_form_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_inner_class_dollar_form_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L10b 正向：$ 形内部类可解析。
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "android.view.WindowManager$LayoutParams", "lp",
+                     java_new(b, "android.view.WindowManager$LayoutParams"))},
+      bindings);
+  check(r.ok, "java_inner_class_dollar_form_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_call_unresolved_in_sema_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L3（sema 层）：Java 调用在 sema 不决议（W2 既定口径）。
+  // tv.getContext()（继承方法，本类无）sema 通过；到 HIR 才报 TD-I-102。
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "TextView", "tv"),
+       java_expr_stmt(b, b.call(b.ident("tv"), "getContext", {}))},
+      bindings);
+  check(r.ok, "java_call_unresolved_in_sema_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_string_plus_string_sema_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L2 正向：字符串 + 串联 sema 接受。W10 报告称“`+` 串联子集外”是
+  // 误记——探针实测 "a" + "b" 可编译（见 W11 报告偏差节）。
+  SemaResult r = run_java(
+      b,
+      {java_var_decl(b, "String", "s",
+                     java_binary(b, BinaryOp::Add, b.lit_str("a"),
+                                 b.lit_str("b")))},
+      bindings);
+  check(r.ok, "java_string_plus_string_sema_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_char_literal_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // L6 正向：单字符字面量合法。char c = 'x' 可编译（探针 P6b）。
+  auto* ch = b.mk<CharLiteral>();
+  ch->text = "'x'";
+  ch->value = U'x';
+  SemaResult r =
+      run_java(b, {java_var_decl(b, "char", "c", ch)}, bindings);
+  check(r.ok, "java_char_literal_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_null_literal_no_type() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P8：null 没有类型，无法赋给 Java 变量。Object o = null → TD-F-302
+  // （探针；null 只能作实参/返回值等有期望类型的位置）。
+  auto* null_lit = b.mk<NullLiteral>();
+  SemaResult r =
+      run_java(b, {java_var_decl(b, "Object", "o", null_lit)}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-302"), "java_null_literal_no_type",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_hash_ref_subtype_no_implicit() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P12：#引用（文本框包装类）赋给 Java 变量 TextView → TD-F-302。
+  // 文本框类在测试 CU 内本地定义（stdlib 同名包装类的替身）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* box = b.klass("文本框");
+  cu->classes.push_back(box);
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("问候框", b.tref("文本框"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "TextView", "tv",
+                             java_ref_name(b, "问候框"))})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-302"),
+        "java_hash_ref_subtype_no_implicit",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_hash_ref_java_typed_field_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P12b 正向：字段以 Java 指代类声明时，#引用赋给同类型 Java 变量
+  // 合法（webview-demo 的 copy-to-local 形态；类型一致，无转换）。
+  // 指代类（stdlib/WebView.t 同款）：包名 android.webkit + 类 WebView
+  // + @指代类("android/webkit/WebView")，使结绳限定名与 Java 限定名
+  // 逐字一致；字段类型写简单名 WebView 即解析到该指代类。
+  AstCompilationUnit* cu_lib = b.unit("android.webkit");
+  ClassDecl* proxy = b.klass("WebView");
+  AnnotationArg arg;
+  arg.value = b.lit_str("android/webkit/WebView");
+  proxy->annotations.push_back(b.annotation("指代类", {arg}));
+  cu_lib->classes.push_back(proxy);
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("网页", b.tref("WebView"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "android.webkit.WebView", "wv",
+                             java_ref_name(b, "网页"))})));
+  cu->classes.push_back(c);
+  SemaResult r =
+      run_sema_with_bindings(b, {{cu_lib, "WebView.t"}, {cu, "主.t"}},
+                             bindings);
+  check(r.ok, "java_hash_ref_java_typed_field_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_java_hash_ref_view_no_implicit() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // P4：#引用（文本框包装类）赋给 Java 父类变量 View → TD-F-302。
+  // 子类型到父类也无隐式转换（与 P12 同码；W10 报告已记）。
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* box = b.klass("文本框");
+  cu->classes.push_back(box);
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("问候框", b.tref("文本框"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({java_var_decl(b, "View", "v",
+                             java_ref_name(b, "问候框"))})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema_with_bindings(b, {{cu, "主.t"}}, bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-302"),
+        "java_hash_ref_view_no_implicit",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
 int main() {
   test_name_local_shadows_field();
   test_name_same_package();
@@ -905,18 +3739,149 @@ int main() {
   test_text_output_static_stdlib();
   test_permission_builtins_activity();
   test_permission_builtins_non_activity();
+  test_w6_event_numbers();
+  test_start_activity_for_result_builtins();
+  test_start_activity_for_result_bad_codes();
+  test_w6_start_activity_non_activity();
+  test_w6_js_alert_event_block();
   test_language_en();
   test_language_unknown();
   test_language_cli_wins();
   test_manifest_permission();
   test_manifest_bad_permission();
   test_manifest_capability_needs_permission();
+  test_manifest_capability_collected();
+  test_manifest_capability_no_arg();
   test_code_unresolved_ref();
   test_event_unsubscribed();
   test_event_block_in_method_body();
   test_await_outside_async();
   test_async_return_value();
   test_async_return_type_declared();
+  test_java_try_single_catch_ok();
+  test_java_try_multi_catch_ok();
+  test_java_try_finally_ok();
+  test_java_try_unreachable_subtype();
+  test_java_try_unreachable_equal();
+  test_java_try_multi_duplicate();
+  test_java_try_catch_unbound();
+  test_java_try_catch_non_exception();
+  test_java_throw_ok();
+  test_java_throw_null_ok();
+  test_java_throw_non_exception();
+  test_java_throw_unbound();
+  test_java_error_code_mapped();
+  test_java_error_code_unmapped();
+  test_java_error_code_multi();
+  test_java_error_info_ok();
+  test_java_error_outside_catch();
+  test_java_anon_runnable_ok();
+  test_java_anon_onclick_ok();
+  test_java_anon_multi_method_interface_ok();
+  test_java_anon_multi_method_interface();
+  test_java_anon_textwatcher_ok();
+  test_java_anon_x509trustmanager_ok();
+  test_java_anon_sensoreventlistener_ok();
+  test_java_anon_locationlistener_ok();
+  test_java_anon_onitemselectedlistener_ok();
+  test_java_anon_animatorlistener_ok();
+  test_java_anon_animationlistener_ok();
+  test_java_anon_simpleongesturelistener_ok();
+  test_java_anon_simpledrawerlistener_ok();
+  test_java_anon_onpagechangelistener_ok();
+  test_java_anon_onscalegesturelistener_ok();
+  test_java_anon_countdowntimer_ok();
+  test_java_anon_ongesturelistener_ok();
+  test_java_anon_fplistener_ok();
+  test_java_anon_activitylifecyclecallbacks_ok();
+  test_java_anon_onseekbarchangelistener_ok();
+  test_java_anon_two_methods_one_abstract();
+  test_java_anon_plainbox_multi_reject();
+  test_java_anon_actionmodelike_multi_reject();
+  test_java_anon_simpleongesture_non_interface_reject();
+  test_java_anon_itemclicklistener_ok();
+  test_java_anon_itemclicklistener_non_chain_reject();
+  test_java_anon_signature_mismatch_name();
+  test_java_anon_signature_mismatch_params();
+  test_java_anon_final_base();
+  test_java_anon_class_base_ok();
+  test_java_anon_class_base_overload_ok();
+  test_java_anon_class_base_no_such_method();
+  test_java_anon_class_base_final_method();
+  test_java_anon_class_base_static_method();
+  test_java_anon_nesting_ok();
+  test_java_anon_nesting_too_deep();
+  test_java_anon_capture_readonly_ok();
+  test_java_anon_capture_none_ok();
+  test_java_anon_capture_ref_ok();
+  test_java_anon_capture_local_shadow();
+  test_java_anon_capture_writeback();
+  test_java_anon_capture_post_assign();
+  test_java_this_in_anon_ok();
+  test_java_super_as_value();
+  test_java_lambda_call_arg_ok();
+  test_java_lambda_call_arg_untyped_ok();
+  test_java_lambda_var_init_ok();
+  test_java_lambda_block_ok();
+  test_java_lambda_unknown_target();
+  test_java_lambda_param_count_mismatch();
+  test_java_lambda_param_type_mismatch();
+  test_java_lambda_multi_method_target();
+  test_java_lambda_capture_readonly_ok();
+  test_java_lambda_capture_writeback();
+  test_java_lambda_ctor_arg_ok();
+  test_java_lifecycle_oncreate_ok();
+  test_java_lifecycle_super_call_ok();
+  test_java_lifecycle_ref_ok();
+  test_java_lifecycle_class_member_ok();
+  test_java_lifecycle_param_type_mismatch();
+  test_java_lifecycle_two_param();
+  test_java_lifecycle_non_void_return();
+  test_java_lifecycle_narrowed_visibility();
+  test_java_lifecycle_public_widening_ok();
+  test_java_lifecycle_duplicate();
+  test_java_lifecycle_non_activity();
+  test_java_lifecycle_super_outside();
+  test_java_lifecycle_super_wrong_arity();
+  test_java_synth_return_mismatch();
+  test_java_synth_return_same_ok();
+  test_java_synth_return_lone_if_mismatch();
+  test_java_synth_return_null_ok();
+  test_java_ref_name_local_ok();
+  test_java_lifecycle_local_ref();
+  test_java_lifecycle_param_ok();
+  test_java_lifecycle_valued_return();
+  // 第 3 段 W5：@JavascriptInterface。
+  test_js_interface_annotation_flag();
+  test_unknown_annotation_still_td_f_303();
+  // 第 3 段 W8：资源引用。
+  test_res_scalar_ok();
+  test_res_layout_ok();
+  test_res_array_index_ok();
+  test_res_missing();
+  test_res_no_pool();
+  test_res_bare_r();
+  test_res_bare_type();
+  test_res_bad_type();
+  test_res_define_class_r();
+  test_res_define_var_r();
+  test_res_unpackaged();
+  test_res_index_nonconst();
+  test_res_index_oob();
+  test_res_assign_target();
+  // 第 3 段 W11：@code 限制清单与 W4 遗留口径（sema 层）。
+  test_java_subtype_no_implicit();
+  test_java_null_no_type();
+  test_java_bare_static_call_td_f_301();
+  test_java_inner_class_dot_form_ok();
+  test_java_inner_class_dollar_form_ok();
+  test_java_call_unresolved_in_sema_ok();
+  test_java_string_plus_string_sema_ok();
+  test_java_char_literal_ok();
+  test_java_null_literal_no_type();  // 第 3 段 W11：P8
+  test_java_hash_ref_subtype_no_implicit();  // 第 3 段 W11：P12
+  test_java_hash_ref_java_typed_field_ok();  // 第 3 段 W11：P12b
+  test_java_hash_ref_view_no_implicit();  // 第 3 段 W11：P4
   std::cout << "sema: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

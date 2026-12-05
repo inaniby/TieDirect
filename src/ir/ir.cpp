@@ -1,6 +1,8 @@
 // ir.cpp -- IR value/type definitions and sema -> IR conversions.
 #include "ir.h"
 
+#include <algorithm>  // std::replace
+
 namespace tiedirect {
 
 bool IrType::operator==(const IrType& other) const {
@@ -102,7 +104,7 @@ std::string IrValue::to_string() const {
 
 bool ir_op_is_terminator(IrOp op) {
   return op == IrOp::Jump || op == IrOp::Branch || op == IrOp::Return ||
-         op == IrOp::Unreachable;
+         op == IrOp::Unreachable || op == IrOp::Throw;
 }
 
 const char* ir_op_name(IrOp op) {
@@ -123,6 +125,8 @@ const char* ir_op_name(IrOp op) {
     case IrOp::Xor: return "xor";
     case IrOp::Shl: return "shl";
     case IrOp::Shr: return "shr";
+    case IrOp::BitAnd: return "bitand";
+    case IrOp::BitOr: return "bitor";
     case IrOp::Eq: return "eq";
     case IrOp::Ne: return "ne";
     case IrOp::Lt: return "lt";
@@ -156,6 +160,12 @@ const char* ir_op_name(IrOp op) {
     case IrOp::CheckCast: return "check_cast";
     case IrOp::Box: return "box";
     case IrOp::Unbox: return "unbox";
+    case IrOp::Throw: return "throw";
+    case IrOp::MoveException: return "move_exception";
+    case IrOp::CallSuper: return "call_super";
+    case IrOp::SynthNew: return "synth_new";
+    case IrOp::CallCode: return "call_code";
+    case IrOp::LoadClass: return "load_class";
   }
   return "nop";
 }
@@ -215,6 +225,50 @@ IrSignature ir_signature_from(const FunctionSignature& sig) {
   out.is_static = sig.is_static;
   out.name = sig.name;
   out.qualified_name = sig.qualified_name;
+  return out;
+}
+
+std::string ir_type_descriptor(const IrType& t) {
+  switch (t.kind) {
+    case IrTypeKind::Void: return "V";
+    case IrTypeKind::Bool: return "Z";
+    case IrTypeKind::I8:
+    case IrTypeKind::U8: return "B";
+    case IrTypeKind::I16:
+    case IrTypeKind::U16: return "S";
+    case IrTypeKind::I32:
+    case IrTypeKind::U32: return "I";
+    case IrTypeKind::I64:
+    case IrTypeKind::U64: return "J";
+    case IrTypeKind::F32: return "F";
+    case IrTypeKind::F64: return "D";
+    case IrTypeKind::Text: return "Ljava/lang/String;";
+    case IrTypeKind::Object: return "Ljava/lang/Object;";
+    case IrTypeKind::Class: {
+      std::string binary = t.qualified_name;
+      std::replace(binary.begin(), binary.end(), '.', '/');
+      return "L" + binary + ";";
+    }
+    case IrTypeKind::Array:
+      if (t.element == nullptr) return "";
+      return "[" + ir_type_descriptor(*t.element);
+    case IrTypeKind::Task:
+    case IrTypeKind::Ptr: return "";
+  }
+  return "";
+}
+
+std::string ir_signature_descriptor(const IrSignature& sig) {
+  std::string out = "(";
+  for (const IrType& p : sig.params) {
+    std::string d = ir_type_descriptor(p);
+    if (d.empty()) return "";
+    out += d;
+  }
+  out += ")";
+  std::string ret = ir_type_descriptor(sig.return_type);
+  if (ret.empty()) return "";
+  out += ret;
   return out;
 }
 

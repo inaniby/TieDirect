@@ -9,6 +9,7 @@ const char* code_form_name(CodeForm form) {
     case CodeForm::CallExpr: return "call";
     case CodeForm::Assign: return "assign";
     case CodeForm::ReturnCall: return "return";
+    case CodeForm::JavaExpr: return "java";
   }
   return "?";
 }
@@ -24,6 +25,7 @@ const char* code_ref_kind_name(CodeRefKind kind) {
     case CodeRefKind::Get: return "get";
     case CodeRefKind::Set: return "set";
     case CodeRefKind::Sys: return "sys";
+    case CodeRefKind::Error: return "error";
   }
   return "?";
 }
@@ -59,6 +61,17 @@ const char* binary_op_name(BinaryOp op) {
     case BinaryOp::Mul: return "*";
     case BinaryOp::Div: return "/";
     case BinaryOp::Mod: return "%";
+    case BinaryOp::Shl: return "<<";
+    case BinaryOp::Shr: return ">>";
+    case BinaryOp::ShrU: return ">>>";
+    case BinaryOp::AddAssign: return "+=";
+    case BinaryOp::SubAssign: return "-=";
+    case BinaryOp::MulAssign: return "*=";
+    case BinaryOp::DivAssign: return "/=";
+    case BinaryOp::ModAssign: return "%=";
+    case BinaryOp::BitAndAssign: return "&=";
+    case BinaryOp::BitOrAssign: return "|=";
+    case BinaryOp::BitXorAssign: return "^=";
   }
   return "?";
 }
@@ -463,6 +476,155 @@ class Printer {
       print_code_stmt(code);
       return;
     }
+    // ---- Java 子集（方案 A）----
+    if (auto* var = dynamic_cast<const JavaVarDecl*>(stmt)) {
+      std::string text = "JavaVar: ";
+      if (var->is_final) text += "final ";
+      text += var->name;
+      text += ": ";
+      text += var->is_var ? "var" : type_string(var->type);
+      line(text);
+      if (var->init != nullptr) {
+        ++indent_;
+        print_expr(var->init);
+        --indent_;
+      }
+      return;
+    }
+    if (auto* expr_stmt = dynamic_cast<const JavaExprStmt*>(stmt)) {
+      line("JavaExprStmt");
+      ++indent_;
+      print_expr(expr_stmt->expr);
+      --indent_;
+      return;
+    }
+    if (auto* ret = dynamic_cast<const JavaReturnStmt*>(stmt)) {
+      line("JavaReturn");
+      if (ret->expr != nullptr) {
+        ++indent_;
+        print_expr(ret->expr);
+        --indent_;
+      }
+      return;
+    }
+    if (auto* if_stmt = dynamic_cast<const JavaIfStmt*>(stmt)) {
+      line("JavaIf");
+      ++indent_;
+      line("Cond:");
+      ++indent_;
+      print_expr(if_stmt->cond);
+      --indent_;
+      line("Then:");
+      ++indent_;
+      print_stmt(if_stmt->then_block);
+      --indent_;
+      for (const JavaIfStmt::ElseIf& branch : if_stmt->else_ifs) {
+        line("ElseIf:");
+        ++indent_;
+        print_expr(branch.cond);
+        print_stmt(branch.block);
+        --indent_;
+      }
+      if (if_stmt->else_block != nullptr) {
+        line("Else:");
+        ++indent_;
+        print_stmt(if_stmt->else_block);
+        --indent_;
+      }
+      --indent_;
+      return;
+    }
+    if (auto* for_stmt = dynamic_cast<const JavaForStmt*>(stmt)) {
+      line(for_stmt->is_enhanced ? "JavaFor: enhanced" : "JavaFor: classic");
+      ++indent_;
+      if (for_stmt->is_enhanced) {
+        if (for_stmt->enhanced_var != nullptr) print_stmt(for_stmt->enhanced_var);
+        if (for_stmt->iterable != nullptr) print_expr(for_stmt->iterable);
+      } else {
+        for (const AstStmt* init : for_stmt->inits) print_stmt(init);
+        if (for_stmt->cond != nullptr) print_expr(for_stmt->cond);
+        for (const AstStmt* update : for_stmt->updates) print_stmt(update);
+      }
+      if (for_stmt->body != nullptr) print_stmt(for_stmt->body);
+      --indent_;
+      return;
+    }
+    if (auto* while_stmt = dynamic_cast<const JavaWhileStmt*>(stmt)) {
+      line("JavaWhile");
+      ++indent_;
+      print_expr(while_stmt->cond);
+      if (while_stmt->body != nullptr) print_stmt(while_stmt->body);
+      --indent_;
+      return;
+    }
+    if (auto* do_stmt = dynamic_cast<const JavaDoWhileStmt*>(stmt)) {
+      line("JavaDoWhile");
+      ++indent_;
+      if (do_stmt->body != nullptr) print_stmt(do_stmt->body);
+      print_expr(do_stmt->cond);
+      --indent_;
+      return;
+    }
+    if (dynamic_cast<const JavaBreakStmt*>(stmt) != nullptr) {
+      line("JavaBreak");
+      return;
+    }
+    if (dynamic_cast<const JavaContinueStmt*>(stmt) != nullptr) {
+      line("JavaContinue");
+      return;
+    }
+    if (auto* try_stmt = dynamic_cast<const JavaTryStmt*>(stmt)) {
+      line("JavaTry");
+      ++indent_;
+      if (try_stmt->try_block != nullptr) print_stmt(try_stmt->try_block);
+      for (const JavaTryStmt::CatchClause& clause : try_stmt->catches) {
+        std::string text = "Catch: ";
+        bool first = true;
+        for (const TypeRef* type : clause.types) {
+          if (!first) text += " | ";
+          first = false;
+          text += type_string(type);
+        }
+        text += " ";
+        text += clause.var_name;
+        line(text);
+        ++indent_;
+        if (clause.block != nullptr) print_stmt(clause.block);
+        --indent_;
+      }
+      if (try_stmt->finally_block != nullptr) {
+        line("Finally:");
+        ++indent_;
+        print_stmt(try_stmt->finally_block);
+        --indent_;
+      }
+      --indent_;
+      return;
+    }
+    if (auto* throw_stmt = dynamic_cast<const JavaThrowStmt*>(stmt)) {
+      line("JavaThrow");
+      ++indent_;
+      print_expr(throw_stmt->expr);
+      --indent_;
+      return;
+    }
+    if (auto* method = dynamic_cast<const JavaLifecycleMethod*>(stmt)) {
+      std::string text = "JavaLifecycle: ";
+      for (const std::string& mod : method->modifiers) {
+        text += mod;
+        text += " ";
+      }
+      text += method->return_type != nullptr ? type_string(method->return_type)
+                                             : "void";
+      text += " ";
+      text += method->name;
+      line(text);
+      ++indent_;
+      print_params(method->params);
+      if (method->body != nullptr) print_stmt(method->body);
+      --indent_;
+      return;
+    }
     line("<unknown stmt>");
   }
 
@@ -557,7 +719,7 @@ class Printer {
       return;
     }
     if (auto* unary = dynamic_cast<const UnaryExpr*>(expr)) {
-      line("Unary: " + unary->op);
+      line(std::string(unary->is_postfix ? "Postfix: " : "Unary: ") + unary->op);
       ++indent_;
       print_expr(unary->operand);
       --indent_;
@@ -599,6 +761,59 @@ class Printer {
         line(std::string("Ref: #") + code_ref_kind_name(ref.kind) + "<" + ref.text +
              ">");
       }
+      --indent_;
+      return;
+    }
+    // ---- Java 子集（方案 A）----
+    if (auto* ref = dynamic_cast<const JavaRefExpr*>(expr)) {
+      line(std::string("JavaRef: #") + code_ref_kind_name(ref->ref.kind) + "<" +
+           ref->ref.text + ">");
+      return;
+    }
+    if (auto* ternary = dynamic_cast<const JavaTernaryExpr*>(expr)) {
+      line("JavaTernary");
+      ++indent_;
+      print_expr(ternary->cond);
+      print_expr(ternary->then_expr);
+      print_expr(ternary->else_expr);
+      --indent_;
+      return;
+    }
+    if (auto* nw = dynamic_cast<const JavaNewExpr*>(expr)) {
+      line(std::string("JavaNew: ") + type_string(nw->type) +
+           (nw->is_array ? "[]" : "") + (nw->is_anonymous ? " (anonymous)" : ""));
+      ++indent_;
+      for (const AstExpr* arg : nw->args) print_expr(arg);
+      for (const AstExpr* size : nw->array_sizes) print_expr(size);
+      if (nw->array_init != nullptr) print_expr(nw->array_init);
+      for (const JavaAnonMethod* method : nw->anon_methods) {
+        std::string text = "AnonMethod: ";
+        for (const std::string& mod : method->modifiers) {
+          text += mod;
+          text += " ";
+        }
+        text += method->return_type != nullptr ? type_string(method->return_type)
+                                               : "void";
+        text += " ";
+        text += method->name;
+        line(text);
+        ++indent_;
+        print_params(method->params);
+        if (method->body != nullptr) print_stmt(method->body);
+        --indent_;
+      }
+      --indent_;
+      return;
+    }
+    if (auto* lambda = dynamic_cast<const JavaLambdaExpr*>(expr)) {
+      line("JavaLambda");
+      ++indent_;
+      for (const JavaLambdaExpr::LambdaParam& param : lambda->params) {
+        line("LambdaParam: " + param.name +
+             (param.type != nullptr ? ": " + type_string(param.type) : ""));
+      }
+      if (lambda->body_expr != nullptr) print_expr(lambda->body_expr);
+      if (lambda->body_block != nullptr) print_stmt(lambda->body_block);
       --indent_;
       return;
     }

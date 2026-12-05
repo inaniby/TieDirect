@@ -76,10 +76,13 @@ struct BuildOptions {
   std::string keystore_password;  // 已解析的 release 口令（文件 > 环境变量 > 空）；永不由命令行明文传入
   std::string android_jar;  // --android-jar，显式平台 jar 路径；空 = 不加载
                             // 平台 jar（W9 集成，选项 B：问候程序不受影响）
+  bool no_multidex = false;  // --no-multidex（W7）：超限仍报 TD-D-102/103
+  std::string multidex_keep;  // --multidex-keep <文件>（W7）；空 = 无 keep 文件
   int page_size = 4096;
   int min_sdk = -1;     // -1 = 取工程配置
   int target_sdk = -1;  // -1 = 取工程配置
   bool sign = true;     // --sign / --no-sign（--no-sign 只许 debug）
+  std::string carrier;  // --carrier activity|native（D-INT-80）；空 = 默认 native
 };
 
 // 工程配置 tiedirect.proj（INI；见 STAGE1-DESIGN.md §7.7 与 DECISIONS.md

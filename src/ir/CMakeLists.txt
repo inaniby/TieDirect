@@ -7,6 +7,6 @@ add_library(tiedirect_ir STATIC
   ir_verify.cpp
 )
 target_include_directories(tiedirect_ir PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
-target_link_libraries(tiedirect_ir PUBLIC tiedirect_hir)
+target_link_libraries(tiedirect_ir PUBLIC tiedirect_hir tiedirect_binding)
 target_compile_features(tiedirect_ir PUBLIC cxx_std_17)
 target_compile_options(tiedirect_ir PRIVATE -Wall -Wextra -Werror)

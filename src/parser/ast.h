@@ -35,6 +35,15 @@ struct AstExpr : AstNode {
   const void* converter_symbol = nullptr;
   // is_property_call：调用的是属性读/写（而非普通方法）。
   bool is_property_call = false;
+  // is_java_capture / java_capture_field / java_capture_type（第 3 段
+  // W3）：本节点引用的是匿名类/lambda 体外的捕获变量（标识符）或
+  // #引用点时为真；HIR 将其改写为对合成实例字段的读（字段名与类型见
+  // 此）。字段名取最内层匿名体的合成字段（"__cap_<名>" /
+  // "__capref_<N>"）；类型为 const Type*（void* 存放，与 resolved_type
+  // 同例）。
+  bool is_java_capture = false;
+  std::string java_capture_field;
+  const void* java_capture_type = nullptr;
   // is_builtin_call / builtin_name：调用内置函数（文本.输出等）。
   bool is_builtin_call = false;
   std::string builtin_name;
@@ -59,6 +68,7 @@ enum class CodeRefKind : uint8_t {
   Get,          // #get<属性>
   Set,          // #set<属性>
   Sys,          // #sys<line|source|main_pkg|time>
+  Error,        // #错误<码|信息>（第 3 段 W2：只许在 catch 块内）
 };
 
 // 一个 # 引用点。resolved_symbol / resolved_type 由语义分析
@@ -88,6 +98,8 @@ enum class CodeForm : uint8_t {
   CallExpr,    // 单个调用表达式
   Assign,      // 赋值
   ReturnCall,  // return 调用/表达式
+  JavaExpr,    // 行内 code 值位置的任意 Java 表达式（第 3 阶段 W1；
+               // 解析接受，降法待 W2/W3；sema 现按既有口径报 TD-F-504）
 };
 
 // ---------------- 类型 ----------------
@@ -373,6 +385,14 @@ struct FieldAccessExpr : AstExpr {
   // 标注字段（sema 决议写回，HIR 段才改写为 getter/setter 调用）：
   bool is_property_access = false;
   const void* accessor_symbol = nullptr;
+  // W8 资源引用注解（sema 写、HIR 读）：R.<类型>.<名> 决议为编译期
+  // 常量。标量：is_resource_ref + resource_id = 最终 ID；数组形态
+  // R.<类型>.<名>[下标]：is_resource_array + resource_array_values =
+  // 成员最终 ID，下标由外层 IndexExpr 的 IntLiteral 给出。
+  bool is_resource_ref = false;
+  bool is_resource_array = false;
+  uint32_t resource_id = 0;
+  std::vector<uint32_t> resource_array_values;
 };
 
 struct CallExpr : AstExpr {
@@ -422,6 +442,18 @@ enum class BinaryOp : uint8_t {
   Mul,      // *（80）
   Div,      // /（80）
   Mod,      // %（80）
+  Shl,      // <<（Java 子集；优先级 60，与 < > >= 同级）
+  Shr,      // >>（Java 子集）
+  ShrU,     // >>>（Java 子集）
+  // ---- Java 子集复合赋值（优先级 10，右结合；只列 §3.2 的 8 种）----
+  AddAssign,     // +=
+  SubAssign,     // -=
+  MulAssign,     // *=
+  DivAssign,     // /=
+  ModAssign,     // %=
+  BitAndAssign,  // &=
+  BitOrAssign,   // |=
+  BitXorAssign,  // ^=
 };
 
 struct BinaryExpr : AstExpr {
@@ -431,8 +463,9 @@ struct BinaryExpr : AstExpr {
 };
 
 struct UnaryExpr : AstExpr {
-  std::string op;  // 前缀 + / -
+  std::string op;  // 前缀 + / - / ! / ~ / ++ / --；后缀 ++ / -- 时 is_postfix 为真
   AstExpr* operand = nullptr;
+  bool is_postfix = false;  // Java 子集后缀 ++ / -- 用；主语言恒为 false
 };
 
 struct TupleExpr : AstExpr {
@@ -460,5 +493,179 @@ struct CodeExpr : AstExpr {
   CodeFragment fragment;
   bool has_marker = false;  // 标注字段：片段含 # 引用点
 };
+
+// ---------------- @code 方案 A：Java 子集（第 3 阶段 W1，设计 §3.2）----------------
+// 形态说明：Java 子集节点一律以 Java 前缀与结绳节点区分——sema/hir
+// 在 W1 不认识这些类型（check_stmt / lower_stmt 的缺省分支直接跳过
+// 或报降低失败），降法由 W2/W3 接管；复用的表达式节点（字面量、
+// IdentifierExpr、FieldAccessExpr、CallExpr、IndexExpr、CastExpr、
+// BelongsExpr、BinaryExpr、UnaryExpr、ArrayLiteralExpr）只作为 Java
+// 节点的子节点出现，sema/hir 不会单独下降到它们。
+// 表达式复用节点里 Java 才有的形态：BinaryOp 的 Shl/Shr/ShrU 与
+// 8 种复合赋值、UnaryExpr 的后缀 ++/--（is_postfix）。
+
+// # 引用点作 Java 表达式（#this / #名称 / #cls<…> 等，
+// 语义与 TD-F-402 口径沿用 B 的 extract_refs，不重写）。
+struct JavaRefExpr : AstExpr {
+  CodeRef ref;
+};
+
+// 三元条件表达式 cond ? then_expr : else_expr。
+struct JavaTernaryExpr : AstExpr {
+  AstExpr* cond = nullptr;
+  AstExpr* then_expr = nullptr;
+  AstExpr* else_expr = nullptr;
+};
+
+// 匿名类/lambda 方法声明（只许覆写；签名一致性由 W3 的 TD-F-510 检查）。
+struct JavaAnonMethod : AstNode {
+  std::vector<std::string> modifiers;  // public/private/protected/static/final/abstract
+  TypeRef* return_type = nullptr;      // 恒非空：void 也记为 TypeRef{"void"}
+  std::string name;
+  std::vector<Param> params;
+  BlockStmt* body = nullptr;  // Java 语句块
+};
+
+// 匿名类/lambda 捕获的一项（第 3 段 W3，sema 写回、HIR 消费）：
+// 捕获的变量提升为合成内部类的合成字段（final 语义；标识符捕获在
+// 创建点拷贝值，#引用点捕获在创建点传包围实例——D-INT-65 Direction B，
+// 体内读/写经捕获的实例直达原始字段）。field_name 为合成字段名
+// （标识符捕获 "__cap_<名>"、#引用点捕获 "__capref_<N>"——第 6 字符
+// 为 'r'，与标识符捕获的 "__cap_<名>"（第 6 字符为 '_'）永不重合）；
+// type 为合成字段的语义类型（const Type*，void* 存放，与
+// AstExpr::resolved_type 同例）：标识符捕获取变量类型，#引用点捕获
+// 取包围类类型；is_ref 为真时 ref 指向体内引用点的 CodeRef（即
+// JavaRefExpr::ref，供 HIR 在创建点求值与在体内改写为字段读）。
+// captures 按首次引用源码顺序排列（确定性字段顺序）。
+struct JavaCapture {
+  std::string name;          // 标识符捕获：变量名；#引用点捕获：空
+  const void* type = nullptr;  // 捕获值的语义类型（const Type*）
+  bool is_ref = false;
+  const CodeRef* ref = nullptr;  // is_ref 时有效
+  std::string field_name;
+};
+
+// new 表达式：对象创建 / 数组创建 / 匿名类。
+struct JavaNewExpr : AstExpr {
+  TypeRef* type = nullptr;
+  std::vector<AstExpr*> args;  // 对象创建的构造参数；数组创建时为空
+  bool is_array = false;
+  std::vector<AstExpr*> array_sizes;  // new T[n][m] 的各维尺寸；空项为 [] 空维
+  AstExpr* array_init = nullptr;  // new T[] {…} 的 ArrayLiteralExpr，可空
+  bool is_anonymous = false;
+  std::vector<JavaAnonMethod*> anon_methods;  // 匿名类体方法（解析期允许多个；个数边界由 sema 按基类型判定，见 P3-3 拓宽）
+  // ---- W3 sema 写回（匿名类边界检查通过后填；HIR 据此建合成内部类）----
+  std::string anon_base_binary;        // 匿名类基类型（二进制名，斜杠分隔）
+  std::string anon_method_name;        // 覆写的方法名（首个方法；多方法时见 anon_method_targets）
+  std::string anon_method_descriptor;  // 覆写的方法描述符（如 "()V"；首个方法）
+  // 逐方法覆写目标（与 anon_methods 一一对应；sema 写回，HIR 建合成方法用）。
+  std::vector<std::pair<std::string, std::string>> anon_method_targets;
+  std::vector<JavaCapture> anon_captures;  // 捕获（首次引用顺序）
+};
+
+// lambda 表达式：(参数) -> 表达式 或 (参数) -> { 语句 }。
+struct JavaLambdaExpr : AstExpr {
+  struct LambdaParam {
+    std::string name;
+    TypeRef* type = nullptr;  // 可空：无类型标注时由 W2 推断
+    SourceRange range;
+  };
+  std::vector<LambdaParam> params;
+  AstExpr* body_expr = nullptr;     // 单表达式体；与 body_block 二选一
+  BlockStmt* body_block = nullptr;  // 单块体
+  // ---- W3 sema 写回（目标接口推断与边界检查通过后填）----
+  std::string lambda_target_binary;      // 目标函数式接口（二进制名）
+  std::string lambda_method_name;        // 接口唯一抽象方法名
+  std::string lambda_method_descriptor;  // 接口唯一抽象方法描述符
+  std::vector<JavaCapture> lambda_captures;  // 捕获（首次引用顺序）
+};
+
+// Java 局部变量声明：[final] Type name [= init] (, name2 [= init2])*
+// 每声明项一个节点；var 形态 is_var 为真且 type 为空。
+struct JavaVarDecl : AstStmt {
+  bool is_final = false;
+  bool is_var = false;
+  TypeRef* type = nullptr;  // is_var 时为空
+  std::string name;
+  AstExpr* init = nullptr;  // 可空；is_var 时缺失报 TD-F-512
+};
+
+// Java 表达式语句（含赋值：BinaryExpr 的 Assign 家族作顶层表达式）。
+struct JavaExprStmt : AstStmt {
+  AstExpr* expr = nullptr;
+};
+
+struct JavaReturnStmt : AstStmt {
+  AstExpr* expr = nullptr;  // 可空：return;
+};
+
+struct JavaIfStmt : AstStmt {
+  AstExpr* cond = nullptr;
+  BlockStmt* then_block = nullptr;
+  struct ElseIf {
+    AstExpr* cond = nullptr;
+    BlockStmt* block = nullptr;
+    SourceRange range;
+  };
+  std::vector<ElseIf> else_ifs;
+  BlockStmt* else_block = nullptr;
+};
+
+struct JavaForStmt : AstStmt {
+  bool is_enhanced = false;
+  std::vector<AstStmt*> inits;  // 传统：JavaVarDecl / JavaExprStmt 列表，可空
+  AstExpr* cond = nullptr;      // 传统：可空（恒真）
+  std::vector<AstStmt*> updates;  // 传统：JavaExprStmt 列表（赋值/自增等）
+  JavaVarDecl* enhanced_var = nullptr;  // 增强：for (Type v : expr)
+  AstExpr* iterable = nullptr;          // 增强：被遍历表达式
+  BlockStmt* body = nullptr;
+};
+
+struct JavaWhileStmt : AstStmt {
+  AstExpr* cond = nullptr;
+  BlockStmt* body = nullptr;
+};
+
+struct JavaDoWhileStmt : AstStmt {
+  BlockStmt* body = nullptr;
+  AstExpr* cond = nullptr;
+};
+
+struct JavaBreakStmt : AstStmt {};
+struct JavaContinueStmt : AstStmt {};
+
+// try-catch-finally（finally 可空；try-with-resources 不接受，报 TD-F-504）。
+struct JavaTryStmt : AstStmt {
+  struct CatchClause {
+    std::vector<TypeRef*> types;  // 多 catch（A | B e）时多个；恒非空
+    // Sema 填：与 types 一一对应的已解析二进制名（"java/io/..."），
+    // HIR 段据此写 catch 类型描述符；解析失败时对应项为空。
+    std::vector<std::string> type_binaries;
+    std::string var_name;
+    BlockStmt* block = nullptr;
+    SourceRange range;
+  };
+  BlockStmt* try_block = nullptr;
+  std::vector<CatchClause> catches;
+  BlockStmt* finally_block = nullptr;  // 可空
+};
+
+// throw 语句：只许 throw new <已绑定异常>(…)。
+struct JavaThrowStmt : AstStmt {
+  AstExpr* expr = nullptr;  // 恒为 JavaNewExpr
+};
+
+// 生命周期覆写方法声明（@code 块内唯一允许的方法声明；
+// 签名/重复/归属检查由 W3 的 TD-F-511 做，解析层只做形态接受）。
+// 继承 AstStmt（与 EventBlockDecl 同例）：@code 块以 BlockStmt 承载，
+// 声明须能放进语句序列。
+struct JavaLifecycleMethod : AstStmt {
+  std::vector<std::string> modifiers;
+  TypeRef* return_type = nullptr;  // 可空：缺失时 W2 报签名不一致
+  std::string name;
+  std::vector<Param> params;
+  BlockStmt* body = nullptr;  // Java 语句块
+};
+
 
 }  // namespace tiedirect

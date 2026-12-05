@@ -65,7 +65,7 @@ bool contains_word(const std::string& text, const std::string& word) {
 bool CodeBResolver::fragment_is_subset(const std::string& text,
                                        SourceRange range,
                                        const std::string& file_path) {
-  // Beyond-subset shapes (design §2.5 rules 1-3) -> TD-F-504, whole block.
+  // Beyond-subset shapes (design §3.8 rules) -> TD-F-504, whole block.
   static const char* kForbiddenWords[] = {
       "if", "else", "for", "while", "switch", "try", "catch", "finally",
       "throw", "new", "class", "void", "int", "long", "float", "double",
@@ -77,8 +77,9 @@ bool CodeBResolver::fragment_is_subset(const std::string& text,
     // occurrence is beyond-subset.
     if (contains_word(text, w)) {
       diags_.error("TD-F-504",
-                   "暂不支持：@code 的该 Java 形态须走方案 A（第 3 阶段），"
-                   "第 1 阶段只接受调用表达式子集（出现“" +
+                   "暂不支持：@code 的该 Java 形态不在方案 A 子集内，"
+                   "第 3 阶段仍不支持该形态，请改用绑定声明 + 结绳代码"
+                   "（出现“" +
                        std::string(w) + "”）",
                    range, file_path);
       return false;
@@ -94,8 +95,8 @@ bool CodeBResolver::fragment_is_subset(const std::string& text,
   }
   if (depth != 0) {
     diags_.error("TD-F-504",
-                 "暂不支持：@code 块花括号不平衡（第 1 阶段只接受调用表达"
-                 "式子集）",
+                 "暂不支持：@code 块花括号不平衡，"
+                 "第 3 阶段仍不支持该形态，请改用绑定声明 + 结绳代码",
                  range, file_path);
     return false;
   }
@@ -139,6 +140,7 @@ bool CodeBResolver::resolve_ref(CodeRef& ref, const CodeBContext& ctx) {
     case CodeRefKind::Get:
     case CodeRefKind::Set: return resolve_get_set(ref, ctx);
     case CodeRefKind::Sys: return resolve_sys(ref, ctx);
+    case CodeRefKind::Error: return resolve_error(ref, ctx);
   }
   return false;
 }
@@ -160,6 +162,30 @@ bool CodeBResolver::resolve_this(CodeRef& ref, const CodeBContext& ctx) {
 }
 
 bool CodeBResolver::resolve_name(CodeRef& ref, const CodeBContext& ctx) {
+  // A 形态（第 3 段 W4）：Java 遮挡规则——词法作用域优先于成员。
+  // #名称 可解析到包围方法的局部变量/参数（合成方法的参数来源）。
+  // B 形态沿用成员优先的既有顺序（scope 为空）。
+  if (ctx.java_context && ctx.scope != nullptr) {
+    if (const Symbol* local = ctx.scope->find_local(ref.text)) {
+      // 生命周期体内（W4，TD-F-511）：包围方法的局部变量/参数无
+      // 槽位，不可引用（只许自身参数/局部变量与字段 #引用）。匿名
+      // 类/lambda 体内引用走捕获，不触发。
+      if (ctx.lifecycle_scope != nullptr && !ctx.in_anon_body) {
+        const Scope* def = ctx.scope->find_local_scope(ref.text);
+        if (def != nullptr && !def->within(ctx.lifecycle_scope)) {
+          diags_.error("TD-F-511",
+                       "生命周期方法体内不得引用包围方法的局部变量或"
+                       "参数“" +
+                           ref.text + "”（只许用字段 #引用与自身参数）",
+                       ref.range, ctx.file_path);
+          return false;
+        }
+      }
+      set_code_ref_symbol(ref, local);
+      set_code_ref_type(ref, local->type);
+      return true;
+    }
+  }
   // Name resolution order (§2.7.2): lexical scope is not available here
   // (the @code text has no scope of its own); resolve against the
   // enclosing class members first, then the file/package/import steps via
@@ -382,6 +408,58 @@ bool CodeBResolver::resolve_sys(CodeRef& ref, const CodeBContext& ctx) {
   diags_.error("TD-F-402", "未知的 #sys<" + key + ">", ref.range,
                ctx.file_path);
   return false;
+}
+
+bool CodeBResolver::resolve_error(CodeRef& ref, const CodeBContext& ctx) {
+  // #错误 only makes sense inside a catch block: there is no caught
+  // exception (and no error code) anywhere else.
+  if (ctx.catch_exception_binary.empty()) {
+    diags_.error("TD-F-402", "#错误 只许在 catch 块内使用", ref.range,
+                 ctx.file_path);
+    return false;
+  }
+  if (ref.text == "码") {
+    // Multi-catch `A | B e`: each type may map to a different code, so
+    // #错误<码> cannot fold to one constant (TD-F-402).
+    if (ctx.catch_is_multi) {
+      diags_.error("TD-F-402",
+                   "#错误<码> 在多类型 catch 中无法静态确定（各异常类型"
+                   "的错误码可能不同）",
+                   ref.range, ctx.file_path);
+      return false;
+    }
+    // The mapped code for the caught exception type (generic 1 when
+    // unmapped, BindingTable::kGenericExceptionErrorCode). Folded to a
+    // constant: the catch type is statically known.
+    int32_t code =
+        bindings_.exception_error_code(ctx.catch_exception_binary);
+    ref.const_value = std::to_string(code);
+    set_code_ref_type(ref, interner_.int32_type());
+    return true;
+  }
+  // ref.text == "信息": the caught exception's message, read at runtime
+  // via java/lang/Throwable.getMessage().
+  const ClassRecord* throwable =
+      bindings_.find_class("java/lang/Throwable");
+  if (throwable == nullptr) {
+    diags_.error("TD-F-402",
+                 "#错误<信息> 需要绑定表里的 java/lang/Throwable（绑定表"
+                 "未加载该类）",
+                 ref.range, ctx.file_path);
+    return false;
+  }
+  const MethodInfo* get_message = bindings_.find_method(
+      *throwable, "getMessage", "()Ljava/lang/String;");
+  if (get_message == nullptr) {
+    diags_.error("TD-F-402",
+                 "#错误<信息> 需要绑定表里的 "
+                 "java/lang/Throwable.getMessage()（绑定表无此方法）",
+                 ref.range, ctx.file_path);
+    return false;
+  }
+  ref.binding_id = bindings_.binding_id(*throwable, "getMessage");
+  set_code_ref_type(ref, interner_.text_type());
+  return true;
 }
 
 }  // namespace tiedirect

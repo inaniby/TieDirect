@@ -1,1 +1,0 @@
-ERROR TD-F-504 err_code_super.t:3:9 暂不支持：@code 的该 Java 形态须走方案 A（第 3 阶段），第 1 阶段只接受调用表达式子集

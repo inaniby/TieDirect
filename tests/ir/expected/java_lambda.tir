@@ -1,0 +1,51 @@
+; module 测试
+; ir_version 1
+; file 0 = 主.t
+; string 0 = "示例.主窗口$Code"
+; string 1 = "$code$0"
+; string 2 = "()V"
+class 示例.主窗口 {
+  method 创建完毕 (this: 示例.主窗口) -> 空 [vtable 0]
+}
+func 示例.主窗口.创建完毕(本对象: 示例.主窗口) -> void ; @0:1:1
+bb0: ; @0:1:1
+  store_local slot0:本对象 = param0 ; @0:1:1
+  call_code code<0>:$code$0 ; @0:1:1
+  return ; @0:1:1
+synthetic class 示例.主窗口$1 : java.lang.Object implements java.lang.Runnable {
+  ; super_ctor_args 0
+}
+func 示例.主窗口$1.run(本对象: 示例.主窗口$1) -> void ; @0:1:1
+bb0: ; @0:1:1
+  store_local slot0:本对象 = param0 ; @0:1:1
+  return ; @0:1:1
+synthetic class 示例.主窗口$2 : java.lang.Object implements com.example.IntSupplier {
+  ; super_ctor_args 0
+}
+func 示例.主窗口$2.get(本对象: 示例.主窗口$2) -> i32 ; @0:1:1
+bb0: ; @0:1:1
+  store_local slot0:本对象 = param0 ; @0:1:1
+  return 42 ; @0:1:1
+synthetic class 示例.主窗口$3 : java.lang.Object implements android.view.View$OnClickListener {
+  ; super_ctor_args 0
+}
+func 示例.主窗口$3.onClick(本对象: 示例.主窗口$3, v: android.view.View) -> void ; @0:1:1
+bb0: ; @0:1:1
+  store_local slot0:本对象 = param0 ; @0:1:1
+  store_local slot1:v = param1 ; @0:1:1
+  %t0: android.view.View = load_local slot1:v ; @0:1:1
+  return ; @0:1:1
+code holder 示例.主窗口$Code {
+func 示例.主窗口$Code.$code$0() -> void ; @0:1:1
+bb0: ; @0:1:1
+  %t0: 示例.主窗口$1 = synth_new 示例.主窗口$1 ; @0:1:1
+  store_local slot0:r#0 = %t0 ; @0:1:1
+  %t1: 示例.主窗口$2 = synth_new 示例.主窗口$2 ; @0:1:1
+  store_local slot1:s#1 = %t1 ; @0:1:1
+  store_local slot2:view#2 = 空 ; @0:1:1
+  %t2: android.view.View = load_local slot2:view#2 ; @0:1:1
+  check_null %t2 ; @0:1:1
+  %t3: 示例.主窗口$3 = synth_new 示例.主窗口$3 ; @0:1:1
+  call_binding bind3:setOnClickListener %t2, %t3 (this: android.view.View, android.view.View, android.view.View$OnClickListener) -> 空 ; @0:1:1
+  return ; @0:1:1
+}

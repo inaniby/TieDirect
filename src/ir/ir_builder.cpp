@@ -2,6 +2,7 @@
 #include "ir_builder.h"
 
 #include <algorithm>
+#include <set>
 
 #include "sema/ast_util.h"
 
@@ -11,6 +12,39 @@ namespace {
 
 // Diagnostic code for HIR -> IR lowering failures.
 constexpr const char* kLowerCode = "TD-I-102";
+
+// Stage-3 W6: simple name of the JS bridge class for a Tie object
+// type -- the first class up the base chain (starting at the
+// argument's own class) that declares an @JavascriptInterface method.
+// "" when the type is not a Tie class with JS methods: a plain Java
+// object needs no wrap (it is already Java), and a Tie class without
+// JS methods is not a bridge. The declaring class supplies the name
+// because the DEX morph is generated per declaring class.
+std::string js_bridge_simple_name(const HirModule* hir, const Type* type) {
+  if (hir == nullptr || type == nullptr || type->kind != TypeKind::Class)
+    return "";
+  std::string qn = type->qualified_name;
+  std::vector<std::string> seen;
+  while (!qn.empty()) {
+    if (std::find(seen.begin(), seen.end(), qn) != seen.end())
+      return "";  // base cycle: fail closed
+    seen.push_back(qn);
+    const HirClass* hc = nullptr;
+    for (const auto& c : hir->classes)
+      if (c->qualified_name == qn) {
+        hc = c.get();
+        break;
+      }
+    if (hc == nullptr) return "";
+    for (const auto& m : hc->methods)
+      if (m->is_js_interface) {
+        size_t dot = qn.rfind('.');
+        return dot == std::string::npos ? qn : qn.substr(dot + 1);
+      }
+    qn = hc->base_name;
+  }
+  return "";
+}
 
 bool is_void(const IrType& t) { return t.kind == IrTypeKind::Void; }
 
@@ -52,7 +86,10 @@ bool is_carrier_trigger_builtin(const std::string& name) {
   return name == "td_request_permission" ||
          name == "td_check_permission" ||
          name == "td_should_show_rationale" ||
-         name == "td_register_receiver";
+         name == "td_register_receiver" ||
+         // 第 3 段 W6：启动活动并等待返回也需要 Activity 载体（即使
+         // 用户未订阅 获得返回数据，运行时仍须 Activity 实例发请求）。
+         name == "td_start_activity_for_result";
 }
 
 }  // namespace
@@ -76,6 +113,64 @@ std::unique_ptr<IrModule> IrBuilder::build() {
       lower_function(*cls->init_function);
     for (const auto& fn : cls->methods) lower_function(*fn);
   }
+  // Synthetic inner classes (stage-3 W3): lower each functional method
+  // into the synthetic class's own methods list (not module_->functions).
+  for (const auto& sc : hir_->synthetic_classes) {
+    IrSyntheticClass ir_sc = build_synthetic_class(*sc);
+    for (const auto& fn : sc->methods) {
+      IrFunction irfn;
+      lower_function(*fn, &irfn);
+      if (failed_) return nullptr;
+      ir_sc.methods.push_back(std::move(irfn));
+    }
+    module_->synthetic_classes.push_back(std::move(ir_sc));
+  }
+  // @code 合成方法持有类（第 3 段 W4）：每持有类的方法降入自己的
+  // methods 表（不进 module_->functions——原生后端不编译持有类，
+  // 它们含 Java 操作，只走 DEX 路径）。
+  for (const auto& holder : hir_->code_holders) {
+    IrCodeHolder ir_holder;
+    ir_holder.qualified_name = holder->name;
+    ir_holder.range = holder->range;
+    for (const auto& fn : holder->methods) {
+      IrFunction irfn;
+      lower_function(*fn, &irfn);
+      if (failed_) return nullptr;
+      ir_holder.methods.push_back(std::move(irfn));
+    }
+    module_->code_holders.push_back(std::move(ir_holder));
+  }
+  if (failed_) return nullptr;
+
+  // Bound Java classes named by `new` (stage-3 W2): add external stubs
+  // so the verifier's Alloc check (class must be in the module table)
+  // accepts them. Added here, before the final sort, so class_by_name_
+  // pointers stay valid.
+  for (const std::string& name : external_classes_) {
+    if (class_by_name_.count(name) != 0) continue;
+    IrClass stub;
+    stub.qualified_name = name;
+    stub.is_external = true;
+    module_->classes.push_back(stub);
+  }
+
+  // JS trampoline synthesis (stage-3 W6): one native forwarder per JS
+  // interface method, before the final sort (the trampolines sort with
+  // the rest by qualified_name). A trampoline is a plain native
+  // function -- never a DEX method, never a lifecycle override -- whose
+  // JNI parameters are (JNIEnv* env, jclass clazz, jlong handle, ...).
+  // Body (single block): store the incoming params into their slots
+  // (calls clobber the argument registers, so params are slot-backed,
+  // §3.4 rule 3), convert each Text argument from jstring via
+  // td_js_arg_string, call the Tie method with the handle as `this`
+  // (an i64 in x0 is the object pointer; the Call signature is built
+  // from the actual operand types, like the builtin path in
+  // lower_call_expr), and convert a Text result back via
+  // td_js_result_string. Non-Text values pass through unchanged
+  // (float/double keep their d registers; the layout is driven by the
+  // trampoline signature, so the types must match the JNI ABI:
+  // Text -> Ptr (jstring), everything else keeps its Tie type).
+  synthesize_js_trampolines();
   if (failed_) return nullptr;
 
   std::sort(module_->classes.begin(), module_->classes.end(),
@@ -93,6 +188,237 @@ std::unique_ptr<IrModule> IrBuilder::build() {
   return std::move(module_);
 }
 
+void IrBuilder::synthesize_js_trampolines() {
+  // Collect first: synthesis appends to module_->functions, which
+  // would invalidate the iteration.
+  std::vector<const IrFunction*> js_methods;
+  for (const IrFunction& fn : module_->functions)
+    if (fn.is_js_interface) js_methods.push_back(&fn);
+  if (js_methods.empty()) return;
+
+  IrType ptr_type;
+  ptr_type.kind = IrTypeKind::Ptr;
+  IrType i64_type;
+  i64_type.kind = IrTypeKind::I64;
+  IrType text_type;
+  text_type.kind = IrTypeKind::Text;
+
+  for (const IrFunction* fn : js_methods) {
+    // Sema (TD-D-116) already proved every JS parameter / return is a
+    // Java primitive, String, or void; ir_type_descriptor returns ""
+    // for anything else (Ptr/Task), which must never reach here.
+    std::string jni_sig = "(J";
+    for (const IrType& p : fn->signature.params) {
+      std::string d = ir_type_descriptor(p);
+      if (d.empty()) {
+        error(fn->range, "内部错误：JS 接口方法参数无 JNI 描述符（应由 "
+                         "TD-D-116 拦截）");
+        return;
+      }
+      jni_sig += d;
+    }
+    jni_sig += ")";
+    std::string ret_desc = ir_type_descriptor(fn->signature.return_type);
+    if (ret_desc.empty()) {
+      error(fn->range,
+            "内部错误：JS 接口方法返回值无 JNI 描述符（应由 TD-D-116 "
+            "拦截）");
+      return;
+    }
+    jni_sig += ret_desc;
+
+    IrFunction tramp;
+    tramp.qualified_name =
+        fn->class_name + ".__td_js_trampoline_" + fn->signature.name;
+    tramp.class_name = fn->class_name;
+    tramp.range = fn->range;
+    tramp.is_js_trampoline = true;
+    tramp.js_method_name = fn->signature.name;
+    tramp.js_jni_signature = jni_sig;
+
+    // Trampoline signature: (env, clazz, handle, mapped args...).
+    IrSignature sig;
+    sig.name = tramp.qualified_name;
+    sig.has_this = false;
+    sig.return_type = fn->signature.return_type.kind == IrTypeKind::Text
+                          ? ptr_type
+                          : fn->signature.return_type;
+    sig.params.push_back(ptr_type);  // JNIEnv*
+    sig.params.push_back(ptr_type);  // jclass
+    sig.params.push_back(i64_type);  // handle
+    for (const IrType& p : fn->signature.params)
+      sig.params.push_back(p.kind == IrTypeKind::Text ? ptr_type : p);
+    tramp.signature = sig;
+
+    // Params mirror the signature, slots 0..N (env 0, clazz 1, handle
+    // 2, mapped args 3+). Names after the handle come from the Tie
+    // method (its params[0] is `this`, so declared param i is at
+    // params[i+1]).
+    IrParam env_p;
+    env_p.name = "env";
+    env_p.type = ptr_type;
+    env_p.slot = 0;
+    tramp.params.push_back(env_p);
+    IrParam clazz_p;
+    clazz_p.name = "clazz";
+    clazz_p.type = ptr_type;
+    clazz_p.slot = 1;
+    tramp.params.push_back(clazz_p);
+    IrParam handle_p;
+    handle_p.name = "handle";
+    handle_p.type = i64_type;
+    handle_p.slot = 2;
+    tramp.params.push_back(handle_p);
+    for (size_t i = 1; i < fn->params.size(); ++i) {
+      IrParam p;
+      p.name = fn->params[i].name;
+      p.type = fn->params[i].type.kind == IrTypeKind::Text
+                   ? ptr_type
+                   : fn->params[i].type;
+      p.slot = static_cast<uint32_t>(i + 2);
+      tramp.params.push_back(p);
+    }
+
+    uint32_t next_temp = 0;
+    auto new_temp = [&]() { return next_temp++; };
+    auto temp_value = [](uint32_t id, const IrType& ty) {
+      IrValue v;
+      v.kind = IrValue::Kind::Temp;
+      v.id = id;
+      v.type = ty;
+      return v;
+    };
+    auto param_value = [](uint32_t slot, const IrType& ty) {
+      IrValue v;
+      v.kind = IrValue::Kind::Param;
+      v.id = slot;
+      v.type = ty;
+      return v;
+    };
+    auto load_local = [&](uint32_t slot, const IrType& ty) {
+      IrInstruction ld;
+      ld.op = IrOp::LoadLocal;
+      ld.slot = slot;
+      ld.result = temp_value(new_temp(), ty);
+      ld.range = fn->range;
+      return ld;
+    };
+
+    IrBasicBlock bb;
+    bb.id = 0;
+    bb.range = fn->range;
+    // Entry: copy incoming parameters into their slots.
+    for (const IrParam& p : tramp.params) {
+      IrInstruction st;
+      st.op = IrOp::StoreLocal;
+      st.slot = p.slot;
+      st.operands.push_back(param_value(p.slot, p.type));
+      st.range = fn->range;
+      bb.instructions.push_back(st);
+    }
+    // env is used by every conversion call: load it once (the temp
+    // stays live across the calls; the register allocator spills or
+    // keeps it in a callee-saved register).
+    IrInstruction env_ld = load_local(0, ptr_type);
+    IrValue env = env_ld.result;
+    bb.instructions.push_back(env_ld);
+    // handle is the receiver of the Tie call.
+    IrInstruction handle_ld = load_local(2, i64_type);
+    IrValue handle = handle_ld.result;
+    bb.instructions.push_back(handle_ld);
+
+    // Convert the arguments. Trampoline param slot for declared Tie
+    // param i (0-based) is 3 + i.
+    std::vector<IrValue> call_args;
+    call_args.push_back(handle);
+    std::vector<IrType> call_param_types;
+    call_param_types.push_back(i64_type);
+    for (size_t i = 0; i < fn->signature.params.size(); ++i) {
+      const IrType& tie_ty = fn->signature.params[i];
+      uint32_t slot = static_cast<uint32_t>(3 + i);
+      if (tie_ty.kind == IrTypeKind::Text) {
+        // jstring (Ptr) -> TdString* (Text).
+        IrInstruction jstr_ld = load_local(slot, ptr_type);
+        IrValue jstr = jstr_ld.result;
+        bb.instructions.push_back(jstr_ld);
+        IrInstruction conv;
+        conv.op = IrOp::CallNative;
+        conv.symbol = "td_js_arg_string";
+        IrSignature csig;
+        csig.name = "td_js_arg_string";
+        csig.return_type = text_type;
+        csig.params.push_back(ptr_type);
+        csig.params.push_back(ptr_type);
+        conv.signature = csig;
+        conv.has_signature = true;
+        conv.result = temp_value(new_temp(), text_type);
+        conv.operands.push_back(env);
+        conv.operands.push_back(jstr);
+        conv.range = fn->range;
+        call_args.push_back(conv.result);
+        call_param_types.push_back(text_type);
+        bb.instructions.push_back(conv);
+      } else {
+        IrInstruction ld = load_local(slot, tie_ty);
+        call_args.push_back(ld.result);
+        call_param_types.push_back(tie_ty);
+        bb.instructions.push_back(ld);
+      }
+    }
+
+    // Call the Tie method (direct Call; the handle is `this`).
+    IrInstruction call;
+    call.op = IrOp::Call;
+    call.symbol = fn->qualified_name;
+    IrSignature call_sig;
+    call_sig.name = fn->qualified_name;
+    call_sig.return_type = fn->signature.return_type;
+    call_sig.params = call_param_types;
+    call.signature = call_sig;
+    call.has_signature = true;
+    call.operands = call_args;
+    call.range = fn->range;
+    const bool is_void_ret =
+        fn->signature.return_type.kind == IrTypeKind::Void;
+    IrValue call_result;
+    if (!is_void_ret) {
+      call.result = temp_value(new_temp(), fn->signature.return_type);
+      call_result = call.result;
+    }
+    bb.instructions.push_back(call);
+
+    // Return: convert a Text result back to jstring; anything else
+    // passes through (float/double keep their d registers).
+    IrInstruction ret;
+    ret.op = IrOp::Return;
+    ret.range = fn->range;
+    if (fn->signature.return_type.kind == IrTypeKind::Text) {
+      IrInstruction conv;
+      conv.op = IrOp::CallNative;
+      conv.symbol = "td_js_result_string";
+      IrSignature csig;
+      csig.name = "td_js_result_string";
+      csig.return_type = ptr_type;
+      csig.params.push_back(ptr_type);
+      csig.params.push_back(text_type);
+      conv.signature = csig;
+      conv.has_signature = true;
+      conv.result = temp_value(new_temp(), ptr_type);
+      conv.operands.push_back(env);
+      conv.operands.push_back(call_result);
+      conv.range = fn->range;
+      ret.operands.push_back(conv.result);
+      bb.instructions.push_back(conv);
+    } else if (!is_void_ret) {
+      ret.operands.push_back(call_result);
+    }
+    bb.instructions.push_back(ret);
+
+    tramp.blocks.push_back(std::move(bb));
+    module_->functions.push_back(std::move(tramp));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Class table (incl. vtable slots)
 // ---------------------------------------------------------------------------
@@ -100,6 +426,135 @@ std::unique_ptr<IrModule> IrBuilder::build() {
 const IrClass* IrBuilder::find_class(const std::string& qualified_name) const {
   auto it = class_by_name_.find(qualified_name);
   return it == class_by_name_.end() ? nullptr : it->second;
+}
+
+// D-INT-56: walk the base chain; true when it reaches the Tiecode
+// Activity base (结绳.安卓.活动 or 活动). The cycle guard is
+// defensive (Sema rejects cyclic bases, but the IR builder must not
+// loop forever on a malformed module).
+bool IrBuilder::class_is_activity(const std::string& qualified_name) const {
+  std::set<std::string> seen;
+  const IrClass* cls = find_class(qualified_name);
+  while (cls != nullptr) {
+    if (cls->base_name == "结绳.安卓.活动" || cls->base_name == "活动")
+      return true;
+    if (!seen.insert(cls->qualified_name).second) return false;
+    cls = find_class(cls->base_name);
+  }
+  return false;
+}
+
+// D-INT-66: an Activity `this` field access in a native function must
+// go to the carrier (the canonical store for Activity fields), not
+// the native object's stale copy. Only native functions whose class
+// is an Activity qualify; DEX methods already target the carrier
+// (iget/iput), and float/double fields are excluded (no bitcast op
+// yet to move their raw bits through an i64).
+bool IrBuilder::activity_field_redirectable(
+    const FuncState& st, const IrType& field_type) const {
+  if (st.is_dex) return false;
+  if (st.fn == nullptr) return false;
+  if (!class_is_activity(st.fn->class_name)) return false;
+  if (field_type.kind == IrTypeKind::F32 ||
+      field_type.kind == IrTypeKind::F64) {
+    return false;
+  }
+  return true;
+}
+
+IrValue IrBuilder::emit_carrier_field_get(FuncState& st,
+                                          const std::string& field_name,
+                                          const IrType& field_type,
+                                          const SourceRange& range) {
+  uint32_t name_id = intern_string(field_name);
+  std::string sig = ir_type_descriptor(field_type);
+  uint32_t sig_id = intern_string(sig);
+  bool is_text = field_type.kind == IrTypeKind::Text;
+  std::string helper =
+      is_text ? "td_activity_field_get_text" : "td_activity_field_get";
+  IrInstruction call;
+  call.op = IrOp::CallNative;
+  call.symbol = helper;
+  call.result = new_temp(st, field_type, range);
+  IrValue name_v;
+  name_v.kind = IrValue::Kind::ConstInt;
+  name_v.type = i32_type();
+  name_v.int_value = static_cast<int64_t>(name_id);
+  IrValue sig_v;
+  sig_v.kind = IrValue::Kind::ConstInt;
+  sig_v.type = i32_type();
+  sig_v.int_value = static_cast<int64_t>(sig_id);
+  call.operands.push_back(name_v);
+  call.operands.push_back(sig_v);
+  IrSignature csig;
+  csig.name = helper;
+  csig.return_type = field_type;
+  csig.params.push_back(i32_type());
+  csig.params.push_back(i32_type());
+  call.signature = csig;
+  call.has_signature = true;
+  call.range = range;
+  IrValue out = call.result;
+  emit(st, call);
+  return out;
+}
+
+void IrBuilder::emit_carrier_field_set(FuncState& st,
+                                       const std::string& field_name,
+                                       const IrType& field_type, IrValue value,
+                                       const SourceRange& range) {
+  uint32_t name_id = intern_string(field_name);
+  std::string sig = ir_type_descriptor(field_type);
+  uint32_t sig_id = intern_string(sig);
+  bool is_text = field_type.kind == IrTypeKind::Text;
+  std::string helper =
+      is_text ? "td_activity_field_set_text" : "td_activity_field_set";
+  // Widen integers to i64 so the helper (which takes an int64_t)
+  // reads a clean 64-bit value: a bare i32 in a w register leaves
+  // the upper half of x2 unspecified (AAPCS64). Pointers and i64
+  // already fill the register.
+  IrValue wide = value;
+  if (field_type.kind == IrTypeKind::Bool ||
+      field_type.kind == IrTypeKind::I8 ||
+      field_type.kind == IrTypeKind::U8 ||
+      field_type.kind == IrTypeKind::I16 ||
+      field_type.kind == IrTypeKind::U16 ||
+      field_type.kind == IrTypeKind::I32 ||
+      field_type.kind == IrTypeKind::U32) {
+    IrType i64;
+    i64.kind = IrTypeKind::I64;
+    IrInstruction conv;
+    conv.op = IrOp::Conv;
+    conv.result = new_temp(st, i64, range);
+    conv.operands.push_back(value);
+    conv.range = range;
+    wide = conv.result;
+    emit(st, conv);
+  }
+  IrInstruction call;
+  call.op = IrOp::CallNative;
+  call.symbol = helper;
+  IrValue name_v;
+  name_v.kind = IrValue::Kind::ConstInt;
+  name_v.type = i32_type();
+  name_v.int_value = static_cast<int64_t>(name_id);
+  IrValue sig_v;
+  sig_v.kind = IrValue::Kind::ConstInt;
+  sig_v.type = i32_type();
+  sig_v.int_value = static_cast<int64_t>(sig_id);
+  call.operands.push_back(name_v);
+  call.operands.push_back(sig_v);
+  call.operands.push_back(wide);
+  IrSignature csig;
+  csig.name = helper;
+  csig.return_type.kind = IrTypeKind::Void;
+  csig.params.push_back(i32_type());
+  csig.params.push_back(i32_type());
+  csig.params.push_back(wide.type);
+  call.signature = csig;
+  call.has_signature = true;
+  call.range = range;
+  emit(st, call);
 }
 
 void IrBuilder::build_class_table() {
@@ -378,8 +833,21 @@ IrValue IrBuilder::this_value(FuncState& st, const SourceRange& range) {
   uint32_t slot = lookup_slot(st, "本对象", range);
   if (failed_) return IrValue{};
   IrType type;
+  // 槽位类型为准（第 3 段 W4）：$code 合成方法的接收者参数是包围类
+  // 类型，而函数所属类是持有类；用 fn->class_name 会与槽位类型不符
+  // （校验器 load_local 检查要求结果类型 == 槽位类型）。普通方法
+  // 两者相同，无变化；槽位非参数时（被 Java 局部遮挡，极罕见）退回
+  // 旧行为。
   type.kind = IrTypeKind::Class;
   type.qualified_name = st.fn->class_name;
+  if (st.ir != nullptr) {
+    for (const IrParam& p : st.ir->params) {
+      if (p.slot == slot) {
+        type = p.type;
+        break;
+      }
+    }
+  }
   return load_local(st, slot, type, range);
 }
 
@@ -392,6 +860,17 @@ uint32_t IrBuilder::intern_string(const std::string& text) {
 
 IrValue IrBuilder::string_value(FuncState& st, uint32_t string_id,
                                 const SourceRange& range) {
+  if (st.is_dex) {
+    // 第 3 段 W4：DEX 方法内的字符串字面量是 java.lang.String，
+    // 降为 IrValue StringLit（DEX 编译器发 const-string）；不是
+    // 结绳 Text，不走 CallNative td_string_from_utf8。
+    IrValue v;
+    v.kind = IrValue::Kind::StringLit;
+    v.id = string_id;
+    v.type.kind = IrTypeKind::Class;
+    v.type.qualified_name = "java.lang.String";
+    return v;
+  }
   // String literals are materialised by the runtime helper
   // td_string_from_utf8(table_id) (§4.7).
   IrInstruction call;
@@ -430,9 +909,32 @@ void IrBuilder::check_null(FuncState& st, const IrValue& value,
 // Function lowering
 // ---------------------------------------------------------------------------
 
-void IrBuilder::lower_function(const HirFunction& fn) {
+IrSyntheticClass IrBuilder::build_synthetic_class(
+    const HirSyntheticClass& sc) {
+  IrSyntheticClass out;
+  out.qualified_name = sc.name;
+  out.super_name = sc.super_name;
+  out.interfaces = sc.interfaces;
+  for (const HirSyntheticClass::CapturedField& f : sc.captured_fields) {
+    IrField nf;
+    nf.name = f.name;
+    nf.type = ir_type_from(f.type);
+    nf.is_static = false;
+    out.captured_fields.push_back(nf);
+  }
+  out.super_ctor_arg_count = sc.super_ctor_arg_count;
+  for (const Type* t : sc.super_ctor_arg_types)
+    out.super_ctor_arg_types.push_back(ir_type_from(t));
+  out.range = sc.range;
+  return out;
+}
+
+void IrBuilder::lower_function(const HirFunction& fn, IrFunction* out) {
   FuncState st;
   st.fn = &fn;
+  // 第 3 段 W4：DEX 方法 = 合成类/$code 持有类方法（out 非空）或
+  // 生命周期覆写（is_lifecycle_override）；其余为原生结绳方法。
+  st.is_dex = (out != nullptr) || fn.is_lifecycle_override;
   IrFunction irfn;
   irfn.qualified_name = fn.qualified_name;
   irfn.class_name = fn.class_name;
@@ -440,6 +942,8 @@ void IrBuilder::lower_function(const HirFunction& fn) {
   irfn.range = fn.range;
   irfn.is_event_handler = fn.is_event_handler;
   irfn.is_init = fn.is_init;
+  irfn.is_lifecycle_override = fn.is_lifecycle_override;
+  irfn.is_js_interface = fn.is_js_interface;  // 第 3 段 W5
   // Slots: parameters first. HIR convention: for instance methods
   // (signature.has_this) param_names[0] is `本对象` and the signature's
   // params list excludes it, so the i-th real parameter is
@@ -506,7 +1010,10 @@ void IrBuilder::lower_function(const HirFunction& fn) {
     }
   }
   if (failed_) return;
-  module_->functions.push_back(std::move(irfn));
+  if (out != nullptr)
+    *out = std::move(irfn);
+  else
+    module_->functions.push_back(std::move(irfn));
 }
 
 void IrBuilder::lower_stmt_list(
@@ -567,6 +1074,21 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
         return;
       }
       if (stmt.target->kind == HirExpr::Kind::FieldRead) {
+        // D-INT-66: an Activity `this` field write in a native
+        // function goes to the carrier, not the native object's
+        // stale copy (V15/V17). The carrier helper needs no object
+        // value, so skip the object lowering + null check here.
+        // The field's type comes from the assigned value: the
+        // target's own type is Void (an assignment has no value),
+        // so ir_type_from(stmt.target->type) would give "V".
+        if (stmt.target->object != nullptr &&
+            stmt.target->object->kind == HirExpr::Kind::Local &&
+            stmt.target->object->name == "本对象" &&
+            activity_field_redirectable(st, value.type)) {
+          emit_carrier_field_set(st, stmt.target->name, value.type, value,
+                                 stmt.range);
+          return;
+        }
         IrValue object = lower_expr(*stmt.target->object, st);
         if (failed_) return;
         check_null(st, object, stmt.range);
@@ -589,13 +1111,36 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
       return;
     }
     case HirStmt::Kind::Return: {
+      // Evaluate the return value first, then run the finally blocks
+      // of enclosing try entries (innermost first) before returning
+      // (Java semantics). The value is parked in the innermost try's
+      // pending-return slot so the finally code cannot clobber it; a
+      // return inside a finally overwrites the same slot (finally's
+      // return wins) and closes the block, so the outer return below
+      // is skipped via current_closed.
       IrInstruction ret;
       ret.op = IrOp::Return;
       ret.range = stmt.range;
       if (stmt.expr != nullptr) {
         IrValue value = lower_expr(*stmt.expr, st);
         if (failed_) return;
+        if (!st.tries.empty()) {
+          uint32_t slot = return_slot_for(st, stmt.range);
+          if (failed_) return;
+          if (slot != 0) {
+            store_local(st, slot, value, stmt.range);
+            run_finallys_for_exit(st, stmt.range, -1);
+            if (current_closed(st)) return;
+            IrValue saved = load_local(st, slot, value.type, stmt.range);
+            ret.operands.push_back(saved);
+            emit(st, ret);
+            return;
+          }
+        }
         ret.operands.push_back(value);
+      } else if (!st.tries.empty()) {
+        run_finallys_for_exit(st, stmt.range, -1);
+        if (current_closed(st)) return;
       }
       emit(st, ret);
       return;
@@ -1045,7 +1590,16 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
         case HirStmt::LoopKind::Cond: {
           cond_bb = new_block(st, stmt.range);
           uint32_t body_bb = new_block(st, stmt.range);
-          step_bb = cond_bb;  // continue goes back to the condition
+          // Classic-for updates (stage-3 W4): a real step block;
+          // Continue jumps there (finallys run inline first, then
+          // updates, then the condition -- Java order). No step
+          // statement: the step block is the condition block, as before.
+          bool has_step = stmt.loop_step_stmt != nullptr;
+          if (has_step) {
+            step_bb = new_block(st, stmt.range);
+          } else {
+            step_bb = cond_bb;  // continue goes back to the condition
+          }
           jump_to(st, cond_bb, stmt.range);
           st.current_block = cond_bb;
           IrValue cond = lower_expr(*stmt.loop_cond, st);
@@ -1069,7 +1623,12 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
           if (stmt.loop_body != nullptr) lower_block(*stmt.loop_body, st);
           st.loops.pop_back();
           st.scopes.pop_back();
-          fallthrough_to(st, cond_bb, stmt.range);
+          fallthrough_to(st, step_bb, stmt.range);
+          if (has_step) {
+            st.current_block = step_bb;
+            lower_block(*stmt.loop_step_stmt, st);
+            fallthrough_to(st, cond_bb, stmt.range);
+          }
           break;
         }
       }
@@ -1081,7 +1640,14 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
         error(stmt.range, "内部错误：循环外出现退出循环（Sema 应已报错）");
         return;
       }
-      jump_to(st, st.loops.back().first, stmt.range);
+      uint32_t target = st.loops.back().first;
+      // A break only runs the finallys of try entries entered inside
+      // the target loop (loop_depth == current loop depth); a try
+      // outside the loop is not exited by the break.
+      run_finallys_for_exit(st, stmt.range,
+                            static_cast<int>(st.loops.size()));
+      if (current_closed(st)) return;
+      jump_to(st, target, stmt.range);
       return;
     }
     case HirStmt::Kind::Continue: {
@@ -1089,7 +1655,39 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
         error(stmt.range, "内部错误：循环外出现跳过循环（Sema 应已报错）");
         return;
       }
-      jump_to(st, st.loops.back().second, stmt.range);
+      uint32_t target = st.loops.back().second;
+      run_finallys_for_exit(st, stmt.range,
+                            static_cast<int>(st.loops.size()));
+      if (current_closed(st)) return;
+      jump_to(st, target, stmt.range);
+      return;
+    }
+    case HirStmt::Kind::Try:
+      lower_try_stmt(stmt, st);
+      return;
+    case HirStmt::Kind::Throw: {
+      // `throw <expr>`: the exception value is thrown as-is. The
+      // enclosing try regions (recorded by lower_try_stmt) route it to
+      // the matching catch handler; the finally is run by the DEX
+      // catch-all handler, not inlined here. `throw null` throws a
+      // null reference (Java semantics: the runtime turns it into a
+      // NullPointerException at the throw site).
+      IrValue value;
+      if (stmt.expr != nullptr) {
+        value = lower_expr(*stmt.expr, st);
+        if (failed_) return;
+      } else {
+        // `throw` with no expression (should not happen after Sema;
+        // `throw null` lowers its NullLit normally): a null object ref.
+        IrType obj;
+        obj.kind = IrTypeKind::Object;
+        value = zero_value(obj, stmt.range);
+      }
+      IrInstruction th;
+      th.op = IrOp::Throw;
+      th.range = stmt.range;
+      th.operands.push_back(value);
+      emit(st, th);
       return;
     }
     case HirStmt::Kind::Subscribe: {
@@ -1199,6 +1797,9 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
     case HirStmt::Kind::CodeCall:
       lower_code_call(stmt, st);
       return;
+    case HirStmt::Kind::CodeMethodCall:
+      lower_code_method_call(stmt, st);
+      return;
     case HirStmt::Kind::StoreField: {
       IrValue object = lower_expr(*stmt.target, st);
       IrValue value = lower_expr(*stmt.expr, st);
@@ -1270,9 +1871,17 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       IrInstruction na;
       na.op = IrOp::NewArray;
       na.result = new_temp(st, ir_type_from(e.type), e.range);
-      na.operands.push_back(
-          const_int(static_cast<int64_t>(e.elements.size()), i32_type(),
-                    e.range));
+      // `new T[n]`（第 3 段 W4）：长度为运行时值；字面量形态长度即
+      // 元素数量。
+      if (e.length != nullptr) {
+        IrValue len = lower_expr(*e.length, st);
+        if (failed_) return IrValue{};
+        na.operands.push_back(len);
+      } else {
+        na.operands.push_back(
+            const_int(static_cast<int64_t>(e.elements.size()), i32_type(),
+                      e.range));
+      }
       na.range = e.range;
       IrValue arr = na.result;
       emit(st, na);
@@ -1291,11 +1900,28 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       return arr;
     }
     case HirExpr::Kind::Local: {
+      // `本对象`（含 Java `this`，第 3 段 W3 降为它）：按函数所属类取
+      // 值（this_value）——Sema 把 Java `this` 定为包围类类型，但合
+      // 成方法内运行时的接收者是合成实例（0 号槽的类型）；用槽位类
+      // 型加载，校验器的 load_local 检查（结果类型 == 槽位类型）才
+      // 成立。普通方法内两者相同，无变化。
+      if (e.name == "本对象") return this_value(st, e.range);
       uint32_t slot = lookup_slot(st, e.name, e.range);
       if (failed_) return IrValue{};
       return load_local(st, slot, ir_type_from(e.type), e.range);
     }
     case HirExpr::Kind::FieldRead: {
+      // D-INT-66: an Activity `this` field read in a native function
+      // goes to the carrier, not the native object's stale copy
+      // (V15/V17). The carrier helper needs no object value, so skip
+      // the object lowering + null check here.
+      if (e.object != nullptr &&
+          e.object->kind == HirExpr::Kind::Local &&
+          e.object->name == "本对象" &&
+          activity_field_redirectable(st, ir_type_from(e.type))) {
+        return emit_carrier_field_get(st, e.name, ir_type_from(e.type),
+                                      e.range);
+      }
       IrValue object = lower_expr(*e.object, st);
       if (failed_) return IrValue{};
       check_null(st, object, e.range);
@@ -1318,8 +1944,67 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       alloc.result = new_temp(st, ir_type_from(e.type), e.range);
       alloc.class_name = e.target_type->qualified_name;
       alloc.range = e.range;
+      // A `new` of a bound Java class (stage-3 W2): the class is not a
+      // Tiecode class in this module, so record it for the external
+      // stub added at the end of build(). Sema already proved the
+      // class exists in the binding table, so this cannot be a typo.
+      if (find_class(alloc.class_name) == nullptr)
+        external_classes_.insert(alloc.class_name);
       IrValue out = alloc.result;
       emit(st, alloc);
+      // <init> 调用（第 3 段 W4）：HIR 已决议构造器（is_binding +
+      // binding_id，Desugar 按实参类型匹配）。无参/带参皆调
+      // invoke-direct <init>（DEX 侧按 binding id + 签名描述符定重
+      // 载；原生侧走 JNI）。结绳类 new 无 binding（无构造器决议，
+      // 沿用旧行为：只 Alloc，实参求值后丢弃）。
+      std::vector<IrValue> ctor_args;
+      for (const auto& arg : e.args) {
+        IrValue v = lower_expr(*arg, st);
+        if (failed_) return IrValue{};
+        ctor_args.push_back(v);
+      }
+      if (e.is_binding && !e.binding_id.empty()) {
+        IrInstruction init;
+        init.op = IrOp::CallBinding;
+        init.symbol = e.binding_id;
+        if (!binding_ref_seen_.count(e.binding_id)) {
+          binding_ref_seen_.insert(e.binding_id);
+          binding_refs_.push_back(e.binding_id);
+        }
+        IrSignature sig;
+        sig.return_type = IrType{};  // void
+        sig.params.push_back(out.type);  // receiver (this)
+        for (const IrValue& a : ctor_args) sig.params.push_back(a.type);
+        sig.name = "<init>";
+        init.signature = sig;
+        init.has_signature = true;
+        init.range = e.range;
+        init.operands.push_back(out);
+        for (const IrValue& a : ctor_args) init.operands.push_back(a);
+        emit(st, init);
+      }
+      return out;
+    }
+    case HirExpr::Kind::SyntheticNew: {
+      // Stage-3 W3: instantiation of a synthetic inner class (anon
+      // class / lambda). Operands = [super ctor args..., captured
+      // values...]; the DEX backend (W3) splits them by the synthetic
+      // class's super_ctor_arg_count. The class is NOT in the module
+      // class table (it lives in module_->synthetic_classes), so no
+      // external-stub recording here — the verifier checks SynthNew
+      // against synthetic_classes instead.
+      IrInstruction nw;
+      nw.op = IrOp::SynthNew;
+      nw.result = new_temp(st, ir_type_from(e.type), e.range);
+      nw.class_name = e.name;
+      nw.range = e.range;
+      for (const auto& arg : e.args) {
+        IrValue v = lower_expr(*arg, st);
+        if (failed_) return IrValue{};
+        nw.operands.push_back(v);
+      }
+      IrValue out = nw.result;
+      emit(st, nw);
       return out;
     }
     case HirExpr::Kind::Seq: {
@@ -1338,14 +2023,28 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       if (failed_) return IrValue{};
       IrType target = ir_type_from(e.target_type);
       if (is_reference(target) && is_reference(value.type)) {
+        // Stage-3 W10: cast targets join the external-class stubs
+        // (same precedent as Alloc, see the stub loop after lowering):
+        // the verifier requires every CheckCast target to be in the
+        // module class table, and a binding class that is never
+        // `new`'d (e.g. android.view.View, only ever cast to) would
+        // otherwise fail with TD-I-101. Tie classes are already in
+        // class_by_name_ and skipped by the stub loop.
+        external_classes_.insert(target.qualified_name);
         IrInstruction chk;
         chk.op = IrOp::CheckCast;
+        // Stage-3 W10: a CheckCast carries its result temp (the old
+        // form retyped the operand temp in place, which the verifier
+        // rejects as TD-I-103 "临时变量类型不一致" -- a temp's type is
+        // fixed at definition). The DEX backend already moves the
+        // value when result != operand; the native backend
+        // materializes it in emit_check_cast.
+        chk.result = new_temp(st, target, e.range);
         chk.operands.push_back(value);
         chk.class_name = target.qualified_name;
         chk.range = e.range;
         emit(st, chk);
-        value.type = target;
-        return value;
+        return chk.result;
       }
       IrInstruction conv;
       conv.op = IrOp::Conv;
@@ -1359,6 +2058,16 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
     case HirExpr::Kind::Belongs: {
       IrValue value = lower_expr(*e.object, st);
       if (failed_) return IrValue{};
+      // 第 3 段 W11：目标类型未决议时 fail-closed（TD-I-102），不得
+      // 解引用空 target_type（W11 测试暴露的段错误）。
+      if (e.target_type == nullptr) {
+        error(e.range, "属于 目标类型未决议（HIR 不一致）");
+        return IrValue{};
+      }
+      // Stage-3 W10: same external-stub registration as Cast above
+      // (IsInstance targets are checked against the module class
+      // table the same way).
+      external_classes_.insert(e.target_type->qualified_name);
       IrInstruction chk;
       chk.op = IrOp::IsInstance;
       chk.result = new_temp(st, bool_type(), e.range);
@@ -1412,6 +2121,11 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       else if (e.name == ">=") op = IrOp::Ge;
       else if (e.name == "且") op = IrOp::And;
       else if (e.name == "或") op = IrOp::Or;
+      // 位运算（D-INT-94）：逻辑 And/Or 只走逻辑型；按位与/或走
+      // BitAnd/BitOr（IR 校验器把 And/Or 认作逻辑运算），异或沿用 Xor。
+      else if (e.name == "|") op = IrOp::BitOr;
+      else if (e.name == "&") op = IrOp::BitAnd;
+      else if (e.name == "^") op = IrOp::Xor;
       else {
         error(e.range, "内部错误：不支持的二元运算符 '" + e.name + "'");
         return IrValue{};
@@ -1488,7 +2202,10 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       switch (ref.kind) {
         case CodeRefKind::This:
           return this_value(st, e.range);
-        case CodeRefKind::Name: {
+        case CodeRefKind::Name:
+        case CodeRefKind::Expr: {
+          // #expr 裸标识符与 #名称 同处理（决议符号为准；复杂 #expr
+          // 无符号，sema/抽取期应已报 TD-F-402，此处 fail-closed）。
           const Symbol* sym = code_ref_symbol(ref);
           if (sym == nullptr) {
             error(e.range, "内部错误：# 引用未决议（Sema 应已报错）");
@@ -1501,6 +2218,12 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
             return load_local(st, slot, ir_type_from(e.type), e.range);
           }
           if (sym->kind == SymbolKind::Field) {
+            // D-INT-66: an Activity `this` field read in a native
+            // function goes to the carrier (this_value is `this`).
+            if (activity_field_redirectable(st, ir_type_from(e.type))) {
+              return emit_carrier_field_get(st, sym->name,
+                                            ir_type_from(e.type), e.range);
+            }
             IrValue object = this_value(st, e.range);
             if (failed_) return IrValue{};
             check_null(st, object, e.range);
@@ -1545,12 +2268,102 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
           }
           return string_value(st, intern_string(text), e.range);
         }
-        case CodeRefKind::Member:
         case CodeRefKind::Class:
-        case CodeRefKind::NativeClass:
-        case CodeRefKind::Expr:
-        case CodeRefKind::Get:
+        case CodeRefKind::NativeClass: {
+          // 类对象（第 3 段 W4）：LoadClass。结果类型为
+          // java.lang.Class（不是目标类——#cls 参数的类型即类对象）。
+          const Type* target = code_ref_type(ref);
+          std::string binary;
+          if (target != nullptr) {
+            binary = target->qualified_name;
+          } else {
+            binary = ref.text;
+          }
+          std::replace(binary.begin(), binary.end(), '.', '/');
+          IrInstruction lc;
+          lc.op = IrOp::LoadClass;
+          IrType cls_type;
+          cls_type.kind = IrTypeKind::Class;
+          cls_type.qualified_name = "java.lang.Class";
+          lc.result = new_temp(st, cls_type, e.range);
+          lc.class_name = binary;
+          lc.range = e.range;
+          // 原生 isel 降 LoadClass 为 td_jni_load_app_class 时需点式
+          // 类名在 .rodata.str 中：此处 intern（isel 按内容查偏移）。
+          std::string dotted = binary;
+          std::replace(dotted.begin(), dotted.end(), '/', '.');
+          intern_string(dotted);
+          IrValue out = lc.result;
+          emit(st, lc);
+          return out;
+        }
+        case CodeRefKind::Member: {
+          // #mem<包围类字段>（第 3 段 W4）：调用点求值——读包围对象字段。
+          const Symbol* sym = code_ref_symbol(ref);
+          if (sym == nullptr || sym->kind != SymbolKind::Field) {
+            error(e.range,
+                  "内部错误：#mem 引用未决议到字段（Sema 应已报错）");
+            return IrValue{};
+          }
+          // D-INT-66: an Activity `this` field read in a native
+          // function goes to the carrier (this_value is `this`).
+          if (activity_field_redirectable(st, ir_type_from(e.type))) {
+            return emit_carrier_field_get(st, sym->name,
+                                          ir_type_from(e.type), e.range);
+          }
+          IrValue object = this_value(st, e.range);
+          if (failed_) return IrValue{};
+          check_null(st, object, e.range);
+          IrInstruction ld;
+          ld.op = IrOp::LoadField;
+          ld.result = new_temp(st, ir_type_from(e.type), e.range);
+          ld.operands.push_back(object);
+          ld.field_name = sym->name;
+          ld.class_name = sym->owner_class != nullptr
+                              ? sym->owner_class->qualified_name
+                              : st.fn->class_name;
+          ld.range = e.range;
+          IrValue out = ld.result;
+          emit(st, ld);
+          return out;
+        }
+        case CodeRefKind::Get: {
+          // #get<包围类属性>（第 3 段 W4）：调用点求值——调包围对象
+          // 的存取器（取<属性>，虚调用）。
+          const Symbol* sym = code_ref_symbol(ref);
+          if (sym == nullptr || sym->kind != SymbolKind::Method) {
+            error(e.range,
+                  "内部错误：#get 引用未决议到存取器（Sema 应已报错）");
+            return IrValue{};
+          }
+          IrValue receiver = this_value(st, e.range);
+          if (failed_) return IrValue{};
+          check_null(st, receiver, e.range);
+          int slot = vtable_slot_for(st.fn->class_name, sym->name,
+                                     sym->signature);
+          if (slot < 0) {
+            error(e.range, "存取器 '" + sym->name + "' 不在类 '" +
+                               st.fn->class_name + "' 的虚表中");
+            return IrValue{};
+          }
+          IrInstruction call;
+          call.op = IrOp::CallVirtual;
+          call.symbol = sym->name;
+          call.slot = static_cast<uint32_t>(slot);
+          call.signature = ir_signature_from(sym->signature);
+          call.has_signature = true;
+          call.range = e.range;
+          if (!is_void(call.signature.return_type))
+            call.result =
+                new_temp(st, call.signature.return_type, e.range);
+          call.operands.push_back(receiver);
+          IrValue out = call.result;
+          emit(st, call);
+          return out;
+        }
         case CodeRefKind::Set:
+        case CodeRefKind::Error:
+          // #错误 应由 HIR 段的 Desugar 折叠为常量/调用，不应到达 IR。
           error(e.range,
                 "内部错误：该 # 引用不能作为值使用（应由 @code 调用消耗）");
           return IrValue{};
@@ -1570,14 +2383,17 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
   call.has_signature = true;
   call.range = e.range;
 
-  // 权限/广播内置调用（W5/W6）：通用内置路径只传显式实参，但这两个
-  // 内置须另传接收者句柄与隐藏参数（事件号；请求权限另传请求码），
-  // 运行时靠它们查请求表/接收器表。操作数 = [接收者, 显式实参...,
-  // 事件号(, 请求码)]；签名按实际操作数类型现拼（ir_verify 要求
-  // 操作数与签名逐项一致，类型须逐项相等）。
+  // 权限/广播/活动返回内置调用（W5/W6）：通用内置路径只传显式实参，但这
+  // 些内置须另传接收者句柄与隐藏参数（事件号；请求权限/启动活动并等待
+  // 返回另传请求码），运行时靠它们查请求表/接收器表。操作数 = [接收者,
+  // 显式实参..., 事件号(, 请求码)]；签名按实际操作数类型现拼（ir_verify
+  // 要求操作数与签名逐项一致，类型须逐项相等）。启动活动并等待返回的
+  // 请求码已由 sema 决议进 builtin_request_code，filled_args 里的用户
+  // 实参已在 sema 去掉，这里只剩意图一个显式实参。
   if (e.is_builtin &&
       (e.builtin_name == "td_request_permission" ||
-       e.builtin_name == "td_register_receiver")) {
+       e.builtin_name == "td_register_receiver" ||
+       e.builtin_name == "td_start_activity_for_result")) {
     if (e.object == nullptr) {
       error(e.range, "内部错误：权限/广播内置调用缺少接收者");
       return IrValue{};
@@ -1602,7 +2418,8 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     }
     call.operands.push_back(
         const_int(e.builtin_event_no, i32_type(), e.range));
-    if (e.builtin_name == "td_request_permission")
+    if (e.builtin_name == "td_request_permission" ||
+        e.builtin_name == "td_start_activity_for_result")
       call.operands.push_back(
           const_int(e.builtin_request_code, i32_type(), e.range));
     IrSignature sig;
@@ -1617,7 +2434,45 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     return out;
   }
 
-  if (e.is_builtin) {
+  // Stage-3 W6: WebView.addJavascriptInterface(桥对象, 名字) with a
+  // Tie JS bridge object: the DEX side only holds a weak reference,
+  // so the raw Tie handle must never be passed. The first argument is
+  // replaced with td_js_interface_wrap(handle, <simple class name>)
+  // (CallBuiltin; the wrap builds the DEX shadow instance and holds
+  // it). A non-bridge first argument passes through unchanged. The
+  // wrap has no DEX form: the same call from a DEX method (lifecycle
+  // override / @code) fails here with TD-I-102 (the recorded §4.3
+  // boundary -- the DEX backend reports the same code for a builtin
+  // it cannot lower).
+  std::string js_wrap_simple;
+  if (e.is_binding && e.name == "addJavascriptInterface" &&
+      !e.args.empty() && e.args[0] != nullptr &&
+      e.args[0]->type != nullptr) {
+    js_wrap_simple = js_bridge_simple_name(hir_, e.args[0]->type);
+  }
+  if (!js_wrap_simple.empty() && st.is_dex) {
+    error(e.range, "addJavascriptInterface 的 JS 桥对象包装无 DEX 形态"
+                   "（须进原生函数）");
+    return IrValue{};
+  }
+
+  if (e.is_super_call) {
+    // Stage-3 W3: super.<生命周期方法>(…) inside a lifecycle override
+    // body -> CallSuper (invoke-super, non-virtual). Sema already
+    // proved the method is one of the 13 lifecycle methods (TD-F-511);
+    // the DEX backend resolves the target against the carrier's direct
+    // superclass (NativeActivity -> Activity chain).
+    if (e.object == nullptr) {
+      error(e.range, "内部错误：super 调用缺少接收者");
+      return IrValue{};
+    }
+    call.op = IrOp::CallSuper;
+    call.symbol = e.name;
+    IrValue receiver = lower_expr(*e.object, st);
+    if (failed_) return IrValue{};
+    check_null(st, receiver, e.range);
+    call.operands.push_back(receiver);
+  } else if (e.is_builtin) {
     call.op = IrOp::CallBuiltin;
     call.symbol = e.builtin_name;
     // D-INT-31：载体触发内置名记进 binding_refs_（见上）。
@@ -1627,11 +2482,25 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
       binding_refs_.push_back(e.builtin_name);
     }
   } else if (e.is_binding) {
+    // Stage-3 W4: a binding call keeps its receiver as operands[0]
+    // (the native/DEX backends need it for the JNI / invoke call) and
+    // the receiver type is prepended to the signature params (ir_verify
+    // requires operands == params for CallBinding, unlike CallVirtual
+    // which adds 1 for the receiver). Static binding calls have no
+    // receiver (e.object == nullptr) and keep the plain form.
     call.op = IrOp::CallBinding;
     call.symbol = e.binding_id;
     if (!binding_ref_seen_.count(e.binding_id)) {
       binding_ref_seen_.insert(e.binding_id);
       binding_refs_.push_back(e.binding_id);
+    }
+    if (e.object != nullptr) {
+      IrValue receiver = lower_expr(*e.object, st);
+      if (failed_) return IrValue{};
+      check_null(st, receiver, e.range);
+      call.operands.push_back(receiver);
+      call.signature.params.insert(call.signature.params.begin(),
+                                   receiver.type);
     }
   } else if (e.is_static_call || e.callee == nullptr ||
              e.object == nullptr) {
@@ -1657,10 +2526,46 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     call.slot = static_cast<uint32_t>(slot);
     call.operands.push_back(receiver);
   }
-  for (const auto& arg : e.args) {
-    IrValue v = lower_expr(*arg, st);
+  for (size_t i = 0; i < e.args.size(); ++i) {
+    IrValue v = lower_expr(*e.args[i], st);
     if (failed_) return IrValue{};
-    call.operands.push_back(v);
+    if (i == 0 && !js_wrap_simple.empty()) {
+      // Stage-3 W6 (see above): wrap the Tie bridge handle into the
+      // DEX shadow instance. The binding signature's arg0 slot
+      // (params[1], after the prepended receiver) now carries the
+      // jobject (Ptr), not the declared Object type -- the backend
+      // passes it to the JNI call as the object argument.
+      IrType ptr_type;
+      ptr_type.kind = IrTypeKind::Ptr;
+      IrType text_type;
+      text_type.kind = IrTypeKind::Text;
+      IrInstruction wrap;
+      wrap.op = IrOp::CallBuiltin;
+      wrap.symbol = "td_js_interface_wrap";
+      IrSignature wsig;
+      wsig.name = "td_js_interface_wrap";
+      wsig.return_type = ptr_type;
+      wsig.params.push_back(v.type);
+      wsig.params.push_back(text_type);
+      wrap.signature = wsig;
+      wrap.has_signature = true;
+      wrap.result = new_temp(st, ptr_type, e.range);
+      wrap.operands.push_back(v);
+      wrap.operands.push_back(
+          string_value(st, intern_string(js_wrap_simple), e.range));
+      wrap.range = e.range;
+      emit(st, wrap);
+      call.operands.push_back(wrap.result);
+      if (call.signature.params.size() > 1)
+        call.signature.params[1] = ptr_type;
+      else {
+        error(e.range, "内部错误：addJavascriptInterface 绑定签名无参数"
+                       "槽位（HIR 不一致）");
+        return IrValue{};
+      }
+    } else {
+      call.operands.push_back(v);
+    }
   }
   IrValue out = call.result;
   emit(st, call);
@@ -1693,13 +2598,67 @@ IrValue IrBuilder::lower_code_call(const HirStmt& stmt, FuncState& st) {
       binding_ref_seen_.insert(data->binding_id);
       binding_refs_.push_back(data->binding_id);
     }
+    // Stage-3 W4: an instance binding call keeps its receiver as
+    // operands[0] (the native/DEX backends need it for the JNI /
+    // invoke call) and the receiver type is prepended to the signature
+    // params (ir_verify requires operands == params for CallBinding).
+    // Static calls (class receiver) have no receiver operand. (The
+    // receiver is a #ref — a plain load — so lowering it after the
+    // args is side-effect free here; Java's receiver-first order only
+    // matters for effectful receivers, which B-form cannot express.)
     IrSignature sig;
     sig.return_type = return_type;
+    IrValue receiver;
+    bool has_receiver = false;
+    if (data->receiver_text == "#this" || data->receiver_text == "this" ||
+        data->receiver_text == "本对象") {
+      receiver = this_value(st, stmt.range);
+      if (failed_) return IrValue{};
+      has_receiver = true;
+    } else if (data->receiver_symbol != nullptr) {
+      const Symbol* rs = data->receiver_symbol;
+      if (rs->kind == SymbolKind::LocalVar ||
+          rs->kind == SymbolKind::Param) {
+        uint32_t slot = lookup_slot(st, rs->name, stmt.range);
+        if (failed_) return IrValue{};
+        receiver = load_local(st, slot, ir_type_from(rs->type), stmt.range);
+        has_receiver = true;
+      } else if (rs->kind == SymbolKind::Field) {
+        // D-INT-66: an Activity `this` field read (as a call
+        // receiver) in a native function goes to the carrier.
+        if (activity_field_redirectable(st, ir_type_from(rs->type))) {
+          receiver = emit_carrier_field_get(st, rs->name,
+                                            ir_type_from(rs->type),
+                                            stmt.range);
+          has_receiver = true;
+        } else {
+          IrValue object = this_value(st, stmt.range);
+          if (failed_) return IrValue{};
+          check_null(st, object, stmt.range);
+          IrInstruction ld;
+          ld.op = IrOp::LoadField;
+          ld.result = new_temp(st, ir_type_from(rs->type), stmt.range);
+          ld.operands.push_back(object);
+          ld.field_name = rs->name;
+          ld.class_name = st.fn->class_name;
+          ld.range = stmt.range;
+          receiver = ld.result;
+          emit(st, ld);
+          has_receiver = true;
+        }
+      }
+      // Class/BindingClass receiver = static call: no receiver operand.
+    }
+    if (has_receiver) {
+      check_null(st, receiver, stmt.range);
+      sig.params.push_back(receiver.type);
+      call.operands.push_back(receiver);
+    }
     for (const IrValue& a : args) sig.params.push_back(a.type);
     sig.name = data->method_name;
     call.signature = sig;
     call.has_signature = true;
-    call.operands = args;
+    for (const IrValue& a : args) call.operands.push_back(a);
   } else if (data->receiver_symbol != nullptr &&
              data->receiver_symbol->kind == SymbolKind::Class) {
     // Tiecode-side static call: Class.method(...).
@@ -1772,6 +2731,364 @@ IrValue IrBuilder::lower_code_call(const HirStmt& stmt, FuncState& st) {
     store_local(st, slot, out, stmt.range);
   }
   return out;
+}
+
+void IrBuilder::lower_code_method_call(const HirStmt& stmt, FuncState& st) {
+  const HirStmt::CodeMethodCallData* data = stmt.code_method_call.get();
+  if (data == nullptr) {
+    error(stmt.range, "内部错误：@code 合成方法调用无数据（HIR 不一致）");
+    return;
+  }
+  // Lower arguments in order (evaluation order = parameter order).
+  std::vector<IrValue> args;
+  for (const auto& arg : data->args) {
+    // D-INT-56: the Receiver argument of a $code call is the enclosing
+    // `本对象`. When the enclosing class is an Activity, that value is
+    // a native Tiecode struct pointer -- not a Java object -- and the
+    // $code method must not receive it as its activity argument (the
+    // framework constructor it feeds, e.g. TextToSpeech.<init>, takes
+    // a Context; the first virtual call inside segfaults on the bad
+    // object, tts-demo SIGSEGV). Hand the carrier Activity instance
+    // instead: td_activity_jobject() returns the running Activity's
+    // clazz (a legal Java object, also a Context). The CallBuiltin
+    // result carries the enclosing class type so the CallCode operand
+    // matches the $code signature's first parameter. Non-activity
+    // classes keep the old behavior (their `this` is whatever the
+    // $code method expects; substituting the Activity there would be
+    // a type error).
+    if (arg->kind == HirExpr::Kind::Local && arg->name == "本对象" &&
+        class_is_activity(st.fn->class_name)) {
+      IrType activity_type;
+      activity_type.kind = IrTypeKind::Class;
+      activity_type.qualified_name = st.fn->class_name;
+      IrInstruction builtin;
+      builtin.op = IrOp::CallBuiltin;
+      builtin.symbol = "td_activity_jobject";
+      IrSignature bsig;
+      bsig.name = "td_activity_jobject";
+      bsig.return_type = activity_type;
+      builtin.signature = bsig;
+      builtin.has_signature = true;
+      builtin.result = new_temp(st, activity_type, arg->range);
+      builtin.range = arg->range;
+      emit(st, builtin);
+      args.push_back(builtin.result);
+      continue;
+    }
+    IrValue v = lower_expr(*arg, st);
+    if (failed_) return;
+    args.push_back(v);
+  }
+  IrSignature sig = ir_signature_from(data->signature);
+  IrInstruction call;
+  call.op = IrOp::CallCode;
+  // symbol = "code<站号>:$code$<M>"（站号模块内顺序，供 .bss 缓存槽）。
+  call.symbol = "code<" + std::to_string(next_code_site_++) + ">:" +
+                data->method_name;
+  // class_name = 持有类二进制名（斜杠分隔）。
+  std::string binary = data->holder_name;
+  std::replace(binary.begin(), binary.end(), '.', '/');
+  call.class_name = binary;
+  call.signature = sig;
+  call.has_signature = true;
+  call.range = stmt.range;
+  // 原生 isel 降 CallCode 为 JNI 调用时需三串（点式持有类名、方法名、
+  // 描述符）在 .rodata.str 中：此处 intern（isel 按内容在 string_table
+  // 中查 id 再取偏移）。描述符无 DEX 形态（Task/Ptr 参数）时不 intern
+  // ——那种 @code 块在 HIR 已因 TD-D-107 被拒，不会到此。
+  intern_string(data->holder_name);
+  intern_string(data->method_name);
+  std::string descriptor = ir_signature_descriptor(sig);
+  if (!descriptor.empty()) intern_string(descriptor);
+  // 语句位：返回值丢弃（B 形态 `return code...` / `x = code...` 仍
+  // 走 CodeCall，不走此处）。非 void 返回仍须占结果位（校验器要求
+  // 非空调用有结果值；结果 temp 无人用，即丢弃）。
+  if (!is_void(sig.return_type))
+    call.result = new_temp(st, sig.return_type, stmt.range);
+  call.operands = args;
+  emit(st, call);
+}
+
+// ---------------------------------------------------------------------------
+// Try-catch-finally lowering (stage-3 W2)
+// ---------------------------------------------------------------------------
+
+IrType IrBuilder::ir_type_from_descriptor(const std::string& desc) {
+  IrType t;
+  if (desc.empty()) return t;
+  switch (desc[0]) {
+    case 'V': t.kind = IrTypeKind::Void; return t;
+    case 'Z': t.kind = IrTypeKind::Bool; return t;
+    case 'B': t.kind = IrTypeKind::I8; return t;
+    case 'S': t.kind = IrTypeKind::I16; return t;
+    case 'C': t.kind = IrTypeKind::U16; return t;
+    case 'I': t.kind = IrTypeKind::I32; return t;
+    case 'J': t.kind = IrTypeKind::I64; return t;
+    case 'F': t.kind = IrTypeKind::F32; return t;
+    case 'D': t.kind = IrTypeKind::F64; return t;
+    case 'L': {
+      size_t semi = desc.find(';');
+      if (semi == std::string::npos) return t;
+      std::string binary = desc.substr(1, semi - 1);
+      if (binary == "java/lang/String") {
+        t.kind = IrTypeKind::Text;
+        return t;
+      }
+      t.kind = IrTypeKind::Class;
+      std::replace(binary.begin(), binary.end(), '/', '.');
+      t.qualified_name = binary;
+      return t;
+    }
+    case '[': {
+      t.kind = IrTypeKind::Array;
+      t.element = std::make_shared<IrType>(
+          ir_type_from_descriptor(desc.substr(1)));
+      return t;
+    }
+    default: return t;
+  }
+}
+
+uint32_t IrBuilder::return_slot_for(FuncState& st,
+                                    const SourceRange& range) {
+  if (st.tries.empty()) return 0;
+  if (is_void(st.ir->signature.return_type)) return 0;
+  FuncState::TryEntry& entry = st.tries.back();
+  if (entry.return_slot == 0) {
+    std::string name = "__try_ret#" +
+                       std::to_string(st.ir->locals.size());
+    entry.return_slot =
+        alloc_slot(st, name, st.ir->signature.return_type);
+  }
+  (void)range;
+  return entry.return_slot;
+}
+
+void IrBuilder::run_finallys_for_exit(FuncState& st,
+                                      const SourceRange& range,
+                                      int loop_depth) {
+  (void)range;  // finally blocks carry their own ranges
+  // Innermost first, by index (not iterators): lowering a finally may
+  // push/pop try entries for nested trys, which would invalidate an
+  // iterator; indices are stable because nested trys balance their
+  // push/pop. A finally is marked in `finallys_inlining` while it is
+  // inlined, so an exit inside it does not re-run the same finally
+  // (it still runs the outer ones). Stop when the block closes (a
+  // finally returned or threw -- the pending exit is discarded).
+  for (int i = static_cast<int>(st.tries.size()) - 1; i >= 0; --i) {
+    if (failed_ || current_closed(st)) return;
+    if (i >= static_cast<int>(st.tries.size())) continue;
+    const HirStmt* fin = st.tries[static_cast<size_t>(i)].finally_stmt;
+    if (loop_depth >= 0 &&
+        st.tries[static_cast<size_t>(i)].loop_depth !=
+            static_cast<size_t>(loop_depth))
+      continue;
+    if (fin == nullptr) continue;
+    if (st.finallys_inlining.count(fin) != 0) continue;
+    st.finallys_inlining.insert(fin);
+    lower_block(*fin, st);
+    st.finallys_inlining.erase(fin);
+  }
+}
+
+void IrBuilder::lower_try_stmt(const HirStmt& stmt, FuncState& st) {
+  const bool has_finally = stmt.finally_block != nullptr;
+  const bool has_catches = !stmt.catches.empty();
+  // A try with neither catches nor finally is just its body.
+  if (!has_finally && !has_catches) {
+    if (stmt.try_block != nullptr) lower_block(*stmt.try_block, st);
+    return;
+  }
+  // Fresh block for the try body: the region starts here (the current
+  // block may already hold earlier statements).
+  uint32_t try_bb = new_block(st, stmt.range);
+  fallthrough_to(st, try_bb, stmt.range);
+  st.current_block = try_bb;
+  uint32_t start_bb = try_bb;
+
+  // Push the try entry: exits inside the body/catch bodies run the
+  // finally through this entry (loop_depth recorded for break/continue).
+  FuncState::TryEntry entry;
+  entry.finally_stmt = stmt.finally_block.get();
+  entry.loop_depth = st.loops.size();
+  st.tries.push_back(entry);
+
+  // Try body.
+  if (stmt.try_block != nullptr) lower_block(*stmt.try_block, st);
+  if (failed_) {
+    st.tries.pop_back();
+    return;
+  }
+  // Continuation block after the try (first block outside region 1).
+  uint32_t after_bb = new_block(st, stmt.range);
+  // Normal exit of the try body: run the finally inline, then join.
+  if (!current_closed(st)) {
+    if (has_finally) lower_block(*stmt.finally_block, st);
+    fallthrough_to(st, after_bb, stmt.range);
+  }
+  if (failed_) {
+    st.tries.pop_back();
+    return;
+  }
+
+  // Catch handlers (in source order). Each handler block starts with
+  // MoveException; the caught exception is stored into the catch
+  // variable's slot, then the catch block runs in a scope where the
+  // variable is bound. The catch bodies are covered by region 2 (when
+  // a finally exists) with the catch-all handler.
+  std::vector<IrTryHandler> typed_handlers;
+  uint32_t first_catch_bb = 0;
+  for (const auto& c : stmt.catches) {
+    uint32_t handler_bb = new_block(st, stmt.range);
+    if (first_catch_bb == 0) first_catch_bb = handler_bb;
+    st.current_block = handler_bb;
+    // The catch variable's static type: the single catch type, or
+    // Throwable for a multi-catch (the common supertype; the first
+    // type would be wrong when a later type is not its subtype).
+    IrType catch_type;
+    if (c.type_descs.size() == 1) {
+      catch_type = ir_type_from_descriptor(c.type_descs[0]);
+    } else {
+      catch_type.kind = IrTypeKind::Class;
+      catch_type.qualified_name = "java.lang.Throwable";
+    }
+    IrInstruction mv;
+    mv.op = IrOp::MoveException;
+    mv.result = new_temp(st, catch_type, stmt.range);
+    mv.range = stmt.range;
+    IrValue caught = mv.result;
+    emit(st, mv);
+    // Catch variable slot (fresh per clause).
+    uint32_t var_slot = 0;
+    if (!c.var_name.empty()) {
+      std::string slot_name = c.var_name + "#" +
+                              std::to_string(st.ir->locals.size());
+      var_slot = alloc_slot(st, slot_name, catch_type);
+      store_local(st, var_slot, caught, stmt.range);
+    }
+    st.scopes.push_back({});
+    if (var_slot != 0) st.scopes.back()[c.var_name] = var_slot;
+    if (c.block != nullptr) lower_block(*c.block, st);
+    st.scopes.pop_back();
+    if (failed_) {
+      st.tries.pop_back();
+      return;
+    }
+    // Normal exit of the catch body: run the finally inline, then join.
+    if (!current_closed(st)) {
+      if (has_finally) lower_block(*stmt.finally_block, st);
+      fallthrough_to(st, after_bb, stmt.range);
+    }
+    if (failed_) {
+      st.tries.pop_back();
+      return;
+    }
+    for (const std::string& desc : c.type_descs) {
+      IrTryHandler h;
+      h.type_desc = desc;
+      h.handler_bb = handler_bb;
+      typed_handlers.push_back(h);
+    }
+  }
+  uint32_t catch_end_bb = st.next_block;
+
+  // Catch-all handler (finally) for the exception path, shared by
+  // region 1 (try body) and region 2 (catch bodies). MoveException ->
+  // pending slot -> inline finally -> rethrow the pending exception.
+  // The try entry is popped first, so a return/throw inside this
+  // finally does not re-trigger the same finally.
+  uint32_t finally_handler_bb = 0;
+  if (has_finally) {
+    st.tries.pop_back();
+    finally_handler_bb = new_block(st, stmt.range);
+    st.current_block = finally_handler_bb;
+    IrType obj;
+    obj.kind = IrTypeKind::Object;
+    IrInstruction mv;
+    mv.op = IrOp::MoveException;
+    mv.result = new_temp(st, obj, stmt.range);
+    mv.range = stmt.range;
+    IrValue pending = mv.result;
+    emit(st, mv);
+    std::string slot_name = "__try_pending#" +
+                            std::to_string(st.ir->locals.size());
+    uint32_t pending_slot = alloc_slot(st, slot_name, obj);
+    store_local(st, pending_slot, pending, stmt.range);
+    lower_block(*stmt.finally_block, st);
+    if (failed_) return;
+    if (!current_closed(st)) {
+      IrValue rethrow = load_local(st, pending_slot, obj, stmt.range);
+      IrInstruction th;
+      th.op = IrOp::Throw;
+      th.range = stmt.range;
+      th.operands.push_back(rethrow);
+      emit(st, th);
+    }
+  } else {
+    st.tries.pop_back();
+  }
+
+  // Record the regions (sorted by start_bb; the try-body region first).
+  // The join block is the region-1 end in the normal case. When every
+  // exit is closed (try body and all catch bodies end in return/throw),
+  // no exit jumps to the join block: it is empty and unreachable, so
+  // remove it (otherwise verify_ir flags it) and end region 1 at the
+  // first handler block instead. The current block is then left on a
+  // closed block, so the caller's dead-code check stops lowering
+  // further statements in this list (they are unreachable).
+  bool join_reachable = false;
+  for (const auto& b : st.ir->blocks) {
+    if (b.instructions.empty()) continue;
+    const IrInstruction& term = b.instructions.back();
+    if (term.op == IrOp::Jump && term.operands.size() == 1 &&
+        term.operands[0].kind == IrValue::Kind::ConstInt &&
+        static_cast<uint32_t>(term.operands[0].int_value) == after_bb)
+      join_reachable = true;
+  }
+  uint32_t region1_end = after_bb;
+  if (!join_reachable && block(st, after_bb).instructions.empty()) {
+    region1_end = has_catches ? first_catch_bb : finally_handler_bb;
+    auto& blocks = st.ir->blocks;
+    blocks.erase(std::remove_if(blocks.begin(), blocks.end(),
+                                [&](const IrBasicBlock& b) {
+                                  return b.id == after_bb;
+                                }),
+                 blocks.end());
+    // Leave the current block on a closed block (scan from the back
+    // for one ending in a terminator).
+    for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) {
+      if (!it->instructions.empty() &&
+          ir_op_is_terminator(it->instructions.back().op)) {
+        st.current_block = it->id;
+        break;
+      }
+    }
+  } else {
+    st.current_block = after_bb;
+  }
+  if (has_catches || has_finally) {
+    IrTryRegion region1;
+    region1.start_bb = start_bb;
+    region1.end_bb = region1_end;
+    region1.handlers = typed_handlers;
+    if (has_finally) {
+      IrTryHandler all;
+      all.type_desc = "";
+      all.handler_bb = finally_handler_bb;
+      region1.handlers.push_back(all);
+    }
+    st.ir->tries.push_back(region1);
+  }
+  if (has_finally && has_catches) {
+    IrTryRegion region2;
+    region2.start_bb = first_catch_bb;
+    region2.end_bb = catch_end_bb;
+    IrTryHandler all;
+    all.type_desc = "";
+    all.handler_bb = finally_handler_bb;
+    region2.handlers.push_back(all);
+    st.ir->tries.push_back(region2);
+  }
 }
 
 }  // namespace tiedirect

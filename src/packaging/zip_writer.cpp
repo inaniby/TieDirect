@@ -45,8 +45,33 @@ int zip_entry_order_rank(const std::string& name) {
   if (StartsWith(name, "assets/")) return 2;
   if (StartsWith(name, "lib/")) return 3;
   if (name == "classes.dex") return 4;
+  // W7 multidex: classes2.dex, classes3.dex, ... rank with the main
+  // dex (4); numeric order is handled by the sort comparator below
+  // (lexical order would put classes10.dex before classes2.dex).
+  if (StartsWith(name, "classes") &&
+      name.size() > 7 + 4 &&
+      name.compare(name.size() - 4, 4, ".dex") == 0) {
+    bool digits = true;
+    for (size_t i = 7; i + 4 < name.size(); ++i)
+      if (name[i] < '0' || name[i] > '9') digits = false;
+    if (digits) return 4;
+  }
   if (StartsWith(name, "META-INF/")) return 5;
   return 6;
+}
+
+// DEX 编号：classes.dex → 1，classesN.dex → N，其余 → -1。
+int dex_entry_number(const std::string& name) {
+  if (name == "classes.dex") return 1;
+  if (!StartsWith(name, "classes") || name.size() <= 7 + 4 ||
+      name.compare(name.size() - 4, 4, ".dex") != 0)
+    return -1;
+  int n = 0;
+  for (size_t i = 7; i + 4 < name.size(); ++i) {
+    if (name[i] < '0' || name[i] > '9') return -1;
+    n = n * 10 + (name[i] - '0');
+  }
+  return n < 2 ? -1 : n;
 }
 
 std::vector<uint8_t> deflate_stored(const std::vector<uint8_t>& data) {
@@ -148,6 +173,11 @@ bool assemble_zip(const std::vector<ZipEntrySpec>& entries,
               int ra = zip_entry_order_rank(a.name);
               int rb = zip_entry_order_rank(b.name);
               if (ra != rb) return ra < rb;
+              // W7: dex entries order numerically (classes.dex,
+              // classes2.dex, ..., classes10.dex), not lexically.
+              int da = dex_entry_number(a.name);
+              int db = dex_entry_number(b.name);
+              if (da >= 0 && db >= 0 && da != db) return da < db;
               return a.name < b.name;
             });
   for (size_t i = 1; i < sorted.size(); ++i) {

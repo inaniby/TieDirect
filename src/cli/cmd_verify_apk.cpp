@@ -1,7 +1,7 @@
 // cmd_verify_apk.cpp — tiecc verify-apk 薄 wrapper（W8，D-CLI-3）。
 //
-// 全部检查在 packaging/apk_verify.*（V-S1..V-S8）；本文件只读文件、
-// 调 verify_apk_file_result()、按设计 §6.5 的 10 项映射打印。打印格式
+// 全部检查在 packaging/apk_verify.*（V-S1..V-S10）；本文件只读文件、
+// 调 verify_apk_file_result()、按设计 §6.5 的映射打印 12 行。打印格式
 // 与内迁前逐字节一致（每项一行 ok / FAIL / skip + 明细；--verbose 时
 // 明细写进括号）；退出码规则不变（第 1 阶段 §7.8）。
 #include "cmd_verify_apk.h"
@@ -46,7 +46,8 @@ void printVerifyApkHelp() {
   std::cout << "用法：tiecc verify-apk <apk 路径> [--verbose]\n"
             << "  对磁盘上的 APK 做离线自验：ZIP 结构、签名 v1/v2/v3、.so 页对齐、\n"
             << "  .so 动态依赖（禁 libc.so.6 / GLIBC_*）、Manifest（AXML）、\n"
-            << "  dex 与 hasCode 一致性、DEX 载体类。只验 APK 自身完整性，\n"
+            << "  dex 与 hasCode 一致性、DEX 载体类、资源（res/ 与 R 类字段\n"
+            << "  一一对应、最终 ID 无冲突）。只验 APK 自身完整性，\n"
             << "  不验应用逻辑、不跑应用、不连真机。未签名 APK 的 v1/v2/v3 三项\n"
             << "  记 skip（未签名），其余项正常检查。\n";
 }
@@ -111,17 +112,25 @@ int runVerifyApk(const std::vector<std::string>& args) {
     std::cout << "verify-apk: FAIL\n";
     return result.not_a_zip ? 2 : 1;
   }
-  // 10 printed rows from the 8 V-S items (§6.5 mapping table).
-  const VerifyItem* by_id[9] = {};
+  // 12 printed rows from the 10 V-S items (§6.5 mapping table).
+  const VerifyItem* by_id[11] = {};
   for (const auto& item : result.items) {
-    if (item.id.size() == 4 && item.id[0] == 'V' && item.id[1] == '-' &&
+    if (item.id.size() >= 4 && item.id[0] == 'V' && item.id[1] == '-' &&
         item.id[2] == 'S') {
-      int n = item.id[3] - '0';
-      if (n >= 1 && n <= 8) by_id[n] = &item;
+      int n = 0;
+      bool digits = true;
+      for (size_t i = 3; i < item.id.size(); ++i) {
+        if (item.id[i] < '0' || item.id[i] > '9') {
+          digits = false;
+          break;
+        }
+        n = n * 10 + (item.id[i] - '0');
+      }
+      if (digits && n >= 1 && n <= 10) by_id[n] = &item;
     }
   }
   bool complete = true;
-  for (int n = 1; n <= 8; ++n)
+  for (int n = 1; n <= 10; ++n)
     if (by_id[n] == nullptr) complete = false;
   if (!complete) {
     // Defensive fallback (should not happen): print raw items.
@@ -163,9 +172,11 @@ int runVerifyApk(const std::vector<std::string>& args) {
   row2(".so 对齐", by_id[4]);
   row(".so 动态依赖", by_id[6]);
   row(".so 名字 ASCII", by_id[8]);
+  row(".so 未定义符号", by_id[10]);
   row("Manifest", by_id[5]);
   row("dex 与 hasCode", by_id[7]);
   row2("DEX 载体类", by_id[7]);
+  row("资源", by_id[9]);
   for (const auto& r : rows) {
     std::cout << "[verify] " << r.name << "：" << r.status;
     if (verbose && !r.detail.empty()) {

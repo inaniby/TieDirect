@@ -43,7 +43,12 @@ enum TdJniCacheSlot {
   TD_JNI_CACHE_INTENT_GET_DATA = 5,      // Intent.getData
   TD_JNI_CACHE_URI_TO_STRING = 6,        // Uri.toString
   TD_JNI_CACHE_INTENT_FILTER_INIT = 7,   // IntentFilter.<init>
-  TD_JNI_CACHE_COUNT = 8
+  // 第 3 段 W5：MotionEvent.getAction（悬浮窗触摸转发桩 td_on_overlay_touch
+  // 读触摸动作 ACTION_DOWN/MOVE/UP 时用；W6 的事件分发再按动作值分发）。
+  TD_JNI_CACHE_MOTION_EVENT_GET_ACTION = 8,  // MotionEvent.getAction
+  // 第 3 段 W6：Activity.startActivityForResult（启动活动并等待返回）。
+  TD_JNI_CACHE_START_ACTIVITY_FOR_RESULT = 9,  // Activity.startActivityForResult
+  TD_JNI_CACHE_COUNT = 10
 };
 
 #ifdef __cplusplus

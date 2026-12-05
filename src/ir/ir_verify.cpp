@@ -48,6 +48,44 @@ bool is_integer(const IrType& t) {
   }
 }
 
+// D-INT-94：JVM 字段描述符 → IrType（与 IrBuilder::
+// ir_type_from_descriptor 同款映射，供 find_field 的绑定类回退用）。
+IrType ir_type_from_descriptor(const std::string& desc) {
+  IrType t;
+  if (desc.empty()) return t;
+  switch (desc[0]) {
+    case 'V': t.kind = IrTypeKind::Void; return t;
+    case 'Z': t.kind = IrTypeKind::Bool; return t;
+    case 'B': t.kind = IrTypeKind::I8; return t;
+    case 'S': t.kind = IrTypeKind::I16; return t;
+    case 'C': t.kind = IrTypeKind::U16; return t;
+    case 'I': t.kind = IrTypeKind::I32; return t;
+    case 'J': t.kind = IrTypeKind::I64; return t;
+    case 'F': t.kind = IrTypeKind::F32; return t;
+    case 'D': t.kind = IrTypeKind::F64; return t;
+    case 'L': {
+      size_t semi = desc.find(';');
+      if (semi == std::string::npos) return t;
+      std::string binary = desc.substr(1, semi - 1);
+      if (binary == "java/lang/String") {
+        t.kind = IrTypeKind::Text;
+        return t;
+      }
+      t.kind = IrTypeKind::Class;
+      std::replace(binary.begin(), binary.end(), '/', '.');
+      t.qualified_name = binary;
+      return t;
+    }
+    case '[': {
+      t.kind = IrTypeKind::Array;
+      t.element = std::make_shared<IrType>(
+          ir_type_from_descriptor(desc.substr(1)));
+      return t;
+    }
+    default: return t;
+  }
+}
+
 bool is_reference(const IrType& t) {
   switch (t.kind) {
     case IrTypeKind::Text:
@@ -71,17 +109,43 @@ bool types_compatible(const IrValue& value, const IrType& target) {
   if (value.kind == IrValue::Kind::ConstNull &&
       (is_reference(target) || target.nullable))
     return true;
+  // Stage-3 W6 (latent W4 gap): in DEX methods a string literal is a
+  // java.lang.String Class value, while binding signatures (built from
+  // the Java descriptor) declare the parameter as Tie Text. Both are
+  // the same runtime value -- a Java String object -- so accept the
+  // Class form where Text is expected. Without this, any $code binding
+  // call with a string argument (including every real
+  // addJavascriptInterface call) fails TD-I-103.
+  if (value.type.kind == IrTypeKind::Class &&
+      value.type.qualified_name == "java.lang.String" &&
+      target.kind == IrTypeKind::Text)
+    return true;
   return false;
 }
 
 struct Checker {
-  Checker(const IrModule& m, Diagnostics& d) : module(m), diags(d) {}
+  Checker(const IrModule& m, Diagnostics& d, const BindingTable* b = nullptr)
+      : module(m), diags(d), bindings(b) {}
   const IrModule& module;
   Diagnostics& diags;
+  // Optional binding table (stage-3 W4): lets is_subtype_of walk Java
+  // super chains and interfaces transitively (W3 deviation 8). Null
+  // (tests) = the old direct-match behaviour.
+  const BindingTable* bindings = nullptr;
   bool ok = true;
 
   std::map<std::string, const IrClass*> classes;
   std::set<std::string> binding_refs;
+  // D-INT-94：find_field 为绑定类合成的 IrField 的持有者（见下）。
+  // find_field 是 const 方法，故为 mutable。
+  mutable std::vector<IrField> binding_fields_;
+  // Synthetic inner classes (stage-3 W3): lookup by dotted name, plus
+  // IrClass views (captured fields as fields) so find_field /
+  // vtable_size work for capture reads on synthetic instances. Views
+  // are built once in check_module (reserved first: `classes` holds
+  // pointers into this vector).
+  std::map<std::string, const IrSyntheticClass*> synthetic_classes;
+  std::vector<IrClass> synthetic_views_;
 
   void error(const SourceRange& range, const char* code,
              const std::string& message) {
@@ -104,7 +168,90 @@ struct Checker {
       if (cls->base_name.empty()) break;
       cls = find_class(cls->base_name);
     }
+    // D-INT-94：绑定类字段（如 android.graphics.Insets.top）。绑定
+    // 类不在 IR 模块的类表里，须走绑定表（超类链经 ClassRecord 的
+    // super_name）。合成的 IrField 由 binding_fields_ 持有，指针
+    // 在 Checker 生命周期内有效。无绑定表时沿用旧行为（拒收）。
+    if (bindings != nullptr) {
+      std::string binary = class_name;
+      std::replace(binary.begin(), binary.end(), '.', '/');
+      const ClassRecord* rec = bindings->find_class(binary);
+      while (rec != nullptr) {
+        if (const FieldInfo* f = bindings->find_field(*rec, field)) {
+          IrField synth;
+          synth.name = f->name;
+          synth.type = ir_type_from_descriptor(f->descriptor);
+          synth.is_static = f->is_static;
+          binding_fields_.push_back(synth);
+          return &binding_fields_.back();
+        }
+        if (rec->super_name.empty()) break;
+        rec = bindings->find_class(rec->super_name);
+      }
+    }
     return nullptr;
+  }
+
+  // Subtype check for value flow (stage-3 W3): a synthetic-class value
+  // is a valid instance of every interface it implements and of its
+  // super class; a regular-class value is valid for its base chain.
+  // Stage-3 W4 (W3 deviation 8): when a binding table is present, a
+  // Java class value is also a valid instance of every ancestor in its
+  // super chain and of every interface (transitively, via the binding
+  // table's ClassRecords); a chain that breaks early (a parent missing
+  // from the table) proves nothing. Without a binding table the old
+  // direct-match behaviour applies.
+  bool is_subtype_of(const IrType& value, const IrType& target) const {
+    if (value == target) return true;
+    if (value.kind != IrTypeKind::Class ||
+        target.kind != IrTypeKind::Class)
+      return false;
+    auto sit = synthetic_classes.find(value.qualified_name);
+    if (sit != synthetic_classes.end()) {
+      const IrSyntheticClass& sc = *sit->second;
+      for (const std::string& iface : sc.interfaces)
+        if (iface == target.qualified_name) return true;
+      return sc.super_name == target.qualified_name;
+    }
+    if (bindings != nullptr) {
+      // IrType qualified names are dotted; binding records are binary
+      // (slash-separated).
+      std::string value_binary = value.qualified_name;
+      std::replace(value_binary.begin(), value_binary.end(), '.', '/');
+      std::string target_binary = target.qualified_name;
+      std::replace(target_binary.begin(), target_binary.end(), '.', '/');
+      if (value_binary == target_binary) return true;
+      std::set<std::string> visited;
+      std::vector<std::string> work{value_binary};
+      while (!work.empty()) {
+        std::string cur = work.back();
+        work.pop_back();
+        if (!visited.insert(cur).second) continue;
+        const ClassRecord* rec = bindings->find_class(cur);
+        if (rec == nullptr) continue;
+        if (rec->super_name == target_binary) return true;
+        for (const std::string& iface : rec->interfaces)
+          if (iface == target_binary) return true;
+        if (!rec->super_name.empty()) work.push_back(rec->super_name);
+        for (const std::string& iface : rec->interfaces)
+          work.push_back(iface);
+      }
+      return false;
+    }
+    const IrClass* cls = find_class(value.qualified_name);
+    while (cls != nullptr && !cls->base_name.empty()) {
+      if (cls->base_name == target.qualified_name) return true;
+      cls = find_class(cls->base_name);
+    }
+    return false;
+  }
+
+  // A value may flow into a slot / argument / return / field of the
+  // target type when the types match, when it is null, or when its
+  // class is a subtype of the target class.
+  bool value_compatible(const IrValue& value, const IrType& target) const {
+    if (types_compatible(value, target)) return true;
+    return is_subtype_of(value.type, target);
   }
 
   // Vtable size: number of distinct non-static methods (name + params),
@@ -135,7 +282,31 @@ struct Checker {
   void check_module() {
     for (const IrClass& c : module.classes) classes[c.qualified_name] = &c;
     for (const std::string& b : module.binding_refs) binding_refs.insert(b);
+    // Synthetic classes (stage-3 W3): register the views first (all
+    // views built before any pointer is taken — vector reallocation
+    // would invalidate them), then check their methods as functions.
+    synthetic_views_.reserve(module.synthetic_classes.size());
+    for (const IrSyntheticClass& sc : module.synthetic_classes) {
+      IrClass view;
+      view.qualified_name = sc.qualified_name;
+      view.base_name = sc.super_name;
+      view.fields = sc.captured_fields;
+      synthetic_views_.push_back(view);
+    }
+    for (size_t i = 0; i < module.synthetic_classes.size(); ++i) {
+      const IrSyntheticClass& sc = module.synthetic_classes[i];
+      synthetic_classes[sc.qualified_name] = &sc;
+      classes[sc.qualified_name] = &synthetic_views_[i];
+    }
     for (const IrFunction& fn : module.functions) check_function(fn);
+    for (const IrSyntheticClass& sc : module.synthetic_classes)
+      for (const IrFunction& fn : sc.methods) check_function(fn);
+    // $code holder methods (stage-3 W4): the bodies are ordinary
+    // functions (static, receiver = enclosing class); their class_name
+    // is the holder, which is not in `classes` — only the method bodies
+    // are checked (no super/field lookups on the holder itself).
+    for (const IrCodeHolder& holder : module.code_holders)
+      for (const IrFunction& fn : holder.methods) check_function(fn);
   }
 
   void check_function(const IrFunction& fn) {
@@ -189,9 +360,15 @@ struct Checker {
             static_cast<uint32_t>(term.operands[2].int_value));
       }
     }
-    // Reachability from bb0.
+    // Reachability from bb0. Handler blocks are entry points too:
+    // they are entered by the exception mechanism, not by jumps, so
+    // seed them as roots (otherwise every catch handler reads as
+    // unreachable).
     std::set<uint32_t> reachable;
     std::vector<uint32_t> work{0};
+    for (const IrTryRegion& region : fn.tries)
+      for (const IrTryHandler& h : region.handlers)
+        work.push_back(h.handler_bb);
     while (!work.empty()) {
       uint32_t id = work.back();
       work.pop_back();
@@ -289,6 +466,99 @@ struct Checker {
         const IrInstruction& instr = bb.instructions[i];
         check_instruction(fn, bb, i, instr, defs, dominates, slot_types);
       }
+    }
+
+    // Try-region checks (stage-3 W2).
+    check_tries(fn, block_index);
+  }
+
+  void check_tries(const IrFunction& fn,
+                   const std::map<uint32_t, size_t>& block_index) {
+    // Handler blocks (for the MoveException-first check below).
+    std::set<uint32_t> handler_blocks;
+    for (const IrTryRegion& region : fn.tries)
+      for (const IrTryHandler& h : region.handlers)
+        handler_blocks.insert(h.handler_bb);
+    for (size_t i = 0; i < fn.tries.size(); ++i) {
+      const IrTryRegion& r = fn.tries[i];
+      // Range bounds exist and are ordered.
+      if (block_index.count(r.start_bb) == 0)
+        error(fn.range, kVerifyCode,
+              "try 区域起始块不存在: bb" + std::to_string(r.start_bb));
+      if (block_index.count(r.end_bb) == 0)
+        error(fn.range, kVerifyCode,
+              "try 区域结束块不存在: bb" + std::to_string(r.end_bb));
+      if (r.start_bb >= r.end_bb)
+        error(fn.range, kVerifyCode,
+              "try 区域为空或倒置: bb" + std::to_string(r.start_bb) +
+                  "..bb" + std::to_string(r.end_bb));
+      if (r.handlers.empty())
+        error(fn.range, kVerifyCode, "try 区域无处理块");
+      // Catch-all (empty type_desc) only as the last handler, at most
+      // one; typed handlers need a class descriptor.
+      bool seen_catch_all = false;
+      for (size_t j = 0; j < r.handlers.size(); ++j) {
+        const IrTryHandler& h = r.handlers[j];
+        if (block_index.count(h.handler_bb) == 0) {
+          error(fn.range, kVerifyCode,
+                "try 处理块不存在: bb" + std::to_string(h.handler_bb));
+          continue;
+        }
+        if (h.type_desc.empty()) {
+          if (seen_catch_all)
+            error(fn.range, kVerifyCode, "try 区域有多个 catch-all 处理块");
+          if (j + 1 != r.handlers.size())
+            error(fn.range, kVerifyCode, "catch-all 处理块须为最后一个");
+          seen_catch_all = true;
+        } else {
+          if (h.type_desc.size() < 3 || h.type_desc.front() != 'L' ||
+              h.type_desc.back() != ';')
+            error(fn.range, kVerifyCode,
+                  "catch 类型描述符非法: " + h.type_desc);
+          if (seen_catch_all)
+            error(fn.range, kVerifyCode, "catch-all 处理块须为最后一个");
+        }
+      }
+      // Partial overlap is rejected; containment (nesting) is allowed
+      // (ART resolves overlaps innermost-first; the verifier must not
+      // be stricter than ART, D-INT-34).
+      for (size_t j = 0; j < fn.tries.size(); ++j) {
+        if (j == i) continue;
+        const IrTryRegion& o = fn.tries[j];
+        bool overlap = r.start_bb < o.end_bb && o.start_bb < r.end_bb;
+        if (!overlap) continue;
+        bool r_contains_o = r.start_bb <= o.start_bb &&
+                            o.end_bb <= r.end_bb;
+        bool o_contains_r = o.start_bb <= r.start_bb &&
+                            r.end_bb <= o.end_bb;
+        if (!r_contains_o && !o_contains_r)
+          error(fn.range, kVerifyCode,
+                "try 区域部分重叠（只许包含、不许交叉）: bb" +
+                    std::to_string(r.start_bb) + "..bb" +
+                    std::to_string(r.end_bb) + " 与 bb" +
+                    std::to_string(o.start_bb) + "..bb" +
+                    std::to_string(o.end_bb));
+      }
+    }
+    // MoveException only as the first instruction of a handler block.
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (size_t i = 0; i < bb.instructions.size(); ++i) {
+        if (bb.instructions[i].op != IrOp::MoveException) continue;
+        if (i != 0 || handler_blocks.count(bb.id) == 0)
+          error(bb.instructions[i].range, kVerifyCode,
+                "move_exception 只许为处理块的第一条指令");
+      }
+    }
+    // Every handler block starts with MoveException.
+    for (uint32_t hbb : handler_blocks) {
+      auto it = block_index.find(hbb);
+      if (it == block_index.end()) continue;
+      const IrBasicBlock& bb = fn.blocks[it->second];
+      if (bb.instructions.empty() ||
+          bb.instructions.front().op != IrOp::MoveException)
+        error(bb.range, kVerifyCode,
+              "处理块 bb" + std::to_string(hbb) +
+                  " 须以 move_exception 开头");
     }
   }
 
@@ -395,6 +665,17 @@ struct Checker {
             error(instr.range, kTypeCode, "位运算的操作数须为整数类型");
         }
         break;
+      case IrOp::BitAnd:
+      case IrOp::BitOr:
+        if (instr.operands.size() == 2) {
+          if (!is_integer(instr.operands[0].type) ||
+              !is_integer(instr.operands[1].type))
+            error(instr.range, kTypeCode, "位运算的操作数须为整数类型");
+          if (instr.result.has_value() &&
+              !is_integer(instr.result.type))
+            error(instr.range, kTypeCode, "位运算结果须为整数类型");
+        }
+        break;
       case IrOp::Eq:
       case IrOp::Ne:
         if (instr.operands.size() == 2) {
@@ -464,7 +745,7 @@ struct Checker {
             error(instr.range, kVerifyCode,
                   "字段 '" + instr.field_name + "' 不属于类 '" +
                       recv.qualified_name + "' 或其基类");
-          else if (!types_compatible(instr.operands[1], f->type))
+          else if (!value_compatible(instr.operands[1], f->type))
             error(instr.range, kTypeCode,
                   "store_field 值类型与字段类型不一致");
         }
@@ -485,7 +766,7 @@ struct Checker {
           error(instr.range, kVerifyCode,
                 "store_local 槽位不存在: " + std::to_string(instr.slot));
         else if (instr.operands.size() == 1 &&
-                 !types_compatible(instr.operands[0], it->second))
+                 !value_compatible(instr.operands[0], it->second))
           error(instr.range, kTypeCode, "store_local 值类型与槽位类型不一致");
         break;
       }
@@ -542,8 +823,54 @@ struct Checker {
       case IrOp::CallBuiltin:
       case IrOp::CallBinding:
       case IrOp::CallNative:
+      case IrOp::CallSuper:
+      case IrOp::CallCode:  // stage-3 W4: same call shape as CallBinding
+                            // (operands == params, receiver included)
         check_call(fn, instr);
         break;
+      case IrOp::LoadClass: {  // stage-3 W4: #cls<…> class object
+        if (instr.class_name.empty())
+          error(instr.range, kVerifyCode, "load_class 无目标类名");
+        if (instr.result.has_value() &&
+            instr.result.type.qualified_name != "java.lang.Class")
+          error(instr.range, kTypeCode,
+                "load_class 结果须为 java.lang.Class");
+        break;
+      }
+      case IrOp::SynthNew: {
+        auto it = synthetic_classes.find(instr.class_name);
+        if (it == synthetic_classes.end()) {
+          error(instr.range, kVerifyCode,
+                "synth_new 目标合成类不在模块中: " + instr.class_name);
+        } else {
+          const IrSyntheticClass& sc = *it->second;
+          if (instr.result.has_value() &&
+              instr.result.type.qualified_name != instr.class_name)
+            error(instr.range, kTypeCode,
+                  "synth_new 结果类型与合成类名不一致");
+          size_t expected = static_cast<size_t>(sc.super_ctor_arg_count) +
+                            sc.captured_fields.size();
+          if (instr.operands.size() != expected) {
+            error(instr.range, kTypeCode,
+                  "synth_new 实参数量与构造器不一致：期望 " +
+                      std::to_string(expected) + "，实际 " +
+                      std::to_string(instr.operands.size()));
+          } else {
+            // 捕获值（父类构造实参之后）须与合成字段类型逐项一致；
+            // 父类构造实参的类型在 W3 不核对（构造器决议是 W4 的）。
+            for (size_t i = 0; i < sc.captured_fields.size(); ++i) {
+              size_t oi =
+                  static_cast<size_t>(sc.super_ctor_arg_count) + i;
+              if (!types_compatible(instr.operands[oi],
+                                    sc.captured_fields[i].type))
+                error(instr.range, kTypeCode,
+                      "synth_new 捕获值类型与合成字段 '" +
+                          sc.captured_fields[i].name + "' 不一致");
+            }
+          }
+        }
+        break;
+      }
       case IrOp::Jump:
         if (instr.operands.size() != 1 ||
             instr.operands[0].kind != IrValue::Kind::ConstInt)
@@ -561,11 +888,25 @@ struct Checker {
             error(instr.range, kTypeCode, "空函数返回了值");
         } else if (instr.operands.size() != 1) {
           error(instr.range, kVerifyCode, "非空函数返回须带一个值");
-        } else if (!types_compatible(instr.operands[0],
+        } else if (!value_compatible(instr.operands[0],
                                      fn.signature.return_type)) {
           error(instr.range, kTypeCode,
                 "返回值类型与函数签名不一致");
         }
+        break;
+      case IrOp::Throw:
+        if (instr.operands.size() != 1)
+          error(instr.range, kVerifyCode, "throw 须带一个异常值");
+        else if (!is_reference(instr.operands[0].type))
+          error(instr.range, kTypeCode, "throw 的操作数须为引用类型");
+        break;
+      case IrOp::MoveException:
+        // Must be the first instruction of a handler block; the
+        // try-region pass below checks that (it needs fn.tries).
+        if (!instr.result.has_value() ||
+            !is_reference(instr.result.type))
+          error(instr.range, kTypeCode,
+                "move_exception 结果须为引用类型");
         break;
       case IrOp::Unreachable:
         break;
@@ -600,7 +941,6 @@ struct Checker {
   }
 
   void check_call(const IrFunction& fn, const IrInstruction& instr) {
-    (void)fn;
     if (!instr.has_signature) {
       error(instr.range, kVerifyCode, "调用无完整签名");
       return;
@@ -612,6 +952,29 @@ struct Checker {
     }
     size_t expected = instr.signature.params.size();
     size_t first_arg = 0;
+    if (instr.op == IrOp::CallSuper) {
+      // invoke-super (stage-3 W3): non-virtual, no vtable slot. The
+      // receiver must be the function's own class (a lifecycle
+      // override body calls super on its own instance); the builder
+      // already validated the method itself (sema TD-F-511).
+      if (instr.operands.empty()) {
+        error(instr.range, kVerifyCode, "call_super 无接收者");
+        return;
+      }
+      const IrType& recv = instr.operands[0].type;
+      if (recv.kind != IrTypeKind::Class && recv.kind != IrTypeKind::Object) {
+        error(instr.range, kTypeCode, "call_super 接收者须为类类型");
+        return;
+      }
+      if (recv.qualified_name != fn.class_name) {
+        error(instr.range, kTypeCode,
+              "call_super 接收者须为本函数所属类 '" + fn.class_name +
+                  "'，实际 '" + recv.qualified_name + "'");
+        return;
+      }
+      expected += 1;
+      first_arg = 1;
+    }
     if (instr.op == IrOp::CallVirtual) {
       // Check 5: the vtable slot must be in range.
       if (instr.operands.empty()) {
@@ -652,7 +1015,7 @@ struct Checker {
       if (is_event_handle &&
           is_reference(instr.operands[first_arg + i].type))
         continue;
-      if (!types_compatible(instr.operands[first_arg + i],
+      if (!value_compatible(instr.operands[first_arg + i],
                             instr.signature.params[i])) {
         error(instr.range, kTypeCode,
               "调用第 " + std::to_string(i + 1) + " 个实参类型与签名不一致");
@@ -671,8 +1034,9 @@ struct Checker {
 
 }  // namespace
 
-bool verify_ir(const IrModule& module, Diagnostics& diags) {
-  Checker checker{module, diags};
+bool verify_ir(const IrModule& module, Diagnostics& diags,
+               const BindingTable* bindings) {
+  Checker checker{module, diags, bindings};
   checker.check_module();
   return checker.ok;
 }

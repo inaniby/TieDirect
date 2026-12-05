@@ -295,6 +295,95 @@ std::vector<std::string> elf_undefined_symbols(
   return out;
 }
 
+// D-INT-58 (V-S10)：强未定义符号。Elf64_Sym：st_name(u32) st_info(u8)
+// st_other(u8) st_shndx(u16) st_value(u64) st_size(u64)；绑定取
+// st_info 高 4 位（0 LOCAL / 1 GLOBAL / 2 WEAK / 10 GNU_UNIQUE）。
+// 只收 DYNSYM（共享库加载只看动态符号表；SYMTAB 已 strip 的 .so
+// 无此节）。空名与 LOCAL 排除；WEAK 排除（加载时解为 0）。
+std::vector<std::string> elf_undefined_strong_symbols(
+    const std::vector<uint8_t>& bytes) {
+  std::vector<std::string> out;
+  ElfSections h = ParseElfHeader(bytes);
+  if (!h.ok) return out;
+  ForEachSection(bytes, h, [&](size_t, uint32_t type, uint32_t link,
+                               uint64_t off, uint64_t size,
+                               uint64_t entsize) {
+    if (type != 11) return true;  // DYNSYM only
+    if (entsize != 24 || link >= h.shnum) return true;
+    size_t str_off = 0;
+    uint64_t str_size = 0;
+    ForEachSection(bytes, h, [&](size_t i, uint32_t, uint32_t, uint64_t o,
+                                 uint64_t s, uint64_t) {
+      if (i == link) {
+        str_off = static_cast<size_t>(o);
+        str_size = s;
+      }
+      return true;
+    });
+    size_t count = size / 24;
+    for (size_t i = 0; i < count; ++i) {
+      size_t sym_off = static_cast<size_t>(off) + i * 24;
+      if (sym_off + 24 > bytes.size()) break;
+      uint16_t shndx = Rd16(bytes.data() + sym_off + 6);
+      if (shndx != 0) continue;  // SHN_UNDEF only
+      uint8_t info = bytes[sym_off + 4];
+      uint8_t bind = static_cast<uint8_t>(info >> 4);
+      if (bind == 0 || bind == 2) continue;  // LOCAL / WEAK
+      uint32_t name_off = Rd32(bytes.data() + sym_off);
+      if (name_off == 0 || name_off >= str_size) continue;
+      const char* s =
+          reinterpret_cast<const char*>(bytes.data() + str_off + name_off);
+      size_t max_len = str_size - name_off;
+      size_t len = 0;
+      while (len < max_len && s[len] != '\0') ++len;
+      out.emplace_back(s, len);
+    }
+    return true;
+  });
+  return out;
+}
+
+// D-INT-58 (V-S10)：已定义符号名集合（SYMTAB / DYNSYM 中 shndx != 0）。
+std::unordered_set<std::string> elf_defined_symbols(
+    const std::vector<uint8_t>& bytes) {
+  std::unordered_set<std::string> out;
+  ElfSections h = ParseElfHeader(bytes);
+  if (!h.ok) return out;
+  ForEachSection(bytes, h, [&](size_t, uint32_t type, uint32_t link,
+                               uint64_t off, uint64_t size,
+                               uint64_t entsize) {
+    if (type != 2 && type != 11) return true;  // SYMTAB / DYNSYM
+    if (entsize != 24 || link >= h.shnum) return true;
+    size_t str_off = 0;
+    uint64_t str_size = 0;
+    ForEachSection(bytes, h, [&](size_t i, uint32_t, uint32_t, uint64_t o,
+                                 uint64_t s, uint64_t) {
+      if (i == link) {
+        str_off = static_cast<size_t>(o);
+        str_size = s;
+      }
+      return true;
+    });
+    size_t count = size / 24;
+    for (size_t i = 0; i < count; ++i) {
+      size_t sym_off = static_cast<size_t>(off) + i * 24;
+      if (sym_off + 24 > bytes.size()) break;
+      uint16_t shndx = Rd16(bytes.data() + sym_off + 6);
+      if (shndx == 0) continue;  // defined only
+      uint32_t name_off = Rd32(bytes.data() + sym_off);
+      if (name_off == 0 || name_off >= str_size) continue;
+      const char* s =
+          reinterpret_cast<const char*>(bytes.data() + str_off + name_off);
+      size_t max_len = str_size - name_off;
+      size_t len = 0;
+      while (len < max_len && s[len] != '\0') ++len;
+      out.emplace(s, len);
+    }
+    return true;
+  });
+  return out;
+}
+
 // D-INT-24：读某节链接的字符串表（sh_link）里偏移 name_off 处的
 // NUL 结尾串。越界返回 false。
 bool StrTabString(const std::vector<uint8_t>& bytes, size_t str_off,
@@ -495,9 +584,15 @@ std::vector<uint8_t> link_objects(
     // GC roots: GNU ld has no --gc-keep flag; -u forces the symbol
     // undefined, which keeps it (and its closure) as a root.
     // (NDK clang 用 lld，同样接受 -Wl,-u,<sym>。)
+    // D-INT-80: the root is opts.entry_symbol (default
+    // ANativeActivity_onCreate); the Activity carrier has no such
+    // symbol, so hardcoding it would force a strong undefined.
     std::vector<std::string> roots = opts.gc_keep;
-    roots.push_back(opts.shared_library ? "ANativeActivity_onCreate"
-                                        : "main");
+    roots.push_back(opts.shared_library
+                        ? (opts.entry_symbol.empty()
+                               ? "ANativeActivity_onCreate"
+                               : opts.entry_symbol)
+                        : "main");
     if (opts.gc_sections) {
       for (const auto& r : roots) {
         args.push_back("-Wl,-u," + r);
@@ -547,8 +642,13 @@ std::vector<uint8_t> link_objects(
     return {};
   }
   cleanup();
+  // D-INT-80: same root as the -u list above (opts.entry_symbol,
+  // default ANativeActivity_onCreate).
   const std::string root =
-      opts.shared_library ? "ANativeActivity_onCreate" : "main";
+      opts.shared_library
+          ? (opts.entry_symbol.empty() ? "ANativeActivity_onCreate"
+                                       : opts.entry_symbol)
+          : "main";
   if (!elf_has_symbol(result, root)) {
     ReportError(diags, "PKG-432",
                 "链接产物缺少根符号: " + root);

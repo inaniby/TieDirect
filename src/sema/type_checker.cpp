@@ -500,12 +500,23 @@ const Type* TypeChecker::binary_result(const std::string& op,
                  range, file_path);
     return nullptr;
   }
+  if (op == "|" || op == "&" || op == "^") {
+    if (l->is_integral() && r->is_integral()) {
+      // 位运算只对整数型有定义；结果取较宽的整数类型（同算术运算）。
+      return numeric_rank(l) >= numeric_rank(r) ? l : r;
+    }
+    diags_.error("TD-F-302",
+                 "位运算“" + op + "”两侧须为整数型（" + lhs->to_string() + " 与 " +
+                     rhs->to_string() + "）",
+                 range, file_path);
+    return nullptr;
+  }
   if (op == "?" ) {
     // `?` is a binary operator (contains-key), overloadable; result bool.
     return interner_.bool_type();
   }
-  // Operator overloads (e.g. `^`, `&`, `|`) resolve through the class's
-  // overload table; without a class receiver there is no overload here.
+  // 类接收者上的运算符重载（如 `^`、`&`、`|`）由 check_binary 先行
+  // 在重载表里决议；到此处既无整数操作数又无类重载，即为未知运算符。
   diags_.error("TD-F-302", "未知二元运算符“" + op + "”", range, file_path);
   return nullptr;
 }

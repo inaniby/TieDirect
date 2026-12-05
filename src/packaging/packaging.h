@@ -49,8 +49,17 @@ class Packaging {
   void set_page_size(size_t page_size) { page_size_ = page_size; }
   // Stage 2: DEX bytes for classes.dex (STORED, 4-byte aligned).
   // Empty (the default) means no classes.dex entry at all.
+  // W7: multidex — set_dex_files writes classes.dex, classes2.dex,
+  // ... in order, each STORED + 4-byte aligned like the main dex
+  // (design §5.4 says DEFLATED level 6, but the shipped stage-1/2
+  // implementation is STORED for classes.dex; W7 keeps STORED for
+  // all dex files so the main dex bytes do not change — see report).
   void set_dex_bytes(std::vector<uint8_t> dex_bytes) {
-    dex_bytes_ = std::move(dex_bytes);
+    dex_files_.clear();
+    if (!dex_bytes.empty()) dex_files_.push_back(std::move(dex_bytes));
+  }
+  void set_dex_files(std::vector<std::vector<uint8_t>> dex_files) {
+    dex_files_ = std::move(dex_files);
   }
   // Stage 2 (W7 integration): inputs for manifest self-checks C4/C5.
   // dex_classes are the binary names (slash form) actually present in
@@ -69,6 +78,13 @@ class Packaging {
     project_classes_ = std::move(project_classes);
   }
   void set_bindings(const BindingTable* bindings) { bindings_ = bindings; }
+  // D-INT-80: the .so root symbol the PKG-432 check looks for follows
+  // the carrier — "ANativeActivity_onCreate" in native mode, the JNI
+  // entry (Java_<pkg>_TieDirectActivity_nativeOnActivityCreate) in
+  // Activity mode. Default is the native name.
+  void set_entry_symbol(std::string entry_symbol) {
+    entry_symbol_ = std::move(entry_symbol);
+  }
 
   // Full pipeline. Returns an empty ApkFile (bytes empty) + diagnostic
   // on any failure; nothing is written to disk by this class.
@@ -82,12 +98,15 @@ class Packaging {
   SigningConfig signing_;
   std::string abi_ = "arm64-v8a";
   size_t page_size_ = 4096;
-  std::vector<uint8_t> dex_bytes_;  // empty = no classes.dex (stage 1)
+  // W7: dex files in ZIP order (dex_files_[0] = classes.dex).
+  std::vector<std::vector<uint8_t>> dex_files_;
   // Stage 2 (W7 integration): C4/C5 inputs, see the setters above.
   std::vector<std::string> dex_classes_;
   bool dex_classes_known_ = false;
   std::vector<std::string> project_classes_;
   const BindingTable* bindings_ = nullptr;
+  // D-INT-80: root symbol for the PKG-432 check (see set_entry_symbol).
+  std::string entry_symbol_ = "ANativeActivity_onCreate";
 };
 
 }  // namespace tiedirect

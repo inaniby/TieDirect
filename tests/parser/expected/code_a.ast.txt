@@ -1,0 +1,160 @@
+CompilationUnit
+  Class: 测试
+    Method: 演示()
+      Block
+        Block
+          JavaVar: a: int
+            JavaTernary
+              Binary: >
+                Ident: x
+                Int: 0
+              Int: 1
+              Int: 2
+          JavaVar: b: boolean
+            Belongs: 属于 String
+              Ident: obj
+          JavaVar: s: String
+            Cast: :String
+              Ident: obj
+          JavaVar: c: int
+            Binary: |
+              Binary: <<
+                Ident: x
+                Int: 2
+              Binary: >>
+                Ident: y
+                Int: 1
+          JavaVar: d: int
+            Binary: +
+              Unary: ~
+                Ident: x
+              Unary: -
+                Ident: y
+          JavaVar: n: var
+            Int: 5
+          JavaVar: final m: int
+            Int: 6
+          JavaExprStmt
+            Binary: +=
+              Ident: n
+              Int: 3
+          JavaExprStmt
+            Postfix: ++
+              Ident: i
+          JavaVar: o: Object
+            JavaNew: Object
+          JavaVar: arr: int[]
+            JavaNew: int[]
+              Int: 3
+          JavaVar: len: int
+            Field: .length
+              Ident: arr
+          JavaVar: v: int
+            Binary: +
+              Index
+                Ident: arr
+                Int: 0
+              Call
+                Field: .bar
+                  Call
+                    Ident: foo
+                Int: 1
+          JavaIf
+            Cond:
+              Binary: >
+                Ident: a
+                Int: 0
+            Then:
+              Block
+                Code: call foo ( )
+            ElseIf:
+              Ident: b
+              Block
+                Code: call bar ( )
+            Else:
+              Block
+                Code: call baz ( )
+          JavaFor: classic
+            JavaVar: i: int
+              Int: 0
+            Binary: <
+              Ident: i
+              Int: 3
+            JavaExprStmt
+              Postfix: ++
+                Ident: i
+            Block
+              JavaBreak
+          JavaFor: enhanced
+            JavaVar: s2: String
+            Ident: 列表
+            Block
+              JavaContinue
+          JavaWhile
+            Binary: >
+              Ident: n
+              Int: 0
+            Block
+              JavaExprStmt
+                Postfix: --
+                  Ident: n
+          JavaDoWhile
+            Block
+              JavaExprStmt
+                Postfix: ++
+                  Ident: n
+            Binary: <
+              Ident: n
+              Int: 10
+          JavaTry
+            Block
+              Code: call foo ( )
+            Catch: IOException | RuntimeException e
+              Block
+            Finally:
+              Block
+                Code: call bar ( )
+          JavaThrow
+            JavaNew: RuntimeException
+              String: "错"
+          JavaExprStmt
+            Call
+              Field: .setOnClickListener
+                Ident: 按钮
+              JavaNew: View.OnClickListener (anonymous)
+                AnonMethod: public void onClick
+                  Param: v: View
+                  Block
+                    Code: call # this . setTitle ( # 标题 )
+                      Ref: #this<this>
+                      Ref: #name<标题>
+          JavaExprStmt
+            Call
+              Field: .setOnClickListener
+                Ident: 按钮
+              JavaLambda
+                LambdaParam: v
+                Call
+                  Field: .setTitle
+                    JavaRef: #this<this>
+                  JavaRef: #name<标题>
+          JavaExprStmt
+            Call
+              Field: .setOnClickListener
+                Ident: 按钮
+              JavaLambda
+                LambdaParam: v
+                Block
+                  Code: call # this . setTitle ( # 标题 )
+                    Ref: #this<this>
+                    Ref: #name<标题>
+          JavaLifecycle: protected void onCreate
+            Param: savedInstanceState: Bundle
+            Block
+              Code: call # this . setTitle ( # 标题 )
+                Ref: #this<this>
+                Ref: #name<标题>
+          JavaReturn
+            Binary: +
+              Int: 1
+              Int: 2

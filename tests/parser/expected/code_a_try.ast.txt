@@ -1,0 +1,20 @@
+CompilationUnit
+  Class: A
+    Method: M()
+      Block
+        JavaTry
+          Block
+            Code: call foo ( )
+          Catch: Exception e
+            Block
+              JavaExprStmt
+                Binary: =
+                  Ident: x
+                  JavaRef: #error<码>
+              JavaExprStmt
+                Binary: =
+                  Ident: y
+                  JavaRef: #error<信息>
+          Finally:
+            Block
+              Code: call bar ( )

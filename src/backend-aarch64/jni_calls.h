@@ -61,6 +61,11 @@ struct JniMethodRef {
 struct JniCallSite {
   uint32_t id = 0;
   JniMethodRef method;
+  // Stage-3 W4: the class is an app (DEX) class ($code holder), not a
+  // framework class: lazy init calls td_jni_load_app_class (Activity
+  // class loader, C-2) instead of FindClass, and a NULL load skips the
+  // call and returns the type's zero value.
+  bool use_app_class_loader = false;
 };
 
 // One argument, already materialized into a register by the caller.
@@ -75,6 +80,31 @@ struct JniArg {
 // .bss cache slot symbol names for a call site.
 std::string jni_class_slot_symbol(uint32_t site_id);
 std::string jni_method_slot_symbol(uint32_t site_id);
+
+// CallCode ($code synthetic method) cache-slot base (stage-3 W4):
+// a CallCode's symbol is "code<N>:$code$<M>" and its slot id is
+// kJniCodeSiteBase + N — distinct from CallBinding's
+// TD_JNI_CACHE_COUNT + N, so the two never share a .bss slot.
+constexpr uint32_t kJniCodeSiteBase = 10000;
+
+// D-INT-60: merged JNI cache section. All cache slots (fixed framework
+// ids 0..TD_JNI_CACHE_COUNT-1 plus collected call-site ids) live in
+// ONE .bss section; a slot's offset is a function of its id alone
+// (class slot id*16, method slot id*16+8), so the call sequence can
+// address it with adrp_add(section, offset) -- a reloc against the
+// (local) section symbol, which -fPIC shared-library linking accepts.
+// (adrp_add_symbol against the global slot symbol is rejected by lld:
+// an ADRP against a preemptible global needs the GOT.) The section is
+// sized 16 * (max_id + 1); the id space is sparse (CallCode ids start
+// at 10000), so the .bss is larger than a packed layout, but .bss is
+// NOBITS (no file bytes) and the waste is bounded by the largest id.
+inline constexpr const char* kJniCacheSection = ".bss.__td_jni_cache";
+inline uint64_t jni_cache_class_offset(uint32_t site_id) {
+  return static_cast<uint64_t>(site_id) * 16;
+}
+inline uint64_t jni_cache_method_offset(uint32_t site_id) {
+  return static_cast<uint64_t>(site_id) * 16 + 8;
+}
 
 // Collect the JNI cache slot ids for the IR's CallBinding sites
 // (D-BE-12, §1.2.3(a)). A CallBinding's symbol is its binding id,

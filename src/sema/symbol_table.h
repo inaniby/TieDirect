@@ -56,6 +56,7 @@ struct Symbol {
   bool is_virtual_event = false;  // @虚拟事件
   bool is_async = false;          // @异步方法 (annotation only)
   bool is_operator = false;       // @运算符重载
+  bool is_js_interface = false;   // @JavascriptInterface（第 3 段 W5）
   bool no_create = false;         // @禁止创建对象
   bool is_builtin = false;        // compiler-provided (文本/活动/文本框)
   bool is_generic = false;        // generic class / generic instance
@@ -100,6 +101,22 @@ struct Scope {
       if (it != s->vars.end()) return it->second;
     }
     return nullptr;
+  }
+  // The scope that defines `name` (innermost), or nullptr.
+  const Scope* find_local_scope(const std::string& name) const {
+    for (const Scope* s = this; s != nullptr; s = s->parent) {
+      if (s->vars.find(name) != s->vars.end()) return s;
+    }
+    return nullptr;
+  }
+  // True when this scope is `boundary` or a descendant of it (walking
+  // up from here reaches `boundary`); a null boundary means "anywhere".
+  bool within(const Scope* boundary) const {
+    if (boundary == nullptr) return true;
+    for (const Scope* s = this; s != nullptr; s = s->parent) {
+      if (s == boundary) return true;
+    }
+    return false;
   }
 };
 

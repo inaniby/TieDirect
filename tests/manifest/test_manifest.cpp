@@ -179,6 +179,20 @@ int main(int argc, char** argv) {
           "caps: webview -> INTERNET");
     Check(find_capability(table, "no-such-cap") == nullptr,
           "caps: unknown capability not found");
+    // D-INT-72: 中文能力名 -> .def 英文键（@附加能力 写中文名）。
+    const CapabilityEntry* tts_zh = find_capability(table, "语音合成");
+    Check(tts_zh != nullptr && tts_zh == tts,
+          "caps: 语音合成 -> tts (D-INT-72)");
+    const CapabilityEntry* notify_zh = find_capability(table, "通知");
+    Check(notify_zh != nullptr && notify_zh == notify,
+          "caps: 通知 -> notify (D-INT-72)");
+    const CapabilityEntry* wifi_zh = find_capability(table, "无线网络");
+    Check(wifi_zh != nullptr && wifi_zh == wifi,
+          "caps: 无线网络 -> wifi-scan (D-INT-72)");
+    Check(capability_def_key("语音合成") == "tts" &&
+              capability_def_key("通知") == "notify" &&
+              capability_def_key("tts") == "tts",
+          "caps: capability_def_key mapping (D-INT-72)");
     Diagnostics d2;
     std::vector<CapabilityEntry> bad_table;
     Check(!parse_capabilities_text("this is not a row\n", &bad_table, d2) &&
@@ -380,6 +394,70 @@ int main(int argc, char** argv) {
     }
   }
 
+  // 3c. D-INT-80: android.app.lib_name follows the carrier kind.
+  // Native mode writes it (NativeActivity.loadNativeCode reads it);
+  // Activity mode writes none (no NativeActivity reads it; the .so
+  // is loaded by the generated onCreate through System.loadLibrary).
+  // The main activity name is the carrier subclass in both modes.
+  {
+    auto has_lib_name = [](const AxmlElement& root) {
+      bool found = false;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "meta-data" &&
+                e.attr_value(kAndroidNamespace, "name") ==
+                    "android.app.lib_name")
+              found = true;
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return found;
+    };
+    auto lib_name_value = [](const AxmlElement& root) {
+      std::string v;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "meta-data" &&
+                e.attr_value(kAndroidNamespace, "name") ==
+                    "android.app.lib_name")
+              v = e.attr_value(kAndroidNamespace, "value");
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return v;
+    };
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      decl.carrier_kind = CarrierKind::kNative;
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      Check(!axml.empty() && !d.has_errors(),
+            "carrier: native lib_name generates");
+      AxmlElement root;
+      Diagnostics d2;
+      Check(read_axml(axml, &root, d2), "carrier: native AXML parses");
+      Check(has_lib_name(root), "carrier: native has lib_name");
+      Check(lib_name_value(root) == decl.effective_so_name(),
+            "carrier: native lib_name value is the so name");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.has_code = true;
+      decl.carrier_kind = CarrierKind::kActivity;
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      Check(!axml.empty() && !d.has_errors(),
+            "carrier: activity lib_name generates");
+      AxmlElement root;
+      Diagnostics d2;
+      Check(read_axml(axml, &root, d2), "carrier: activity AXML parses");
+      Check(!has_lib_name(root), "carrier: activity has no lib_name");
+    }
+  }
+
   // 4. Fragment whitelist: uses-sdk is forbidden anywhere.
   {
     ManifestDecl decl = BasicDecl();
@@ -568,6 +646,41 @@ int main(int argc, char** argv) {
               std::string::npos)
         listed = true;
     Check(listed, "w7: CLI-301 message lists known capabilities");
+  }
+
+  // D-INT-72: @附加能力("语音合成") -> 清单含 TTS <queries>（Android
+  // 11+ 包可见性；缺了它 TextToSpeech 绑不上引擎、onInit 回 -1）。
+  // 此前 add_capability 无调用方、.def 的 tts 行是死代码。
+  {
+    ManifestDecl decl = BasicDecl();
+    decl.capabilities = {"语音合成"};
+    Diagnostics d;
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, EmptyBindings(), d);
+    Check(!axml.empty() && !d.has_errors(),
+          "dint72: 语音合成 capability generates");
+    AxmlElement root;
+    Diagnostics d2;
+    Check(read_axml(axml, &root, d2), "dint72: generated AXML parses back");
+    bool has_tts_query = false;
+    std::function<void(const AxmlElement&)> walk =
+        [&](const AxmlElement& e) {
+          if (e.name == "queries") {
+            for (const auto& intent : e.children) {
+              if (intent.name != "intent") continue;
+              for (const auto& action : intent.children) {
+                if (action.name == "action" &&
+                    action.attr_value(kAndroidNamespace, "name") ==
+                        "android.intent.action.TTS_SERVICE")
+                  has_tts_query = true;
+              }
+            }
+          }
+          for (const auto& c : e.children) walk(c);
+        };
+    walk(root);
+    Check(has_tts_query,
+          "dint72: manifest has <queries> TTS_SERVICE intent");
   }
 
   // 12. Stage 2 (W7): AAR manifest parsing extension (§6.3) —
@@ -1026,6 +1139,11 @@ int main(int argc, char** argv) {
             "w7: fragment service + intent-filter, no exported -> MFT-343");
     }
     {
+      // Stage 3 (W9): the stage-2 MFT-301 "第 3 阶段交付" refusal is
+      // retired — a bare receiver no longer reports it. The same
+      // fragment now fails the shape rule instead (no exported, no
+      // intent-filter -> MFT-345). MFT-301 itself is kept for the
+      // other shape errors (C-18: old codes are never deleted).
       ManifestDecl decl = BasicDecl();
       ManifestFragment frag;
       frag.node = "application";
@@ -1033,15 +1151,14 @@ int main(int argc, char** argv) {
           "<receiver android:name=\"com.example.Recv\" />";
       decl.fragments.push_back(frag);
       Diagnostics d;
-      bool msg = false;
+      bool retired_msg = false;
       std::vector<uint8_t> axml =
           generate_manifest_axml(decl, EmptyBindings(), d);
       for (const auto& item : d.items())
-        if (item.code == "MFT-301" &&
-            item.message.find("注册广播接收器") != std::string::npos)
-          msg = true;
-      Check(axml.empty() && HasCode(d, "MFT-301") && msg,
-            "w7: static receiver fragment -> MFT-301 (use dynamic)");
+        if (item.message.find("第 3 阶段交付") != std::string::npos)
+          retired_msg = true;
+      Check(axml.empty() && HasCode(d, "MFT-345") && !retired_msg,
+            "w9: static receiver fragment -> MFT-345, MFT-301 retired");
     }
   }
 
@@ -1129,6 +1246,627 @@ int main(int argc, char** argv) {
     walk2(r2);
     Check(count_second == 1 && exported_true,
           "w7: fragment component emitted once (app wins)");
+  }
+
+  // 17. Stage 3 (W9): static <receiver> (MFT-345/346) + component
+  // model completion (MFT-343 provider, MFT-347 authorities, MFT-348
+  // exported value, C5 fragment coverage) + boolean attr typing.
+  {
+    auto recv_frag = [](const std::string& attrs,
+                        const std::string& inner) {
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content = "<receiver " + attrs + ">" + inner + "</receiver>";
+      return frag;
+    };
+    auto gen = [](ManifestDecl decl, Diagnostics* d) {
+      return generate_manifest_axml(decl, EmptyBindings(), *d);
+    };
+    // Positive golden: full static receiver generates; the node is in
+    // the AXML with an absolute name, a real boolean exported=true,
+    // and the intent-filter action.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\"com.example.test.TieDirectReceiver\" "
+          "android:exported=\"true\"",
+          "<intent-filter><action "
+          "android:name=\"android.intent.action.BOOT_COMPLETED\" />"
+          "</intent-filter>"));
+      Diagnostics d;
+      std::vector<uint8_t> axml = gen(decl, &d);
+      Check(!axml.empty() && !d.has_errors(),
+            "w9: static receiver golden generates");
+      AxmlElement root;
+      Diagnostics d2;
+      Check(read_axml(axml, &root, d2), "w9: static receiver AXML parses");
+      bool found = false, exported_bool_true = false, action_ok = false;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "receiver" &&
+                e.attr_value(kAndroidNamespace, "name") ==
+                    "com.example.test.TieDirectReceiver") {
+              found = true;
+              for (const auto& a : e.attrs)
+                if (a.name == "exported")
+                  exported_bool_true =
+                      a.kind == AxmlAttribute::Kind::Bool &&
+                      a.int_value == 1;
+              for (const auto& c : e.children) {
+                if (c.name != "intent-filter") continue;
+                for (const auto& f : c.children)
+                  if (f.name == "action" &&
+                      f.attr_value(kAndroidNamespace, "name") ==
+                          "android.intent.action.BOOT_COMPLETED")
+                    action_ok = true;
+              }
+            }
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      Check(found && exported_bool_true && action_ok,
+            "w9: static receiver node in AXML (bool exported + action)");
+    }
+    // Relative name ".TieDirectReceiver" resolves to the package and
+    // generates; the emitted name is absolute.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\".TieDirectReceiver\" "
+          "android:exported=\"false\"",
+          "<intent-filter><action "
+          "android:name=\"com.example.test.PING\" />"
+          "</intent-filter>"));
+      Diagnostics d;
+      std::vector<uint8_t> axml = gen(decl, &d);
+      bool absolute = false;
+      if (!axml.empty()) {
+        AxmlElement root;
+        Diagnostics d2;
+        if (read_axml(axml, &root, d2)) {
+          std::function<void(const AxmlElement&)> walk =
+              [&](const AxmlElement& e) {
+                if (e.name == "receiver" &&
+                    e.attr_value(kAndroidNamespace, "name") ==
+                        "com.example.test.TieDirectReceiver")
+                  absolute = true;
+                for (const auto& c : e.children) walk(c);
+              };
+          walk(root);
+        }
+      }
+      Check(!axml.empty() && !d.has_errors() && absolute,
+            "w9: relative .TieDirectReceiver resolves + generates");
+    }
+    // MFT-345 negative 1: intent-filter present, exported missing.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\"com.example.test.TieDirectReceiver\"",
+          "<intent-filter><action "
+          "android:name=\"android.intent.action.BOOT_COMPLETED\" />"
+          "</intent-filter>"));
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-345"),
+            "w9: static receiver no exported -> MFT-345");
+    }
+    // MFT-345 negative 2: exported present, intent-filter missing.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\"com.example.test.TieDirectReceiver\" "
+          "android:exported=\"true\"",
+          ""));
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-345"),
+            "w9: static receiver no intent-filter -> MFT-345");
+    }
+    // MFT-346: exported + filter present, but a foreign class.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\"com.example.OtherRecv\" "
+          "android:exported=\"true\"",
+          "<intent-filter><action "
+          "android:name=\"com.example.test.PING\" />"
+          "</intent-filter>"));
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-346"),
+            "w9: static receiver foreign class -> MFT-346");
+    }
+    // MFT-346: relative foreign class.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\".OtherRecv\" android:exported=\"true\"",
+          "<intent-filter><action "
+          "android:name=\"com.example.test.PING\" />"
+          "</intent-filter>"));
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-346"),
+            "w9: static receiver relative foreign class -> MFT-346");
+    }
+    // collect_static_receivers: only the generated class is collected,
+    // with exported + actions; a foreign receiver is not.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\"com.example.test.TieDirectReceiver\" "
+          "android:exported=\"true\"",
+          "<intent-filter><action "
+          "android:name=\"com.example.test.PING\" /><action "
+          "android:name=\"com.example.test.PONG\" />"
+          "</intent-filter>"));
+      decl.fragments.push_back(recv_frag(
+          "android:name=\"com.example.OtherRecv\" "
+          "android:exported=\"true\"",
+          "<intent-filter><action "
+          "android:name=\"com.example.test.PING\" />"
+          "</intent-filter>"));
+      std::vector<StaticReceiverInfo> recvs =
+          collect_static_receivers(decl, decl.package_name);
+      Check(recvs.size() == 1 &&
+                recvs[0].name == "com.example.test.TieDirectReceiver" &&
+                recvs[0].exported == "true" && recvs[0].actions.size() == 2 &&
+                recvs[0].actions[0] == "com.example.test.PING" &&
+                recvs[0].actions[1] == "com.example.test.PONG",
+            "w9: collect_static_receivers (generated only, actions)");
+    }
+    // MFT-343 now covers provider: intent-filter without exported.
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<provider android:name=\"com.example.Prov\" "
+          "android:authorities=\"com.example.prov\">"
+          "<intent-filter>"
+          "<action android:name=\"com.example.OPEN\" />"
+          "</intent-filter></provider>";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-343"),
+            "w9: fragment provider + intent-filter, no exported -> MFT-343");
+    }
+    // Provider children: grant-uri-permission is allowed; junk is not.
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<provider android:name=\"com.example.Prov\" "
+          "android:authorities=\"com.example.prov\" "
+          "android:exported=\"false\">"
+          "<grant-uri-permission android:pathPrefix=\"/x\" />"
+          "<meta-data android:name=\"k\" android:value=\"v\" />"
+          "</provider>";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(!gen(decl, &d).empty() && !d.has_errors(),
+            "w9: provider grant-uri-permission + meta-data ok");
+    }
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<provider android:name=\"com.example.Prov\" "
+          "android:authorities=\"com.example.prov\" "
+          "android:exported=\"false\">"
+          "<activity android:name=\"com.example.X\" />"
+          "</provider>";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-301"),
+            "w9: provider junk child -> MFT-301");
+    }
+    // MFT-347: provider without authorities.
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<provider android:name=\"com.example.Prov\" "
+          "android:exported=\"false\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-347"),
+            "w9: provider no authorities -> MFT-347");
+    }
+    // MFT-306: intent-filter action without android:name (nested
+    // inside a receiver — the pre-W9 code never validated nested
+    // intent-filters at all).
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\"com.example.test.TieDirectReceiver\" "
+          "android:exported=\"true\"",
+          "<intent-filter><action /></intent-filter>"));
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-306"),
+            "w9: intent-filter action without name -> MFT-306");
+    }
+    // MFT-348: exported with a non-boolean value.
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<service android:name=\"com.example.Svc\" "
+          "android:exported=\"yes\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-348"),
+            "w9: exported=yes -> MFT-348");
+    }
+    // Boolean typing: a fragment activity's exported="true" is
+    // emitted as a real boolean (TypedArray.getBoolean only honors
+    // TYPE_INT_BOOLEAN; a string "true" would read as false).
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<activity android:name=\"com.example.Second\" "
+          "android:exported=\"true\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      std::vector<uint8_t> axml = gen(decl, &d);
+      bool bool_true = false;
+      if (!axml.empty()) {
+        AxmlElement root;
+        Diagnostics d2;
+        if (read_axml(axml, &root, d2)) {
+          std::function<void(const AxmlElement&)> walk =
+              [&](const AxmlElement& e) {
+                if (e.name == "activity")
+                  for (const auto& a : e.attrs)
+                    if (a.name == "exported")
+                      bool_true = a.kind == AxmlAttribute::Kind::Bool &&
+                                  a.int_value == 1;
+                for (const auto& c : e.children) walk(c);
+              };
+          walk(root);
+        }
+      }
+      Check(!axml.empty() && !d.has_errors() && bool_true,
+            "w9: fragment exported=true emitted as Bool");
+    }
+    // C5 fragment coverage: a fragment activity naming a nonexistent
+    // class is now MFT-341 (pre-W9 it escaped the check entirely);
+    // a fragment receiver naming the generated class passes when the
+    // class is in carrier_classes.
+    {
+      auto check_input = [](ManifestDecl* decl) {
+        ManifestCheckInput input;
+        input.decl = decl;
+        input.main_so_present = true;
+        input.main_so_machine = 183;
+        input.expected_abi = "arm64-v8a";
+        input.bindings = &EmptyBindings();
+        input.has_dex = false;
+        return input;
+      };
+      {
+        ManifestDecl decl = BasicDecl();
+        ManifestFragment frag;
+        frag.node = "application";
+        frag.content = "<activity android:name=\"com.example.NoSuch\" />";
+        decl.fragments.push_back(frag);
+        Diagnostics d;
+        ManifestCheckResult r =
+            run_manifest_checks(check_input(&decl), d);
+        Check(!r.ok && HasCode(d, "MFT-341"),
+              "w9: C5 fragment unknown class -> MFT-341");
+      }
+      {
+        ManifestDecl decl = BasicDecl();
+        decl.carrier_classes = {"com/example/test/TieDirectReceiver"};
+        ManifestFragment frag;
+        frag.node = "application";
+        frag.content =
+            "<receiver android:name=\"com.example.test.TieDirectReceiver\" "
+            "android:exported=\"true\">"
+            "<intent-filter><action "
+            "android:name=\"com.example.test.PING\" />"
+            "</intent-filter></receiver>";
+        decl.fragments.push_back(frag);
+        Diagnostics d;
+        Check(run_manifest_checks(check_input(&decl), d).ok,
+              "w9: C5 fragment receiver in carrier_classes passes");
+      }
+    }
+  }
+
+  // 18. Stage 3 (W11): MFT-346 子类口径钉死、MFT-394 重复组件、
+  // activity-alias 白名单、单段 authority 宽容。
+  {
+    auto recv_frag = [](const std::string& attrs,
+                        const std::string& inner) {
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content = "<receiver " + attrs + ">" + inner + "</receiver>";
+      return frag;
+    };
+    auto gen = [](ManifestDecl decl, Diagnostics* d) {
+      return generate_manifest_axml(decl, EmptyBindings(), *d);
+    };
+    // MFT-346 子类口径：设计写“或其子类”，实现按精确名执行。形似
+    // 子类的派生名 TieDirectReceiverSub 仍报 MFT-346（钉死当前口径，
+    // 不要擅自放宽为前缀匹配）。
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\"com.example.TieDirectReceiverSub\" "
+          "android:exported=\"true\"",
+          "<intent-filter><action "
+          "android:name=\"com.example.test.PING\" />"
+          "</intent-filter>"));
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-346"),
+            "w11: static receiver subclass-like name -> MFT-346");
+    }
+    // 同上，相对名 .TieDirectReceiverSub 同样 MFT-346。
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.fragments.push_back(recv_frag(
+          "android:name=\".TieDirectReceiverSub\" "
+          "android:exported=\"true\"",
+          "<intent-filter><action "
+          "android:name=\"com.example.test.PING\" />"
+          "</intent-filter>"));
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-346"),
+            "w11: static receiver relative subclass-like -> MFT-346");
+    }
+    // MFT-394：同一 activity 声明两次 → 警告（非错误，清单仍生成），
+    // 且两个节点都进清单（实现只警告不去重，见 manifest_gen.cpp）。
+    {
+      ManifestDecl decl = BasicDecl();
+      for (int i = 0; i < 2; ++i) {
+        ManifestFragment frag;
+        frag.node = "application";
+        frag.content =
+            "<activity android:name=\"com.example.Second\" "
+            "android:exported=\"true\" />";
+        decl.fragments.push_back(frag);
+      }
+      Diagnostics d;
+      std::vector<uint8_t> axml = gen(decl, &d);
+      Check(!axml.empty() && !d.has_errors() && HasCode(d, "MFT-394"),
+            "w11: duplicate activity -> MFT-394 warning, AXML still emits");
+      int count = 0;
+      if (!axml.empty()) {
+        AxmlElement root;
+        Diagnostics d2;
+        if (read_axml(axml, &root, d2)) {
+          std::function<void(const AxmlElement&)> walk =
+              [&](const AxmlElement& e) {
+                if (e.name == "activity" &&
+                    e.attr_value(kAndroidNamespace, "name") ==
+                        "com.example.Second")
+                  ++count;
+                for (const auto& c : e.children) walk(c);
+              };
+          walk(root);
+        }
+      }
+      Check(count == 2, "w11: duplicate activity both nodes in AXML");
+    }
+    // activity-alias 不在白名单内 → MFT-301（W9 遗留的 C5 覆盖缺口）。
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<activity-alias android:name=\"com.example.Alias\" "
+          "android:targetActivity=\"com.example.Second\" "
+          "android:exported=\"true\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-301"),
+            "w11: activity-alias fragment -> MFT-301");
+    }
+    // 单段 authority 被接受（正向，钉死当前宽容口径；MFT-347 只查
+    // 缺失/空，不查段数）。
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<provider android:name=\"com.example.Prov\" "
+          "android:authorities=\"prov\" "
+          "android:exported=\"false\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(!gen(decl, &d).empty() && !d.has_errors(),
+            "w11: provider single-segment authority accepted");
+    }
+    // MFT-394 只跟踪 activity：同一 service 声明两次不警告（钉死
+    // 当前口径；实现里 seen_activities 只记 activity 名）。
+    {
+      ManifestDecl decl = BasicDecl();
+      for (int i = 0; i < 2; ++i) {
+        ManifestFragment frag;
+        frag.node = "application";
+        frag.content =
+            "<service android:name=\"com.example.Svc\" "
+            "android:exported=\"false\" />";
+        decl.fragments.push_back(frag);
+      }
+      Diagnostics d;
+      std::vector<uint8_t> axml = gen(decl, &d);
+      Check(!axml.empty() && !d.has_errors() && !HasCode(d, "MFT-394"),
+            "w11: duplicate service -> no MFT-394");
+    }
+    // MFT-347：authorities 属性为空串同样报错（与缺失同码）。
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<provider android:name=\"com.example.Prov\" "
+          "android:authorities=\"\" "
+          "android:exported=\"false\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(gen(decl, &d).empty() && HasCode(d, "MFT-347"),
+            "w11: provider empty authorities -> MFT-347");
+    }
+    // 多 authorities（逗号分隔）被接受（正向）。
+    {
+      ManifestDecl decl = BasicDecl();
+      ManifestFragment frag;
+      frag.node = "application";
+      frag.content =
+          "<provider android:name=\"com.example.Prov\" "
+          "android:authorities=\"com.example.prov;com.example.prov2\" "
+          "android:exported=\"false\" />";
+      decl.fragments.push_back(frag);
+      Diagnostics d;
+      Check(!gen(decl, &d).empty() && !d.has_errors(),
+            "w11: provider multiple authorities accepted");
+    }
+    // MFT-394：同一 activity 声明三次 → 警告，且三个节点都进清单。
+    {
+      ManifestDecl decl = BasicDecl();
+      for (int i = 0; i < 3; ++i) {
+        ManifestFragment frag;
+        frag.node = "application";
+        frag.content =
+            "<activity android:name=\"com.example.Second\" "
+            "android:exported=\"true\" />";
+        decl.fragments.push_back(frag);
+      }
+      Diagnostics d;
+      std::vector<uint8_t> axml = gen(decl, &d);
+      Check(!axml.empty() && !d.has_errors() && HasCode(d, "MFT-394"),
+            "w11: triple activity -> MFT-394 warning, AXML still emits");
+      int count = 0;
+      if (!axml.empty()) {
+        AxmlElement root;
+        Diagnostics d2;
+        if (read_axml(axml, &root, d2)) {
+          std::function<void(const AxmlElement&)> walk =
+              [&](const AxmlElement& e) {
+                if (e.name == "activity" &&
+                    e.attr_value(kAndroidNamespace, "name") ==
+                        "com.example.Second")
+                  ++count;
+                for (const auto& c : e.children) walk(c);
+              };
+          walk(root);
+        }
+      }
+      Check(count == 3, "w11: triple activity all nodes in AXML");
+    }
+  }
+
+  // 19. D-INT-88: theme must be a TYPE_REFERENCE, not a string.
+  // PackageParser reads the theme with getResourceId, which returns 0
+  // for a TYPE_STRING value, so a string "@android:style/..." was
+  // ignored and the system default theme's title bar covered the
+  // WebView content (V8). Framework styles now emit as references
+  // (ids verified against API 35 android.jar + aapt2); app styles and
+  // unknown framework names keep the string form.
+  {
+    auto theme_attr = [](const AxmlElement& root) {
+      const AxmlAttribute* out = nullptr;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "application") {
+              for (const auto& a : e.attrs)
+                if (a.name == "theme") out = &a;
+            }
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return out == nullptr ? AxmlAttribute()
+                            : *out;
+    };
+    auto gen_theme = [&](ManifestDecl decl) {
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      if (axml.empty() || d.has_errors()) return AxmlAttribute();
+      AxmlElement root;
+      Diagnostics d2;
+      if (!read_axml(axml, &root, d2)) return AxmlAttribute();
+      return theme_attr(root);
+    };
+    // Default theme (empty decl.theme) -> Reference 0x01030007.
+    {
+      AxmlAttribute t = gen_theme(BasicDecl());
+      Check(t.kind == AxmlAttribute::Kind::Reference &&
+                t.ref_value == 0x01030007 &&
+                t.value == "@android:style/Theme.NoTitleBar.Fullscreen",
+            "dint88: default theme is TYPE_REFERENCE 0x01030007");
+    }
+    // Known framework theme -> Reference with its id.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.theme = "@android:style/Theme.Light.NoTitleBar.Fullscreen";
+      AxmlAttribute t = gen_theme(decl);
+      Check(t.kind == AxmlAttribute::Kind::Reference &&
+                t.ref_value == 0x0103000e &&
+                t.value == "@android:style/Theme.Light.NoTitleBar.Fullscreen",
+            "dint88: framework theme Light.NoTitleBar.Fullscreen is "
+            "TYPE_REFERENCE 0x0103000e");
+    }
+    // Unknown framework theme -> string fallback (no crash).
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.theme = "@android:style/Theme.Foo";
+      AxmlAttribute t = gen_theme(decl);
+      Check(t.kind == AxmlAttribute::Kind::String &&
+                t.value == "@android:style/Theme.Foo",
+            "dint88: unknown framework theme falls back to string");
+    }
+    // App theme -> string (no resource table to resolve it to an id).
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.theme = "@style/Custom";
+      AxmlAttribute t = gen_theme(decl);
+      Check(t.kind == AxmlAttribute::Kind::String &&
+                t.value == "@style/Custom",
+            "dint88: app theme stays string");
+    }
+    // Direct AXML round-trip of a Reference attribute + lookups.
+    {
+      int32_t id = 0;
+      Check(FrameworkStyleId("Theme.NoTitleBar.Fullscreen", &id) &&
+                id == 0x01030007,
+            "dint88: FrameworkStyleId NoTitleBar.Fullscreen");
+      std::string nm;
+      Check(FrameworkStyleName(0x01030007, &nm) &&
+                nm == "@android:style/Theme.NoTitleBar.Fullscreen",
+            "dint88: FrameworkStyleName 0x01030007");
+      Check(!FrameworkStyleId("Theme.Foo", &id),
+            "dint88: FrameworkStyleId unknown name returns false");
+      Check(!FrameworkStyleName(0x01039999, &nm),
+            "dint88: FrameworkStyleName unknown id returns false");
+      AxmlElement root;
+      root.name = "manifest";
+      AxmlElement app;
+      app.name = "application";
+      app.attrs.push_back(AxmlAttribute::Reference(
+          kAndroidNamespace, "theme",
+          "@android:style/Theme.NoTitleBar.Fullscreen", 0x01030007));
+      root.children.push_back(app);
+      std::vector<uint8_t> bytes;
+      Diagnostics d;
+      Check(write_axml(root, &bytes, d) && !d.has_errors(),
+            "dint88: Reference AXML writes");
+      AxmlElement back;
+      Diagnostics d2;
+      Check(read_axml(bytes, &back, d2),
+            "dint88: Reference AXML parses back");
+      AxmlAttribute t = theme_attr(back);
+      Check(t.kind == AxmlAttribute::Kind::Reference &&
+                t.ref_value == 0x01030007 &&
+                t.value == "@android:style/Theme.NoTitleBar.Fullscreen",
+            "dint88: Reference AXML round-trips kind/id/name");
+    }
   }
 
   printf("manifest: %d/%d passed\n", g_checks - g_failures, g_checks);

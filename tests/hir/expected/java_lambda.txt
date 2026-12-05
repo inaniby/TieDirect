@@ -1,0 +1,24 @@
+; module 测试
+; file 0 = 主.t
+class 示例.主窗口 {
+  func 示例.主窗口.创建完毕(本对象) -> 空 ; @0:1:1
+    code 示例.主窗口$Code.$code$0() ; @0:1:1
+}
+synthetic class 示例.主窗口$1 : java.lang.Object implements java.lang.Runnable {
+  func 示例.主窗口$1.run(本对象) -> 空 ; @0:1:1
+}
+synthetic class 示例.主窗口$2 : java.lang.Object implements com.example.IntSupplier {
+  func 示例.主窗口$2.get(本对象) -> 整数 ; @0:1:1
+    返回 42 ; @0:1:1
+}
+synthetic class 示例.主窗口$3 : java.lang.Object implements android.view.View$OnClickListener {
+  func 示例.主窗口$3.onClick(本对象: android.view.View, v) -> 空 ; @0:1:1
+    v ; @0:1:1
+}
+code holder 示例.主窗口$Code {
+  func 示例.主窗口$Code.$code$0() -> 空 [静态] ; @0:1:1
+    变量 r: java.lang.Runnable = 合成创建 示例.主窗口$1() ; @0:1:1
+    变量 s: com.example.IntSupplier = 合成创建 示例.主窗口$2() ; @0:1:1
+    变量 view: android.view.View ; @0:1:1
+    binding bind3:setOnClickListener(合成创建 示例.主窗口$3()) ; @0:1:1
+}

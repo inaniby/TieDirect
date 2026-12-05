@@ -180,6 +180,17 @@ inline std::string binary_op_name(BinaryOp op) {
     case BinaryOp::Mul: return "*";
     case BinaryOp::Div: return "/";
     case BinaryOp::Mod: return "%";
+    case BinaryOp::Shl: return "<<";
+    case BinaryOp::Shr: return ">>";
+    case BinaryOp::ShrU: return ">>>";
+    case BinaryOp::AddAssign: return "+=";
+    case BinaryOp::SubAssign: return "-=";
+    case BinaryOp::MulAssign: return "*=";
+    case BinaryOp::DivAssign: return "/=";
+    case BinaryOp::ModAssign: return "%=";
+    case BinaryOp::BitAndAssign: return "&=";
+    case BinaryOp::BitOrAssign: return "|=";
+    case BinaryOp::BitXorAssign: return "^=";
   }
   return "";
 }

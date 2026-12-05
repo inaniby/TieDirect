@@ -95,6 +95,7 @@ enum class TokenKind : uint16_t {
   Question,   // ?
   Ellipsis,   // ...
   Bang,       // !（一元 ! 不接受，解析器见之报 TD-F-201）
+  Tilde,      // ~（一元按位非；@code Java 子集用，主语言不用）
 };
 
 struct Token {

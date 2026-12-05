@@ -49,6 +49,29 @@ ALLOWED_UNDEFINED = {
     "AInputQueue_finishEvent", "AInputEvent_getType",
     "AKeyEvent_getAction", "AKeyEvent_getKeyCode",
     "ANativeActivity_finish",
+    # Stage 3 W6: the input pump dispatches touch by action/coords
+    # (AMotionEvent_getAction/getX/getY, weak in td_runtime.c, null-
+    # checked before use like the AKeyEvent calls above); the JS
+    # method table (__td_js_methods/__td_js_method_count) is a weak
+    # extern in td_runtime.h -- a program without JS methods emits no
+    # table, so the reference stays weak-undefined and the runtime
+    # walk is skipped (count == NULL -> 0 entries).
+    "AMotionEvent_getAction", "AMotionEvent_getX", "AMotionEvent_getY",
+    "__td_js_methods", "__td_js_method_count",
+    # D-INT-69: the native-window lifecycle draws the first frame
+    # (ANativeWindow_getWidth/getHeight/lock/unlockAndPost, weak in
+    # td_runtime.c, null-checked before use like the input-pump
+    # calls above); the NDK link resolves them against -landroid.
+    # D-INT-77: ANativeWindow_getFormat joins them (weak in
+    # td_runtime.c, null-checked; the window-geometry diagnostic
+    # logs the buffer format on creation).
+    # D-INT-78: ANativeWindow_setBuffersGeometry joins them (weak
+    # in td_runtime.c, null-checked; the window format is set to
+    # RGBA_8888 on creation).
+    "ANativeWindow_getWidth", "ANativeWindow_getHeight",
+    "ANativeWindow_getFormat",
+    "ANativeWindow_setBuffersGeometry",
+    "ANativeWindow_lock", "ANativeWindow_unlockAndPost",
 }
 
 PASS = 0
@@ -96,6 +119,31 @@ def main():
         os.path.join(REPO, "src", "backend-dex", "dex_verify.cpp"),
         os.path.join(REPO, "src", "backend-dex", "dex_debug.cpp"),
         os.path.join(REPO, "src", "backend-dex", "carrier_templates.cpp"),
+        os.path.join(REPO, "src", "backend-dex", "synth_classes.cpp"),
+        # Stage-3 W4: synth_classes.cpp calls compile_ir_to_dalvik.
+        os.path.join(REPO, "src", "backend-dex", "ir_to_dalvik.cpp"),
+        # Stage-3 W7: dex_emit.cpp references partition_carriers (multidex)
+        # and DexCache (dex_cache).
+        os.path.join(REPO, "src", "backend-dex", "multidex.cpp"),
+        os.path.join(REPO, "src", "backend-dex", "dex_cache.cpp"),
+        # Stage-3 W4: synth_classes.cpp / isel.cpp call the shared
+        # ir_type_descriptor / ir_signature_descriptor (ir.cpp).
+        os.path.join(REPO, "src", "ir", "ir.cpp"),
+        # Stage-3 W3: synth_classes.cpp calls BindingTable::find_class
+        # (TD-D-121); the binding sources are self-contained (no sema).
+        os.path.join(REPO, "src", "binding", "binding_table.cpp"),
+        os.path.join(REPO, "src", "binding", "class_file.cpp"),
+        os.path.join(REPO, "src", "binding", "descriptor.cpp"),
+        os.path.join(REPO, "src", "binding", "r_table.cpp"),
+        # Stage-3 W8: dex_verify.cpp item 133 allows R$<type>
+        # (IsResourceType lives in resource_pool.cpp; it reads AXML).
+        os.path.join(REPO, "src", "binding", "resource_pool.cpp"),
+        os.path.join(REPO, "src", "manifest", "axml.cpp"),
+        os.path.join(REPO, "src", "binding", "zip_reader.cpp"),
+        os.path.join(REPO, "src", "binding", "hash_util.cpp"),
+        os.path.join(REPO, "src", "binding", "dt_parser.cpp"),
+        os.path.join(REPO, "src", "binding", "dt_validator.cpp"),
+        os.path.join(REPO, "src", "binding", "dependency.cpp"),
         # Integration: the real Diagnostics lives in common (the
         # provisional sema/ast.h it replaced was header-only).
         os.path.join(common_dir, "diagnostics.cpp"),
@@ -157,10 +205,10 @@ def main():
     check(".data.rel.ro.tdstrtab" in sections, "section .data.rel.ro.tdstrtab present")
     check(".data.rel.ro.tdinputcbs" in sections,
           "section .data.rel.ro.tdinputcbs present (stage-2 input pump)")
-    check(".bss.__td_jni_class_0" in sections,
-          "section .bss.__td_jni_class_0 present (D-BE-12)")
-    check(".bss.__td_jni_method_7" in sections,
-          "section .bss.__td_jni_method_7 present (D-BE-12)")
+    check(".bss.__td_jni_cache" in sections,
+          "section .bss.__td_jni_cache present (D-INT-60: merged slots)")
+    check(".bss.__td_jni_class_0" not in sections,
+          "no per-slot .bss section remains (D-INT-60)")
     check(".debug_line" in sections, "section .debug_line present")
     check(".debug_info" in sections, "section .debug_info present")
     check(".eh_frame" in sections, "section .eh_frame present")
@@ -227,6 +275,30 @@ def main():
         check("你好 TieDirect" in r.stdout,
               "harness prints 你好 TieDirect to stdout")
         if "你好 TieDirect" not in r.stdout:
+            print(f"  stdout was: {r.stdout!r} stderr: {r.stderr!r}")
+
+    print("== qemu execution: D-INT-49 null method ID ==")
+    jni_o = os.path.join(BUILD_DIR, "jni_null_mid.o")
+    check(os.path.exists(jni_o), "jni_null_mid.o written (D-INT-49)")
+    fake_c = os.path.join(TEST_DIR, "fake_jni_null_mid.c")
+    harness2 = os.path.join(BUILD_DIR, "harness_jni_null_mid")
+    r = run(["aarch64-linux-gnu-gcc", "-O2", "-static", fake_c, jni_o,
+             "-o", harness2])
+    check(r.returncode == 0, "null-mid harness links (static)")
+    if r.returncode != 0:
+        print(r.stderr[:4000])
+    else:
+        r = run(["qemu-aarch64", harness2])
+        check(r.returncode == 0,
+              "null-mid harness exits 0 (no abort on NULL probe)")
+        check("D-INT-49 PASS" in r.stdout,
+              "null-mid harness: probe fails cleanly, call never made")
+        check("D-INT-90 DIAG code call $code$0 failed reason 1" in r.stdout,
+              "null-mid harness: D-INT-90 fail-path log fires (method lookup)")
+        check("D-INT-91 DIAG code call $code$0" in r.stdout and
+              "exception: java.lang.NoSuchMethodError" in r.stdout,
+              "null-mid harness: D-INT-91 exception capture fires (method lookup)")
+        if "D-INT-49 PASS" not in r.stdout:
             print(f"  stdout was: {r.stdout!r} stderr: {r.stderr!r}")
 
     print("== golden files ==")

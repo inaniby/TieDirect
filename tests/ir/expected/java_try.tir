@@ -1,0 +1,36 @@
+; module 测试
+; ir_version 1
+; file 0 = 主.t
+; string 0 = "示例.主窗口$Code"
+; string 1 = "$code$0"
+; string 2 = "()V"
+class java.io.IOException [外部] {
+}
+class 示例.主窗口 {
+  method 创建完毕 (this: 示例.主窗口) -> 空 [vtable 0]
+}
+func 示例.主窗口.创建完毕(本对象: 示例.主窗口) -> void ; @0:1:1
+bb0: ; @0:1:1
+  store_local slot0:本对象 = param0 ; @0:1:1
+  call_code code<0>:$code$0 ; @0:1:1
+  return ; @0:1:1
+code holder 示例.主窗口$Code {
+func 示例.主窗口$Code.$code$0() -> void ; @0:1:1
+bb0: ; @0:1:1
+  jump bb1 ; @0:1:1
+bb1: ; @0:1:1
+  %t0: java.io.IOException = alloc java.io.IOException ; @0:1:1
+  call_binding bind2:<init> %t0 (java.io.IOException) -> 空 ; @0:1:1
+  throw %t0 ; @0:1:1
+bb2: ; @0:1:1
+  return ; @0:1:1
+bb3: ; @0:1:1
+  %t1: java.io.IOException = move_exception ; @0:1:1
+  store_local slot0:e#0 = %t1 ; @0:1:1
+  jump bb2 ; @0:1:1
+bb4: ; @0:1:1
+  %t2: object = move_exception ; @0:1:1
+  store_local slot1:__try_pending#1 = %t2 ; @0:1:1
+  %t3: object = load_local slot1:__try_pending#1 ; @0:1:1
+  throw %t3 ; @0:1:1
+}

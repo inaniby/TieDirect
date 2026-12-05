@@ -34,4 +34,8 @@ const CapabilityEntry* find_capability(
 std::vector<std::string> known_capability_names(
     const std::vector<CapabilityEntry>& table);
 
+// D-INT-72: 中文能力名 -> capabilities.def 英文键（"语音合成"->"tts"
+// 等）。无别名的名字原样返回。
+std::string capability_def_key(const std::string& name);
+
 }  // namespace tiedirect
