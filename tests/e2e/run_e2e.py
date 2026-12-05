@@ -199,11 +199,15 @@ def check_webview_demo(work):
         return fail(f"webview-demo APK 缺 AndroidManifest.xml：{names}")
     strs = dex_strings(dex_bytes)
     for want in ("$code$0", "onCreate$td", "getContentHeight",
-                 "getLayerType", "nativeJs_报告",
-                 # D-INT-87：延时探针（postDelayed + 静态对照页）与
-                 # JS 度量探针（setTimeout 读 offsetHeight 等）须在。
-                 "postDelayed", "静态对照", "度量体高"):
+                 "getLayerType", "nativeJs_报告", "postDelayed"):
         if want not in strs:
+            return fail(f"webview-demo DEX 缺标识 {want}")
+    # D-INT-87：延时探针（静态对照页）与 JS 度量探针（setTimeout 读
+    # offsetHeight 等）只以子串形式出现在 DEX 字符串常量里（整条
+    # data: URL / 整段页内脚本），不是独立字符串表项，故作子串
+    # 断言，不作精确匹配——精确匹配会误报“DEX 缺标识”。
+    for want in ("静态对照", "度量体高"):
+        if not any(want in s for s in strs):
             return fail(f"webview-demo DEX 缺标识 {want}")
     if "setLayerType" in strs:
         return fail("webview-demo DEX 仍含 setLayerType：D-INT-84 去掉的"
