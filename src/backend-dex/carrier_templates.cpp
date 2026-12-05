@@ -1514,11 +1514,15 @@ CarrierMethod build_debug_badge_method(const std::string& activity_desc,
            "(Landroid/view/View$OnApplyWindowInsetsListener;)V", {9, 15});
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "requestApplyInsets",
            "()V", {9});
-  // 状态初值（v2=0 贯穿：const-wide/16 置 v2-v3=0，int 字段亦用 v2）。
+  // 状态初值。D-INT-98：const-wide/16 置 v2-v3 为长整对之后，int
+  // 字段不得直接复用 v2——ART 把 v2 认作 wide 常量的低半部
+  // （Low-half Constant），不是 Integer，拒载整个类（真机
+  // VerifyError [0x388]）。须先以 32 位常量重载 v2，再写 int 字段。
   e.const_int(2, 0);
   e.field_put(kOpIput, 2, 15, ad, "__td_dbg_expanded", "I");
   e.const_wide16(2, 0);
   e.field_put(kOpIputWide, 2, 15, ad, "__td_dbg_win_start", "J");
+  e.const_int(2, 0);  // D-INT-98：wide 加载后重载 32 位常量
   e.field_put(kOpIput, 2, 15, ad, "__td_dbg_win_frames", "I");
   e.field_put(kOpIput, 2, 15, ad, "__td_dbg_total_frames", "I");
   e.field_put(kOpIput, 2, 15, ad, "__td_dbg_frame_last", "I");

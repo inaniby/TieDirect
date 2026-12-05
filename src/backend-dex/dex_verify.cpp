@@ -679,6 +679,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     std::string caller_name;
     uint32_t caller_proto = 0;
     std::string caller_ret;
+    bool is_static = false;  // D-INT-98，校验项 143：入参类型初始化用
   };
   std::vector<CodeInfo> codes;
   std::vector<uint32_t> debug_offs;
@@ -745,6 +746,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           info.caller_name = method_name[prev];
           info.caller_proto = method_proto[prev];
           info.caller_ret = proto_ret[method_proto[prev]];
+          info.is_static = (access & 0x8) != 0;  // D-INT-98，校验项 143
         }
       }
       return 0;
@@ -940,8 +942,459 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       }
     }
     // 逐指令走：长度、move-result 紧跟 invoke、末尾 return 与 proto 一致。
-    size_t pc = 0;
+    // D-INT-98，校验项 143：寄存器宽窄类型跟踪。宽值（J/D）占一对
+    // 寄存器（低半部 + 高半部）；窄值（int/float/引用）占一个。要
+    // 求窄值的操作数（iput、invoke 实参、return、if-*、cmp 的窄侧
+    // 等）不得是 wide 值的低半部/高半部，反之宽值操作数不得是窄值。
+    // 旧包 addDebugBadge 的字段初始化段：const-wide/16 v2, 0 置
+    // v2-v3 为长整对后，多个 int 字段 iput 直接复用 v2，ART 认 v2
+    // 为 Low-half Constant 而拒载整个类（真机 VerifyError [0x388]）。
+    // 线性扫描（定义支配使用；发射器从不跨宽窄复用寄存器）；未写
+    // 过的寄存器为 Unknown，只对已知类型判宽窄错配，不造假阳性。
+    enum RegW { RW_U, RW_N, RW_L, RW_H };
+    std::vector<RegW> reg_w(registers, RW_U);
+    {
+      // 入参寄存器类型初始化（proto）：非静态方法首个入参是 this
+      // （引用，窄）；J/D 各占 2 格，余者 1 格。
+      uint32_t r = (registers >= ins)
+                       ? static_cast<uint32_t>(registers - ins)
+                       : 0;
+      if (!info.is_static) {
+        if (r < registers) reg_w[r] = RW_N;
+        ++r;
+      }
+      if (info.caller_proto < proto_params.size()) {
+        for (uint16_t p : proto_params[info.caller_proto]) {
+          std::string d = type_desc(p);
+          char c0 = d.empty() ? '?' : d[0];
+          if (c0 == 'J' || c0 == 'D') {
+            if (r < registers) reg_w[r] = RW_L;
+            if (r + 1 < registers) reg_w[r + 1] = RW_H;
+            r += 2;
+          } else {
+            if (r < registers) reg_w[r] = RW_N;
+            r += 1;
+          }
+        }
+      }
+    }
+    char prev_invoke_ret = '?';  // 上一条 invoke 的返回类型首字符
+    // 注意：prev_invoke 须在 reg_width_step 定义之前声明（lambda
+    // 体内用到的局部变量须先声明）。
     bool prev_invoke = false;
+    auto rw_get = [&](uint16_t r) -> RegW {
+      return r < reg_w.size() ? reg_w[r] : RW_U;
+    };
+    auto rw_invalidate = [&](uint16_t r, uint16_t w) {
+      // 定义 [r, r+w) 之前：与之重叠的旧 wide 对失效（孤儿半部置
+      // Unknown，不判错——只防假阳性）。
+      if (r > 0 && rw_get(static_cast<uint16_t>(r - 1)) == RW_L)
+        reg_w[r - 1] = RW_U;
+      if (static_cast<size_t>(r) + w < reg_w.size() &&
+          rw_get(static_cast<uint16_t>(r + w)) == RW_H)
+        reg_w[r + w] = RW_U;
+    };
+    auto rw_def_n = [&](uint16_t r) {
+      if (static_cast<size_t>(r) >= reg_w.size()) return;
+      rw_invalidate(r, 1);
+      reg_w[r] = RW_N;
+    };
+    auto rw_def_w = [&](uint16_t r) {
+      if (static_cast<size_t>(r) >= reg_w.size()) return;
+      rw_invalidate(r, 2);
+      reg_w[r] = RW_L;
+      if (static_cast<size_t>(r) + 1 < reg_w.size()) reg_w[r + 1] = RW_H;
+    };
+    auto rw_def_u = [&](uint16_t r) {
+      if (static_cast<size_t>(r) >= reg_w.size()) return;
+      rw_invalidate(r, 1);
+      reg_w[r] = RW_U;
+    };
+    auto rw_need_n = [&](uint16_t r, const char* what) -> std::string {
+      RegW t = rw_get(r);
+      if (t == RW_L)
+        return std::string(what) +
+               "：窄值操作数用了 wide 值的低半部 (D-INT-98)";
+      if (t == RW_H)
+        return std::string(what) +
+               "：窄值操作数用了 wide 值的高半部 (D-INT-98)";
+      return "";
+    };
+    auto rw_need_w = [&](uint16_t r, const char* what) -> std::string {
+      RegW t = rw_get(r);
+      if (t == RW_N)
+        return std::string(what) + "：宽值操作数用了窄值 (D-INT-98)";
+      if (t == RW_H)
+        return std::string(what) +
+               "：宽值操作数用了 wide 值的高半部 (D-INT-98)";
+      return "";
+    };
+    auto rw_check_invoke_args = [&](const uint16_t* arg_regs, int arg_count,
+                                    uint32_t proto_idx, bool is_static,
+                                    std::string& detail) -> bool {
+      int idx = 0;
+      if (!is_static) {
+        if (idx >= arg_count) return true;
+        detail = rw_need_n(arg_regs[idx], "invoke this");
+        if (!detail.empty()) return false;
+        ++idx;
+      }
+      if (proto_idx >= proto_params.size()) return true;
+      for (uint16_t p : proto_params[proto_idx]) {
+        if (idx >= arg_count) break;
+        std::string pd = type_desc(p);
+        char c0 = pd.empty() ? '?' : pd[0];
+        if (c0 == 'J' || c0 == 'D') {
+          detail = rw_need_w(arg_regs[idx], "invoke 实参");
+          if (!detail.empty()) return false;
+          idx += 2;
+        } else {
+          detail = rw_need_n(arg_regs[idx], "invoke 实参");
+          if (!detail.empty()) return false;
+          idx += 1;
+        }
+      }
+      return true;
+    };
+    // 单步：检查本指令的操作数宽窄、更新定义。返回 false 时 detail
+    // 为失败原因（校验项 143）；返回 true 时 detail 为空。
+    auto reg_width_step = [&](uint8_t op, uint16_t unit, size_t pc,
+                              int units, std::string& detail) -> bool {
+      uint16_t a8 = static_cast<uint16_t>((unit >> 8) & 0xFF);
+      uint16_t a4 = static_cast<uint16_t>((unit >> 8) & 0xF);
+      uint16_t b4 = static_cast<uint16_t>((unit >> 12) & 0xF);
+      uint16_t u1 = units >= 2 ? rd16(b, base + 16 + (pc + 1) * 2) : 0;
+      uint16_t u2 = units >= 3 ? rd16(b, base + 16 + (pc + 2) * 2) : 0;
+      // 23x 格式（cmp/aget/aput/binop）：unit0 = op | A<<8（A 占
+      // 8 位），unit1 = B | C<<8（B、C 各 8 位）。注意不是“A 4 位、
+      // B 4 位、C 16 位”——那是 22c/22t 的布局；此处误写会把
+      // add-int v5, v5, v6 读成 v5, v0, v1541（D-INT-98 自查）。
+      uint16_t b8 = static_cast<uint16_t>(u1 & 0xFF);
+      uint16_t c8 = static_cast<uint16_t>((u1 >> 8) & 0xFF);
+      auto need_n = [&](uint16_t r, const char* what) -> bool {
+        detail = rw_need_n(r, what);
+        return detail.empty();
+      };
+      auto need_w = [&](uint16_t r, const char* what) -> bool {
+        detail = rw_need_w(r, what);
+        return detail.empty();
+      };
+      switch (op) {
+        case 0x00: case 0x0e: case 0x28: case 0x29: case 0x2a:
+          return true;  // nop / return-void / goto：无寄存器操作数
+        case 0x01:  // move
+          if (!need_n(b4, "move")) return false;
+          if (rw_get(b4) == RW_N) rw_def_n(a4); else rw_def_u(a4);
+          return true;
+        case 0x02:  // move/from16
+          if (!need_n(u1, "move/from16")) return false;
+          if (rw_get(u1) == RW_N) rw_def_n(a8); else rw_def_u(a8);
+          return true;
+        case 0x04:  // move-wide
+          if (!need_w(b4, "move-wide")) return false;
+          rw_def_w(a4);
+          return true;
+        case 0x05:  // move-wide/from16
+          if (!need_w(u1, "move-wide/from16")) return false;
+          rw_def_w(a8);
+          return true;
+        case 0x07:  // move-object
+          if (!need_n(b4, "move-object")) return false;
+          if (rw_get(b4) == RW_N) rw_def_n(a4); else rw_def_u(a4);
+          return true;
+        case 0x08:  // move-object/from16
+          if (!need_n(u1, "move-object/from16")) return false;
+          if (rw_get(u1) == RW_N) rw_def_n(a8); else rw_def_u(a8);
+          return true;
+        case 0x0a:  // move-result
+          if (prev_invoke &&
+              (prev_invoke_ret == 'J' || prev_invoke_ret == 'D')) {
+            detail = "move-result 接了宽返回值，须用 move-result-wide "
+                     "(D-INT-98)";
+            return false;
+          }
+          rw_def_n(a8);
+          return true;
+        case 0x0b:  // move-result-wide
+          if (prev_invoke && prev_invoke_ret != '?' &&
+              prev_invoke_ret != 'J' && prev_invoke_ret != 'D') {
+            detail = "move-result-wide 接了窄返回值，须用 move-result "
+                     "(D-INT-98)";
+            return false;
+          }
+          rw_def_w(a8);
+          return true;
+        case 0x0c:  // move-result-object
+          if (prev_invoke &&
+              (prev_invoke_ret == 'J' || prev_invoke_ret == 'D')) {
+            detail = "move-result-object 接了宽返回值 (D-INT-98)";
+            return false;
+          }
+          rw_def_n(a8);
+          return true;
+        case 0x0d:  // move-exception
+          rw_def_n(a8);
+          return true;
+        case 0x0f:  // return
+          return need_n(a8, "return");
+        case 0x10:  // return-wide
+          return need_w(a8, "return-wide");
+        case 0x11:  // return-object
+          return need_n(a8, "return-object");
+        case 0x12: case 0x13: case 0x14: case 0x15:  // const*
+          rw_def_n(a8);
+          return true;
+        case 0x16: case 0x17: case 0x18: case 0x19:  // const-wide*
+          rw_def_w(a8);
+          return true;
+        case 0x1a: case 0x1b: case 0x1c:  // const-string/jumbo/class
+          rw_def_n(a8);
+          return true;
+        case 0x1f:  // check-cast
+          if (!need_n(a8, "check-cast")) return false;
+          rw_def_n(a8);
+          return true;
+        case 0x20:  // instance-of
+          if (!need_n(b4, "instance-of")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x21:  // array-length
+          if (!need_n(b4, "array-length")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x22:  // new-instance
+          rw_def_n(a8);
+          return true;
+        case 0x23:  // new-array
+          if (!need_n(b4, "new-array")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x27:  // throw
+          return need_n(a8, "throw");
+        case 0x2d: case 0x2e:  // cmpl/cmpg-float
+          if (!need_n(b8, "cmp-float")) return false;
+          if (!need_n(c8, "cmp-float")) return false;
+          rw_def_n(a8);
+          return true;
+        case 0x2f: case 0x30:  // cmpl/cmpg-double
+          if (!need_w(b8, "cmp-double")) return false;
+          if (!need_w(c8, "cmp-double")) return false;
+          rw_def_n(a8);
+          return true;
+        case 0x31:  // cmp-long
+          if (!need_w(b8, "cmp-long")) return false;
+          if (!need_w(c8, "cmp-long")) return false;
+          rw_def_n(a8);
+          return true;
+        case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
+          if (!need_n(a4, "if-*")) return false;
+          return need_n(b4, "if-*");
+        case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d:
+          return need_n(a8, "if*-z");
+        case 0x44:  // aget
+          if (!need_n(b8, "aget")) return false;
+          if (!need_n(c8, "aget")) return false;
+          rw_def_n(a8);
+          return true;
+        case 0x45:  // aget-wide
+          if (!need_n(b8, "aget-wide")) return false;
+          if (!need_n(c8, "aget-wide")) return false;
+          rw_def_w(a8);
+          return true;
+        case 0x46:  // aget-object
+          if (!need_n(b8, "aget-object")) return false;
+          if (!need_n(c8, "aget-object")) return false;
+          rw_def_n(a8);
+          return true;
+        case 0x47: case 0x48: case 0x49: case 0x4a:  // aget-*
+          if (!need_n(b8, "aget")) return false;
+          if (!need_n(c8, "aget")) return false;
+          rw_def_n(a8);
+          return true;
+        case 0x4b:  // aput
+          if (!need_n(a8, "aput")) return false;
+          if (!need_n(b8, "aput")) return false;
+          return need_n(c8, "aput");
+        case 0x4c:  // aput-wide
+          if (!need_w(a8, "aput-wide")) return false;
+          if (!need_n(b8, "aput-wide")) return false;
+          return need_n(c8, "aput-wide");
+        case 0x4d: case 0x4e: case 0x4f: case 0x50: case 0x51:  // aput-object/*
+          if (!need_n(a8, "aput")) return false;
+          if (!need_n(b8, "aput")) return false;
+          return need_n(c8, "aput");
+        case 0x52:  // iget
+          if (!need_n(b4, "iget")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x53:  // iget-wide
+          if (!need_n(b4, "iget-wide")) return false;
+          rw_def_w(a4);
+          return true;
+        case 0x54:  // iget-object
+          if (!need_n(b4, "iget-object")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x55: case 0x56: case 0x57: case 0x58:  // iget-*
+          if (!need_n(b4, "iget")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x59:  // iput
+          if (!need_n(a4, "iput")) return false;
+          return need_n(b4, "iput");
+        case 0x5a:  // iput-wide
+          if (!need_w(a4, "iput-wide")) return false;
+          return need_n(b4, "iput-wide");
+        case 0x5b:  // iput-object
+          if (!need_n(a4, "iput-object")) return false;
+          return need_n(b4, "iput-object");
+        case 0x5c: case 0x5d: case 0x5e: case 0x5f:  // iput-*
+          if (!need_n(a4, "iput")) return false;
+          return need_n(b4, "iput");
+        case 0x60:  // sget
+          rw_def_n(a8);
+          return true;
+        case 0x61:  // sget-wide
+          rw_def_w(a8);
+          return true;
+        case 0x62:  // sget-object
+          rw_def_n(a8);
+          return true;
+        case 0x63: case 0x64: case 0x65: case 0x66:  // sget-*
+          rw_def_n(a8);
+          return true;
+        case 0x67:  // sput
+          return need_n(a8, "sput");
+        case 0x68:  // sput-wide
+          return need_w(a8, "sput-wide");
+        case 0x69:  // sput-object
+          return need_n(a8, "sput-object");
+        case 0x6a: case 0x6b: case 0x6c: case 0x6d:  // sput-*
+          return need_n(a8, "sput");
+        case 0x6e: case 0x6f: case 0x70: case 0x71: case 0x72: {  // invoke 35c
+          if (u1 >= method_ids_size) return true;  // 引用越界另有 65 判
+          int arg_count = (unit >> 12) & 0xF;
+          uint16_t regs35[5] = {
+              static_cast<uint16_t>(u2 & 0xF),
+              static_cast<uint16_t>((u2 >> 4) & 0xF),
+              static_cast<uint16_t>((u2 >> 8) & 0xF),
+              static_cast<uint16_t>((u2 >> 12) & 0xF),
+              static_cast<uint16_t>((unit >> 8) & 0xF)};
+          if (!rw_check_invoke_args(regs35, arg_count, method_proto[u1],
+                                    op == 0x71, detail))
+            return false;
+          std::string ret = proto_ret[method_proto[u1]];
+          prev_invoke_ret = ret.empty() ? '?' : ret[0];
+          return true;
+        }
+        case 0x74: case 0x75: case 0x76: case 0x77: case 0x78: {  // invoke /range
+          if (u1 >= method_ids_size) return true;  // 引用越界另有 65 判
+          int arg_count = (unit >> 8) & 0xFF;
+          std::vector<uint16_t> arg_regs;
+          for (int i = 0; i < arg_count; ++i)
+            arg_regs.push_back(static_cast<uint16_t>(u2 + i));
+          if (!rw_check_invoke_args(arg_regs.data(), arg_count,
+                                    method_proto[u1], op == 0x77, detail))
+            return false;
+          std::string ret = proto_ret[method_proto[u1]];
+          prev_invoke_ret = ret.empty() ? '?' : ret[0];
+          return true;
+        }
+        case 0x7b: case 0x7c:  // neg-int/not-int
+          if (!need_n(b4, "neg/not-int")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x7d: case 0x7e:  // neg-long/not-long
+          if (!need_w(b4, "neg/not-long")) return false;
+          rw_def_w(a4);
+          return true;
+        case 0x7f:  // neg-float
+          if (!need_n(b4, "neg-float")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x80:  // neg-double
+          if (!need_w(b4, "neg-double")) return false;
+          rw_def_w(a4);
+          return true;
+        case 0x81:  // int-to-long
+          if (!need_n(b4, "int-to-long")) return false;
+          rw_def_w(a4);
+          return true;
+        case 0x82:  // int-to-float
+          if (!need_n(b4, "int-to-float")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x83:  // int-to-double
+          if (!need_n(b4, "int-to-double")) return false;
+          rw_def_w(a4);
+          return true;
+        case 0x84:  // long-to-int
+          if (!need_w(b4, "long-to-int")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x85:  // long-to-float
+          if (!need_w(b4, "long-to-float")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x86:  // long-to-double
+          if (!need_w(b4, "long-to-double")) return false;
+          rw_def_w(a4);
+          return true;
+        case 0x87:  // float-to-int
+          if (!need_n(b4, "float-to-int")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x88:  // float-to-long
+          if (!need_n(b4, "float-to-long")) return false;
+          rw_def_w(a4);
+          return true;
+        case 0x89:  // float-to-double
+          if (!need_n(b4, "float-to-double")) return false;
+          rw_def_w(a4);
+          return true;
+        case 0x8a:  // double-to-int
+          if (!need_w(b4, "double-to-int")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x8b:  // double-to-long
+          if (!need_w(b4, "double-to-long")) return false;
+          rw_def_w(a4);
+          return true;
+        case 0x8c:  // double-to-float
+          if (!need_w(b4, "double-to-float")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x8d: case 0x8e: case 0x8f:  // int-to-byte/char/short
+          if (!need_n(b4, "int-to-*")) return false;
+          rw_def_n(a4);
+          return true;
+        case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95:
+        case 0x96: case 0x97: case 0x98: case 0x99: case 0x9a:  // *-int
+          if (!need_n(b8, "binop-int")) return false;
+          if (!need_n(c8, "binop-int")) return false;
+          rw_def_n(a8);
+          return true;
+        case 0x9b: case 0x9c: case 0x9d: case 0x9e: case 0x9f: case 0xa0:
+        case 0xa1: case 0xa2: case 0xa3: case 0xa4: case 0xa5:  // *-long
+          if (!need_w(b8, "binop-long")) return false;
+          if (!need_w(c8, "binop-long")) return false;
+          rw_def_w(a8);
+          return true;
+        case 0xa6: case 0xa7: case 0xa8: case 0xa9: case 0xaa:  // *-float
+          if (!need_n(b8, "binop-float")) return false;
+          if (!need_n(c8, "binop-float")) return false;
+          rw_def_n(a8);
+          return true;
+        case 0xab: case 0xac: case 0xad: case 0xae: case 0xaf:  // *-double
+          if (!need_w(b8, "binop-double")) return false;
+          if (!need_w(c8, "binop-double")) return false;
+          rw_def_w(a8);
+          return true;
+        default:
+          return true;  // 未知 opcode 另有 60 判
+      }
+    };
+    size_t pc = 0;
     bool saw_return = false;
     while (pc < insns_size) {
       uint16_t unit = rd16(b, base + 16 + pc * 2);
@@ -1159,6 +1612,14 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         int64_t target = static_cast<int64_t>(pc) + off;
         if (target < 0 || target >= static_cast<int64_t>(insns_size))
           return fail(129, "goto 目标超出 insns");
+      }
+      // D-INT-98，校验项 143：寄存器宽窄类型（见上 reg_width_step）。
+      {
+        std::string width_detail;
+        if (!reg_width_step(op, unit, pc, units, width_detail)) {
+          return fail(143, info.caller_name + "@" +
+                             std::to_string(pc) + ": " + width_detail);
+        }
       }
       prev_invoke = (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78);
       pc += static_cast<size_t>(units);

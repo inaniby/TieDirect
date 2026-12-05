@@ -2207,6 +2207,101 @@ static void test_dint96_invoke_call_site_assertions() {
   }
 }
 
+static void test_dint98_reg_width_assertions() {
+  // D-INT-96：校验项 143——寄存器宽窄类型：宽值（J/D）的低半部不
+  // 得当作窄值（int/float/引用）用，反之亦然。旧包 addDebugBadge
+  // 的字段初始化段：const-wide/16 v2, 0 置 v2-v3 为长整对后，多个
+  // int 字段 iput 直接复用 v2，ART 认 v2 为 Low-half Constant 而
+  // 拒载整个类（真机 VerifyError [0x388]）。
+  std::vector<uint8_t> good = good_activity_synth_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  // 正向：修后 DEX 通过。
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(good, diags), "修后 Activity 载体 DEX 须通过");
+  }
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(good);
+  const dextest::TestMethod* badge = nullptr;
+  const dextest::TestMethod* frame = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "addDebugBadge") badge = &m;
+    if (m.name == "doFrame") frame = &m;
+  }
+  CHECK_MSG(badge != nullptr, "须定位到 TieDirectActivity.addDebugBadge");
+  CHECK_MSG(frame != nullptr, "须定位到 TieDirectActivity.doFrame");
+  if (badge == nullptr || frame == nullptr) return;
+  auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  };
+  // 负向 1：把 addDebugBadge 字段初始化段的重载 const/4 v2, 0 改
+  // 成 nop（D-INT-98 旧包的原样形态：wide 加载后未重载），其后
+  // 的 int 字段 iput 读到 wide 低半部，须由 143 抓住。
+  CHECK_MSG(badge->code.size() == 929, "修后 addDebugBadge 须为 929 码元");
+  if (badge->code.size() == 929) {
+    CHECK_MSG(badge->code[904] == 0x0212,
+              "addDebugBadge[904] 须为 const/4 v2, 0（D-INT-98 重载）");
+    std::vector<uint8_t> bad = good;
+    put16(bad, badge->code_off + 16 + 904 * 2, 0x0000);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 143),
+              "wide 加载后未重载、int iput 读 wide 低半部须被校验项 143 抓住");
+  }
+  // 负向 2（反向）：把 doFrame 里 const-wide/16 v4, 1000 改成
+  // const/16 v4, 1000，其后的 cmp-long 读到窄值当宽值，须由 143 抓住。
+  {
+    size_t hit = 0;
+    size_t hit_idx = 0;
+    for (size_t i = 0; i + 1 < frame->code.size(); ++i) {
+      if (frame->code[i] == 0x0416 && frame->code[i + 1] == 0x03e8) {
+        ++hit;
+        hit_idx = i;
+      }
+    }
+    CHECK_MSG(hit == 1, "doFrame 里 const-wide/16 v4, 1000 须恰出现一次");
+    if (hit == 1) {
+      std::vector<uint8_t> bad = good;
+      put16(bad, frame->code_off + 16 + hit_idx * 2, 0x0413);
+      refix(bad);
+      CHECK_MSG(verify_fails_item(bad, 143),
+                "cmp-long 读窄值当宽值须被校验项 143 抓住");
+    }
+  }
+  // 负向 3（invoke 实参）：把 doFrame 里 Integer.toString 的实参
+  // 寄存器由 v4（int）改成 v2（该点线性扫描下是 wide 低半部，
+  // now - win_start 的 sub-long 结果），须由 143 抓住。
+  {
+    size_t hit = 0;
+    size_t hit_idx = 0;
+    for (size_t i = 0; i + 2 < frame->code.size(); ++i) {
+      if (frame->code[i] == 0x1071) {  // invoke-static，A=1
+        ++hit;
+        hit_idx = i;
+      }
+    }
+    CHECK_MSG(hit == 1, "doFrame 里 1 参 invoke-static 须恰出现一次");
+    if (hit == 1) {
+      CHECK_MSG((frame->code[hit_idx + 2] & 0xF) == 4,
+                "Integer.toString 的实参须为 v4");
+      std::vector<uint8_t> bad = good;
+      uint16_t unit2 = frame->code[hit_idx + 2];
+      put16(bad, frame->code_off + 16 + (hit_idx + 2) * 2,
+            static_cast<uint16_t>((unit2 & 0xFFF0) | 0x2));
+      refix(bad);
+      CHECK_MSG(verify_fails_item(bad, 143),
+                "invoke 实参传 wide 低半部须被校验项 143 抓住");
+    }
+  }
+  // 正向对照：只重算 checksum/signature，不改指令，仍须通过。
+  {
+    std::vector<uint8_t> same = good;
+    refix(same);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(same, diags), "只重算校验和的 DEX 须通过");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_move_from16_round_trip();  // 第 3 段 W11：0x02/0x05/0x08
@@ -2239,6 +2334,7 @@ int main() {
   test_dint92_new_array_type_assertions();  // D-INT-92：校验项 140。
   test_dint95_direct_virtual_classification();  // D-INT-95：校验项 141。
   test_dint96_invoke_call_site_assertions();  // D-INT-96：校验项 142。
+  test_dint98_reg_width_assertions();  // D-INT-98：校验项 143。
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

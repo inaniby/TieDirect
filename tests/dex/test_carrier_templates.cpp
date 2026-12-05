@@ -1757,8 +1757,8 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(badge->registers_size == 16);
     CHECK(badge->ins_size == 1);
     CHECK(badge->outs_size == 5);
-    CHECK(badge->code.size() == 928);
-    if (badge->code.size() == 928) {
+    CHECK(badge->code.size() == 929);
+    if (badge->code.size() == 929) {
       CHECK(badge->code[0] == 0x106e);   // invoke-virtual {v15} getResources
       CHECK(badge->code[3] == 0x040c);   // move-result-object v4
       CHECK(badge->code[8] == 0x4552);   // iget v5, v4 density
@@ -1774,7 +1774,9 @@ static void test_activity_carrier_super_and_wrappers() {
       CHECK(badge->code[46] == 0x0215);  // const/high16 v2
       CHECK(badge->code[47] == 0x4234);  // 45.0f（+45° 顺时针）
       CHECK(badge->code[48] == 0x206e);  // invoke-virtual setRotation
-      CHECK(badge->code[927] == 0x000e);  // return-void（末尾，单出口）
+      CHECK(badge->code[904] == 0x0212);  // const/4 v2, 0（D-INT-98：
+      // wide 加载后重载 32 位常量，再写 int 字段）
+      CHECK(badge->code[928] == 0x000e);  // return-void（末尾，单出口）
     }
     CHECK(badge->ref_fixups.size() == 253);
     const DexRefFixup* f_dbg = find_fixup(*badge, 22);
@@ -1815,7 +1817,7 @@ static void test_activity_carrier_super_and_wrappers() {
           f_req->class_desc == "Landroid/view/View;" &&
           f_req->name == "requestApplyInsets" &&
           f_req->proto == "()V");
-    const DexRefFixup* f_post = find_fixup(*badge, 925);
+    const DexRefFixup* f_post = find_fixup(*badge, 926);
     CHECK(f_post != nullptr && f_post->kind == DexRefFixup::Kind::Method &&
           f_post->class_desc == "Landroid/view/Choreographer;" &&
           f_post->name == "postFrameCallback" &&
