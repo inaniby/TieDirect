@@ -86,6 +86,13 @@
     // 出内容）。两者区分“内容已布局但没画到屏幕”与“根本没内容”。
     变量 探针层类型: 整数
     变量 探针内容高: 整数
+    // D-INT-87 探针字段：延时内容高。创建完毕里 postDelayed 5 秒
+    // 后重读 getContentHeight()（JS 页的，不含静态对照页）。
+    // 三态：0=未测（第一次网页加载完毕时延时探针还没跑），
+    // 1=延时后非零（布局终于跑了，只是晚），2=延时后仍为零
+    // （布局从未跑）。读数在第二次网页加载完毕（静态对照页）
+    // 时随探针块一起打行。
+    变量 探针延时内容高: 整数
 
     方法 准备界面()
         @code
@@ -144,7 +151,32 @@
             boolean okLooper = wvView.post(looperProbe);
             // D-INT-85：脚本末尾调 bridge.报告(document.body.innerHTML)，
             // 把页面最终 DOM 内容打到 log（见桥接类 报告 方法注释）。
-            wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}bridge.报告(document.body.innerHTML);</script>");
+            // D-INT-87：再加 setTimeout 1 秒后调 bridge.报告读 JS 侧
+            // 布局度量（body.offsetHeight / documentElement.
+            // scrollHeight / window.innerHeight）：度量 > 0 = 渲染器
+            // 布局跑了（断点在绘制/合成或 Java 侧内容高更新）；全
+            // 为 0 = 渲染器布局从未跑。
+            wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}bridge.报告(document.body.innerHTML);setTimeout(function(){bridge.报告(\"度量体高=\" + document.body.offsetHeight + \" 文档高=\" + document.documentElement.scrollHeight + \" 窗口高=\" + window.innerHeight);},1000);</script>");
+            // D-INT-87：延时 5 秒重读内容高 + 加载静态对照页。
+            // Runnable 里只读 #字段、不拷 Java 局部（run 里现读
+            // #网页，与 D-INT-79 只写字段同款机制）；5 秒是给用户
+            // 留足看 JS 页的时间（2-3 秒截图是 JS 页，5 秒后才切
+            // 静态页）。读完先置 #探针延时内容高（三态见字段注释），
+            // 再 loadUrl 静态页；静态页的网页加载完毕会把两组读数
+            // 一起打行。
+            Runnable delayedProbe = new Runnable() {
+                public void run() {
+                    android.webkit.WebView wv2 = #网页;
+                    int ch2 = wv2.getContentHeight();
+                    if (ch2 == 0) {
+                        #探针延时内容高 = 2;
+                    } else {
+                        #探针延时内容高 = 1;
+                    }
+                    wv2.loadUrl("data:text/html,<h1>静态对照</h1><p>static</p>");
+                }
+            };
+            wvView.postDelayed(delayedProbe, 5000L);
         @end
         文本.输出("WebView 设置完毕")
     结束 事件
@@ -277,6 +309,17 @@
             文本.输出("探针 内容高为零")
         否则
             文本.输出("探针 内容高非零")
+        结束 如果
+        // D-INT-87 延时读数：只在第二次网页加载完毕（静态对照页）
+        // 时有值（第一次时延时探针还没跑，字段为 0，不打行）。
+        // 延时内容高非零 = JS 页布局终于跑了，只是晚于加载完毕；
+        // 仍为零 = JS 页布局从未跑。注意：本块的“内容高”是当前
+        // 页（静态对照页）的，延时值是 JS 页 5 秒后的。
+        如果 本对象.探针延时内容高 == 1 则
+            文本.输出("探针 延时内容高非零")
+        结束 如果
+        如果 本对象.探针延时内容高 == 2 则
+            文本.输出("探针 延时内容高为零")
         结束 如果
         如果 本对象.探针层类型 == 1 则
             文本.输出("探针 层类型软件")
