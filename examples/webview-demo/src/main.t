@@ -34,7 +34,22 @@
     @JavascriptInterface
     方法 问候(内容: 文本): 文本
         文本.输出("JS桥调用 问候 " + 内容)
-        返回 "你好 " + 内容
+        // D-INT-85：记录返回值——log 已证调用到达、参数正确（“世界”），
+        // 但返回值是否为空/null 尚未证实；返回值即本行打印的字符串，
+        // 与返回语句同一变量，若本行空则返回必空。
+        变量 结果: 文本 = "你好 " + 内容
+        文本.输出("JS桥返回 " + 结果)
+        返回 结果
+    结束 方法
+
+    // D-INT-85：DOM 状态诊断。页内脚本在 innerHTML 赋值与 try/catch
+    // 之后调 bridge.报告(document.body.innerHTML)，log 即页面最终
+    // DOM 内容：有字 = DOM 有内容（内容高为零是探针/布局问题，不是
+    // DOM 空）；空 = DOM 真空；不出现 = 脚本在报告前已中断。
+    @JavascriptInterface
+    方法 报告(内容: 文本): 文本
+        文本.输出("JS桥报告 " + 内容)
+        返回 内容
     结束 方法
 
     方法 普通方法(内容: 文本): 文本
@@ -127,7 +142,9 @@
                 }
             };
             boolean okLooper = wvView.post(looperProbe);
-            wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}</script>");
+            // D-INT-85：脚本末尾调 bridge.报告(document.body.innerHTML)，
+            // 把页面最终 DOM 内容打到 log（见桥接类 报告 方法注释）。
+            wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}bridge.报告(document.body.innerHTML);</script>");
         @end
         文本.输出("WebView 设置完毕")
     结束 事件
