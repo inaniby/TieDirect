@@ -139,10 +139,11 @@ WEBVIEW_DEMO = os.path.join(REPO, "examples", "webview-demo")
 
 
 def check_webview_demo(work):
-    # 第 3 段 W10 + D-INT-84：WebView 演示工程（Activity 载体）。
+    # 第 3 段 W10 + D-INT-84 + D-INT-85：WebView 演示工程（Activity 载体）。
     # 断言：build-apk --carrier activity 退出 0；APK 存在且 verify-apk
     # 通过；含 classes.dex 与 .so；DEX 含 $code$0/onCreate$td（合成
-    # 方法与用户体）与 D-INT-84 探针方法 getContentHeight/getLayerType；
+    # 方法与用户体）与 D-INT-84 探针方法 getContentHeight/getLayerType、
+    # D-INT-85 诊断方法 nativeJs_报告（桥接类 报告 的 native 入口）；
     # DEX 不含 setLayerType——D-INT-84 去掉的软件渲染层不得回来
     # （回归 guard：软件层在本机上从未见效且是白屏首要嫌疑）。
     print("=== WebView 演示工程（Activity 载体）===")
@@ -192,15 +193,15 @@ def check_webview_demo(work):
         return fail(f"webview-demo APK 缺 AndroidManifest.xml：{names}")
     strs = dex_strings(dex_bytes)
     for want in ("$code$0", "onCreate$td", "getContentHeight",
-                 "getLayerType"):
+                 "getLayerType", "nativeJs_报告"):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
     if "setLayerType" in strs:
         return fail("webview-demo DEX 仍含 setLayerType：D-INT-84 去掉的"
                     "软件渲染层不得回来")
     print(f"webview-demo DEX：{len(strs)} 个字符串，含 $code$0、"
-          f"onCreate$td、getContentHeight、getLayerType，无 setLayerType；"
-          f".so：{so}")
+          f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告，"
+          f"无 setLayerType；.so：{so}")
     return 0
 
 
