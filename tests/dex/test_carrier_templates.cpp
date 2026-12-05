@@ -1670,8 +1670,8 @@ static void test_activity_carrier_super_and_wrappers() {
   // onCreate 包装（无用户体 → 调 super）：const-string v0；
   // invoke-static {v0} loadLibrary；invoke-static {v1}
   // nativeOnActivityCreate；invoke-super {v1,v2} onCreate；
-  // invoke-virtual {v1} addDebugBadge（D-INT-95，debug 构建默认有）；
-  // return-void。
+  // invoke-direct {v1} addDebugBadge（D-INT-95 生成，D-INT-96 改
+  // invoke-direct：私有方法不得用 invoke-virtual）；return-void。
   const CarrierMethod* on_create = find_method(cls, "onCreate");
   CHECK(on_create != nullptr);
   if (on_create != nullptr) {
@@ -1687,7 +1687,7 @@ static void test_activity_carrier_super_and_wrappers() {
       CHECK(on_create->code[5] == 0x1071);  // invoke-static {v1}
       CHECK(on_create->code[8] == 0x206f);  // invoke-super {v1,v2}
       CHECK(on_create->code[10] == 0x0021);  // unit2 {v1,v2}
-      CHECK(on_create->code[11] == 0x106e);  // invoke-virtual {v1}
+      CHECK(on_create->code[11] == 0x1070);  // invoke-direct {v1} addDebugBadge（D-INT-96）
       CHECK(on_create->code[13] == 0x0001);  // unit2 {v1}
       CHECK(on_create->code[14] == 0x000e);  // return-void
     }
@@ -1899,12 +1899,13 @@ static void test_activity_carrier_user_oncreate_renamed() {
     // D-INT-82：有用户体时包装体 15 码元——先 invoke-super {v1,v2}
     // onCreate（必调一次，否则 SuperNotCalledException），再
     // invoke-virtual {v1,v2} onCreate$td；D-INT-95：debug 构建默认
-    // 再调一次 addDebugBadge，共 18 码元。
+    // 再调一次 addDebugBadge，共 18 码元；D-INT-96：addDebugBadge
+    // 是私有方法，须用 invoke-direct（0x1070）。
     CHECK(wrap->code.size() == 18);
     if (wrap->code.size() == 18) {
       CHECK(wrap->code[8] == 0x206f);   // invoke-super
       CHECK(wrap->code[11] == 0x206e);  // invoke-virtual
-      CHECK(wrap->code[14] == 0x106e);  // invoke-virtual {v1} addDebugBadge
+      CHECK(wrap->code[14] == 0x1070);  // invoke-direct {v1} addDebugBadge（D-INT-96）
       CHECK(wrap->code[17] == 0x000e);  // return-void
     }
     const DexRefFixup* f_sup = find_fixup(*wrap, 9);
@@ -1965,7 +1966,7 @@ static void test_activity_carrier_wrappers_call_super_with_user_body() {
     if (on_create->code.size() == 18) {
       CHECK(on_create->code[8] == 0x206f);   // invoke-super {v1,v2}
       CHECK(on_create->code[11] == 0x206e);  // invoke-virtual {v1,v2}
-      CHECK(on_create->code[14] == 0x106e);  // invoke-virtual {v1} addDebugBadge
+      CHECK(on_create->code[14] == 0x1070);  // invoke-direct {v1} addDebugBadge（D-INT-96）
       CHECK(on_create->code[17] == 0x000e);  // return-void
     }
   }

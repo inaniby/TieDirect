@@ -585,6 +585,10 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   }
   std::vector<std::string> method_name(method_ids_size);
   std::vector<uint32_t> method_proto(method_ids_size);
+  // D-INT-96，校验项 142 用：本 DEX 内定义的方法的 access_flags
+  //（按 method_ids 索引；0xFFFFFFFF = 不在本 DEX 定义，如平台方法，
+  // 其标志未知、调用点校验放行）。class_data 走查时回填。
+  std::vector<uint32_t> method_access(method_ids_size, 0xFFFFFFFF);
   for (uint32_t i = 0; i < method_ids_size; ++i) {
     size_t base = method_ids_off + i * 8;
     uint16_t cls = rd16(b, base);
@@ -731,6 +735,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
                               (access & 0x2) != 0 ||
                               (access & 0x10000) != 0;
         if (must_be_direct != is_direct) return 141;
+        method_access[prev] = static_cast<uint32_t>(access);
         defined_method_names.push_back(method_name[prev]);
         if (code_off != 0) {
           if (code_off % 4 != 0 || code_off >= b.size()) return is_direct ? 53 : 54;
@@ -766,6 +771,35 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       n += (c0 == 'J' || c0 == 'D') ? 2 : 1;
     }
     return n;
+  };
+  // D-INT-96，校验项 142：调用点 opcode 须与目标方法的访问标志
+  // 一致——invoke-virtual/super（35c 0x6e/0x6f、/range 0x74/0x75）
+  // 不得调私有方法，invoke-direct（0x70、/range 0x76）不得调虚方
+  // 法（非构造器/静态/私有）。只核本 DEX 内定义的方法（目标不在
+  // 本 DEX 时标志未知、放行，如平台方法）。旧包（onCreate 用
+  // invoke-virtual 调私有方法 addDebugBadge）即此形态，ART 在类加
+  // 载时报 VerifyError、应用启动即崩；校验项 141 只管 direct/
+  // virtual 分表，不管调用点 opcode，故本轮之前漏网。
+  auto check_invoke_kind = [&](uint8_t op, uint16_t ref,
+                               std::string& detail) -> bool {
+    if (ref >= method_access.size()) return true;
+    uint32_t tacc = method_access[ref];
+    if (tacc == 0xFFFFFFFF) return true;  // 目标不在本 DEX 定义，放行
+    bool is_private = (tacc & 0x2) != 0;
+    bool is_static = (tacc & 0x8) != 0;
+    bool is_ctor =
+        method_name[ref] == "<init>" || (tacc & 0x10000) != 0;
+    if ((op == 0x6e || op == 0x6f || op == 0x74 || op == 0x75) &&
+        is_private) {
+      detail = "invoke-virtual/super 目标是私有方法 (D-INT-96)";
+      return false;
+    }
+    if ((op == 0x70 || op == 0x76) && !is_private && !is_static &&
+        !is_ctor) {
+      detail = "invoke-direct 目标是虚方法 (D-INT-96)";
+      return false;
+    }
+    return true;
   };
   // -- code_item：结构与指令 --
   for (const CodeInfo& info : codes) {
@@ -978,6 +1012,13 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
             return fail(66, "invoke-super 目标与调用方签名不符");
           }
         }
+        // D-INT-96，校验项 142：调用点 opcode 与目标访问标志一致。
+        {
+          std::string kind_detail;
+          if (!check_invoke_kind(op, ref, kind_detail)) {
+            return fail(142, kind_detail);
+          }
+        }
         if (op == 0x71) {  // invoke-static：目标可在任意类（第 3 段
           // W4 放宽：ART 允许跨类静态调用；原“须在同一类”比 ART
           // 更严，且发射器无此检查。$code 方法调静态 Java 方法即跨类。
@@ -1015,6 +1056,14 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           if (method_name[ref] != info.caller_name ||
               method_proto[ref] != info.caller_proto) {
             return fail(66, "invoke-super 目标与调用方签名不符");
+          }
+        }
+        // D-INT-96，校验项 142：调用点 opcode 与目标访问标志一致
+        //（同 35c，/range 形态亦然）。
+        {
+          std::string kind_detail;
+          if (!check_invoke_kind(op, ref, kind_detail)) {
+            return fail(142, kind_detail);
           }
         }
         if (op == 0x77) {  // invoke-static/range：目标可在任意类

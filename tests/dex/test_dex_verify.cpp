@@ -2092,6 +2092,121 @@ static void test_dint95_direct_virtual_classification() {
   }
 }
 
+// Activity 载体 DEX（含生命周期 onCreate 覆写 → onCreate$td，
+// debug 构建默认含 addDebugBadge）。D-INT-96 校验项 142 用。
+// 夹具照搬 tests/dex/test_carrier_templates.cpp 的 make_synth_ir
+//（空体 onCreate 覆写 + 一个 Runnable 合成类）。
+static std::vector<uint8_t> good_activity_synth_dex() {
+  Diagnostics diags;
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"主.t"};
+  IrSyntheticClass sc;
+  sc.qualified_name = "示例.主窗口$1";
+  sc.super_name = "java.lang.Object";
+  sc.interfaces = {"java.lang.Runnable"};
+  IrField cap_n;
+  cap_n.name = "__cap_n";
+  cap_n.type = w3_i32_type();
+  IrField cap_t;
+  cap_t.name = "__capref_0";
+  cap_t.type = w3_text_type();
+  sc.captured_fields = {cap_n, cap_t};
+  IrFunction run;
+  run.qualified_name = "示例.主窗口$1.run";
+  run.class_name = "示例.主窗口$1";
+  run.signature.return_type = w3_void_type();
+  run.signature.has_this = true;
+  run.signature.this_type = w3_class_type("示例.主窗口$1");
+  run.signature.name = "run";
+  run.signature.qualified_name = "示例.主窗口$1.run";
+  run.params = {IrParam{"本对象", w3_class_type("示例.主窗口$1"), 0}};
+  run.range = make_range(0, 10, 1);
+  sc.methods.push_back(run);
+  ir.synthetic_classes.push_back(sc);
+  IrFunction on_create;
+  on_create.qualified_name = "示例.演示.主窗口.onCreate";
+  on_create.class_name = "示例.演示.主窗口";
+  on_create.is_lifecycle_override = true;
+  on_create.signature.return_type = w3_void_type();
+  on_create.signature.has_this = true;
+  on_create.signature.this_type = w3_class_type("示例.演示.主窗口");
+  on_create.signature.params = {w3_class_type("android/os/Bundle")};
+  on_create.signature.name = "onCreate";
+  on_create.signature.qualified_name = "示例.演示.主窗口.onCreate";
+  on_create.params = {
+      IrParam{"本对象", w3_class_type("示例.演示.主窗口"), 0},
+      IrParam{"savedInstanceState", w3_class_type("android/os/Bundle"), 1}};
+  on_create.range = make_range(0, 20, 1);
+  ir.functions.push_back(on_create);
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                  false, CarrierKind::kActivity, "demo");
+  if (diags.has_errors()) return {};
+  return emit_dex_bytes(set, nullptr, diags, nullptr);
+}
+
+static void test_dint96_invoke_call_site_assertions() {
+  // D-INT-96：校验项 142——调用点 opcode 须与目标访问标志一致：
+  // invoke-virtual/super 不得调私有方法，invoke-direct 不得调虚方法。
+  std::vector<uint8_t> good = good_activity_synth_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  // 正向：修后 DEX 通过；且 onCreate 包装体须是 18 码元——[8]
+  // invoke-super、[11] invoke-virtual（onCreate$td，公开虚方法）、
+  // [14] invoke-direct（addDebugBadge，私有方法）、[17] return。
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(good, diags), "修后 Activity 载体 DEX 须通过");
+  }
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(good);
+  const dextest::TestMethod* on_create = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "onCreate" &&
+        m.class_desc.find("TieDirectActivity") != std::string::npos) {
+      on_create = &m;
+    }
+  }
+  CHECK_MSG(on_create != nullptr, "须定位到 TieDirectActivity.onCreate");
+  if (on_create == nullptr) return;
+  CHECK_MSG(on_create->code.size() == 18, "onCreate 包装体须为 18 码元");
+  if (on_create->code.size() != 18) return;
+  CHECK_MSG(on_create->code[8] == 0x206f, "onCreate[8] 须为 invoke-super");
+  CHECK_MSG(on_create->code[11] == 0x206e,
+            "onCreate[11] 须为 invoke-virtual（onCreate$td）");
+  CHECK_MSG(on_create->code[14] == 0x1070,
+            "onCreate[14] 须为 invoke-direct（addDebugBadge，D-INT-96 修复）");
+  CHECK_MSG(on_create->code[17] == 0x000e, "onCreate[17] 须为 return-void");
+  auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  };
+  // 负向 1：把 addDebugBadge 的 invoke-direct 改回 invoke-virtual
+  //（D-INT-95 旧包的原样形态），须由 142 抓住。
+  {
+    std::vector<uint8_t> bad = good;
+    put16(bad, on_create->code_off + 16 + 14 * 2, 0x106e);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 142),
+              "invoke-virtual 调私有方法 addDebugBadge 须被校验项 142 抓住");
+  }
+  // 负向 2：把 onCreate$td 的 invoke-virtual 改成 invoke-direct
+  //（虚方法不得用 invoke-direct），须由 142 抓住。
+  {
+    std::vector<uint8_t> bad = good;
+    put16(bad, on_create->code_off + 16 + 11 * 2, 0x2070);
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 142),
+              "invoke-direct 调虚方法 onCreate$td 须被校验项 142 抓住");
+  }
+  // 正向对照：只重算 checksum/signature，不改指令，仍须通过。
+  {
+    std::vector<uint8_t> same = good;
+    refix(same);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(same, diags), "只重算校验和的 DEX 须通过");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_move_from16_round_trip();  // 第 3 段 W11：0x02/0x05/0x08
@@ -2123,6 +2238,7 @@ int main() {
   test_static_values_assertions();  // D-INT-50：校验项 136。
   test_dint92_new_array_type_assertions();  // D-INT-92：校验项 140。
   test_dint95_direct_virtual_classification();  // D-INT-95：校验项 141。
+  test_dint96_invoke_call_site_assertions();  // D-INT-96：校验项 142。
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

@@ -1152,8 +1152,12 @@ CarrierMethod build_activity_on_create(const std::string& activity_desc,
   }
   // D-INT-95：debug 构建时在用户体之后调 addDebugBadge（标识挂在用户
   // 内容之上；无用户体时亦然）。正式版不调，onCreate 体与旧版一致。
+  // D-INT-96：addDebugBadge 是 private 方法（build_debug_badge_method
+  // 设 kAccPrivate），须用 invoke-direct（0x70）调；D-INT-95 误发
+  // invoke-virtual（0x6e），ART 在类加载时报 VerifyError（invoke-
+  // virtual can't be used on private method）、应用启动即崩。
   if (debug_build) {
-    m.code.push_back(invoke_unit0(kOpInvokeVirtual, 1, 0));
+    m.code.push_back(invoke_unit0(kOpInvokeDirect, 1, 0));
     m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
                                        static_cast<uint32_t>(m.code.size()),
                                        activity_desc, "addDebugBadge", "()V",
