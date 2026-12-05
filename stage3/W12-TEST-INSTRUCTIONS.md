@@ -16,6 +16,10 @@
 > D-INT-97 debug 标识重做（2026-12-05）：斜向红缎带 + 点按展开指标面板（用户 2026-12-05 22:29 定，
 > 完整照搬 HuxerUI/AsterUI 的 DebugRibbon + DebugPanel）；缎带按 WindowInsets（statusBars + captionBar）
 > 下移，不再被标题栏盖住。新 debug 包待真机复验，见下表与 D-INT-97 节。
+> D-INT-98 debug 包启动崩溃修复（2026-12-06）：D-INT-97 debug 包启动即崩（VerifyError，addDebugBadge
+> 字段初始化段 const-wide/16 置 v2-v3 为长整对后、int 字段 iput 直接复用 v2，ART 认 v2 为 wide 低半部）；
+> D-INT-98 已修为 wide 加载后以 const/4 重载 v2，校验器新增校验项 143（寄存器宽窄类型跟踪）。新 debug 包
+> SHA `2a479e2d…`，见下表与 D-INT-98 节；D-INT-97 包 `2aa9f118…` 已作废，勿再测。
 
 ## 通用做法（每次测试都一样）
 
@@ -30,8 +34,8 @@
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
 | `webview-demo.apk`（安卓窗口，D-INT-94 最终版；`stage3/webview-demo.apk` 仍是 D-INT-92 版 `da9f338e…`，以 `~/workspace/dint94/webview-demo-dint94-292bbb28.apk` 为准） | 116,829 | `292bbb28ac3dd8fe` | `com.example.webviewdemo` |
-| `webview-demo-dint97-debug.apk`（D-INT-97 debug 构建，右上角斜向红缎带 + 白字 `DEBUG`，点缎带展开指标面板；D-INT-96 包 `4ca7cc13…` 已不崩溃但标识看不见，勿再测；新包 `~/workspace/dint97/webview-demo-dint97-debug-2aa9f118.apk`） | 121,813 | `2aa9f118063bc76f` | `com.example.webviewdemo` |
-| `webview-demo-dint97-release.apk`（D-INT-97 正式版构建，右上角无缎带；与 D-INT-94/D-INT-95/D-INT-96 正式版包逐字节同；`~/workspace/dint97/webview-demo-dint97-release-292bbb28.apk`） | 116,829 | `292bbb28ac3dd8fe` | `com.example.webviewdemo` |
+| `webview-demo-dint98-debug.apk`（D-INT-98 debug 构建，右上角斜向红缎带 + 白字 `DEBUG`，点缎带展开指标面板；D-INT-97 包 `2aa9f118…` 启动即崩（VerifyError [0x388]），已作废，勿再测；新包 `~/workspace/dint98/webview-demo-dint98-debug-2a479e2d.apk`） | 121,817 | `2a479e2d58479966` | `com.example.webviewdemo` |
+| `webview-demo-dint97-release.apk`（D-INT-97 正式版构建，右上角无缎带；与 D-INT-94/D-INT-95/D-INT-96/D-INT-98 正式版包逐字节同；`~/workspace/dint97/webview-demo-dint97-release-292bbb28.apk`） | 116,829 | `292bbb28ac3dd8fe` | `com.example.webviewdemo` |
 | `webview-demo-native.apk`（安卓原生窗口，D-INT-94 同批复测包；`~/workspace/dint94/webview-demo-native-dint94-b71895a5.apk`） | 115,565 | `b71895a5a697038b` | `com.example.webviewdemo` |
 | `stockview-demo.apk`（D-INT-76 对照样例，D-INT-78 加 RGBA_8888，见 `~/workspace/dint76/stock-view/`） | 20,925 | `57d49df8c13949ac` | `com.example.stockview` |
 | `stockred-demo.apk`（D-INT-77 对照样例：stockview + 一次红色原生帧，见 `~/workspace/dint77/stock-red/`） | 20,924 | `eca131766151db4a` | `com.example.stockred` |
@@ -45,6 +49,21 @@
 | `actresult-demo.apk` | 88,588 | `49b66126d00d290a` | `com.example.actresultapp` |
 | `keytouch-demo.apk` | 88,557 | `2d8b617a7471c8f1` | `com.example.keytouch` |
 | `tampered-v2.apk`（V18 篡改包） | 91,309 | `541861d50c8877d5` | `com.example.webviewdemo` |
+
+## D-INT-98 debug 包启动崩溃修复（待测）
+
+测什么：D-INT-97 debug 包启动即崩（`VerifyError: [0x388] unexpected value in v2 of type Low-half Constant but expected Integer for put`，addDebugBadge 字段初始化段 wide 加载后未重载）；D-INT-98 已修，debug 包须正常启动、无崩溃，右上角见斜向红缎带 + 白字 `DEBUG`，点缎带展开指标面板。D-INT-97 包（SHA `2aa9f118…`）已作废，勿再测。
+
+1. 先装 debug 包：`adb install -r ~/workspace/dint98/webview-demo-dint98-debug-2a479e2d.apk`，启动应用（网页演示），等 2–3 秒。
+2. 截图：应用正常启动、无崩溃；屏幕右上角应有一条斜向红缎带（右上向左下斜，白字 `DEBUG`），缎带在标题栏下方、不被盖住；两行正文 `你好 世界|普通方法不可达` 与 `静态对照` 不受挡、完整可见。
+3. 点一下缎带：应展开指标面板（标题 `TieDirect Performance`，右侧 `LIVE`；四张卡 FPS / FRAME / BLIT / CMDS；脚注 `Blit --% / <宽> x <高>`），面板在右下角。
+4. 再点一下缎带：面板应收起，只剩缎带。
+5. 点面板/缎带之外的地方（如页面正文区）：页面应正常响应（点按穿透到底层），不要出现“点了没反应”。
+6. 再装正式版包：`adb install -r ~/workspace/dint97/webview-demo-dint97-release-292bbb28.apk`，启动，等 2–3 秒。
+7. 截图：屏幕右上角应无缎带，其余内容与 debug 包一致。
+
+过：debug 包正常启动、无崩溃，右上角见斜向红缎带 + 白字 `DEBUG`、点缎带展开面板、再点收起、面板外点按穿透、两行正文不受挡；正式版包右上角无缎带；两包均正常启动、无崩溃。
+注意：标识只在安卓窗口（Activity 载体）上有；安卓原生窗口下 View 不渲染（D-INT-79 以来已知，2026-12-05 20:31 复验仍 0 帧），故原生窗口载体不做标识，不测。正式版包与 D-INT-94/D-INT-95/D-INT-96/D-INT-97 正式版包逐字节同（SHA `292bbb28…`），V8/V9 在该包上已过，不用重测内容本身，只确认无缎带。
 
 ## D-INT-97 debug 标识重做：斜向红缎带 + 点按展开指标面板（待测）
 
