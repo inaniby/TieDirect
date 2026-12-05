@@ -11,8 +11,11 @@
 > 本文件保留为 W12 真机过程记录；下表已更新为最终包。
 > D-INT-96 debug 标识崩溃修复（2026-12-05）：D-INT-95 debug 包启动即崩（VerifyError，onCreate 用
 > invoke-virtual 调私有方法 addDebugBadge）；D-INT-96 已修为 invoke-direct，校验器新增校验项 142。
-> 新 debug 包待真机复验，见下表与 D-INT-96 节。标识形态仍是 D-INT-95 的普通红字 TextView，
-> 斜向红缎带重做是 D-INT-97 的事（用户 2026-12-05 22:29 定做缎带 + 点按展开指标面板）。
+> D-INT-96 包（SHA `4ca7cc13…`）已不崩溃，但用户 2026-12-05 23:10 回传截图：右上角 `debug` 标识看不见
+> （疑似被系统标题栏盖住，D-INT-94 只把 WebView 按 insets 下移、没动徽章）。
+> D-INT-97 debug 标识重做（2026-12-05）：斜向红缎带 + 点按展开指标面板（用户 2026-12-05 22:29 定，
+> 完整照搬 HuxerUI/AsterUI 的 DebugRibbon + DebugPanel）；缎带按 WindowInsets（statusBars + captionBar）
+> 下移，不再被标题栏盖住。新 debug 包待真机复验，见下表与 D-INT-97 节。
 
 ## 通用做法（每次测试都一样）
 
@@ -27,8 +30,8 @@
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
 | `webview-demo.apk`（安卓窗口，D-INT-94 最终版；`stage3/webview-demo.apk` 仍是 D-INT-92 版 `da9f338e…`，以 `~/workspace/dint94/webview-demo-dint94-292bbb28.apk` 为准） | 116,829 | `292bbb28ac3dd8fe` | `com.example.webviewdemo` |
-| `webview-demo-dint96-debug.apk`（D-INT-96 debug 构建，右上角有 `debug` 标识；D-INT-95 包 `0293f38a…` 启动即崩，勿再测；新包 `~/workspace/dint96-webview-demo-debug-4ca7cc13.apk`） | 117,401 | `4ca7cc130c62e32f` | `com.example.webviewdemo` |
-| `webview-demo-dint95-release.apk`（D-INT-95 正式版构建，右上角无标识；与 D-INT-94 包逐字节同；`~/workspace/dint95/webview-demo-dint95-release-292bbb28.apk`） | 116,829 | `292bbb28ac3dd8fe` | `com.example.webviewdemo` |
+| `webview-demo-dint97-debug.apk`（D-INT-97 debug 构建，右上角斜向红缎带 + 白字 `DEBUG`，点缎带展开指标面板；D-INT-96 包 `4ca7cc13…` 已不崩溃但标识看不见，勿再测；新包 `~/workspace/dint97/webview-demo-dint97-debug-2aa9f118.apk`） | 121,813 | `2aa9f118063bc76f` | `com.example.webviewdemo` |
+| `webview-demo-dint97-release.apk`（D-INT-97 正式版构建，右上角无缎带；与 D-INT-94/D-INT-95/D-INT-96 正式版包逐字节同；`~/workspace/dint97/webview-demo-dint97-release-292bbb28.apk`） | 116,829 | `292bbb28ac3dd8fe` | `com.example.webviewdemo` |
 | `webview-demo-native.apk`（安卓原生窗口，D-INT-94 同批复测包；`~/workspace/dint94/webview-demo-native-dint94-b71895a5.apk`） | 115,565 | `b71895a5a697038b` | `com.example.webviewdemo` |
 | `stockview-demo.apk`（D-INT-76 对照样例，D-INT-78 加 RGBA_8888，见 `~/workspace/dint76/stock-view/`） | 20,925 | `57d49df8c13949ac` | `com.example.stockview` |
 | `stockred-demo.apk`（D-INT-77 对照样例：stockview + 一次红色原生帧，见 `~/workspace/dint77/stock-red/`） | 20,924 | `eca131766151db4a` | `com.example.stockred` |
@@ -43,19 +46,24 @@
 | `keytouch-demo.apk` | 88,557 | `2d8b617a7471c8f1` | `com.example.keytouch` |
 | `tampered-v2.apk`（V18 篡改包） | 91,309 | `541861d50c8877d5` | `com.example.webviewdemo` |
 
-## D-INT-96 debug 标识崩溃修复（待测）
+## D-INT-97 debug 标识重做：斜向红缎带 + 点按展开指标面板（待测）
 
-测什么：debug 包正常启动、右上角有 `debug` 标识（红字、半透明黑底）；正式版构建绝不能出现。D-INT-95
-的 debug 包（SHA `0293f38a…`）启动即崩（`VerifyError: invoke-super/virtual can't be used on private
-method ...addDebugBadge()`），已作废，勿再测。
+测什么：debug 包右上角有一条斜向红缎带（+45° 顺时针斜向，白字 `DEBUG` 大写），缎带按系统栏
+下移、不被标题栏盖住；点缎带展开指标面板（`TieDirect Performance`，FPS / FRAME / BLIT / CMDS 四卡），
+再点收起；缎带/面板外点按穿透到底层（页面仍能点）；正式版构建绝不能出现缎带。D-INT-96 的 debug 包
+（SHA `4ca7cc13…`）已不崩溃，但标识看不见，已作废，勿再测。D-INT-95 的普通红字 TextView
+（`debug` 小写、半透明黑底）已废弃，不在本轮判据内。
 
-1. 先装 debug 包：`adb install -r ~/workspace/dint96-webview-demo-debug-4ca7cc13.apk`，启动应用（网页演示），等 2–3 秒。
-2. 截图：屏幕右上角应有 `debug` 小字（不挡两行正文 `你好 世界|普通方法不可达` 与 `静态对照`）。
-3. 再装正式版包：`adb install -r ~/workspace/dint95/webview-demo-dint95-release-292bbb28.apk`，启动，等 2–3 秒。
-4. 截图：屏幕右上角应无 `debug` 字，其余内容与 debug 包一致。
+1. 先装 debug 包：`adb install -r ~/workspace/dint97/webview-demo-dint97-debug-2aa9f118.apk`，启动应用（网页演示），等 2–3 秒。
+2. 截图：屏幕右上角应有一条斜向红缎带（右上向左下斜，白字 `DEBUG`），缎带在标题栏下方、不被盖住；两行正文 `你好 世界|普通方法不可达` 与 `静态对照` 不受挡、完整可见。
+3. 点一下缎带：应展开指标面板（标题 `TieDirect Performance`，右侧 `LIVE`；四张卡 FPS / FRAME / BLIT / CMDS；脚注 `Blit --% / <宽> x <高>`），面板在右下角。
+4. 再点一下缎带：面板应收起，只剩缎带。
+5. 点面板/缎带之外的地方（如页面正文区）：页面应正常响应（点按穿透到底层），不要出现“点了没反应”。
+6. 再装正式版包：`adb install -r ~/workspace/dint97/webview-demo-dint97-release-292bbb28.apk`，启动，等 2–3 秒。
+7. 截图：屏幕右上角应无缎带，其余内容与 debug 包一致。
 
-过：debug 包截图右上角有 `debug`、正式版包截图右上角无；两包均正常启动、无崩溃。
-注意：标识只在安卓窗口（Activity 载体）上有；安卓原生窗口下 View 不渲染（D-INT-79 以来已知，2026-12-05 20:31 复验仍 0 帧），故原生窗口载体不做标识，不测。正式版包与 D-INT-94 包逐字节同（SHA `292bbb28…`），V8/V9 在该包上已过，不用重测内容本身，只确认无标识。本轮标识形态仍是普通红字 TextView，斜向红缎带 + 点按展开指标面板是 D-INT-97 的事，不在本轮判据内。
+过：debug 包右上角见斜向红缎带 + 白字 `DEBUG`、点缎带展开面板、再点收起、面板外点按穿透、两行正文不受挡；正式版包右上角无缎带；两包均正常启动、无崩溃。
+注意：标识只在安卓窗口（Activity 载体）上有；安卓原生窗口下 View 不渲染（D-INT-79 以来已知，2026-12-05 20:31 复验仍 0 帧），故原生窗口载体不做标识，不测。正式版包与 D-INT-94/D-INT-95/D-INT-96 正式版包逐字节同（SHA `292bbb28…`），V8/V9 在该包上已过，不用重测内容本身，只确认无缎带。
 
 ## 已完成的（不用重测）
 
