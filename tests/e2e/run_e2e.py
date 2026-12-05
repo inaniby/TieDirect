@@ -83,6 +83,60 @@ def dex_strings(dex_bytes):
     return out
 
 
+def manifest_theme(axml_bytes):
+    # 最小 AXML 读取：只取 application 元素的 android:theme 属性的
+    # (type, data)。D-INT-88 回归 guard：theme 必须是 TYPE_REFERENCE
+    # (0x01) 且 data 为框架样式 id（NoTitleBar.Fullscreen =
+    # 0x01030007）；TYPE_STRING (0x03) 会被系统忽略（getResourceId
+    # 返回 0），标题栏就盖住 WebView 内容。返回 None 表示读不到。
+    import struct
+    if len(axml_bytes) < 8 or axml_bytes[:2] != b"\x03\x00":
+        return None
+    off = 8
+    ctype, hsize, csize = struct.unpack_from("<HHI", axml_bytes, off)
+    if ctype != 0x0001:
+        return None
+    scount, _, flags, sstart, _ = struct.unpack_from(
+        "<IIIII", axml_bytes, off + 8)
+    if flags & 0x100:
+        return None  # UTF-8 字符串池暂不支持
+    pool_base = off + sstart
+    offs = struct.unpack_from("<%dI" % scount, axml_bytes, off + hsize)
+    strings = []
+    for o in offs:
+        p = pool_base + o
+        ln = struct.unpack_from("<H", axml_bytes, p)[0]
+        p += 2
+        if ln & 0x8000:
+            ln = ((ln & 0x7FFF) << 16) | struct.unpack_from(
+                "<H", axml_bytes, p)[0]
+            p += 2
+        strings.append(axml_bytes[p:p + ln * 2].decode(
+            "utf-16-le", "replace"))
+    off += csize
+    ctype, hsize, csize = struct.unpack_from("<HHI", axml_bytes, off)
+    if ctype == 0x0180:  # 资源映射表，跳过
+        off += csize
+    while off < len(axml_bytes):
+        ctype, hsize, csize = struct.unpack_from("<HHI", axml_bytes, off)
+        if ctype == 0x0102:
+            name_idx = struct.unpack_from("<I", axml_bytes, off + 20)[0]
+            astart, asize, acount = struct.unpack_from(
+                "<HHH", axml_bytes, off + 24)
+            if name_idx < len(strings) and strings[name_idx] == "application":
+                aoff = off + 16 + astart
+                for _i in range(acount):
+                    aname = struct.unpack_from("<I", axml_bytes, aoff + 4)[0]
+                    dtype = axml_bytes[aoff + 15]
+                    vdata = struct.unpack_from("<I", axml_bytes, aoff + 16)[0]
+                    if aname < len(strings) and strings[aname] == "theme":
+                        return (dtype, vdata)
+                    aoff += asize
+                return None
+        off += csize
+    return None
+
+
 def check_code_a_demo(work):
     # 第 3 段 W4：@code A 端到端（try-catch/匿名类/生命周期覆写）。
     # 断言：build-apk 退出 0；APK 存在且 verify-apk 通过；含 classes.dex
@@ -149,9 +203,11 @@ def check_webview_demo(work):
     # 断言：build-apk --carrier activity 退出 0；APK 存在且 verify-apk
     # 通过；含 classes.dex 与 .so；DEX 含 $code$0/onCreate$td（合成
     # 方法与用户体）与 D-INT-84 探针方法 getContentHeight/getLayerType、
-    # D-INT-85 诊断方法 nativeJs_报告（桥接类 报告 的 native 入口）；
-    # DEX 不含 setLayerType——D-INT-84 去掉的软件渲染层不得回来
-    # （回归 guard：软件层在本机上从未见效且是白屏首要嫌疑）。
+    # D-INT-85 诊断方法 nativeJs_报告（桥接类 报告 的 native 入口）、
+    # D-INT-88 屏上位置探针 getLocationOnScreen；清单 theme 必须是
+    # TYPE_REFERENCE 0x01030007（D-INT-88：字符串 theme 会被系统忽略、
+    # 标题栏盖住内容）；DEX 不含 setLayerType——D-INT-84 去掉的软件
+    # 渲染层不得回来（回归 guard：软件层在本机上从未见效且是白屏首要嫌疑）。
     print("=== WebView 演示工程（Activity 载体）===")
     jar = find_android_jar()
     if not jar:
@@ -199,9 +255,17 @@ def check_webview_demo(work):
         return fail(f"webview-demo APK 缺 AndroidManifest.xml：{names}")
     strs = dex_strings(dex_bytes)
     for want in ("$code$0", "onCreate$td", "getContentHeight",
-                 "getLayerType", "nativeJs_报告", "postDelayed"):
+                 "getLayerType", "nativeJs_报告", "postDelayed",
+                 "getLocationOnScreen"):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
+    # D-INT-88：清单 theme 必须是 TYPE_REFERENCE 0x01030007
+    # （NoTitleBar.Fullscreen），字符串形式会被系统忽略、标题栏
+    # 盖住 WebView 内容。
+    theme = manifest_theme(z.read("AndroidManifest.xml"))
+    if theme != (0x01, 0x01030007):
+        return fail(f"webview-demo 清单 theme 不是 TYPE_REFERENCE "
+                    f"0x01030007：{theme}")
     # D-INT-87：延时探针（静态对照页）与 JS 度量探针（setTimeout 读
     # offsetHeight 等）只以子串形式出现在 DEX 字符串常量里（整条
     # data: URL / 整段页内脚本），不是独立字符串表项，故作子串
@@ -214,8 +278,9 @@ def check_webview_demo(work):
                     "软件渲染层不得回来")
     print(f"webview-demo DEX：{len(strs)} 个字符串，含 $code$0、"
           f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告、"
-          f"postDelayed、静态对照、度量体高，"
-          f"无 setLayerType；.so：{so}")
+          f"postDelayed、getLocationOnScreen、静态对照、度量体高，"
+          f"无 setLayerType；清单 theme=TYPE_REFERENCE 0x01030007；"
+          f".so：{so}")
     return 0
 
 
