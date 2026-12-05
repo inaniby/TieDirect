@@ -1428,6 +1428,14 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   // 时 map 里须有 0x2004（首项偏移）与 0x1003（首集偏移）条目
   // （D-INT-48：旧码 0x2007 是错值）。
   {
+    // D-INT-86：连续走段断言。map 只登记每段的首偏移与项数，
+    // libdexfile/ART 按“首偏移 + 项数”连续走段算段尾（D-INT-37
+    // 同款谓词）；只按引用走目录→集→项认不出交错排布——
+    // 旧发射器按方法交错排布集与项时，引用走法全绿、
+    // dexdump 连续走段却报 "List too large for annotation_set_item"。
+    // 故此处另按 map 首偏移连续走 0x1003 与 0x2004 两段，
+    // 走出的偏移集合须与目录引用出的集合逐项相等。
+    std::set<uint32_t> ref_set_offs, ref_item_offs;
     auto check_ann_set = [&](uint32_t set_off, uint32_t& first_item_off,
                              bool& any_item) {
       if (set_off == 0 || set_off + 4 > b.size()) return false;
@@ -1438,6 +1446,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         if (item_off == 0 || item_off >= b.size()) return false;
         if (!any_item || item_off < first_item_off) first_item_off = item_off;
         any_item = true;
+        ref_item_offs.insert(item_off);
         uint8_t vis = b[item_off];
         if (vis > 2) return false;
         size_t pos = item_off + 1;
@@ -1478,6 +1487,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           if (set_off == 0) continue;
           if (!any_set || set_off < first_set_off) first_set_off = set_off;
           any_set = true;
+          ref_set_offs.insert(set_off);
           if (!check_ann_set(set_off, first_item_off, any_item))
             return false;
         }
@@ -1500,6 +1510,55 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       const MapEntry* e = find_map(0x1003);
       if (e == nullptr || e->off != first_set_off)
         return fail(132, "map 缺少 annotation_set_item 条目或首偏移不符");
+    }
+    // D-INT-86 连续走段：按 map 首偏移 + 项数连续走两段，
+    // 走出的偏移集合须与目录引用出的集合相等；交错排布时
+    // 第二集落在项字节上、读出的 size 是垃圾大数，走段即越界。
+    if (any_set) {
+      const MapEntry* e = find_map(0x1003);  // 已在上文断言非空
+      std::set<uint32_t> walked;
+      size_t pos = e->off;
+      for (uint32_t i = 0; i < e->size; ++i) {
+        if (pos + 4 > b.size())
+          return fail(132, "annotation_set_item 段连续走段截断");
+        uint32_t n = rd32(b, pos);
+        if (n == 0 || n > 100000 || pos + 4 + n * 4 > b.size())
+          return fail(132, "annotation_set_item 集大小非法（连续走段）");
+        walked.insert(static_cast<uint32_t>(pos));
+        pos += 4 + n * 4;
+      }
+      if (walked != ref_set_offs)
+        return fail(132, "annotation_set_item 段不连续（map 走段与目录引用不一致）");
+    }
+    if (any_item) {
+      const MapEntry* e = find_map(0x2004);  // 已在上文断言非空
+      std::set<uint32_t> walked;
+      size_t pos = e->off;
+      for (uint32_t i = 0; i < e->size; ++i) {
+        if (pos + 1 > b.size())
+          return fail(132, "annotation_item 段连续走段截断");
+        uint8_t vis = b[pos];
+        if (vis > 2)
+          return fail(132, "annotation_item 可见性非法（连续走段）");
+        size_t p = pos + 1;
+        uint64_t type_idx = 0;
+        if (!read_uleb(b, p, type_idx) || type_idx >= type_ids_size)
+          return fail(132, "annotation_item type_idx 非法（连续走段）");
+        uint64_t ann_size = 0;
+        if (!read_uleb(b, p, ann_size))
+          return fail(132, "annotation_item 大小解码失败（连续走段）");
+        for (uint64_t k = 0; k < ann_size; ++k) {
+          uint64_t name_idx = 0;
+          if (!read_uleb(b, p, name_idx) || name_idx >= string_ids_size)
+            return fail(132, "annotation_item 元素名非法（连续走段）");
+          if (!skip_encoded_value(p))
+            return fail(132, "annotation_item 元素跳过失败（连续走段）");
+        }
+        walked.insert(static_cast<uint32_t>(pos));
+        pos = p;
+      }
+      if (walked != ref_item_offs)
+        return fail(132, "annotation_item 段不连续（map 走段与目录引用不一致）");
     }
   }
   // -- 第 3 段 W5，校验项 133：合成命名形态。定义类中含 '$' 的类名

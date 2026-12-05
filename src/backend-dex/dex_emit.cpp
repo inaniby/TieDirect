@@ -1438,6 +1438,15 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     // 4 字节对齐（九类对齐段之一，C-9）；annotation_set_item 与
     // annotation_item 紧密排列（无对齐要求）；目录 16 + 8×方法，
     // 集 4 + 4×注解，项 1 + uleb(type_idx) + 1（size=0 的零元注解）。
+    // D-INT-86：三段必须各自连续。map_list 只登记每段的首偏移
+    // 与项数，libdexfile/ART 按“首偏移 + 项数”连续走段；旧实现
+    // 按方法交错排布（集、项、集、项），≥2 个 @JavascriptInterface
+    // 方法时第二集不在连续走段的预期位置，dexdump 报
+    // "List too large for annotation_set_item"，ART 会拒载
+    // （D-INT-48 同款：主机自验按引用走、只认目录→集→项，
+    // 认不出交错）。故分三遍：先全部目录，再全部集，最后全部项。
+    // 目录尺寸 16 + 8×方法恒为 8 的倍数，故各目录间无对齐空隙；
+    // 集尺寸 4 + 4×注解恒为 4 的倍数；项紧密排列。
     {
       auto uleb_len = [](uint32_t v) {
         std::vector<uint8_t> tmp;
@@ -1449,9 +1458,15 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
         ac.dir_off = off;
         class_annotations_offs[ac.class_index] = off;
         off += 16 + 8 * static_cast<uint32_t>(ac.methods.size());
+      }
+      for (AnnClass& ac : ann_classes) {
         for (AnnMethod& am : ac.methods) {
           am.set_off = off;
           off += 4 + 4 * static_cast<uint32_t>(am.type_idxs.size());
+        }
+      }
+      for (AnnClass& ac : ann_classes) {
+        for (AnnMethod& am : ac.methods) {
           for (size_t k = 0; k < am.type_idxs.size(); ++k) {
             am.ann_offs[k] = off;
             off += 1 + uleb_len(am.type_idxs[k]) + 1;
