@@ -256,7 +256,15 @@ def check_webview_demo(work):
     strs = dex_strings(dex_bytes)
     for want in ("$code$0", "onCreate$td", "getContentHeight",
                  "getLayerType", "nativeJs_报告", "postDelayed",
-                 "getLocationOnScreen"):
+                 "getLocationOnScreen",
+                 # D-INT-94：WindowInsets 监听器（内容按 insets 留顶部
+                 # 内边距，标题栏不再盖字）。onApplyWindowInsets 是
+                 # 监听器方法；getInsets/setTranslationY/requestApplyInsets/
+                 # setOnApplyWindowInsetsListener 是调用链；statusBars/
+                 # captionBar 是掩码（`|` 位运算）。
+                 "onApplyWindowInsets", "getInsets", "setTranslationY",
+                 "requestApplyInsets", "setOnApplyWindowInsetsListener",
+                 "statusBars", "captionBar"):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
     # D-INT-88：清单 theme 必须是 TYPE_REFERENCE 0x01030007

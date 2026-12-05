@@ -3563,19 +3563,19 @@ void test_java_bare_static_call_td_f_301() {
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
-void test_java_inner_class_dot_form_td_f_301() {
+void test_java_inner_class_dot_form_ok() {
   Builder b;
   BindingTable bindings = make_java_bindings();
-  // L10a：内部类须 $ 形。new android.view.WindowManager.LayoutParams()
-  // （点号形）→ TD-F-301（未找到类型）。
+  // L10a（D-INT-94 修订）：点号拼写的嵌套类名现可解析，与 $ 形等价。
+  // 旧口径“内部类须 $ 形，点号形报 TD-F-301”已废止——演示须写
+  // android.view.WindowInsets.Type.statusBars() 这类点号静态调用。
   SemaResult r = run_java(
       b,
       {java_var_decl(b, "android.view.WindowManager$LayoutParams", "lp",
                      java_new(b, "android.view.WindowManager.LayoutParams"))},
       bindings);
-  check(!r.ok && has_code(r.diags, "TD-F-301"),
-        "java_inner_class_dot_form_td_f_301",
-        r.ok ? "no error" : dump_diags(r.diags));
+  check(r.ok, "java_inner_class_dot_form_ok",
+        r.ok ? "" : dump_diags(r.diags));
 }
 
 void test_java_inner_class_dollar_form_ok() {
@@ -3873,7 +3873,7 @@ int main() {
   test_java_subtype_no_implicit();
   test_java_null_no_type();
   test_java_bare_static_call_td_f_301();
-  test_java_inner_class_dot_form_td_f_301();
+  test_java_inner_class_dot_form_ok();
   test_java_inner_class_dollar_form_ok();
   test_java_call_unresolved_in_sema_ok();
   test_java_string_plus_string_sema_ok();

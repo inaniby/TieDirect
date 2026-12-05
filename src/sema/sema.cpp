@@ -1935,6 +1935,19 @@ const ClassRecord* Sema::resolve_java_type_name(const std::string& name,
   std::string slashed = name;
   std::replace(slashed.begin(), slashed.end(), '.', '/');
   if (const ClassRecord* rec = bindings_.find_class(slashed)) return rec;
+  // D-INT-94：嵌套类点号拼写（`android.view.WindowInsets.Type` →
+  // `android/view/WindowInsets$Type`）。逐段试 `$`：末段、末两段……
+  // 首个命中的即取。须在短名扫描之前，否则短名 `Type` 会在重名时
+  // 误取（如 java.lang.reflect.Type）或报歧义。
+  std::vector<size_t> dots;
+  for (size_t i = 0; i < name.size(); ++i)
+    if (name[i] == '.') dots.push_back(i);
+  for (size_t k = 1; k <= dots.size(); ++k) {
+    std::string cand = name;
+    for (size_t j = 0; j < dots.size(); ++j)
+      cand[dots[j]] = (j >= dots.size() - k) ? '$' : '/';
+    if (const ClassRecord* rec = bindings_.find_class(cand)) return rec;
+  }
   // Simple name: scan by last segment. java/lang/* wins on ties
   // (Java's implicit java.lang import); other ties are ambiguous.
   std::string simple = name;
@@ -1978,6 +1991,60 @@ const Type* Sema::java_type_from_name(const std::string& name) {
     return interner_.class_type(dotted);
   }
   if (const Symbol* cls = table_.lookup_class(name)) return cls->type;
+  return nullptr;
+}
+
+// D-INT-94：把一条字段访问链按 Java 类名试解。
+// `android.view.WindowInsets.Type.statusBars()` 的接收者链
+// `android.view.WindowInsets.Type` 须解析为嵌套类
+// android/view/WindowInsets$Type。既有路径只认裸类名（Math），
+// 点号链会一路递归到最左 `android`，按结绳标识符报 TD-F-301，
+// 故在此先把整条链按类名试解。逐段试 `$`：`A.B.Outer.Inner` →
+// `A/B/Outer/Inner`（顶级）、`A/B/Outer$Inner`（一层嵌套）、
+// `A/B$Outer$Inner`（两层）……首个命中的即取。首段若是作用域内
+// 局部/参数或当前类成员，是字段访问不是类名，不试（避免把同名
+// 变量误认成类）。未命中返回 nullptr，不报诊断。
+const Type* Sema::try_resolve_java_class_chain(const FieldAccessExpr& e,
+                                               Ctx& ctx) {
+  std::vector<std::string> parts;
+  const AstExpr* cur = &e;
+  while (true) {
+    if (auto* f = dynamic_cast<const FieldAccessExpr*>(cur)) {
+      parts.push_back(f->field);
+      cur = f->object;
+    } else if (auto* id = dynamic_cast<const IdentifierExpr*>(cur)) {
+      parts.push_back(id->name);
+      break;
+    } else {
+      return nullptr;
+    }
+  }
+  std::reverse(parts.begin(), parts.end());
+  if (parts.size() < 2) return nullptr;  // 裸名走既有路径
+  const std::string& first = parts[0];
+  if (ctx.scope != nullptr && ctx.scope->find_local(first) != nullptr)
+    return nullptr;
+  if (ctx.cls != nullptr &&
+      !table_.lookup_member(ctx.cls, first).empty())
+    return nullptr;
+  std::string dotted;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i != 0) dotted += ".";
+    dotted += parts[i];
+  }
+  std::vector<size_t> dots;
+  for (size_t i = 0; i < dotted.size(); ++i)
+    if (dotted[i] == '.') dots.push_back(i);
+  for (size_t k = 0; k <= dots.size(); ++k) {
+    std::string cand = dotted;
+    for (size_t j = 0; j < dots.size(); ++j)
+      cand[dots[j]] = (j >= dots.size() - k) ? '$' : '/';
+    if (const ClassRecord* rec = bindings_.find_class(cand)) {
+      std::string d = rec->binary_name;
+      std::replace(d.begin(), d.end(), '/', '.');
+      return interner_.class_type(d);
+    }
+  }
   return nullptr;
 }
 
@@ -3406,6 +3473,18 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
       set_expr_type(e, interner_.text_type());
       return expr_type(e);
     }
+    // 位运算（D-INT-94）：@code 的二元式不走 check_binary，须在此处
+    // 校验——两侧须为整数型，否则报 TD-F-302；结果取较宽的整数型。
+    if (bin->op == BinaryOp::BitOr || bin->op == BinaryOp::BitAnd ||
+        bin->op == BinaryOp::BitXor) {
+      const char* op_name = bin->op == BinaryOp::BitOr   ? "|"
+                            : bin->op == BinaryOp::BitAnd ? "&"
+                                                          : "^";
+      const Type* result =
+          checker_.binary_result(op_name, lhs, rhs, e->range, ctx.file_path);
+      set_expr_type(e, result);
+      return result;
+    }
     set_expr_type(e, lhs);
     return lhs;
   }
@@ -3489,6 +3568,13 @@ const Type* Sema::check_java_expr(AstExpr* e, Ctx& ctx) {
                      e->range, ctx.file_path);
       }
       return nullptr;
+    }
+    // D-INT-94：整条链先按 Java 类名试解（静态调用接收者，如
+    // `android.view.WindowInsets.Type` → 嵌套类 WindowInsets$Type）。
+    // 命中即为类类型；未命中走既有字段访问路径。
+    if (const Type* cls_type = try_resolve_java_class_chain(*fa, ctx)) {
+      set_expr_type(e, cls_type);
+      return cls_type;
     }
     const Type* obj = nullptr;
     if (fa->object != nullptr) obj = check_java_expr(fa->object, ctx);

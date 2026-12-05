@@ -165,6 +165,23 @@
                 }
             };
             boolean okLooper = wvView.post(looperProbe);
+            // D-INT-94：标题栏是系统画的 caption bar（D-INT-93），
+            // 应用侧去不掉；内容按 WindowInsets 留顶部内边距
+            // （statusBars + captionBar），让两行字完整可见。
+            // 运行时读 insets（不写死像素高）；监听器每次 insets
+            // 变化都重算为当前 top（绝对值、幂等），标题栏消失
+            // 即回 0，不留空隙。setTranslationY（不用 setPadding）
+            // 是为让 getLocationOnScreen 探针读到非零 Y（padding
+            // 只缩内容区、不移动 View，探针仍读 Y=0）。
+            android.view.View.OnApplyWindowInsetsListener insetsListener = new android.view.View.OnApplyWindowInsetsListener() {
+                public android.view.WindowInsets onApplyWindowInsets(android.view.View v, android.view.WindowInsets insets) {
+                    android.graphics.Insets top = insets.getInsets(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.captionBar());
+                    v.setTranslationY((float) top.top);
+                    return insets;
+                }
+            };
+            wvView.setOnApplyWindowInsetsListener(insetsListener);
+            wvView.requestApplyInsets();
             // D-INT-85：脚本末尾调 bridge.报告(document.body.innerHTML)，
             // 把页面最终 DOM 内容打到 log（见桥接类 报告 方法注释）。
             // D-INT-87：再加 setTimeout 1 秒后调 bridge.报告读 JS 侧

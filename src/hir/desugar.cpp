@@ -847,7 +847,23 @@ const ClassRecord* Desugar::resolve_java_class(const std::string& name) {
   std::string slashed = name;
   std::replace(slashed.begin(), slashed.end(), '.', '/');
   if (const ClassRecord* rec = bindings_.find_class(slashed)) return rec;
+  // D-INT-94：嵌套类点号拼写（`android.view.View.OnApplyWindowInsets
+  // Listener` → `android/view/View$OnApplyWindowInsetsListener`）。
+  // 逐段试 `$`：末段、末两段……首个命中的即取（与 Sema 的类名链
+  // 试解同款，避免短名扫描在重名时误取）。
+  std::vector<size_t> dots;
+  for (size_t i = 0; i < name.size(); ++i)
+    if (name[i] == '.') dots.push_back(i);
+  for (size_t k = 1; k <= dots.size(); ++k) {
+    std::string cand = name;
+    for (size_t j = 0; j < dots.size(); ++j)
+      cand[dots[j]] = (j >= dots.size() - k) ? '$' : '/';
+    if (const ClassRecord* rec = bindings_.find_class(cand)) return rec;
+  }
   // Simple name: scan by last segment; java/lang/* wins on ties.
+  // （与 Sema::resolve_java_type_name 一致：嵌套类的 simple_name
+  // 已去 `$` 前缀，须同时比对，否则 `View$OnApplyWindowInsetsListener`
+  // 的 last 段 `View$OnApplyWindowInsetsListener` 永远对不上短名。）
   std::string simple = name;
   size_t slash = simple.rfind('/');
   if (slash != std::string::npos) simple = simple.substr(slash + 1);
@@ -860,7 +876,7 @@ const ClassRecord* Desugar::resolve_java_class(const std::string& name) {
     std::string last = rec.binary_name;
     size_t s = last.rfind('/');
     if (s != std::string::npos) last = last.substr(s + 1);
-    if (last != simple) continue;
+    if (last != simple && rec.simple_name != simple) continue;
     ++count;
     bool is_java_lang = rec.binary_name.rfind("java/lang/", 0) == 0;
     if (found == nullptr || (is_java_lang && !found_java_lang)) {
@@ -1539,8 +1555,17 @@ std::unique_ptr<HirExpr> Desugar::lower_java_call(
   if (sig.has_this) sig.this_type = base;
   out->signature = sig;
   out->type = sig.return_type;
-  out->object = lower_expr(receiver_ast, ctx);
-  if (out->object == nullptr) return nullptr;
+  // D-INT-94：静态调用无接收者（IR 要求 e.object == nullptr；见
+  // ir_builder CallBinding“Static binding calls have no receiver”）。
+  // 既有代码一律求值接收者，裸类名（Math）尚能蒙混，点号类名链
+  // （android.view.WindowInsets.Type）会被当作局部变量求值，报
+  // “局部变量 'android' 无槽位”。静态方法不读接收者，直接跳过。
+  if (out->is_static_call) {
+    out->object = nullptr;
+  } else {
+    out->object = lower_expr(receiver_ast, ctx);
+    if (out->object == nullptr) return nullptr;
+  }
   for (const AstExpr* arg : call.args) {
     if (arg == nullptr) continue;
     auto a = lower_expr(arg, ctx);

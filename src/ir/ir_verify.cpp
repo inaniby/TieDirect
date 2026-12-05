@@ -48,6 +48,44 @@ bool is_integer(const IrType& t) {
   }
 }
 
+// D-INT-94：JVM 字段描述符 → IrType（与 IrBuilder::
+// ir_type_from_descriptor 同款映射，供 find_field 的绑定类回退用）。
+IrType ir_type_from_descriptor(const std::string& desc) {
+  IrType t;
+  if (desc.empty()) return t;
+  switch (desc[0]) {
+    case 'V': t.kind = IrTypeKind::Void; return t;
+    case 'Z': t.kind = IrTypeKind::Bool; return t;
+    case 'B': t.kind = IrTypeKind::I8; return t;
+    case 'S': t.kind = IrTypeKind::I16; return t;
+    case 'C': t.kind = IrTypeKind::U16; return t;
+    case 'I': t.kind = IrTypeKind::I32; return t;
+    case 'J': t.kind = IrTypeKind::I64; return t;
+    case 'F': t.kind = IrTypeKind::F32; return t;
+    case 'D': t.kind = IrTypeKind::F64; return t;
+    case 'L': {
+      size_t semi = desc.find(';');
+      if (semi == std::string::npos) return t;
+      std::string binary = desc.substr(1, semi - 1);
+      if (binary == "java/lang/String") {
+        t.kind = IrTypeKind::Text;
+        return t;
+      }
+      t.kind = IrTypeKind::Class;
+      std::replace(binary.begin(), binary.end(), '/', '.');
+      t.qualified_name = binary;
+      return t;
+    }
+    case '[': {
+      t.kind = IrTypeKind::Array;
+      t.element = std::make_shared<IrType>(
+          ir_type_from_descriptor(desc.substr(1)));
+      return t;
+    }
+    default: return t;
+  }
+}
+
 bool is_reference(const IrType& t) {
   switch (t.kind) {
     case IrTypeKind::Text:
@@ -98,6 +136,9 @@ struct Checker {
 
   std::map<std::string, const IrClass*> classes;
   std::set<std::string> binding_refs;
+  // D-INT-94：find_field 为绑定类合成的 IrField 的持有者（见下）。
+  // find_field 是 const 方法，故为 mutable。
+  mutable std::vector<IrField> binding_fields_;
   // Synthetic inner classes (stage-3 W3): lookup by dotted name, plus
   // IrClass views (captured fields as fields) so find_field /
   // vtable_size work for capture reads on synthetic instances. Views
@@ -126,6 +167,27 @@ struct Checker {
         if (f.name == field) return &f;
       if (cls->base_name.empty()) break;
       cls = find_class(cls->base_name);
+    }
+    // D-INT-94：绑定类字段（如 android.graphics.Insets.top）。绑定
+    // 类不在 IR 模块的类表里，须走绑定表（超类链经 ClassRecord 的
+    // super_name）。合成的 IrField 由 binding_fields_ 持有，指针
+    // 在 Checker 生命周期内有效。无绑定表时沿用旧行为（拒收）。
+    if (bindings != nullptr) {
+      std::string binary = class_name;
+      std::replace(binary.begin(), binary.end(), '.', '/');
+      const ClassRecord* rec = bindings->find_class(binary);
+      while (rec != nullptr) {
+        if (const FieldInfo* f = bindings->find_field(*rec, field)) {
+          IrField synth;
+          synth.name = f->name;
+          synth.type = ir_type_from_descriptor(f->descriptor);
+          synth.is_static = f->is_static;
+          binding_fields_.push_back(synth);
+          return &binding_fields_.back();
+        }
+        if (rec->super_name.empty()) break;
+        rec = bindings->find_class(rec->super_name);
+      }
     }
     return nullptr;
   }
@@ -601,6 +663,17 @@ struct Checker {
           if (!is_integer(instr.operands[0].type) ||
               !is_integer(instr.operands[1].type))
             error(instr.range, kTypeCode, "位运算的操作数须为整数类型");
+        }
+        break;
+      case IrOp::BitAnd:
+      case IrOp::BitOr:
+        if (instr.operands.size() == 2) {
+          if (!is_integer(instr.operands[0].type) ||
+              !is_integer(instr.operands[1].type))
+            error(instr.range, kTypeCode, "位运算的操作数须为整数类型");
+          if (instr.result.has_value() &&
+              !is_integer(instr.result.type))
+            error(instr.range, kTypeCode, "位运算结果须为整数类型");
         }
         break;
       case IrOp::Eq:

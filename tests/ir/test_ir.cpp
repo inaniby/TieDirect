@@ -763,13 +763,15 @@ BindingTable make_java_bindings() {
   BindingOptions opts;
   auto add = [&](const std::string& name, const std::string& super,
                  std::vector<ParsedMethod> methods = {},
-                 uint16_t flags = 0x0021) {
+                 uint16_t flags = 0x0021,
+                 std::vector<ParsedField> fields = {}) {
     ParsedClass pc;
     pc.binary_name = name;
     pc.super_name = super;
     pc.access_flags = flags;
     pc.major = 52;
     pc.methods = std::move(methods);
+    pc.fields = std::move(fields);
     pc.sha256 = "test-" + name;
     SourceRef src;
     src.package_path = "test.jar";
@@ -793,6 +795,19 @@ BindingTable make_java_bindings() {
     m.param_types = std::move(params);
     m.return_type = ret;
     return m;
+  };
+  auto field = [&](const std::string& name, const std::string& desc,
+                   uint16_t flags = 0x0001) {
+    ParsedField f;
+    f.name = name;
+    f.descriptor = desc;
+    f.access_flags = flags;
+    std::string err;
+    if (!ParseFieldDescriptor(desc, &f.type, &err)) {
+      std::cerr << "bad test field descriptor " << desc << "\n";
+      std::abort();
+    }
+    return f;
   };
   add("java/lang/Object", "");
   add("java/lang/Runnable", "java/lang/Object",
@@ -842,6 +857,18 @@ BindingTable make_java_bindings() {
   // 第二个同名内部类：点号形简单名回退遇歧义 → TD-F-301（见 sema 同款注释）。
   add("android/view/ViewGroup$LayoutParams", "java/lang/Object",
       {meth("<init>", "()V")});
+  // D-INT-94 追加（须在表尾：binding_id 是类表序号，前插会改写
+  // 既有黄金文件的 bind<N>）。WindowInsets/Insets 是 webview-demo
+  // 的 insets 监听器所用类型。
+  add("android/graphics/Insets", "java/lang/Object",
+      {meth("of", "(IIII)Landroid/graphics/Insets;", 0x0009)}, 0x0031,
+      {field("top", "I", 0x0011)});
+  add("android/view/WindowInsets$Type", "java/lang/Object",
+      {meth("statusBars", "()I", 0x0009),
+       meth("captionBar", "()I", 0x0009)},
+      0x0031);
+  add("android/view/WindowInsets", "java/lang/Object",
+      {meth("getInsets", "(I)Landroid/graphics/Insets;")});
   return t;
 }
 
@@ -917,6 +944,35 @@ BinaryExpr* java_binary(Builder& b, BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
   e->lhs = lhs;
   e->rhs = rhs;
   return e;
+}
+
+// D-INT-94：点号类名链作接收者的静态方法调用
+//（`android.view.WindowInsets.Type.statusBars()`）。
+AstExpr* java_dotted_class(Builder& b, const std::string& dotted) {
+  AstExpr* cur = nullptr;
+  size_t start = 0;
+  while (true) {
+    size_t dot = dotted.find('.', start);
+    std::string seg = dotted.substr(
+        start, dot == std::string::npos ? std::string::npos : dot - start);
+    if (cur == nullptr) {
+      cur = b.ident(seg);
+    } else {
+      cur = b.field(cur, seg);
+    }
+    if (dot == std::string::npos) break;
+    start = dot + 1;
+  }
+  return cur;
+}
+
+CallExpr* java_static_call(Builder& b, const std::string& dotted_class,
+                           const std::string& method,
+                           std::vector<AstExpr*> args = {}) {
+  auto* call = b.mk<CallExpr>();
+  call->callee = b.field(java_dotted_class(b, dotted_class), method);
+  call->args = std::move(args);
+  return call;
 }
 
 JavaIfStmt* java_if(Builder& b, AstExpr* cond, BlockStmt* then_block) {
@@ -1072,7 +1128,9 @@ IrPipeline run_ir_pipeline(Builder& b, std::vector<SemaFile> files,
     return r;
   }
   Diagnostics d2;
-  r.verified = verify_ir(*ir, d2);
+  // D-INT-94：与驱动一致（driver.cpp:471），把绑定表传给 verify_ir，
+  // 否则绑定类字段（如 Insets.top）的回退查表无表可查。
+  r.verified = verify_ir(*ir, d2, &bindings);
   if (!r.verified) {
     for (const Diagnostic& d : d2.all())
       r.detail += d.code + ": " + d.message + " | ";
@@ -2263,6 +2321,131 @@ void test_java_string_plus_string_ok() {
   check(r.ok && r.verified, "java_string_plus_string_ok", r.detail);
 }
 
+// D-INT-94：位运算 `|`/`&`/`^` 在整数上合法（sema 定型 + IR 降低）。
+// 旧版 sema 在 binary_result 里无此分支，报 TD-F-302“未知二元运算
+// 符”；IR 降低亦无 `|`/`&`/`^` 的名字映射，报“不支持的二元运算符”。
+// 演示的 insets 掩码（statusBars() | captionBar()）须用 `|`。
+void test_java_bitor_int_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "int", "a", b.lit(8)),
+       java_var_decl(b, "int", "c", b.lit(262144)),
+       java_var_decl(b, "int", "m",
+                     java_binary(b, BinaryOp::BitOr, b.ident("a"),
+                                 b.ident("c"))),
+       java_var_decl(b, "int", "n",
+                     java_binary(b, BinaryOp::BitAnd, b.ident("a"),
+                                 b.ident("c"))),
+       java_var_decl(b, "int", "x",
+                     java_binary(b, BinaryOp::BitXor, b.ident("a"),
+                                 b.ident("c")))});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "java_bitor_int_ok", r.detail);
+  if (!r.ok || r.module == nullptr) return;
+  // @code 体落在 $code$<N> 合成方法（code holder）里，不在普通函数里。
+  bool has_bitor = false, has_bitand = false, has_xor = false;
+  auto scan = [&](const std::vector<IrFunction>& fns) {
+    for (const IrFunction& fn : fns)
+      for (const IrBasicBlock& bb : fn.blocks)
+        for (const IrInstruction& in : bb.instructions) {
+          if (in.op == IrOp::BitOr) has_bitor = true;
+          if (in.op == IrOp::BitAnd) has_bitand = true;
+          if (in.op == IrOp::Xor) has_xor = true;
+        }
+  };
+  scan(r.module->functions);
+  for (const IrCodeHolder& holder : r.module->code_holders)
+    scan(holder.methods);
+  check(has_bitor, "java_bitor_int_emits_bitor");
+  check(has_bitand, "java_bitand_int_emits_bitand");
+  check(has_xor, "java_bitxor_int_emits_xor");
+}
+
+void test_java_bitor_bool_td_f_302() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // 负向：位运算两侧须为整数型，逻辑型 | 整数报 TD-F-302。
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "int", "m",
+                     java_binary(b, BinaryOp::BitOr, b.lit_bool(true),
+                                 b.lit(1)))});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  // run_ir_pipeline 的 sema detail 只含首错消息文本（不含诊断码），
+  // 故按消息文本断言（与既有“无槽位”类断言同款）。
+  check(!r.ok && r.detail.find("位运算“|”两侧须为整数型") !=
+                      std::string::npos,
+        "java_bitor_bool_td_f_302", r.detail);
+}
+
+void test_java_nested_static_call_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // D-INT-94：嵌套类静态调用接收者。`WindowInsets.Type.statusBars()`
+  // 的接收者链须解析为嵌套类 android/view/WindowInsets$Type；
+  // 静态调用不求值接收者（desugar 跳过 object，见 lower_java_call）。
+  // `|` 须走 BitOr（见 test_java_bitor_int_ok）。
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(
+          b, "int", "m",
+          java_binary(
+              b, BinaryOp::BitOr,
+              java_static_call(b, "android.view.WindowInsets.Type",
+                               "statusBars"),
+              java_static_call(b, "android.view.WindowInsets.Type",
+                               "captionBar")))});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "java_nested_static_call_ok", r.detail);
+  if (r.ok) {
+    bool has_bitor = false;
+    auto scan = [&](const std::vector<IrFunction>& fns) {
+      for (const IrFunction& fn : fns)
+        for (const IrBasicBlock& bb : fn.blocks)
+          for (const IrInstruction& in : bb.instructions)
+            if (in.op == IrOp::BitOr) has_bitor = true;
+    };
+    scan(r.module->functions);
+    for (const IrCodeHolder& holder : r.module->code_holders)
+      scan(holder.methods);
+    check(has_bitor, "java_nested_static_call_emits_bitor", r.dump);
+  }
+}
+
+void test_java_binding_field_read_ok() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  // D-INT-94：绑定类公开字段读（`Insets.top`）。IR 校验的 find_field
+  // 须回退到绑定表（绑定类不在 IR 模块类表里），否则报 TD-I-101。
+  AstCompilationUnit* cu = ir_code_unit(
+      b,
+      {java_var_decl(b, "android.graphics.Insets", "insets",
+                     java_static_call(b, "android.graphics.Insets", "of",
+                                      {b.lit(1), b.lit(2), b.lit(3),
+                                       b.lit(4)})),
+       java_var_decl(b, "int", "t",
+                     b.field(b.ident("insets"), "top"))});
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "java_binding_field_read_ok", r.detail);
+  if (r.ok) {
+    bool has_load_field = false;
+    auto scan = [&](const std::vector<IrFunction>& fns) {
+      for (const IrFunction& fn : fns)
+        for (const IrBasicBlock& bb : fn.blocks)
+          for (const IrInstruction& in : bb.instructions)
+            if (in.op == IrOp::LoadField && in.field_name == "top")
+              has_load_field = true;
+    };
+    scan(r.module->functions);
+    for (const IrCodeHolder& holder : r.module->code_holders)
+      scan(holder.methods);
+    check(has_load_field, "java_binding_field_read_emits_load_field",
+          r.dump);
+  }
+}
+
 void test_java_char_literal_ok() {
   Builder b;
   BindingTable bindings = make_java_bindings();
@@ -2672,6 +2855,10 @@ int main() {
   test_java_chained_call_td_i_102();
   test_java_char_to_string_td_i_103();  // 第 3 段 W11：P6
   test_java_string_plus_string_ok();  // 第 3 段 W11：P2 正向
+  test_java_bitor_int_ok();  // D-INT-94：位运算整数正向
+  test_java_bitor_bool_td_f_302();  // D-INT-94：位运算非整数负向
+  test_java_nested_static_call_ok();  // D-INT-94：嵌套类静态调用
+  test_java_binding_field_read_ok();  // D-INT-94：绑定类字段读
   test_java_char_literal_ok();  // 第 3 段 W11：P6b 正向
   test_java_string_plus_string_var_ok();  // 第 3 段 W11：P2b 正向
   test_java_desugar_exact_match_class_ir_signature();  // 第 3 段 W11

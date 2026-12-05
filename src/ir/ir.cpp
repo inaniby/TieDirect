@@ -125,6 +125,8 @@ const char* ir_op_name(IrOp op) {
     case IrOp::Xor: return "xor";
     case IrOp::Shl: return "shl";
     case IrOp::Shr: return "shr";
+    case IrOp::BitAnd: return "bitand";
+    case IrOp::BitOr: return "bitor";
     case IrOp::Eq: return "eq";
     case IrOp::Ne: return "ne";
     case IrOp::Lt: return "lt";

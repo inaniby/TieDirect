@@ -2121,6 +2121,11 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       else if (e.name == ">=") op = IrOp::Ge;
       else if (e.name == "且") op = IrOp::And;
       else if (e.name == "或") op = IrOp::Or;
+      // 位运算（D-INT-94）：逻辑 And/Or 只走逻辑型；按位与/或走
+      // BitAnd/BitOr（IR 校验器把 And/Or 认作逻辑运算），异或沿用 Xor。
+      else if (e.name == "|") op = IrOp::BitOr;
+      else if (e.name == "&") op = IrOp::BitAnd;
+      else if (e.name == "^") op = IrOp::Xor;
       else {
         error(e.range, "内部错误：不支持的二元运算符 '" + e.name + "'");
         return IrValue{};

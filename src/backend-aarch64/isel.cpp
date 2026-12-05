@@ -1465,6 +1465,8 @@ class FunctionEmitter {
       case IrOp::Mod:
       case IrOp::And:
       case IrOp::Or:
+      case IrOp::BitAnd:
+      case IrOp::BitOr:
         emit_arith(inst);
         return;
       case IrOp::Neg:
@@ -1692,10 +1694,11 @@ class FunctionEmitter {
       emit_mod(inst, dest, is64);
       return;
     }
-    if (inst.op == IrOp::And || inst.op == IrOp::Or) {
+    if (inst.op == IrOp::And || inst.op == IrOp::Or ||
+        inst.op == IrOp::BitAnd || inst.op == IrOp::BitOr) {
       const unsigned rn = operand_reg(lhs, kScratchReg0);
       const unsigned rm = operand_reg(rhs, kScratchReg1);
-      if (inst.op == IrOp::And) {
+      if (inst.op == IrOp::And || inst.op == IrOp::BitAnd) {
         buf().and_reg(dest, rn, rm, is64);
       } else {
         buf().orr_reg(dest, rn, rm, is64);

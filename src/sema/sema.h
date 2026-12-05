@@ -240,6 +240,12 @@ class Sema {
   // true 且 *out_type 为 nullptr 表示已报错。*out_type 非空时即为
   // 决议类型。不完整引用（裸 R、R.<类型>）与非常量数组下标、赋值
   // 目标均在此报 TD-F-517。
+  // D-INT-94：点号拼写的 Java 类名链作静态调用接收者。
+  // `android.view.WindowInsets.Type.statusBars()` 的接收者链须解析
+  // 为嵌套类 android/view/WindowInsets$Type。返回该类类型，未解析
+  // 到返回 nullptr（调用方走既有字段访问路径）。不报诊断。
+  const Type* try_resolve_java_class_chain(const FieldAccessExpr& e,
+                                           Ctx& ctx);
   bool try_check_resource_ref(FieldAccessExpr& e, Ctx& ctx,
                               const Type** out_type);
   // 资源数组下标校验：须为 IntLiteral 常量且在范围内；越界与非常量

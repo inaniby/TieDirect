@@ -1135,6 +1135,8 @@ class Compiler {
       case IrOp::Xor:
       case IrOp::Shl:
       case IrOp::Shr:
+      case IrOp::BitAnd:
+      case IrOp::BitOr:
         emit_arith(inst);
         return;
       case IrOp::Neg:
@@ -1531,6 +1533,12 @@ class Compiler {
         if (is_long) return kOpAndLong;
         return kOpAndInt;
       case IrOp::Or:
+        if (is_long) return kOpOrLong;
+        return kOpOrInt;
+      case IrOp::BitAnd:
+        if (is_long) return kOpAndLong;
+        return kOpAndInt;
+      case IrOp::BitOr:
         if (is_long) return kOpOrLong;
         return kOpOrInt;
       case IrOp::Xor:
