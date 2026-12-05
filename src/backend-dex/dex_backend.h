@@ -61,6 +61,11 @@ class DexBackend {
   // onCreate 用 const-string 载入。默认 native / 空。
   void set_carrier_kind(CarrierKind kind) { carrier_kind_ = kind; }
   void set_so_name(const std::string& so_name) { so_name_ = so_name; }
+  // D-INT-95：debug 构建（默认 true，与 CLI 默认一致）。false = 正式版
+  // 构建（--release）：不生成 debug 标识（Activity 载体的
+  // addDebugBadge 方法与 onCreate 里的调用均不生成，DEX 里不含
+  // "debug" 字符串）。驱动层在 emit_dex 前设定。
+  void set_debug_build(bool debug_build) { debug_build_ = debug_build; }
   // CarrierSet built by the last emit_dex() call (empty before it).
   const CarrierSet& carriers() const { return carriers_; }
   // Last multidex partition (empty before emit_dexes(), single entry
@@ -77,6 +82,7 @@ class DexBackend {
   bool static_receiver_ = false;  // stage 3 (W9): static <receiver>
   CarrierKind carrier_kind_ = CarrierKind::kNative;  // D-INT-80
   std::string so_name_;                             // D-INT-80
+  bool debug_build_ = true;  // D-INT-95：debug 构建（默认 true）
   CarrierSet carriers_;
   MultidexOptions multidex_opts_;
   std::string cache_dir_;

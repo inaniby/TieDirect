@@ -262,9 +262,11 @@ def check_webview_demo(work):
                  # 监听器方法；getInsets/setTranslationY/requestApplyInsets/
                  # setOnApplyWindowInsetsListener 是调用链；statusBars/
                  # captionBar 是掩码（`|` 位运算）。
+                 # D-INT-95：debug 标识——debug 构建的 DEX 含
+                 # addDebugBadge 方法与 "debug" 字符串（右上角标识）。
                  "onApplyWindowInsets", "getInsets", "setTranslationY",
                  "requestApplyInsets", "setOnApplyWindowInsetsListener",
-                 "statusBars", "captionBar"):
+                 "statusBars", "captionBar", "addDebugBadge", "debug"):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
     # D-INT-88：清单 theme 必须是 TYPE_REFERENCE 0x01030007
@@ -286,7 +288,8 @@ def check_webview_demo(work):
                     "软件渲染层不得回来")
     print(f"webview-demo DEX：{len(strs)} 个字符串，含 $code$0、"
           f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告、"
-          f"postDelayed、getLocationOnScreen、静态对照、度量体高，"
+          f"postDelayed、getLocationOnScreen、静态对照、度量体高、"
+          f"addDebugBadge、debug（D-INT-95 debug 标识），"
           f"无 setLayerType；清单 theme=TYPE_REFERENCE 0x01030007；"
           f".so：{so}")
     return 0

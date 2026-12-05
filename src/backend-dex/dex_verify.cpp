@@ -707,23 +707,33 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     if (!read_fields(static_fields) || !read_fields(instance_fields)) {
       return fail(52, "class_data 字段列表非法");
     }
-    auto read_methods = [&](uint64_t count, bool is_direct) {
+    auto read_methods = [&](uint64_t count, bool is_direct) -> int {
       uint64_t prev = 0;
       for (uint64_t j = 0; j < count; ++j) {
         uint64_t diff = 0, access = 0, code_off = 0;
         if (!read_uleb(b, pos, diff) || !read_uleb(b, pos, access) ||
             !read_uleb(b, pos, code_off)) {
-          return false;
+          return is_direct ? 53 : 54;
         }
-        if (j > 0 && diff == 0) return false;  // 列表须严格升序
+        if (j > 0 && diff == 0) return is_direct ? 53 : 54;  // 列表须严格升序
         prev += diff;
-        if (prev >= method_ids_size) return false;
+        if (prev >= method_ids_size) return is_direct ? 53 : 54;
         bool is_native = (access & 0x100) != 0;
-        if (is_native && code_off != 0) return false;  // native 方法无 code
-        if (!is_native && code_off == 0) return false;  // 非 native 须有 code
+        if (is_native && code_off != 0) return is_direct ? 53 : 54;  // native 方法无 code
+        if (!is_native && code_off == 0) return is_direct ? 53 : 54;  // 非 native 须有 code
+        // D-INT-95，校验项 141：direct/virtual 分类须合 DEX 规范——
+        // direct 只含构造器、静态方法、私有方法；virtual 不含这三
+        // 类。旧实现以 (void)is_direct 忽略分类，错放的私有方法
+        // （如 debug 标识 addDebugBadge）漏网，libdexfile 拒载
+        // （dexdump：Direct/virtual method ... not in expected list）。
+        bool must_be_direct = method_name[prev] == "<init>" ||
+                              (access & 0x8) != 0 ||
+                              (access & 0x2) != 0 ||
+                              (access & 0x10000) != 0;
+        if (must_be_direct != is_direct) return 141;
         defined_method_names.push_back(method_name[prev]);
         if (code_off != 0) {
-          if (code_off % 4 != 0 || code_off >= b.size()) return false;
+          if (code_off % 4 != 0 || code_off >= b.size()) return is_direct ? 53 : 54;
           codes.push_back(CodeInfo{});
           CodeInfo& info = codes.back();
           info.off = static_cast<uint32_t>(code_off);
@@ -731,15 +741,18 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           info.caller_proto = method_proto[prev];
           info.caller_ret = proto_ret[method_proto[prev]];
         }
-        (void)is_direct;
       }
-      return true;
+      return 0;
     };
-    if (!read_methods(direct, true)) {
-      return fail(53, "class_data direct 方法列表非法");
+    if (int item = read_methods(direct, true); item != 0) {
+      return fail(item, item == 141
+                           ? "class_data 方法 direct/virtual 分类非法 (D-INT-95)"
+                           : "class_data direct 方法列表非法");
     }
-    if (!read_methods(virt, false)) {
-      return fail(54, "class_data virtual 方法列表非法");
+    if (int item = read_methods(virt, false); item != 0) {
+      return fail(item, item == 141
+                           ? "class_data 方法 direct/virtual 分类非法 (D-INT-95)"
+                           : "class_data virtual 方法列表非法");
     }
   }
   // 被调方法原型要求的参数寄存器数（Dalvik 规范）：J/D 各占 2 个，

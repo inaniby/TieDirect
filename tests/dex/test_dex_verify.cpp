@@ -1950,6 +1950,148 @@ static void test_dint92_new_array_type_assertions() {
   }
 }
 
+// 定位某类首个 direct/virtual 方法的 access_flags uleb 在文件中的
+// 偏移，无则 0。D-INT-95 校验项 141 负向用例用。
+static size_t find_method_access_off(const std::vector<uint8_t>& b,
+                                     bool want_direct) {
+  if (b.size() < 112) return 0;
+  uint32_t class_defs_size = dextest::rd32(b, 96);
+  uint32_t class_defs_off = dextest::rd32(b, 100);
+  for (uint32_t ci = 0; ci < class_defs_size; ++ci) {
+    size_t base = class_defs_off + ci * 32;
+    size_t pos = dextest::rd32(b, base + 24);
+    if (pos == 0) continue;
+    uint64_t nsf = 0, nif = 0, ndm = 0, nvm = 0;
+    if (!dextest::read_uleb(b, pos, nsf) ||
+        !dextest::read_uleb(b, pos, nif) ||
+        !dextest::read_uleb(b, pos, ndm) ||
+        !dextest::read_uleb(b, pos, nvm))
+      return 0;
+    auto skip_fields = [&](uint64_t count) {
+      for (uint64_t j = 0; j < count; ++j) {
+        uint64_t d = 0, a = 0;
+        dextest::read_uleb(b, pos, d);
+        dextest::read_uleb(b, pos, a);
+      }
+    };
+    skip_fields(nsf);
+    skip_fields(nif);
+    auto skip_methods = [&](uint64_t count) {
+      for (uint64_t j = 0; j < count; ++j) {
+        uint64_t d = 0, a = 0, c = 0;
+        dextest::read_uleb(b, pos, d);
+        dextest::read_uleb(b, pos, a);
+        dextest::read_uleb(b, pos, c);
+      }
+    };
+    if (want_direct) {
+      // direct 表首项常是 <init>（构造器，多字节 uleb），负向用例要
+      // 的是首个静态方法，跳过构造器项。
+      for (uint64_t j = 0; j < ndm; ++j) {
+        uint64_t d = 0;
+        dextest::read_uleb(b, pos, d);
+        size_t aoff = pos;
+        uint64_t a = 0;
+        dextest::read_uleb(b, pos, a);
+        uint64_t c = 0;
+        dextest::read_uleb(b, pos, c);
+        if ((a & 0x10000) == 0) return aoff;
+      }
+      continue;  // 本类 direct 全是构造器，试下一类
+    }
+    skip_methods(ndm);
+    if (nvm == 0) continue;
+    uint64_t d = 0;
+    dextest::read_uleb(b, pos, d);
+    return pos;
+  }
+  return 0;
+}
+
+static void test_dint95_direct_virtual_classification() {
+  // D-INT-95：校验项 141——direct 只含构造器/静态/私有方法，
+  // virtual 不含这三类。
+  // 正向：好 DEX 通过。
+  std::vector<uint8_t> good = good_carrier_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(good, diags), "好 DEX 须通过");
+  }
+  // 负向 1：virtual 方法的 access 置私有位，须由 141 抓住。
+  size_t voff = find_method_access_off(good, false);
+  CHECK_MSG(voff != 0, "须定位到首个 virtual 方法的 access");
+  if (voff != 0) {
+    CHECK_MSG((good[voff] & 0x2) == 0 && (good[voff] & 0x8) == 0,
+              "首个 virtual 方法须既非私有也非静态");
+    std::vector<uint8_t> bad = good;
+    bad[voff] = static_cast<uint8_t>(bad[voff] | 0x02);
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "virtual 表里的私有方法须被校验项 141 抓住");
+    Diagnostics diags;
+    verify_dex_bytes(bad, diags);
+    CHECK_MSG(diags.has_errors() &&
+                  diags.first_error().message.find("141") !=
+                      std::string::npos,
+              "须由校验项 141 报 direct/virtual 分类非法");
+  }
+  // 负向 2：direct 静态方法的 access 去掉静态位，须由 141 抓住。
+  std::vector<uint8_t> sdex = new_array_dex();
+  CHECK(!sdex.empty());
+  if (!sdex.empty()) {
+    size_t doff = find_method_access_off(sdex, true);
+    CHECK_MSG(doff != 0, "须定位到首个 direct 方法的 access");
+    if (doff != 0) {
+      CHECK_MSG((sdex[doff] & 0x8) != 0, "首个 direct 方法须为静态");
+      std::vector<uint8_t> bad = sdex;
+      bad[doff] = static_cast<uint8_t>(bad[doff] & ~0x08);
+      refix(bad);
+      CHECK_MSG(verify_fails(bad),
+                "direct 表里的非静态非私有方法须被校验项 141 抓住");
+      Diagnostics diags;
+      verify_dex_bytes(bad, diags);
+      CHECK_MSG(diags.has_errors() &&
+                    diags.first_error().message.find("141") !=
+                        std::string::npos,
+                "须由校验项 141 报 direct/virtual 分类非法");
+    }
+  }
+  // 正向 2（发射器端到端）：Activity 载体 DEX 含私有实例方法
+  // addDebugBadge，修后须落在 direct 表、通过独立校验。旧发射器
+  // 把它放进 virtual 表，emit_dex 内的独立校验即报 141、返回空。
+  {
+    Diagnostics diags;
+    IrModule ir;
+    ir.module_name = "com.example.demo";
+    ir.files = {"活动.t"};
+    IrClass cls;
+    cls.qualified_name = "活动";
+    IrEventInfo info;
+    info.name = "申请权限完毕";
+    info.number = 1;
+    info.handler_name = "活动.窗口.申请权限完毕";
+    cls.events.push_back(info);
+    IrFunction fn;
+    fn.qualified_name = info.handler_name;
+    fn.range = make_range(0, 42, 1);
+    ir.functions.push_back(fn);
+    ir.classes.push_back(cls);
+    DexBackend backend(ir, nullptr, diags);
+    backend.set_package("com.example.demo");
+    backend.set_carrier_kind(CarrierKind::kActivity);
+    backend.set_so_name("demo");
+    DexFile dex = backend.emit_dex();
+    CHECK_MSG(!diags.has_errors(), "Activity 载体 DEX 发射须无错");
+    CHECK_MSG(!dex.bytes.empty(), "Activity 载体 DEX 须非空");
+    if (!dex.bytes.empty()) {
+      Diagnostics vdiags;
+      CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+                "Activity 载体 DEX（含 addDebugBadge）须通过独立校验");
+    }
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_move_from16_round_trip();  // 第 3 段 W11：0x02/0x05/0x08
@@ -1980,6 +2122,7 @@ int main() {
   test_interface_assertions();
   test_static_values_assertions();  // D-INT-50：校验项 136。
   test_dint92_new_array_type_assertions();  // D-INT-92：校验项 140。
+  test_dint95_direct_virtual_classification();  // D-INT-95：校验项 141。
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

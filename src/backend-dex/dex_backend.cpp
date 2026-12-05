@@ -31,7 +31,7 @@ DexBackend::DexBackend(const IrModule& ir, const BindingTable* bindings,
 DexFile DexBackend::emit_dex() {
   CarrierSet carriers = build_carriers(
       ir_, package_.empty() ? ir_.module_name : package_, bindings_, diags_,
-      static_receiver_, carrier_kind_, so_name_);
+      static_receiver_, carrier_kind_, so_name_, debug_build_);
   // W8：资源 R 类已由 build_carriers 在排表前追加（D-INT-54：晚追
   // 加会改表排序、使已回填的引用索引失效；此处不再重复追加——
   // append_resource_carriers 遇已存在类名即跳过，重复调也是空操作，
@@ -56,7 +56,7 @@ DexFile DexBackend::emit_dex() {
 std::vector<DexFile> DexBackend::emit_dexes() {
   CarrierSet carriers = build_carriers(
       ir_, package_.empty() ? ir_.module_name : package_, bindings_, diags_,
-      static_receiver_, carrier_kind_, so_name_);
+      static_receiver_, carrier_kind_, so_name_, debug_build_);
   // W8：资源 R 类已由 build_carriers 在排表前追加（D-INT-54，见
   // emit_dex 注释；此处不再重复追加）。
   carriers_ = carriers;

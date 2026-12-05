@@ -3721,6 +3721,25 @@ void test_java_hash_ref_view_no_implicit() {
         r.ok ? "" : dump_diags(r.diags));
 }
 
+// D-INT-95：set_debug_build 翻转编译期定义（此前从未被调，两定义恒为
+// 默认值，--release 只影响签名；驱动层接通后 --release 即正式版）。
+void test_debug_build_flips_defines() {
+  Builder b;
+  Diagnostics diags;
+  BindingTable bindings;
+  std::vector<SemaFile> files;
+  Sema sema(files, b.arena, bindings, diags);
+  check(sema.define_value("调试版") && !sema.define_value("正式版"),
+        "debug_build_default_defines");
+  sema.set_debug_build(false);
+  check(!sema.define_value("调试版") && sema.define_value("正式版"),
+        "debug_build_false_flips_defines");
+  sema.set_debug_build(true);
+  check(sema.define_value("调试版") && !sema.define_value("正式版"),
+        "debug_build_true_restores_defines");
+  check(!sema.define_value("不存在的名字"), "debug_build_unknown_define");
+}
+
 int main() {
   test_name_local_shadows_field();
   test_name_same_package();
@@ -3747,6 +3766,7 @@ int main() {
   test_language_en();
   test_language_unknown();
   test_language_cli_wins();
+  test_debug_build_flips_defines();  // D-INT-95
   test_manifest_permission();
   test_manifest_bad_permission();
   test_manifest_capability_needs_permission();

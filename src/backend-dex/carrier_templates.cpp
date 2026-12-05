@@ -31,6 +31,11 @@ constexpr uint16_t kOpMoveObject = 0x07;       // move-object (12x)
 constexpr uint16_t kOpMoveResult = 0x0a;       // move-result (11x)
 constexpr uint16_t kOpMoveResultWide = 0x0b;   // move-result-wide (11x)
 constexpr uint16_t kOpMoveResultObject = 0x0c;
+constexpr uint16_t kOpConst4 = 0x12;           // const/4 (11n)，D-INT-95
+constexpr uint16_t kOpConst16 = 0x13;          // const/16 (21s)，D-INT-95
+constexpr uint16_t kOpConstHigh16 = 0x15;      // const/high16 (21h)，D-INT-95
+constexpr uint16_t kOpNewInstance = 0x22;      // new-instance (22c)，D-INT-95
+constexpr uint16_t kOpIput = 0x59;             // iput (22c)，D-INT-95
 constexpr uint16_t kOpIputWide = 0x5a;         // iput-wide (22c)
 constexpr uint16_t kOpInvokeStaticRange = 0x77;  // invoke-static/range (3rc)
 constexpr uint16_t kOpIgetWide = 0x53;       // iget-wide，格式 22c
@@ -89,6 +94,24 @@ uint16_t reg11x(uint16_t opcode, int reg_a) {
 // 地址（offset = target - branch_pc，与 ir_to_dalvik 的约定一致）。
 uint16_t branch21t_unit0(uint16_t opcode, int reg_a) {
   return static_cast<uint16_t>(opcode | (reg_a << 8));
+}
+// 11n 格式（const/4，D-INT-95）：1 个码元，unit0 = opcode | (A << 8) |
+// (B << 12)，B 为 4 位有符号字面量（-8..7，负数取二进制补码低 4 位，
+// 如 -2 = 0xE）。
+uint16_t const4_unit0(int reg_a, int literal) {
+  return static_cast<uint16_t>(kOpConst4 | (reg_a << 8) |
+                               ((literal & 0xF) << 12));
+}
+// 21s 格式（const/16，D-INT-95）：2 个码元，unit0 = opcode | (A << 8)，
+// unit1 = 16 位有符号字面量。
+uint16_t const16_unit0(int reg_a) {
+  return static_cast<uint16_t>(kOpConst16 | (reg_a << 8));
+}
+// 21h 格式（const/high16，D-INT-95）：2 个码元，unit0 = opcode |
+// (A << 8)，unit1 = 32 位值的最高 16 位（低 16 位为 0；如 16.0f =
+// 0x41800000 → 0x4180，0xFFFF0000 → 0xFFFF）。
+uint16_t const_high16_unit0(int reg_a) {
+  return static_cast<uint16_t>(kOpConstHigh16 | (reg_a << 8));
 }
 
 // ---- 描述符解析 ----
@@ -955,6 +978,132 @@ CarrierMethod build_on_receive_method(const std::string& receiver_desc,
   return m;
 }
 
+// ---- D-INT-95：debug 标识合成方法体 ----
+// Activity 载体专属：新建一个 TextView（文字 "debug"、红色、16sp、
+// 半透明黑底），以 FrameLayout.LayoutParams(WRAP_CONTENT,
+// WRAP_CONTENT) + gravity TOP|RIGHT（0x35）经 addContentView 挂到窗口
+// 内容之上，显示在界面右上角。只在 debug 构建时生成（build_carriers
+// 的 debug_build）；正式版构建不生成本方法、onCreate 也不调它，DEX
+// 里不含 "debug" 字符串。
+// 寄存器：registers_size=4、ins_size=1（this = v3，DEX 的 ins 规则：
+// ins 寄存器是最后 ins_size 个）；v0 = TextView，v1 = LayoutParams，
+// v2 = 临时（字符串/常量）；outs_size=3（<init>(II)V 与 addContentView
+// 均为 3 参）。方法为 private——不是平台覆写，verify_carrier_platform
+// 另有 D-INT-95 豁免（见该函数）；否则平台核对会因 Activity 上无此
+// 方法而报 BND-134、整类被擦除。
+CarrierMethod build_debug_badge_method(const std::string& activity_desc,
+                                       uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = "addDebugBadge";
+  m.descriptor = "()V";
+  m.access_flags = kAccPrivate;
+  m.registers_size = 4;
+  m.ins_size = 1;
+  m.outs_size = 3;
+  m.debug_line = debug_line;
+  // fixup 位置恒为引用占位（0x0000）所在的码元下标：先推指令首码元，
+  // 再以当前 m.code.size() 为占位下标记 fixup，最后推 0x0000。
+  // new-instance v0, Landroid/widget/TextView;
+  m.code.push_back(field22c_unit0(kOpNewInstance, 0, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Type,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     "", "", "", "Landroid/widget/TextView;"});
+  m.code.push_back(0x0000);
+  // invoke-direct {v0, v3}, TextView.<init>(Context)V（v3 = this，作 Context）
+  m.code.push_back(invoke_unit0(kOpInvokeDirect, 2, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     "Landroid/widget/TextView;", "<init>",
+                                     "(Landroid/content/Context;)V", ""});
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit2(0, 3, 0, 0));
+  // const-string v2, "debug"
+  m.code.push_back(reg11x(kOpConstString, 2));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::String,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     "", "", "", "debug"});
+  m.code.push_back(0x0000);
+  // invoke-virtual {v0, v2}, TextView.setText(CharSequence)V
+  m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     "Landroid/widget/TextView;", "setText",
+                                     "(Ljava/lang/CharSequence;)V", ""});
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit2(0, 2, 0, 0));
+  // const/high16 v2, 0x4180（16.0f）；invoke-virtual {v0, v2} setTextSize(F)V
+  m.code.push_back(const_high16_unit0(2));
+  m.code.push_back(0x4180);
+  m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     "Landroid/widget/TextView;", "setTextSize",
+                                     "(F)V", ""});
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit2(0, 2, 0, 0));
+  // const/high16 v2, 0xFFFF（0xFFFF0000 红）；invoke-virtual {v0, v2} setTextColor(I)V
+  m.code.push_back(const_high16_unit0(2));
+  m.code.push_back(0xFFFF);
+  m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     "Landroid/widget/TextView;", "setTextColor",
+                                     "(I)V", ""});
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit2(0, 2, 0, 0));
+  // const/high16 v2, 0x8800（0x88000000 半透明黑底）；
+  // invoke-virtual {v0, v2} View.setBackgroundColor(I)V
+  m.code.push_back(const_high16_unit0(2));
+  m.code.push_back(0x8800);
+  m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     "Landroid/view/View;", "setBackgroundColor",
+                                     "(I)V", ""});
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit2(0, 2, 0, 0));
+  // new-instance v1, Landroid/widget/FrameLayout$LayoutParams;
+  m.code.push_back(field22c_unit0(kOpNewInstance, 1, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Type,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     "", "", "",
+                                     "Landroid/widget/FrameLayout$LayoutParams;"});
+  m.code.push_back(0x0000);
+  // const/4 v2, -2（WRAP_CONTENT）；
+  // invoke-direct {v1, v2, v2}, FrameLayout$LayoutParams.<init>(II)V
+  m.code.push_back(const4_unit0(2, -2));
+  m.code.push_back(invoke_unit0(kOpInvokeDirect, 3, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     "Landroid/widget/FrameLayout$LayoutParams;",
+                                     "<init>", "(II)V", ""});
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit2(1, 2, 2, 0));
+  // const/16 v2, 0x35（Gravity.TOP|Gravity.RIGHT）；
+  // iput v2, v1, FrameLayout$LayoutParams.gravity:I
+  m.code.push_back(const16_unit0(2));
+  m.code.push_back(0x0035);
+  m.code.push_back(field22c_unit0(kOpIput, 2, 1));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     "Landroid/widget/FrameLayout$LayoutParams;",
+                                     "gravity", "I", ""});
+  m.code.push_back(0x0000);
+  // invoke-virtual {v3, v0, v1},
+  // Activity.addContentView(View, ViewGroup.LayoutParams)V
+  m.code.push_back(invoke_unit0(kOpInvokeVirtual, 3, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     activity_desc, "addContentView",
+                                     "(Landroid/view/View;"
+                                     "Landroid/view/ViewGroup$LayoutParams;)V",
+                                     ""});
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit2(3, 0, 1, 0));
+  m.code.push_back(kOpReturnVoid);
+  return m;
+}
+
 // ---- D-INT-80：android.app.Activity 载体包装方法体 ----
 // Activity 模式下用户定义的生命周期覆写在 attach_synthetic_classes
 // 里改名（onCreate → onCreate$td 等），此处生成真正覆写同名方法的
@@ -972,13 +1121,15 @@ CarrierMethod build_on_receive_method(const std::string& receiver_desc,
 
 // onCreate 包装：const-string 库名 → System.loadLibrary →
 // nativeOnActivityCreate(this) → super.onCreate → 用户体
-// onCreate$td（有）。寄存器：v0 = 库名字符串（临时），v1 = this，
+// onCreate$td（有）→ addDebugBadge（debug 构建时，D-INT-95）。
+// 寄存器：v0 = 库名字符串（临时），v1 = this，
 // v2 = Bundle；registers_size=3、ins_size=2、outs_size=2。
 CarrierMethod build_activity_on_create(const std::string& activity_desc,
                                        const std::string& super_desc,
                                        const std::string& so_name,
                                        bool has_user_body,
-                                       uint32_t debug_line) {
+                                       uint32_t debug_line,
+                                       bool debug_build = true) {
   CarrierMethod m;
   m.name = "onCreate";
   m.descriptor = "(Landroid/os/Bundle;)V";
@@ -998,6 +1149,17 @@ CarrierMethod build_activity_on_create(const std::string& activity_desc,
     m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
     m.code.push_back(0x0000);
     m.code.push_back(invoke_unit2(1, 2, 0, 0));
+  }
+  // D-INT-95：debug 构建时在用户体之后调 addDebugBadge（标识挂在用户
+  // 内容之上；无用户体时亦然）。正式版不调，onCreate 体与旧版一致。
+  if (debug_build) {
+    m.code.push_back(invoke_unit0(kOpInvokeVirtual, 1, 0));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                       static_cast<uint32_t>(m.code.size()),
+                                       activity_desc, "addDebugBadge", "()V",
+                                       ""});
+    m.code.push_back(0x0000);
+    m.code.push_back(invoke_unit2(1, 0, 0, 0));
   }
   m.code.push_back(kOpReturnVoid);
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::String, 1,
@@ -1502,6 +1664,10 @@ bool verify_carrier_platform(CarrierSet& skeleton, const IrModule& ir,
         if (m.name.size() > 3 &&
             m.name.compare(m.name.size() - 3, 3, "$td") == 0)
           continue;
+        // D-INT-95：addDebugBadge 是编译器合成的 debug 标识方法
+        // （private，只在 debug 构建的 Activity 载体上生成），不是
+        // 平台覆写——平台里本就没有该名方法，不核对；否则整类被擦除。
+        if (m.name == "addDebugBadge") continue;
         bool ok = false;
         bool name_found_any = false;
         for (const std::string& iface : cls.interfaces) {
@@ -1671,7 +1837,7 @@ std::vector<std::string> activity_chain_classes(const IrModule& ir) {
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                           const BindingTable* bindings, Diagnostics& diags,
                           bool static_receiver, CarrierKind carrier_kind,
-                          const std::string& so_name) {
+                          const std::string& so_name, bool debug_build) {
   // 第 3 段 W3：bindings 供 attach_synthetic_classes 作 TD-D-121 类名
   // 冲突核对；第 3 段 W5：bindings 另供 verify_carrier_platform 作
   // 父类/接口存在（TD-D-111）与平台方法签名（BND-134/TD-D-117）核对。
@@ -1836,6 +2002,21 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       dispatch_key.outs_size = 3;
       dispatch_key.debug_line = 1;
       cls.methods.push_back(dispatch_key);
+      // D-INT-95：debug 构建时加 debug 标识合成方法占位（体由 fill
+      // 循环生成；正式版构建不生成，DEX 里不含 "debug" 字符串；
+      // 原生窗口载体不加——其 ViewRootImpl 不产帧，View 形态的标识
+      // 出不来，见报告）。
+      if (debug_build) {
+        CarrierMethod debug_badge;
+        debug_badge.name = "addDebugBadge";
+        debug_badge.descriptor = "()V";
+        debug_badge.access_flags = kAccPrivate;
+        debug_badge.registers_size = 4;
+        debug_badge.ins_size = 1;
+        debug_badge.outs_size = 3;
+        debug_badge.debug_line = 1;
+        cls.methods.push_back(debug_badge);
+      }
     }
     cls.methods[1].name = "onRequestPermissionsResult";
     cls.methods[1].descriptor = "(I[Ljava/lang/String;[I)V";
@@ -1958,7 +2139,12 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
         // D-INT-80：Activity 载体 onCreate 包装（原生模式的同名
         // 方法是用户覆写实码，父类不同，不进此分支）。
         m = build_activity_on_create(desc, super_desc, so_name,
-                                     has_renamed("onCreate"), m.debug_line);
+                                     has_renamed("onCreate"), m.debug_line,
+                                     debug_build);
+      } else if (m.name == "addDebugBadge" &&
+                 cls.super_name == kActivityCarrierSuper) {
+        // D-INT-95：debug 标识合成方法体（只在 debug 构建时存在占位）。
+        m = build_debug_badge_method(desc, m.debug_line);
       } else if (m.name == "onStart" &&
                  cls.super_name == kActivityCarrierSuper) {
         m = build_activity_on_start(desc, super_desc,
@@ -2001,9 +2187,10 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
 }
 
 CarrierSet build_carriers(const IrModule& ir, const ManifestDecl& decl,
-                          const BindingTable* bindings, Diagnostics& diags) {
+                          const BindingTable* bindings, Diagnostics& diags,
+                          bool debug_build) {
   return build_carriers(ir, decl.package_name, bindings, diags, false,
-                        decl.carrier_kind, decl.so_name);
+                        decl.carrier_kind, decl.so_name, debug_build);
 }
 
 std::string jni_export_name(const std::string& package_name,

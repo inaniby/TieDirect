@@ -98,6 +98,12 @@ class Sema {
   // Compile defines for @编译条件 (default: 调试版=true, 正式版=false).
   // `debug_build=false` flips them (正式版 build).
   void set_debug_build(bool debug_build);
+  // D-INT-95：编译期定义查询（测试用）：set_debug_build 翻转后
+  // 调试版/正式版的值；未定义的名字返回 false。
+  bool define_value(const std::string& name) const {
+    auto it = defines_.find(name);
+    return it != defines_.end() && it->second;
+  }
   void add_define(const std::string& name, bool value) {
     defines_[name] = value;
   }

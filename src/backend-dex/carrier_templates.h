@@ -127,11 +127,16 @@ class BindingTable;  // 前置声明（见 dex_backend.h，D-BE-5）
 // D-INT-80：carrier_kind 决定载体父类与 onCreate 形态（默认 native）；
 // so_name 是 System.loadLibrary 要的 ASCII 名（Activity 模式下生成的
 // onCreate 用 const-string 载入；驱动层由 deriveAsciiSoName 算出）。
+// D-INT-95：debug_build 决定是否生成 debug 标识（Activity 载体的
+// addDebugBadge 合成方法 + onCreate 里的调用）。默认 true（与 Sema
+// 的 debug_build_ 默认一致、与 CLI 默认 debug 构建一致）；正式版
+// 构建（--release）传 false，DEX 里不含 "debug" 字符串。
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                           const BindingTable* bindings, Diagnostics& diags,
                           bool static_receiver = false,
                           CarrierKind carrier_kind = CarrierKind::kNative,
-                          const std::string& so_name = "");
+                          const std::string& so_name = "",
+                          bool debug_build = true);
 // D-INT-56: 活动类链。返回从最派生活动类起、沿 base_name 走到结绳
 // 父类链的点式类名（最派生在前，不含 结绳.安卓.活动/活动 本身）；
 // 无活动类时返回空。活动类 = base 链到达 结绳.安卓.活动（或 活动）
@@ -141,8 +146,10 @@ std::vector<std::string> activity_chain_classes(const IrModule& ir);
 
 // ManifestDecl 重载：包名取 decl.package_name，载体种类与 .so 名取
 // decl.carrier_kind / decl.so_name（D-INT-80）。其余与上同。
+// D-INT-95：debug_build 同上（默认 true；驱动层走 DexBackend，不经此重载）。
 CarrierSet build_carriers(const IrModule& ir, const ManifestDecl& decl,
-                          const BindingTable* bindings, Diagnostics& diags);
+                          const BindingTable* bindings, Diagnostics& diags,
+                          bool debug_build = true);
 
 // W8 资源 R 类追加（定义见 carrier_templates.cpp，与 build_carriers
 // 同文件——只链 carrier_templates 的二进制也须找得到它，见 D-INT-54）：

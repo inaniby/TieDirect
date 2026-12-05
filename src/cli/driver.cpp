@@ -449,6 +449,10 @@ int Compilation::runPipeline(bool apk) {
 
   // ---- 语义：一个 Sema 跑全部 TU；Manifest 取共享 Sema 的声明 ----
   Sema sema(sema_files, arena_, bindings, diags_);
+  // D-INT-95：--release 即正式版构建（调试版=false、正式版=true）；
+  // 默认 debug 构建（调试版=true）。此前 set_debug_build 从未被调，
+  // 两定义恒为默认值，--release 只影响签名——此处接通才名副其实。
+  sema.set_debug_build(!bo.release);
   if (!sema.run() || diags_.has_errors()) return 1;
   ManifestDecl manifest_decl = sema.manifest_decl();
 
@@ -546,6 +550,9 @@ int Compilation::runPipeline(bool apk) {
   // D-INT-80：.so 名（Activity 模式下生成的 onCreate 用它调
   // System.loadLibrary；与清单 lib_name 的值相同）。
   dex_backend.set_so_name(deriveAsciiSoName(cfg.package, out_name));
+  // D-INT-95：debug 构建（默认 true）；--release 即正式版构建，
+  // 不生成 debug 标识。
+  dex_backend.set_debug_build(!bo.release);
   {
     MultidexOptions mdx;
     mdx.no_multidex = bo.no_multidex;

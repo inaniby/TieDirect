@@ -1640,8 +1640,9 @@ static void test_activity_carrier_super_and_wrappers() {
   CHECK(cls.binary_name == "com/example/demo/TieDirectActivity");
   CHECK(cls.super_name == "android/app/Activity");
   // <init> + onRequestPermissionsResult + onActivityResult +
-  // 2 旧 native + 5 新 native + 5 包装 = 15。
-  CHECK(cls.methods.size() == 15);
+  // 2 旧 native + 5 新 native + 5 包装 + 1 debug 标识 = 16
+  // （D-INT-95：debug 构建默认加 addDebugBadge）。
+  CHECK(cls.methods.size() == 16);
   const CarrierMethod* nat_create = find_method(cls, "nativeOnActivityCreate");
   const CarrierMethod* nat_start = find_method(cls, "nativeOnStart");
   const CarrierMethod* nat_destroy = find_method(cls, "nativeOnDestroy");
@@ -1668,7 +1669,9 @@ static void test_activity_carrier_super_and_wrappers() {
   CHECK(nat_key->code.empty());
   // onCreate 包装（无用户体 → 调 super）：const-string v0；
   // invoke-static {v0} loadLibrary；invoke-static {v1}
-  // nativeOnActivityCreate；invoke-super {v1,v2} onCreate；return-void。
+  // nativeOnActivityCreate；invoke-super {v1,v2} onCreate；
+  // invoke-virtual {v1} addDebugBadge（D-INT-95，debug 构建默认有）；
+  // return-void。
   const CarrierMethod* on_create = find_method(cls, "onCreate");
   CHECK(on_create != nullptr);
   if (on_create != nullptr) {
@@ -1677,20 +1680,23 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(on_create->registers_size == 3);
     CHECK(on_create->ins_size == 2);
     CHECK(on_create->outs_size == 2);
-    CHECK(on_create->code.size() == 12);
-    if (on_create->code.size() == 12) {
+    CHECK(on_create->code.size() == 15);
+    if (on_create->code.size() == 15) {
       CHECK(on_create->code[0] == 0x001a);  // const-string v0
       CHECK(on_create->code[2] == 0x1071);  // invoke-static {v0}
       CHECK(on_create->code[5] == 0x1071);  // invoke-static {v1}
       CHECK(on_create->code[8] == 0x206f);  // invoke-super {v1,v2}
       CHECK(on_create->code[10] == 0x0021);  // unit2 {v1,v2}
-      CHECK(on_create->code[11] == 0x000e);  // return-void
+      CHECK(on_create->code[11] == 0x106e);  // invoke-virtual {v1}
+      CHECK(on_create->code[13] == 0x0001);  // unit2 {v1}
+      CHECK(on_create->code[14] == 0x000e);  // return-void
     }
-    CHECK(on_create->ref_fixups.size() == 4);
+    CHECK(on_create->ref_fixups.size() == 5);
     const DexRefFixup* f_str = find_fixup(*on_create, 1);
     const DexRefFixup* f_lib = find_fixup(*on_create, 3);
     const DexRefFixup* f_nat = find_fixup(*on_create, 6);
     const DexRefFixup* f_sup = find_fixup(*on_create, 9);
+    const DexRefFixup* f_badge = find_fixup(*on_create, 12);
     CHECK(f_str != nullptr && f_str->kind == DexRefFixup::Kind::String &&
           f_str->value == "webviewdemo");
     CHECK(f_lib != nullptr && f_lib->kind == DexRefFixup::Kind::Method &&
@@ -1705,6 +1711,51 @@ static void test_activity_carrier_super_and_wrappers() {
           f_sup->class_desc == "Landroid/app/Activity;" &&
           f_sup->name == "onCreate" &&
           f_sup->proto == "(Landroid/os/Bundle;)V");
+    CHECK(f_badge != nullptr && f_badge->kind == DexRefFixup::Kind::Method &&
+          f_badge->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_badge->name == "addDebugBadge" && f_badge->proto == "()V");
+  }
+  // D-INT-95：debug 标识合成方法 addDebugBadge（private，()V）。
+  const CarrierMethod* badge = find_method(cls, "addDebugBadge");
+  CHECK(badge != nullptr);
+  if (badge != nullptr) {
+    CHECK(badge->descriptor == "()V");
+    CHECK(badge->access_flags == 0x2);  // PRIVATE
+    CHECK(badge->registers_size == 4);
+    CHECK(badge->ins_size == 1);
+    CHECK(badge->outs_size == 3);
+    CHECK(badge->code.size() == 39);
+    if (badge->code.size() == 39) {
+      CHECK(badge->code[0] == 0x0022);   // new-instance v0, TextView
+      CHECK(badge->code[2] == 0x2070);   // invoke-direct {v0,v3}
+      CHECK(badge->code[5] == 0x021a);   // const-string v2
+      CHECK(badge->code[7] == 0x206e);   // invoke-virtual {v0,v2} setText
+      CHECK(badge->code[10] == 0x0215);  // const/high16 v2
+      CHECK(badge->code[11] == 0x4180);  // 16.0f
+      CHECK(badge->code[27] == 0xe212);  // const/4 v2, -2
+      CHECK(badge->code[28] == 0x3070);  // invoke-direct {v1,v2,v2}
+      CHECK(badge->code[31] == 0x0213);  // const/16 v2
+      CHECK(badge->code[32] == 0x0035);  // Gravity.TOP|RIGHT
+      CHECK(badge->code[33] == 0x1259);  // iput v2, v1
+      CHECK(badge->code[35] == 0x306e);  // invoke-virtual {v3,v0,v1}
+      CHECK(badge->code[37] == 0x0103);  // unit2 {v3,v0,v1}
+      CHECK(badge->code[38] == 0x000e);  // return-void
+    }
+    CHECK(badge->ref_fixups.size() == 11);
+    const DexRefFixup* f_dbg = find_fixup(*badge, 6);
+    CHECK(f_dbg != nullptr && f_dbg->kind == DexRefFixup::Kind::String &&
+          f_dbg->value == "debug");
+    const DexRefFixup* f_add = find_fixup(*badge, 36);
+    CHECK(f_add != nullptr && f_add->kind == DexRefFixup::Kind::Method &&
+          f_add->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_add->name == "addContentView" &&
+          f_add->proto == "(Landroid/view/View;"
+                           "Landroid/view/ViewGroup$LayoutParams;)V");
+    const DexRefFixup* f_grav = find_fixup(*badge, 34);
+    CHECK(f_grav != nullptr && f_grav->kind == DexRefFixup::Kind::Field &&
+          f_grav->class_desc ==
+              "Landroid/widget/FrameLayout$LayoutParams;" &&
+          f_grav->name == "gravity" && f_grav->proto == "I");
   }
   // onStart 包装（无用户体 → 调 super 后调 nativeOnStart）。
   const CarrierMethod* on_start = find_method(cls, "onStart");
@@ -1847,11 +1898,14 @@ static void test_activity_carrier_user_oncreate_renamed() {
   if (wrap != nullptr) {
     // D-INT-82：有用户体时包装体 15 码元——先 invoke-super {v1,v2}
     // onCreate（必调一次，否则 SuperNotCalledException），再
-    // invoke-virtual {v1,v2} onCreate$td。
-    CHECK(wrap->code.size() == 15);
-    if (wrap->code.size() == 15) {
+    // invoke-virtual {v1,v2} onCreate$td；D-INT-95：debug 构建默认
+    // 再调一次 addDebugBadge，共 18 码元。
+    CHECK(wrap->code.size() == 18);
+    if (wrap->code.size() == 18) {
       CHECK(wrap->code[8] == 0x206f);   // invoke-super
       CHECK(wrap->code[11] == 0x206e);  // invoke-virtual
+      CHECK(wrap->code[14] == 0x106e);  // invoke-virtual {v1} addDebugBadge
+      CHECK(wrap->code[17] == 0x000e);  // return-void
     }
     const DexRefFixup* f_sup = find_fixup(*wrap, 9);
     CHECK(f_sup != nullptr && f_sup->kind == DexRefFixup::Kind::Method &&
@@ -1902,14 +1956,17 @@ static void test_activity_carrier_wrappers_call_super_with_user_body() {
       find_class(set, "com/example/demo/TieDirectActivity");
   CHECK(cls != nullptr);
   if (cls == nullptr) return;
-  // onCreate 包装（有用户体）：15 码元，super 在 [8]、用户体在 [11]。
+  // onCreate 包装（有用户体）：18 码元，super 在 [8]、用户体在 [11]、
+  // addDebugBadge 在 [14]（D-INT-95，debug 构建默认有）。
   const CarrierMethod* on_create = find_method(*cls, "onCreate");
   CHECK(on_create != nullptr);
   if (on_create != nullptr) {
-    CHECK(on_create->code.size() == 15);
-    if (on_create->code.size() == 15) {
+    CHECK(on_create->code.size() == 18);
+    if (on_create->code.size() == 18) {
       CHECK(on_create->code[8] == 0x206f);   // invoke-super {v1,v2}
       CHECK(on_create->code[11] == 0x206e);  // invoke-virtual {v1,v2}
+      CHECK(on_create->code[14] == 0x106e);  // invoke-virtual {v1} addDebugBadge
+      CHECK(on_create->code[17] == 0x000e);  // return-void
     }
   }
   // onStart 包装（有用户体）：12 码元，super 在 [0]、用户体在 [3]。
@@ -2131,6 +2188,74 @@ static void test_activity_carrier_td_dex_verifies() {
             "含 onCreate$td 的 DEX 须通过校验器项 133");
 }
 
+// D-INT-95：debug 标识——正式版构建（debug_build=false）不生成
+// addDebugBadge，onCreate 不调它，字符串表里无 "debug"；原生窗口
+// 载体即使 debug 构建也不生成（View 形态的标识在 0 帧的原生窗口下
+// 出不来）；debug 构建的 Activity 载体字符串表里有 "debug"。
+static void test_debug_badge_release_and_native() {
+  // 正式版 Activity 载体：无标识方法，onCreate 回到旧形态。
+  {
+    Diagnostics diags;
+    IrModule ir = make_ir({"申请权限完毕"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                    false, CarrierKind::kActivity,
+                                    "webviewdemo", false);
+    CHECK(!diags.has_errors());
+    const CarrierClass* cls =
+        find_class(set, "com/example/demo/TieDirectActivity");
+    CHECK(cls != nullptr);
+    if (cls != nullptr) {
+      CHECK(find_method(*cls, "addDebugBadge") == nullptr);
+      CHECK(cls->methods.size() == 15);
+      const CarrierMethod* on_create = find_method(*cls, "onCreate");
+      CHECK(on_create != nullptr);
+      if (on_create != nullptr) {
+        CHECK(on_create->code.size() == 12);
+        if (on_create->code.size() == 12) {
+          CHECK(on_create->code[11] == 0x000e);  // return-void
+        }
+        CHECK(on_create->ref_fixups.size() == 4);
+        CHECK(find_fixup(*on_create, 12) == nullptr);
+      }
+      DexRefTables tables = build_ref_tables(set, diags);
+      CHECK(!diags.has_errors());
+      bool has_debug = false;
+      for (const std::string& s : tables.strings)
+        if (s == "debug") has_debug = true;
+      CHECK(!has_debug);
+    }
+  }
+  // debug 构建的 Activity 载体：字符串表里有 "debug"。
+  {
+    Diagnostics diags;
+    IrModule ir = make_ir({"申请权限完毕"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                    false, CarrierKind::kActivity,
+                                    "webviewdemo", true);
+    CHECK(!diags.has_errors());
+    DexRefTables tables = build_ref_tables(set, diags);
+    CHECK(!diags.has_errors());
+    bool has_debug = false;
+    for (const std::string& s : tables.strings)
+      if (s == "debug") has_debug = true;
+    CHECK(has_debug);
+  }
+  // 原生窗口载体（debug 构建）：无标识方法、无 onCreate 包装。
+  {
+    Diagnostics diags;
+    IrModule ir = make_ir({"申请权限完毕"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    const CarrierClass* cls =
+        find_class(set, "com/example/demo/TieDirectActivity");
+    CHECK(cls != nullptr);
+    if (cls != nullptr) {
+      CHECK(find_method(*cls, "addDebugBadge") == nullptr);
+      CHECK(find_method(*cls, "onCreate") == nullptr);
+    }
+  }
+}
+
 int main() {
   test_no_events_no_carriers();
   test_permission_event_builds_activity();
@@ -2179,6 +2304,7 @@ int main() {
   test_activity_carrier_dex_verifies();  // D-INT-80
   test_activity_carrier_td_dex_verifies();  // D-INT-80
   test_activity_carrier_td_super_call_stripped();  // D-INT-80
+  test_debug_badge_release_and_native();  // D-INT-95
   std::printf("carrier_templates: %d/%d passed\n", g_checks - g_failures,
               g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
