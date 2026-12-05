@@ -1,6 +1,8 @@
 # 第 3 阶段报告（@code 完整版 + DEX 扩展 + multidex + 资源/R 管线）
 
-> 状态：设计已提交（`3803eab`），分支 `stage3-code-dex-resources`。
+> 状态：W12 全部通过（2026-12-05 20:28，V8–V19；V18 此机不可测已关闭），
+> W13 文档订正中，待合入 main。用户 2026-12-05 20:34 已批合入主线。
+> 设计已提交（`3803eab`），分支 `stage3-code-dex-resources`。
 > 用户 2026-12-02 19:29 点“全按推荐开工”，P3-1–P3-8 全按推荐定。
 > W0 已过（见 `stage3/W0-PROBE-REPORT.md`）。
 
@@ -4186,3 +4188,129 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
 - 旧配方失效：旧篡改包（SHA `b228c3b8…`）只翻了 v2 签名块 value 里一字节，APK 内容一个字节没动，v3 完好；Android 16 安装器走 v3 校验即通过，用户 2026-12-04 01:16 真机装上了——**装上即失败，不能判过**。新配方改翻 classes.dex 内容一字节（data_off 79344，flip_off 79444），新包 SHA `541861d5…`（91,309 字节，D-INT-62 重打版；`tamper_v2.py` 已改新配方）。
 - 真机三路全放行：用户 01:46 用文件管理器装新包，文件管理器报红字“校验不通过”，但点了“直接安装”（文件管理器旁路，绕过系统验签）后装上了；启动即崩——ART 拒载 dex（`Bad checksum (3158c1f1, expected a9d4c1c2)`），`TieDirectActivity` 建不出来，篡改代码一行没跑。用户 01:54 用系统安装器装也成功，01:57 用 `adb install` 装 SHA 已确认的新包也成功——三路全放行，手机验签确定被禁用。用户 01:58 确认手机上有核心破解类模块，同意此项不用测了。
 - 最终结论：清单与报告里 V18 记为“**此机不可测，关闭**（用户确认有核心破解类模块，系统验签被禁用；非编译器问题）”，不要记过、不要记未过，不再写“待换手机重测”。主机侧四项证据照旧列齐（apksigner 验不过 v3 摘要不匹配、verify-apk v2/v3 签名 FAIL、文件管理器红字“校验不通过”、ART 拒载 dex 启动即崩）。最终篡改包（`541861d5…`）已复验：`tiecc verify-apk` FAIL（v2/v3 签名 FAIL，另有 zip 结构与 dex 校验和 FAIL）、apksigner DOES NOT VERIFY（v3 摘要不匹配）；对照 webview-demo `verify-apk` PASS。另记：ART 的 dex 校验和是第二道防线（篡改 classes.dex 内容即触发，启动即崩），但它不是 V18 的判定标准；真机步骤须用 `adb install -r stage3/tampered-v2.apk`，不要用文件管理器点“直接安装”。
+
+## D-INT-64~87 摘要（W12 真机轮次，逐轮一句话；完整经过见 `stage3/W12-TEST-INSTRUCTIONS.md` 与 `stage3/W12-CHECKLIST.md`）
+
+本节只作登记，不展开——D-INT-64~87 的逐轮诊断、log 证据与重打记录在测试说明与清单里已有完整叙述，报告正文自 D-INT-88 起详写（V8/V9 收尾链）。D-INT-63 之前见上文各节。
+
+| 轮次 | 提交 | 根因（一句话） | 结论 |
+|---|---|---|---|
+| D-INT-64 | `de63c6e` | 二次进入 ANR：进程级全局状态（`g_td_finished`、`__td_created_dispatched` 一次标志、receiver 挂第一实例 Context）未为新实例重建 | V19 真机确认修好（2026-12-04 12:03，BACK 干净退出 5 次、全程无 ANR） |
+| D-INT-65 | `47e5290` | V17 计数：匿名 Runnable 拷值捕获，+10 落不到计数字段；改为 #引用点（字段）按包围实例引用 | 真机未生效（探针 2 仍 0），根因在 D-INT-74 |
+| D-INT-66 | `1cd3ebc` | 原生活动字段读写走原生副本，与 DEX 载体不同步；改为走载体 | V15 选择器与 V17 计数统一修好 |
+| D-INT-67 | `5cf300c` | 输入泵加 motion 真机探针，V16 触摸未分发定位 | 诊断探针 |
+| D-INT-68 | `5687b1f` | webview-demo 加 WebView 可见性探针，V8/V9 黑屏定位 | 诊断探针 |
+| D-INT-69 | `90d475f` | 运行时接管原生窗口并绘制首帧 | V16 触摸修好，已过 |
+| D-INT-70 | `49f33a8` | WebView 设软件渲染层，V8/V9 黑屏绕过 GPU 合成路径 | 未见效，后被 D-INT-84 删掉 |
+| D-INT-71 | `ec4a292` | V17 计数探针（try-catch-finally / Runnable / 结绳 +1 三步逐值打印） | 探针定性：块 2（Runnable 捕获/run）有问题 |
+| D-INT-72 | `2f4e5c1` | TTS 在有引擎手机上仍 -1：清单缺 Android 11+ TTS 服务 `<queries>` 声明；`@附加能力("语音合成")` 打通 | V10 已过（有引擎手机 status 0、朗读完成、用户听到“你好”） |
+| D-INT-73 | `4d63e47` | onNativeWindowRedrawNeeded 不再绘不透明黑首帧 | 未见效 |
+| D-INT-74 | `8be11bd` | 匿名类 `__capref_0` 捕获字段的类型写成 DEX 里无 class_def 的结绳源码活动类，ART 校验 run() 时无法对未解析类型证 assignability，+10 落不到字段；改写为载体二进制名 | V17 真机确认修好（2026-12-04 15:04，`探针2 计数10` + `计数 11`） |
+| D-INT-75 | `f3585ac` | 创建与 redraw 均不再绘不透明黑首帧，V8 黑屏决定性实验 | 黑帧无罪；“双渲染管线抢主窗口”分析不适用（无持续 native 渲染循环） |
+| D-INT-76 | `8582371` | webview-demo 加 View 层级状态探针；对照样例证任何 View 都不显示 | 诊断探针 |
+| D-INT-77 | `bdb94cf` | 窗口创建时打几何 + 格式诊断行 | gfxinfo 证 ViewRootImpl 0 帧、原生 surface 正常（红帧能呈现） |
+| D-INT-78 | `31cad38`、`50888c8` | 窗口创建时设 RGBA_8888 + 恢复创建时首帧 | 格式已变 1，仍 0 帧——RGB_565 假设已死；V16 在新包上重验已过 |
+| D-INT-79 | `e7f1bf3`、`9e92fff` | 探针④（帧回调/主线程回调）证 Looper 与 VSYNC 均正常；机制定性 + Activity 载体切换方案（见 `stage3/D-INT-79-ACTIVITY-CARRIER-PLAN.md`） | ④排除，断点在安卓原生窗口 ViewRootImpl 绘制步骤 |
+| D-INT-80 | `4226e09`–`259e201`（9 提交） | 换 Activity 载体：载体种类贯通 + `--carrier activity\|native` 开关（默认 native）；DEX 载体 Activity 模式（父类 `android/app/Activity`；onCreate 包装 loadLibrary → `nativeOnActivityCreate(Activity)` → 用户体 `onCreate$td`；dispatchTouchEvent/dispatchKeyEvent 覆写）；Activity 载体运行时；后端 JNI 入口 + 链接根符号；清单去 `android.app.lib_name` | 用户 2026-12-04 19:36 点“换 Activity 载体”；换载体后绘制修好（帧数 21→71、Contexts: 1），断点移到 WebView 内容渲染 |
+| D-INT-81 | `32acabf`、`3d54594` | dispatch 覆写寄存器错位：this 须是 v3（ins 首寄存器），结果用局部 v2 | 修好 |
+| D-INT-82 | `de2f8a3`、`7417f3b` | 包装体必先调一次 super（有用户体时也不省）；`259e201` 的注释前提是错的 | 修好 |
+| D-INT-83 | `9bd8fc1`、`2342bce` | Activity 载体下应用类加载与 JS 桥包装走 `td_activity_jobject()` 双路径（ANativeActivity\* 恒 NULL） | 修好 |
+| D-INT-84 | `77bdb4b`、`7a2d32c` | 去掉 WebView 软件渲染层 + 加绘制状态探针（层类型/内容高） | 帧数 71、内容高读数为零（后被 D-INT-89 订正为反了的读数，实际非零） |
+| D-INT-85 | `82c9845`、`4fb1dac`、`0e97cd7` | DOM 真空诊断探针（问候返回值 + 报告方法）；e2e 的 dex_strings helper 误把 utf16_size 当字节数截中文标识亦已修 | 探针证实 DOM 有内容（`JS桥报告 你好 世界\|普通方法不可达`） |
+| D-INT-86 | `57c48b6`、`09680cd` | ≥2 个 @JavascriptInterface 方法时注解段交错排布（dexdump 报 List too large）；修为三段连续排布 + 校验器连续走段断言 | 修好；D-INT-84 包只有 1 个标注方法故不受影响，不是白屏根源 |
+| D-INT-87 | `1540c1b`、`e3554d2`、`ff0fd23` | WebView 布局/绘制诊断探针（JS 度量 + 延时内容高 + 静态对照页） | 布局跑了（JS 度量 811/827/827、静态页内容高非零）；用户发现内容被标题栏盖住（静态页截图左上角半行 `static`） |
+
+## D-INT-88：清单 theme 以 TYPE_STRING 写出被系统忽略 + 屏上位置探针
+
+- 触发：D-INT-87 真机——布局跑了，但内容被标题栏盖住（静态页截图左上角露出半行 `static`）。标题栏从何而来，是本轮要查的。
+- 根因（清单编码）：清单 `theme` 以 TYPE_STRING（0x03）写出，系统 `getResourceId` 忽略并回退默认主题（带标题栏）；修为 TYPE_REFERENCE（0x01），值 `0x01030007`（`Theme.NoTitleBar.Fullscreen`，application 级，activity 继承）。AXML 属性类型规则：主题引用须发 TYPE_REFERENCE，TYPE_STRING 写出的主题会被系统忽略。
+- 探针（`ecbc9b3`）：`getLocationOnScreen` + 高满屏——JS 页与静态页均读 WebView 的屏上 Y 与高。D-INT-88 pivot：Y 零 + 高满屏 + 标题栏在 = 标题栏在 DecorView 外（ROM 绘制），该 pivot 后被 D-INT-93 的调查证实成立。
+- 真机回归（`7ad495e`）：theme 修完的新包（SHA `23093d9a…`）页面不加载——log 断在 `WebView 设置完毕`，无 `网页加载完毕` / `JS桥调用`。**这不是 theme 修法本身错了**（theme 修法后被 D-INT-93 证实已生效）；加载回归的根因在 D-INT-92（DEX 发射器 NewArray 发错类型，$Code 类被 ART 拒掉，页面从未加载）。D-INT-88 当时把“theme 未生效”当作标题栏的定性，该定性在 D-INT-93 被推翻，见下。
+- 提交：`5ca5276`（清单 theme 发 TYPE_REFERENCE，框架样式 id 表，aapt2 同款）、`ec840af`（manifest 回归测试：theme 引用/回退/往返，+11 断言）、`ecbc9b3`（webview-demo 屏上位置探针 + e2e 断言）。
+
+## D-INT-89：@code 比较全取反 + $code$0 存活探针
+
+- 触发：D-INT-88 回归——页面不加载。查加载链时发现探针读数自相矛盾：D-INT-87 `$3.run` 的 `ch2==0` 与 D-INT-88 `$code$1` 的 `sy==0` / `vh==dh` 在真机上读数全反。
+- 根因（编译器真 bug，两后端同款）：`emit_compare` 先写 `const/4 dest,0`、条件成立跳过 `const/4 dest,1`，比较结果取反（Eq 得 !=、Ne 得 ==，余类同）；`emit_cmp_compare` 同款。修法（`4f700f5`）：先写 1、条件成立跳过写 0。回归测试 `test_dint89_compare_polarity`。
+- 读数订正：D-INT-87 的“延时内容高为零”与 D-INT-84 的“内容高为零”都是反了的读数，实际非零——布局早已跑通，断点不在布局。`$code$0` 无比较，不影响 loadUrl 路径，故比较取反不是 D-INT-88 加载回归的根因。
+- 存活探针：`$code$0` 存活探针证 `$code$0` 没跑——加载回归的线索指向“$code 方法根本没执行”，D-INT-90 接手。
+- 存疑声明：D-INT-89 称“`$code$0` 与 D-INT-87 包逐字节同”与标记 iput 的存在矛盾，该说法存疑，勿再引用。
+- 测试说明：`bc7f716`（新包 SHA `166874a2…`）。
+
+## D-INT-90：CallCode 失败日志 + wrap 位置订正
+
+- 背景：D-INT-89 的存活探针证 `$code$0` 没跑，但 log 里有 `js interface wrapped 桥接`——表面矛盾。订正：“矛盾”前提作废——wrap 在 CallCode 之前（wrap 在原生事件处理器的调用点，不在 `$code$0` 里面），wrap 出现不等于 `$code$0` 跑了。
+- 根因线索（日志盲区）：CallCode 失败只经 ART ExceptionDescribe 打印（非 TieDirect 标签，过滤 log 看不见）；`$code` 的 JNI 调用在懒加载持有类失败时按 fail 路径“跳过调用、返回零值”，会静默吞掉整个 `$code` 方法。
+- 修法（`ae6748d`）：`td_log_code_call_fail`——CallCode 失败时打 TieDirect 标签日志。测试说明 `3026887`（诊断包 SHA `e953e859…`）。
+- 真机命中分支 (a)（`940ea8f`）：GetStaticMethodID 返回 NULL。`$code$0` 存在于 DEX 中，但查方法时须先校验其持有类——持有类已被 ART 拒掉，校验失败即返回 NULL。为什么持有类被拒，D-INT-91 接手。
+- 当时定性（已推翻）：本轮把标题栏定性为“theme 未生效”；D-INT-93 推翻了它（theme 已生效，标题栏是系统画的窗口装饰）。
+
+## D-INT-91：异常文本诊断 + 附带发现 getName 查法错误
+
+- 真机结果（2026-12-05 17:23）：根因已定——DEX 发射器 NewArray 发错类型。异常原文：`java.lang.VerifyError: Verifier rejected class 示例.网页演示.网页演示$Code: void ...$Code.$code$1(...): [0xFFFFFFFF] can't new-array class 'I' (not an array)`。演示源码 `int[] loc = new int[2]`（D-INT-88 getLocationOnScreen 探针），DEX 却发 `new-array v1, v0, I`（元素类型，应发数组类型 `[I`）；ART 拒掉整个 `$Code` 类，GetStaticMethodID 为 `$code$0` 查方法时须先校验该类即失败返回 NULL，CallCode 静默跳过，页面从未加载。D-INT-90 命中的分支 (a) 至此闭环。
+- 修法（`5f9b8cd`）：`td_log_code_call_exception`——CallCode 失败时把待决异常的类名 + 消息以 TieDirect 标签打出来（先 Describe 打原文、再 clear、再取类名/消息；D-INT-90 的诊断包只打了“失败”，没打“为什么失败”，本轮补上）。查法正确性已在注释里写明，勿照抄 `td_jni_exception_code` 的旧模式（见下）。
+- 附带发现（未修，另立项）：`td_jni_exception_code`（`src/runtime/td_runtime.c:1085-1089`）的 getName 查法是错的——在异常类自身（`clazz`，即 `GetObjectClass(exc)`）上查 `getName`，且在异常对象（`exc`）上调用；`getName` 是 `java/lang/Class` 的方法，应在 `java/lang/Class` 的类对象（`GetObjectClass(clazz)`）上查、在类对象（`clazz`）上调用。异常类及其超类（Throwable、Object）都不声明 `getName`，ART 严格查找下恒失败。故 `@异常映射` 的类名决议恒失败、恒回通用码 1。主机 fake JNI 对任意名字都返回 id，验不出 ART 的严格查找。改它会改变异常码映射行为，须另立 D-INT 并经用户知晓后修，不在本轮动。
+- 测试说明：`940ea8f`（诊断包 SHA `ae1b9510…`）。
+
+## D-INT-92：DEX 发射器 NewArray 发错类型（加载回归的根因）
+
+- 根因（编译器 bug）：`src/backend-dex/ir_to_dalvik.cpp` 的 NewArray 分支取元素类型描述符（`I`）作类型索引，应发数组类型本身的描述符（`[I`）。ART 校验器拒非数组类型，拒掉整个 `$Code` 类——D-INT-91 的 VerifyError 即此。主机侧 codegen 全对（NewArray 的发射逻辑在主机自验里按元素类型核对，无人按“须为数组类型”断言），只有 ART 的严格校验能撞出来，又是“检查与发射器共用同一张假设”的同类缺口（D-INT-30/36/48/50/52/57 一脉）。
+- 修法（`a5a5752`）：NewArray 分支直接取结果类型本身的描述符（结果类型必为数组类型，`ir_verify` 已核）；元素为空时退化为 `[Ljava/lang/Object;`。校验器补 140 断言（TD-D-115：new-array 的类型索引须为数组类型）。
+- 真机确认修好加载（2026-12-05 18:31）：`探针 代码已跑` + `探针 加载已调`、进度 10→100、`JS桥调用 问候 世界`、`JS桥返回 你好 世界`、`JS桥报告 你好 世界|普通方法不可达`、`网页加载完毕`、度量 811/827/827、静态页内容高非零/延时非零，无 `code call $code$0 failed`、无 VerifyError；截图 `static` 字已画出；gfxinfo 帧数 36、AHardwareBuffer 1216x704 已回来。
+- 只剩标题栏：标题栏仍在、`static` 上半被切；探针（极性已正，D-INT-89 修完后）JS 页与静态页均为 `屏上Y零`（WebView Y=0）+ `高满屏`；状态栏仍可见。标题栏问题 D-INT-93 接手。
+- 包与套件：新包 116,005 字节 SHA `da9f338e…`（测试说明 `168c25d`）；全量套件 5359/5359（D-INT-92 时）。
+
+## D-INT-93：标题栏调查——theme 已生效，标题栏是系统画的窗口装饰（caption bar）
+
+- 结论（2026-12-05 18:39）：**theme 已生效，标题栏是系统画的窗口装饰（caption bar）**。D-INT-90 的“theme 未生效”定性已推翻；D-INT-88 的 pivot（Y 零 + 高满屏 + 标题栏在 = ROM 绘制）成立。
+- 证据（四点）：（1）探针 Y=0 + 高满屏证 DecorView 里无标题栏（`windowNoTitle` 与 `windowFullscreen` 均生效）；（2）清单 theme TYPE_REFERENCE 0x01030007（application 级，activity 继承）；（3）代码未改窗口 flags；resources.arsc 不需要（框架主题由系统框架资源解析）。（4）状态栏可见是 Android 15+ 强制全面屏（targetSdk 35，内容画在状态栏之后、状态栏透明覆盖，FLAG_FULLSCREEN 对 targetSdk 35 已不隐藏状态栏；官方文档亦列 caption bar 为系统栏之一，内容无 insets 即画在其后）。标题栏显示组件类名而非 label，亦佐证非主题标题栏。
+- 唯一未完全证实：窗口是否确处自由窗口/桌面模式（须 `dumpsys window windows`）。
+- 备用方案（当时未实施，等用户点头）：A（内容按 WindowInsets 留顶部内边距）；B（WindowInsetsController 藏系统栏）藏不掉标题栏、C（退出强制全面屏）去不掉标题栏、D（`resizeableActivity=false` 退出自由窗口）前提未证实且手段粗暴，单用均不能过 V8/V9。
+- 用户 2026-12-05 18:41 选先做 E（`dumpsys window windows` 确认窗口模式）再定。E 结果（2026-12-05 18:42，用户回传 `dumpsys-window_117_9cn9.txt`，已逐份核过）：窗口模式是 `mWindowingMode=fullscreen`，不是自由窗口/桌面模式——D（`resizeableActivity=false` 退出自由窗口）已死（本就全屏，无自由窗口可退）；全文件无 freeform/desktop/DecorCaption 字样；可见窗口仅 4 个（两手势桩 + StatusBar + 本应用窗口），无标题栏独立窗口；本窗口 `mSystemDecorRect=[0,0][0,0]`、帧满屏、`EDGE_TO_EDGE_ENFORCED` 已置位、`mZteImeFits=false`（ZTE ROM）。标题栏不是独立窗口、也不在 DecorView 里，是系统/ROM 画在全屏窗口之上的覆盖装饰，应用侧去不掉。**只剩 A（内容按 WindowInsets 留顶部内边距）能过 V8/V9**，用户 2026-12-05 18:44 已批 A。
+- 测试说明：`5c8d1b4`（D-INT-92 加载已修好 + D-INT-93 标题栏调查结论）。
+
+## D-INT-94：备用方案 A——WebView 按 WindowInsets 留顶部内边距 + 四个编译器缺口
+
+- 实施（`60b3ba6`）：创建完毕里给 WebView 挂 `OnApplyWindowInsetsListener`，`onApplyWindowInsets` 读 `statusBars | captionBar` 的 `.top`，`setTranslationY((float) top)` 下移；运行时读 insets、不写死像素高度，标题栏消失即回 0、不留空隙；insets 变化重算。选 `setTranslationY` 不用 `setPadding`（padding 不移动 View，`getLocationOnScreen` 仍读 Y=0）。
+- 顺带补四个编译器缺口（均属 @code 子集实施缺口，设计 §3.2 已列位运算在子集内，实施时漏了整数位运算形态；其余三处是子集边界外的实现补齐）：（1）整数位运算 `|`/`&`/`^`（新 IR op BitAnd/BitOr，两后端支持 or-int/or-long/and-int/and-long 与 AND/ORR）；（2）点号拼写嵌套类静态调用（类名链逐段试 `$`）；（3）静态调用不再求值接收者；（4）绑定类公开字段读走 IR 校验绑定表回退（`Insets.top`）。L10a 旧口径修订：点号嵌套类名现可解析，与 `$` 形等价（旧 TD-F-301 负向测试改为正向断言）。
+- 真机确认 V8/V9 已过（2026-12-05 20:28，安卓窗口主包 SHA `292bbb28…`，116,829 字节）：JS 页 `你好 世界|普通方法不可达` 完整可见、静态页 `静态对照` + `static` 完整可见，标题栏仍在但不再盖字；log 里 JS 页与静态页均为 `探针 屏上Y非零`（WebView 已按 insets 下移），其余行不变，无 `code call $code$0 failed`、无 VerifyError；gfxinfo 帧数 37、AHardwareBuffer 1216x704 在。
+- 安卓原生窗口复测（2026-12-05 20:31，同批包 SHA `b71895a5…`，115,565 字节）：仍不能渲染——页面已加载、JS 桥已调通、探针全“好”（含 `屏上Y非零`，insets 监听器在原生窗口下也生效），但 ViewRootImpl 仍 0 帧（50th 4950ms 哨兵值、Contexts: 0、GPU 内存 0、AHardwareBuffer 缺失）、截图全黑。D-INT-79 以来的原生窗口 View 不渲染问题未变，D-INT-94 的 insets 修复不影响它（那是 ViewRootImpl 绘制问题，不是布局问题）。未修，见已知遗留。
+- 附带未修缺口（D-INT-94 发现，记入已知遗留）：静态字段访问仍不在 @code 子集内（`TextToSpeech.QUEUE_FLUSH` 形态）；`Desugar::resolve_java_class` 与 `Sema::resolve_java_type_name` 的 `$` 试解重复；`ir_verify.cpp::ir_type_from_descriptor` 与 `IrBuilder` 版映射重复；`try_resolve_java_class_chain` 首段守卫未查包围作用域的字段/全局。
+- 全量套件 5368/5368（基线 5359，+9 全是 IR 新断言，零删减）。测试说明 `cbe9df1`（两包 SHA `292bbb28` 安卓窗口与 `b71895a5` 安卓原生窗口）+ `ce0e94e`（V8/V9 已过）。
+
+## W12 真机验证总述（V8–V19 全部通过，2026-12-05 20:28）
+
+| # | 项 | 真机结论 | 关键修法 |
+|---|---|---|---|
+| V8 | WebView 加载 | **已过**（2026-12-05 20:28，D-INT-94 安卓窗口包 SHA `292bbb28…`：静态页 `静态对照` + `static` 完整可见，标题栏不再盖字；`探针 屏上Y非零`；gfxinfo 帧数 37） | D-INT-92（new-array 根因）+ D-INT-94（insets 方案 A） |
+| V9 | JS 桥 | **已过**（同次启动：`JS桥调用 问候 世界`、`JS桥返回 你好 世界`、`JS桥报告 你好 世界\|普通方法不可达`，屏幕有 `你好 世界` 与 `普通方法不可达`，无崩溃） | 同上 |
+| V10 | TTS | **已过**（有引擎手机上 status 0、朗读完成、用户听到“你好”） | D-INT-72（清单缺 `<queries>`） |
+| V11 | 悬浮窗 | **已过**（显示 + 触摸全过） | — |
+| V12 | multidex | **已过** | D-INT-60/63 |
+| V13 | 资源 | **已过** | — |
+| V14 | 静态 receiver | **已过**（前台部分；冷启动仍是已知缺口，须另立冷启动设计） | — |
+| V15 | 启动活动并等待返回 | **已过**（两条路全过） | D-INT-66 |
+| V16 | 按键/触摸分发 | **已过**（D-INT-78 新包已重验） | D-INT-69（触摸） |
+| V17 | @code A | **已过**（`探针1 计数0`、`探针2 计数10`、`计数 11` 全对） | D-INT-74 |
+| V18 | v2/v3 验签 | **此机不可测，关闭**（手机有核心破解类模块，系统验签被禁用；签名确实是坏的，apksigner/verify-apk 均验不过；不记过、不记未过） | — |
+| V19 | 回归 | **已过**（V3/V4/V6/V7 全过；二次进入后新实例重注册 receiver、重跑创建完毕、BACK 干净退出 5 次、全程无 ANR） | D-INT-64 |
+
+- 最终包（SHA 已核对，`stage3/` 磁盘文件除 webview-demo 外均与下表一致；webview-demo 的 D-INT-94 最终版在 `~/workspace/dint94/webview-demo-dint94-292bbb28.apk`，`stage3/webview-demo.apk` 仍是 D-INT-92 版 SHA `da9f338e…`，未更新——APK 不入库，合入后以 main 上重打为准，见合入记录）：webview-demo 安卓窗口 116,829 字节 SHA `292bbb28…`、安卓原生窗口复测 115,565 字节 SHA `b71895a5…`；keytouch-demo 88,557 字节 SHA `2d8b617a…`；tts-demo 93,342 字节 SHA `bb7abe63…`；code-a-demo 93,005 字节 SHA `81364770…`；overlay-demo 85,122 字节 SHA `7d2563a3…`；permission-demo 88,706 字节 SHA `eca7f0d9…`；actresult-demo 88,588 字节 SHA `49b66126…`；multidex-demo 34,581,058 字节 SHA `1fd5b24e…`；recvapp 82,715 字节 SHA `16364768…`；res-e2e 82,876 字节 SHA `eba620d4…`；tampered-v2 91,309 字节 SHA `541861d5…`。
+- 全量套件 **5368/5368**（D-INT-94 时基线，见 `~/workspace/dint94-runall3.log`）。
+- 命名（用户 2026-12-05 18:58 定，跟结绳一样；用户已获结绳作者授权，无侵权问题）：NativeActivity 以后叫**安卓原生窗口**，Activity 叫**安卓窗口**。此后文档一律用这两个名字（代码标识符 `NativeActivity` / `ANativeActivity` / `--carrier native|activity` 不变）。
+- debug 标识（用户 2026-12-05 18:58 定，待做）：debug 构建（`debug_build=true`，编译期定义 `调试版`/`正式版`，默认 debug）时，应用界面右上角须加 `debug` 标识，像 AsterUI 的 DEBUG 标识那样。**不在 W13 范围，之后再做**。
+- 第 4 阶段待改（用户 2026-12-05 20:38 定）：`@指代类` 的类路径分隔符从 `/` 改为 `.`（如 `@指代类("android/webkit/WebView")` 改为 `@指代类("android.webkit.WebView")`），`/` 不适合。下一阶段一起改，不进 W13。
+- 用户 2026-12-05 20:34 已批合入主线（W13）。下一步：文档订正提交 → 合并提交 → 合入记录（main 上全量复验 + APK 逐字节比对）。
+
+## 已知遗留（第 3 段终态，W13 之后；按优先级）
+
+- **安卓原生窗口 View 仍不渲染**（D-INT-79 以来，未修）：2026-12-05 20:31 复测确认（同批包 SHA `b71895a5…`）——页面已加载、JS 桥已调通、探针全“好”（含 `屏上Y非零`，insets 监听器在原生窗口下也生效），但 ViewRootImpl 仍 0 帧（50th 4950ms 哨兵值、Contexts: 0、GPU 内存 0、AHardwareBuffer 缺失）、截图全黑。D-INT-94 的 insets 修复不影响它（那是 ViewRootImpl 绘制问题，不是布局问题）。第 3 段靠换 Activity 载体（安卓窗口）绕过去了，原生窗口的渲染问题本身未立项修。
+- **debug 标识待做**（用户 2026-12-05 18:58 定）：见上节，W13 之后立项。
+- **`td_jni_exception_code` 的 getName 查法错误**（D-INT-91 附带发现，未修）：`@异常映射` 的类名决议恒失败、恒回通用码 1。改它会改变异常码映射行为，须另立 D-INT 并经用户知晓后修。
+- **D-INT-94 附带四处缺口**（未修）：静态字段访问仍不在 @code 子集内（`TextToSpeech.QUEUE_FLUSH` 形态）；`Desugar::resolve_java_class` 与 `Sema::resolve_java_type_name` 的 `$` 试解重复；`ir_verify.cpp::ir_type_from_descriptor` 与 `IrBuilder` 版映射重复；`try_resolve_java_class_chain` 首段守卫未查包围作用域的字段/全局。
+- **V14 冷启动静态广播投递**须另立设计（前台部分已过，冷启动仍是已知缺口）。
+- **W7 恰 65,536 引用的单 dex 发射未进套件**。
+- **icon 仍是字符串**（无 resources.arsc/mipmap 资源 ID，启动器图标缺失）；应用样式 `@style/...` 作 theme 时仍以字符串写出（须另立资源表设计）。
+- **第 4 阶段待改**：`@指代类` 分隔符 `/` → `.`（用户 2026-12-05 20:38 定）。
+- **D-INT-89 存疑说法**：称“`$code$0` 与 D-INT-87 包逐字节同”与标记 iput 的存在矛盾，该说法存疑，勿再引用。
+- **@code 既有限制汇总**（W10 已记，终态仍在）：方法决议只查接收者本类方法、不走超类链（绕法：显式转型到超类）；CodeCall 接收者须为 #ref（绕法：先存 Java 局部变量）；方法调用结果直接赋给 `#字段` 会坏构建（TD-I-102，绕法：先存 Java 局部再赋值，布尔用 `if (局部)` 转 1/0）；`#this` 方法调用只在生命周期覆写里决议（事件 @code 里 `#this.setContentView` / `#this.getWindow()` 报 TD-I-102，DecorView 须经 `vw.getRootView()` 取；`准备界面()` 绕法即由此而来）；整数字面量作长整形实参须写 `5000L`（写 `5000` 报 TD-I-103）。`准备界面()` 经反汇编证实为空壳 no-op、非根因；长期干净修法是让 #this 在事件 @code 里也能决议、演示删掉 `准备界面()`（编译器改进项，非白屏修复）。

@@ -3,6 +3,12 @@
 > 给真机测试用：每项写清测什么功能、怎么操作、看到什么算过。
 > 包以 SHA 为准，不要只凭文件名认包（同名包有多个版本）。
 > 机型：NX789J、Android 16。
+>
+> **W12 最终结论（2026-12-05 20:28）：V8–V19 全部通过**（V8/V9 于 D-INT-94 安卓窗口包
+> SHA `292bbb28…` 上已过；V10–V17、V19 早已过；V18 此机不可测已关闭）。
+> 安卓原生窗口复测（2026-12-05 20:31，同批包 SHA `b71895a5…`）仍不能渲染，
+> 未修，见报告已知遗留。用户 2026-12-05 20:34 已批合入主线（W13）。
+> 本文件保留为 W12 真机过程记录；下表已更新为最终包。
 
 ## 通用做法（每次测试都一样）
 
@@ -16,7 +22,8 @@
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo.apk` | 116,005 | `da9f338e0afd4b9c` | `com.example.webviewdemo` |
+| `webview-demo.apk`（安卓窗口，D-INT-94 最终版；`stage3/webview-demo.apk` 仍是 D-INT-92 版 `da9f338e…`，以 `~/workspace/dint94/webview-demo-dint94-292bbb28.apk` 为准） | 116,829 | `292bbb28ac3dd8fe` | `com.example.webviewdemo` |
+| `webview-demo-native.apk`（安卓原生窗口，D-INT-94 同批复测包；`~/workspace/dint94/webview-demo-native-dint94-b71895a5.apk`） | 115,565 | `b71895a5a697038b` | `com.example.webviewdemo` |
 | `stockview-demo.apk`（D-INT-76 对照样例，D-INT-78 加 RGBA_8888，见 `~/workspace/dint76/stock-view/`） | 20,925 | `57d49df8c13949ac` | `com.example.stockview` |
 | `stockred-demo.apk`（D-INT-77 对照样例：stockview + 一次红色原生帧，见 `~/workspace/dint77/stock-red/`） | 20,924 | `eca131766151db4a` | `com.example.stockred` |
 | `tts-demo.apk` | 93,342 | `bb7abe631473fd40` | `com.example.ttsdemo` |

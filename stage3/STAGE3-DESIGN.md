@@ -895,7 +895,7 @@ W 步之间不停（第 2 阶段 §9 的同一节奏）。W0 为开工门禁（�
 | W10 | v2/v3 签名验签（PKG-447 启用）+ 演示工程（webview-demo、tts-demo、overlay-demo，形态见 P3-8）+ CLI（`--multidex-keep`/`--no-multidex`） | W6–W9 | 三个演示 APK（三重验证全过）；篡改包负向用例 |
 | W11 | 套件补齐：新增 ≥120 例、全量复验（目标全量 ≥2521 例，以 W11 收尾数为准）；黄金测试与真机门禁归属复核 | W10 | 全量套件数 + 0 失败 + 0 警告 |
 | W12 | 真机验收 V8–V19（§10，须用户在真机上执行） | W11 | 真机结论（逐项可判，见 §10） |
-| W13 | 文档订正（附录 B 的差异登记逐项核对进设计稿；总纲修订由用户点头后另行做）+ 合入 main（等用户点头，本地仓、无远端、不推送） | W12 通过 | 合入记录（仿第 2 阶段 W13 的形态：合并提交 + main 上全量复验 + APK 逐字节比对） |
+| W13 | 文档订正（附录 B 的差异登记逐项核对进设计稿；总纲修订由用户点头后另行做；实施后与设计稿的偏差登记见附录 D）+ 合入 main（用户 2026-12-05 20:34 已批；远端 origin `https://github.com/inaniby/TieDirect`，用户 2026-12-05 15:26 建库授权；推送走 Git Data API 的 gh_push.py，推完用 gh_api.py 独立核对远端 ref） | W12 通过 | 合入记录（仿第 2 阶段 W13 的形态：合并提交 + main 上全量复验 + APK 逐字节比对；见 STAGE3-REPORT.md 末尾合入记录一节） |
 
 **返工风险**：W2/W3 的降法若被真机证伪（合成方法调用链、异常出口），
 返工点在 §3.4–§3.6 的降法表，不动 §3.2 的子集边界；
@@ -1050,6 +1050,25 @@ overlay-demo（悬浮窗显示 + 触摸回调）；权限演示工程 `examples/
 第 0 段探针报告已合入 main（d50bd71）；第 1 阶段设计与报告已合入 main（c862f21）；
 第 2 阶段设计与报告已合入 main（c499041、7234f07，全量 2401/2401）。
 终稿与来源不一致处以终稿为准（冲突裁决见 §0.6）。
+
+---
+
+## 附录 D：W13 订正——实施后与设计稿的偏差登记（2026-12-05）
+
+W12 全部通过后复核设计稿，实施与设计不一致处登记如下。本附录只登记偏差，
+不改上文原文；总纲的修订由用户点头后另行做。
+
+| # | 差异项 | 设计稿原文 | 实施的做法 | 同步动作 |
+|---|---|---|---|---|
+| D-1 | 载体种类 | 全文只写 NativeActivity 载体（§0.5 C-1、§3.7、§4.2）；`--carrier` 开关不存在 | D-INT-80 增加 Activity 载体：`--carrier activity\|native`（默认 native）；DEX 载体 Activity 模式（父类 `android/app/Activity`；onCreate 包装 loadLibrary → `nativeOnActivityCreate(Activity)` → super.onCreate → 用户体 `onCreate$td`，super 恰好一次；dispatchTouchEvent/dispatchKeyEvent 覆写）；Activity 载体运行时；后端 JNI 入口 + 链接根符号；清单 Activity 模式去 `android.app.lib_name`；运行时取 Activity 对象一律走 `td_activity_jobject()` 双路径（安卓窗口载体下 ANativeActivity\* 恒 NULL，D-INT-83）。用户 2026-12-04 19:36 点“换 Activity 载体”。V8/V9 最终是在 Activity 载体（安卓窗口）上过的；安卓原生窗口 View 仍 0 帧未修 | 总纲补载体种类与 `--carrier` 开关；§3.7 补 Activity 载体包装顺序 |
+| D-2 | @code 子集实施缺口 | §3.2 已列位运算 `& \| ^ ~ << >> >>>` 在子集内 | D-INT-94 补四个实施缺口：整数位运算 `\|`/`&`/`^`（新 IR op BitAnd/BitOr，两后端支持）；点号拼写嵌套类静态调用（类名链逐段试 `$`）；静态调用不再求值接收者；绑定类公开字段读走 IR 校验绑定表回退（`Insets.top`）。L10a 修订：点号嵌套类名现可解析，与 `$` 形等价（旧 TD-F-301 负向测试改为正向断言）。位运算是实施漏了已定子集形态，其余三处是子集边界外的实现补齐 | 总纲 §3.2 补点号嵌套类名与静态调用求值口径 |
+| D-3 | 标题栏 | §10 V8/V9 只写“页面内容可见”，未规定标题栏 | D-INT-93 结论：theme 已生效（TYPE_REFERENCE 0x01030007，D-INT-88），标题栏是系统/ROM 画在全屏窗口之上的覆盖装饰（caption bar），应用侧去不掉；D-INT-90 的“theme 未生效”定性已推翻。V8/V9 靠内容按 WindowInsets 留顶部内边距（`setTranslationY`，D-INT-94，运行时读 insets、不写死像素）通过 | 总纲补标题栏（caption bar）与 insets 内边距形态 |
+| D-4 | 清单 theme 编码 | 未写 AXML 属性类型口径 | D-INT-88：清单 `theme` 须发 TYPE_REFERENCE（0x01）；TYPE_STRING（0x03）写出的主题被系统 `getResourceId` 忽略并回退默认主题 | 总纲补清单属性类型口径 |
+| D-5 | V18 验收口径 | §10 V18 写“篡改包报 PKG-447（负向用例）；`--no-sign` 包的签名三项记 `skip(未签名)`” | 真机结论：此机不可测，关闭（手机有核心破解类模块，系统验签被禁用，文件管理器旁路/系统安装器/adb install 三路全放行；签名确实是坏的，apksigner/verify-apk 均验不过；不记过、不记未过，不再写“待换手机重测”）。主机侧四项证据照旧（apksigner 验不过 v3 摘要不匹配、verify-apk v2/v3 签名 FAIL、文件管理器红字“校验不通过”、ART 拒载 dex 启动即崩） | §10 V18 补“此机不可测，关闭” |
+| D-6 | V14 冷启动 | §10 V14 写“清单声明的静态 receiver 在应用未启动时收到广播” | 真机结论：前台部分已过，冷启动仍是已知缺口，须另立冷启动设计 | §10 V14 补冷启动缺口 |
+| D-7 | 命名 | 全文用 NativeActivity / Activity | 用户 2026-12-05 18:58 定：NativeActivity 叫**安卓原生窗口**，Activity 叫**安卓窗口**（跟结绳一样；用户已获结绳作者授权）。报告与清单已按此写；本设计稿正文的历史措辞保留，附录 D 起新写内容用新名（代码标识符 `NativeActivity` / `ANativeActivity` / `--carrier native\|activity` 不变） | 总纲统一命名 |
+| D-8 | W13 推送 | §9 W13 行原写“本地仓、无远端、不推送” | 已过时：远端 origin `https://github.com/inaniby/TieDirect`（用户 2026-12-05 15:26 建库授权）；W13 推送 main 与 `stage3-code-dex-resources`（Git Data API 的 gh_push.py，推完用 gh_api.py 独立核对远端 ref）。§9 W13 行已订正 | — |
+| D-9 | 第 4 阶段待改 | — | 用户 2026-12-05 20:38 定：`@指代类` 的类路径分隔符从 `/` 改为 `.`（如 `@指代类("android/webkit/WebView")` 改为 `@指代类("android.webkit.WebView")`），`/` 不适合。下一阶段一起改，不进 W13 | 第 4 段设计时改 |
 
 ---
 
