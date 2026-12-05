@@ -958,15 +958,21 @@ CarrierMethod build_on_receive_method(const std::string& receiver_desc,
 // ---- D-INT-80：android.app.Activity 载体包装方法体 ----
 // Activity 模式下用户定义的生命周期覆写在 attach_synthetic_classes
 // 里改名（onCreate → onCreate$td 等），此处生成真正覆写同名方法的
-// 包装体；无用户覆写时包装体直接调 super。引用全走 fixup
-// （D-INT-63）。has_user_body 由 fill 循环按类内是否存在
-// "<名>$td" 方法判定（attach 已跑完，改名后的方法已在类内）。
-// 顺序与原生路径一致：onCreate 是原生初始化在先、用户体在后；
-// onStart/onDestroy 是用户体在先（内含 super）、native 在后。
+// 包装体。引用全走 fixup（D-INT-63）。has_user_body 由 fill 循环按
+// 类内是否存在 "<名>$td" 方法判定（attach 已跑完，改名后的方法已
+// 在类内）。
+// D-INT-82：包装体必调一次 super.<名>，再调用户体（若有）——
+// Activity 的 onCreate/onStart/onDestroy 都有 mCalled 检查，漏调即
+// SuperNotCalledException（真机 D-INT-82）。旧版是“用户体或 super
+// 二选一”，有用户体时谁也不调 super；用户体内的 super 又被
+// attach_synthetic_classes 去掉（校验项 66：invoke-super 要求调用
+// 方与目标同名同 proto，<名>$td 并不覆写 <名>），故包装体是 super
+// 的唯一调用处。顺序：onCreate 是原生初始化在先、super 在中、用户
+// 体在后；onStart/onDestroy 是 super 在先、用户体在后、native 在后。
 
 // onCreate 包装：const-string 库名 → System.loadLibrary →
-// nativeOnActivityCreate(this) → 用户体 onCreate$td（有）或
-// super.onCreate（无）。寄存器：v0 = 库名字符串（临时），v1 = this，
+// nativeOnActivityCreate(this) → super.onCreate → 用户体
+// onCreate$td（有）。寄存器：v0 = 库名字符串（临时），v1 = this，
 // v2 = Bundle；registers_size=3、ins_size=2、outs_size=2。
 CarrierMethod build_activity_on_create(const std::string& activity_desc,
                                        const std::string& super_desc,
@@ -986,9 +992,14 @@ CarrierMethod build_activity_on_create(const std::string& activity_desc,
             invoke_unit2(0, 0, 0, 0),
             invoke_unit0(kOpInvokeStatic, 1, 0), 0x0000,
             invoke_unit2(1, 0, 0, 0),
-            invoke_unit0(has_user_body ? kOpInvokeVirtual : kOpInvokeSuper,
-                         2, 0),
-            0x0000, invoke_unit2(1, 2, 0, 0), kOpReturnVoid};
+            invoke_unit0(kOpInvokeSuper, 2, 0),
+            0x0000, invoke_unit2(1, 2, 0, 0)};
+  if (has_user_body) {
+    m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
+    m.code.push_back(0x0000);
+    m.code.push_back(invoke_unit2(1, 2, 0, 0));
+  }
+  m.code.push_back(kOpReturnVoid);
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::String, 1,
                                      "", "", "", so_name});
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 3,
@@ -998,14 +1009,20 @@ CarrierMethod build_activity_on_create(const std::string& activity_desc,
                                      activity_desc, "nativeOnActivityCreate",
                                      "(Landroid/app/Activity;)V", ""});
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 9,
-                                     has_user_body ? activity_desc : super_desc,
-                                     has_user_body ? "onCreate$td" : "onCreate",
+                                     super_desc, "onCreate",
                                      "(Landroid/os/Bundle;)V", ""});
+  if (has_user_body) {
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 12,
+                                       activity_desc, "onCreate$td",
+                                       "(Landroid/os/Bundle;)V", ""});
+  }
   return m;
 }
 
-// onStart 包装：用户体 onStart$td（有）或 super.onStart（无）→
-// iget-wide mNativeHandle → nativeOnStart(handle)。寄存器：v0-v1 =
+// onStart 包装：super.onStart → 用户体 onStart$td（有）→
+// iget-wide mNativeHandle → nativeOnStart(handle)。D-INT-82：与
+// onCreate 同款——旧版“用户体或 super 二选一”，有用户体时漏调
+// super.onStart（mCalled 检查同款崩溃）。寄存器：v0-v1 =
 // handle，v2 = this；registers_size=3、ins_size=1、outs_size=2。
 CarrierMethod build_activity_on_start(const std::string& activity_desc,
                                       const std::string& super_desc,
@@ -1019,28 +1036,43 @@ CarrierMethod build_activity_on_start(const std::string& activity_desc,
   m.ins_size = 1;
   m.outs_size = 2;
   m.debug_line = debug_line;
-  m.code = {invoke_unit0(has_user_body ? kOpInvokeVirtual : kOpInvokeSuper,
-                         1, 0),
-            0x0000, invoke_unit2(2, 0, 0, 0),
-            field22c_unit0(kOpIgetWide, 0, 2), 0x0000,
-            invoke_unit0(kOpInvokeStatic, 2, 0), 0x0000,
-            invoke_unit2(0, 1, 0, 0), kOpReturnVoid};
+  m.code = {invoke_unit0(kOpInvokeSuper, 1, 0),
+            0x0000, invoke_unit2(2, 0, 0, 0)};
+  if (has_user_body) {
+    m.code.push_back(invoke_unit0(kOpInvokeVirtual, 1, 0));
+    m.code.push_back(0x0000);
+    m.code.push_back(invoke_unit2(2, 0, 0, 0));
+  }
+  m.code.push_back(field22c_unit0(kOpIgetWide, 0, 2));
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit0(kOpInvokeStatic, 2, 0));
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit2(0, 1, 0, 0));
+  m.code.push_back(kOpReturnVoid);
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
-                                     has_user_body ? activity_desc : super_desc,
-                                     has_user_body ? "onStart$td" : "onStart",
-                                     "()V", ""});
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field, 4,
+                                     super_desc, "onStart", "()V", ""});
+  if (has_user_body) {
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 4,
+                                       activity_desc, "onStart$td", "()V",
+                                       ""});
+  }
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field,
+                                     static_cast<uint32_t>(has_user_body ? 7
+                                                                         : 4),
                                      activity_desc, "mNativeHandle", "J",
                                      ""});
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 6,
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(has_user_body ? 9
+                                                                         : 6),
                                      activity_desc, "nativeOnStart", "(J)V",
                                      ""});
   return m;
 }
 
-// onDestroy 包装：用户体 onDestroy$td（有）或 super.onDestroy（无）→
-// nativeOnDestroy(this)。只用 this（v0）；registers_size=1、
-// ins_size=1、outs_size=1。
+// onDestroy 包装：super.onDestroy → 用户体 onDestroy$td（有）→
+// nativeOnDestroy(this)。D-INT-82：与 onCreate 同款（旧版“用户体
+// 或 super 二选一”漏调 super.onDestroy）。只用 this（v0）；
+// registers_size=1、ins_size=1、outs_size=1。
 CarrierMethod build_activity_on_destroy(const std::string& activity_desc,
                                         const std::string& super_desc,
                                         bool has_user_body,
@@ -1053,16 +1085,27 @@ CarrierMethod build_activity_on_destroy(const std::string& activity_desc,
   m.ins_size = 1;
   m.outs_size = 1;
   m.debug_line = debug_line;
-  m.code = {invoke_unit0(has_user_body ? kOpInvokeVirtual : kOpInvokeSuper,
-                         1, 0),
-            0x0000, invoke_unit2(0, 0, 0, 0),
-            invoke_unit0(kOpInvokeStatic, 1, 0), 0x0000,
-            invoke_unit2(0, 0, 0, 0), kOpReturnVoid};
+  m.code = {invoke_unit0(kOpInvokeSuper, 1, 0),
+            0x0000, invoke_unit2(0, 0, 0, 0)};
+  if (has_user_body) {
+    m.code.push_back(invoke_unit0(kOpInvokeVirtual, 1, 0));
+    m.code.push_back(0x0000);
+    m.code.push_back(invoke_unit2(0, 0, 0, 0));
+  }
+  m.code.push_back(invoke_unit0(kOpInvokeStatic, 1, 0));
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit2(0, 0, 0, 0));
+  m.code.push_back(kOpReturnVoid);
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
-                                     has_user_body ? activity_desc : super_desc,
-                                     has_user_body ? "onDestroy$td" : "onDestroy",
-                                     "()V", ""});
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 4,
+                                     super_desc, "onDestroy", "()V", ""});
+  if (has_user_body) {
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 4,
+                                       activity_desc, "onDestroy$td", "()V",
+                                       ""});
+  }
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(has_user_body ? 7
+                                                                         : 4),
                                      activity_desc, "nativeOnDestroy",
                                      "(Landroid/app/Activity;)V", ""});
   return m;
