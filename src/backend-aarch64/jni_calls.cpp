@@ -339,13 +339,27 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   // field) left no trace in logcat at all — the app failed silently
   // (webview-demo black screen, no 网页加载完毕/失败, no log). Now
   // the ART exception text is printed, then cleared.
-  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
-  load_jni_function(buf, 0, jni_function_offset("ExceptionDescribe"));
-  buf.blr(kScratchReg1);
-  // ExceptionClear(env).
-  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
-  load_jni_function(buf, 0, jni_function_offset("ExceptionClear"));
-  buf.blr(kScratchReg1);
+  //
+  // D-INT-91: for a $code (CallCode) call that threw, capture the
+  // pending exception's class + message with the TieDirect tag
+  // instead of only the ART tag (which is invisible in a
+  // TieDirect-filtered logcat). td_log_code_call_exception
+  // describes, clears, extracts, and logs, so the inline
+  // Describe+Clear below are skipped for CallCode sites; framework
+  // binding calls keep the old inline path.
+  if (site.use_app_class_loader) {
+    buf.adrp_add(0, ".rodata.str", method_name_offset);
+    buf.adrp_add(1, ".rodata.str", descriptor_offset);
+    buf.bl_symbol("td_log_code_call_exception");
+  } else {
+    buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+    load_jni_function(buf, 0, jni_function_offset("ExceptionDescribe"));
+    buf.blr(kScratchReg1);
+    // ExceptionClear(env).
+    buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+    load_jni_function(buf, 0, jni_function_offset("ExceptionClear"));
+    buf.blr(kScratchReg1);
+  }
   // D-INT-90: a $code call that threw prints its ART text above, but
   // that goes to a non-TieDirect tag and is invisible in a
   // TieDirect-filtered logcat. Log the failure with the TieDirect
@@ -369,14 +383,29 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   // NoSuchMethodError with class + name + signature, i.e. the exact
   // probe that failed), then clear it, set the last error, and take
   // the same fail path as a class-load failure (zero result, return).
+  //
+  // D-INT-91: for a $code (CallCode) probe failure, capture the
+  // pending exception's class + message with the TieDirect tag
+  // (same reason as the call-threw block above — the ART tag is
+  // invisible in a TieDirect-filtered logcat, and the D-INT-90 device
+  // log proved GetStaticMethodID returns NULL for an existing
+  // $code$0 without saying why). td_log_code_call_exception
+  // describes, clears, extracts, and logs; the inline
+  // Describe+Clear are skipped for CallCode sites.
   buf.bind_label(mid_fail_label);
-  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
-  load_jni_function(buf, 0, jni_function_offset("ExceptionDescribe"));
-  buf.blr(kScratchReg1);
-  // ExceptionClear(env).
-  buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
-  load_jni_function(buf, 0, jni_function_offset("ExceptionClear"));
-  buf.blr(kScratchReg1);
+  if (site.use_app_class_loader) {
+    buf.adrp_add(0, ".rodata.str", method_name_offset);
+    buf.adrp_add(1, ".rodata.str", descriptor_offset);
+    buf.bl_symbol("td_log_code_call_exception");
+  } else {
+    buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+    load_jni_function(buf, 0, jni_function_offset("ExceptionDescribe"));
+    buf.blr(kScratchReg1);
+    // ExceptionClear(env).
+    buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
+    load_jni_function(buf, 0, jni_function_offset("ExceptionClear"));
+    buf.blr(kScratchReg1);
+  }
   // D-INT-90: same TieDirect-tagged log as the call-threw block
   // above (reason 1 = method lookup failed). A NULL GetStaticMethodID
   // for an existing $code method is otherwise invisible.

@@ -295,6 +295,9 @@ def main():
               "null-mid harness: probe fails cleanly, call never made")
         check("D-INT-90 DIAG code call $code$0 failed reason 1" in r.stdout,
               "null-mid harness: D-INT-90 fail-path log fires (method lookup)")
+        check("D-INT-91 DIAG code call $code$0" in r.stdout and
+              "exception: java.lang.NoSuchMethodError" in r.stdout,
+              "null-mid harness: D-INT-91 exception capture fires (method lookup)")
         if "D-INT-49 PASS" not in r.stdout:
             print(f"  stdout was: {r.stdout!r} stderr: {r.stderr!r}")
 

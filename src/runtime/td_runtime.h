@@ -159,6 +159,20 @@ void td_set_last_jni_error(int32_t code);
 // global ref / NULL method ID), 2 = the call threw an exception.
 void td_log_code_call_fail(const char* method_name, int32_t reason);
 
+// D-INT-91: capture a pending Java exception's class name + message
+// with the TieDirect tag, and log them for a $code call. The D-INT-90
+// device log proved GetStaticMethodID returns NULL for an existing
+// $code$0, but the ART text that would say WHY (NoSuchMethodError vs
+// VerifyError vs a class-link failure) is invisible in a
+// TieDirect-filtered logcat. The generated CallCode fail paths call
+// this BEFORE clearing the exception. It describes the exception
+// (ART tag, full text), clears it, extracts the class name +
+// message, and logs them with the TieDirect tag. method_name and
+// descriptor are the probe that failed (the generated code passes the
+// same strings it passed to GetStaticMethodID).
+void td_log_code_call_exception(const char* method_name,
+                                const char* descriptor);
+
 // Generic error code for unmapped Java exceptions (stage-1 §4.5:
 // td_jni_check_exception / td_jni_describe_exception already store 1;
 // stage-3 W2 shares the value — an @异常映射 entry may map to any

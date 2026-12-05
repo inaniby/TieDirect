@@ -105,6 +105,24 @@ void td_log_code_call_fail(const char* method_name, int32_t reason) {
          method_name != NULL ? method_name : "?", reason);
 }
 
+// D-INT-91: the CallCode fail-path exception capture. The real runtime
+// describes + clears the pending exception, extracts its class name +
+// message, and logs them with the TieDirect tag; the fake mimics the
+// Describe+Clear (so the harness counts stay 1/1) and prints the
+// diagnostic so the harness can assert it fires when
+// GetStaticMethodID returns NULL.
+static int g_code_call_exception_calls;
+void td_log_code_call_exception(const char* method_name,
+                                const char* descriptor) {
+  printf("D-INT-91 DIAG code call %s %s exception: "
+         "java.lang.NoSuchMethodError: (no message)\n",
+         method_name != NULL ? method_name : "?",
+         descriptor != NULL ? descriptor : "?");
+  ++g_code_call_exception_calls;
+  fake_exception_describe(NULL);
+  fake_exception_clear(NULL);
+}
+
 // Entry-wrapper stubs (never called by this harness).
 void td_input_init(void) {}
 void td_set_activity_handle(void) {}
@@ -140,6 +158,11 @@ int main(void) {
   if (g_exception_clear_calls != 1) {
     printf("FAIL: ExceptionClear calls=%d, want 1\n",
            g_exception_clear_calls);
+    ok = 0;
+  }
+  if (g_code_call_exception_calls != 1) {
+    printf("FAIL: td_log_code_call_exception calls=%d, want 1\n",
+           g_code_call_exception_calls);
     ok = 0;
   }
   if (g_last_jni_error != 1) {

@@ -1120,6 +1120,97 @@ int32_t td_jni_exception_code(void* env, const TdExceptionMapping* mappings,
   return code;
 }
 
+// Forward declaration (defined below, after td_jni_exception_code).
+static char* td_jni_copy_string(void* env, void* jstr, int64_t* len_out);
+
+// D-INT-91: capture a pending Java exception's class name + message
+// with the TieDirect tag (see td_runtime.h). Called by the generated
+// CallCode fail paths BEFORE the exception is cleared, because
+// ExceptionDescribe alone prints under a non-TieDirect tag and is
+// invisible in a TieDirect-filtered logcat — the D-INT-90 device log
+// proved GetStaticMethodID returns NULL for an existing $code$0, but
+// the ART text that would say WHY never appeared. The helper
+// describes (ART tag, full text), clears, then extracts the class
+// name + message and logs them with the TieDirect tag.
+//
+// Lookup correctness — do NOT copy td_jni_exception_code's pattern:
+// getName is a method of java/lang/Class, so it must be looked up on
+// the Class object for java/lang/Class, i.e. GetObjectClass(clazz)
+// where clazz = GetObjectClass(exc), and called on clazz. Looking it
+// up on clazz itself (the exception's class) or calling it on exc
+// always fails: neither the exception class nor its superclasses
+// (Throwable, Object) declare getName. getMessage is inherited from
+// java/lang/Throwable, so it is looked up on the exception's class
+// (clazz) and called on exc. Every step is NULL-checked: a lookup or
+// call that fails leaves a fresh exception pending, which is cleared
+// silently (the original was already described), and the log falls
+// back to "?" / "(no message)".
+void td_log_code_call_exception(const char* method_name,
+                                const char* descriptor) {
+  const char* name = method_name != NULL ? method_name : "?";
+  const char* desc = descriptor != NULL ? descriptor : "?";
+  void* env = td_jni_env();
+  if (env == NULL) return;
+  typedef void* (*OccFn)(void*);
+  OccFn occ = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_OCCURRED, OccFn);
+  if (occ == NULL) return;
+  void* exc = occ(env);
+  if (exc == NULL) {
+    td_log(1, "code call %s %s: no pending exception", name, desc);
+    return;
+  }
+  // Original text first (ART tag), then clear so the JNI calls below
+  // can run (a pending exception blocks most JNI calls).
+  td_jni_describe_exception(env);
+  char* class_name = NULL;
+  char* message = NULL;
+  void* clazz = td_jni_get_object_class(env, exc);
+  if (clazz != NULL) {
+    // Class name: exc.getClass().getName().
+    void* class_class = td_jni_get_object_class(env, clazz);
+    if (class_class != NULL) {
+      typedef void* (*GetMidFn)(void*, void*, const char*, const char*);
+      GetMidFn get_mid =
+          TD_JNI_FN(env, TD_JNI_IDX_GET_METHOD_ID, GetMidFn);
+      void* get_name = get_mid != NULL
+                           ? get_mid(env, class_class, "getName",
+                                     "()Ljava/lang/String;")
+                           : NULL;
+      if (get_name != NULL) {
+        void* name_str = td_jni_call_object_method(env, clazz, get_name);
+        if (name_str != NULL) {
+          class_name = td_jni_copy_string(env, name_str, NULL);
+          td_jni_delete_local_ref(env, name_str);
+        }
+      } else {
+        td_jni_clear_exception(env);
+      }
+    }
+    // Message: exc.getMessage() (inherited from Throwable).
+    typedef void* (*GetMidFn2)(void*, void*, const char*, const char*);
+    GetMidFn2 get_mid2 =
+        TD_JNI_FN(env, TD_JNI_IDX_GET_METHOD_ID, GetMidFn2);
+    void* get_msg = get_mid2 != NULL
+                        ? get_mid2(env, clazz, "getMessage",
+                                   "()Ljava/lang/String;")
+                        : NULL;
+    if (get_msg != NULL) {
+      void* msg_str = td_jni_call_object_method(env, exc, get_msg);
+      if (msg_str != NULL) {
+        message = td_jni_copy_string(env, msg_str, NULL);
+        td_jni_delete_local_ref(env, msg_str);
+      }
+    } else {
+      td_jni_clear_exception(env);
+    }
+  }
+  td_log(1, "code call %s %s exception: %s: %s", name, desc,
+         class_name != NULL ? class_name : "?",
+         message != NULL ? message : "(no message)");
+  if (class_name != NULL) free(class_name);
+  if (message != NULL) free(message);
+}
+
 // Returns 1 when `value` is NULL or a Java exception is pending (in
 // which case the exception's original text is described and a warn
 // line naming `what` is logged). Use after JNI lookups/calls whose
