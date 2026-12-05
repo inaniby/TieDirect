@@ -1067,12 +1067,14 @@ class Compiler {
         if (inst.operands.empty()) return;
         uint16_t dest = result_reg(inst);
         uint16_t len = reg_for_value(inst.operands[0], kScratch0);
-        std::string elem_desc;
-        if (inst.result.type.element != nullptr) {
-          elem_desc = ir_type_descriptor(*inst.result.type.element);
-        } else {
-          elem_desc = "Ljava/lang/Object;";
-        }
+        // D-INT-92: new-array 的类型索引须是数组类型（`[I`），不是
+        // 元素类型（`I`）。ART 校验器拒非数组类型（`can't new-array
+        // class 'I' (not an array)`），整类校验失败——webview $code$1
+        // 的 `new-array v1, v0, I` 即此错，$code$0 因此查不到。
+        // 结果类型本身就是数组类型（ir_verify 核 new_array 结果须为
+        // 数组类型），直接取它的描述符；元素为空时退化为对象数组。
+        std::string array_desc = ir_type_descriptor(inst.result.type);
+        if (array_desc.empty()) array_desc = "[Ljava/lang/Object;";
         uint32_t off = 0;
         // D-INT-57: dest 是纯写（new-array 写结果），用 legalize_dest。
         uint16_t d = legalize_dest(dest, kScratch1);
@@ -1082,7 +1084,7 @@ class Compiler {
         emit(unit22c(kOpNewArray, d, l));
         emit(0);
         ref_fixups_.push_back(DexRefFixup{DexRefFixup::Kind::Type, off + 1,
-                                          "", "", "", elem_desc});
+                                          "", "", "", array_desc});
         if (d != dest) emit_move(dest, d, inst.result.type);
         return;
       }

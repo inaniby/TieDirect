@@ -1059,6 +1059,20 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
         if (ref >= type_ids_size) return fail(130, "new-instance 类型引用越界");
       }
+      if (op == 0x23) {  // new-array (22c; D-INT-92)
+        // new-array 的类型索引须是数组类型（描述符首字符 '['）。
+        // ART 校验器拒非数组类型（`can't new-array class 'I' (not
+        // an array)`），拒掉整个类；发射器曾发元素类型 `I`（webview
+        // $code$1 的 `new-array v1, v0, I`），自验与独立校验只查
+        // 引用越界、不查类型，故主机全绿、真机报 VerifyError——
+        // 与 D-INT-48/54 同款“共用错表”教训，此处补独立断言。
+        uint16_t ref = rd16(b, base + 16 + (pc + 1) * 2);
+        if (ref >= type_ids_size)
+          return fail(140, "new-array 类型引用越界");
+        std::string d = type_desc(ref);
+        if (d.empty() || d[0] != '[')
+          return fail(140, "new-array 类型不是数组类型 (D-INT-92)");
+      }
       if (op == 0x27) {  // throw：须被 try 覆盖，或位于处理块内
         // （处理块内的 throw 是重抛，沿调用链 / JNI 边界外传；
         // 模型约定处理块代码排在正常代码之后）。

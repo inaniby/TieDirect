@@ -1193,6 +1193,85 @@ static void test_dint89_compare_polarity() {
             "compare polarity (i64 Eq)");
 }
 
+// D-INT-92: new-array 的类型索引须是数组类型（`[I`），不是元素
+// 类型（`I`）。旧版发 `ir_type_descriptor(*result.type.element)`
+// （元素描述符），ART 校验器拒非数组类型（`can't new-array
+// class 'I' (not an array)`），整类校验失败，$code$0 因此查不到
+// （webview $code$1 的 `new-array v1, v0, I`）。断言：各元素类型
+// 的 Type fixup 值须为数组描述符。
+static IrType array_of(const IrType& elem) {
+  IrType t;
+  t.kind = IrTypeKind::Array;
+  t.element = std::make_shared<IrType>(elem);
+  return t;
+}
+
+static IrFunction make_new_array_fn(const IrType& array_type) {
+  IrFunction fn;
+  fn.qualified_name = "测试.newarr";
+  fn.class_name = "测试";
+  fn.signature.return_type = void_type();
+  fn.signature.params = {};
+  fn.signature.is_static = true;
+  fn.signature.name = "newarr";
+  fn.signature.qualified_name = "测试.newarr";
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  bb.instructions.push_back(insn(IrOp::NewArray, temp_val(0, array_type),
+                                 {const_int(2)}));
+  bb.instructions.push_back(insn(IrOp::Return, IrValue{}, {}));
+  fn.blocks.push_back(bb);
+  return fn;
+}
+
+static void test_dint92_new_array_type() {
+  IrType i64;
+  i64.kind = IrTypeKind::I64;
+  IrType f32;
+  f32.kind = IrTypeKind::F32;
+  IrType obj;
+  obj.kind = IrTypeKind::Object;
+  IrType text;
+  text.kind = IrTypeKind::Text;
+  static const struct {
+    IrType array_type;
+    const char* want_desc;
+  } kCases[] = {
+      {array_of(i32_type()), "[I"},
+      {array_of(i64), "[J"},
+      {array_of(f32), "[F"},
+      {array_of(obj), "[Ljava/lang/Object;"},
+      {array_of(text), "[Ljava/lang/String;"},
+      {array_of(array_of(i32_type())), "[[I"},
+  };
+  for (const auto& c : kCases) {
+    IrModule module;
+    module.module_name = "com.example.demo";
+    Diagnostics diags;
+    CompiledMethod m =
+        compile_ir_to_dalvik(make_new_array_fn(c.array_type), module,
+                             nullptr, diags);
+    CHECK(m.ok);
+    CHECK(!diags.has_errors());
+    // 找到 new-array（0x23）码元，其后一码元（类型索引）须有 Type
+    // fixup，值须为数组描述符。
+    bool found = false;
+    for (size_t i = 0; i + 1 < m.code.size(); ++i) {
+      if ((m.code[i] & 0xFF) != 0x23) continue;
+      for (const auto& f : m.ref_fixups) {
+        if (f.kind == DexRefFixup::Kind::Type &&
+            f.code_offset == i + 1) {
+          found = true;
+          CHECK_MSG(f.value == c.want_desc,
+                    "new-array type fixup must be the array descriptor");
+        }
+      }
+    }
+    CHECK_MSG(found, "new-array must carry a Type fixup");
+  }
+}
+
 int main() {
   test_compile_add();
   test_compile_branch();
@@ -1211,6 +1290,7 @@ int main() {
   test_neg_high_reg_no_preread();
   test_dint61_synth_new_outs_size();
   test_dint89_compare_polarity();
+  test_dint92_new_array_type();
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

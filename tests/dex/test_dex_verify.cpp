@@ -11,12 +11,15 @@
 #include <vector>
 
 #include "backend-dex/carrier_templates.h"
+#include "backend-dex/dex_backend.h"
 #include "backend-dex/dex_emit.h"
 #include "backend-dex/dex_verify.h"
+#include "backend-dex/ir_to_dalvik.h"
 #include "binding/binding_table.h"
 #include "binding/class_file.h"
 #include "common/crypto.h"
 #include "dex_test_reader.h"
+#include "ir/ir.h"
 
 using namespace tiedirect;
 
@@ -1805,6 +1808,148 @@ static void test_static_values_assertions() {
   }
 }
 
+// D-INT-92 用夹具：合成类含一个静态方法，体内 new int[2]（结果丢
+// 弃）后 return 0。返回类型 int 使 `I` 进类型表，供负向篡改取用。
+static IrType v_i32() {
+  IrType t;
+  t.kind = IrTypeKind::I32;
+  return t;
+}
+static IrType v_array_of(const IrType& e) {
+  IrType t;
+  t.kind = IrTypeKind::Array;
+  t.element = std::make_shared<IrType>(e);
+  return t;
+}
+static IrValue v_temp(uint32_t id, const IrType& t) {
+  IrValue v;
+  v.kind = IrValue::Kind::Temp;
+  v.id = id;
+  v.type = t;
+  return v;
+}
+static IrValue v_const_int(int64_t n) {
+  IrValue v;
+  v.kind = IrValue::Kind::ConstInt;
+  v.int_value = n;
+  v.type = v_i32();
+  return v;
+}
+static IrInstruction v_insn(IrOp op, IrValue result,
+                            std::vector<IrValue> operands) {
+  IrInstruction in;
+  in.op = op;
+  in.result = result;
+  in.operands = std::move(operands);
+  in.range = make_range(0, 10, 1);
+  return in;
+}
+
+static std::vector<uint8_t> new_array_dex() {
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"主.t"};
+  IrSyntheticClass sc;
+  sc.qualified_name = "示例.新数组";
+  sc.super_name = "java.lang.Object";
+  IrFunction fn;
+  fn.qualified_name = "示例.新数组.建";
+  fn.class_name = "示例.新数组";
+  fn.signature.return_type = v_i32();
+  fn.signature.is_static = true;
+  fn.signature.name = "建";
+  fn.signature.qualified_name = "示例.新数组.建";
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  bb.instructions.push_back(v_insn(
+      IrOp::NewArray, v_temp(0, v_array_of(v_i32())), {v_const_int(2)}));
+  bb.instructions.push_back(v_insn(IrOp::Return, IrValue{}, {v_const_int(0)}));
+  fn.blocks.push_back(bb);
+  sc.methods.push_back(fn);
+  ir.synthetic_classes.push_back(sc);
+  Diagnostics diags;
+  DexBackend backend(ir, nullptr, diags);
+  DexFile dex = backend.emit_dex();
+  if (diags.has_errors() || dex.bytes.empty()) return {};
+  return dex.bytes;
+}
+
+// 在 DEX 类型表中找描述符为 want 的类型索引，无则返回 -1。
+static int find_type_index(const std::vector<uint8_t>& b,
+                           const std::string& want) {
+  if (b.size() < 112) return -1;
+  uint32_t type_ids_size = dextest::rd32(b, 64);
+  uint32_t type_ids_off = dextest::rd32(b, 68);
+  uint32_t string_ids_off = dextest::rd32(b, 60);
+  for (uint32_t i = 0; i < type_ids_size; ++i) {
+    uint32_t sidx = dextest::rd32(b, type_ids_off + i * 4);
+    uint32_t sdo = dextest::rd32(b, string_ids_off + sidx * 4);
+    size_t pos = sdo;
+    uint64_t n = 0;
+    if (!dextest::read_uleb(b, pos, n)) continue;
+    std::string s;
+    while (pos < b.size() && b[pos] != 0)
+      s.push_back(static_cast<char>(b[pos++]));
+    if (s == want) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+// 定位方法体内 new-array 指令的类型索引码元在文件中的偏移，无则 0。
+static size_t find_new_array_type_off(const std::vector<uint8_t>& b,
+                                      const std::string& method_name) {
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(b);
+  for (const auto& m : methods) {
+    if (m.name != method_name) continue;
+    for (size_t i = 0; i + 1 < m.code.size(); ++i) {
+      if ((m.code[i] & 0xFF) == 0x23) {
+        return m.code_off + 16 + (i + 1) * 2;
+      }
+    }
+  }
+  return 0;
+}
+
+static void test_dint92_new_array_type_assertions() {
+  // D-INT-92：校验项 140——new-array 的类型索引须是数组类型。
+  // 正向：发射器修后 new int[2] 发 `[I`，DEX 须通过。
+  std::vector<uint8_t> good = new_array_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  {
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(good, diags), "new-array `[I` 的 DEX 须通过");
+  }
+  size_t off = find_new_array_type_off(good, "建");
+  CHECK_MSG(off != 0, "须定位到 new-array 指令");
+  if (off == 0) return;
+  // 负向 1：把类型索引改成 `I`（旧发射器的输出），须由 140 抓住。
+  int i_idx = find_type_index(good, "I");
+  CHECK_MSG(i_idx >= 0, "类型表须含 I（返回类型）");
+  if (i_idx >= 0) {
+    std::vector<uint8_t> bad = good;
+    dextest::wr16(bad, off, static_cast<uint16_t>(i_idx));
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "new-array 配 `I` 须被校验项 140 抓住");
+    Diagnostics diags;
+    verify_dex_bytes(bad, diags);
+    CHECK_MSG(diags.has_errors() &&
+                  diags.first_error().message.find("new-array") !=
+                      std::string::npos,
+              "须由校验项 140 报 new-array 类型不是数组类型");
+  }
+  // 负向 2：把类型索引改成类类型 `Ljava/lang/Object;`，同样须抓住。
+  int obj_idx = find_type_index(good, "Ljava/lang/Object;");
+  CHECK_MSG(obj_idx >= 0, "类型表须含 Ljava/lang/Object;");
+  if (obj_idx >= 0) {
+    std::vector<uint8_t> bad = good;
+    dextest::wr16(bad, off, static_cast<uint16_t>(obj_idx));
+    refix(bad);
+    CHECK_MSG(verify_fails(bad), "new-array 配类类型须被校验项 140 抓住");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_move_from16_round_trip();  // 第 3 段 W11：0x02/0x05/0x08
@@ -1834,6 +1979,7 @@ int main() {
   test_debug_info_line_regression();
   test_interface_assertions();
   test_static_values_assertions();  // D-INT-50：校验项 136。
+  test_dint92_new_array_type_assertions();  // D-INT-92：校验项 140。
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
