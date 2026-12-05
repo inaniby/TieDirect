@@ -1762,6 +1762,113 @@ int main(int argc, char** argv) {
     }
   }
 
+  // 19. D-INT-88: theme must be a TYPE_REFERENCE, not a string.
+  // PackageParser reads the theme with getResourceId, which returns 0
+  // for a TYPE_STRING value, so a string "@android:style/..." was
+  // ignored and the system default theme's title bar covered the
+  // WebView content (V8). Framework styles now emit as references
+  // (ids verified against API 35 android.jar + aapt2); app styles and
+  // unknown framework names keep the string form.
+  {
+    auto theme_attr = [](const AxmlElement& root) {
+      const AxmlAttribute* out = nullptr;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "application") {
+              for (const auto& a : e.attrs)
+                if (a.name == "theme") out = &a;
+            }
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return out == nullptr ? AxmlAttribute()
+                            : *out;
+    };
+    auto gen_theme = [&](ManifestDecl decl) {
+      Diagnostics d;
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, EmptyBindings(), d);
+      if (axml.empty() || d.has_errors()) return AxmlAttribute();
+      AxmlElement root;
+      Diagnostics d2;
+      if (!read_axml(axml, &root, d2)) return AxmlAttribute();
+      return theme_attr(root);
+    };
+    // Default theme (empty decl.theme) -> Reference 0x01030007.
+    {
+      AxmlAttribute t = gen_theme(BasicDecl());
+      Check(t.kind == AxmlAttribute::Kind::Reference &&
+                t.ref_value == 0x01030007 &&
+                t.value == "@android:style/Theme.NoTitleBar.Fullscreen",
+            "dint88: default theme is TYPE_REFERENCE 0x01030007");
+    }
+    // Known framework theme -> Reference with its id.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.theme = "@android:style/Theme.Light.NoTitleBar.Fullscreen";
+      AxmlAttribute t = gen_theme(decl);
+      Check(t.kind == AxmlAttribute::Kind::Reference &&
+                t.ref_value == 0x0103000e &&
+                t.value == "@android:style/Theme.Light.NoTitleBar.Fullscreen",
+            "dint88: framework theme Light.NoTitleBar.Fullscreen is "
+            "TYPE_REFERENCE 0x0103000e");
+    }
+    // Unknown framework theme -> string fallback (no crash).
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.theme = "@android:style/Theme.Foo";
+      AxmlAttribute t = gen_theme(decl);
+      Check(t.kind == AxmlAttribute::Kind::String &&
+                t.value == "@android:style/Theme.Foo",
+            "dint88: unknown framework theme falls back to string");
+    }
+    // App theme -> string (no resource table to resolve it to an id).
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.theme = "@style/Custom";
+      AxmlAttribute t = gen_theme(decl);
+      Check(t.kind == AxmlAttribute::Kind::String &&
+                t.value == "@style/Custom",
+            "dint88: app theme stays string");
+    }
+    // Direct AXML round-trip of a Reference attribute + lookups.
+    {
+      int32_t id = 0;
+      Check(FrameworkStyleId("Theme.NoTitleBar.Fullscreen", &id) &&
+                id == 0x01030007,
+            "dint88: FrameworkStyleId NoTitleBar.Fullscreen");
+      std::string nm;
+      Check(FrameworkStyleName(0x01030007, &nm) &&
+                nm == "@android:style/Theme.NoTitleBar.Fullscreen",
+            "dint88: FrameworkStyleName 0x01030007");
+      Check(!FrameworkStyleId("Theme.Foo", &id),
+            "dint88: FrameworkStyleId unknown name returns false");
+      Check(!FrameworkStyleName(0x01039999, &nm),
+            "dint88: FrameworkStyleName unknown id returns false");
+      AxmlElement root;
+      root.name = "manifest";
+      AxmlElement app;
+      app.name = "application";
+      app.attrs.push_back(AxmlAttribute::Reference(
+          kAndroidNamespace, "theme",
+          "@android:style/Theme.NoTitleBar.Fullscreen", 0x01030007));
+      root.children.push_back(app);
+      std::vector<uint8_t> bytes;
+      Diagnostics d;
+      Check(write_axml(root, &bytes, d) && !d.has_errors(),
+            "dint88: Reference AXML writes");
+      AxmlElement back;
+      Diagnostics d2;
+      Check(read_axml(bytes, &back, d2),
+            "dint88: Reference AXML parses back");
+      AxmlAttribute t = theme_attr(back);
+      Check(t.kind == AxmlAttribute::Kind::Reference &&
+                t.ref_value == 0x01030007 &&
+                t.value == "@android:style/Theme.NoTitleBar.Fullscreen",
+            "dint88: Reference AXML round-trips kind/id/name");
+    }
+  }
+
   printf("manifest: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }
