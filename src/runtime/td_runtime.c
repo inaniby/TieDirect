@@ -2328,12 +2328,14 @@ void td_on_permission_result(void* env, void* clazz, int64_t handle,
   if (!granted && perm_jstr != NULL) {
     // Permanent denial = denied and shouldShowRequestPermission-
     // Rationale == false (S2-N17). The rationale call needs the
-    // Activity instance (g_td_activity->clazz); without it the
-    // answer is unknowable and permanent stays false.
+    // Activity instance (td_activity_jobject() in both paths,
+    // D-INT-83: the old g_td_activity check left the Activity
+    // carrier with no instance here, so permanent denial was never
+    // detected); without it the answer is unknowable and permanent
+    // stays false.
     void* mid =
         td_jni_cached_method(TD_JNI_CACHE_SHOULD_SHOW_RATIONALE);
-    void* activity =
-        (g_td_activity != NULL) ? g_td_activity->clazz : NULL;
+    void* activity = td_activity_jobject();
     if (mid != NULL && activity != NULL) {
       unsigned char show =
           td_jni_call_boolean_method(env, activity, mid, perm_jstr);
@@ -3417,11 +3419,18 @@ void* td_jni_load_app_class(const char* dotted_name) {
   if (dotted_name == NULL || dotted_name[0] == '\0') return NULL;
   void* env = td_jni_env();
   if (env == NULL) return NULL;
-  if (g_td_activity == NULL) {
+  // D-INT-83: the activity object is td_activity_jobject() in both
+  // paths (native: g_td_activity->clazz; Activity: the stored global
+  // ref). Checking g_td_activity here left the Activity carrier with
+  // no way to load any app class: the $code holder load (CallCode
+  // lazy init) failed, so $code$0 never ran, and the JS bridge class
+  // registration failed with it.
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
     td_log(1, "load app class: no activity");
     return NULL;
   }
-  void* activity_class = g_td_activity->clazz;
+  void* activity_class = activity;
   void* class_class = td_jni_get_object_class(env, activity_class);
   if (td_jni_failed(env, class_class, "GetObjectClass (java/lang/Class)"))
     return NULL;
@@ -3612,11 +3621,17 @@ void* td_js_interface_wrap(void* handle, const TdString* simple_name) {
     td_log(1, "js interface wrap: no JNIEnv");
     return NULL;
   }
-  if (g_td_activity == NULL) {
+  // D-INT-83: same as td_jni_load_app_class above -- the activity
+  // object is td_activity_jobject() in both paths. Checking
+  // g_td_activity here made every JS interface wrap fail on the
+  // Activity carrier (the shadow instance was never built, so
+  // addJavascriptInterface got NULL and $code$0 never ran either).
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
     td_log(1, "js interface wrap: no activity");
     return NULL;
   }
-  void* activity_class = td_jni_get_object_class(env, g_td_activity->clazz);
+  void* activity_class = td_jni_get_object_class(env, activity);
   if (td_jni_failed(env, activity_class, "GetObjectClass (activity)"))
     return NULL;
   // Suffix swap: "<pkg>.TieDirectActivity" -> "<pkg>.<simple>".
