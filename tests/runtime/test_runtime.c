@@ -4460,6 +4460,86 @@ static void test_activity_carrier_destroy(void) {
   td_test_reset_activity();
 }
 
+// D-INT-83: Activity-carrier JS bridge + $code class load. The pure
+// Activity path has no ANativeActivity (g_td_activity == NULL), so
+// every runtime path that resolves the activity must go through
+// td_activity_jobject(). Before this fix, td_jni_load_app_class and
+// td_js_interface_wrap both checked g_td_activity and failed on this
+// path: the JS bridge class never registered, the wrap never built
+// the shadow instance, and the $code holder class never loaded -- so
+// $code$0 never ran (no setLayerType/clients/loadUrl) and the
+// WebView stayed an empty white view. The permission-rationale path
+// had the same shape (permanent denial never detected); it is not
+// asserted here (no fake rationale hook), only fixed alongside.
+static void test_activity_carrier_js_w83(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  td_test_reset_activity();  // pure Activity state: no native activity
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;  // device-loader model (D-INT-42)
+  g_register_natives_count = 0;
+  g_loadclass_fail = 0;
+  g_register_natives_ret = 0;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  void* env = g_fake_jni_env_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+
+  // No VM yet: both paths fail closed.
+  TdString bridge_name = make_td_string("JsBridge");
+  CHECK(td_js_interface_wrap(h1, &bridge_name) == NULL);
+  static const TdJNINativeMethod kJsMethods[] = {
+      {"nativeJs_greet", "(JLjava/lang/String;)Ljava/lang/String;",
+       (void*)js_greet_stub},
+      {"nativeJs_add", "(JII)I", (void*)js_add_stub},
+  };
+  CHECK(td_register_natives_for_class("com.example.demo.JsBridge",
+                                      kJsMethods, 2) == -1);
+
+  // JNI_OnLoad + td_activity_init: the activity is a jobject global
+  // ref; g_td_activity stays NULL on this path.
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(td_activity_jobject() != NULL);
+  // td_activity_init already drove the __td_js_methods table walk
+  // (once-guard): both table methods registered via load_app_class.
+  CHECK(fake_art_resolve(FAKE_JS_CLASS, "nativeJs_greet",
+                         "(JLjava/lang/String;)Ljava/lang/String;") ==
+        (void*)js_greet_stub);
+  CHECK(fake_art_resolve(FAKE_JS_CLASS, "nativeJs_add", "(JII)I") ==
+        (void*)js_add_stub);
+
+  // Direct: app-class load works on the Activity path.
+  int reg_before = g_register_natives_count;
+  CHECK(td_register_natives_for_class("com.example.demo.JsBridge",
+                                      kJsMethods, 2) == 2);
+  CHECK(g_register_natives_count == reg_before + 2);
+  CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_JS_CLASS);
+  CHECK(g_reg_native_clazz[reg_before + 1] == FAKE_JS_CLASS);
+
+  // Wrap: the DEX JS class is resolved by suffix swap from the
+  // activity class, <init>(J)V is called with the handle, the
+  // instance is held by global ref, and the global ref is returned.
+  int hold_before = td_js_interface_hold_count();
+  int new_before = g_new_object_count;
+  void* wrapped = td_js_interface_wrap(h1, &bridge_name);
+  CHECK(wrapped != NULL);
+  CHECK(wrapped == (void*)((uintptr_t)FAKE_NEW_OBJ + 0x1000));
+  CHECK(g_new_object_count == new_before + 1);
+  CHECK(g_new_object_method != NULL);  // <init>(J)V
+  CHECK(g_new_object_arg == h1);
+  CHECK(td_js_interface_hold_count() == hold_before + 1);
+
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_receiver();
+  td_test_reset_activity();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -4499,6 +4579,7 @@ int main(void) {
   test_activity_carrier_init();  // D-INT-80: Activity 载体入口
   test_activity_carrier_dispatch();  // D-INT-80: dispatch 触摸/按键
   test_activity_carrier_destroy();  // D-INT-80: nativeOnDestroy
+  test_activity_carrier_js_w83();  // D-INT-83: Activity 载体 JS 桥 + $code 类加载
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);
