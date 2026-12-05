@@ -135,6 +135,75 @@ def check_code_a_demo(work):
     return 0
 
 
+WEBVIEW_DEMO = os.path.join(REPO, "examples", "webview-demo")
+
+
+def check_webview_demo(work):
+    # 第 3 段 W10 + D-INT-84：WebView 演示工程（Activity 载体）。
+    # 断言：build-apk --carrier activity 退出 0；APK 存在且 verify-apk
+    # 通过；含 classes.dex 与 .so；DEX 含 $code$0/onCreate$td（合成
+    # 方法与用户体）与 D-INT-84 探针方法 getContentHeight/getLayerType；
+    # DEX 不含 setLayerType——D-INT-84 去掉的软件渲染层不得回来
+    # （回归 guard：软件层在本机上从未见效且是白屏首要嫌疑）。
+    print("=== WebView 演示工程（Activity 载体）===")
+    jar = find_android_jar()
+    if not jar:
+        print("E2E BLOCKED：找不到平台 android.jar（TIECC_ANDROID_JAR / "
+              "ANDROID_HOME / 内置回退均无），webview-demo 未执行。")
+        return 2
+    out_dir = os.path.join(work, "webview-out")
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", WEBVIEW_DEMO, "--out", out_dir,
+         "--android-jar", jar, "--carrier", "activity"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300)
+    print("--- webview-demo build-apk stdout ---")
+    print(p.stdout, end="")
+    print("--- webview-demo build-apk stderr ---")
+    print(p.stderr, end="")
+    if p.returncode != 0:
+        return fail(f"webview-demo build-apk 退出码 {p.returncode}")
+    apk = os.path.join(out_dir, "网页演示.apk")
+    if not os.path.isfile(apk):
+        return fail(f"webview-demo APK 不存在：{apk}")
+    size = os.path.getsize(apk)
+    sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+    print(f"webview-demo APK：{apk}（{size} 字节，SHA-256 {sha}）")
+    p = subprocess.run([TIECC, "verify-apk", apk],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    print("--- webview-demo verify-apk ---")
+    print(p.stdout, end="")
+    if p.returncode != 0:
+        return fail(f"webview-demo verify-apk 退出码 {p.returncode}")
+    try:
+        z = zipfile.ZipFile(apk)
+        names = z.namelist()
+        dex_bytes = z.read("classes.dex")
+    except Exception as e:
+        return fail(f"webview-demo APK 读失败：{e}")
+    if "classes.dex" not in names:
+        return fail(f"webview-demo APK 缺 classes.dex：{names}")
+    so = [n for n in names if n.startswith("lib/arm64-v8a/") and
+          n.endswith(".so")]
+    if not so:
+        return fail(f"webview-demo APK 缺 .so：{names}")
+    if "AndroidManifest.xml" not in names:
+        return fail(f"webview-demo APK 缺 AndroidManifest.xml：{names}")
+    strs = dex_strings(dex_bytes)
+    for want in ("$code$0", "onCreate$td", "getContentHeight",
+                 "getLayerType"):
+        if want not in strs:
+            return fail(f"webview-demo DEX 缺标识 {want}")
+    if "setLayerType" in strs:
+        return fail("webview-demo DEX 仍含 setLayerType：D-INT-84 去掉的"
+                    "软件渲染层不得回来")
+    print(f"webview-demo DEX：{len(strs)} 个字符串，含 $code$0、"
+          f"onCreate$td、getContentHeight、getLayerType，无 setLayerType；"
+          f".so：{so}")
+    return 0
+
+
 def main():
     work = tempfile.mkdtemp(prefix="tiecc-e2e-")
     out_dir = os.path.join(work, "out")
@@ -193,7 +262,10 @@ def main():
     rc = check_code_a_demo(work)
     if rc != 0:
         return rc
-    print("E2E PASS：问候 + @code A 演示均构建并自验通过")
+    rc = check_webview_demo(work)
+    if rc != 0:
+        return rc
+    print("E2E PASS：问候 + @code A 演示 + WebView 演示均构建并自验通过")
     return 0
 
 
