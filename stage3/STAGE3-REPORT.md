@@ -1,8 +1,8 @@
 # 第 3 阶段报告（@code 完整版 + DEX 扩展 + multidex + 资源/R 管线）
 
-> 状态：W12 全部通过（2026-12-05 20:28，V8–V19；V18 此机不可测已关闭），
-> W13 文档订正中，待合入 main。用户 2026-12-05 20:34 已批合入主线。
-> 设计已提交（`3803eab`），分支 `stage3-code-dex-resources`。
+> 状态：已合入 main（合并提交 `04631fa`，合入记录见末尾；W12 全部通过，
+> 2026-12-05 20:28，V8–V19；V18 此机不可测已关闭）。
+> 设计已提交（`3803eab`），分支 `stage3-code-dex-resources`（保留未删）。
 > 用户 2026-12-02 19:29 点“全按推荐开工”，P3-1–P3-8 全按推荐定。
 > W0 已过（见 `stage3/W0-PROBE-REPORT.md`）。
 
@@ -4314,3 +4314,13 @@ $code 如何向 DEX 侧交待状态（只传句柄/值、不传对象引用）�
 - **第 4 阶段待改**：`@指代类` 分隔符 `/` → `.`（用户 2026-12-05 20:38 定）。
 - **D-INT-89 存疑说法**：称“`$code$0` 与 D-INT-87 包逐字节同”与标记 iput 的存在矛盾，该说法存疑，勿再引用。
 - **@code 既有限制汇总**（W10 已记，终态仍在）：方法决议只查接收者本类方法、不走超类链（绕法：显式转型到超类）；CodeCall 接收者须为 #ref（绕法：先存 Java 局部变量）；方法调用结果直接赋给 `#字段` 会坏构建（TD-I-102，绕法：先存 Java 局部再赋值，布尔用 `if (局部)` 转 1/0）；`#this` 方法调用只在生命周期覆写里决议（事件 @code 里 `#this.setContentView` / `#this.getWindow()` 报 TD-I-102，DecorView 须经 `vw.getRootView()` 取；`准备界面()` 绕法即由此而来）；整数字面量作长整形实参须写 `5000L`（写 `5000` 报 TD-I-103）。`准备界面()` 经反汇编证实为空壳 no-op、非根因；长期干净修法是让 #this 在事件 @code 里也能决议、演示删掉 `准备界面()`（编译器改进项，非白屏修复）。
+
+## 合入记录：stage3-code-dex-resources → main（用户 2026-12-05 20:34 点确认）
+
+- 合并提交：`04631fa`（`merge stage3-code-dex-resources: 第 3 阶段 @code 完整版 + DEX 扩展 + multidex + 资源/R 管线（真机 V8–V19 全部通过，V18 此机不可测已关闭，全量 5368/5368）`，--no-ff 合并提交；分支 `stage3-code-dex-resources` 保留未删，与 stage0-probes/stage1-frontend-ir/stage2-dex-permissions 同例）。main 原为 `7234f07`（第 2 阶段合入点）。合并无冲突（main 自 `7234f07` 后无新提交）。
+- 合入前文档订正：`66e7f90`（W13 文档订正——D-INT-88/89/90/91/92/93/94 结论进报告 + 设计稿附录 D + DECISIONS.md P3 已定列补齐与 W13 新增决策 + 清单与测试说明 W12 最终结论）。
+- 合入后验证（main 上，2026-12-05）：重建通过（`tiecc 0.0.1-dev (IR v1, 04631fa)`，构建目录 `/tmp/tiedirect-s2`，VM 重启后重建）；全量套件 **5368/5368**，0 失败，0 跳过（native 1093、binding 164、cli 104、dex 2063、hir 48、ir 181、lexer 7、manifest 163、packaging 259、parser 9、permission 5、runtime 1074、sema 197、e2e 1；日志 `~/workspace/w13-runall-main.log`），与合入前基线（D-INT-94 时 5368/5368，`~/workspace/dint94-runall3.log`）一致，只涨不掉。
+- 合入后 webview-demo APK（main 上重打，`--carrier activity`）：**116,829 字节**，SHA-256 `292bbb28ac3dd8fe2056af92f74addbc7043ef8cc58a108f889f5c4a134f2dcf`——与合入前最终包（D-INT-94，`~/workspace/dint94/webview-demo-dint94-292bbb28.apk`）逐字节一致（合并提交本身无冲突消解改动，main 的代码树与分支尖端一致；调试密钥复用项目 `examples/webview-demo/.tie/debug.keystore`，故重打逐字节一致）。三重验证全过：tiecc verify-apk PASS；apksigner Verifies（v2 ✓、v3 ✓，v1 false 为自研签名既有形态）；aapt2 属性全对（package `com.example.webviewdemo`、minSdk=26、targetSdk=35、INTERNET、hasCode=true、versionCode=1、versionName=1.0）。
+- 真机结论：V8–V19 已在合入前最终包上全过（见 W12 真机验证总述一节；V18 此机不可测已关闭）；合入后未再真机重验（合入不改代码行为）。安卓原生窗口复测包（SHA `b71895a5…`）仍不能渲染，未修，见已知遗留。
+- 推送（Git Data API 的 gh_push.py，2026-12-05）：stage3-code-dex-resources 推 `cbe9df1`、`ce0e94e`、`66e7f90`（自远端 `60b3ba6` 起）；main 推合并提交 `04631fa`（自远端 `7234f07` 起）。推完用 gh_api.py 独立核对：远端 main `04631fa88f718ff7468f811961dd6b98afc8e0d8`、远端 stage3-code-dex-resources `66e7f906ba8502362ed4085c8a4cd2e03c046fe8`，与本地一致。
+- 附记：`tests/backend-aarch64/.build/harness` 与 `test_backend` 两个二进制在仓内已被跟踪（自第 1 阶段起），套件每次跑都会改动它们；合入后全量复验跑完已用 `git checkout` 恢复为合并提交版本、`harness_jni_null_mid` 已删（未入库）；本次合入把分支上的版本带进 main，属既有状态，未新增入库的构建产物（APK 与调试密钥仍不入库）。
