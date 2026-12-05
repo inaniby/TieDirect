@@ -1407,6 +1407,47 @@ void test_jni() {
   CHECK(saw_cbz_mid);
 }
 
+void test_dint90_code_call_fail_log() {
+  // D-INT-90: a $code (CallCode) JNI call that fails must log with the
+  // TieDirect tag, not only via ART ExceptionDescribe (invisible in a
+  // TieDirect-filtered logcat — the D-INT-89 device log showed no
+  // failure at all for a $code$0 that never ran). The emitter must
+  // reference td_log_code_call_fail once per fail block (method
+  // lookup + call threw = 2) for an app-class (CallCode) site, and
+  // never for a framework binding site.
+  auto count_fail_log = [](const CodeBuffer& buf) {
+    int n = 0;
+    for (const Reloc& r : buf.relocs()) {
+      if (r.symbol == "td_log_code_call_fail") ++n;
+    }
+    return n;
+  };
+  {
+    CodeBuffer buf;
+    JniCallSite site;
+    site.id = 10000;
+    site.use_app_class_loader = true;
+    site.method.class_binary_name = "Test/Holder$Code";
+    site.method.method_name = "$code$0";
+    site.method.descriptor = "(LTest/Holder;)V";
+    site.method.is_static = true;
+    site.method.return_type = ty(IrTypeKind::Void);
+    emit_jni_call(buf, site, 0, 1, {}, 0, 1, 2);
+    CHECK(count_fail_log(buf) == 2);
+  }
+  {
+    CodeBuffer buf;
+    JniCallSite site;
+    site.method.class_binary_name = "java/lang/System";
+    site.method.method_name = "gc";
+    site.method.descriptor = "()V";
+    site.method.is_static = true;
+    site.method.return_type = ty(IrTypeKind::Void);
+    emit_jni_call(buf, site, 0, 1, {}, 0, 1, 2);
+    CHECK(count_fail_log(buf) == 0);
+  }
+}
+
 void test_jni_null_mid(const std::string& out_dir) {
   // D-INT-49: build a module with one $code call (CallCode site 0)
   // and write it as jni_null_mid.o for the qemu harness in
@@ -2555,6 +2596,7 @@ int main(int argc, char** argv) {
   test_dex_backend();
   test_jni();
   test_jni_null_mid(out_dir);
+  test_dint90_code_call_fail_log();  // D-INT-90
   test_dint60_jni_cache_single_bss();  // D-INT-60
   test_stage2_native_wiring();
   test_activity_carrier_entry();  // D-INT-80: Activity 载体 JNI 入口

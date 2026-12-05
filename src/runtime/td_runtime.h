@@ -150,6 +150,15 @@ void td_panic_alloc(int32_t file_id, int32_t line);
 int32_t td_last_jni_error(void);
 void td_set_last_jni_error(int32_t code);
 
+// D-INT-90: log a $code (CallCode) JNI call failure with the TieDirect
+// tag. The generated CallCode sequence's fail paths otherwise only
+// print via ART ExceptionDescribe (a non-TieDirect tag), which is
+// invisible in a TieDirect-filtered logcat — the D-INT-89 device log
+// showed no failure at all for exactly this reason, even though the
+// $code$0 call never ran. reason: 1 = method lookup failed (NULL
+// global ref / NULL method ID), 2 = the call threw an exception.
+void td_log_code_call_fail(const char* method_name, int32_t reason);
+
 // Generic error code for unmapped Java exceptions (stage-1 §4.5:
 // td_jni_check_exception / td_jni_describe_exception already store 1;
 // stage-3 W2 shares the value — an @异常映射 entry may map to any

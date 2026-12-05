@@ -97,6 +97,14 @@ void* td_jni_load_app_class(const char* dotted_name) {
 
 void td_set_last_jni_error(int code) { g_last_jni_error = code; }
 
+// D-INT-90: the CallCode fail-path diagnostic. The real runtime logs
+// it with the TieDirect tag; the fake prints it so the harness can
+// assert the diagnostic fires when GetStaticMethodID returns NULL.
+void td_log_code_call_fail(const char* method_name, int32_t reason) {
+  printf("D-INT-90 DIAG code call %s failed reason %d\n",
+         method_name != NULL ? method_name : "?", reason);
+}
+
 // Entry-wrapper stubs (never called by this harness).
 void td_input_init(void) {}
 void td_set_activity_handle(void) {}

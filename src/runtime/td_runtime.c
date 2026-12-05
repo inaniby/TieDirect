@@ -521,6 +521,15 @@ int32_t td_last_jni_error(void) { return g_last_jni_error; }
 
 void td_set_last_jni_error(int32_t code) { g_last_jni_error = code; }
 
+// D-INT-90: log a $code (CallCode) JNI call failure with the TieDirect
+// tag (see td_runtime.h). The generated sequence already prints the
+// ART exception text via ExceptionDescribe, but that goes to a
+// non-TieDirect tag and is invisible in a TieDirect-filtered logcat.
+void td_log_code_call_fail(const char* method_name, int32_t reason) {
+  td_log(1, "code call %s failed: %s", method_name != NULL ? method_name : "?",
+         reason == 1 ? "method lookup failed" : "call threw");
+}
+
 // ---------------------------------------------------------------------------
 // JNI layer (stage 2, D-BE-12 / §4.5).
 //

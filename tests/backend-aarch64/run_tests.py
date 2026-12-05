@@ -293,6 +293,8 @@ def main():
               "null-mid harness exits 0 (no abort on NULL probe)")
         check("D-INT-49 PASS" in r.stdout,
               "null-mid harness: probe fails cleanly, call never made")
+        check("D-INT-90 DIAG code call $code$0 failed reason 1" in r.stdout,
+              "null-mid harness: D-INT-90 fail-path log fires (method lookup)")
         if "D-INT-49 PASS" not in r.stdout:
             print(f"  stdout was: {r.stdout!r} stderr: {r.stderr!r}")
 

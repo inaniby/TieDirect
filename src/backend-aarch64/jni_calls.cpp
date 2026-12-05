@@ -346,6 +346,18 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
   load_jni_function(buf, 0, jni_function_offset("ExceptionClear"));
   buf.blr(kScratchReg1);
+  // D-INT-90: a $code call that threw prints its ART text above, but
+  // that goes to a non-TieDirect tag and is invisible in a
+  // TieDirect-filtered logcat. Log the failure with the TieDirect
+  // tag too, so a silent $code (markers 0, no progress) can be told
+  // apart from a $code that never ran at all. Only for CallCode
+  // sites (use_app_class_loader); framework binding calls keep the
+  // old silent path.
+  if (site.use_app_class_loader) {
+    buf.adrp_add(0, ".rodata.str", method_name_offset);
+    buf.movz(1, 2, 0, false);  // reason 2 = call threw
+    buf.bl_symbol("td_log_code_call_fail");
+  }
   // td_set_last_jni_error(1): generic code (no mapping table in S1).
   buf.movz(0, 1, 0, false);
   buf.bl_symbol("td_set_last_jni_error");
@@ -365,6 +377,14 @@ void emit_jni_call(CodeBuffer& buf, const JniCallSite& site, unsigned env_reg,
   buf.ldr_imm(0, kStackPointerReg, 0, ir_type(IrTypeKind::Ptr));  // env
   load_jni_function(buf, 0, jni_function_offset("ExceptionClear"));
   buf.blr(kScratchReg1);
+  // D-INT-90: same TieDirect-tagged log as the call-threw block
+  // above (reason 1 = method lookup failed). A NULL GetStaticMethodID
+  // for an existing $code method is otherwise invisible.
+  if (site.use_app_class_loader) {
+    buf.adrp_add(0, ".rodata.str", method_name_offset);
+    buf.movz(1, 1, 0, false);  // reason 1 = method lookup failed
+    buf.bl_symbol("td_log_code_call_fail");
+  }
   // td_set_last_jni_error(1).
   buf.movz(0, 1, 0, false);
   buf.bl_symbol("td_set_last_jni_error");
