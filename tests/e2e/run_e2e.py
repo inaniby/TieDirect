@@ -56,6 +56,12 @@ def find_android_jar():
 
 def dex_strings(dex_bytes):
     # 最小 DEX 字符串表读取（仅核对 $code 方法名等标识，不作完整校验）。
+    # string_data_item：uleb128 的 utf16_size（UTF-16 码元数，不是
+    # 字节数）+ MUTF-8 字节 + NUL 终结。旧实现把 utf16_size 当字节数
+    # 切，含中文的标识（如 nativeJs_报告）会被截断成 nativeJs_�——
+    # D-INT-85 加中文断言时 e2e 误报“DEX 缺标识”。故按 NUL 终结读
+    # 字节（MUTF-8 里 NUL 只作终结符，字符 NUL 编作 0xC0 0x80），
+    # 再按 UTF-8 解码；ASCII 标识行为不变。
     import struct
     if len(dex_bytes) < 0x70 or dex_bytes[:4] != b"dex\n":
         return []
@@ -64,16 +70,16 @@ def dex_strings(dex_bytes):
     for i in range(n):
         so = struct.unpack_from("<I", dex_bytes, off + i * 4)[0]
         j = so
-        ln = 0
-        shift = 0
+        # 跳过 uleb128 的 utf16_size（只作格式存在，不用作字节数）。
         while j < len(dex_bytes):
             b = dex_bytes[j]
             j += 1
-            ln |= (b & 0x7F) << shift
             if not (b & 0x80):
                 break
-            shift += 7
-        out.append(dex_bytes[j:j + ln].decode("utf-8", "replace"))
+        end = dex_bytes.find(b"\x00", j)
+        if end < 0:
+            end = len(dex_bytes)
+        out.append(dex_bytes[j:end].decode("utf-8", "replace"))
     return out
 
 
