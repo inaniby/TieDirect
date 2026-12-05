@@ -263,10 +263,16 @@ def check_webview_demo(work):
                  # setOnApplyWindowInsetsListener 是调用链；statusBars/
                  # captionBar 是掩码（`|` 位运算）。
                  # D-INT-95：debug 标识——debug 构建的 DEX 含
-                 # addDebugBadge 方法与 "debug" 字符串（右上角标识）。
+                 # addDebugBadge 方法与 "DEBUG" 字符串（右上角缎带）。
+                 # D-INT-97：缎带重做为斜向红缎带 + 点按展开指标面板：
+                 # onClick（点缎带切换面板）与 doFrame（Choreographer
+                 # 帧采样）是三回调的另两项，setRotation 画 +45° 缎带，
+                 # "TieDirect Performance" 是面板标题。
                  "onApplyWindowInsets", "getInsets", "setTranslationY",
                  "requestApplyInsets", "setOnApplyWindowInsetsListener",
-                 "statusBars", "captionBar", "addDebugBadge", "debug"):
+                 "statusBars", "captionBar", "addDebugBadge", "DEBUG",
+                 "onClick", "doFrame", "setRotation",
+                 "TieDirect Performance"):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
     # D-INT-88：清单 theme 必须是 TYPE_REFERENCE 0x01030007
@@ -289,7 +295,8 @@ def check_webview_demo(work):
     print(f"webview-demo DEX：{len(strs)} 个字符串，含 $code$0、"
           f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告、"
           f"postDelayed、getLocationOnScreen、静态对照、度量体高、"
-          f"addDebugBadge、debug（D-INT-95 debug 标识），"
+          f"addDebugBadge、DEBUG、onClick、doFrame、setRotation、"
+          f"TieDirect Performance（D-INT-95/97 debug 标识），"
           f"无 setLayerType；清单 theme=TYPE_REFERENCE 0x01030007；"
           f".so：{so}")
     return 0

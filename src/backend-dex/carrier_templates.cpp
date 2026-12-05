@@ -2,6 +2,7 @@
 #include "backend-dex/carrier_templates.h"
 
 #include <algorithm>
+#include <cstring>  // D-INT-97：float 位模式（memcpy）
 #include <map>
 #include <set>
 #include <unordered_set>
@@ -44,6 +45,31 @@ constexpr uint16_t kOpInvokeSuper = 0x6f;    // 格式 35c
 constexpr uint16_t kOpInvokeDirect = 0x70;   // 格式 35c
 constexpr uint16_t kOpInvokeStatic = 0x71;   // 格式 35c
 constexpr uint16_t kOpIfNez = 0x39;          // if-nez (21t)，D-INT-80
+// D-INT-97：debug 缎带/面板合成方法新增 opcode（值对照 Dalvik 字节码
+// 规范，并与 dex_verify.cpp / ir_to_dalvik.cpp 两份表交叉核对一致）。
+constexpr uint16_t kOpConst = 0x14;          // const (31i)
+constexpr uint16_t kOpConstWide16 = 0x16;    // const-wide/16 (21s)
+constexpr uint16_t kOpCmpLong = 0x31;        // cmp-long (23x)
+constexpr uint16_t kOpIget = 0x52;           // iget (22c)
+constexpr uint16_t kOpIgetObject = 0x54;     // iget-object (22c)
+constexpr uint16_t kOpIputObject = 0x5b;     // iput-object (22c)
+constexpr uint16_t kOpNegFloat = 0x7f;       // neg-float (12x)
+constexpr uint16_t kOpIntToFloat = 0x82;     // int-to-float (12x)
+constexpr uint16_t kOpLongToInt = 0x84;      // long-to-int (12x)
+constexpr uint16_t kOpFloatToInt = 0x87;     // float-to-int (12x)
+constexpr uint16_t kOpAddInt = 0x90;         // add-int (23x)
+constexpr uint16_t kOpSubInt = 0x91;         // sub-int (23x)
+constexpr uint16_t kOpMulInt = 0x92;         // mul-int (23x)
+constexpr uint16_t kOpSubLong = 0x9c;        // sub-long (23x)
+constexpr uint16_t kOpAddFloat = 0xa6;       // add-float (23x)
+constexpr uint16_t kOpMulFloat = 0xa8;       // mul-float (23x)
+constexpr uint16_t kOpIfEq = 0x32;           // if-eq (22t)
+constexpr uint16_t kOpIfGe = 0x35;           // if-ge (22t)
+constexpr uint16_t kOpIfGez = 0x3b;          // if-gez (21t)
+constexpr uint16_t kOpIfLtz = 0x3a;          // if-ltz (21t)
+constexpr uint16_t kOpIfEqz = 0x38;          // if-eqz (21t)
+constexpr uint16_t kOpOrInt = 0x96;          // or-int (23x)
+constexpr uint16_t kOpGoto16 = 0x29;         // goto/16 (20t)，D-INT-97
 
 constexpr uint32_t kAccPublic = 0x1;
 constexpr uint32_t kAccPrivate = 0x2;
@@ -112,6 +138,31 @@ uint16_t const16_unit0(int reg_a) {
 // 0x41800000 → 0x4180，0xFFFF0000 → 0xFFFF）。
 uint16_t const_high16_unit0(int reg_a) {
   return static_cast<uint16_t>(kOpConstHigh16 | (reg_a << 8));
+}
+// 31i 格式（const，D-INT-97）：3 个码元，unit0 = opcode | (A << 8)，
+// unit1 = 32 位值的低 16 位，unit2 = 高 16 位（全 32 位字面量，如
+// 0xFF9B2634 缎带色，const/high16 写不出低 16 位非零的值）。
+uint16_t const_unit0(int reg_a) {
+  return static_cast<uint16_t>(kOpConst | (reg_a << 8));
+}
+// 21s 格式（const-wide/16，D-INT-97）：2 个码元，unit0 = opcode |
+// (A << 8)，unit1 = 16 位有符号字面量（宽寄存器对 A/A+1）。
+uint16_t const_wide16_unit0(int reg_a) {
+  return static_cast<uint16_t>(kOpConstWide16 | (reg_a << 8));
+}
+// 23x 格式（binop，D-INT-97）：2 个码元，unit0 = opcode | (AA << 8)，
+// unit1 = BB | (CC << 8)。AA = dest，BB = lhs，CC = rhs；三者均为
+// 8 位字段，无需 4 位 legalize。宽操作数须为偶对齐的寄存器对。
+void emit23x(std::vector<uint16_t>& code, uint16_t op, int dest, int lhs,
+             int rhs) {
+  code.push_back(static_cast<uint16_t>(op | (dest << 8)));
+  code.push_back(static_cast<uint16_t>(lhs | (rhs << 8)));
+}
+// 22t 格式（if-eq/if-ge 等双寄存器分支，D-INT-97）：2 个码元，
+// unit0 = opcode | (A << 8) | (B << 12)，unit1 = 有符号 16 位偏移，
+// 相对分支指令自身地址（offset = target - branch_pc，与 21t 一致）。
+uint16_t branch22t_unit0(uint16_t opcode, int reg_a, int reg_b) {
+  return static_cast<uint16_t>(opcode | (reg_a << 8) | (reg_b << 12));
 }
 
 // ---- 描述符解析 ----
@@ -978,129 +1029,763 @@ CarrierMethod build_on_receive_method(const std::string& receiver_desc,
   return m;
 }
 
-// ---- D-INT-95：debug 标识合成方法体 ----
-// Activity 载体专属：新建一个 TextView（文字 "debug"、红色、16sp、
-// 半透明黑底），以 FrameLayout.LayoutParams(WRAP_CONTENT,
-// WRAP_CONTENT) + gravity TOP|RIGHT（0x35）经 addContentView 挂到窗口
-// 内容之上，显示在界面右上角。只在 debug 构建时生成（build_carriers
-// 的 debug_build）；正式版构建不生成本方法、onCreate 也不调它，DEX
-// 里不含 "debug" 字符串。
-// 寄存器：registers_size=4、ins_size=1（this = v3，DEX 的 ins 规则：
-// ins 寄存器是最后 ins_size 个）；v0 = TextView，v1 = LayoutParams，
-// v2 = 临时（字符串/常量）；outs_size=3（<init>(II)V 与 addContentView
-// 均为 3 参）。方法为 private——不是平台覆写，verify_carrier_platform
-// 另有 D-INT-95 豁免（见该函数）；否则平台核对会因 Activity 上无此
-// 方法而报 BND-134、整类被擦除。
+// ---- D-INT-95/97：debug 标识合成方法体 ----
+// D-INT-95 的旧形态（普通红字 TextView "debug"）已由 D-INT-97 重做
+// 为斜向红缎带 + 点按展开指标面板（见下 build_debug_badge_method 的
+// D-INT-97 注释）。方法为 private——不是平台覆写，
+// verify_carrier_platform 另有 D-INT-95 豁免（见该函数）；否则平台
+// 核对会因 Activity 上无此方法而报 BND-134、整类被擦除。
+// ---- D-INT-97：debug 缎带/面板合成方法的 Dalvik 发射辅助 ----
+// 只把一条指令 + 对应 fixup 写进 CarrierMethod.code；寄存器分配由
+// 调用方按固定布局管理（this 在最高位，低位为临时与持久引用）。
+// fixup 位置恒为引用占位（0x0000）所在的码元下标（与 D-INT-95 旧体
+// 的约定一致）：先推指令首码元，再以当前 code.size() 为占位下标记
+// fixup，最后推 0x0000。分支占位由调用方在体完成事后按
+// target - branch_pc 回填 16 位有符号偏移（branch_pc = 偏移码元
+// 下标 - 1）。
+struct DbgEmitter {
+  CarrierMethod& m;
+  std::vector<uint16_t>& code;
+  explicit DbgEmitter(CarrierMethod& method) : m(method), code(method.code) {}
+
+  void new_instance(int reg, const std::string& type) {
+    code.push_back(field22c_unit0(kOpNewInstance, reg, 0));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Type,
+                                       static_cast<uint32_t>(code.size()),
+                                       "", "", "", type});
+    code.push_back(0x0000);
+  }
+  void const_string(int reg, const std::string& s) {
+    code.push_back(reg11x(kOpConstString, reg));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::String,
+                                       static_cast<uint32_t>(code.size()),
+                                       "", "", "", s});
+    code.push_back(0x0000);
+  }
+  // int 字面量：[-8,7] 用 const/4，[-32768,32767] 用 const/16，
+  // 其余用 const（31i，全 32 位）。
+  void const_int(int reg, int32_t v) {
+    if (v >= -8 && v <= 7) {
+      code.push_back(const4_unit0(reg, v));
+    } else if (v >= -32768 && v <= 32767) {
+      code.push_back(const16_unit0(reg));
+      code.push_back(static_cast<uint16_t>(v & 0xFFFF));
+    } else {
+      code.push_back(const_unit0(reg));
+      code.push_back(static_cast<uint16_t>(v & 0xFFFF));
+      code.push_back(static_cast<uint16_t>((v >> 16) & 0xFFFF));
+    }
+  }
+  // float 字面量：低 16 位为 0 用 const/high16，否则用 const（31i）。
+  void const_float(int reg, float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0xFFFFu) == 0) {
+      code.push_back(const_high16_unit0(reg));
+      code.push_back(static_cast<uint16_t>((bits >> 16) & 0xFFFF));
+    } else {
+      code.push_back(const_unit0(reg));
+      code.push_back(static_cast<uint16_t>(bits & 0xFFFF));
+      code.push_back(static_cast<uint16_t>((bits >> 16) & 0xFFFF));
+    }
+  }
+  void const_wide16(int reg, int16_t v) {
+    code.push_back(const_wide16_unit0(reg));
+    code.push_back(static_cast<uint16_t>(v));
+  }
+  // invoke-*（35c）：regs 为参数寄存器列表（含 this 在内，0–5 个）。
+  // 5 个参数时第 5 个寄存器进 unit0 的 G 位（bits 8–11）。
+  void invoke(uint16_t op, const std::string& cls, const std::string& name,
+              const std::string& proto, std::vector<int> regs) {
+    int n = static_cast<int>(regs.size());
+    int g = (n == 5) ? regs[4] : 0;
+    code.push_back(invoke_unit0(op, n, g));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                       static_cast<uint32_t>(code.size()),
+                                       cls, name, proto, ""});
+    code.push_back(0x0000);
+    int c = n > 0 ? regs[0] : 0;
+    int d = n > 1 ? regs[1] : 0;
+    int e = n > 2 ? regs[2] : 0;
+    int f = n > 3 ? regs[3] : 0;
+    code.push_back(invoke_unit2(c, d, e, f));
+  }
+  void field_get(uint16_t op, int dst, int obj, const std::string& cls,
+                 const std::string& name, const std::string& type) {
+    code.push_back(field22c_unit0(op, dst, obj));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field,
+                                       static_cast<uint32_t>(code.size()),
+                                       cls, name, type, ""});
+    code.push_back(0x0000);
+  }
+  void field_put(uint16_t op, int src, int obj, const std::string& cls,
+                 const std::string& name, const std::string& type) {
+    code.push_back(field22c_unit0(op, src, obj));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field,
+                                       static_cast<uint32_t>(code.size()),
+                                       cls, name, type, ""});
+    code.push_back(0x0000);
+  }
+  void move_result(uint16_t op, int reg) {
+    code.push_back(reg11x(op, reg));
+  }
+  void binop(uint16_t op, int dest, int lhs, int rhs) {
+    emit23x(code, op, dest, lhs, rhs);
+  }
+  void convert(uint16_t op, int dst, int src) {
+    code.push_back(move12x(op, dst, src));
+  }
+  // 21t 分支占位：返回偏移码元下标（调用方事后回填）。
+  uint32_t branch21t(uint16_t op, int reg) {
+    code.push_back(branch21t_unit0(op, reg));
+    uint32_t off_idx = static_cast<uint32_t>(code.size());
+    code.push_back(0x0000);
+    return off_idx;
+  }
+  // 22t 分支占位：同上（双寄存器）。
+  uint32_t branch22t(uint16_t op, int a, int b) {
+    code.push_back(branch22t_unit0(op, a, b));
+    uint32_t off_idx = static_cast<uint32_t>(code.size());
+    code.push_back(0x0000);
+    return off_idx;
+  }
+  // goto/16 占位：返回偏移码元下标（调用方事后回填；单出口方法用
+  // 它跳到共享的 return，校验项 63 禁 return 之后仍有指令）。
+  uint32_t goto16() {
+    code.push_back(kOpGoto16);
+    uint32_t off_idx = static_cast<uint32_t>(code.size());
+    code.push_back(0x0000);
+    return off_idx;
+  }
+  // 回填分支偏移：offset = target_pc - branch_pc，
+  // branch_pc = 偏移码元下标 - 1（分支指令首码元）。
+  void patch_branch(uint32_t off_idx, uint32_t target_pc) {
+    uint32_t branch_pc = off_idx - 1;
+    int32_t off = static_cast<int32_t>(target_pc) -
+                  static_cast<int32_t>(branch_pc);
+    code[off_idx] = static_cast<uint16_t>(off & 0xFFFF);
+  }
+};
+
+// ---- D-INT-97：debug 标识重做为斜向红缎带 + 点按展开指标面板 ----
+// 对照 AsterUI/HuxerUI 的 DebugRibbon + DebugPanel（见
+// ~/workspace/projects/AsterUI/tests/debug_overlay_test.ast）：
+// 缎带 104×16 dp、色 0xFF9B2634（RGB 155,38,52）、+45° 顺时针、白字
+// DEBUG 11sp、中心 (W-30dp, 30dp)；面板 288×208 dp、右下 16dp 边距、
+// 暗底 #11161F、头（绿点 + TieDirect Performance + LIVE）+ 2×2 指
+// 标卡（FPS/FRAME/BLIT/CMDS）+ 脚注。点缎带切换面板展开/收起（
+// onClick），缎带/面板外点按穿透到底层（面板为 GONE 时不占位）。
+// 密度换算：dp 值 × DisplayMetrics.density（160dpi 基准，不写死像素）。
+// 标题栏遮挡（D-INT-96 真机：徽章在窗口最顶端被系统 caption bar 盖
+// 住看不见）：缎带初始 translationY 只含 22dp，insets 到达后
+// onApplyWindowInsets 再加 statusBars + captionBar 的 top（与
+// D-INT-94 的 WebView 同款做法）；面板同理按 navigationBars 的
+// bottom 上抬。监听器在缎带与面板字段都已存好之后才挂，避免回调时
+// 字段仍为 null。
+// 寄存器布局：v15=this；v0=当前 View；v1=当前 LayoutParams；
+// v2/v3=临时；v4=DisplayMetrics；v5=density（float）；v6=面板；
+// v7=行；v8=卡；v9=缎带；v10=宽 px；v11=高 px；v12=临时 float；
+// v13/v14=临时 int。outs_size=5（setPadding 为 5 参）。
 CarrierMethod build_debug_badge_method(const std::string& activity_desc,
                                        uint32_t debug_line) {
   CarrierMethod m;
   m.name = "addDebugBadge";
   m.descriptor = "()V";
   m.access_flags = kAccPrivate;
-  m.registers_size = 4;
+  m.registers_size = 16;
   m.ins_size = 1;
-  m.outs_size = 3;
+  m.outs_size = 5;
   m.debug_line = debug_line;
-  // fixup 位置恒为引用占位（0x0000）所在的码元下标：先推指令首码元，
-  // 再以当前 m.code.size() 为占位下标记 fixup，最后推 0x0000。
-  // new-instance v0, Landroid/widget/TextView;
-  m.code.push_back(field22c_unit0(kOpNewInstance, 0, 0));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Type,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     "", "", "", "Landroid/widget/TextView;"});
-  m.code.push_back(0x0000);
-  // invoke-direct {v0, v3}, TextView.<init>(Context)V（v3 = this，作 Context）
-  m.code.push_back(invoke_unit0(kOpInvokeDirect, 2, 0));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     "Landroid/widget/TextView;", "<init>",
-                                     "(Landroid/content/Context;)V", ""});
-  m.code.push_back(0x0000);
-  m.code.push_back(invoke_unit2(0, 3, 0, 0));
-  // const-string v2, "debug"
-  m.code.push_back(reg11x(kOpConstString, 2));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::String,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     "", "", "", "debug"});
-  m.code.push_back(0x0000);
-  // invoke-virtual {v0, v2}, TextView.setText(CharSequence)V
-  m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     "Landroid/widget/TextView;", "setText",
-                                     "(Ljava/lang/CharSequence;)V", ""});
-  m.code.push_back(0x0000);
-  m.code.push_back(invoke_unit2(0, 2, 0, 0));
-  // const/high16 v2, 0x4180（16.0f）；invoke-virtual {v0, v2} setTextSize(F)V
-  m.code.push_back(const_high16_unit0(2));
-  m.code.push_back(0x4180);
-  m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     "Landroid/widget/TextView;", "setTextSize",
-                                     "(F)V", ""});
-  m.code.push_back(0x0000);
-  m.code.push_back(invoke_unit2(0, 2, 0, 0));
-  // const/high16 v2, 0xFFFF（0xFFFF0000 红）；invoke-virtual {v0, v2} setTextColor(I)V
-  m.code.push_back(const_high16_unit0(2));
-  m.code.push_back(0xFFFF);
-  m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     "Landroid/widget/TextView;", "setTextColor",
-                                     "(I)V", ""});
-  m.code.push_back(0x0000);
-  m.code.push_back(invoke_unit2(0, 2, 0, 0));
-  // const/high16 v2, 0x8800（0x88000000 半透明黑底）；
-  // invoke-virtual {v0, v2} View.setBackgroundColor(I)V
-  m.code.push_back(const_high16_unit0(2));
-  m.code.push_back(0x8800);
-  m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     "Landroid/view/View;", "setBackgroundColor",
-                                     "(I)V", ""});
-  m.code.push_back(0x0000);
-  m.code.push_back(invoke_unit2(0, 2, 0, 0));
-  // new-instance v1, Landroid/widget/FrameLayout$LayoutParams;
-  m.code.push_back(field22c_unit0(kOpNewInstance, 1, 0));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Type,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     "", "", "",
-                                     "Landroid/widget/FrameLayout$LayoutParams;"});
-  m.code.push_back(0x0000);
-  // const/4 v2, -2（WRAP_CONTENT）；
-  // invoke-direct {v1, v2, v2}, FrameLayout$LayoutParams.<init>(II)V
-  m.code.push_back(const4_unit0(2, -2));
-  m.code.push_back(invoke_unit0(kOpInvokeDirect, 3, 0));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     "Landroid/widget/FrameLayout$LayoutParams;",
-                                     "<init>", "(II)V", ""});
-  m.code.push_back(0x0000);
-  m.code.push_back(invoke_unit2(1, 2, 2, 0));
-  // const/16 v2, 0x35（Gravity.TOP|Gravity.RIGHT）；
-  // iput v2, v1, FrameLayout$LayoutParams.gravity:I
-  m.code.push_back(const16_unit0(2));
-  m.code.push_back(0x0035);
-  m.code.push_back(field22c_unit0(kOpIput, 2, 1));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     "Landroid/widget/FrameLayout$LayoutParams;",
-                                     "gravity", "I", ""});
-  m.code.push_back(0x0000);
-  // invoke-virtual {v3, v0, v1},
-  // Activity.addContentView(View, ViewGroup.LayoutParams)V
-  m.code.push_back(invoke_unit0(kOpInvokeVirtual, 3, 0));
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
-                                     static_cast<uint32_t>(m.code.size()),
-                                     activity_desc, "addContentView",
-                                     "(Landroid/view/View;"
-                                     "Landroid/view/ViewGroup$LayoutParams;)V",
-                                     ""});
-  m.code.push_back(0x0000);
-  m.code.push_back(invoke_unit2(3, 0, 1, 0));
-  m.code.push_back(kOpReturnVoid);
+  DbgEmitter e(m);
+  const std::string& ad = activity_desc;
+  const int32_t kWhite = static_cast<int32_t>(0xFFFFFFFFu);
+  const int32_t kRibbonBg = static_cast<int32_t>(0xFF9B2634u);
+  const int32_t kPanelBg = static_cast<int32_t>(0xF711161Fu);
+  const int32_t kCardBg = static_cast<int32_t>(0x11FFFFFFu);
+  const int32_t kGreen = static_cast<int32_t>(0xFF43D17Du);
+  const int32_t kBlue = static_cast<int32_t>(0xFF5C9EFFu);
+  const int32_t kOrange = static_cast<int32_t>(0xFFFFB74Du);
+  const int32_t kPurple = static_cast<int32_t>(0xFFBA84FFu);
+  const int32_t kSecondary = static_cast<int32_t>(0xFFA4AEBEu);
+  // dp→px（int）：v12 = dp * density；dst = (int)v12。
+  auto dp_px = [&](int dst, float dp) {
+    e.const_float(12, dp);
+    e.binop(kOpMulFloat, 12, 12, 5);
+    e.convert(kOpFloatToInt, dst, 12);
+  };
+  // 新建 TextView（v0），设文本/字号（sp）/颜色。
+  auto new_text = [&](const char* text, float size_sp, int32_t color) {
+    e.new_instance(0, "Landroid/widget/TextView;");
+    e.invoke(kOpInvokeDirect, "Landroid/widget/TextView;", "<init>",
+             "(Landroid/content/Context;)V", {0, 15});
+    e.const_string(2, text);
+    e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setText",
+             "(Ljava/lang/CharSequence;)V", {0, 2});
+    e.const_float(2, size_sp);
+    e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setTextSize",
+             "(F)V", {0, 2});
+    e.const_int(2, color);
+    e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setTextColor",
+             "(I)V", {0, 2});
+  };
+  // 新建 LinearLayout$LayoutParams（v1）：(w_reg, h_reg)。
+  auto new_ll_lp = [&](int w_reg, int h_reg) {
+    e.new_instance(1, "Landroid/widget/LinearLayout$LayoutParams;");
+    e.invoke(kOpInvokeDirect, "Landroid/widget/LinearLayout$LayoutParams;",
+             "<init>", "(II)V", {1, w_reg, h_reg});
+  };
+  // 新建 LinearLayout$LayoutParams（v1）：(w_reg, h_reg, weight)。
+  auto new_ll_lp_w = [&](int w_reg, int h_reg, float weight) {
+    e.new_instance(1, "Landroid/widget/LinearLayout$LayoutParams;");
+    e.const_float(12, weight);
+    e.invoke(kOpInvokeDirect, "Landroid/widget/LinearLayout$LayoutParams;",
+             "<init>", "(IIF)V", {1, w_reg, h_reg, 12});
+  };
+  // 新建 FrameLayout$LayoutParams（v1）：(w_reg, h_reg, gravity)。
+  auto new_fl_lp = [&](int w_reg, int h_reg, int gravity) {
+    e.new_instance(1, "Landroid/widget/FrameLayout$LayoutParams;");
+    e.const_int(2, gravity);
+    e.invoke(kOpInvokeDirect, "Landroid/widget/FrameLayout$LayoutParams;",
+             "<init>", "(III)V", {1, w_reg, h_reg, 2});
+  };
+  // addView(parent, child, v1)。
+  auto add_view = [&](int parent, int child) {
+    e.invoke(kOpInvokeVirtual, "Landroid/view/ViewGroup;", "addView",
+             "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
+             {parent, child, 1});
+  };
+  // 置 MarginLayoutParams 字段（v1 为 LayoutParams，值在 v13）。
+  auto set_margin = [&](const char* name) {
+    e.field_put(kOpIput, 13, 1,
+                "Landroid/view/ViewGroup$MarginLayoutParams;", name, "I");
+  };
+  // 指标卡（v8）：label/value/detail 三行；value_field/detail_field
+  // 非空时把对应 TextView 存进载体字段（供 doFrame 更新）。
+  auto build_card = [&](const char* label, int32_t label_color,
+                        const char* value, const char* detail,
+                        const char* value_field, const char* detail_field) {
+    e.new_instance(8, "Landroid/widget/LinearLayout;");
+    e.invoke(kOpInvokeDirect, "Landroid/widget/LinearLayout;", "<init>",
+             "(Landroid/content/Context;)V", {8, 15});
+    e.const_int(2, 1);  // VERTICAL
+    e.invoke(kOpInvokeVirtual, "Landroid/widget/LinearLayout;",
+             "setOrientation", "(I)V", {8, 2});
+    e.const_int(2, kCardBg);
+    e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setBackgroundColor",
+             "(I)V", {8, 2});
+    dp_px(13, 12.0f);
+    e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setPadding",
+             "(IIII)V", {8, 13, 13, 13, 13});
+    new_text(label, 10.0f, label_color);
+    e.const_int(13, -1);
+    e.const_int(14, -2);
+    new_ll_lp(13, 14);
+    add_view(8, 0);
+    new_text(value, 18.0f, kWhite);
+    if (value_field != nullptr) {
+      e.field_put(kOpIputObject, 0, 15, ad, value_field,
+                  "Landroid/widget/TextView;");
+    }
+    e.const_int(13, -1);
+    e.const_int(14, -2);
+    new_ll_lp(13, 14);
+    add_view(8, 0);
+    new_text(detail, 10.0f, kSecondary);
+    if (detail_field != nullptr) {
+      e.field_put(kOpIputObject, 0, 15, ad, detail_field,
+                  "Landroid/widget/TextView;");
+    }
+    e.const_int(13, -1);
+    e.const_int(14, -2);
+    new_ll_lp(13, 14);
+    add_view(8, 0);
+  };
+  // ---- 密度与视口 ----
+  e.invoke(kOpInvokeVirtual, "Landroid/content/Context;", "getResources",
+           "()Landroid/content/res/Resources;", {15});
+  e.move_result(kOpMoveResultObject, 4);
+  e.invoke(kOpInvokeVirtual, "Landroid/content/res/Resources;",
+           "getDisplayMetrics", "()Landroid/util/DisplayMetrics;", {4});
+  e.move_result(kOpMoveResultObject, 4);
+  e.field_get(kOpIget, 5, 4, "Landroid/util/DisplayMetrics;", "density",
+              "F");
+  e.field_get(kOpIget, 10, 4, "Landroid/util/DisplayMetrics;", "widthPixels",
+              "I");
+  e.field_get(kOpIget, 11, 4, "Landroid/util/DisplayMetrics;", "heightPixels",
+              "I");
+  e.field_put(kOpIput, 5, 15, ad, "__td_dbg_density", "F");
+  // ---- 缎带 (v9)：104×16 dp，+45°，白字 DEBUG ----
+  e.new_instance(9, "Landroid/widget/TextView;");
+  e.invoke(kOpInvokeDirect, "Landroid/widget/TextView;", "<init>",
+           "(Landroid/content/Context;)V", {9, 15});
+  e.const_string(2, "DEBUG");
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setText",
+           "(Ljava/lang/CharSequence;)V", {9, 2});
+  e.const_float(2, 11.0f);
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setTextSize",
+           "(F)V", {9, 2});
+  e.const_int(2, kWhite);
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setTextColor",
+           "(I)V", {9, 2});
+  e.const_int(2, kRibbonBg);
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setBackgroundColor",
+           "(I)V", {9, 2});
+  e.const_int(2, 0x11);  // Gravity.CENTER
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setGravity",
+           "(I)V", {9, 2});
+  e.const_float(2, 45.0f);
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setRotation",
+           "(F)V", {9, 2});
+  // translationX = 22dp（中心 x = W-30dp）；translationY 初值 22dp
+  // （中心 y = 30dp；insets 到达后 onApplyWindowInsets 再加 top）。
+  e.const_float(12, 22.0f);
+  e.binop(kOpMulFloat, 12, 12, 5);
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationX",
+           "(F)V", {9, 12});
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationY",
+           "(F)V", {9, 12});
+  dp_px(13, 104.0f);
+  dp_px(14, 16.0f);
+  new_fl_lp(13, 14, 0x35);  // TOP|RIGHT
+  e.invoke(kOpInvokeVirtual, ad, "addContentView",
+           "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
+           {15, 9, 1});
+  e.field_put(kOpIputObject, 9, 15, ad, "__td_dbg_ribbon",
+              "Landroid/view/View;");
+  // ---- 面板 (v6)：288×208 dp，右下 16dp 边距，初始 GONE ----
+  e.new_instance(6, "Landroid/widget/LinearLayout;");
+  e.invoke(kOpInvokeDirect, "Landroid/widget/LinearLayout;", "<init>",
+           "(Landroid/content/Context;)V", {6, 15});
+  e.const_int(2, 1);  // VERTICAL
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/LinearLayout;",
+           "setOrientation", "(I)V", {6, 2});
+  e.const_int(2, kPanelBg);
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setBackgroundColor",
+           "(I)V", {6, 2});
+  dp_px(13, 12.0f);
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setPadding",
+           "(IIII)V", {6, 13, 13, 13, 13});
+  e.const_int(2, 8);  // GONE
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setVisibility",
+           "(I)V", {6, 2});
+  dp_px(13, 288.0f);
+  dp_px(14, 208.0f);
+  new_fl_lp(13, 14, 0x55);  // BOTTOM|RIGHT
+  e.invoke(kOpInvokeVirtual, ad, "addContentView",
+           "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
+           {15, 6, 1});
+  e.field_put(kOpIputObject, 6, 15, ad, "__td_dbg_panel",
+              "Landroid/view/View;");
+  // ---- 头 (v7)：绿点 + 标题 + LIVE ----
+  e.new_instance(7, "Landroid/widget/LinearLayout;");
+  e.invoke(kOpInvokeDirect, "Landroid/widget/LinearLayout;", "<init>",
+           "(Landroid/content/Context;)V", {7, 15});
+  e.const_int(2, 0);  // HORIZONTAL
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/LinearLayout;",
+           "setOrientation", "(I)V", {7, 2});
+  e.const_int(2, 0x10);  // CENTER_VERTICAL（绿点与标题纵向居中）
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/LinearLayout;", "setGravity",
+           "(I)V", {7, 2});
+  // 绿点 8×8 dp
+  e.new_instance(0, "Landroid/view/View;");
+  e.invoke(kOpInvokeDirect, "Landroid/view/View;", "<init>",
+           "(Landroid/content/Context;)V", {0, 15});
+  e.const_int(2, kGreen);
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setBackgroundColor",
+           "(I)V", {0, 2});
+  dp_px(13, 8.0f);
+  dp_px(14, 8.0f);
+  new_ll_lp(13, 14);
+  add_view(7, 0);
+  // 标题（weight 1，把 LIVE 推到右端）
+  new_text("TieDirect Performance", 14.0f, kWhite);
+  e.const_int(13, 0);
+  e.const_int(14, -2);
+  new_ll_lp_w(13, 14, 1.0f);
+  add_view(7, 0);
+  // LIVE
+  new_text("LIVE", 9.0f, kGreen);
+  e.const_int(13, -2);
+  e.const_int(14, -2);
+  new_ll_lp(13, 14);
+  add_view(7, 0);
+  // 头加入面板
+  e.const_int(13, -1);
+  e.const_int(14, -2);
+  new_ll_lp(13, 14);
+  add_view(6, 7);
+  // ---- 行 1 (v7)：FPS + FRAME ----
+  e.new_instance(7, "Landroid/widget/LinearLayout;");
+  e.invoke(kOpInvokeDirect, "Landroid/widget/LinearLayout;", "<init>",
+           "(Landroid/content/Context;)V", {7, 15});
+  e.const_int(2, 0);  // HORIZONTAL
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/LinearLayout;",
+           "setOrientation", "(I)V", {7, 2});
+  build_card("FPS", kGreen, "Idle", "Painted frames/s", "__td_dbg_tv_fps",
+             nullptr);
+  e.const_int(13, 0);
+  e.const_int(14, -2);
+  new_ll_lp_w(13, 14, 1.0f);
+  add_view(7, 8);
+  build_card("FRAME", kBlue, "--", "No painted frames", "__td_dbg_tv_frame",
+             "__td_dbg_tv_framed");
+  e.const_int(13, 0);
+  e.const_int(14, -2);
+  new_ll_lp_w(13, 14, 1.0f);
+  dp_px(13, 8.0f);
+  set_margin("leftMargin");
+  add_view(7, 8);
+  e.const_int(13, -1);
+  e.const_int(14, -2);
+  new_ll_lp(13, 14);
+  dp_px(13, 8.0f);
+  set_margin("topMargin");
+  add_view(6, 7);
+  // ---- 行 2 (v7)：BLIT + CMDS ----
+  e.new_instance(7, "Landroid/widget/LinearLayout;");
+  e.invoke(kOpInvokeDirect, "Landroid/widget/LinearLayout;", "<init>",
+           "(Landroid/content/Context;)V", {7, 15});
+  e.const_int(2, 0);  // HORIZONTAL
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/LinearLayout;",
+           "setOrientation", "(I)V", {7, 2});
+  build_card("BLIT", kOrange, "--", "blit frames", nullptr, nullptr);
+  e.const_int(13, 0);
+  e.const_int(14, -2);
+  new_ll_lp_w(13, 14, 1.0f);
+  add_view(7, 8);
+  build_card("CMDS", kPurple, "--", "draw commands", nullptr, nullptr);
+  e.const_int(13, 0);
+  e.const_int(14, -2);
+  new_ll_lp_w(13, 14, 1.0f);
+  dp_px(13, 8.0f);
+  set_margin("leftMargin");
+  add_view(7, 8);
+  e.const_int(13, -1);
+  e.const_int(14, -2);
+  new_ll_lp(13, 14);
+  dp_px(13, 8.0f);
+  set_margin("topMargin");
+  add_view(6, 7);
+  // ---- 脚注："Blit --% / <W> x <H>" ----
+  e.new_instance(3, "Ljava/lang/StringBuilder;");
+  e.invoke(kOpInvokeDirect, "Ljava/lang/StringBuilder;", "<init>", "()V",
+           {3});
+  e.const_string(2, "Blit --% / ");
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "append",
+           "(Ljava/lang/String;)Ljava/lang/StringBuilder;", {3, 2});
+  e.move_result(kOpMoveResultObject, 3);
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "append",
+           "(I)Ljava/lang/StringBuilder;", {3, 10});
+  e.move_result(kOpMoveResultObject, 3);
+  e.const_string(2, " x ");
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "append",
+           "(Ljava/lang/String;)Ljava/lang/StringBuilder;", {3, 2});
+  e.move_result(kOpMoveResultObject, 3);
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "append",
+           "(I)Ljava/lang/StringBuilder;", {3, 11});
+  e.move_result(kOpMoveResultObject, 3);
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "toString",
+           "()Ljava/lang/String;", {3});
+  e.move_result(kOpMoveResultObject, 2);
+  e.new_instance(0, "Landroid/widget/TextView;");
+  e.invoke(kOpInvokeDirect, "Landroid/widget/TextView;", "<init>",
+           "(Landroid/content/Context;)V", {0, 15});
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setText",
+           "(Ljava/lang/CharSequence;)V", {0, 2});
+  e.const_float(2, 10.0f);
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setTextSize",
+           "(F)V", {0, 2});
+  e.const_int(2, kSecondary);
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setTextColor",
+           "(I)V", {0, 2});
+  e.const_int(13, -1);
+  e.const_int(14, -2);
+  new_ll_lp(13, 14);
+  dp_px(13, 8.0f);
+  set_margin("topMargin");
+  add_view(6, 0);
+  // ---- 监听器 + 状态初值 + 采样启动 ----
+  // 监听器在缎带与面板字段都已存好之后才挂（onApplyWindowInsets 回调
+  // 读这两个字段；先挂后存会在 insets 到达时读到 null）。
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setOnClickListener",
+           "(Landroid/view/View$OnClickListener;)V", {9, 15});
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;",
+           "setOnApplyWindowInsetsListener",
+           "(Landroid/view/View$OnApplyWindowInsetsListener;)V", {9, 15});
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "requestApplyInsets",
+           "()V", {9});
+  // 状态初值（v2=0 贯穿：const-wide/16 置 v2-v3=0，int 字段亦用 v2）。
+  e.const_int(2, 0);
+  e.field_put(kOpIput, 2, 15, ad, "__td_dbg_expanded", "I");
+  e.const_wide16(2, 0);
+  e.field_put(kOpIputWide, 2, 15, ad, "__td_dbg_win_start", "J");
+  e.field_put(kOpIput, 2, 15, ad, "__td_dbg_win_frames", "I");
+  e.field_put(kOpIput, 2, 15, ad, "__td_dbg_total_frames", "I");
+  e.field_put(kOpIput, 2, 15, ad, "__td_dbg_frame_last", "I");
+  e.field_put(kOpIput, 2, 15, ad, "__td_dbg_frame_max", "I");
+  e.field_put(kOpIput, 2, 15, ad, "__td_dbg_frame_max_last", "I");
+  e.field_put(kOpIput, 2, 15, ad, "__td_dbg_fps", "I");
+  e.const_wide16(2, 0);
+  e.field_put(kOpIputWide, 2, 15, ad, "__td_dbg_prev_ms", "J");
+  // 采样启动：Choreographer.getInstance().postFrameCallback(this)
+  e.invoke(kOpInvokeStatic, "Landroid/view/Choreographer;", "getInstance",
+           "()Landroid/view/Choreographer;", {});
+  e.move_result(kOpMoveResultObject, 2);
+  e.invoke(kOpInvokeVirtual, "Landroid/view/Choreographer;",
+           "postFrameCallback",
+           "(Landroid/view/Choreographer$FrameCallback;)V", {2, 15});
+  e.code.push_back(kOpReturnVoid);
+  return m;
+}
+
+// ---- D-INT-97：点缎带切换面板展开/收起（View.OnClickListener） ----
+// 寄存器：v2=this，v3=被点 View（未用）；v0/v1 临时。
+// expanded==0 → 置 1、面板 VISIBLE；否则置 0、面板 GONE。
+// 单出口（校验项 63）：hide 路 goto 到共享 return，show 路落入同一 return。
+CarrierMethod build_debug_on_click(const std::string& activity_desc,
+                                   uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = "onClick";
+  m.descriptor = "(Landroid/view/View;)V";
+  m.access_flags = kAccPublic;
+  m.registers_size = 4;
+  m.ins_size = 2;
+  m.outs_size = 2;
+  m.debug_line = debug_line;
+  DbgEmitter e(m);
+  const std::string& ad = activity_desc;
+  e.field_get(kOpIget, 0, 2, ad, "__td_dbg_expanded", "I");
+  uint32_t show_off = e.branch21t(kOpIfEqz, 0);  // expanded==0 → 展开
+  // 收起（expanded!=0）：expanded=0，面板 GONE
+  e.const_int(0, 0);
+  e.field_put(kOpIput, 0, 2, ad, "__td_dbg_expanded", "I");
+  e.field_get(kOpIgetObject, 0, 2, ad, "__td_dbg_panel",
+              "Landroid/view/View;");
+  e.const_int(1, 8);  // GONE
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setVisibility", "(I)V",
+           {0, 1});
+  uint32_t end_off = e.goto16();  // 跳过展开路，到共享 return
+  // 展开（expanded==0）：expanded=1，面板 VISIBLE
+  uint32_t show_pc = static_cast<uint32_t>(e.code.size());
+  e.const_int(0, 1);
+  e.field_put(kOpIput, 0, 2, ad, "__td_dbg_expanded", "I");
+  e.field_get(kOpIgetObject, 0, 2, ad, "__td_dbg_panel",
+              "Landroid/view/View;");
+  e.const_int(1, 0);  // VISIBLE
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setVisibility", "(I)V",
+           {0, 1});
+  // 共享出口
+  uint32_t end_pc = static_cast<uint32_t>(e.code.size());
+  e.code.push_back(kOpReturnVoid);
+  e.patch_branch(show_off, show_pc);
+  e.patch_branch(end_off, end_pc);
+  return m;
+}
+
+// ---- D-INT-97：帧采样（Choreographer.FrameCallback） ----
+// 每帧：intervalMs = now - prev（SystemClock.uptimeMillis，毫秒）；
+// 更新 frame_last/frame_max/total_frames/win_frames；满 1 秒窗口时
+// fps = win_frames、frame_max_last = frame_max、窗口复位，并刷新
+// FPS 文本与 FRAME detail 文本；每帧刷新 FRAME 值文本；末尾重挂
+// 回调。首帧只记时间、不算间隔。BLIT/CMDS 在 TieDirect 侧无可测
+// 等价物，保持 "--"（AsterUI 自身在无帧时亦用 "--"/"Idle" 兜底）。
+// 寄存器：v7=this，v8-v9=frameTimeNanos（未用）；v0-v1=nowMs（宽）；
+// v2-v3=临时宽；v4/v5=临时 int；v6=临时（cmp 结果/Choreographer）。
+// outs_size=2（最大 2 参：setText/append/postFrameCallback）。
+CarrierMethod build_debug_do_frame(const std::string& activity_desc,
+                                   uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = "doFrame";
+  m.descriptor = "(J)V";
+  m.access_flags = kAccPublic;
+  m.registers_size = 10;
+  m.ins_size = 3;
+  m.outs_size = 2;
+  m.debug_line = debug_line;
+  DbgEmitter e(m);
+  const std::string& ad = activity_desc;
+  // nowMs = SystemClock.uptimeMillis() → v0-v1
+  e.invoke(kOpInvokeStatic, "Landroid/os/SystemClock;", "uptimeMillis",
+           "()J", {});
+  e.move_result(kOpMoveResultWide, 0);
+  // prev = this.__td_dbg_prev_ms → v2-v3；prev==0 → 首帧
+  e.field_get(kOpIgetWide, 2, 7, ad, "__td_dbg_prev_ms", "J");
+  e.const_wide16(4, 0);  // v4-v5 = 0
+  e.binop(kOpCmpLong, 6, 2, 4);  // v6 = cmp(prev, 0)
+  uint32_t first_off = e.branch21t(kOpIfEqz, 6);
+  // intervalMs = (int)(now - prev)
+  e.binop(kOpSubLong, 2, 0, 2);  // v2-v3 = now - prev
+  e.convert(kOpLongToInt, 4, 2);  // v4 = intervalMs
+  e.field_put(kOpIputWide, 0, 7, ad, "__td_dbg_prev_ms", "J");
+  e.field_put(kOpIput, 4, 7, ad, "__td_dbg_frame_last", "I");
+  // total_frames++
+  e.field_get(kOpIget, 5, 7, ad, "__td_dbg_total_frames", "I");
+  e.const_int(6, 1);
+  e.binop(kOpAddInt, 5, 5, 6);
+  e.field_put(kOpIput, 5, 7, ad, "__td_dbg_total_frames", "I");
+  // frame_max = max(frame_max, intervalMs)
+  e.field_get(kOpIget, 5, 7, ad, "__td_dbg_frame_max", "I");
+  uint32_t skip_max_off = e.branch22t(kOpIfGe, 5, 4);
+  e.field_put(kOpIput, 4, 7, ad, "__td_dbg_frame_max", "I");
+  uint32_t skip_max_pc = static_cast<uint32_t>(e.code.size());
+  e.patch_branch(skip_max_off, skip_max_pc);
+  // win_frames++
+  e.field_get(kOpIget, 5, 7, ad, "__td_dbg_win_frames", "I");
+  e.const_int(6, 1);
+  e.binop(kOpAddInt, 5, 5, 6);
+  e.field_put(kOpIput, 5, 7, ad, "__td_dbg_win_frames", "I");
+  // elapsed = now - win_start；若 <1000ms → 只更新 FRAME 值
+  e.field_get(kOpIgetWide, 2, 7, ad, "__td_dbg_win_start", "J");
+  e.binop(kOpSubLong, 2, 0, 2);  // v2-v3 = now - win_start
+  e.const_wide16(4, 1000);       // v4-v5 = 1000
+  e.binop(kOpCmpLong, 6, 2, 4);  // v6 = cmp(elapsed, 1000)
+  uint32_t upd_off = e.branch21t(kOpIfLtz, 6);
+  // ---- 窗口结束：fps = win_frames；frame_max_last = frame_max ----
+  e.field_get(kOpIget, 4, 7, ad, "__td_dbg_win_frames", "I");
+  e.field_put(kOpIput, 4, 7, ad, "__td_dbg_fps", "I");
+  e.field_get(kOpIget, 4, 7, ad, "__td_dbg_frame_max", "I");
+  e.field_put(kOpIput, 4, 7, ad, "__td_dbg_frame_max_last", "I");
+  e.field_put(kOpIputWide, 0, 7, ad, "__td_dbg_win_start", "J");
+  e.const_int(4, 0);
+  e.field_put(kOpIput, 4, 7, ad, "__td_dbg_win_frames", "I");
+  e.field_put(kOpIput, 4, 7, ad, "__td_dbg_frame_max", "I");
+  // FPS 文本 = Integer.toString(fps)
+  e.field_get(kOpIget, 4, 7, ad, "__td_dbg_fps", "I");
+  e.invoke(kOpInvokeStatic, "Ljava/lang/Integer;", "toString",
+           "(I)Ljava/lang/String;", {4});
+  e.move_result(kOpMoveResultObject, 4);
+  e.field_get(kOpIgetObject, 5, 7, ad, "__td_dbg_tv_fps",
+              "Landroid/widget/TextView;");
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setText",
+           "(Ljava/lang/CharSequence;)V", {5, 4});
+  // FRAME detail 文本 = "Max " + frame_max_last + " ms"
+  e.new_instance(3, "Ljava/lang/StringBuilder;");
+  e.invoke(kOpInvokeDirect, "Ljava/lang/StringBuilder;", "<init>", "()V",
+           {3});
+  e.const_string(2, "Max ");
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "append",
+           "(Ljava/lang/String;)Ljava/lang/StringBuilder;", {3, 2});
+  e.move_result(kOpMoveResultObject, 3);
+  e.field_get(kOpIget, 4, 7, ad, "__td_dbg_frame_max_last", "I");
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "append",
+           "(I)Ljava/lang/StringBuilder;", {3, 4});
+  e.move_result(kOpMoveResultObject, 3);
+  e.const_string(2, " ms");
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "append",
+           "(Ljava/lang/String;)Ljava/lang/StringBuilder;", {3, 2});
+  e.move_result(kOpMoveResultObject, 3);
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "toString",
+           "()Ljava/lang/String;", {3});
+  e.move_result(kOpMoveResultObject, 4);
+  e.field_get(kOpIgetObject, 5, 7, ad, "__td_dbg_tv_framed",
+              "Landroid/widget/TextView;");
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setText",
+           "(Ljava/lang/CharSequence;)V", {5, 4});
+  // ---- L_update：FRAME 值文本 = frame_last + " ms" ----
+  uint32_t upd_pc = static_cast<uint32_t>(e.code.size());
+  e.patch_branch(upd_off, upd_pc);
+  e.new_instance(3, "Ljava/lang/StringBuilder;");
+  e.invoke(kOpInvokeDirect, "Ljava/lang/StringBuilder;", "<init>", "()V",
+           {3});
+  e.field_get(kOpIget, 4, 7, ad, "__td_dbg_frame_last", "I");
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "append",
+           "(I)Ljava/lang/StringBuilder;", {3, 4});
+  e.move_result(kOpMoveResultObject, 3);
+  e.const_string(2, " ms");
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "append",
+           "(Ljava/lang/String;)Ljava/lang/StringBuilder;", {3, 2});
+  e.move_result(kOpMoveResultObject, 3);
+  e.invoke(kOpInvokeVirtual, "Ljava/lang/StringBuilder;", "toString",
+           "()Ljava/lang/String;", {3});
+  e.move_result(kOpMoveResultObject, 4);
+  e.field_get(kOpIgetObject, 5, 7, ad, "__td_dbg_tv_frame",
+              "Landroid/widget/TextView;");
+  e.invoke(kOpInvokeVirtual, "Landroid/widget/TextView;", "setText",
+           "(Ljava/lang/CharSequence;)V", {5, 4});
+  // 主路跳过首帧块，到共享重挂（return 须为最后一条指令，
+  // 校验项 63：首帧块不得排在 return 之后）。
+  uint32_t repost_goto_off = e.goto16();
+  // ---- L_first：首帧只记时间，不算间隔；落入共享重挂 ----
+  uint32_t first_pc = static_cast<uint32_t>(e.code.size());
+  e.patch_branch(first_off, first_pc);
+  e.field_put(kOpIputWide, 0, 7, ad, "__td_dbg_prev_ms", "J");
+  e.field_put(kOpIputWide, 0, 7, ad, "__td_dbg_win_start", "J");
+  // ---- 共享重挂 + 出口（单出口，校验项 63）----
+  uint32_t repost_pc = static_cast<uint32_t>(e.code.size());
+  e.invoke(kOpInvokeStatic, "Landroid/view/Choreographer;", "getInstance",
+           "()Landroid/view/Choreographer;", {});
+  e.move_result(kOpMoveResultObject, 6);
+  e.invoke(kOpInvokeVirtual, "Landroid/view/Choreographer;",
+           "postFrameCallback",
+           "(Landroid/view/Choreographer$FrameCallback;)V", {6, 7});
+  e.code.push_back(kOpReturnVoid);
+  e.patch_branch(repost_goto_off, repost_pc);
+  return m;
+}
+
+// ---- D-INT-97：insets 到达时把缎带/面板移出系统栏遮挡 ----
+// （View.OnApplyWindowInsetsListener；D-INT-96 真机教训：缎带只按
+// 窗口顶端 30px 放会被系统 caption bar 盖住看不见，须按 insets 下移，
+// 与 D-INT-94 的 WebView 同款做法。）
+// 寄存器：v3=this，v4=被调 View（缎带），v5=insets；v0/v1/v2 临时。
+// 缎带 translationY = 22dp*density + (statusBars|captionBar).top；
+// 面板 translationY = -navigationBars.bottom；返回原 insets。
+// outs_size=2（最大 2 参：getInsets/setTranslationY）。
+CarrierMethod build_debug_on_apply_insets(const std::string& activity_desc,
+                                          uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = "onApplyWindowInsets";
+  m.descriptor =
+      "(Landroid/view/View;Landroid/view/WindowInsets;)Landroid/view/"
+      "WindowInsets;";
+  m.access_flags = kAccPublic;
+  m.registers_size = 6;
+  m.ins_size = 3;
+  m.outs_size = 2;
+  m.debug_line = debug_line;
+  DbgEmitter e(m);
+  const std::string& ad = activity_desc;
+  // type = statusBars() | captionBar()
+  e.invoke(kOpInvokeStatic, "Landroid/view/WindowInsets$Type;", "statusBars",
+           "()I", {});
+  e.move_result(kOpMoveResult, 0);
+  e.invoke(kOpInvokeStatic, "Landroid/view/WindowInsets$Type;", "captionBar",
+           "()I", {});
+  e.move_result(kOpMoveResult, 1);
+  e.binop(kOpOrInt, 0, 0, 1);
+  // insets = insets.getInsets(type)；top = insets.top
+  e.invoke(kOpInvokeVirtual, "Landroid/view/WindowInsets;", "getInsets",
+           "(I)Landroid/graphics/Insets;", {5, 0});
+  e.move_result(kOpMoveResultObject, 0);
+  e.field_get(kOpIget, 1, 0, "Landroid/graphics/Insets;", "top", "I");
+  // ty = 22dp*density + top
+  e.const_float(2, 22.0f);
+  e.field_get(kOpIget, 0, 3, ad, "__td_dbg_density", "F");
+  e.binop(kOpMulFloat, 2, 2, 0);
+  e.convert(kOpIntToFloat, 1, 1);
+  e.binop(kOpAddFloat, 2, 2, 1);
+  // ribbon.setTranslationY(ty)
+  e.field_get(kOpIgetObject, 0, 3, ad, "__td_dbg_ribbon",
+              "Landroid/view/View;");
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationY",
+           "(F)V", {0, 2});
+  // type = navigationBars()；bottom = insets.bottom
+  e.invoke(kOpInvokeStatic, "Landroid/view/WindowInsets$Type;",
+           "navigationBars", "()I", {});
+  e.move_result(kOpMoveResult, 0);
+  e.invoke(kOpInvokeVirtual, "Landroid/view/WindowInsets;", "getInsets",
+           "(I)Landroid/graphics/Insets;", {5, 0});
+  e.move_result(kOpMoveResultObject, 0);
+  e.field_get(kOpIget, 1, 0, "Landroid/graphics/Insets;", "bottom", "I");
+  // panel.setTranslationY(-(float)bottom)
+  e.convert(kOpIntToFloat, 1, 1);
+  e.convert(kOpNegFloat, 1, 1);
+  e.field_get(kOpIgetObject, 0, 3, ad, "__td_dbg_panel",
+              "Landroid/view/View;");
+  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationY",
+           "(F)V", {0, 1});
+  // return insets
+  e.code.push_back(reg11x(kOpReturnObject, 5));
   return m;
 }
 
@@ -2010,16 +2695,77 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       // 循环生成；正式版构建不生成，DEX 里不含 "debug" 字符串；
       // 原生窗口载体不加——其 ViewRootImpl 不产帧，View 形态的标识
       // 出不来，见报告）。
+      // D-INT-97：缎带 + 面板须载体实现三接口（点按/帧回调/insets），
+      // 并加 15 个实例字段（缎带/面板/三处可更新 TextView/密度/
+      // 展开标志/采样状态）。接口方法由 verify_carrier_platform 按
+      // 接口查到，不须豁免（与 TTS 监听器嵌套接口同款）。
       if (debug_build) {
+        cls.interfaces.push_back("android/view/View$OnClickListener");
+        cls.interfaces.push_back(
+            "android/view/Choreographer$FrameCallback");
+        cls.interfaces.push_back(
+            "android/view/View$OnApplyWindowInsetsListener");
+        auto dbg_field = [&](const std::string& name,
+                             const std::string& type) {
+          CarrierField cf;
+          cf.name = name;
+          cf.type = type;
+          cf.access_flags = kAccPrivate;
+          cls.fields.push_back(std::move(cf));
+        };
+        dbg_field("__td_dbg_panel", "Landroid/view/View;");
+        dbg_field("__td_dbg_ribbon", "Landroid/view/View;");
+        dbg_field("__td_dbg_tv_fps", "Landroid/widget/TextView;");
+        dbg_field("__td_dbg_tv_frame", "Landroid/widget/TextView;");
+        dbg_field("__td_dbg_tv_framed", "Landroid/widget/TextView;");
+        dbg_field("__td_dbg_density", "F");
+        dbg_field("__td_dbg_expanded", "I");
+        dbg_field("__td_dbg_win_start", "J");
+        dbg_field("__td_dbg_win_frames", "I");
+        dbg_field("__td_dbg_total_frames", "I");
+        dbg_field("__td_dbg_frame_last", "I");
+        dbg_field("__td_dbg_frame_max", "I");
+        dbg_field("__td_dbg_frame_max_last", "I");
+        dbg_field("__td_dbg_fps", "I");
+        dbg_field("__td_dbg_prev_ms", "J");
         CarrierMethod debug_badge;
         debug_badge.name = "addDebugBadge";
         debug_badge.descriptor = "()V";
         debug_badge.access_flags = kAccPrivate;
-        debug_badge.registers_size = 4;
+        debug_badge.registers_size = 16;
         debug_badge.ins_size = 1;
-        debug_badge.outs_size = 3;
+        debug_badge.outs_size = 5;
         debug_badge.debug_line = 1;
         cls.methods.push_back(debug_badge);
+        CarrierMethod debug_click;
+        debug_click.name = "onClick";
+        debug_click.descriptor = "(Landroid/view/View;)V";
+        debug_click.access_flags = kAccPublic;
+        debug_click.registers_size = 4;
+        debug_click.ins_size = 2;
+        debug_click.outs_size = 2;
+        debug_click.debug_line = 1;
+        cls.methods.push_back(debug_click);
+        CarrierMethod debug_frame;
+        debug_frame.name = "doFrame";
+        debug_frame.descriptor = "(J)V";
+        debug_frame.access_flags = kAccPublic;
+        debug_frame.registers_size = 10;
+        debug_frame.ins_size = 3;
+        debug_frame.outs_size = 2;
+        debug_frame.debug_line = 1;
+        cls.methods.push_back(debug_frame);
+        CarrierMethod debug_insets;
+        debug_insets.name = "onApplyWindowInsets";
+        debug_insets.descriptor =
+            "(Landroid/view/View;Landroid/view/WindowInsets;)Landroid/view/"
+            "WindowInsets;";
+        debug_insets.access_flags = kAccPublic;
+        debug_insets.registers_size = 6;
+        debug_insets.ins_size = 3;
+        debug_insets.outs_size = 2;
+        debug_insets.debug_line = 1;
+        cls.methods.push_back(debug_insets);
       }
     }
     cls.methods[1].name = "onRequestPermissionsResult";
@@ -2149,6 +2895,19 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                  cls.super_name == kActivityCarrierSuper) {
         // D-INT-95：debug 标识合成方法体（只在 debug 构建时存在占位）。
         m = build_debug_badge_method(desc, m.debug_line);
+      } else if (m.name == "onClick" &&
+                 cls.super_name == kActivityCarrierSuper) {
+        // D-INT-97：缎带点按切换面板展开/收起（View.OnClickListener）。
+        m = build_debug_on_click(desc, m.debug_line);
+      } else if (m.name == "doFrame" &&
+                 cls.super_name == kActivityCarrierSuper) {
+        // D-INT-97：帧采样（Choreographer.FrameCallback）。
+        m = build_debug_do_frame(desc, m.debug_line);
+      } else if (m.name == "onApplyWindowInsets" &&
+                 cls.super_name == kActivityCarrierSuper) {
+        // D-INT-97：insets 到达时把缎带/面板移出系统栏遮挡
+        // （View.OnApplyWindowInsetsListener）。
+        m = build_debug_on_apply_insets(desc, m.debug_line);
       } else if (m.name == "onStart" &&
                  cls.super_name == kActivityCarrierSuper) {
         m = build_activity_on_start(desc, super_desc,
