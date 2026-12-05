@@ -199,14 +199,18 @@ def check_webview_demo(work):
         return fail(f"webview-demo APK 缺 AndroidManifest.xml：{names}")
     strs = dex_strings(dex_bytes)
     for want in ("$code$0", "onCreate$td", "getContentHeight",
-                 "getLayerType", "nativeJs_报告"):
+                 "getLayerType", "nativeJs_报告",
+                 # D-INT-87：延时探针（postDelayed + 静态对照页）与
+                 # JS 度量探针（setTimeout 读 offsetHeight 等）须在。
+                 "postDelayed", "静态对照", "度量体高"):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
     if "setLayerType" in strs:
         return fail("webview-demo DEX 仍含 setLayerType：D-INT-84 去掉的"
                     "软件渲染层不得回来")
     print(f"webview-demo DEX：{len(strs)} 个字符串，含 $code$0、"
-          f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告，"
+          f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告、"
+          f"postDelayed、静态对照、度量体高，"
           f"无 setLayerType；.so：{so}")
     return 0
 
