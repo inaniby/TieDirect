@@ -9,6 +9,7 @@
 > 安卓原生窗口复测（2026-12-05 20:31，同批包 SHA `b71895a5…`）仍不能渲染，
 > 未修，见报告已知遗留。用户 2026-12-05 20:34 已批合入主线（W13）。
 > 本文件保留为 W12 真机过程记录；下表已更新为最终包。
+> D-INT-95 debug 标识（2026-12-05）：debug 构建右上角加 `debug` 标识，待真机复验，见下表与 D-INT-95 节。
 
 ## 通用做法（每次测试都一样）
 
@@ -23,6 +24,8 @@
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
 | `webview-demo.apk`（安卓窗口，D-INT-94 最终版；`stage3/webview-demo.apk` 仍是 D-INT-92 版 `da9f338e…`，以 `~/workspace/dint94/webview-demo-dint94-292bbb28.apk` 为准） | 116,829 | `292bbb28ac3dd8fe` | `com.example.webviewdemo` |
+| `webview-demo-dint95-debug.apk`（D-INT-95 debug 构建，右上角有 `debug` 标识；`~/workspace/dint95/webview-demo-dint95-debug-0293f38a.apk`） | 117,401 | `0293f38aa40ec3c3` | `com.example.webviewdemo` |
+| `webview-demo-dint95-release.apk`（D-INT-95 正式版构建，右上角无标识；与 D-INT-94 包逐字节同；`~/workspace/dint95/webview-demo-dint95-release-292bbb28.apk`） | 116,829 | `292bbb28ac3dd8fe` | `com.example.webviewdemo` |
 | `webview-demo-native.apk`（安卓原生窗口，D-INT-94 同批复测包；`~/workspace/dint94/webview-demo-native-dint94-b71895a5.apk`） | 115,565 | `b71895a5a697038b` | `com.example.webviewdemo` |
 | `stockview-demo.apk`（D-INT-76 对照样例，D-INT-78 加 RGBA_8888，见 `~/workspace/dint76/stock-view/`） | 20,925 | `57d49df8c13949ac` | `com.example.stockview` |
 | `stockred-demo.apk`（D-INT-77 对照样例：stockview + 一次红色原生帧，见 `~/workspace/dint77/stock-red/`） | 20,924 | `eca131766151db4a` | `com.example.stockred` |
@@ -36,6 +39,18 @@
 | `actresult-demo.apk` | 88,588 | `49b66126d00d290a` | `com.example.actresultapp` |
 | `keytouch-demo.apk` | 88,557 | `2d8b617a7471c8f1` | `com.example.keytouch` |
 | `tampered-v2.apk`（V18 篡改包） | 91,309 | `541861d50c8877d5` | `com.example.webviewdemo` |
+
+## D-INT-95 debug 标识（待测）
+
+测什么：debug 构建的应用界面右上角有 `debug` 标识（红字、半透明黑底）；正式版构建绝不能出现。
+
+1. 先装 debug 包：`adb install -r ~/workspace/dint95/webview-demo-dint95-debug-0293f38a.apk`，启动应用（网页演示），等 2–3 秒。
+2. 截图：屏幕右上角应有 `debug` 小字（不挡两行正文 `你好 世界|普通方法不可达` 与 `静态对照`）。
+3. 再装正式版包：`adb install -r ~/workspace/dint95/webview-demo-dint95-release-292bbb28.apk`，启动，等 2–3 秒。
+4. 截图：屏幕右上角应无 `debug` 字，其余内容与 debug 包一致。
+
+过：debug 包截图右上角有 `debug`、正式版包截图右上角无；两包均正常启动、无崩溃。
+注意：标识只在安卓窗口（Activity 载体）上有；安卓原生窗口下 View 不渲染（D-INT-79 以来已知，2026-12-05 20:31 复验仍 0 帧），故原生窗口载体不做标识，不测。正式版包与 D-INT-94 包逐字节同（SHA `292bbb28…`），V8/V9 在该包上已过，不用重测内容本身，只确认无标识。
 
 ## 已完成的（不用重测）
 
