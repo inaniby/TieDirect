@@ -1,5 +1,6 @@
 // 发射器单测：DEX 布局、引用计数、确定性、五种返回形态的精确 opcode
 // （D-INT-30）、诊断码、debug_info、DexBackend 驱动、行号映射文件。
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -1642,6 +1643,141 @@ static void test_emit_map_aosp_annotation_types() {
   }
 }
 
+// D-INT-86：两个 @JavascriptInterface 方法（问候 + 报告）同属一类。
+// 旧发射器按方法交错排布集与项，DEX 过不了 dexdump/libdexfile
+// 的连续走段校验（"List too large for annotation_set_item"）。
+static IrModule make_w5_js_ir_two_methods() {
+  IrModule ir = make_w5_js_ir();
+  IrFunction report;
+  report.qualified_name = "示例.桥接.JsBridge.报告";
+  report.class_name = "示例.桥接.JsBridge";
+  report.is_js_interface = true;
+  report.signature.name = "报告";
+  report.signature.qualified_name = report.qualified_name;
+  report.signature.return_type = w5_text_type();
+  report.signature.has_this = true;
+  report.signature.this_type = w5_class_type("示例.桥接.JsBridge");
+  report.signature.params = {w5_text_type()};
+  report.params = {IrParam{"本对象", w5_class_type("示例.桥接.JsBridge"), 0},
+                   IrParam{"参数0", w5_text_type(), 1}};
+  report.range = make_range(30, 60, 1);
+  ir.functions.push_back(report);
+  return ir;
+}
+
+// D-INT-86：注解段连续性回归。libdexfile/ART 按 map 首偏移 +
+// 项数连续走 0x1003（annotation_set_item）与 0x2004
+// （annotation_item）两段；走出的偏移集合须与目录引用出的
+// 集合逐项相等。本测试硬编码 AOSP 走段逻辑，不共用发射器
+// 的布局假设；交错排布时第二集落在项字节上，读出的 size
+// 是垃圾大数（实测 16779521），走段即越界变红。
+static void test_dint86_annotation_sections_contiguous() {
+  Diagnostics diags;
+  IrModule ir = make_w5_js_ir_two_methods();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  CHECK(set.classes.size() == 2);
+  if (set.classes.size() != 2) return;
+  BindingTable bindings = make_js_annotation_bindings(true);
+  Diagnostics d2;
+  std::vector<uint8_t> bytes = emit_dex_bytes(set, &bindings, d2, nullptr);
+  CHECK(!d2.has_errors());
+  CHECK(!bytes.empty());
+  if (bytes.empty()) return;
+  Diagnostics vdiags;
+  CHECK_MSG(verify_dex_bytes(bytes, vdiags), "双注解 DEX 须通过独立校验");
+  // 读 map：0x1003（集）与 0x2004（项）的首偏移与项数。
+  const uint16_t kSet = 0x1003, kItem = 0x2004, kDir = 0x2006;
+  uint32_t map_off = dextest::rd32(bytes, 52);
+  uint32_t map_count = dextest::rd32(bytes, map_off);
+  uint32_t set_off = 0, set_count = 0, item_off = 0, item_count = 0,
+           dir_off = 0;
+  for (uint32_t i = 0; i < map_count; ++i) {
+    uint16_t type = dextest::rd16(bytes, map_off + 4 + i * 12);
+    uint32_t size = dextest::rd32(bytes, map_off + 4 + i * 12 + 4);
+    uint32_t off = dextest::rd32(bytes, map_off + 4 + i * 12 + 8);
+    if (type == kSet) {
+      set_off = off;
+      set_count = size;
+    }
+    if (type == kItem) {
+      item_off = off;
+      item_count = size;
+    }
+    if (type == kDir) dir_off = off;
+  }
+  CHECK(set_count == 2);
+  CHECK(item_count == 2);
+  CHECK(set_off != 0);
+  CHECK(item_off != 0);
+  CHECK(dir_off != 0);
+  if (set_count != 2 || item_count != 2 || set_off == 0 || item_off == 0 ||
+      dir_off == 0)
+    return;
+  // 连续走 0x1003：每集 4 + size×4 字节；size 须合理（每方法
+  // 仅 1 注解），各 entry 须指向可见性字节 ∈ {0,1,2} 的项。
+  std::vector<uint32_t> walked_sets;
+  std::vector<uint32_t> ref_items;
+  size_t pos = set_off;
+  for (uint32_t i = 0; i < set_count; ++i) {
+    CHECK(pos + 4 <= bytes.size());
+    if (pos + 4 > bytes.size()) return;
+    uint32_t n = dextest::rd32(bytes, pos);
+    CHECK(n == 1);  // 每方法仅 1 个 @JavascriptInterface
+    CHECK(pos + 4 + n * 4 <= bytes.size());
+    if (n != 1 || pos + 4 + n * 4 > bytes.size()) return;
+    walked_sets.push_back(static_cast<uint32_t>(pos));
+    for (uint32_t j = 0; j < n; ++j) {
+      uint32_t ao = dextest::rd32(bytes, pos + 4 + j * 4);
+      CHECK(ao < bytes.size());
+      if (ao < bytes.size()) CHECK(bytes[ao] <= 2);
+      ref_items.push_back(ao);
+    }
+    pos += 4 + n * 4;
+  }
+  // 连续走 0x2004：每项 1（可见性）+ uleb(type_idx) + uleb(size)
+  // + 元素（本段零元注解，无元素）。
+  std::vector<uint32_t> walked_items;
+  pos = item_off;
+  for (uint32_t i = 0; i < item_count; ++i) {
+    CHECK(pos + 1 <= bytes.size());
+    if (pos + 1 > bytes.size()) return;
+    CHECK(bytes[pos] <= 2);
+    size_t p = pos + 1;
+    uint64_t type_idx = 0, ann_size = 0;
+    CHECK(dextest::read_uleb(bytes, p, type_idx));
+    CHECK(dextest::read_uleb(bytes, p, ann_size));
+    CHECK(ann_size == 0);
+    walked_items.push_back(static_cast<uint32_t>(pos));
+    pos = p;
+  }
+  // 目录引用出的集偏移须与连续走出的集偏移逐项相等。
+  uint32_t fields_size = dextest::rd32(bytes, dir_off + 4);
+  uint32_t methods_size = dextest::rd32(bytes, dir_off + 8);
+  CHECK(methods_size == 2);
+  size_t method_base = dir_off + 16 + fields_size * 8;
+  std::vector<uint32_t> ref_sets;
+  for (uint32_t k = 0; k < methods_size; ++k) {
+    uint32_t so = dextest::rd32(bytes, method_base + k * 8 + 4);
+    ref_sets.push_back(so);
+  }
+  CHECK(ref_sets.size() == walked_sets.size());
+  if (ref_sets.size() == walked_sets.size()) {
+    std::sort(ref_sets.begin(), ref_sets.end());
+    std::sort(walked_sets.begin(), walked_sets.end());
+    for (size_t i = 0; i < ref_sets.size(); ++i)
+      CHECK(ref_sets[i] == walked_sets[i]);
+  }
+  // 集 entry 指向的项偏移须与连续走出的项偏移逐项相等。
+  CHECK(ref_items.size() == walked_items.size());
+  if (ref_items.size() == walked_items.size()) {
+    std::sort(ref_items.begin(), ref_items.end());
+    std::sort(walked_items.begin(), walked_items.end());
+    for (size_t i = 0; i < ref_items.size(); ++i)
+      CHECK(ref_items[i] == walked_items[i]);
+  }
+}
+
 int main() {
   test_emit_both_carriers();
   test_five_return_forms_exact_opcodes();
@@ -1669,6 +1805,7 @@ int main() {
   test_emit_dollar_names();
   test_emit_annotation_round_trip();
   test_emit_map_aosp_annotation_types();  // D-INT-48：独立 AOSP 断言
+  test_dint86_annotation_sections_contiguous();  // D-INT-86：注解段连续
   std::printf("dex_emit: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
