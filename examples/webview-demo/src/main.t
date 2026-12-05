@@ -65,6 +65,12 @@
     // （code-a 已验证形态），run 里置 #字段，网页加载完毕里读。
     变量 探针帧回调: 整数
     变量 探针主线程回调: 整数
+    // D-INT-84 探针字段：绘制状态。探针层类型是 View.getLayerType()
+    // （0=无层、1=软件、2=硬件），确认软件层是否已去掉；探针内容高
+    // 是 WebView.getContentHeight()（内容高度，>0 说明 DOM 已布局
+    // 出内容）。两者区分“内容已布局但没画到屏幕”与“根本没内容”。
+    变量 探针层类型: 整数
+    变量 探针内容高: 整数
 
     方法 准备界面()
         @code
@@ -87,15 +93,15 @@
         变量 桥对象: 桥接
         @code
             android.webkit.WebView wv = #网页;
-            // D-INT-70：V8/V9 黑屏——WebView 有尺寸、可见、页面已加载、
-            // JS 桥已调通，但屏幕仍黑。首帧绘制（D-INT-69）负责去启动
-            // 窗口；此处再把 WebView 设为软件渲染层
-            // （LAYER_TYPE_SOFTWARE=1），让网页内容经 CPU 画进视图层
-            // 级，绕过 GPU 合成路径（NativeActivity 窗口里的硬件层不
-            // 合成是另一嫌疑点）。setLayerType 是 View 的方法，须先转
-            // 型（D-INT-68 绕法：方法决议只查本类）。
+            // D-INT-84：去掉 D-INT-70 的软件渲染层
+            // （setLayerType(1, null)，LAYER_TYPE_SOFTWARE）。
+            // 软件层自 D-INT-70 起一直带着，从未见效（14:10 仍黑
+            // 屏）；用户贴过的分析明确警告软件层在很多机型上反而
+            // 直接黑/空白，只有特定老 GPU 才做 A/B 验证。Activity
+            // 载体是标准 Activity 窗口，应走默认硬件加速路径。本轮
+            // 即去掉它的对照实验：若屏幕出字，软件层就是盖子；若
+            // 仍白屏，软件层排除，下一步看 gfxinfo 帧数。
             android.view.View wvView = (android.view.View) wv;
-            wvView.setLayerType(1, null);
             wv.setWebViewClient(new com.example.webviewdemo.TieDirectWebViewClient());
             wv.setWebChromeClient(new com.example.webviewdemo.TieDirectWebChromeClient());
             android.webkit.WebSettings ws = wv.getSettings();
@@ -123,7 +129,7 @@
             boolean okLooper = wvView.post(looperProbe);
             wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}</script>");
         @end
-        文本.输出("WebView 软件渲染已设置")
+        文本.输出("WebView 设置完毕")
     结束 事件
 
     事件 网页演示:网页加载完毕(网址: 文本)
@@ -180,6 +186,16 @@
             // requestLayout 会让它画；屏幕是否变化由用户报。
             vw.invalidate();
             vw.requestLayout();
+            // D-INT-84：绘制状态探针。getContentHeight 是 WebView
+            // 的方法（内容高度，>0 说明 DOM 已布局出内容）；
+            // getLayerType 是 View 的方法（0=无层、1=软件、2=硬件），
+            // 确认软件层是否已去掉。结果先存 Java 局部再赋 #字段
+            // （D-INT-68 拷局部规则）。
+            android.webkit.WebView wv2 = #网页;
+            int ch = wv2.getContentHeight();
+            #探针内容高 = ch;
+            int lt = vw.getLayerType();
+            #探针层类型 = lt;
         @end
         如果 本对象.探针宽 == 0 则
             文本.输出("探针 宽为零")
@@ -237,6 +253,18 @@
             文本.输出("探针 主线程回调触发")
         否则
             文本.输出("探针 主线程回调未触发")
+        结束 如果
+        // D-INT-84 绘制状态读数：内容高非零 = DOM 已布局出内容；
+        // 层类型非软件 = 软件层已去掉（应为无层 0）。
+        如果 本对象.探针内容高 == 0 则
+            文本.输出("探针 内容高为零")
+        否则
+            文本.输出("探针 内容高非零")
+        结束 如果
+        如果 本对象.探针层类型 == 1 则
+            文本.输出("探针 层类型软件")
+        否则
+            文本.输出("探针 层类型非软件")
         结束 如果
         文本.输出("探针 已强制重绘")
     结束 事件
