@@ -946,10 +946,27 @@ std::vector<uint8_t> generate_manifest_axml(
   application.attrs.push_back(AxmlAttribute::String(
       kAndroidNamespace, "icon",
       decl.icon.empty() ? "@mipmap/ic_launcher" : decl.icon));
-  application.attrs.push_back(AxmlAttribute::String(
-      kAndroidNamespace, "theme",
+  // D-INT-88: the theme must be a TYPE_REFERENCE, not a string.
+  // PackageParser reads the theme with getResourceId, which returns 0
+  // for a TYPE_STRING value, so a string "@android:style/..." is
+  // ignored and the system falls back to its default theme — whose
+  // title bar covered the WebView content (V8). Framework styles go
+  // out as references (ids from axml's table, verified against API 35
+  // android.jar + aapt2); app styles ("@style/...") and unknown
+  // framework names keep the previous string form (no resource table
+  // exists to resolve them to ids).
+  std::string theme_str =
       decl.theme.empty() ? "@android:style/Theme.NoTitleBar.Fullscreen"
-                         : decl.theme));
+                         : decl.theme;
+  int32_t theme_id = 0;
+  if (theme_str.rfind("@android:style/", 0) == 0 &&
+      FrameworkStyleId(theme_str.substr(15), &theme_id)) {
+    application.attrs.push_back(AxmlAttribute::Reference(
+        kAndroidNamespace, "theme", theme_str, theme_id));
+  } else {
+    application.attrs.push_back(
+        AxmlAttribute::String(kAndroidNamespace, "theme", theme_str));
+  }
   // Main activity (compiler-generated, §6.3).
   // D-INT-22：configChanges / launchMode / screenOrientation 必须写
   // 整数（aapt 同款；PackageParser 用 getInt 读，字符串会抛
