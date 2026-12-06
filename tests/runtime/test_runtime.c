@@ -312,6 +312,9 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
      "(JI[Ljava/lang/String;[I)V"},
     {FAKE_ACTIVITY_CLASS, "nativeOnActivityResult",
      "(JIILandroid/content/Intent;)V"},
+    // 第 4 阶段 C13：任务事件通用转发（Activity 份；TTS 双监听器份
+    // 见下，与各自的 nativeOnTts* 条目相邻）。
+    {FAKE_ACTIVITY_CLASS, "nativeOnTaskEvent", "(JIJ)V"},
     {FAKE_RECEIVER_CLASS, "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V"},
     // 第 3 段 W5：模板 5 类的 11 个 native 方法（设计 §4.2，签名与
     // carrier_templates.cpp 的 kTemplateClasses 逐行一致）。
@@ -330,11 +333,13 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
      "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
      "Landroid/webkit/JsResult;)Z"},
     {FAKE_TTS_INIT_CLASS, "nativeOnTtsInit", "(JI)V"},
+    {FAKE_TTS_INIT_CLASS, "nativeOnTaskEvent", "(JIJ)V"},
     {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsStart",
      "(JLjava/lang/String;)V"},
     {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsDone", "(JLjava/lang/String;)V"},
     {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsError",
      "(JLjava/lang/String;)V"},
+    {FAKE_TTS_PROGRESS_CLASS, "nativeOnTaskEvent", "(JIJ)V"},
     {FAKE_OVERLAY_CLASS, "nativeOnOverlayTouch",
      "(JLandroid/view/View;Landroid/view/MotionEvent;)Z"},
     // D-INT-80: the Activity-carrier destroy + input natives
@@ -2505,12 +2510,13 @@ static void test_input_init_vm(void) {
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 19 static probes are
-  // the 17 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // static), so they no longer count here; the 22 static probes are
+  // the 20 carrier probes plus the 2 JS-method probes (第 3 段 W6).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
-  // 11 template).
+  // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
+  // 13 template).
   CHECK(g_get_method_count == method_before + 32);
-  CHECK(g_get_static_method_count == static_before + 19);
+  CHECK(g_get_static_method_count == static_before + 22);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -2662,12 +2668,13 @@ static void test_jni_env_deref(void) {
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 19 static probes are
-  // the 17 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // static), so they no longer count here; the 22 static probes are
+  // the 20 carrier probes plus the 2 JS-method probes (第 3 段 W6).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
-  // 11 template).
+  // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
+  // 13 template).
   CHECK(g_get_method_count == method_before + 32);
-  CHECK(g_get_static_method_count == static_before + 19);
+  CHECK(g_get_static_method_count == static_before + 22);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -2845,10 +2852,10 @@ static void test_register_carrier_natives(void) {
   CHECK(fake_art_resolve(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
                          "(JLjava/lang/String;Landroid/content/Intent;)V") == NULL);
 
-  // (2) The device sequence: td_input_init registers all seventeen
+  // (2) The device sequence: td_input_init registers all twenty
   // carrier natives, with the exact DEX names/signatures and the C
   // function pointers, plus the two JS methods from the
-  // __td_js_methods table (第 3 段 W6) -- nineteen in all -- and
+  // __td_js_methods table (第 3 段 W6) -- twenty-two in all -- and
   // nothing else (no FindClass beyond the 10 cache slots: the
   // registration path uses GetObjectClass only).
   int reg_before = g_register_natives_count;
@@ -2856,7 +2863,7 @@ static void test_register_carrier_natives(void) {
   int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_register_natives_count == reg_before + 19);
+  CHECK(g_register_natives_count == reg_before + 22);
   CHECK(g_find_class_count == find_before + 10);
   // Activity natives, in table order.
   CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_ACTIVITY_CLASS);
@@ -2889,13 +2896,19 @@ static void test_register_carrier_natives(void) {
   CHECK(strcmp(g_reg_native_sigs[reg_before + 4],
                "(JLandroid/view/KeyEvent;)Z") == 0);
   CHECK(g_reg_native_fns[reg_before + 4] == (void*)td_on_key_event);
-  // Receiver native, resolved through the activity's class loader.
-  CHECK(g_reg_native_clazz[reg_before + 5] == FAKE_RECEIVER_CLASS);
-  CHECK(strcmp(g_reg_native_names[reg_before + 5], "nativeOnBroadcast") ==
+  // 第 4 阶段 C13：Activity 份的任务事件通用转发（表末）。
+  CHECK(g_reg_native_clazz[reg_before + 5] == FAKE_ACTIVITY_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 5], "nativeOnTaskEvent") ==
         0);
-  CHECK(strcmp(g_reg_native_sigs[reg_before + 5],
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 5], "(JIJ)V") == 0);
+  CHECK(g_reg_native_fns[reg_before + 5] == (void*)td_on_task_event);
+  // Receiver native, resolved through the activity's class loader.
+  CHECK(g_reg_native_clazz[reg_before + 6] == FAKE_RECEIVER_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 6], "nativeOnBroadcast") ==
+        0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 6],
                "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
-  CHECK(g_reg_native_fns[reg_before + 5] == (void*)td_on_broadcast);
+  CHECK(g_reg_native_fns[reg_before + 6] == (void*)td_on_broadcast);
   // Stage-3 W5: the five template carrier classes, in registration
   // order (WebViewClient, WebChromeClient, TTS init, TTS progress,
   // overlay). This table is the sync check of design §4.4: it must
@@ -2928,19 +2941,26 @@ static void test_register_carrier_natives(void) {
        (void*)td_on_js_confirm},
       {FAKE_TTS_INIT_CLASS, "nativeOnTtsInit", "(JI)V",
        (void*)td_on_tts_init},
+      // 第 4 阶段 C13：TTS-init 份的任务事件通用转发（表内相邻）。
+      {FAKE_TTS_INIT_CLASS, "nativeOnTaskEvent", "(JIJ)V",
+       (void*)td_on_task_event},
       {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsStart",
        "(JLjava/lang/String;)V", (void*)td_on_tts_start},
       {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsDone",
        "(JLjava/lang/String;)V", (void*)td_on_tts_done},
       {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsError",
        "(JLjava/lang/String;)V", (void*)td_on_tts_error},
+      // 第 4 阶段 C13：TTS-progress 份的任务事件通用转发（表内相邻）。
+      {FAKE_TTS_PROGRESS_CLASS, "nativeOnTaskEvent", "(JIJ)V",
+       (void*)td_on_task_event},
       {FAKE_OVERLAY_CLASS, "nativeOnOverlayTouch",
        "(JLandroid/view/View;Landroid/view/MotionEvent;)Z",
        (void*)td_on_overlay_touch},
   };
   for (size_t i = 0;
        i < sizeof(kTemplateNatives) / sizeof(kTemplateNatives[0]); ++i) {
-    int k = reg_before + 6 + (int)i;  // D-INT-80: 5 activity + 1 receiver
+    int k = reg_before + 7 + (int)i;  // D-INT-80: 5 activity + 1 receiver
+                                      // （第 4 阶段 C13：activity 6 个）
     CHECK(g_reg_native_clazz[k] == kTemplateNatives[i].clazz);
     CHECK(strcmp(g_reg_native_names[k], kTemplateNatives[i].name) == 0);
     CHECK(strcmp(g_reg_native_sigs[k], kTemplateNatives[i].sig) == 0);
@@ -2958,13 +2978,20 @@ static void test_register_carrier_natives(void) {
   // overlay listener.
   CHECK(strcmp(g_loadclass_name, "com.example.demo.JsBridge") == 0);
 
-  // (3) After registration, ART resolves all seventeen to the C functions.
+  // (3) After registration, ART resolves all twenty to the C functions.
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                          "(JI[Ljava/lang/String;[I)V") ==
         (void*)td_on_permission_result);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnActivityResult",
                          "(JIILandroid/content/Intent;)V") ==
         (void*)td_on_activity_result);
+  // 第 4 阶段 C13：三份 nativeOnTaskEvent 各自解析到同一 C 实现。
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnTaskEvent",
+                         "(JIJ)V") == (void*)td_on_task_event);
+  CHECK(fake_art_resolve(FAKE_TTS_INIT_CLASS, "nativeOnTaskEvent",
+                         "(JIJ)V") == (void*)td_on_task_event);
+  CHECK(fake_art_resolve(FAKE_TTS_PROGRESS_CLASS, "nativeOnTaskEvent",
+                         "(JIJ)V") == (void*)td_on_task_event);
   // D-INT-80: the three new carrier natives resolve too.
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDestroy",
                          "(Landroid/app/Activity;)V") ==
@@ -3057,7 +3084,7 @@ static void test_register_carrier_natives(void) {
   // (5) A second init is idempotent: no further registrations
   // (the carrier once-guard and the JS once-guard, 第 3 段 W6).
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_before + 19);
+  CHECK(g_register_natives_count == reg_before + 22);
 
   // (6) Registration failure is loud: RegisterNatives returns -1, the
   // warn line is logged (asserted in main), and the failed pass binds
@@ -3073,7 +3100,7 @@ static void test_register_carrier_natives(void) {
   g_register_natives_ret = 0;
 
   // (7) Greeting-like app: the carrier declares none of the native
-  // methods, so all seventeen are skipped and nothing is registered;
+  // methods, so all twenty are skipped and nothing is registered;
   // the probe misses are expected, not JNI errors. The two JS
   // methods are in the null list too (第 3 段 W6): the app declares
   // no JS interface either, so the __td_js_methods walk binds nothing.
@@ -3082,14 +3109,15 @@ static void test_register_carrier_natives(void) {
   static const char* kAllNatives[] = {
       "nativeOnPermissionResult", "nativeOnActivityResult",
       "nativeOnDestroy", "nativeOnTouchEvent", "nativeOnKeyEvent",
-      "nativeOnBroadcast", "nativeOnPageFinished", "nativeOnReceivedError",
-      "nativeShouldOverrideUrlLoading", "nativeOnProgressChanged",
-      "nativeOnJsAlert", "nativeOnJsConfirm", "nativeOnTtsInit",
-      "nativeOnTtsStart", "nativeOnTtsDone", "nativeOnTtsError",
-      "nativeOnOverlayTouch", "nativeJs_greet", "nativeJs_add"};
+      "nativeOnTaskEvent", "nativeOnBroadcast", "nativeOnPageFinished",
+      "nativeOnReceivedError", "nativeShouldOverrideUrlLoading",
+      "nativeOnProgressChanged", "nativeOnJsAlert", "nativeOnJsConfirm",
+      "nativeOnTtsInit", "nativeOnTtsStart", "nativeOnTtsDone",
+      "nativeOnTtsError", "nativeOnOverlayTouch", "nativeJs_greet",
+      "nativeJs_add"};
   for (size_t i = 0; i < sizeof(kAllNatives) / sizeof(kAllNatives[0]); ++i)
     g_get_method_id_null_names[i] = kAllNatives[i];
-  g_get_method_id_null_count = 19;
+  g_get_method_id_null_count = 20;
   int reg_skip_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
   CHECK(g_register_natives_count == reg_skip_before);
@@ -3097,7 +3125,7 @@ static void test_register_carrier_natives(void) {
   g_get_method_id_null_count = 0;
 
   // (8) No receiver class in the DEX: loadClass fails, the broadcast
-  // native is skipped, but the five activity natives still register.
+  // native is skipped, but the six activity natives still register.
   // Scoped to this pass: the broadcast entry from (2) stays in the
   // table, so only the absence of a NEW broadcast entry proves the
   // skip. The receiver miss itself is quiet (D-INT-45); the JS
@@ -3109,7 +3137,7 @@ static void test_register_carrier_natives(void) {
   g_loadclass_fail = 1;
   int reg_norecv_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_norecv_before + 5);
+  CHECK(g_register_natives_count == reg_norecv_before + 6);
   CHECK(find_reg_entry(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                        "(JI[Ljava/lang/String;[I)V", reg_norecv_before) >=
         0);
@@ -3146,7 +3174,7 @@ static void test_register_carrier_natives(void) {
                                   "(JLjava/lang/String;Landroid/content/Intent;)V") != NULL);
   // (9d) The (2) pass's probes went through GetStaticMethodID, on
   // the right classes, with the exact DEX names/signatures.
-  CHECK(g_get_static_method_count >= static_before + 17);
+  CHECK(g_get_static_method_count >= static_before + 20);
   CHECK(g_get_static_method_clazzes[static_before + 0] ==
         FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 0] != NULL &&
@@ -3194,15 +3222,25 @@ static void test_register_carrier_natives(void) {
         strcmp(g_get_static_method_sigs[static_before + 4],
                "(JLandroid/view/KeyEvent;)Z") == 0);
   CHECK(g_get_static_method_rets[static_before + 4] != NULL);
+  // 第 4 阶段 C13：Activity 份的 nativeOnTaskEvent 探针（表末）。
   CHECK(g_get_static_method_clazzes[static_before + 5] ==
-        FAKE_RECEIVER_CLASS);
+        FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 5] != NULL &&
         strcmp(g_get_static_method_names[static_before + 5],
-               "nativeOnBroadcast") == 0);
+               "nativeOnTaskEvent") == 0);
   CHECK(g_get_static_method_sigs[static_before + 5] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 5],
-               "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
+               "(JIJ)V") == 0);
   CHECK(g_get_static_method_rets[static_before + 5] != NULL);
+  CHECK(g_get_static_method_clazzes[static_before + 6] ==
+        FAKE_RECEIVER_CLASS);
+  CHECK(g_get_static_method_names[static_before + 6] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 6],
+               "nativeOnBroadcast") == 0);
+  CHECK(g_get_static_method_sigs[static_before + 6] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 6],
+               "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
+  CHECK(g_get_static_method_rets[static_before + 6] != NULL);
 }
 
 // 第 3 段 W5：模板 5 类的 11 个转发桩。W5 的桩体只记日志（事件
@@ -6153,6 +6191,69 @@ static void test_coro_tts_task_c10(void) {
   td_test_reset_tasks();
 }
 
+// 第 4 阶段 C13：任务事件通用转发 td_on_task_event（设计稿 §9.1；
+// D-73）。只测运行时 handler 本体（载体 Dalvik 体由 dex 套件逐码元
+// 断言；注册由 test_register_carrier_natives 断言）。
+static int g_c13_runs = 0;
+static void c13_entry_run_once(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  ++g_c13_runs;
+  td_task_complete(self);
+}
+
+static void test_coro_task_event_c13(void) {
+  td_test_reset_tasks();
+  void* env = g_fake_jni_env_obj;
+
+  // A. env 为 NULL：无操作，不崩溃。
+  td_on_task_event(NULL, NULL, 0, 2, 7101);
+
+  // B. 未知 event_no：只打日志，不查表、不恢复。
+  void* bt = td_task_new_platform();
+  CHECK(td_task_registry_register(7101, bt) == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_on_task_event(env, NULL, 0, 99, 7101);
+  CHECK(td_task_state(bt) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // C. arg == 0（TTS 侧）：无句柄可查，不恢复。
+  td_on_task_event(env, NULL, 0, 16, 0);
+  CHECK(td_task_state(bt) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // D. 数字句柄查到 pending 任务：恢复投递（UI 归属入队），排空后
+  //    入口执行。注意：本方法不完成任务——只恢复；任务本身仍
+  //    pending 直到入口跑完（入口内 td_task_complete）。
+  g_c13_runs = 0;
+  void* frame = c6_make_frame();
+  void* ft = td_task_new(frame, c13_entry_run_once);
+  CHECK(td_task_registry_register(7102, ft) == 1);
+  CHECK(td_task_is_done(ft) == 0);
+  td_on_task_event(env, NULL, 0, 2, 7102);
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(g_c13_runs == 0);  // 只入队，未内联执行
+  td_task_drain_ui_resumes();
+  CHECK(g_c13_runs == 1);
+  CHECK(td_task_state(ft) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(7102) == NULL);  // 终态注销
+
+  // E. 查不到（已完成并注销 / 从未登记）：静默丢弃，不崩溃、不入队。
+  //    这是载体“既有转发先、通用转发后”顺序下的常态：既有分发器
+  //    已完成任务，通用转发到达时查不到。
+  td_on_task_event(env, NULL, 0, 2, 7102);  // 刚注销
+  td_on_task_event(env, NULL, 0, 17, 9999);  // 从未登记
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // F. 终态任务：td_task_resume 是无操作，不入队。bt 仍 pending，
+  //    先取消它（取消即终态注销），再调通用转发。
+  CHECK(td_task_cancel(bt) == 1);
+  CHECK(td_task_registry_lookup(7101) == NULL);
+  td_on_task_event(env, NULL, 0, 2, 7101);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -6198,6 +6299,7 @@ int main(void) {
   test_coro_task_group_c8();  // 第 4 阶段 C8：任务组
   test_coro_permission_task_c9();  // 第 4 阶段 C9：权限任务形态
   test_coro_tts_task_c10();  // 第 4 阶段 C10：TTS 任务形态
+  test_coro_task_event_c13();  // 第 4 阶段 C13：任务事件通用转发
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);

@@ -56,6 +56,7 @@ constexpr uint16_t kOpIputObject = 0x5b;     // iput-object (22c)
 constexpr uint16_t kOpNegFloat = 0x7f;       // neg-float (12x)
 constexpr uint16_t kOpIntToFloat = 0x82;     // int-to-float (12x)
 constexpr uint16_t kOpLongToInt = 0x84;      // long-to-int (12x)
+constexpr uint16_t kOpIntToLong = 0x81;      // int-to-long (12x)，第 4 阶段 C13
 constexpr uint16_t kOpFloatToInt = 0x87;     // float-to-int (12x)
 constexpr uint16_t kOpAddInt = 0x90;         // add-int (23x)
 constexpr uint16_t kOpSubInt = 0x91;         // sub-int (23x)
@@ -83,6 +84,18 @@ constexpr const char* kActivityResultSuper = "android/app/Activity";
 constexpr const char* kReceiverSuper = "android/content/BroadcastReceiver";
 constexpr const char* kIntentClass = "android/content/Intent";
 constexpr uint16_t kOpConstString = 0x1a;  // const-string (21c)，D-INT-80
+
+// 第 4 阶段 C13：任务事件号（与 src/runtime/td_runtime.h 的 TD_EVENT_*
+// 一一对应；载体只转发事件号，不理解任务语义——数值须与运行时一致，
+// 改一处须同步另一处；运行时单测按事件号断言分发行为）。
+constexpr int kTaskEventPermissionResult = 2;  // TD_EVENT_PERMISSION_RESULT
+constexpr int kTaskEventTtsReady = 14;         // TD_EVENT_TTS_READY
+constexpr int kTaskEventTtsStart = 15;         // TD_EVENT_TTS_START
+constexpr int kTaskEventTtsDone = 16;          // TD_EVENT_TTS_DONE
+constexpr int kTaskEventTtsError = 17;         // TD_EVENT_TTS_ERROR
+// 任务事件通用转发的 JNI 签名（handle J，event_no I，arg J；见 D-73）。
+constexpr const char* kTaskEventNativeName = "nativeOnTaskEvent";
+constexpr const char* kTaskEventNativeDescriptor = "(JIJ)V";
 
 // 35c 格式（invoke-*）：3 个码元。对照 Dalvik 字节码规范：
 //   unit0 = opcode | (G << 8) | (A << 12)，A = 参数寄存器数（0–5，
@@ -342,10 +355,17 @@ CarrierMethod build_forward_method(const std::string& carrier_desc,
   for (const std::string& p : params) ins += width_of(p);
   int native_regs = 2;  // handle (J)
   for (const std::string& p : params) native_regs += width_of(p);
-  m.registers_size = static_cast<uint16_t>(2 + ins);
+  // 第 4 阶段 C13：任务事件通用转发（nativeOnTaskEvent(handle,
+  // event_no, arg)，5 个参数寄存器）另占 3 个空闲寄存器（事件号 1 +
+  // arg J 2 个），首个空闲寄存器为 2+ins；outs_size 至少 5。
+  const bool task_forward = m.task_event_no != 0;
+  const int task_extra_base = 2 + ins;
+  m.registers_size =
+      static_cast<uint16_t>(2 + ins + (task_forward ? 3 : 0));
   m.ins_size = static_cast<uint16_t>(ins);
-  m.outs_size = static_cast<uint16_t>(
-      std::max(m.calls_super ? ins : 0, native_regs));
+  m.outs_size = static_cast<uint16_t>(std::max(
+      std::max(m.calls_super ? ins : 0, native_regs),
+      task_forward ? 5 : 0));
   std::vector<uint16_t> code;
   // [invoke-super {v2, v3, ...}]：只限 void 回调（boolean 回调的
   // super 返回 false 即默认行为，由 native 的返回值决定，不调 super）。
@@ -418,18 +438,43 @@ CarrierMethod build_forward_method(const std::string& carrier_desc,
     code.push_back(0);
     code.push_back(0);  // 首寄存器 v0
   }
-  // [move-result] + return（void 除外）。
+  // [move-result]（void 除外；move-result 必须紧跟 invoke，通用
+  // 转发在它之后）+ [通用任务事件转发] + return。
   char ret_first = ret.empty() ? '?' : ret[0];
+  if (ret_first == 'J' || ret_first == 'D') {
+    code.push_back(reg11x(kOpMoveResultWide, 2));
+  } else if (ret_first == 'L' || ret_first == '[') {
+    code.push_back(reg11x(kOpMoveResultObject, 2));
+  } else if (ret_first != 'V') {
+    code.push_back(reg11x(kOpMoveResult, 2));
+  }
+  if (task_forward) {
+    // 第 4 阶段 C13：既有转发之后多调 nativeOnTaskEvent(handle,
+    // event_no, arg)：const/16 vE, event_no；const-wide/16 vE+1, 0
+    // （arg 恒 0，见 D-73）；invoke-static {v0,v1,vE,vE+1,vE+2}。
+    // v0-v1 的 handle 在既有转发后仍有效（iget-wide 的结果未被改写）；
+    // vE..vE+2 是体末追加的空闲寄存器（见上 registers_size +3）。
+    code.push_back(const16_unit0(task_extra_base));
+    code.push_back(static_cast<uint16_t>(m.task_event_no));
+    code.push_back(const_wide16_unit0(task_extra_base + 1));
+    code.push_back(0);
+    code.push_back(
+        invoke_unit0(kOpInvokeStatic, 5, task_extra_base + 2));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                       static_cast<uint32_t>(code.size()),
+                                       carrier_desc, kTaskEventNativeName,
+                                       kTaskEventNativeDescriptor, ""});
+    code.push_back(0);
+    code.push_back(invoke_unit2(0, 1, task_extra_base,
+                                task_extra_base + 1));
+  }
   if (ret_first == 'V') {
     code.push_back(kOpReturnVoid);
   } else if (ret_first == 'J' || ret_first == 'D') {
-    code.push_back(reg11x(kOpMoveResultWide, 2));
     code.push_back(reg11x(kOpReturnWide, 2));
   } else if (ret_first == 'L' || ret_first == '[') {
-    code.push_back(reg11x(kOpMoveResultObject, 2));
     code.push_back(reg11x(kOpReturnObject, 2));
   } else {
-    code.push_back(reg11x(kOpMoveResult, 2));
     code.push_back(reg11x(kOpReturn, 2));
   }
   m.code = code;
@@ -474,6 +519,10 @@ struct TemplateMethodDef {
   const char* native_descriptor;
   bool calls_super;
   const char* event_name;  // "" = 无对应事件
+  // 第 4 阶段 C13：任务事件通用转发（见上 kTaskEvent*）：非 0 时此
+  // 回调在既有转发之外另调 nativeOnTaskEvent(handle, event_no, 0)；
+  // 0 表示不转发。
+  int task_event_no = 0;
 };
 struct TemplateClassDef {
   const char* simple_name;
@@ -517,15 +566,16 @@ const TemplateMethodDef kWebChromeClientMethods[] = {
      false, "网页脚本弹窗"},
 };
 const TemplateMethodDef kTtsInitListenerMethods[] = {
-    {"onInit", "(I)V", "nativeOnTtsInit", "(JI)V", false, "语音合成就绪"},
+    {"onInit", "(I)V", "nativeOnTtsInit", "(JI)V", false, "语音合成就绪",
+     kTaskEventTtsReady},
 };
 const TemplateMethodDef kTtsProgressListenerMethods[] = {
     {"onStart", "(Ljava/lang/String;)V", "nativeOnTtsStart",
-     "(JLjava/lang/String;)V", false, "语音朗读开始"},
+     "(JLjava/lang/String;)V", false, "语音朗读开始", kTaskEventTtsStart},
     {"onDone", "(Ljava/lang/String;)V", "nativeOnTtsDone",
-     "(JLjava/lang/String;)V", false, "语音朗读完成"},
+     "(JLjava/lang/String;)V", false, "语音朗读完成", kTaskEventTtsDone},
     {"onError", "(Ljava/lang/String;)V", "nativeOnTtsError",
-     "(JLjava/lang/String;)V", false, "语音朗读失败"},
+     "(JLjava/lang/String;)V", false, "语音朗读失败", kTaskEventTtsError},
 };
 const TemplateMethodDef kOverlayListenerMethods[] = {
     {"onTouch", "(Landroid/view/View;Landroid/view/MotionEvent;)Z",
@@ -927,6 +977,7 @@ namespace {
 // super 引用在 code[1]、字段引用在 code[4]、native 引用在 code[6]
 // （code[7] 是 invoke-static 的 unit2，不是引用——数错一位会把
 // unit2 覆写掉，D-INT-63 回归时即因此错）。
+// 第 4 阶段 C13：通用任务事件转发引用在 code[11]（见下）。
 CarrierMethod build_perm_method(const std::string& activity_desc,
                                 const std::string& super_desc,
                                 const std::string& native_desc,
@@ -941,13 +992,24 @@ CarrierMethod build_perm_method(const std::string& activity_desc,
   m.debug_line = debug_line;
   // invoke-super {v2,v3,v4,v5}；iget-wide v0, v2；invoke-static
   // {v0,v1,v3,v4,v5}；return-void。
+  // 第 4 阶段 C13：在既有转发之后多调 nativeOnTaskEvent(handle,
+  // event_no, arg)：int-to-long v4, v3（requestCode 作登记句柄；
+  // v4/v5 的权限名数组与授权结果数组在既有转发后已死）→ const/4
+  // v2, 2（事件号 TD_EVENT_PERMISSION_RESULT；this 已死）→
+  // invoke-static {v0,v1,v2,v4,v5}；return-void。顺序：既有转发先
+  // （事件触发 + 任务分发）、通用转发后（见 D-73）。registers_size
+  // 与 outs_size 不变（通用调用同样 5 个参数寄存器；int-to-long 的
+  // 目的寄存器 v4-v5 与 const/4 的 v2 均为已死槽位）。
   m.code = {invoke_unit0(kOpInvokeSuper, 4, 0), 0x0000,
             invoke_unit2(2, 3, 4, 5),
             field22c_unit0(kOpIgetWide, 0, 2), 0x0000,
             // D-INT-38：F=v4（String[]）、G=v5（int[]），须与描述符
             // "(JI[Ljava/lang/String;[I)V" 的顺序一致；此处曾写反。
             invoke_unit0(kOpInvokeStatic, 5, 5), 0x0000,
-            invoke_unit2(0, 1, 3, 4), kOpReturnVoid};
+            invoke_unit2(0, 1, 3, 4),
+            move12x(kOpIntToLong, 4, 3), const4_unit0(2, 2),
+            invoke_unit0(kOpInvokeStatic, 5, 5), 0x0000,
+            invoke_unit2(0, 1, 2, 4), kOpReturnVoid};
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
                                      super_desc, m.name, m.descriptor,
                                      ""});
@@ -957,6 +1019,9 @@ CarrierMethod build_perm_method(const std::string& activity_desc,
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 6,
                                      native_desc, "nativeOnPermissionResult",
                                      "(JI[Ljava/lang/String;[I)V", ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 11,
+                                     native_desc, kTaskEventNativeName,
+                                     kTaskEventNativeDescriptor, ""});
   return m;
 }
 
@@ -2224,6 +2289,12 @@ void append_template_class(CarrierSet& skeleton, const std::string& prefix,
   if (def.interface_name[0] != '\0') cls.interfaces = {def.interface_name};
   cls.fields = {{"mNativeHandle", "J", kAccPrivate, false, 0, {}}};
   cls.methods.push_back(make_init(class_descriptor(def.super_name)));
+  // 第 4 阶段 C13：任务事件通用转发 nativeOnTaskEvent(JIJ)V——每类
+  // 只声明一次（各回调共用同一 native 方法，不按回调重复声明）；
+  // 回调体末的转发调用由 build_forward_method 按 task_event_no 生成。
+  bool has_task_forward = false;
+  for (size_t i = 0; i < def.method_count; ++i)
+    if (def.methods[i].task_event_no != 0) has_task_forward = true;
   for (size_t i = 0; i < def.method_count; ++i) {
     const TemplateMethodDef& d = def.methods[i];
     CarrierMethod m;
@@ -2233,6 +2304,7 @@ void append_template_class(CarrierSet& skeleton, const std::string& prefix,
     m.calls_super = d.calls_super;
     m.forward_native_name = d.native_name;
     m.forward_native_descriptor = d.native_descriptor;
+    m.task_event_no = d.task_event_no;
     if (d.event_name[0] != '\0') {
       HandlerLoc loc = find_handler_loc(ir, d.event_name);
       m.debug_line = loc.found ? loc.line : 1;
@@ -2243,6 +2315,9 @@ void append_template_class(CarrierSet& skeleton, const std::string& prefix,
     cls.methods.push_back(
         make_native(d.native_name, d.native_descriptor));
   }
+  if (has_task_forward)
+    cls.methods.push_back(
+        make_native(kTaskEventNativeName, kTaskEventNativeDescriptor));
   skeleton.classes.push_back(cls);
 }
 
@@ -2729,7 +2804,17 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                    make_native("nativeOnPermissionResult",
                                "(JI[Ljava/lang/String;[I)V"),
                    make_native("nativeOnActivityResult",
-                               "(JIILandroid/content/Intent;)V")};
+                               "(JIILandroid/content/Intent;)V"),
+                   // 第 4 阶段 C13：任务事件通用转发（设计稿 §9.1）：
+                   // onRequestPermissionsResult 在既有转发之外另调它
+                   // （nativeOnTaskEvent(handle, 2, requestCode)，
+                   // 体见 build_perm_method）；TTS 双监听器各声明一
+                   // 份同名方法（体见 build_forward_method 的
+                   // task_event_no 分支）。声明即 native 方法
+                   // （0x109），verify_carrier_platform 的 native
+                   // 跳过规则已覆盖，不另补按名豁免（见 D-73）。
+                   make_native(kTaskEventNativeName,
+                               kTaskEventNativeDescriptor)};
     // D-INT-80：Activity 模式下加 native 声明与包装方法占位（体由
     // fill 循环生成；用户覆写在 attach_synthetic_classes 里改名，
     // 故此处同名方法即包装体，不冲突）。

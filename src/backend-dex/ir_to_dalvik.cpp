@@ -1233,11 +1233,12 @@ class Compiler {
         error(inst.range, "内部错误：CallCode 不应出现在 DEX 方法中");
         return;
       case IrOp::Suspend:
-        // 第 4 阶段 C4：Suspend 是状态机挂起点终结符，DEX 侧的展开
-        // （C13）未到；遇它即 TD-I-102（设计稿 §9）。原生侧 isel
-        // 同款（C5 展开帧保存 + 返回序列前亦 TD-I-102）。
+        // 第 4 阶段 C4/C13：Suspend 是状态机挂起点终结符，状态机不进
+        // DEX（设计稿 §9.1/§10.3；与 Task 无 DEX 描述符一致）——DEX
+        // 后端遇它即 TD-I-102（fail-closed，不静默跳过）。原生侧 isel
+        // 把它展开为帧保存 + 返回序列（C5）。
         error(inst.range,
-              "暂不支持：协程挂起点（Suspend）的 DEX 展开在第 4 阶段 C13");
+              "协程挂起点（Suspend）无 DEX 形态：状态机只由原生后端发射");
         return;
       case IrOp::Box:
       case IrOp::Unbox:

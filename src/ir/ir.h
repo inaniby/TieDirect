@@ -177,7 +177,7 @@ enum class IrOp : uint16_t {
                  // 标号（ConstInt）；无 result。只许出现在异步方法
                  // 的状态机入口函数内（ir_verify 核对，否则 TD-I-104）；
                  // 原生 isel 把它展开为帧保存 + 返回序列（C5），DEX
-                 // 侧遇它即 TD-I-102（C13）。
+                 // 侧遇它即 TD-I-102（C13 已落地，fail-closed）。
 };
 
 bool ir_op_is_terminator(IrOp op);

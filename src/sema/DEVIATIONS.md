@@ -294,9 +294,10 @@
     NativeActivity 的输入队列、主线程也没有预备好的 native
     looper（Java Looper 不产生 ALooper），故该路径上恢复只入队
     不唤醒，须由宿主显式调 `td_task_drain_ui_resumes()` 排空，或
-    由后续项（C9/C13）经 JNI post 到 UI 线程。本项不静默宣称该
-    路径已通；NativeActivity 路径（输入泵 looper）与宿主测试
-    （显式排空）已通。
+    由后续项（C9/C13）经 JNI post 到 UI 线程。（第 4 阶段 C13 订正：
+    post 机制不在 C13 范围，未做——见 D-73 末段；本缺口仍在。）
+    本项不静默宣称该路径已通；NativeActivity 路径（输入泵 looper）
+    与宿主测试（显式排空）已通。
   - 池停后又有投递时，恢复在投递线程内联执行（不复活池；停是
     关停路径，正常运行期不停池；与 .t 的提交时重建不同——TieDirect
     池是进程级固定池，停后重建会复活已停线程）。
@@ -476,6 +477,8 @@
   执行恢复段（不在回调线程直接跑状态机段；回调线程 = UI 线程时
   排空仍是 UI 线程执行）。非 UI 线程到达时不排空，队列留待
   looper；Binder 线程回调的跨线程投递由 C13 的 post 机制接。
+  （第 4 阶段 C13 订正：通用 `nativeOnTaskEvent` 转发已由 C13 引入，
+  见 D-73；但 post 机制不在 C13 范围，未做——见 D-73 末段。）
   `nativeOnTaskEvent` 本身不由 C9 引入——权限复用既有
   `nativeOnPermissionResult` 转发，通用 `nativeOnTaskEvent` 留给
   C13（TTS 需要时）。单测覆盖“回调线程 ≠ 执行线程”：等待者 UI
@@ -526,11 +529,85 @@
   步排空；TTS 回调由 Android 在 Binder 线程投递，非 UI 线程到达
   时不排空，队列留待 looper/C13 的 post 机制）。载体不改：
   `nativeOnTaskEvent` 通用转发仍留给 C13，TTS 复用既有
-  `nativeOnTtsDone`/`nativeOnTtsError` 转发；`td_tts_speak_task`
+  `nativeOnTtsDone`/`nativeOnTtsError` 转发（第 4 阶段 C13 订正：
+  通用转发已由 C13 引入，见 D-73；post 机制未做，见 D-73 末段）；`td_tts_speak_task`
   不进 `is_carrier_trigger_builtin`——TTS 载体类由 @code 的
   `new TextToSpeech` / `setOnUtteranceProgressListener` 绑定引用
   触发（任务形态本身不安装监听器，仍须用户在 创建完毕 里 @code
   安装，与事件形态同款前置步骤）。
+
+- **D-73** DEX 侧任务事件通用转发（第 4 阶段 C13；设计稿 §9.1、
+  §10.3、§12 C13 行；决策 S4-C6 (a)）：新增 native 方法
+  `nativeOnTaskEvent(JIJ)V`，每任务事件载体类各声明一份
+  （TieDirectActivity、TieDirectTtsInitListener、
+  TieDirectTtsProgressListener；不新增载体类，DEX 里仍只有载体类，
+  不含状态机）。载体回调在既有转发之外多调它一次，顺序为既有转发
+  先、通用转发后；载体只转发句柄+事件+参数，不理解任务语义。
+  - 签名定为 `(JIJ)V`（handle J，event_no I，arg J），不是设计稿
+    字面的 `nativeOnTaskEvent(handle, event_no, args)` 泛形：三处
+    回调的可用载荷类型不同（权限的登记句柄是 int 请求码、TTS 的
+    是 "td-tts-<n>" 字符串后缀），单一签名只能取其一；取数字形，
+    因为权限句柄可直接以 int-to-long 转发，而 TTS 序号须解析字符
+    串、按 §9.1 的 dumb-forwarder 规则载体不得解析。`args` 的复数
+    形在本项实现为单个 `arg`（J）。
+  - 转发关系（不重复、不遗漏）：
+    * `onRequestPermissionsResult`：既有 `nativeOnPermissionResult`
+      （事件触发 + 任务分发，C9）→ 通用 `nativeOnTaskEvent(handle,
+      2, requestCode)`（int-to-long，requestCode 作登记句柄；
+      v4/v5 的数组与 v2 的 this 在既有转发后已死，复用为转换目的
+      与事件号槽位，registers_size/outs_size 不变）。
+    * TTS `onInit/onStart/onDone/onError`：既有 `nativeOnTts*`
+      （事件触发 + 任务分发，C10）→ 通用 `nativeOnTaskEvent(handle,
+      14/15/16/17, 0)`（arg 恒 0；体末追加 3 个空闲寄存器——事件
+      号 1 + arg J 2 个——见 `build_forward_method` 的 task_forward
+      分支；registers_size +3、outs_size 至少 5）。
+    * 其它回调（WebView/悬浮窗/广播/活动返回）不转发：无任务形态
+      挂接，非任务事件不进任务通道。
+  - 运行时 `td_on_task_event(env, clazz, handle, event_no, arg)`：
+    env 为 NULL 时无操作；未知 event_no 只打日志、不崩溃；arg ==
+    0 时无句柄可查（TTS 侧分发已由既有 native 做完）；arg != 0
+    时按句柄查 `td_task_registry`，查到且任务仍 pending 即
+    `td_task_resume`（恢复投递回顾属调度器，见 td_runtime.h），
+    查不到时静默丢弃——到达本方法时 C9/C10 的任务多半已完成并注
+    销，查不到是预期状态，不打日志（否则每次回调多一条丢弃日志）。
+    结果数据（权限的已授予/永久拒绝、TTS 的话语序号）不走本通道，
+    仍由既有 native 分发器携带——任务完成只在一处发生，不重复。
+    注册与静态导出与既有 native 同款：`td_register_carrier_natives`
+    三表（Activity/TTS-init/TTS-progress）各加一项
+    `{"nativeOnTaskEvent", "(JIJ)V", td_on_task_event}`（探针 miss
+    即 info 级跳过，与无载体应用同款）；后端 `aarch64_backend`
+    的 Java_* 转发桩各加一项（V-S7 PKG-448 核对 DEX 引用的 native
+    在 .so 中存在）。注册总数 17 → 20（载体 native；另 2 个 JS
+    方法不变，共 22）。
+  - `verify_carrier_platform` 豁免：设计稿 §10.3 称“对新增 native
+    方法的豁免按既有规则补（D-INT-99 同款）”，实测不需要另补——
+    该函数的循环在按名豁免之前已有 native 跳过规则（`(m.access_flags
+    & 0x100) != 0` 即 continue，native 方法是我们自己的），
+    `nativeOnTaskEvent` 以 0x109（PUBLIC|STATIC|NATIVE）声明，
+    走该跳过分支，不会报 BND-134、不会整类擦除；D-INT-99 的按名
+    豁免只针对 private 非 native 合成方法（addDebugBadge/
+    dismissDebugDialogs），与 native 方法无关。在该条件后另加一个
+    永不可达的按名分支是死代码，故不加；豁免机制由 coro-demo 的
+    真机包构建（真实 android.jar 下 verify 全程跑过、Activity 类
+    未被擦除）与载体单测（声明的 access_flags 为 0x109）共同钉住。
+  - `Suspend` 到 DEX 即 TD-I-102（与 C7 的 D-63、D-67 的任务 API/
+    任务组调用在 DEX 下 fail-closed 一致，不重复）：`ir_to_dalvik`
+    的 `Suspend` 分支本已报 TD-I-102（C4 预留），本项只把文案从
+    “展开在第 4 阶段 C13”（前瞻表述）改为定稿表述“无 DEX 形态：
+    状态机只由原生后端发射”，并补负向单测（dex 套件）。三者分工：
+    任务 API 调用降为 `CallNative`、任务组调用降为运行时调用，
+    在 DEX 下由 `CallNative`/`CallBuiltin` 分支报 TD-I-102；
+    `Suspend` 由自有分支报 TD-I-102；码相同、分支不同，各管一段，
+    无重复拦截。
+  - 未做（D-60/D-70/D-72 前瞻的 “C13 的 post 机制”）：Binder 线程
+    回调到达时把 UI 归属恢复 post 到 UI 线程的 JNI 机制不在本项
+    范围——设计稿 §12 的 C13 行与派单均未列它；载体里没有可 post
+    的目标（DEX 无 Runnable/Handler 类，native 侧无法凭空造一个
+    post 到 Java Looper 的调用）。非 UI 线程到达时仍走 D-70 (ii)
+    （调用线程是 UI 线程时同步排空）+ C6 的 eventfd/looper 路径
+    （有 looper 时唤醒）；Activity 载体无 ALooper 的缺口（D-60）
+    仍在，须另立项（在载体里加 post 目标或在运行时准备 UI 线程
+    ALooper 并泵它），不在本项内静默宣称已通。
 
 ## 接口改动（相对设计草图）
 

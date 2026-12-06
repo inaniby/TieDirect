@@ -118,8 +118,9 @@ static void test_emit_both_carriers() {
   CHECK(!diags.has_errors());
   CHECK(!bytes.empty());
   CHECK(std::memcmp(bytes.data(), "dex\n038\0", 8) == 0);
-  // 引用计数：方法 13、字段 2（见 NOTES.md 的推导）。
-  CHECK(stats.method_ref_count == 13);
+  // 引用计数：方法 14、字段 2（第 4 阶段 C13：Activity 载体多一个
+  // nativeOnTaskEvent 方法引用；见 NOTES.md 的推导）。
+  CHECK(stats.method_ref_count == 14);
   CHECK(stats.field_ref_count == 2);
   CHECK(stats.dex_bytes == bytes.size());
   CHECK(stats.dex_version == 38);
@@ -646,7 +647,8 @@ static void test_dex_backend_driver() {
     DexFile dex = backend.emit_dex();
     CHECK(!diags.has_errors());
     CHECK(!dex.bytes.empty());
-    CHECK(dex.method_ref_count == 8);  // Activity 类：5 + 超类 3
+    CHECK(dex.method_ref_count == 9);  // Activity 类：6 + 超类 3
+    // （第 4 阶段 C13：+ nativeOnTaskEvent）
     CHECK(dex.field_ref_count == 1);
     Diagnostics vdiags;
     CHECK(verify_dex_bytes(dex.bytes, vdiags));

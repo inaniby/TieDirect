@@ -1734,11 +1734,15 @@ void* td_activity_jobject(void);
 static void td_register_js_methods(void);
 
 // Register the carrier classes' native methods with the VM (D-INT-45).
-// The fourteen entries below are the complete set of native methods in
+// The twenty entries below are the complete set of native methods in
 // the emitted DEX, read from carrier_templates.cpp + the DEX method
 // table and cross-checked against the .so's exported Java_* symbols:
 //   TieDirectActivity.nativeOnPermissionResult(JI[Ljava/lang/String;[I)V
 //   TieDirectActivity.nativeOnActivityResult(JIILandroid/content/Intent;)V
+//   TieDirectActivity.nativeOnDestroy(Landroid/app/Activity;)V
+//   TieDirectActivity.nativeOnTouchEvent(JLandroid/view/MotionEvent;)Z
+//   TieDirectActivity.nativeOnKeyEvent(JLandroid/view/KeyEvent;)Z
+//   TieDirectActivity.nativeOnTaskEvent(JIJ)V
 //   TieDirectReceiver.nativeOnBroadcast(JLjava/lang/String;Landroid/content/Intent;)V
 //   TieDirectWebViewClient.nativeOnPageFinished(JLandroid/webkit/WebView;
 //     Ljava/lang/String;)V
@@ -1753,11 +1757,16 @@ static void td_register_js_methods(void);
 //   TieDirectWebChromeClient.nativeOnJsConfirm(JLandroid/webkit/WebView;
 //     Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z
 //   TieDirectTtsInitListener.nativeOnTtsInit(JI)V
+//   TieDirectTtsInitListener.nativeOnTaskEvent(JIJ)V
 //   TieDirectTtsProgressListener.nativeOnTtsStart(JLjava/lang/String;)V
 //   TieDirectTtsProgressListener.nativeOnTtsDone(JLjava/lang/String;)V
 //   TieDirectTtsProgressListener.nativeOnTtsError(JLjava/lang/String;)V
+//   TieDirectTtsProgressListener.nativeOnTaskEvent(JIJ)V
 //   TieDirectOverlayListener.nativeOnOverlayTouch(JLandroid/view/View;
 //     Landroid/view/MotionEvent;)Z
+// (D-INT-80: nativeOnDestroy/nativeOnTouchEvent/nativeOnKeyEvent were
+// missing from this list although registered; 第 4 阶段 C13 adds the
+// three nativeOnTaskEvent entries — one per task-event carrier class.)
 // Each method is registered only when its class actually declares it
 // (GetMethodID probe, miss = info-level skip), so a plain
 // NativeActivity app -- no DEX carrier at all -- registers nothing.
@@ -1846,6 +1855,9 @@ void td_register_carrier_natives(void) {
        (void*)td_on_touch_event},
       {"nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z",
        (void*)td_on_key_event},
+      // 第 4 阶段 C13：任务事件通用转发（TieDirectActivity 份；
+      // TTS 双监听器份见下 kTtsInitNatives/kTtsProgressNatives）。
+      {"nativeOnTaskEvent", "(JIJ)V", (void*)td_on_task_event},
   };
   for (size_t i = 0;
        i < sizeof(kActivityNatives) / sizeof(kActivityNatives[0]); ++i) {
@@ -1932,6 +1944,8 @@ void td_register_carrier_natives(void) {
   };
   static const TdJNINativeMethod kTtsInitNatives[] = {
       {"nativeOnTtsInit", "(JI)V", (void*)td_on_tts_init},
+      // 第 4 阶段 C13：任务事件通用转发（TieDirectTtsInitListener 份）。
+      {"nativeOnTaskEvent", "(JIJ)V", (void*)td_on_task_event},
   };
   static const TdJNINativeMethod kTtsProgressNatives[] = {
       {"nativeOnTtsStart", "(JLjava/lang/String;)V",
@@ -1939,6 +1953,8 @@ void td_register_carrier_natives(void) {
       {"nativeOnTtsDone", "(JLjava/lang/String;)V", (void*)td_on_tts_done},
       {"nativeOnTtsError", "(JLjava/lang/String;)V",
        (void*)td_on_tts_error},
+      // 第 4 阶段 C13：任务事件通用转发（TieDirectTtsProgressListener 份）。
+      {"nativeOnTaskEvent", "(JIJ)V", (void*)td_on_task_event},
   };
   static const TdJNINativeMethod kOverlayNatives[] = {
       {"nativeOnOverlayTouch",
@@ -2902,6 +2918,34 @@ void td_on_tts_error(void* env, void* clazz, int64_t handle,
   td_task_dispatch_tts_error(td_tts_task_seq_from_id(id_text));
 }
 
+// 第 4 阶段 C13：任务事件通用转发（设计稿 §9.1；DEVIATIONS.md D-73）。
+// 载体回调在既有 native 转发之后另调 nativeOnTaskEvent(handle,
+// event_no, arg)，本函数是其 C 实现（RegisterNatives 注册 + 后端
+// Java_* 转发桩，见 td_register_carrier_natives 与 aarch64_backend）。
+// 只做两件事：(a) 按 arg（任务登记句柄）查表并恢复仍 pending 的任务；
+// (b) 其它一概不管——事件触发与结果分发仍由既有 native 分发器做，
+// 结果数据不走本通道，任务完成只在一处发生，不重复。
+// 顺序保证：载体先调既有 native、后调本方法，故本方法到达时 C9/C10
+// 的任务多半已完成并注销——查不到是预期状态，静默丢弃，不打日志
+// （否则每次权限/TTS 回调都多一条丢弃日志）；arg == 0（TTS 侧）同
+// 样无句柄可查。未知 event_no 只打日志、不崩溃（fail-closed）。
+void td_on_task_event(void* env, void* clazz, int64_t handle,
+                      int32_t event_no, int64_t arg) {
+  (void)clazz;
+  (void)handle;
+  if (env == NULL) return;
+  if (event_no != TD_EVENT_PERMISSION_RESULT &&
+      event_no != TD_EVENT_TTS_READY && event_no != TD_EVENT_TTS_START &&
+      event_no != TD_EVENT_TTS_DONE && event_no != TD_EVENT_TTS_ERROR) {
+    td_log(1, "task event: unknown event %d", (int)event_no);
+    return;
+  }
+  if (arg == 0) return;  // TTS 侧：无数字句柄，分发已由既有 native 做完
+  void* task = td_task_registry_lookup(arg);
+  if (task == NULL) return;  // 已完成并注销（预期），静默丢弃
+  td_task_resume(task);      // 仍 pending：恢复投递回顾属调度器
+}
+
 unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
                                   void* view, void* event) {
   (void)clazz;
@@ -3611,7 +3655,9 @@ void td_task_dispatch_tts_done(int64_t utterance_seq) {
   // D-70（UI looper 方案 (ii)）同款：恢复已投递到等待者的归属调度
   // 器；调用线程是 UI 线程时同步排空（排空即在 UI 线程上执行恢复
   // 段）。TTS 回调由 Android 在 Binder 线程投递——非 UI 线程到达时
-  // 不排空，队列留待 looper；跨线程投递由 C13 的 post 机制接。
+  // 不排空，队列留待 looper；跨线程投递由 C13 的 post 机制接
+  // （第 4 阶段 C13 订正：post 机制不在 C13 范围，未做，见
+  // DEVIATIONS.md D-73 末段）。
   if (td_task_on_ui_thread()) td_task_drain_ui_resumes();
 }
 
@@ -5901,8 +5947,10 @@ static void td_task_dedicated_enqueue(TdTask* t) {
 // 输入队列、主线程也没有预备好的 native looper（Java Looper 不产生
 // ALooper），故该路径上无 looper 可挂、恢复只入队不唤醒，须由宿主
 // 显式调 td_task_drain_ui_resumes() 排空，或由后续项（C9/C13）经 JNI
-// post 到 UI 线程。本项不静默宣称该路径已通——见 DEVIATIONS.md D-60。
-// 宿主（无 libandroid）同款：无 looper，测试显式排空。
+// post 到 UI 线程。（第 4 阶段 C13 订正：post 机制不在 C13 范围，未做
+// ——见 DEVIATIONS.md D-73 末段；本缺口仍在。）本项不静默宣称该路径
+// 已通——见 DEVIATIONS.md D-60。宿主（无 libandroid）同款：无 looper，
+// 测试显式排空。
 // ---------------------------------------------------------------------------
 
 static pthread_mutex_t g_td_ui_queue_lock = PTHREAD_MUTEX_INITIALIZER;

@@ -778,15 +778,21 @@ def main():
                 # 同 D-INT-72 的 new-tts-demo-manifest-queries）。
                 has_tts = (b"TieDirectTtsProgressListener" in dex and
                            b"TieDirectTtsInitListener" in dex)
+                # C13：DEX 含任务事件通用转发 nativeOnTaskEvent
+                # （权限回调与 TTS 双监听器的通用转发调用）。
+                has_task_event = b"nativeOnTaskEvent" in dex
                 mdata = zf.read("AndroidManifest.xml")
                 has_q = ("android.intent.action.TTS_SERVICE"
                          .encode("utf-16-le") in mdata)
             except Exception as e:
                 has_tts = False
+                has_task_event = False
                 has_q = False
                 err = repr(e)
             check("build-apk-coro-demo-tts-carriers",
                   has_tts, f"err={err!r}")
+            check("build-apk-coro-demo-task-event",
+                  has_task_event, f"err={err!r}")
             check("build-apk-coro-demo-manifest-queries",
                   has_q, f"err={err!r}")
     else:

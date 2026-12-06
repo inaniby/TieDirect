@@ -799,6 +799,48 @@ static void test_lifecycle_super_without_context_fails() {
             "missing carrier context must report an error");
 }
 
+// 第 4 阶段 C13：Suspend 到 DEX 即 TD-I-102（设计稿 §9.1/§10.3；
+// 状态机不进 DEX，fail-closed，不静默跳过）。与 C7 的 D-63（任务
+// API 调用降为 CallNative、在 DEX 下报 TD-I-102）与 C8 的任务组
+// 调用同款 fail-closed，各管一段，不重复。
+static IrFunction make_suspend_fn() {
+  IrFunction fn;
+  fn.qualified_name = "示例.协程演示.协程演示.取数$sm";
+  fn.class_name = "示例.协程演示.协程演示";
+  fn.signature.return_type = void_type();
+  fn.signature.is_static = false;
+  fn.signature.has_this = true;
+  fn.signature.this_type = class_type("示例.协程演示.协程演示");
+  fn.signature.name = "取数$sm";
+  fn.signature.qualified_name = fn.qualified_name;
+  fn.params = {IrParam{"本对象", class_type("示例.协程演示.协程演示"), 0}};
+  fn.range = make_range(0, 10, 1);
+  IrType task_ty;
+  task_ty.kind = IrTypeKind::Task;
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction susp;
+  susp.op = IrOp::Suspend;
+  susp.operands = {temp_val(0, task_ty), const_int(1)};
+  susp.range = make_range(0, 10, 1);
+  bb.instructions.push_back(susp);
+  bb.instructions.push_back(insn(IrOp::Return, IrValue{}, {}));
+  fn.blocks.push_back(bb);
+  return fn;
+}
+
+static void test_suspend_to_dex_fails_closed() {
+  IrModule module;
+  module.module_name = "com.example.corodemo";
+  Diagnostics diags;
+  CompiledMethod c = compile_ir_to_dalvik(make_suspend_fn(), module,
+                                          nullptr, diags);
+  CHECK_MSG(!c.ok, "Suspend to DEX must fail closed");
+  CHECK_MSG(diags.has_errors(), "Suspend to DEX must report an error");
+  CHECK_MSG(diags.first_error().code == "TD-I-102",
+            "Suspend to DEX must report TD-I-102");
+}
+
 // D-INT-56: a field access on an activity-chain class inside a $code
 // method must reference the carrier Activity (where build_carriers
 // materialized the field), not the Tiecode class (no class_def in the
@@ -1284,6 +1326,7 @@ int main() {
   test_invoke_range_many_consts();
   test_lifecycle_super_targets_carrier();
   test_lifecycle_super_without_context_fails();
+  test_suspend_to_dex_fails_closed();  // 第 4 阶段 C13：Suspend 即 TD-I-102
   test_code_field_rewritten_to_carrier();
   test_code_field_without_context_keeps_owner();
   test_alloc_high_reg_no_preread();

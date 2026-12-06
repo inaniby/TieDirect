@@ -694,6 +694,10 @@ ObjectFile AArch64Backend::emit_object() {
          "td_on_permission_result"},
         {"TieDirectActivity", "nativeOnActivityResult",
          "td_on_activity_result"},
+        // 第 4 阶段 C13：任务事件通用转发（TieDirectActivity 份；
+        // TTS 双监听器份见下）。非 activity_only：Activity 载体在
+        // 两种载体模式下都有 onRequestPermissionsResult 转发。
+        {"TieDirectActivity", "nativeOnTaskEvent", "td_on_task_event"},
         // D-INT-80: Activity-carrier natives. nativeOnStart branches
         // to the backend-generated td_on_start_dispatch_created (the
         // D-INT-59 onStart dispatch, emitted for both carriers);
@@ -726,12 +730,18 @@ ObjectFile AArch64Backend::emit_object() {
         {"TieDirectWebChromeClient", "nativeOnJsConfirm",
          "td_on_js_confirm"},
         {"TieDirectTtsInitListener", "nativeOnTtsInit", "td_on_tts_init"},
+        // 第 4 阶段 C13：任务事件通用转发（TieDirectTtsInitListener 份）。
+        {"TieDirectTtsInitListener", "nativeOnTaskEvent",
+         "td_on_task_event"},
         {"TieDirectTtsProgressListener", "nativeOnTtsStart",
          "td_on_tts_start"},
         {"TieDirectTtsProgressListener", "nativeOnTtsDone",
          "td_on_tts_done"},
         {"TieDirectTtsProgressListener", "nativeOnTtsError",
          "td_on_tts_error"},
+        // 第 4 阶段 C13：任务事件通用转发（TieDirectTtsProgressListener 份）。
+        {"TieDirectTtsProgressListener", "nativeOnTaskEvent",
+         "td_on_task_event"},
         {"TieDirectOverlayListener", "nativeOnOverlayTouch",
          "td_on_overlay_touch"},
     };

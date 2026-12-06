@@ -486,10 +486,11 @@ int main() {
       }
     }
     // 3. R 类字段进 field_ids（7 个 R 字段 + 活动锚点的 mNativeHandle
-    //    = 8，计入 §5.2 字段引用计数；活动锚点另有 8 个方法引用）。
+    //    = 8，计入 §5.2 字段引用计数；活动锚点另有 9 个方法引用——
+    //    第 4 阶段 C13：+ nativeOnTaskEvent）。
     CHECK_MSG(rc.field_ids_size == 8, "r-classes: field_ids == 8");
     CHECK_MSG(dex.field_ref_count == 8, "r-classes: field_ref_count == 8");
-    CHECK_MSG(dex.method_ref_count == 8, "r-classes: method_ref_count == 8");
+    CHECK_MSG(dex.method_ref_count == 9, "r-classes: method_ref_count == 9");
     // 4. 两次构建逐字节一致（确定性）。
     Diagnostics diags2;
     DexFile dex2 = emit_with_pool(make_pool(), diags2);

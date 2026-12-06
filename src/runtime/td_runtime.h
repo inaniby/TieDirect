@@ -422,6 +422,28 @@ void td_on_tts_error(void* env, void* clazz, int64_t handle,
                      void* utterance_id);
 unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
                                   void* view, void* event);
+// 第 4 阶段 C13：任务事件通用转发（设计稿 §9.1；决策 S4-C6 (a)；
+// 运行时契约见 DEVIATIONS.md D-73）。载体回调方法在既有 native 转发
+// 之外另调的通用 native 方法（`nativeOnTaskEvent(JIJ)V`，每类各声明
+// 一份：TieDirectActivity、TieDirectTtsInitListener、
+// TieDirectTtsProgressListener），载体只转发句柄+事件+参数，不理解
+// 任务语义。
+//   td_on_task_event(env, clazz, handle, event_no, arg)：
+//     handle = mNativeHandle（应用转发句柄，与其它载体 native 同款；
+//       只作日志，不查表）；event_no = TD_EVENT_*（2 权限结果、
+//       14 语音合成就绪、15 语音朗读开始、16 语音朗读完成、17 语音
+//       朗读失败）；arg = 任务登记句柄（int64）：权限取请求码（载体
+//       以 int-to-long 转发），TTS 取 0（话语序号是 "td-tts-<n>"
+//       字符串后缀，只由既有 nativeOnTts* 分发器解析，载体不解析）。
+//     行为：arg != 0 时按句柄查 td_task_registry，查到且任务仍 pending
+//       即 td_task_resume（恢复投递回顾属调度器）；查不到时静默丢弃
+//       （预期状态：既有分发器刚完成并注销了该任务）；arg == 0 时无
+//       句柄可查（TTS 侧由既有分发器完成任务，本调用只是通知）。
+//     未知的 event_no 只打日志、不崩溃。结果数据（权限的已授予/永久
+//     拒绝、TTS 的话语序号）不走本通道，仍由既有 native 分发器携带
+//       ——任务完成只在一处发生，不重复。env 为 NULL 时无操作。
+void td_on_task_event(void* env, void* clazz, int64_t handle,
+                      int32_t event_no, int64_t arg);
 
 // Pending-callback tables (stage-2 §3.2/§3.5). Kinds share one 16-slot
 // FIFO; a full table makes the registering call fail (the W5/W6
@@ -759,7 +781,8 @@ int32_t td_task_on_ui_thread(void);
 //     调用线程是 UI 线程，同步排空 UI 恢复队列（D-70：Activity 载体
 //     无 ALooper，恢复只入队不唤醒；权限回调由 Android 在 UI 线程投递，
 //     故回调线程上排空即在 UI 线程上执行；非 UI 线程到达时不排空，
-//     队列留待 looper/C13 的 post 机制）。
+//     队列留待 looper/C13 的 post 机制——第 4 阶段 C13 订正：post 机制
+//     不在 C13 范围，未做，见 DEVIATIONS.md D-73 末段）。
 void* td_request_permission_task(void* handle, const TdString* permission,
                                 int32_t event_no, int32_t request_code);
 void td_task_dispatch_permission_result(int32_t request_code,
@@ -791,7 +814,8 @@ void td_task_dispatch_permission_result(int32_t request_code,
 //     → 任务以空完成；查不到 → 打日志丢弃。分发后若调用线程是 UI
 //     线程，同步排空 UI 恢复队列（D-70 方案 (ii) 同款；TTS 回调由
 //     Android 在 Binder 线程投递——非 UI 线程到达时不排空，队列留
-//     待 looper/C13 的 post 机制）。
+//     待 looper/C13 的 post 机制——第 4 阶段 C13 订正：post 机制不在
+//     C13 范围，未做，见 DEVIATIONS.md D-73 末段）。
 //   td_task_dispatch_tts_error(utterance_seq)：语音朗读失败的分发器
 //     （td_on_tts_error 在触发事件后调）：查到 → 任务以通用码 1
 //     失败（onError 的一参形态不带状态码，见 S4-C2 (b1)）；查不到

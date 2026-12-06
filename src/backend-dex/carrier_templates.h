@@ -68,6 +68,13 @@ struct CarrierMethod {
   // 或编译器产物（ref_fixups）。
   std::string forward_native_name;
   std::string forward_native_descriptor;
+  // 第 4 阶段 C13：任务事件通用转发（设计稿 §9.1）：此回调在既有
+  // native 转发之外，另调本类的 nativeOnTaskEvent(handle, event_no,
+  // arg)。非 0 时为 TD_EVENT_* 事件号（见 .cpp 的 kTaskEvent* 常量）；
+  // 0 表示不转发（WebView/悬浮窗等非任务回调）。build_forward_method
+  // 按此值在体末追加通用转发调用；arg 恒取 0（TTS 的登记句柄是话语
+  // 编号字符串后缀，只由运行时解析，载体不解析——见 D-73）。
+  int task_event_no = 0;
   // try 记录（第 3 段 W2）：按 start_addr 升序；范围可包含（嵌套）、
   // 不可部分重叠。空表示无异常处理（第 2 段形态）。
   std::vector<DexTryItem> tries;
