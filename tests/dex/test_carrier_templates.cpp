@@ -1144,8 +1144,11 @@ static void test_template_forward_code_units() {
     }
   }
   // onInit：invoke-static（3 参）+ 通用任务事件转发 + return-void。
-  // 第 4 阶段 C13：const/16 v4, 14；const-wide/16 v5, 0；
-  // invoke-static {v0,v1,v4,v5,v6} nativeOnTaskEvent。
+  // 第 4 阶段 C13：const/16 v2, 14；const-wide/16 v3, 0；
+  // invoke-static {v0,v1,v2,v3,v4} nativeOnTaskEvent。
+  // D-INT-101：ins 顶到末尾——this=v5、入参=v6（registers 7、ins 2），
+  // iget-wide 与既有转发须用 v5/v6，不得用 v2/v3（v2-v4 是任务转发
+  // 寄存器）；旧码把 this 写死在 v2，ART 在首条指令即拒载整类。
   {
     const CarrierMethod* m = find_method(*tts, "onInit");
     CHECK(m != nullptr);
@@ -1155,21 +1158,21 @@ static void test_template_forward_code_units() {
       int task_idx =
           t.method_index(tts_desc, "nativeOnTaskEvent", "(JIJ)V");
       CHECK(field_idx >= 0 && nat_idx >= 0 && task_idx >= 0);
-      CHECK(m->registers_size == 7);  // 2 + ins(2) + 任务转发 3
+      CHECK(m->registers_size == 7);  // 2 + 任务转发 3 + ins(2)
       CHECK(m->ins_size == 2);
       CHECK(m->outs_size == 5);  // 通用转发 5 个参数寄存器
       std::vector<uint16_t> want = {
-          0x2053, static_cast<uint16_t>(field_idx),
-          0x3071, static_cast<uint16_t>(nat_idx), 0x0310,
-          0x0413, 0x000e,  // const/16 v4, 14
-          0x0516, 0x0000,  // const-wide/16 v5, 0
-          0x5671, static_cast<uint16_t>(task_idx), 0x5410,
+          0x5053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v5
+          0x3071, static_cast<uint16_t>(nat_idx), 0x0610,  // {v0,v1,v6}
+          0x0213, 0x000e,  // const/16 v2, 14
+          0x0316, 0x0000,  // const-wide/16 v3, 0
+          0x5471, static_cast<uint16_t>(task_idx), 0x3210,  // {v0,v1,v2,v3,v4}
           0x000e};
       CHECK(m->code == want);
     }
   }
   // onTtsStart：抽象父类，无 super；invoke-static（3 参）+ 通用任务
-  // 事件转发 + return-void（事件号 15）。
+  // 事件转发 + return-void（事件号 15）。D-INT-101：this=v5、入参=v6。
   {
     const CarrierMethod* m = find_method(*prog, "onStart");
     CHECK(m != nullptr);
@@ -1190,11 +1193,11 @@ static void test_template_forward_code_units() {
       CHECK(m->ins_size == 2);
       CHECK(m->outs_size == 5);
       std::vector<uint16_t> want = {
-          0x2053, static_cast<uint16_t>(field_idx),
-          0x3071, static_cast<uint16_t>(nat_idx), 0x0310,
-          0x0413, 0x000f,  // const/16 v4, 15
-          0x0516, 0x0000,  // const-wide/16 v5, 0
-          0x5671, static_cast<uint16_t>(task_idx), 0x5410,
+          0x5053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v5
+          0x3071, static_cast<uint16_t>(nat_idx), 0x0610,  // {v0,v1,v6}
+          0x0213, 0x000f,  // const/16 v2, 15
+          0x0316, 0x0000,  // const-wide/16 v3, 0
+          0x5471, static_cast<uint16_t>(task_idx), 0x3210,  // {v0,v1,v2,v3,v4}
           0x000e};
       CHECK(m->code == want);
     }
@@ -1217,19 +1220,19 @@ static void test_template_forward_code_units() {
       CHECK(done->registers_size == 7 && error->registers_size == 7);
       CHECK(done->outs_size == 5 && error->outs_size == 5);
       std::vector<uint16_t> want_done = {
-          0x2053, static_cast<uint16_t>(field_idx),
-          0x3071, static_cast<uint16_t>(done_idx), 0x0310,
-          0x0413, 0x0010,  // const/16 v4, 16
-          0x0516, 0x0000,  // const-wide/16 v5, 0
-          0x5671, static_cast<uint16_t>(task_idx), 0x5410,
+          0x5053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v5
+          0x3071, static_cast<uint16_t>(done_idx), 0x0610,  // {v0,v1,v6}
+          0x0213, 0x0010,  // const/16 v2, 16
+          0x0316, 0x0000,  // const-wide/16 v3, 0
+          0x5471, static_cast<uint16_t>(task_idx), 0x3210,  // {v0,v1,v2,v3,v4}
           0x000e};
       CHECK(done->code == want_done);
       std::vector<uint16_t> want_error = {
-          0x2053, static_cast<uint16_t>(field_idx),
-          0x3071, static_cast<uint16_t>(error_idx), 0x0310,
-          0x0413, 0x0011,  // const/16 v4, 17
-          0x0516, 0x0000,  // const-wide/16 v5, 0
-          0x5671, static_cast<uint16_t>(task_idx), 0x5410,
+          0x5053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v5
+          0x3071, static_cast<uint16_t>(error_idx), 0x0610,  // {v0,v1,v6}
+          0x0213, 0x0011,  // const/16 v2, 17
+          0x0316, 0x0000,  // const-wide/16 v3, 0
+          0x5471, static_cast<uint16_t>(task_idx), 0x3210,  // {v0,v1,v2,v3,v4}
           0x000e};
       CHECK(error->code == want_error);
     }

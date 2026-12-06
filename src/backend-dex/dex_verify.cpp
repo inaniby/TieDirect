@@ -951,6 +951,18 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     // 为 Low-half Constant 而拒载整个类（真机 VerifyError [0x388]）。
     // 线性扫描（定义支配使用；发射器从不跨宽窄复用寄存器）；未写
     // 过的寄存器为 Unknown，只对已知类型判宽窄错配，不造假阳性。
+    // D-INT-101，校验项 144：对象寄存器须已定义。ART 拒“实例字段/
+    // 方法访问的对象是非引用类型 Undefined”——即对象寄存器从未写
+    // 入、又非入参寄存器。C13 的 TTS 转发方法把 this 写死在 v2，
+    // 而 registers 涨到 7 后 this 实际在 v5，v2 未定义，ART 在首条
+    // iget-wide 即拒载整类（真机 VerifyError [0x0]）。本项只查对象
+    // 操作数（iget/iput、invoke 的 this、aget/aput 的数组、check-cast、
+    // instance-of、array-length；throw 除外——try/catch 夹具用
+    // `throw v0` 作结构占位），值操作数仍只判宽窄（143），
+    // 不扩到全部读操作——发射器只在这些位置用对象寄存器，定义跟踪
+    // 完整（const/move/iget/sget/new-*/move-result* 均已建模），
+    // 不造假阳性；分支合并处线性扫描取“此前任一写过即已定义”，只
+    // 会漏报、不会误报。
     enum RegW { RW_U, RW_N, RW_L, RW_H };
     std::vector<RegW> reg_w(registers, RW_U);
     {
@@ -982,6 +994,9 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     // 注意：prev_invoke 须在 reg_width_step 定义之前声明（lambda
     // 体内用到的局部变量须先声明）。
     bool prev_invoke = false;
+    int rw_fail_item = 143;  // D-INT-101，校验项 144：need_defined
+    // 失败时改 144（对象寄存器未定义），调用方据此选 143/144 上报；
+    // reg_width_step 每次调用开始时复位为 143。
     auto rw_get = [&](uint16_t r) -> RegW {
       return r < reg_w.size() ? reg_w[r] : RW_U;
     };
@@ -1029,12 +1044,26 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
                "：宽值操作数用了 wide 值的高半部 (D-INT-98)";
       return "";
     };
+    // D-INT-101，校验项 144：对象寄存器须已定义（RW_U = 从未写入、
+    // 非入参）。只用于对象操作数；值操作数仍只判宽窄（143）。
+    auto rw_need_defined = [&](uint16_t r, const char* what) -> std::string {
+      if (rw_get(r) == RW_U) {
+        rw_fail_item = 144;
+        return std::string(what) + "：对象寄存器 v" + std::to_string(r) +
+               " 未定义（从未写入、非入参），疑似 this/入参寄存器放错 "
+               "(D-INT-101)";
+      }
+      return "";
+    };
     auto rw_check_invoke_args = [&](const uint16_t* arg_regs, int arg_count,
                                     uint32_t proto_idx, bool is_static,
                                     std::string& detail) -> bool {
       int idx = 0;
       if (!is_static) {
         if (idx >= arg_count) return true;
+        // D-INT-101，校验项 144：invoke 的 this（对象）须已定义。
+        detail = rw_need_defined(arg_regs[idx], "invoke this");
+        if (!detail.empty()) return false;
         detail = rw_need_n(arg_regs[idx], "invoke this");
         if (!detail.empty()) return false;
         ++idx;
@@ -1060,6 +1089,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     // 为失败原因（校验项 143）；返回 true 时 detail 为空。
     auto reg_width_step = [&](uint8_t op, uint16_t unit, size_t pc,
                               int units, std::string& detail) -> bool {
+      rw_fail_item = 143;  // D-INT-101：need_defined 失败时改 144
       uint16_t a8 = static_cast<uint16_t>((unit >> 8) & 0xFF);
       uint16_t a4 = static_cast<uint16_t>((unit >> 8) & 0xF);
       uint16_t b4 = static_cast<uint16_t>((unit >> 12) & 0xF);
@@ -1077,6 +1107,11 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
       };
       auto need_w = [&](uint16_t r, const char* what) -> bool {
         detail = rw_need_w(r, what);
+        return detail.empty();
+      };
+      // D-INT-101，校验项 144：对象操作数须已定义。
+      auto need_defined = [&](uint16_t r, const char* what) -> bool {
+        detail = rw_need_defined(r, what);
         return detail.empty();
       };
       switch (op) {
@@ -1151,14 +1186,17 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           rw_def_n(a8);
           return true;
         case 0x1f:  // check-cast
+          if (!need_defined(a8, "check-cast")) return false;
           if (!need_n(a8, "check-cast")) return false;
           rw_def_n(a8);
           return true;
         case 0x20:  // instance-of
+          if (!need_defined(b4, "instance-of")) return false;
           if (!need_n(b4, "instance-of")) return false;
           rw_def_n(a4);
           return true;
         case 0x21:  // array-length
+          if (!need_defined(b4, "array-length")) return false;
           if (!need_n(b4, "array-length")) return false;
           rw_def_n(a4);
           return true;
@@ -1169,7 +1207,9 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
           if (!need_n(b4, "new-array")) return false;
           rw_def_n(a4);
           return true;
-        case 0x27:  // throw
+        case 0x27:  // throw：不查已定义——try/catch 夹具用 `throw v0`
+          // 作结构占位（v0 未定义），throw 的已定义性与本项针对的
+          // 字段/方法访问 bug 类无关（D-INT-101）。
           return need_n(a8, "throw");
         case 0x2d: case 0x2e:  // cmpl/cmpg-float
           if (!need_n(b8, "cmp-float")) return false;
@@ -1192,64 +1232,79 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d:
           return need_n(a8, "if*-z");
         case 0x44:  // aget
+          if (!need_defined(b8, "aget")) return false;
           if (!need_n(b8, "aget")) return false;
           if (!need_n(c8, "aget")) return false;
           rw_def_n(a8);
           return true;
         case 0x45:  // aget-wide
+          if (!need_defined(b8, "aget-wide")) return false;
           if (!need_n(b8, "aget-wide")) return false;
           if (!need_n(c8, "aget-wide")) return false;
           rw_def_w(a8);
           return true;
         case 0x46:  // aget-object
+          if (!need_defined(b8, "aget-object")) return false;
           if (!need_n(b8, "aget-object")) return false;
           if (!need_n(c8, "aget-object")) return false;
           rw_def_n(a8);
           return true;
         case 0x47: case 0x48: case 0x49: case 0x4a:  // aget-*
+          if (!need_defined(b8, "aget")) return false;
           if (!need_n(b8, "aget")) return false;
           if (!need_n(c8, "aget")) return false;
           rw_def_n(a8);
           return true;
         case 0x4b:  // aput
           if (!need_n(a8, "aput")) return false;
+          if (!need_defined(b8, "aput")) return false;
           if (!need_n(b8, "aput")) return false;
           return need_n(c8, "aput");
         case 0x4c:  // aput-wide
           if (!need_w(a8, "aput-wide")) return false;
+          if (!need_defined(b8, "aput-wide")) return false;
           if (!need_n(b8, "aput-wide")) return false;
           return need_n(c8, "aput-wide");
         case 0x4d: case 0x4e: case 0x4f: case 0x50: case 0x51:  // aput-object/*
           if (!need_n(a8, "aput")) return false;
+          if (!need_defined(b8, "aput")) return false;
           if (!need_n(b8, "aput")) return false;
           return need_n(c8, "aput");
         case 0x52:  // iget
+          if (!need_defined(b4, "iget")) return false;
           if (!need_n(b4, "iget")) return false;
           rw_def_n(a4);
           return true;
         case 0x53:  // iget-wide
+          if (!need_defined(b4, "iget-wide")) return false;
           if (!need_n(b4, "iget-wide")) return false;
           rw_def_w(a4);
           return true;
         case 0x54:  // iget-object
+          if (!need_defined(b4, "iget-object")) return false;
           if (!need_n(b4, "iget-object")) return false;
           rw_def_n(a4);
           return true;
         case 0x55: case 0x56: case 0x57: case 0x58:  // iget-*
+          if (!need_defined(b4, "iget")) return false;
           if (!need_n(b4, "iget")) return false;
           rw_def_n(a4);
           return true;
         case 0x59:  // iput
           if (!need_n(a4, "iput")) return false;
+          if (!need_defined(b4, "iput")) return false;
           return need_n(b4, "iput");
         case 0x5a:  // iput-wide
           if (!need_w(a4, "iput-wide")) return false;
+          if (!need_defined(b4, "iput-wide")) return false;
           return need_n(b4, "iput-wide");
         case 0x5b:  // iput-object
           if (!need_n(a4, "iput-object")) return false;
+          if (!need_defined(b4, "iput-object")) return false;
           return need_n(b4, "iput-object");
         case 0x5c: case 0x5d: case 0x5e: case 0x5f:  // iput-*
           if (!need_n(a4, "iput")) return false;
+          if (!need_defined(b4, "iput")) return false;
           return need_n(b4, "iput");
         case 0x60:  // sget
           rw_def_n(a8);
@@ -1613,12 +1668,13 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         if (target < 0 || target >= static_cast<int64_t>(insns_size))
           return fail(129, "goto 目标超出 insns");
       }
-      // D-INT-98，校验项 143：寄存器宽窄类型（见上 reg_width_step）。
+      // D-INT-98，校验项 143：寄存器宽窄类型；D-INT-101，校验项 144：
+      // 对象寄存器须已定义（见上 reg_width_step 内 need_defined）。
       {
         std::string width_detail;
         if (!reg_width_step(op, unit, pc, units, width_detail)) {
-          return fail(143, info.caller_name + "@" +
-                             std::to_string(pc) + ": " + width_detail);
+          return fail(rw_fail_item, info.caller_name + "@" +
+                                     std::to_string(pc) + ": " + width_detail);
         }
       }
       prev_invoke = (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78);

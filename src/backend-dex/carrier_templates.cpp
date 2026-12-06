@@ -324,16 +324,22 @@ CarrierMethod make_init(const std::string& super_desc) {
 }
 
 // ---- 第 3 段 W5：固定形态转发方法体（设计 §4.2） ----
-// 寄存器布局：v0-v1 = mNativeHandle（J）；v2 = this；v3.. = 入参
-// （宽类型占 2 格）。体：[invoke-super {this, 入参}] → iget-wide v0,
-// v2 → invoke-static native {handle, 入参} → [move-result] → return。
+// 寄存器布局：v0-v1 = mNativeHandle（J）；任务转发寄存器 v2..v2+2
+// （仅 task_forward 时）；ins（this + 入参，宽类型占 2 格）顶到末尾，
+// ins_base = registers_size - ins_size。体：[invoke-super {this,
+// 入参}] → iget-wide v0, v(ins_base) → invoke-static native
+// {handle, 入参} → [move-result] → return。
 // native 入参寄存器数 > 5 时 35c 装不下：super 与 iget-wide 之后
-// this 已死，把入参前移一格覆盖已死的槽位（按入参顺序前移，目标恒
+// this 已死，把入参前移覆盖已死的槽位（按入参顺序前移，目标恒
 // 小于源，move 之间不互相覆盖），再发 invoke-static/range {v0..}。
 // 返回形态按描述符的返回类型首字符定（V→return-void；J/D→
 // move-result-wide + return-wide；L/[→move-result-object +
-// return-object；其余→move-result + return）。move-result 复用 v2
-// （this 已死；宽返回占 v2-v3，v3 同样已死）。
+// return-object；其余→move-result + return）。move-result 复用
+// ins_base（this 已死；宽返回占 ins_base-ins_base+1，首个入参同
+// 样已死）。
+// 寄存器布局（D-INT-101）：v0-v1 handle（J）；任务转发寄存器
+// v2..v2+2（仅 task_forward 时）；ins（this + 入参）顶到末尾，
+// ins_base = registers_size - ins_size。
 // D-INT-63：三个引用（super 方法、mNativeHandle 字段、native 方法）
 // 全走 fixup（分包后按子表重回填），此处只写占位 0。直接写全表索引
 // 会在 multidex 子 dex 里指错方法/字段（V12 自验项 49 的同类问题）。
@@ -356,22 +362,31 @@ CarrierMethod build_forward_method(const std::string& carrier_desc,
   int native_regs = 2;  // handle (J)
   for (const std::string& p : params) native_regs += width_of(p);
   // 第 4 阶段 C13：任务事件通用转发（nativeOnTaskEvent(handle,
-  // event_no, arg)，5 个参数寄存器）另占 3 个空闲寄存器（事件号 1 +
-  // arg J 2 个），首个空闲寄存器为 2+ins；outs_size 至少 5。
+  // event_no, arg)，5 个参数寄存器）另占 3 个寄存器（事件号 1 +
+  // arg J 2 个）；outs_size 至少 5。
+  // D-INT-101：DEX 规则——ins 寄存器恒为寄存器文件末尾的 ins_size
+  // 个，ins 基址 = registers_size - ins_size。任务转发的 3 个寄存
+  // 器须排在 ins 之前（v2..v2+2），ins 顶到末尾。C13 原先把 3 个寄
+  // 存器追加在 ins 之后（首个空闲寄存器 2+ins），寄存器数涨了、this/
+  // 入参引用却仍按 v2 写死——this 实际已移到 v(registers-ins)，v2
+  // 成了未定义局部，ART 在首条 iget-wide 即拒载整类（与 D-INT-81
+  // 的 dispatch this 放错同款；真机 VerifyError [0x0]）。
   const bool task_forward = m.task_event_no != 0;
-  const int task_extra_base = 2 + ins;
+  const int task_extra = task_forward ? 3 : 0;
+  const int ins_base = 2 + task_extra;  // == registers_size - ins
+  const int task_extra_base = 2;        // 任务转发寄存器首址（v2..）
   m.registers_size =
-      static_cast<uint16_t>(2 + ins + (task_forward ? 3 : 0));
+      static_cast<uint16_t>(2 + task_extra + ins);
   m.ins_size = static_cast<uint16_t>(ins);
   m.outs_size = static_cast<uint16_t>(std::max(
       std::max(m.calls_super ? ins : 0, native_regs),
       task_forward ? 5 : 0));
   std::vector<uint16_t> code;
-  // [invoke-super {v2, v3, ...}]：只限 void 回调（boolean 回调的
+  // [invoke-super {v(ins_base), ...}]：只限 void 回调（boolean 回调的
   // super 返回 false 即默认行为，由 native 的返回值决定，不调 super）。
   if (m.calls_super) {
     std::vector<int> regs;
-    for (int i = 0; i < ins; ++i) regs.push_back(2 + i);
+    for (int i = 0; i < ins; ++i) regs.push_back(ins_base + i);
     code.push_back(invoke_unit0(kOpInvokeSuper, ins, regs.size() > 4
                                                        ? regs[4]
                                                        : 0));
@@ -385,19 +400,19 @@ CarrierMethod build_forward_method(const std::string& carrier_desc,
                                 regs.size() > 2 ? regs[2] : 0,
                                 regs.size() > 3 ? regs[3] : 0));
   }
-  // iget-wide v0, v2 (mNativeHandle)。
-  code.push_back(field22c_unit0(kOpIgetWide, 0, 2));
+  // iget-wide v0, v(ins_base) (mNativeHandle；this 在 ins 基址)。
+  code.push_back(field22c_unit0(kOpIgetWide, 0, ins_base));
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Field,
                                      static_cast<uint32_t>(code.size()),
                                      carrier_desc, "mNativeHandle", "J",
                                      ""});
   code.push_back(0);
-  // native 入参寄存器表：v0,v1（handle）+ 入参（原位）。
+  // native 入参寄存器表：v0,v1（handle）+ 入参（原位，ins 基址起）。
   std::vector<int> arg_regs;
   arg_regs.push_back(0);
   arg_regs.push_back(1);
   {
-    int r = 3;
+    int r = ins_base + 1;
     for (const std::string& p : params) {
       arg_regs.push_back(r);
       if (width_of(p) == 2) arg_regs.push_back(r + 1);
@@ -419,14 +434,16 @@ CarrierMethod build_forward_method(const std::string& carrier_desc,
                                 arg_regs.size() > 2 ? arg_regs[2] : 0,
                                 arg_regs.size() > 3 ? arg_regs[3] : 0));
   } else {
-    // /range：入参前移一格（目标 = 源 - 1），参数连续排进 v0..。
-    // 前移须在 iget-wide 之后（v2 已死）；按入参顺序前移。
-    int r = 3;
+    // /range：入参前移（目标 = 源 - (ins_base - 1)），参数连续排进
+    // v2..（handle 占 v0-v1）。前移须在 iget-wide 之后（this 已
+    // 死）；按入参顺序前移，目标恒小于源，move 之间不互相覆盖。
+    // 无任务转发时 ins_base = 2，前移一格（与旧码一致）。
+    int r = ins_base + 1;
     for (const std::string& p : params) {
       int w = width_of(p);
       uint16_t op = (p[0] == 'L' || p[0] == '[') ? kOpMoveObject
                     : (w == 2 ? kOpMoveWide : kOpMove);
-      code.push_back(move12x(op, r - 1, r));
+      code.push_back(move12x(op, r - (ins_base - 1), r));
       r += w;
     }
     code.push_back(invoke_range_unit0(kOpInvokeStaticRange, native_regs));
@@ -442,18 +459,18 @@ CarrierMethod build_forward_method(const std::string& carrier_desc,
   // 转发在它之后）+ [通用任务事件转发] + return。
   char ret_first = ret.empty() ? '?' : ret[0];
   if (ret_first == 'J' || ret_first == 'D') {
-    code.push_back(reg11x(kOpMoveResultWide, 2));
+    code.push_back(reg11x(kOpMoveResultWide, ins_base));
   } else if (ret_first == 'L' || ret_first == '[') {
-    code.push_back(reg11x(kOpMoveResultObject, 2));
+    code.push_back(reg11x(kOpMoveResultObject, ins_base));
   } else if (ret_first != 'V') {
-    code.push_back(reg11x(kOpMoveResult, 2));
+    code.push_back(reg11x(kOpMoveResult, ins_base));
   }
   if (task_forward) {
     // 第 4 阶段 C13：既有转发之后多调 nativeOnTaskEvent(handle,
     // event_no, arg)：const/16 vE, event_no；const-wide/16 vE+1, 0
     // （arg 恒 0，见 D-73）；invoke-static {v0,v1,vE,vE+1,vE+2}。
     // v0-v1 的 handle 在既有转发后仍有效（iget-wide 的结果未被改写）；
-    // vE..vE+2 是体末追加的空闲寄存器（见上 registers_size +3）。
+    // vE = task_extra_base = 2（handle 之后、ins 之前，见上）。
     code.push_back(const16_unit0(task_extra_base));
     code.push_back(static_cast<uint16_t>(m.task_event_no));
     code.push_back(const_wide16_unit0(task_extra_base + 1));
@@ -471,11 +488,11 @@ CarrierMethod build_forward_method(const std::string& carrier_desc,
   if (ret_first == 'V') {
     code.push_back(kOpReturnVoid);
   } else if (ret_first == 'J' || ret_first == 'D') {
-    code.push_back(reg11x(kOpReturnWide, 2));
+    code.push_back(reg11x(kOpReturnWide, ins_base));
   } else if (ret_first == 'L' || ret_first == '[') {
-    code.push_back(reg11x(kOpReturnObject, 2));
+    code.push_back(reg11x(kOpReturnObject, ins_base));
   } else {
-    code.push_back(reg11x(kOpReturn, 2));
+    code.push_back(reg11x(kOpReturn, ins_base));
   }
   m.code = code;
   return m;
