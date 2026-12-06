@@ -1474,6 +1474,23 @@ void IrBuilder::register_frame_slot(FuncState& st, uint32_t slot,
   FuncState::StateMachine& sm = *st.sm;
   add_frame_field(st, field, type, range);
   if (failed_) return;
+  // 第 4 阶段 C14：帧字段溯源。内部槽位名恒为 `__live_<X>`，X 即槽位
+  // 自身名：循环条目时 X 为源码变量名（如 `__live_条目`），循环/匹配
+  // 内部槽位时 X 为确定性内部名（如 `__loop#0_var`、`__match#0`）。
+  // 两类均可溯源（源码变量名或固定前缀），无随机名。
+  std::string source = field;
+  // "__live_" 7 字符。
+  if (field.rfind("__live_", 0) == 0) source = field.substr(7);
+  bool noted = false;
+  for (const auto& f : sm.frame_field_debug)
+    if (f.field == field) noted = true;
+  if (!noted) {
+    StateMachineFrameField ff;
+    ff.field = field;
+    ff.source = source;
+    ff.range = range;
+    sm.frame_field_debug.push_back(ff);
+  }
   for (const auto& fs : sm.frame_slots)
     if (fs.slot == slot) return;  // 已登记：幂等。
   FuncState::StateMachine::FrameSlot entry;
@@ -1691,6 +1708,33 @@ void IrBuilder::restore_frame_entries(
   }
 }
 
+namespace {
+
+// 第 4 阶段 C14：一段的段首行解析（设计稿 §6.7“每段首指令映射到
+// 源码行”）。段首指令 = 段入口块的第一条指令：行号取其 range；开头
+// range 为空（行 0）或与方法 range 全等的指令是编译器生成的收尾
+// （无用户指令的段只剩完成序列、空方法体），跳过；整块无可用指令
+// 时回退到 fallback——段 0 用方法 range，第 k+1 段用第 k 个等待点
+// 的语句 range（该段无用户指令——等待即方法末尾，恢复点即等待点
+// 本身）。
+SourceRange state_machine_segment_range(const IrFunction& irfn,
+                                        const SourceRange& fn_range,
+                                        uint32_t entry_bb,
+                                        const SourceRange& fallback) {
+  for (const IrBasicBlock& bb : irfn.blocks) {
+    if (bb.id != entry_bb) continue;
+    for (const IrInstruction& in : bb.instructions) {
+      if (in.range.begin.line == 0) continue;
+      if (in.range == fn_range) continue;
+      return in.range;
+    }
+    break;
+  }
+  return fallback;
+}
+
+}  // namespace
+
 void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
   // 护栏：异步方法只许走模块函数路径（DEX 合成类 / $code 持有类方
   // 法不应为异步——sema 也不接受那里的 @异步方法；此处 fail-closed）。
@@ -1732,6 +1776,13 @@ void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
     f.name = name;
     f.type = type;
     sm.frame_class.fields.push_back(f);
+    // 第 4 阶段 C14：固定前缀字段溯源——源码即字段名本身，位置为
+    // 方法声明行。
+    StateMachineFrameField ff;
+    ff.field = name;
+    ff.source = name;
+    ff.range = fn.range;
+    sm.frame_field_debug.push_back(ff);
   };
   add_fixed("__state", i32_type());
   add_fixed("__task", ptr_type());
@@ -1798,6 +1849,13 @@ void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
     f.name = field;
     f.type = type;
     sm.frame_class.fields.push_back(f);
+    // 第 4 阶段 C14：参数溯源——源码变量名即参数名，位置为方法声明行
+    // （HIR 不记逐参数位置）。
+    StateMachineFrameField ff;
+    ff.field = field;
+    ff.source = fn.param_names[i];
+    ff.range = fn.range;
+    sm.frame_field_debug.push_back(ff);
     uint32_t slot = alloc_slot(st, fn.param_names[i], type);
     FuncState::StateMachine::PromotedLocal pl;
     pl.field = field;
@@ -1811,6 +1869,13 @@ void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
     f.name = kv.second.field;
     f.type = kv.second.type;
     sm.frame_class.fields.push_back(f);
+    // 第 4 阶段 C14：提升局部溯源——键即 VarDecl 节点，源码变量名
+    // 与声明行直接取自该节点（字段名 `__live_<原名>__<n>` 已带原名）。
+    StateMachineFrameField ff;
+    ff.field = kv.second.field;
+    ff.source = kv.first->name;
+    ff.range = kv.first->range;
+    sm.frame_field_debug.push_back(ff);
   }
 
   // 5. 体降法：bb0 留空（分发在体降完后填——恢复块 id 须先知道），
@@ -1818,6 +1883,8 @@ void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
   //    与分发一起填）。
   uint32_t dispatch_bb = new_block(st, fn.range);
   uint32_t seg0_bb = new_block(st, fn.range);
+  // 第 4 阶段 C14：段 0 的入口块（段首行在体降完后解析，见末尾）。
+  sm.segment_entry_blocks.push_back(seg0_bb);
   st.current_block = seg0_bb;
   lower_stmt_list(fn.body, st);
   if (failed_) return;
@@ -1880,6 +1947,20 @@ void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
     emit_void_return(st, fn.range);
   }
   if (failed_) return;
+  // 第 4 阶段 C14：段首行 + 帧字段溯源写入入口函数（体降完、分发填
+  // 完后解析——续行块的指令此时才完整，落尾的完成序列亦已填入）。
+  for (size_t s = 0; s < sm.segment_entry_blocks.size(); ++s) {
+    SourceRange fallback = fn.range;
+    if (s > 0 && s - 1 < sm.await_ranges.size())
+      fallback = sm.await_ranges[s - 1];
+    StateMachineSegmentLine sl;
+    sl.segment = static_cast<uint32_t>(s);
+    sl.range = state_machine_segment_range(irfn, fn.range,
+                                           sm.segment_entry_blocks[s],
+                                           fallback);
+    irfn.state_machine_segment_lines.push_back(sl);
+  }
+  irfn.state_machine_frame_fields = sm.frame_field_debug;
   frame_classes_.push_back(std::move(sm.frame_class));
   module_->functions.push_back(std::move(irfn));
 }
@@ -1928,6 +2009,20 @@ void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
   std::string task_field = "__await_task_" + std::to_string(k);
   add_frame_field(st, task_field, task.type, stmt.range);
   if (failed_) return;
+  // 第 4 阶段 C14：被等任务槽溯源——操作数为 plain 变量时溯源即该
+  // 变量名，否则为固定前缀 `__await_task_`；位置为等待语句行。
+  // 段 k+1 的入口块（续行块）与等待点位置一并登记，段首行在体降完
+  // 后解析（见 lower_state_machine 末尾）。
+  {
+    StateMachineFrameField ff;
+    ff.field = task_field;
+    ff.source = "__await_task_";
+    if (aw.object != nullptr && aw.object->kind == HirExpr::Kind::Local)
+      ff.source = aw.object->name;
+    ff.range = stmt.range;
+    sm.frame_field_debug.push_back(ff);
+  }
+  sm.await_ranges.push_back(stmt.range);
   // 保存快照在切分时取（保存与恢复用同一快照，不一致即 TD-I-104）。
   std::vector<FuncState::StateMachine::FrameSlot> snapshot =
       snapshot_frame_entries(st);
@@ -1951,6 +2046,7 @@ void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
   uint32_t resume_bb = new_block(st, stmt.range);
   uint32_t cont_bb = new_block(st, stmt.range);
   sm.resume_blocks.push_back(resume_bb);
+  sm.segment_entry_blocks.push_back(cont_bb);  // 第 4 阶段 C14：段 k+1 入口块
   emit_branch_to(st, done, fast_bb, slow_bb, stmt.range);
   // 快速路径：存值 -> 续行。
   st.current_block = fast_bb;

@@ -372,6 +372,50 @@ struct Checker {
           error(fn.range, kCoroCode,
                 "状态机帧类 '" + frame_name + "' 缺字段 '__result'");
         }
+        // 第 4 阶段 C14：段首行与帧字段溯源须覆盖全部段与全部帧字段
+        // （设计稿 §6.7；行号映射文件据此出条目，缺失即 TD-I-104）。
+        // 段首行：条数 == 段数，段号 0..段数-1 各恰一条，行号有效。
+        {
+          bool bad = fn.state_machine_segment_lines.size() !=
+                     fn.state_machine_segments;
+          std::vector<bool> seen(fn.state_machine_segments, false);
+          for (const auto& sl : fn.state_machine_segment_lines) {
+            if (sl.segment >= fn.state_machine_segments ||
+                seen[sl.segment] || sl.range.begin.line == 0 ||
+                sl.range.begin.file >= module.files.size()) {
+              bad = true;
+            } else {
+              seen[sl.segment] = true;
+            }
+          }
+          if (bad) {
+            error(fn.range, kCoroCode,
+                  "状态机 '" + fn.qualified_name +
+                      "' 段首行须覆盖 0..段数-1 各一段且行号有效");
+          }
+        }
+        // 帧字段溯源：条数 == 帧字段数，帧类每字段各恰一条，溯源名与
+        // 行号有效。
+        {
+          bool bad = fn.state_machine_frame_fields.size() !=
+                     frame_cls->fields.size();
+          for (const IrField& f : frame_cls->fields) {
+            size_t n = 0;
+            for (const auto& ff : fn.state_machine_frame_fields) {
+              if (ff.field != f.name) continue;
+              ++n;
+              if (ff.source.empty() || ff.range.begin.line == 0 ||
+                  ff.range.begin.file >= module.files.size())
+                bad = true;
+            }
+            if (n != 1) bad = true;
+          }
+          if (bad) {
+            error(fn.range, kCoroCode,
+                  "状态机 '" + fn.qualified_name +
+                      "' 帧字段溯源须覆盖帧类全部字段且各恰一条");
+          }
+        }
       }
     }
     std::map<uint32_t, size_t> block_index;

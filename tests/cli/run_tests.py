@@ -746,6 +746,59 @@ def main():
         check("build-task-group",
               rc == 1 and "PKG-431" in err and "CLI-090" not in err,
               f"rc={rc} out={out!r} err={err!r}")
+    # ---- build：C14 状态机行号映射（无 DEX 路径）----
+    # 问候模板是 Android 程序（无 main），控制台链接在缺 main 处失败
+    # （PKG-431）；但行号映射在 IR 校验后、链接前已写出（设计稿 §6.7），
+    # 无 DEX 的构建同样产出 .tie/line-map.txt。探针行号：流程方法 12
+    # 行、等待 13 行、取数返回 8 行。
+    rc, out, err = run(["new", "mapapp", "--no-git"], cwd=work)
+    mproj = os.path.join(work, "mapapp")
+    mmain = os.path.join(mproj, "src", "main.t")
+    check("build-line-map-new",
+          rc == 0 and os.path.isfile(mmain), f"rc={rc} err={err!r}")
+    if os.path.isfile(mmain):
+        with open(mmain, "w", encoding="utf-8") as f:
+            f.write("包名 示例\n\n"
+                    "导入 结绳.安卓\n\n"
+                    "类 主窗口\n"
+                    "    @异步方法\n"
+                    "    方法 取数(): 整数\n"
+                    "        返回 7\n"
+                    "    结束 方法\n\n"
+                    "    @异步方法\n"
+                    "    方法 流程(): 空\n"
+                    "        变量 结果: 整数 = 等待 本对象.取数()\n"
+                    "        文本.输出(\"ok\")\n"
+                    "    结束 方法\n\n"
+                    "结束 类\n")
+        rc, out, err = run(["build"], cwd=mproj)
+        check("build-line-map-no-dex-link-fails",
+              rc == 1 and "PKG-431" in err and "CLI-090" not in err,
+              f"rc={rc} out={out!r} err={err!r}")
+        lm_path = os.path.join(mproj, ".tie", "line-map.txt")
+        lm = ""
+        if os.path.isfile(lm_path):
+            lm = open(lm_path, encoding="utf-8").read()
+        check("build-line-map-no-dex",
+              re.search(r"取数\$StateMachine 0 -> \S+src/main\.t:8",
+                        lm) is not None
+              and re.search(r"流程\$StateMachine 0 -> \S+src/main\.t:13",
+                            lm) is not None
+              and re.search(r"流程\$StateMachine 1 -> \S+src/main\.t:13",
+                            lm) is not None
+              # 结果 由等待本身定义、之后未用，不进帧；帧共 9 字段。
+              and re.search(r"流程\$Frame\.__await_task_0 8 -> "
+                            r"\S+src/main\.t:13", lm) is not None
+              and re.search(r"流程\$Frame\.__live_本对象 7 -> "
+                            r"\S+src/main\.t:12", lm) is not None
+              and "__live_结果__0" not in lm,
+              f"line-map={lm!r}")
+        rc, out, err = run(["diagnose", "--map", lm_path,
+                            "--method", "示例.主窗口.流程",
+                            "--segment", "1"])
+        check("diagnose-map-no-dex",
+              rc == 0 and "src/main.t:13" in out,
+              f"rc={rc} out={out!r} err={err!r}")
     # ---- build-apk：C9/C10 coro-demo（V-C1 权限任务形态 + V-C6 TTS
     # 任务形态）----
     # 仓库示例拷到临时工作目录再构建，不写仓库；任务形态的
@@ -795,6 +848,83 @@ def main():
                   has_task_event, f"err={err!r}")
             check("build-apk-coro-demo-manifest-queries",
                   has_q, f"err={err!r}")
+            # ---- C14：状态机行号映射（设计稿 §6.7 / §12 C14 行）----
+            # .tie/line-map.txt 须含两异步方法的段首行与帧字段条目；
+            # 段 1 首指令是等待结果赋值，属等待语句本身，故段 1 ->
+            # 等待行（申请权限流程 51、朗读流程 77），与 DWARF 行程序
+            # 一致。文件路径为绝对路径（sources 为绝对路径），按后缀匹配。
+            lm_path = os.path.join(coro_proj, ".tie", "line-map.txt")
+            lm = ""
+            if os.path.isfile(lm_path):
+                lm = open(lm_path, encoding="utf-8").read()
+            check("build-apk-coro-demo-line-map-segments",
+                  re.search(r"申请权限流程\$StateMachine 0 -> "
+                            r"\S+src/main\.t:51", lm) is not None
+                  and re.search(r"申请权限流程\$StateMachine 1 -> "
+                                r"\S+src/main\.t:51", lm) is not None
+                  and re.search(r"朗读流程\$StateMachine 0 -> "
+                                r"\S+src/main\.t:65", lm) is not None
+                  and re.search(r"朗读流程\$StateMachine 1 -> "
+                                r"\S+src/main\.t:77", lm) is not None,
+                  f"line-map={lm!r}")
+            check("build-apk-coro-demo-line-map-frame-fields",
+                  # 帧共 9 字段：7 个固定 + 本对象 + __await_task_0。许可/任务
+                  # 不进帧——许可由等待本身定义（恢复时由任务结果赋值）、
+                  # 任务被等待消耗、之后未用；跨等待存活的局部才进帧。
+                  re.search(r"协程演示\.申请权限流程\$Frame\.__live_本对象 7 -> "
+                            r"\S+src/main\.t:50", lm) is not None
+                  and re.search(r"协程演示\.申请权限流程\$Frame\.__await_task_0 8 -> "
+                                r"\S+src/main\.t:51", lm) is not None
+                  and re.search(r"协程演示\.申请权限流程\$Frame\.__state 0 -> "
+                                r"\S+src/main\.t:50", lm) is not None
+                  and re.search(r"协程演示\.朗读流程\$Frame\.__await_task_0 8 -> "
+                                r"\S+src/main\.t:77", lm) is not None
+                  and re.search(r"协程演示\.朗读流程\$Frame\.__live_本对象 7 -> "
+                                r"\S+src/main\.t:62", lm) is not None
+                  and "__live_许可__0" not in lm
+                  and "__live_任务__0" not in lm,
+                  f"line-map={lm!r}")
+            # diagnose --map：据映射文件把段号反查到源码行。方法限定名
+            # 为 包.类.方法（示例.协程演示.协程演示.申请权限流程）。
+            rc, out, err = run(["diagnose", "--map", lm_path,
+                                "--method",
+                                "示例.协程演示.协程演示.申请权限流程",
+                                "--segment", "1"])
+            check("diagnose-map-segment",
+                  rc == 0 and "src/main.t:51" in out,
+                  f"rc={rc} out={out!r} err={err!r}")
+            rc, out, err = run(["diagnose", "--map", lm_path,
+                                "--method",
+                                "示例.协程演示.协程演示.朗读流程",
+                                "--segment", "0"])
+            check("diagnose-map-segment-0",
+                  rc == 0 and "src/main.t:65" in out,
+                  f"rc={rc} out={out!r} err={err!r}")
+            rc, out, err = run(["diagnose", "--map", lm_path,
+                                "--method",
+                                "示例.协程演示.协程演示.申请权限流程",
+                                "--segment", "99"])
+            check("diagnose-map-segment-missing",
+                  rc == 1 and "CLI-001" in err,
+                  f"rc={rc} out={out!r} err={err!r}")
+            rc, out, err = run(["diagnose", "--map",
+                                os.path.join(coro_proj, ".tie",
+                                             "no-such-map.txt"),
+                                "--method",
+                                "示例.协程演示.协程演示.申请权限流程",
+                                "--segment", "0"])
+            check("diagnose-map-file-missing",
+                  rc == 1 and "CLI-001" in err,
+                  f"rc={rc} out={out!r} err={err!r}")
+            # --verbose 构建输出即查表（coro: 段首行）。
+            rc, out, err = run(["build-apk", "--verbose", "--android-jar",
+                                real_jar], cwd=coro_proj)
+            check("build-apk-coro-demo-line-map-verbose",
+                  rc == 0 and "dex: line map " in out
+                  and "coro: 示例.协程演示.协程演示.申请权限流程"
+                      "$StateMachine 1 -> " in out
+                  and "src/main.t:51" in out,
+                  f"rc={rc} out={out!r} err={err!r}")
     else:
         skip("build-apk-coro-demo", "no android.jar on this machine")
     rc, out, err = run(["diagnose", os.path.join(work, "nope.t")])

@@ -83,6 +83,25 @@ double secondsSince(std::chrono::steady_clock::time_point start) {
                                        start)
       .count();
 }
+
+// 第 4 阶段 C14：行号映射文件路径 <工程>/.tie/line-map.txt（不进 APK，
+// 设计 §2.7/§5.6）；建 .tie 目录并返回完整路径。
+std::string line_map_path_for(const std::string& project_dir) {
+  std::string tie_dir = project_dir;
+  if (!tie_dir.empty() && tie_dir.back() != '/') tie_dir += '/';
+  tie_dir += ".tie";
+  std::error_code ec;
+  std::filesystem::create_directories(tie_dir, ec);
+  return tie_dir + "/line-map.txt";
+}
+
+// 第 4 阶段 C14：--verbose 时打印状态机段首行（构建输出即查表，
+// 段号 -> 源码行的反查不须另读文件）。
+void print_coro_line_map(const std::vector<LineMapEntry>& entries) {
+  for (const LineMapEntry& e : entries)
+    if (e.source == "state_machine")
+      std::cout << "coro: " << format_line_map_entry(e) << std::endl;
+}
 #endif  // defined(TIECC_HAVE_PIPELINE)
 
 // 缺失的管线段（按 §9 依赖顺序 W1→W9 报告首个缺失者）。
@@ -473,6 +492,20 @@ int Compilation::runPipeline(bool apk) {
   std::unique_ptr<IrModule> ir_module = ir_builder.build();
   if (ir_module == nullptr || diags_.has_errors()) return 1;
   if (!verify_ir(*ir_module, diags_, &bindings)) return 1;  // 不过即不交付后端
+  // 第 4 阶段 C14：状态机行号映射（设计稿 §6.7）。控制台构建（!apk）
+  // 在此即写 <工程>/.tie/line-map.txt——写在链接之前，缺 main 的
+  // Android 模板工程（链接报 PKG-431）也能拿到映射文件；APK 构建在
+  // DEX 段与载体条目合并后一次写出（见下 has_dex 块），此处只记不写。
+  std::vector<LineMapEntry> sm_line_map =
+      state_machine_line_map(*ir_module);
+  if (!apk && !sm_line_map.empty()) {
+    std::string line_map_path = line_map_path_for(bo.project_dir);
+    if (!write_line_map(line_map_path, sm_line_map, diags_)) return 1;
+    if (bo.verbose) {
+      std::cout << "line map " << line_map_path << std::endl;
+      print_coro_line_map(sm_line_map);
+    }
+  }
   AArch64Backend backend(*ir_module, &bindings, diags_);
   // Stage 2 (W3): Java_* forwarder symbols need the APK package.
   // Single source is the project config cfg.package — the same value
@@ -612,21 +645,25 @@ int Compilation::runPipeline(bool apk) {
     diags_.report(d);
     return 1;
   }
+  // 第 4 阶段 C14：行号映射写 <工程>/.tie/line-map.txt，不进 APK
+  // （设计 §2.7）；载体条目（有 DEX 时）与状态机条目合并一次写出。
+  // 无 DEX 但有状态机时仍写（只有状态机条目）。
+  std::vector<LineMapEntry> line_map_entries = sm_line_map;
   if (has_dex) {
-    // 行号映射写 <工程>/.tie/line-map.txt，不进 APK（设计 §2.7）。
-    std::string tie_dir = bo.project_dir;
-    if (!tie_dir.empty() && tie_dir.back() != '/') tie_dir += '/';
-    tie_dir += ".tie";
-    std::error_code ec;
-    std::filesystem::create_directories(tie_dir, ec);
-    std::string line_map_path = tie_dir + "/line-map.txt";
-    if (!write_line_map(line_map_path,
-                        carrier_line_map(*ir_module, dex_backend.carriers()),
-                        diags_)) {
+    std::vector<LineMapEntry> carrier_entries =
+        carrier_line_map(*ir_module, dex_backend.carriers());
+    line_map_entries.insert(line_map_entries.end(), carrier_entries.begin(),
+                            carrier_entries.end());
+  }
+  if (!line_map_entries.empty()) {
+    std::string line_map_path = line_map_path_for(bo.project_dir);
+    if (!write_line_map(line_map_path, line_map_entries, diags_)) {
       return 1;
     }
     if (bo.verbose) {
-      std::cout << "dex: line map " << line_map_path << std::endl;
+      std::cout << (has_dex ? "dex: line map " : "line map ")
+                << line_map_path << std::endl;
+      print_coro_line_map(line_map_entries);
     }
   }
 

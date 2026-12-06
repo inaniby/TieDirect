@@ -282,6 +282,21 @@ struct IrTryHandler {
   uint32_t handler_bb = 0;
 };
 
+// 第 4 阶段 C14：状态机一段的段首行（设计稿 §6.7）。
+struct StateMachineSegmentLine {
+  uint32_t segment = 0;  // 段号（0 = 方法入口段；k+1 = 第 k 个等待点的恢复段）
+  SourceRange range;     // 段首指令的源码位置
+};
+
+// 第 4 阶段 C14：状态机帧字段的一条溯源记录（设计稿 §6.7）。
+struct StateMachineFrameField {
+  std::string field;   // 帧字段名（如 __live_问候__0、__await_task_0）
+  std::string source;  // 溯源：源码变量名（参数/提升局部/循环条目）或
+                       // 固定前缀字段名本身（__state 等固定字段、
+                       // __await_task_<k> 等内部槽位）
+  SourceRange range;   // 声明位置（变量声明行；固定前缀字段用方法声明行）
+};
+
 struct IrTryRegion {
   uint32_t start_bb = 0;
   uint32_t end_bb = 0;  // exclusive
@@ -333,6 +348,17 @@ struct IrFunction {
   // 函数内、操作数类型正确、帧类字段完备，否则 TD-I-104。
   bool is_state_machine = false;
   uint32_t state_machine_segments = 0;
+  // 第 4 阶段 C14：状态机段首行映射（设计稿 §6.7 / §12 C14 行）。
+  // 每段一条：段号 -> 段首指令的源码位置（段首用户语句行；跨 `等待`
+  // 单步时调试器按此落在恢复点——下一段首行）。段 0 为方法入口段，
+  // 段 k+1 为第 k 个等待点的恢复段。ir_verify 核对条数 == 段数且
+  // 段号 0..段数-1 各恰一条，否则 TD-I-104。
+  std::vector<StateMachineSegmentLine> state_machine_segment_lines;
+  // 第 4 阶段 C14：帧字段溯源（设计稿 §6.7）。每个帧字段一条：字段名
+  // -> 溯源（源码变量名，或固定前缀字段名本身）与声明位置（变量声明
+  // 行；固定前缀字段用方法声明行）。ir_verify 核对覆盖帧类全部字段，
+  // 否则 TD-I-104。行号映射文件据此逐字段出条目（见 dex_debug.h）。
+  std::vector<StateMachineFrameField> state_machine_frame_fields;
 };
 
 // Synthetic inner class (stage-3 W3): the lowering product of an

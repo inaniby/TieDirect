@@ -100,6 +100,14 @@ class IrBuilder {
       // await 点：序号 -> 恢复块 id（段 k+1 的入口）。
       std::vector<uint32_t> resume_blocks;
       uint32_t next_await = 0;
+      // 第 4 阶段 C14：段入口块（[0] = 段 0 的首块，[k+1] = 第 k 个
+      // 等待点的续行块）与等待点语句位置（[k] = 第 k 个等待点的语句
+      // range，段 k+1 无用户指令时回退用）；帧字段溯源记录（见
+      // IrFunction::state_machine_frame_fields），lower_state_machine
+      // 末尾随段首行一起写入入口函数。
+      std::vector<uint32_t> segment_entry_blocks;
+      std::vector<SourceRange> await_ranges;
+      std::vector<StateMachineFrameField> frame_field_debug;
     };
     std::unique_ptr<StateMachine> sm;
   };

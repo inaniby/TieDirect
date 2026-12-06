@@ -14,6 +14,10 @@
 #include "driver.h"
 #include "options.h"
 
+#if defined(TIECC_HAVE_PIPELINE)
+#include "../backend-dex/dex_debug.h"  // 第 4 阶段 C14：--map 查表
+#endif
+
 namespace tiedirect {
 namespace {
 
@@ -86,13 +90,83 @@ std::string diagnoseJson(const Diagnostics& diags) {
   return out;
 }
 
+// 第 4 阶段 C14：行号映射查表模式（--map）。与源码诊断互斥；
+// --method / --segment 必填；--json/--verbose/--language/--project 与
+// 位置参数在此模式无意义，传入即报 CLI-001。段号须为十进制非负整数。
+// 查表成功输出映射文件原行形态 `<方法>$StateMachine <段号> ->
+// <文件>:<行>`，返回 0；文件不可读/格式错误/查无此段返回 1。
+int runDiagnoseMap(const std::string& map_path, const std::string& method,
+                   const std::string& segment, const std::string& target,
+                   bool json, bool verbose, const std::string& language,
+                   const std::string& project_dir) {
+  if (!target.empty() || json || verbose || !language.empty() ||
+      project_dir != ".") {
+    printCliError("CLI-001", "--map 模式只接受 --map/--method/--segment",
+                  "用法：tiecc diagnose --map <行号映射文件> --method "
+                  "<方法限定名> --segment <段号>");
+    return 2;
+  }
+  if (method.empty() || segment.empty()) {
+    printCliError("CLI-001", "--map 模式须同时给 --method 与 --segment",
+                  "用法：tiecc diagnose --map <行号映射文件> --method "
+                  "<方法限定名> --segment <段号>");
+    return 2;
+  }
+  uint32_t seg = 0;
+  for (char c : segment) {
+    if (c < '0' || c > '9') {
+      printCliError("CLI-001", "--segment 须为非负整数：" + segment);
+      return 2;
+    }
+    if (seg > 1000000u) {
+      printCliError("CLI-001", "--segment 段号过大：" + segment);
+      return 2;
+    }
+    seg = seg * 10 + static_cast<uint32_t>(c - '0');
+  }
+#if defined(TIECC_HAVE_PIPELINE)
+  std::vector<LineMapEntry> entries;
+  std::string error;
+  if (!parse_line_map(map_path, &entries, &error)) {
+    printCliError("CLI-001", error);
+    return 1;
+  }
+  std::string file;
+  uint32_t line = 0;
+  std::string name = method + "$StateMachine";
+  if (!lookup_line_map(entries, name, seg, &file, &line)) {
+    printCliError("CLI-001",
+                  "行号映射中无此段：" + method + " 段 " + segment);
+    return 1;
+  }
+  std::cout << name << " " << seg << " -> " << file << ":" << line << "\n"
+            << std::flush;
+  return 0;
+#else
+  (void)map_path;
+  (void)method;
+  (void)seg;
+  Diagnostic d;
+  d.level = Diagnostic::Level::Error;
+  d.code = "CLI-090";
+  d.message = "第 1 阶段管线模块尚未交付，diagnose --map 不可用";
+  printDiagnostic(d, false);
+  return 1;
+#endif
+}
+
 }  // namespace
 
 void printDiagnoseHelp() {
   std::cout << "用法：tiecc diagnose <文件或目录> [--language zh|en] "
                "[--project <目录>] [--json] [--verbose]\n"
             << "  只做词法→解析→语义三段，只报首个错误；不产任何产物。\n"
-            << "  --json 输出首错 + 全部错误清单 + 错误计数。\n";
+            << "  --json 输出首错 + 全部错误清单 + 错误计数。\n"
+            << "用法：tiecc diagnose --map <行号映射文件> --method <方法限定名> "
+               "--segment <段号>\n"
+            << "  据行号映射文件（.tie/line-map.txt）把状态机段号反查到源码行\n"
+            << "  （第 4 阶段 C14）：输出 \"<方法>$StateMachine <段号> -> "
+               "<文件>:<行>\"；查不到或文件不可读时报错。\n";
 }
 
 int runDiagnose(const std::vector<std::string>& args) {
@@ -101,6 +175,11 @@ int runDiagnose(const std::vector<std::string>& args) {
   std::string language;
   bool json = false;
   bool verbose = false;
+  // 第 4 阶段 C14：行号映射查表模式（--map）：据 .tie/line-map.txt
+  // 把状态机段号反查到源码行，不做源码诊断。
+  std::string map_path;
+  std::string map_method;
+  std::string map_segment;
   for (size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
     if (a == "--help" || a == "-h") {
@@ -110,6 +189,26 @@ int runDiagnose(const std::vector<std::string>& args) {
       json = true;
     } else if (a == "--verbose") {
       verbose = true;
+    } else if (a == "--map") {
+      if (i + 1 >= args.size()) {
+        printCliError("CLI-001", "--map 缺参数值", "用法：--map <行号映射文件>");
+        return 2;
+      }
+      map_path = args[++i];
+    } else if (a == "--method") {
+      if (i + 1 >= args.size()) {
+        printCliError("CLI-001", "--method 缺参数值",
+                      "用法：--method <方法限定名>");
+        return 2;
+      }
+      map_method = args[++i];
+    } else if (a == "--segment") {
+      if (i + 1 >= args.size()) {
+        printCliError("CLI-001", "--segment 缺参数值",
+                      "用法：--segment <段号>");
+        return 2;
+      }
+      map_segment = args[++i];
     } else if (a == "--project") {
       if (i + 1 >= args.size()) {
         printCliError("CLI-001", "--project 缺参数值", "用法：--project <目录>");
@@ -127,7 +226,8 @@ int runDiagnose(const std::vector<std::string>& args) {
       d.code = "CLI-001";
       d.message = "未知参数 " + a;
       std::string sug = closestWord(
-          a, {"--language", "--project", "--json", "--verbose", "--help"});
+          a, {"--language", "--project", "--json", "--verbose", "--help",
+              "--map", "--method", "--segment"});
       if (!sug.empty()) d.hint = "是否指 " + sug + "？";
       printDiagnostic(d, true);  // CLI-001 的“是否指”提示须默认可见（§7.1）
       return 2;
@@ -138,6 +238,10 @@ int runDiagnose(const std::vector<std::string>& args) {
                     "用法：tiecc diagnose <文件或目录>");
       return 2;
     }
+  }
+  if (!map_path.empty()) {
+    return runDiagnoseMap(map_path, map_method, map_segment, target, json,
+                          verbose, language, project_dir);
   }
   if (target.empty()) {
     printCliError("CLI-001", "diagnose 缺文件或目录",

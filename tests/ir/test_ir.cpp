@@ -3127,6 +3127,302 @@ void test_coro_fast_path_branch_structure() {
   check(slow_ok, "coro_fast_path_pending_branch_ends_with_suspend", r.dump);
 }
 
+// ---- 第 4 阶段 C14：调试与行号映射（设计稿 §6.7 / §12 C14 行）----
+//
+// 段首行：段 0 -> 方法体首语句行，段 k+1 -> 第 k 个等待点的恢复段首
+// 指令行。注意段 1 的首指令是等待结果的赋值（`x = __await#0`，HIR
+// 提升的改写），属等待语句本身，故段 1 -> 等待行（12），而非下一语
+// 句行（13）；这与 DWARF 行程序一致——恢复块指令同样带等待语句的
+// range，调试器在恢复点先落在等待行，再单步到下一语句。
+// 帧字段溯源：每字段记源码变量名（或固定前缀）与声明行。以下探针
+// 程序行号显式设定（文件 "主.t"）：
+//   行 9：方法 取标题 声明（fn.range，固定前缀字段与 本对象 的行）
+//   行 10：变量 问候: 文本 = "你好"（跨段使用 -> 进帧）
+//   行 11：变量 t: 任务<文本>
+//   行 12：变量 x: 文本 = 等待 t
+//   行 13：文本.输出(问候)
+//   行 14：返回
+// 段首行期望：段 0 -> 10，段 1 -> 12。
+void set_range(AstNode* n, uint32_t line) {
+  n->range = make_range(0, line, 1);
+}
+
+IrPipeline coro_ranged_single_await_program(Builder& b) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  AstExpr* greet_lit = b.lit_str("你好");
+  set_range(greet_lit, 10);
+  AstStmt* greet = b.var_decl("问候", b.tref("文本"), greet_lit);
+  set_range(greet, 10);
+  body.push_back(greet);
+  AstStmt* t = b.var_decl("t", coro_task_tref(b, "文本"));
+  set_range(t, 11);
+  body.push_back(t);
+  AstExpr* t_use = b.ident("t");
+  set_range(t_use, 12);
+  AstExpr* await_expr = coro_await(b, t_use);
+  set_range(await_expr, 12);
+  AstStmt* x = b.var_decl("x", b.tref("文本"), await_expr);
+  set_range(x, 12);
+  body.push_back(x);
+  AstExpr* recv = b.ident("文本");
+  set_range(recv, 13);
+  AstExpr* greet_use = b.ident("问候");
+  set_range(greet_use, 13);
+  AstExpr* out_call = b.call(recv, "输出", {greet_use});
+  set_range(out_call, 13);
+  AstStmt* out = b.expr_stmt(out_call);
+  set_range(out, 13);
+  body.push_back(out);
+  AstStmt* ret = b.ret();
+  set_range(ret, 14);
+  body.push_back(ret);
+  MethodDecl* m =
+      coro_async_method(b, "取标题", b.tref("空"), b.block(std::move(body)));
+  SourceRange method_range;
+  method_range.begin = SourceLoc{0, 9, 1, 0};
+  method_range.end = SourceLoc{0, 15, 1, 0};
+  m->range = method_range;
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  return run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+}
+
+const StateMachineSegmentLine* coro_segment_line(const IrFunction& fn,
+                                                 uint32_t segment) {
+  for (const auto& sl : fn.state_machine_segment_lines)
+    if (sl.segment == segment) return &sl;
+  return nullptr;
+}
+
+const StateMachineFrameField* coro_frame_field_debug(const IrFunction& fn,
+                                                     const std::string& field) {
+  for (const auto& ff : fn.state_machine_frame_fields)
+    if (ff.field == field) return &ff;
+  return nullptr;
+}
+
+void test_coro_segment_lines() {
+  Builder b;
+  IrPipeline r = coro_ranged_single_await_program(b);
+  check(r.ok && r.verified, "coro_segment_lines_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取标题");
+  check(fn != nullptr, "coro_segment_lines_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(fn->state_machine_segments == 2, "coro_segment_lines_two_segments",
+        "segments=" + std::to_string(fn->state_machine_segments));
+  check(fn->state_machine_segment_lines.size() == 2,
+        "coro_segment_lines_count",
+        "lines=" +
+            std::to_string(fn->state_machine_segment_lines.size()));
+  const StateMachineSegmentLine* seg0 = coro_segment_line(*fn, 0);
+  const StateMachineSegmentLine* seg1 = coro_segment_line(*fn, 1);
+  check(seg0 != nullptr, "coro_segment_lines_seg0_present", r.dump);
+  check(seg1 != nullptr, "coro_segment_lines_seg1_present", r.dump);
+  if (seg0 != nullptr)
+    check(seg0->range.begin.line == 10, "coro_segment_lines_seg0_is_first_stmt",
+          "line=" + std::to_string(seg0->range.begin.line));
+  if (seg1 != nullptr)
+    check(seg1->range.begin.line == 12,
+          "coro_segment_lines_seg1_is_resume_point",
+          "line=" + std::to_string(seg1->range.begin.line));
+  // 帧字段溯源覆盖全部帧字段（与帧类字段一一对应）。
+  const IrClass* frame =
+      coro_find_class(*r.module, "示例.主窗口.取标题$Frame");
+  check(frame != nullptr, "coro_segment_lines_frame_exists", r.dump);
+  if (frame == nullptr) return;
+  check(fn->state_machine_frame_fields.size() == frame->fields.size(),
+        "coro_segment_lines_frame_fields_cover_all",
+        "debug=" +
+            std::to_string(fn->state_machine_frame_fields.size()) +
+            " fields=" + std::to_string(frame->fields.size()));
+  for (const IrField& f : frame->fields)
+    check(coro_frame_field_debug(*fn, f.name) != nullptr,
+          "coro_segment_lines_frame_field_covered_" + f.name, r.dump);
+  // 逐字段溯源：固定前缀字段与 本对象 取方法声明行（9）；提升局部
+  // 问候 取声明行（10）；被等任务槽取等待语句行（12）与被等变量名。
+  const StateMachineFrameField* state =
+      coro_frame_field_debug(*fn, "__state");
+  check(state != nullptr && state->source == "__state" &&
+            state->range.begin.line == 9,
+        "coro_segment_lines_fixed_field_source", r.dump);
+  const StateMachineFrameField* self =
+      coro_frame_field_debug(*fn, "__live_本对象");
+  check(self != nullptr && self->source == "本对象" &&
+            self->range.begin.line == 9,
+        "coro_segment_lines_param_source", r.dump);
+  const StateMachineFrameField* greet =
+      coro_frame_field_debug(*fn, "__live_问候__0");
+  check(greet != nullptr && greet->source == "问候" &&
+            greet->range.begin.line == 10,
+        "coro_segment_lines_promoted_source", r.dump);
+  const StateMachineFrameField* task =
+      coro_frame_field_debug(*fn, "__await_task_0");
+  check(task != nullptr && task->source == "t" &&
+            task->range.begin.line == 12,
+        "coro_segment_lines_await_task_source", r.dump);
+}
+
+// 帧字段名溯源判定（设计稿 §6.7：字段名须带原变量名后缀，禁止随机
+// 名）。合法形态：固定前缀字段、__live_<源码名>（提升局部带 __<n>
+// 去重后缀、参数、循环条目）、__live___loop#<n>_<角色> /
+// __live___match#<n>（循环/匹配内部槽位，确定性内部名）、
+// __await_task_<k>（被等任务槽）。其余形态（含随机后缀）即不可溯源。
+bool coro_frame_field_traceable(const std::string& name) {
+  static const char* kFixed[] = {"__state", "__task", "__err_code",
+                                 "__err_msg", "__cancelled", "__home_sched",
+                                 "__result"};
+  for (const char* f : kFixed)
+    if (name == f) return true;
+  if (name.rfind("__await_task_", 0) == 0) {
+    if (name.size() == 13) return false;
+    for (size_t i = 13; i < name.size(); ++i)
+      if (name[i] < '0' || name[i] > '9') return false;
+    return true;
+  }
+  if (name.rfind("__live_", 0) != 0) return false;
+  std::string rest = name.substr(7);
+  if (rest.empty()) return false;
+  // 内部槽位：__loop#<n>_<角色> / __match#<n>。
+  if (rest.rfind("__loop#", 0) == 0 || rest.rfind("__match#", 0) == 0) {
+    size_t hash = rest.find('#');
+    size_t i = hash + 1;
+    if (i >= rest.size()) return false;
+    size_t digits = 0;
+    while (i < rest.size() && rest[i] >= '0' && rest[i] <= '9') {
+      ++i;
+      ++digits;
+    }
+    if (digits == 0) return false;
+    for (; i < rest.size(); ++i) {
+      unsigned char c = static_cast<unsigned char>(rest[i]);
+      if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c >= 0x80))
+        return false;
+    }
+    return true;
+  }
+  // 源码变量名：可选末尾 __<n> 去重后缀；余下每字节须为字母/数字/_
+  // 或非 ASCII（中文名按 UTF-8 字节计）。
+  size_t end = rest.size();
+  size_t us = rest.rfind("__");
+  if (us != std::string::npos && us + 2 < rest.size()) {
+    bool all_digits = true;
+    for (size_t i = us + 2; i < rest.size(); ++i)
+      if (rest[i] < '0' || rest[i] > '9') all_digits = false;
+    if (all_digits) end = us;
+  }
+  if (end == 0) return false;
+  for (size_t i = 0; i < end; ++i) {
+    unsigned char c = static_cast<unsigned char>(rest[i]);
+    if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c >= 0x80))
+      return false;
+  }
+  return true;
+}
+
+void test_coro_frame_field_names_traceable() {
+  // 正向：单等待、双等待、循环内等待三程序的全部帧字段均可溯源。
+  {
+    Builder b;
+    IrPipeline r = coro_single_await_program(b);
+    check(r.ok && r.verified, "coro_traceable_single_pipeline", r.detail);
+    if (r.ok) {
+      const IrClass* frame =
+          coro_find_class(*r.module, "示例.主窗口.取标题$Frame");
+      check(frame != nullptr, "coro_traceable_single_frame_exists", r.dump);
+      if (frame != nullptr)
+        for (const IrField& f : frame->fields)
+          check(coro_frame_field_traceable(f.name),
+                "coro_traceable_single_field_" + f.name, r.dump);
+    }
+  }
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("t1", coro_task_tref(b, "文本")));
+    body.push_back(b.var_decl("t2", coro_task_tref(b, "文本")));
+    body.push_back(b.var_decl("x", b.tref("文本"),
+                              coro_await(b, b.ident("t1"))));
+    body.push_back(b.var_decl("y", b.tref("文本"),
+                              coro_await(b, b.ident("t2"))));
+    body.push_back(b.ret());
+    c->members.push_back(coro_async_method(b, "取两标题", b.tref("空"),
+                                           b.block(std::move(body))));
+    cu->classes.push_back(c);
+    BindingTable bindings;
+    IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+    check(r.ok && r.verified, "coro_traceable_double_pipeline", r.detail);
+    if (r.ok) {
+      const IrClass* frame =
+          coro_find_class(*r.module, "示例.主窗口.取两标题$Frame");
+      check(frame != nullptr, "coro_traceable_double_frame_exists", r.dump);
+      if (frame != nullptr)
+        for (const IrField& f : frame->fields)
+          check(coro_frame_field_traceable(f.name),
+                "coro_traceable_double_field_" + f.name, r.dump);
+    }
+  }
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> loop_body;
+    loop_body.push_back(b.var_decl("x", b.tref("文本"),
+                                   coro_await(b, b.ident("t"))));
+    loop_body.push_back(
+        b.expr_stmt(b.call(b.ident("文本"), "输出", {b.ident("x")})));
+    auto* loop = b.mk<LoopStmt>();
+    loop->kind = LoopKind::Count;
+    loop->var_name = "i";
+    loop->start = b.lit(0);
+    loop->end = b.lit(3);
+    loop->step = b.lit(1);
+    loop->body = b.block(std::move(loop_body));
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("t", coro_task_tref(b, "文本")));
+    body.push_back(loop);
+    body.push_back(b.ret());
+    c->members.push_back(coro_async_method(b, "循环取标题", b.tref("空"),
+                                           b.block(std::move(body))));
+    cu->classes.push_back(c);
+    BindingTable bindings;
+    IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+    check(r.ok && r.verified, "coro_traceable_loop_pipeline", r.detail);
+    if (r.ok) {
+      const IrClass* frame =
+          coro_find_class(*r.module, "示例.主窗口.循环取标题$Frame");
+      check(frame != nullptr, "coro_traceable_loop_frame_exists", r.dump);
+      if (frame != nullptr)
+        for (const IrField& f : frame->fields)
+          check(coro_frame_field_traceable(f.name),
+                "coro_traceable_loop_field_" + f.name, r.dump);
+    }
+  }
+  // 负向：含源码标识符不可能含的字符（#、$、- 等）或未知前缀、空名
+  // 的形态均不可溯源。注意 `__live_问候__a1b2c3` 与
+  // `__live_问候_1700000000` 不在此列——它们可解析为源码变量名
+  // `问候__a1b2c3` / `问候_1700000000`（合法标识符），故可溯源。
+  check(!coro_frame_field_traceable("__live_问候#1"),
+        "coro_traceable_rejects_hash");
+  check(!coro_frame_field_traceable("__live_问候$0"),
+        "coro_traceable_rejects_dollar");
+  check(!coro_frame_field_traceable("__live_foo-bar"),
+        "coro_traceable_rejects_dash");
+  check(!coro_frame_field_traceable("__tmp_0"),
+        "coro_traceable_rejects_unknown_prefix");
+  check(!coro_frame_field_traceable("__await_task_x"),
+        "coro_traceable_rejects_nonnumeric_await");
+  check(!coro_frame_field_traceable("__live_"),
+        "coro_traceable_rejects_empty_live");
+}
+
 void test_coro_hot_start_emits_task_new() {
   // 热启动（设计稿 §6.6）：调用点发 td_task_new + 同步 Call 入口函数；
   // 被调的异步方法本身也是状态机（单段，无等待）。
@@ -3859,6 +4155,9 @@ int main() {
   test_coro_suspend_wrong_operand_type_reports_104();
   test_coro_suspend_bad_segment_reports_104();
   test_coro_fast_path_branch_structure();
+  // 第 4 阶段 C14：调试与行号映射。
+  test_coro_segment_lines();
+  test_coro_frame_field_names_traceable();
   test_coro_hot_start_emits_task_new();
   // 第 4 阶段 C5：D-53 调用约定（浮点 T 按宽度分符号）。
   test_coro_await_register_symbol_by_result_type();
