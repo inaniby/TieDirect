@@ -4773,6 +4773,21 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
         // 注销广播接收器不带事件号/请求码：运行时按动作名查表。
       }
     }
+    // 第 4 阶段 C10（D-72）：TextToSpeech.朗读(话语): 任务<空> → 内置
+    // td_tts_speak_task（操作数 [接收者, 话语]；无事件号/请求码——
+    // 事件号固定 14–17，句柄由运行时按朗读序号分配）。只在接收者
+    // 是 TextToSpeech 且决议到的返回类型为任务形态时映射；其它
+    // 同名方法（如别的类上的 朗读）按普通方法调用走。
+    if (!e.is_builtin_call && method_name == "朗读" &&
+        recv_cls != nullptr &&
+        recv_cls->qualified_name == "android.speech.tts.TextToSpeech") {
+      const Type* ret_base =
+          ret->nullable ? ret->non_nullable(interner_) : ret;
+      if (ret_base->kind == TypeKind::Task) {
+        e.is_builtin_call = true;
+        e.builtin_name = "td_tts_speak_task";
+      }
+    }
   }
   // 第 4 阶段 C4（设计稿 §4.2）：调用异步方法得 `任务<T>`（热启动；
   // 任务对象在调用点创建，IR 段降法见 IrBuilder）。C2 之前此处返回

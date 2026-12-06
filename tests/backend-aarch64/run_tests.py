@@ -41,6 +41,11 @@ ALLOWED_UNDEFINED = {
     "fputs", "fputc", "fflush", "fprintf", "fwrite", "stderr", "stdout",
     "__stack_chk_fail", "__stack_chk_guard", "__fprintf_chk",
     "__vsnprintf_chk",
+    # 第 4 阶段 C10：td_tts_speak_task 用 snprintf 组话语编号
+    # "td-tts-<序号>"，fortify 版即 __snprintf_chk（与已列的
+    # __vsnprintf_chk 同类，皆为 libc 的 fortify 包装；NDK 链接时
+    # bionic 同样提供）。
+    "__snprintf_chk",
     "_ITM_deregisterTMCloneTable", "_ITM_registerTMCloneTable",
     "__gmon_start__", "__cxa_finalize",
     "ALooper_forThread", "ALooper_prepare",

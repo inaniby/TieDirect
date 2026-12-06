@@ -912,6 +912,19 @@ static int32_t td_jni_call_int_method(void* env, void* obj, void* method,
   return f == NULL ? -1 : f(env, obj, method, arg);
 }
 
+// 第 4 阶段 C10：四参形态（TextToSpeech.speak(CharSequence, int,
+// Bundle, String)）。与 td_jni_call_int_method 同款固定原型调变参
+// JNI 入口（AArch64 上变参落在同一寄存器；host fake 的一参形态读
+// 前四个实参，其余忽略，见 tests/runtime/test_runtime.c 的
+// fake_call_int_method）。
+static int32_t td_jni_call_int_method4(void* env, void* obj, void* method,
+                                       void* arg0, int32_t arg1, void* arg2,
+                                       void* arg3) {
+  typedef int32_t (*Fn)(void*, void*, void*, void*, int32_t, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_INT_METHOD, Fn);
+  return f == NULL ? -1 : f(env, obj, method, arg0, arg1, arg2, arg3);
+}
+
 // No-argument variant of td_jni_call_int_method (stage-3 W6:
 // MotionEvent.getAction() takes no arguments). Same fixed-prototype
 // pattern as the helpers above.
@@ -2787,9 +2800,54 @@ unsigned char td_on_js_confirm(void* env, void* clazz, int64_t handle,
   return answer != 0 ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// 第 4 阶段 C10：平台任务形态——TTS（设计稿 §8.3、§9.2；契约见
+// DEVIATIONS.md D-72）。就绪状态与朗读序号见 td_runtime.h 的 C10 块。
+// ---------------------------------------------------------------------------
+
+// 最近一次 onInit 的状态码（0 = SUCCESS）、是否到达过、是否就绪。
+static int32_t g_td_tts_init_status = 0;
+static int g_td_tts_init_seen = 0;
+static int g_td_tts_ready = 0;
+// 朗读序号（登记表句柄）：进程内单调递增，从 1 起；0 保留作“非任务
+// 话语编号”（解析失败/事件形态编号时回 0，分发跳过）。序号分配由
+// g_td_tts_lock 保护（g_td_task_lock 定义在文件后部的任务节，此处
+// 不可用；分配与登记是两步——序号唯一即够，不须与登记原子）。
+static int64_t g_td_tts_seq = 0;
+static pthread_mutex_t g_td_tts_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// 话语编号 → 任务句柄：任务形态的朗读用 "td-tts-<序号>" 作话语编号；
+// 事件形态的用户自定编号（如 "u1"）、NULL、非全数字后缀一律回 0
+// （只走事件、不分发任务）。前缀是运行时与载体之间的私有约定，
+// 用户代码几乎不会撞上；撞上时分发按序号查表，查不到即丢弃（不崩）。
+static int64_t td_tts_task_seq_from_id(const TdString* id) {
+  static const char kPrefix[] = "td-tts-";
+  static const int64_t kPrefixLen = (int64_t)sizeof(kPrefix) - 1;
+  if (id == NULL || id->data == NULL) return 0;
+  int64_t len = id->len < 0 ? 0 : id->len;
+  if (len <= kPrefixLen) return 0;
+  if (memcmp(id->data, kPrefix, (size_t)kPrefixLen) != 0) return 0;
+  int64_t seq = 0;
+  for (int64_t i = kPrefixLen; i < len; ++i) {
+    char c = id->data[i];
+    if (c < '0' || c > '9') return 0;
+    seq = seq * 10 + (c - '0');
+    if (seq <= 0) return 0;  // 溢出回绕，非法
+  }
+  return seq;
+}
+
 void td_on_tts_init(void* env, void* clazz, int64_t handle, int32_t status) {
   (void)clazz;
   if (env == NULL) return;
+  // 第 4 阶段 C10（D-72）：就绪状态供任务形态的 朗读 查（就绪是前置
+  // 条件）：状态 0 = 就绪，非 0 = 未就绪；最近一次 onInit 的状态码
+  // 即未就绪时任务立即失败的错误码（onInit 从未到达时无码，见
+  // td_tts_speak_task 取通用码 1）。全局量，与事件形态同款假设
+  // （单 TTS 实例；多实例时取最近一次 onInit）。
+  g_td_tts_init_status = status;
+  g_td_tts_init_seen = 1;
+  g_td_tts_ready = (status == 0);
   TdArray* pack = td_make_pack(1);
   int64_t* slots = (int64_t*)pack->elems;
   slots[0] = status;
@@ -2821,6 +2879,11 @@ void td_on_tts_done(void* env, void* clazz, int64_t handle,
   slots[0] = (int64_t)(intptr_t)id_text;
   td_log(0, "tts done %s", id_text != NULL ? id_text->data : "");
   td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_DONE, pack);
+  // 第 4 阶段 C10：同一回调既触发事件块又恢复任务（设计稿 §9.3）——
+  // 事件先行（既有行为不变），再按话语编号分发给挂起的朗读任务（非
+  // 任务编号时解析回 0，分发跳过）。分发内的 UI 排空见
+  // td_task_dispatch_tts_done（D-70 同款）。
+  td_task_dispatch_tts_done(td_tts_task_seq_from_id(id_text));
 }
 
 void td_on_tts_error(void* env, void* clazz, int64_t handle,
@@ -2834,6 +2897,9 @@ void td_on_tts_error(void* env, void* clazz, int64_t handle,
   slots[0] = (int64_t)(intptr_t)id_text;
   td_log(0, "tts error %s", id_text != NULL ? id_text->data : "");
   td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_ERROR, pack);
+  // 第 4 阶段 C10：同上，失败分发（onError 不带状态码，任务以通用码
+  // 1 失败，见 S4-C2 (b1)）。
+  td_task_dispatch_tts_error(td_tts_task_seq_from_id(id_text));
 }
 
 unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
@@ -3433,6 +3499,144 @@ void td_task_dispatch_permission_result(int32_t request_code,
   // 时不排空（队列留待 looper；Binder 线程回调的跨线程投递由 C13 的
   // post 机制接）。
   if (td_task_on_ui_thread()) td_task_drain_ui_resumes();
+}
+
+// ---------------------------------------------------------------------------
+// 第 4 阶段 C10：平台任务形态——TTS（设计稿 §8.3、§9.2；契约见
+// DEVIATIONS.md D-72）。
+// ---------------------------------------------------------------------------
+
+void* td_tts_speak_task(void* tts_obj, const TdString* text) {
+  if (tts_obj == NULL || text == NULL) return NULL;
+  void* task = td_task_new_platform();
+  if (task == NULL) return NULL;
+  // 未就绪：任务立即失败，不挂起、不调 speak。错误码取就绪失败码
+  // （最近一次 onInit 的状态码，如 -1；onInit 从未到达时取通用码 1）。
+  // 注意：就绪失败码 -1 与取消码 TD_TASK_CANCELLED (-1) 数值相同，
+  // 以任务状态（失败态 vs 已取消态）区分，不以错误码区分，见 D-72。
+  if (!g_td_tts_ready) {
+    int32_t code = g_td_tts_init_seen ? g_td_tts_init_status : 1;
+    td_log(1, "tts speak: not ready (init status %d)", (int)code);
+    td_task_fail(task, code, NULL);
+    return task;
+  }
+  // 分配朗读序号并登记（句柄 = 序号）：登记失败（表满/句柄重复）
+  // 时任务立即以通用码 1 失败，不静默挂起（同 D-71）。
+  pthread_mutex_lock(&g_td_tts_lock);
+  int64_t seq = ++g_td_tts_seq;
+  pthread_mutex_unlock(&g_td_tts_lock);
+  if (!td_task_registry_register(seq, task)) {
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  char id_buf[32];
+  snprintf(id_buf, sizeof(id_buf), "td-tts-%lld", (long long)seq);
+  // JNI 调 speak(CharSequence, int, Bundle, String) -> int
+  // （QUEUE_FLUSH = 0；Bundle 传 NULL——Java 允许；@code 传
+  // new Bundle() 只因 @code 里 null 会被当作局部变量名，见 tts-demo
+  // 注释）。方法 id 每次现查（不进 td_jni_init_cache 的缓存槽：
+  // 朗读是低频调用，现查的开销可忽略；现查失败（NoSuchMethodError）
+  // 时任务以通用码 1 失败，不静默挂起）。
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "tts speak: no JNIEnv");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* cls = td_jni_get_object_class(env, tts_obj);
+  if (td_jni_failed(env, cls, "GetObjectClass (TextToSpeech)")) {
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* speak_mid = td_jni_get_method_id(
+      env, cls, "speak",
+      "(Ljava/lang/CharSequence;ILandroid/os/Bundle;Ljava/lang/String;)I");
+  if (td_jni_failed(env, speak_mid, "GetMethodID TextToSpeech.speak")) {
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  char* text_bytes = td_cstr_from_td(text);
+  if (text_bytes == NULL) {
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* text_jstr = td_jni_new_string_utf(env, text_bytes);
+  if (td_jni_failed(env, text_jstr, "NewStringUTF (tts text)")) {
+    free(text_bytes);
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* id_jstr = td_jni_new_string_utf(env, id_buf);
+  if (td_jni_failed(env, id_jstr, "NewStringUTF (tts utterance id)")) {
+    td_jni_delete_local_ref(env, text_jstr);
+    free(text_bytes);
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  int32_t rc = td_jni_call_int_method4(env, tts_obj, speak_mid, text_jstr,
+                                       0, NULL, id_jstr);
+  int threw = td_jni_check_exception(env);
+  td_jni_delete_local_ref(env, text_jstr);
+  td_jni_delete_local_ref(env, id_jstr);
+  free(text_bytes);
+  if (threw) {
+    td_log(1, "tts speak threw");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  if (rc != 0) {
+    // speak 返回 ERROR：任务立即以 speak 返回值（TTS 侧状态码）失败。
+    td_log(1, "tts speak returned %d", (int)rc);
+    td_task_fail(task, rc, NULL);
+    return task;
+  }
+  // 任务挂起：完成/失败经 td_task_dispatch_tts_done/error 到达。
+  td_log(0, "tts speak %s", id_buf);
+  return task;
+}
+
+void td_task_dispatch_tts_done(int64_t utterance_seq) {
+  if (utterance_seq == 0) return;  // 非任务话语编号，不分发
+  void* task = td_task_registry_lookup(utterance_seq);
+  if (task == NULL) {
+    // 已终态/已注销（任务被取消、或重复/陈旧回调）：丢弃并打日志，
+    // 不崩溃（与 td_event_fire 无订阅时丢弃一致）。
+    td_log(1, "tts done: no pending task for utterance %lld (dropped)",
+           (long long)utterance_seq);
+    return;
+  }
+  // 任务<空>：无结果值，直接以空完成（td_task_complete 的终态转移
+  // 注销登记、唤醒等待者）。
+  td_task_complete(task);
+  // D-70（UI looper 方案 (ii)）同款：恢复已投递到等待者的归属调度
+  // 器；调用线程是 UI 线程时同步排空（排空即在 UI 线程上执行恢复
+  // 段）。TTS 回调由 Android 在 Binder 线程投递——非 UI 线程到达时
+  // 不排空，队列留待 looper；跨线程投递由 C13 的 post 机制接。
+  if (td_task_on_ui_thread()) td_task_drain_ui_resumes();
+}
+
+void td_task_dispatch_tts_error(int64_t utterance_seq) {
+  if (utterance_seq == 0) return;  // 非任务话语编号，不分发
+  void* task = td_task_registry_lookup(utterance_seq);
+  if (task == NULL) {
+    td_log(1, "tts error: no pending task for utterance %lld (dropped)",
+           (long long)utterance_seq);
+    return;
+  }
+  // onError 的一参形态不带状态码：任务以通用码 1 失败（S4-C2 (b1)）。
+  td_task_fail(task, 1, NULL);
+  if (td_task_on_ui_thread()) td_task_drain_ui_resumes();
+}
+
+// 测试专用复位：就绪状态与朗读序号清零（登记表由
+// td_test_reset_tasks 清；任务对象本身不释放，见该函数注释）。
+void td_test_reset_tts(void) {
+  g_td_tts_init_status = 0;
+  g_td_tts_init_seen = 0;
+  g_td_tts_ready = 0;
+  pthread_mutex_lock(&g_td_tts_lock);
+  g_td_tts_seq = 0;
+  pthread_mutex_unlock(&g_td_tts_lock);
 }
 
 int32_t td_check_permission(const TdString* permission) {

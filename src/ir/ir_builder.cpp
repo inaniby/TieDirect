@@ -3757,6 +3757,10 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
        // 只换运行时符号；DEX 上下文内与其它 CallBuiltin 同款 fail-closed，
        // 见 ir_to_dalvik.cpp 的 CallBuiltin 分支）。
        e.builtin_name == "td_request_permission_task" ||
+       // 第 4 阶段 C10（D-72）：TTS 任务形态操作数 [接收者, 话语]，
+       // 返回 任务<空>——无事件号（固定 14–17 号）、无请求码（句柄
+       // 由运行时按朗读序号分配）；其余与上同款（DEX 内 fail-closed）。
+       e.builtin_name == "td_tts_speak_task" ||
        e.builtin_name == "td_register_receiver" ||
        e.builtin_name == "td_start_activity_for_result")) {
     if (e.object == nullptr) {
@@ -3766,7 +3770,10 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     call.op = IrOp::CallBuiltin;
     call.symbol = e.builtin_name;
     // D-INT-31：载体触发内置名记进 binding_refs_（build_carriers 的
-    // 第二触发通道；本分支两名均为载体触发内置，仍走同一守卫）。
+    // 第二触发通道；是否触发由 is_carrier_trigger_builtin 按名判定，
+    // 本分支内只有权限/广播四名触发，td_tts_speak_task 不触发——TTS
+    // 载体由 @code 的 new TextToSpeech / setOnUtteranceProgressListener
+    // 绑定引用触发，见 D-72）。
     if (is_carrier_trigger_builtin(e.builtin_name) &&
         !binding_ref_seen_.count(e.builtin_name)) {
       binding_ref_seen_.insert(e.builtin_name);
@@ -3781,8 +3788,11 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
       if (failed_) return IrValue{};
       call.operands.push_back(v);
     }
-    call.operands.push_back(
-        const_int(e.builtin_event_no, i32_type(), e.range));
+    // td_tts_speak_task 不带事件号/请求码（见上）；其余四名带事件号，
+    // 其中三名另带请求码。
+    if (e.builtin_name != "td_tts_speak_task")
+      call.operands.push_back(
+          const_int(e.builtin_event_no, i32_type(), e.range));
     if (e.builtin_name == "td_request_permission" ||
         e.builtin_name == "td_request_permission_task" ||
         e.builtin_name == "td_start_activity_for_result")

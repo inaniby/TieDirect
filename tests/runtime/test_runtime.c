@@ -125,6 +125,7 @@ static char g_fake_uri_str;
 static char g_fake_action_jstr;
 static char g_fake_ping_jstr;  // 第 3 段 W6：多动作分发测试用
 static char g_fake_pong_jstr;
+static char g_fake_tts_id_jstr;  // 第 4 阶段 C10：话语编号测试用
 static char g_fake_activity_obj;
 static char g_fake_activity_obj2;  // D-INT-80: second instance's clazz
 static char g_fake_activity_class;
@@ -151,6 +152,7 @@ static char g_fake_java_lang_class_obj;  // C7：java/lang/Class 的 fake 类对
 #define FAKE_ACTION_JSTR ((void*)&g_fake_action_jstr)
 #define FAKE_PING_JSTR ((void*)&g_fake_ping_jstr)  // 第 3 段 W6
 #define FAKE_PONG_JSTR ((void*)&g_fake_pong_jstr)
+#define FAKE_TTS_ID_JSTR ((void*)&g_fake_tts_id_jstr)  // 第 4 阶段 C10
 #define FAKE_ACTIVITY_OBJ ((void*)&g_fake_activity_obj)
 #define FAKE_ACTIVITY_OBJ2 ((void*)&g_fake_activity_obj2)
 #define FAKE_ACTIVITY_CLASS ((void*)&g_fake_activity_class)
@@ -237,6 +239,7 @@ static float g_float_y;
 // Class.getName (NULL = default "com.example.demo.TieDirectActivity").
 // Lets td_jni_exception_code tests drive mapped/unmapped lookups.
 static const char* g_fake_class_name_override;
+static const char* g_fake_tts_id_override;  // 第 4 阶段 C10：话语编号
 // D-INT-47: unregisterReceiver probe recording (same pattern as
 // g_getname_mid): the destroy hook resolves it lazily, and the test
 // asserts the exact method id + signature the hook called with.
@@ -414,6 +417,8 @@ static void* g_call_void_method;
 static void* g_call_void_arg0;
 static int32_t g_call_void_arg1;
 static int g_raise_exception_in_call_void;
+static int g_raise_exception_in_call_int;  // 第 4 阶段 C10：同款，
+// 供 td_tts_speak_task 的 speak 抛异常场景（speak 是 CallIntMethod）。
 static int g_new_string_utf_count;
 static char g_new_string_utf_arg[256];
 static int g_new_object_count;
@@ -437,6 +442,11 @@ static const char* fake_string_for(void* jstr) {
   // 第 3 段 W6：多动作分发的两个测试动作。
   if (jstr == FAKE_PING_JSTR) return "com.example.demo.PING";
   if (jstr == FAKE_PONG_JSTR) return "com.example.demo.PONG";
+  // 第 4 阶段 C10：话语编号由测试设定（默认 ""，即非任务编号）。
+  if (jstr == FAKE_TTS_ID_JSTR) {
+    if (g_fake_tts_id_override != NULL) return g_fake_tts_id_override;
+    return "";
+  }
   if (jstr == FAKE_CLASS_NAME_JSTR) {
     if (g_fake_class_name_override != NULL)
       return g_fake_class_name_override;
@@ -951,6 +961,8 @@ static int32_t fake_call_int_method(void* env, void* obj, void* method,
   // key test can set action and code independently (getAction still
   // returns g_call_int_ret).
   if (method != NULL && method == g_getkeycode_mid) return g_key_code_ret;
+  // 第 4 阶段 C10：speak 抛异常场景（同 g_raise_exception_in_call_void）。
+  if (g_raise_exception_in_call_int) g_exception_pending = 1;
   return g_call_int_ret;
 }
 
@@ -5878,6 +5890,269 @@ static void test_coro_permission_task_c9(void) {
   td_test_reset_tasks();
 }
 
+// 第 4 阶段 C10：平台任务形态——TTS（设计稿 §8.3、§9.2；契约见
+// DEVIATIONS.md D-72）。场景只用 UI 归属任务（主线程创建、显式排空
+// 恢复队列），不依赖工作池；回调线程 ≠ 执行线程场景用裸 pthread
+// 调分发器（同 C9 场景 D）。等待者夹具复用 C9 的
+// c9_suspend_ptr_waiter（任务<空> 的等待者：结果位无意义，只看
+// 终态与恢复次数）。
+static int g_c10_dispatch_done;
+static int32_t g_c10_dispatch_on_ui;
+
+static void* c10_helper_dispatch_done(void* arg) {
+  (void)arg;
+  g_c10_dispatch_on_ui = td_task_on_ui_thread();
+  td_task_dispatch_tts_done(4006);
+  g_c10_dispatch_done = 1;
+  return NULL;
+}
+
+// 从 NewStringUTF 的最后一次实参里取朗读序号（td_tts_speak_task
+// 先建文本串、后建话语编号串，故最后一次即 "td-tts-<序号>"）。
+static int64_t c10_seq_from_last_new_string(void) {
+  int64_t seq = 0;
+  if (sscanf(g_new_string_utf_arg, "td-tts-%lld", (long long*)&seq) != 1)
+    return 0;
+  return seq;
+}
+
+static void test_coro_tts_task_c10(void) {
+  td_test_reset_tasks();
+  td_test_reset_tts();
+  setup_fake_jni();
+  void* env = g_fake_jni_env_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  static char h_tts_obj;
+  void* h_tts = &h_tts_obj;
+  TdString text = make_td_string("你好");
+  TdString cls = make_class_name("示例.演示");
+
+  // A. 分发器：done 以空完成、error 以通用码 1 失败、未知序号丢弃、
+  //    序号 0 不分发、取消后分发丢弃。
+  // A1. done：等待者在分发内同步恢复（主线程 = UI 线程，D-70 排空）。
+  void* at = td_task_new_platform();
+  CHECK(td_task_registry_register(4001, at) == 1);
+  void* aw = c9_suspend_ptr_waiter(at);
+  CHECK(g_c9_wait_runs == 1);
+  CHECK(td_task_is_done(aw) == 0);
+  td_task_dispatch_tts_done(4001);
+  CHECK(g_c9_wait_runs == 2);  // 已在分发内排空恢复
+  CHECK(td_task_state(at) == TD_TASK_STATE_OK);
+  CHECK(td_task_state(aw) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(4001) == NULL);  // 终态注销
+  td_task_finish(aw);
+  // A2. error：等待者经 `等待` 传播同一失败（码 1，见 S4-C2 (b1)）。
+  void* bt = td_task_new_platform();
+  CHECK(td_task_registry_register(4002, bt) == 1);
+  void* bw = c9_suspend_ptr_waiter(bt);
+  td_task_dispatch_tts_error(4002);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(bt) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(bt) == 1);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(bw) == 1);
+  CHECK(td_task_registry_lookup(4002) == NULL);
+  td_task_finish(bw);
+  // A3. 未知序号：丢弃并打日志，不崩溃、不入队。
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_dispatch_tts_done(4242);
+  td_task_dispatch_tts_error(4243);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // A4. 序号 0（非任务话语编号）：不分发、不打“查不到”日志——
+  //    直接调分发器亦无操作（td_on_tts_* 的解析回 0 时同款跳过）。
+  td_task_dispatch_tts_done(0);
+  td_task_dispatch_tts_error(0);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // A5. 取消后分发丢弃：取消注销登记；随后到达的回调查不到任务，
+  //    不崩溃、不再唤醒。
+  void* ft = td_task_new_platform();
+  CHECK(td_task_registry_register(4005, ft) == 1);
+  void* fw = c9_suspend_ptr_waiter(ft);
+  CHECK(td_task_cancel(ft) == 1);
+  CHECK(td_task_registry_lookup(4005) == NULL);
+  CHECK(td_task_ui_queue_depth() == 1);  // 等待者的恢复已入队
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(fw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_dispatch_tts_done(4005);  // 陈旧回调，丢弃
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(fw);
+
+  // B. 回调线程 ≠ 执行线程：等待者 UI 归属（主线程创建），另一线程
+  //    调分发器；恢复只入队不内联执行，主线程排空后等待者在主线程
+  //    上跑（D-70 方案 (ii)，R-C7；同 C9 场景 D）。
+  void* dt = td_task_new_platform();
+  CHECK(td_task_registry_register(4006, dt) == 1);
+  void* dw = c9_suspend_ptr_waiter(dt);
+  CHECK(td_task_ui_queue_depth() == 0);
+  g_c10_dispatch_done = 0;
+  g_c10_dispatch_on_ui = -1;
+  pthread_t dispatcher;
+  CHECK(pthread_create(&dispatcher, NULL, c10_helper_dispatch_done,
+                       NULL) == 0);
+  c6_wait_flag(&g_c10_dispatch_done, 5000);
+  CHECK(g_c10_dispatch_done == 1);
+  pthread_join(dispatcher, NULL);
+  CHECK(g_c10_dispatch_on_ui == 0);  // 分发线程不是 UI 线程，不排空
+  CHECK(td_task_state(dt) == TD_TASK_STATE_OK);
+  CHECK(g_c9_wait_runs == 1);  // 恢复只入队、未内联执行
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();  // 主线程（= UI 线程）排空
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(pthread_equal(g_c9_wait_thread, pthread_self()));
+  CHECK(td_task_state(dw) == TD_TASK_STATE_OK);
+  td_task_finish(dw);
+
+  // C. td_on_tts_* 的事件 + 任务共存（fake 话语编号 jstring 路径）：
+  //    事件先行（handler 被调），再按编号分发任务；非任务编号只走
+  //    事件。句柄 0 回退到活动句柄（见 td_forwarder_handle）。
+  td_set_activity_handle(h1);
+  td_event_register(h1, &cls, 14, (void*)handler_record);
+  td_event_register(h1, &cls, 16, (void*)handler_record);
+  td_event_register(h1, &cls, 17, (void*)handler_record);
+  // C1. 就绪事件：状态 0 → 事件触发一次，就绪状态置位。
+  g_h_calls = 0;
+  td_on_tts_init(env, NULL, 0, 0);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_args[0] == 0);  // 事件参数：状态 0
+  // C2. done：事件一次 + 任务以空完成 + 等待者恢复。
+  void* ct = td_task_new_platform();
+  CHECK(td_task_registry_register(5001, ct) == 1);
+  void* cw = c9_suspend_ptr_waiter(ct);
+  g_fake_tts_id_override = "td-tts-5001";
+  g_h_calls = 0;
+  td_on_tts_done(env, NULL, 0, FAKE_TTS_ID_JSTR);
+  CHECK(g_h_calls == 1);  // 事件侧
+  CHECK(g_h_args[0] != 0);  // 事件参数：话语编号文本指针
+  CHECK(td_task_state(ct) == TD_TASK_STATE_OK);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(cw) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(5001) == NULL);
+  td_task_finish(cw);
+  // C3. error：事件一次 + 任务以通用码 1 失败 + 等待者传播失败。
+  void* et = td_task_new_platform();
+  CHECK(td_task_registry_register(5002, et) == 1);
+  void* ew = c9_suspend_ptr_waiter(et);
+  g_fake_tts_id_override = "td-tts-5002";
+  g_h_calls = 0;
+  td_on_tts_error(env, NULL, 0, FAKE_TTS_ID_JSTR);
+  CHECK(g_h_calls == 1);
+  CHECK(td_task_state(et) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(et) == 1);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(ew) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(ew) == 1);
+  td_task_finish(ew);
+  // C4. 非任务编号（事件形态 "u1"）：事件一次，无分发、不入队。
+  CHECK(td_task_ui_queue_depth() == 0);
+  g_fake_tts_id_override = "u1";
+  g_h_calls = 0;
+  td_on_tts_done(env, NULL, 0, FAKE_TTS_ID_JSTR);
+  CHECK(g_h_calls == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // C5. NULL 编号：事件一次，无分发。
+  g_h_calls = 0;
+  td_on_tts_done(env, NULL, 0, NULL);
+  CHECK(g_h_calls == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  g_fake_tts_id_override = NULL;
+
+  // D. td_tts_speak_task 的 fake-JNI 路径（fake 活动 + VM，供
+  //    td_jni_env；与 test_permission_builtins 同款夹具）。
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  // D1. 未就绪（onInit -1）：任务立即以就绪失败码 -1 失败，不调
+  //    speak，不挂起。注意码 -1 与取消码数值相同，以状态区分。
+  g_h_calls = 0;
+  td_on_tts_init(env, NULL, 0, -1);
+  CHECK(g_h_calls == 1);
+  g_call_int_count = 0;
+  void* d1 = td_tts_speak_task(h_tts, &text);
+  CHECK(d1 != NULL);
+  CHECK(td_task_state(d1) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d1) == -1);
+  CHECK(g_call_int_count == 0);  // speak 未调
+  // D2. onInit 从未到达：任务立即以通用码 1 失败。
+  td_test_reset_tts();
+  void* d2 = td_tts_speak_task(h_tts, &text);
+  CHECK(d2 != NULL);
+  CHECK(td_task_state(d2) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d2) == 1);
+  CHECK(g_call_int_count == 0);
+  // D3. 就绪 + speak 成功（返回 0）：任务挂起，speak 已调一次，
+  //    话语编号为 "td-tts-<序号>"，登记表有条目；随后 done 回调以
+  //    空完成任务，等待者恢复，事件也触发一次。
+  td_on_tts_init(env, NULL, 0, 0);
+  g_call_int_ret = 0;  // TextToSpeech.SUCCESS
+  g_call_int_count = 0;
+  g_new_string_utf_count = 0;
+  void* d3 = td_tts_speak_task(h_tts, &text);
+  CHECK(d3 != NULL);
+  CHECK(td_task_is_done(d3) == 0);
+  CHECK(g_call_int_count == 1);  // speak 已调
+  CHECK(g_call_int_obj == h_tts);  // 接收者即传入的 TTS 对象
+  int64_t d3_seq = c10_seq_from_last_new_string();
+  CHECK(d3_seq > 0);
+  CHECK(td_task_registry_lookup(d3_seq) == d3);
+  void* d3w = c9_suspend_ptr_waiter(d3);
+  char d3_id[32];
+  snprintf(d3_id, sizeof(d3_id), "td-tts-%lld", (long long)d3_seq);
+  g_fake_tts_id_override = d3_id;
+  g_h_calls = 0;
+  td_on_tts_done(env, NULL, 0, FAKE_TTS_ID_JSTR);
+  CHECK(g_h_calls == 1);  // done 事件
+  CHECK(td_task_state(d3) == TD_TASK_STATE_OK);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(d3w) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(d3_seq) == NULL);
+  td_task_finish(d3w);
+  g_fake_tts_id_override = NULL;
+  // D4. 就绪 + speak 返回 ERROR（-1）：任务立即以 speak 返回值
+  //    失败，登记注销。
+  g_call_int_ret = -1;  // TextToSpeech.ERROR
+  g_call_int_count = 0;
+  void* d4 = td_tts_speak_task(h_tts, &text);
+  CHECK(d4 != NULL);
+  CHECK(td_task_state(d4) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d4) == -1);
+  CHECK(g_call_int_count == 1);  // speak 已调
+  CHECK(td_task_registry_lookup(c10_seq_from_last_new_string()) == NULL);
+  // D5. 就绪 + speak 抛 JNI 异常：任务立即以通用码 1 失败。
+  g_call_int_ret = 0;
+  g_raise_exception_in_call_int = 1;
+  void* d5 = td_tts_speak_task(h_tts, &text);
+  g_raise_exception_in_call_int = 0;
+  CHECK(d5 != NULL);
+  CHECK(td_task_state(d5) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d5) == 1);
+  // D6. NULL 入参：不建任务。
+  CHECK(td_tts_speak_task(NULL, &text) == NULL);
+  CHECK(td_tts_speak_task(h_tts, NULL) == NULL);
+  // D7. 就绪状态翻转：init(-1) → 未就绪，init(0) → 就绪。
+  td_on_tts_init(env, NULL, 0, -1);
+  void* d7a = td_tts_speak_task(h_tts, &text);
+  CHECK(td_task_state(d7a) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d7a) == -1);
+  td_on_tts_init(env, NULL, 0, 0);
+  g_call_int_ret = 0;
+  void* d7b = td_tts_speak_task(h_tts, &text);
+  CHECK(td_task_is_done(d7b) == 0);
+  CHECK(td_task_registry_lookup(c10_seq_from_last_new_string()) == d7b);
+  // 清掉 D7 挂起的任务（取消即终态注销，不留登记残留给后续测试）。
+  CHECK(td_task_cancel(d7b) == 1);
+  CHECK(td_task_registry_lookup(c10_seq_from_last_new_string()) == NULL);
+
+  td_set_activity_handle(NULL);
+  td_test_reset_tts();
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -5922,6 +6197,7 @@ int main(void) {
   test_coro_cancel_error_c7();  // 第 4 阶段 C7：取消与错误传播
   test_coro_task_group_c8();  // 第 4 阶段 C8：任务组
   test_coro_permission_task_c9();  // 第 4 阶段 C9：权限任务形态
+  test_coro_tts_task_c10();  // 第 4 阶段 C10：TTS 任务形态
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);

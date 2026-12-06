@@ -765,6 +765,47 @@ void* td_request_permission_task(void* handle, const TdString* permission,
 void td_task_dispatch_permission_result(int32_t request_code,
                                        int32_t granted, int32_t permanent);
 
+// 第 4 阶段 C10：平台任务形态——TTS（设计稿 §8.3、§9.2；决策
+// S4-C2 (b1)；运行时契约见 DEVIATIONS.md D-72）。
+//
+//   td_tts_speak_task(tts_obj, text) -> 任务<空>：任务形态的朗读
+//     （TextToSpeech.朗读(话语) 的内置实现；操作数 [接收者, 话语]，
+//     无事件号/请求码）。先建占位任务，再按就绪状态分流：未就绪时
+//     任务立即失败（错误码取就绪失败码——最近一次 onInit 的状态码，
+//     如 -1；onInit 从未到达时取通用码 1），不挂起、不调 speak；已
+//     就绪时分配朗读序号并登记（句柄 = 朗读序号，见下）、以话语编号
+//     "td-tts-<序号>" 调 speak(QUEUE_FLUSH)，任务挂起，结果经
+//     td_task_dispatch_tts_done/error 到达。speak 调不出去（无
+//     JNIEnv、GetMethodID/GetObjectClass 失败、NewStringUTF 失败、
+//     JNI 异常）或 speak 返回非 0（ERROR）时任务立即失败：JNI 失败
+//     取通用码 1，speak 返回值取其本身（TTS 侧状态码）。tts_obj /
+//     text 为 NULL 时返回 NULL（不建任务）。
+//   朗读序号（句柄）：进程内单调递增的 int64，从 1 起（0 保留作
+//     “非任务话语编号”）；登记表复用 C9 的 td_task_registry（句柄
+//     → 任务指针），满或重复时登记失败、任务立即以通用码 1 失败
+//     （不静默挂死，同 D-71）。话语编号前缀 "td-tts-" 是运行时与
+//     载体之间的私有约定：事件形态的用户自定编号（如 "u1"）不带此
+//     前缀，只走事件、不分发任务。
+//   td_task_dispatch_tts_done(utterance_seq)：语音朗读完成的分发器
+//     （td_on_tts_done 在触发事件后调）：按朗读序号查登记表，查到
+//     → 任务以空完成；查不到 → 打日志丢弃。分发后若调用线程是 UI
+//     线程，同步排空 UI 恢复队列（D-70 方案 (ii) 同款；TTS 回调由
+//     Android 在 Binder 线程投递——非 UI 线程到达时不排空，队列留
+//     待 looper/C13 的 post 机制）。
+//   td_task_dispatch_tts_error(utterance_seq)：语音朗读失败的分发器
+//     （td_on_tts_error 在触发事件后调）：查到 → 任务以通用码 1
+//     失败（onError 的一参形态不带状态码，见 S4-C2 (b1)）；查不到
+//     → 打日志丢弃；排空规则同上。
+//   就绪状态（g_td_tts_ready / g_td_tts_init_status）：由
+//     td_on_tts_init 维护（状态 0 = 就绪，非 0 = 未就绪）；全局量，
+//     与事件形态同款假设（单 TTS 实例；多实例时取最近一次 onInit）。
+//   td_test_reset_tts()：测试专用复位（就绪状态与朗读序号清零；
+//     不碰登记表——登记表由 td_test_reset_tasks 清）。
+void* td_tts_speak_task(void* tts_obj, const TdString* text);
+void td_task_dispatch_tts_done(int64_t utterance_seq);
+void td_task_dispatch_tts_error(int64_t utterance_seq);
+void td_test_reset_tts(void);
+
 // 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；决策 S4-C4 (a)、
 // S4-C12 (a1)+(b1)；运行时契约见 DEVIATIONS.md D-66）。
 // 组对象本身是普通的 Tie 任务组 实例（运行时只取其指针作注册表键，

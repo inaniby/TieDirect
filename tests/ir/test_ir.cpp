@@ -3698,6 +3698,83 @@ void test_coro_permission_task_lowers_to_runtime() {
   }
 }
 
+// 第 4 阶段 C10：TTS 任务形态降法（TextToSpeech.朗读 的任务形态）。
+// stdlib TextToSpeech.t 形态：TextToSpeech 类含占位方法
+// 朗读(话语: 文本): 任务<空>；泛型类 任务<T>（coro_task_class_decl）。
+// 演示类：字段 语音: TextToSpeech，异步方法 流程 内
+// `等待 语音.朗读("你好")`——降为 CallBuiltin td_tts_speak_task，
+// 操作数 [接收者, 话语]（无事件号/请求码，见 D-72）。
+void test_coro_tts_speak_task_lowers_to_runtime() {
+  Builder b;
+  AstCompilationUnit* cu_lib = b.unit("android.speech.tts");
+  ClassDecl* tts = b.klass("TextToSpeech");
+  auto speak_task = b.method(
+      "朗读",
+      std::vector<Param>{b.param("话语", b.tref("文本"))},
+      coro_task_tref(b, "空"));
+  speak_task->is_placeholder = true;
+  tts->members.push_back(speak_task);
+  cu_lib->classes.push_back(tts);
+  cu_lib->classes.push_back(coro_task_class_decl(b));
+
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "android.speech.tts";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("演示");
+  c->members.push_back(b.var_decl("语音", b.tref("TextToSpeech")));
+  std::vector<AstStmt*> fbody;
+  auto* speak = b.call(b.field(b.this_expr(), "语音"), "朗读", {b.lit_str("你好")});
+  fbody.push_back(b.expr_stmt(coro_await(b, speak)));
+  fbody.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "流程", b.tref("空"), b.block(std::move(fbody))));
+  cu->classes.push_back(c);
+
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu_lib, "TextToSpeech.t"}, {cu, "主.t"}},
+                                 bindings);
+  check(r.ok && r.verified, "coro_tts_task_pipeline", r.detail);
+  if (!r.ok) return;
+  // CallBuiltin td_tts_speak_task：操作数恰为 [接收者, 话语]。
+  int seen_task = 0;
+  for (const IrFunction& fn : r.module->functions) {
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::CallBuiltin) continue;
+        if (in.symbol == "td_tts_speak_task") {
+          ++seen_task;
+          check(in.operands.size() == 2, "coro_tts_task_operands",
+                "got " + std::to_string(in.operands.size()));
+          check(in.signature.params.size() == 2,
+                "coro_tts_task_signature");
+          check(in.result.type.kind == IrTypeKind::Task,
+                "coro_tts_task_result_is_task");
+        }
+      }
+    }
+  }
+  check(seen_task == 1, "coro_tts_task_seen",
+        "got " + std::to_string(seen_task));
+  // 任务形态不触发载体（D-72）：binding_refs 里无此名——TTS 载体由
+  // @code 的 new TextToSpeech / setOnUtteranceProgressListener 触发。
+  bool has_task_ref = false;
+  for (const std::string& ref : r.module->binding_refs)
+    if (ref == "td_tts_speak_task") has_task_ref = true;
+  check(!has_task_ref, "coro_tts_task_no_binding_ref");
+  // 异步方法仍为 2 段状态机（单等待），任务形态调用不改变段数。
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.演示.演示.流程");
+  check(fn != nullptr, "coro_tts_task_fn_exists", r.dump);
+  if (fn != nullptr) {
+    check(fn->is_state_machine, "coro_tts_task_is_state_machine", r.dump);
+    check(fn->state_machine_segments == 2, "coro_tts_task_two_segments",
+          r.dump);
+    check(coro_count_op(*fn, IrOp::Suspend) == 1,
+          "coro_tts_task_one_suspend", r.dump);
+  }
+}
+
 int main() {
   test_greeting_pipeline();
   test_permission_builtin_lowering();
@@ -3796,6 +3873,8 @@ int main() {
   test_coro_await_group_all_done();
   // 第 4 阶段 C9：权限任务形态降法。
   test_coro_permission_task_lowers_to_runtime();
+  // 第 4 阶段 C10：TTS 任务形态降法。
+  test_coro_tts_speak_task_lowers_to_runtime();
   std::cout << "ir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

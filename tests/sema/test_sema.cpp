@@ -2032,6 +2032,116 @@ void test_permission_task_wrong_expected_301() {
         "permission_task_wrong_expected_301", dump_diags(r.diags));
 }
 
+// --- 第 4 阶段 C10：TTS 任务形态（S4-N10 / §8.3；D-72）---
+//
+// tts_lib_unit：包 android.speech.tts 的 TextToSpeech 类，只含占位
+// 方法 朗读(话语: 文本): 任务<空> + 泛型类 任务<T>（与
+// stdlib/TextToSpeech.t 的声明同形）。演示类含字段 语音:
+// TextToSpeech，在异步方法里 `等待 语音.朗读("你好")`。
+AstCompilationUnit* tts_lib_unit(Builder& b) {
+  AstCompilationUnit* cu_lib = b.unit("android.speech.tts");
+  ClassDecl* tts = b.klass("TextToSpeech");
+  MethodDecl* m = b.method("朗读",
+                           params_of(b.param("话语", b.tref("文本"))),
+                           task_tref(b, "空"));
+  m->is_placeholder = true;
+  tts->members.push_back(m);
+  cu_lib->classes.push_back(tts);
+  cu_lib->classes.push_back(task_class_decl(b));
+  return cu_lib;
+}
+
+ClassDecl* tts_demo_class(Builder& b) {
+  ClassDecl* c = b.klass("演示");
+  c->members.push_back(b.var_decl("语音", b.tref("TextToSpeech")));
+  return c;
+}
+
+AstCompilationUnit* tts_demo_unit(Builder& b, ClassDecl* c) {
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "android.speech.tts";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  cu->classes.push_back(c);
+  return cu;
+}
+
+void test_tts_speak_task_await_ok() {
+  // C10 正向：`等待 语音.朗读("你好")` 取任务形态
+  //（td_tts_speak_task），`等待` 产出 空。
+  Builder b;
+  AstCompilationUnit* cu_lib = tts_lib_unit(b);
+  ClassDecl* c = tts_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* speak = b.call(b.field(b.this_expr(), "语音"), "朗读", {b.lit_str("你好")});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = speak;
+  body.push_back(b.expr_stmt(await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = tts_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "TextToSpeech.t"}, {cu, "主.t"}});
+  check(r.ok, "tts_speak_task_await_ok", r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(speak->is_builtin_call &&
+            speak->builtin_name == "td_tts_speak_task",
+        "tts_speak_task_await_builtin", "not tts task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "空",
+        "tts_speak_task_await_type", "await did not produce 空");
+  check(expr_type(speak) != nullptr &&
+            expr_type(speak)->to_string() == "任务<空>",
+        "tts_speak_task_call_type", "call did not produce 任务<空>");
+}
+
+void test_tts_speak_task_typed_var_ok() {
+  // C10 正向：任务<空> 变量初值取任务形态；存下任务再 `等待` 它
+  //（先存后等形态，演示页的写法）。
+  Builder b;
+  AstCompilationUnit* cu_lib = tts_lib_unit(b);
+  ClassDecl* c = tts_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* speak = b.call(b.field(b.this_expr(), "语音"), "朗读", {b.lit_str("你好")});
+  body.push_back(b.var_decl("任务", task_tref(b, "空"), speak));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.ident("任务");
+  body.push_back(b.expr_stmt(await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = tts_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "TextToSpeech.t"}, {cu, "主.t"}});
+  check(r.ok, "tts_speak_task_typed_var_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(speak->is_builtin_call &&
+            speak->builtin_name == "td_tts_speak_task",
+        "tts_speak_task_typed_var_builtin", "not tts task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "空",
+        "tts_speak_task_typed_var_await_type",
+        "await did not produce 空");
+}
+
+void test_tts_speak_task_wrong_receiver_301() {
+  // C10 负向：朗读 只在 TextToSpeech 接收者上映射为内置；别的类上
+  // 无此方法，报 TD-F-301（不静默按普通方法走——占位方法不存在）。
+  Builder b;
+  AstCompilationUnit* cu_lib = tts_lib_unit(b);
+  ClassDecl* c = tts_demo_class(b);
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "朗读", {b.lit_str("你好")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = tts_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "TextToSpeech.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "tts_speak_task_wrong_receiver_301", dump_diags(r.diags));
+}
+
 // 在 Sema 结果里找类成员符号（无则返回 nullptr；供注解置位断言用）。
 const Symbol* find_method_symbol(SemaResult& r, const std::string& cls_name,
                                  const std::string& method_name) {
@@ -4697,6 +4807,9 @@ int main() {
   test_permission_task_if_condition_ok();
   test_permission_task_bare_statement_ambiguous_301();
   test_permission_task_wrong_expected_301();
+  test_tts_speak_task_await_ok();  // 第 4 阶段 C10：TTS 任务形态
+  test_tts_speak_task_typed_var_ok();
+  test_tts_speak_task_wrong_receiver_301();
   test_task_member_without_decl_reports_301();
   test_async_dedicated_thread_true();
   test_async_dedicated_thread_false();

@@ -746,22 +746,51 @@ def main():
         check("build-task-group",
               rc == 1 and "PKG-431" in err and "CLI-090" not in err,
               f"rc={rc} out={out!r} err={err!r}")
-    # ---- build-apk：C9 coro-demo（V-C1 权限任务形态）----
+    # ---- build-apk：C9/C10 coro-demo（V-C1 权限任务形态 + V-C6 TTS
+    # 任务形态）----
     # 仓库示例拷到临时工作目录再构建，不写仓库；任务形态的
-    # `等待 请求权限(...)` 须干净出包，且 DEX 载体含权限回调转发。
+    # `等待 请求权限(...)` / `等待 语音.朗读(...)` 须干净出包，且 DEX
+    # 载体含权限回调转发与 TTS 监听器。C10 起演示页含 @code 平台调用
+    #（new TextToSpeech / setOnUtteranceProgressListener），须
+    # --android-jar（无 jar 时跳过构建断言，同 W10 的 new-*-builds）。
     coro_src = os.path.join(REPO, "examples", "coro-demo")
     coro_proj = os.path.join(work, "coro-demo")
     shutil.copytree(coro_src, coro_proj, ignore=shutil.ignore_patterns("out"))
-    rc, out, err = run(["build-apk"], cwd=coro_proj)
-    coro_apk = os.path.join(coro_proj, "out", "协程演示.apk")
-    check("build-apk-coro-demo",
-          rc == 0 and os.path.isfile(coro_apk)
-          and os.path.getsize(coro_apk) > 0,
-          f"rc={rc} err={err!r}")
-    if os.path.isfile(coro_apk):
-        rc, out, err = run(["verify-apk", coro_apk])
-        check("build-apk-coro-demo-verify",
-              rc == 0 and "PASS" in out, f"rc={rc} out={out!r} err={err!r}")
+    real_jar = os.path.expanduser(
+        "~/workspace/aster-tiecode-plugin/tools/android.jar")
+    if os.path.isfile(real_jar):
+        rc, out, err = run(["build-apk", "--android-jar", real_jar],
+                           cwd=coro_proj)
+        coro_apk = os.path.join(coro_proj, "out", "协程演示.apk")
+        check("build-apk-coro-demo",
+              rc == 0 and os.path.isfile(coro_apk)
+              and os.path.getsize(coro_apk) > 0,
+              f"rc={rc} err={err!r}")
+        if os.path.isfile(coro_apk):
+            rc, out, err = run(["verify-apk", coro_apk])
+            check("build-apk-coro-demo-verify",
+                  rc == 0 and "PASS" in out, f"rc={rc} out={out!r} err={err!r}")
+            try:
+                zf = zipfile.ZipFile(coro_apk)
+                dex = zf.read("classes.dex")
+                # C10：DEX 含 TTS 双监听器载体（V-C6 页的 @code 安装
+                # 触发）；清单含 TTS <queries>（@附加能力("语音合成")，
+                # 同 D-INT-72 的 new-tts-demo-manifest-queries）。
+                has_tts = (b"TieDirectTtsProgressListener" in dex and
+                           b"TieDirectTtsInitListener" in dex)
+                mdata = zf.read("AndroidManifest.xml")
+                has_q = ("android.intent.action.TTS_SERVICE"
+                         .encode("utf-16-le") in mdata)
+            except Exception as e:
+                has_tts = False
+                has_q = False
+                err = repr(e)
+            check("build-apk-coro-demo-tts-carriers",
+                  has_tts, f"err={err!r}")
+            check("build-apk-coro-demo-manifest-queries",
+                  has_q, f"err={err!r}")
+    else:
+        skip("build-apk-coro-demo", "no android.jar on this machine")
     rc, out, err = run(["diagnose", os.path.join(work, "nope.t")])
     check("diagnose-missing-file",
           rc == 2 and "CLI-001" in err, f"rc={rc} err={err!r}")
