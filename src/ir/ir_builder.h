@@ -197,6 +197,16 @@ class IrBuilder {
   // 占位方法的 Call（见 D-44），故一处拦截兼顾两种形态；占位方法不
   // 进 IR，通用虚调用路径会在此报“不在虚表中”（C7 前实测 TD-I-102）。
   IrValue lower_task_api_call(const HirExpr& e, FuncState& st);
+  // 第 4 阶段 C8：任务组 API（启动/全部完成/取消全部）接到运行时
+  // 组接口（设计稿 §3.3；决策 S4-C4/S4-C12）。接收者为 任务组 类
+  // 且方法名在三名之内时返回真（*out 为降法结果；启动/取消全部
+  // 返回 空，故 *out 为无值 IrValue——C7 的“空值 = 未命中”协议
+  // 在此不适用，见 D-67），其它调用返回假、走通用路径。
+  // 启动 的实参在 sema 已做形态检查（TD-F-521，见 D-45），此处
+  // 只降实参（异步调用经 lower_expr 走热启动、得任务对象）；实参
+  // 不是异步调用时返回假、落回通用路径大声失败。
+  bool lower_task_group_call(const HirExpr& e, FuncState& st,
+                             IrValue* out);
   // 状态机帧访问（frame_value 为帧对象值；字段名须在帧类中存在）。
   // load/store_frame_field 用当前函数的帧类（st.sm）；_as 变体用
   // 显式帧类名——热启动写被调方法的帧时须用被调方法的帧类名

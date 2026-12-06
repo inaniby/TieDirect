@@ -703,6 +703,27 @@ int32_t td_task_state(void* task);
 int32_t td_task_error_code(void* task);
 const TdString* td_task_error_message(void* task);
 
+// 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；决策 S4-C4 (a)、
+// S4-C12 (a1)+(b1)；运行时契约见 DEVIATIONS.md D-66）。
+// 组对象本身是普通的 Tie 任务组 实例（运行时只取其指针作注册表键，
+// 不解引用、不持有字段）；组状态（成员链表、首个非成功结果、待决的
+// 全部完成任务）存在运行时侧的组注册表里，随进程永生、不释放
+// （与任务对象本身不回收同款，见本节首注释）。
+//   td_task_group_start(group, task)：把 task 登记进 group 跟踪
+//     （task 须为一次异步调用新产生的任务；已有所属组的任务忽略，
+//     跨组登记忽略并打日志）。task 已终态时按登记顺序记首个结果。
+//   td_task_group_all_done(group) -> 任务<空>：新建一个无帧无入口的
+//     状态占位任务（只承载终态，供 `等待` 登记；本身永不执行入口）。
+//     每次调用新建一个；成员已全部终态（含空组）时立即按首个结果
+//     完成，否则在最后一个成员终态时完成（成功 / 首个失败 / 已取消
+//     三选一，见 D-66）。group 为 NULL 时返回 NULL。
+//   td_task_group_cancel_all(group)：逐个 td_task_cancel 成员，只置
+//     标志即返回、不等待（S4-C12 (a1)）；运行中段不受影响、跑完当前
+//     段才停，等待者只在恢复点感知（见 D-66）。
+void td_task_group_start(void* group, void* task);
+void* td_task_group_all_done(void* group);
+void td_task_group_cancel_all(void* group);
+
 // 工作线程池（语义适配结绳 JVM_多线程.t 的 线程池 类固定池形态，
 // 见 td_runtime.c；只取语义对照，不搬运 JVM 形态源码——D-C1）。
 //   大小 = 在线 CPU 数（固定，不动态缩容）；线程惰性创建（首次投递时起）。

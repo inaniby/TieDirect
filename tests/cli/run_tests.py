@@ -699,6 +699,53 @@ def main():
         ok_json = False
     check("diagnose-task-create-521",
           rc == 1 and ok_json, f"rc={rc} out={out!r}")
+    # ---- build：C8 任务组（启动/全部完成/取消全部 + 组作用域）----
+    # 问候模板是 Android 程序（无 main），控制台链接在缺 main 处失败
+    # （PKG-431）；能走到链接即证明词法→解析→语义→HIR→IR→后端全程
+    # 已通（含任务组三成员的 IR 接线，见 tests/ir/test_ir.cpp）。
+    rc, out, err = run(["new", "groupapp", "--no-git"], cwd=work)
+    gproj = os.path.join(work, "groupapp")
+    gmain = os.path.join(gproj, "src", "main.t")
+    check("build-task-group-new",
+          rc == 0 and os.path.isfile(gmain), f"rc={rc} err={err!r}")
+    if os.path.isfile(gmain):
+        with open(gmain, "w", encoding="utf-8") as f:
+            f.write("包名 示例\n\n"
+                    "导入 结绳.安卓\n\n"
+                    "类 主窗口\n"
+                    "    @异步方法\n"
+                    "    方法 取数(): 整数\n"
+                    "        返回 1\n"
+                    "    结束 方法\n\n"
+                    "    @异步方法\n"
+                    "    方法 取数二(): 整数\n"
+                    "        返回 2\n"
+                    "    结束 方法\n\n"
+                    "    方法 演示()\n"
+                    "        变量 组: 任务组 = 创建 任务组()\n"
+                    "        组.启动(取数())\n"
+                    "        组.启动(取数二())\n"
+                    "        组.取消全部()\n"
+                    "    结束 方法\n\n"
+                    "    @异步方法\n"
+                    "    方法 流程(): 空\n"
+                    "        变量 组: 任务组 = 创建 任务组()\n"
+                    "        组.启动(取数())\n"
+                    "        变量 全部: 任务<空> = 组.全部完成()\n"
+                    "        等待 全部\n"
+                    "        变量 完成否: 逻辑型 = 全部.是否完成\n"
+                    "    结束 方法\n\n"
+                    "    方法 作用域演示()\n"
+                    "        如果 真 则\n"
+                    "            变量 组: 任务组 = 创建 任务组()\n"
+                    "            组.启动(取数())\n"
+                    "        结束 如果\n"
+                    "    结束 方法\n\n"
+                    "结束 类\n")
+        rc, out, err = run(["build"], cwd=gproj)
+        check("build-task-group",
+              rc == 1 and "PKG-431" in err and "CLI-090" not in err,
+              f"rc={rc} out={out!r} err={err!r}")
     rc, out, err = run(["diagnose", os.path.join(work, "nope.t")])
     check("diagnose-missing-file",
           rc == 2 and "CLI-001" in err, f"rc={rc} err={err!r}")

@@ -5342,6 +5342,259 @@ static void test_coro_cancel_error_c7(void) {
   td_test_reset_tasks();
 }
 
+// 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；S4-C4 (a)、S4-C12
+// (a1)+(b1)；契约见 DEVIATIONS.md D-66）。组键用静态地址充当 Tie
+// 任务组 对象指针（运行时只比较、不解引用）。场景只用 UI 归属任务
+// （主线程创建、显式排空恢复队列），不依赖工作池；D2 用裸线程跑
+// 长段入口（复用 C7 探针）。
+static char c8_group_a, c8_group_b, c8_group_b2, c8_group_c, c8_group_d,
+    c8_group_d2, c8_group_e, c8_group_e2, c8_group_e3, c8_group_e4,
+    c8_group_f, c8_group_f2, c8_group_g, c8_group_h, c8_group_never;
+
+static void test_coro_task_group_c8(void) {
+  static TdString c8_err_42 = {NULL, 12, "演示错误"};
+  static TdString c8_err_77 = {NULL, 12, "第二错误"};
+
+  // A. 组等待全部成功：两成员都完成才恢复等待者。
+  void* am1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* am2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_a, am1);
+  td_task_group_start(&c8_group_a, am2);
+  void* aall = td_task_group_all_done(&c8_group_a);
+  CHECK(td_task_is_done(aall) == 0);
+  g_c6_awaited = aall;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* awframe = c6_make_frame();
+  void* aw = td_task_new(awframe, c6_entry_wait_int);
+  c6_entry_wait_int(awframe);  // 登记，挂起
+  td_task_finish(aw);
+  CHECK(td_task_is_done(aw) == 0);
+  td_task_complete(am1);
+  CHECK(td_task_is_done(aall) == 0);  // 还有 am2 未完成
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_complete(am2);
+  CHECK(td_task_state(aall) == TD_TASK_STATE_OK);
+  CHECK(td_task_is_done(aall) == 1);
+  CHECK(td_task_ui_queue_depth() == 1);  // 等待者恢复已入队
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(td_task_state(aw) == TD_TASK_STATE_OK);
+  td_task_finish(aw);
+
+  // G. 两次 全部完成 各得一个任务，都按同一结果完成。
+  void* gm1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* gm2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_g, gm1);
+  td_task_group_start(&c8_group_g, gm2);
+  void* gall1 = td_task_group_all_done(&c8_group_g);
+  void* gall2 = td_task_group_all_done(&c8_group_g);
+  CHECK(gall1 != NULL && gall2 != NULL && gall1 != gall2);
+  CHECK(td_task_is_done(gall1) == 0 && td_task_is_done(gall2) == 0);
+  td_task_complete(gm1);
+  CHECK(td_task_is_done(gall1) == 0 && td_task_is_done(gall2) == 0);
+  td_task_complete(gm2);
+  CHECK(td_task_state(gall1) == TD_TASK_STATE_OK);
+  CHECK(td_task_state(gall2) == TD_TASK_STATE_OK);
+
+  // B1. 首个失败（按完成顺序第一个）：m1 先失败 42，m2 后失败 77
+  //     → 等待者以 42/“演示错误”失败。
+  void* b1m1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* b1m2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_b, b1m1);
+  td_task_group_start(&c8_group_b, b1m2);
+  void* b1all = td_task_group_all_done(&c8_group_b);
+  g_c6_awaited = b1all;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* b1wframe = c6_make_frame();
+  void* b1w = td_task_new(b1wframe, c6_entry_wait_int);
+  c6_entry_wait_int(b1wframe);  // 登记，挂起
+  td_task_finish(b1w);
+  td_task_fail(b1m1, 42, &c8_err_42);
+  CHECK(td_task_is_done(b1all) == 0);  // b1m2 未完成
+  td_task_fail(b1m2, 77, &c8_err_77);
+  CHECK(td_task_state(b1all) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(b1all) == 42);
+  CHECK(td_task_error_message(b1all) == &c8_err_42);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(g_c6_wait_result == 0);  // `等待` 后代码未执行
+  CHECK(td_task_state(b1w) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(b1w) == 42);
+  CHECK(td_task_error_message(b1w) == &c8_err_42);
+  td_task_finish(b1w);
+
+  // B2. 完成顺序反过来：m2 先失败 77，m1 后失败 42 → 以 77 失败。
+  void* b2m1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* b2m2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_b2, b2m1);
+  td_task_group_start(&c8_group_b2, b2m2);
+  void* b2all = td_task_group_all_done(&c8_group_b2);
+  td_task_fail(b2m2, 77, &c8_err_77);
+  CHECK(td_task_is_done(b2all) == 0);
+  td_task_fail(b2m1, 42, &c8_err_42);
+  CHECK(td_task_state(b2all) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(b2all) == 77);
+  CHECK(td_task_error_message(b2all) == &c8_err_77);
+
+  // C. 成员取消 → 等待者以已取消完成（取消码 -1）。
+  void* cm1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* cm2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_c, cm1);
+  td_task_group_start(&c8_group_c, cm2);
+  void* call = td_task_group_all_done(&c8_group_c);
+  g_c6_awaited = call;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* cwframe = c6_make_frame();
+  void* cw = td_task_new(cwframe, c6_entry_wait_int);
+  c6_entry_wait_int(cwframe);  // 登记，挂起
+  td_task_finish(cw);
+  CHECK(td_task_cancel(cm1) == 1);
+  CHECK(td_task_is_done(call) == 0);  // cm2 未完成
+  td_task_complete(cm2);
+  CHECK(td_task_state(call) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(call) == TD_TASK_CANCELLED);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(g_c6_wait_result == 0);
+  CHECK(td_task_state(cw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(cw) == TD_TASK_CANCELLED);
+  td_task_finish(cw);
+
+  // D1. 取消全部只置标志即返回（S4-C12 (a1)）：挂起中的成员与
+  //     全部完成任务在返回时已是已取消态，但等待者只入队、须排空
+  //     （恢复点）才感知——排空前等待者未重跑。
+  void* dm1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* dm2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_d, dm1);
+  td_task_group_start(&c8_group_d, dm2);
+  void* dall = td_task_group_all_done(&c8_group_d);
+  g_c6_awaited = dall;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* dwframe = c6_make_frame();
+  void* dw = td_task_new(dwframe, c6_entry_wait_int);
+  c6_entry_wait_int(dwframe);  // 登记，挂起
+  td_task_finish(dw);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_group_cancel_all(&c8_group_d);
+  CHECK(td_task_state(dm1) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_state(dm2) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_state(dall) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(dall) == TD_TASK_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 1);  // 等待者只入队，未重跑
+  CHECK(g_c6_wait_runs == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(td_task_state(dw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(dw) == TD_TASK_CANCELLED);
+  td_task_finish(dw);
+
+  // D2. 取消全部不等运行中段：长段入口在另一线程睡 200ms，
+  //     取消全部立即返回（< 150ms），段睡满后才到检查点停。
+  void* dnframe = c6_make_frame();
+  void* dn = td_task_new(dnframe, c7_entry_long_segment);
+  td_task_group_start(&c8_group_d2, dn);
+  g_c7_long_reached = 0;
+  pthread_t dnth;
+  CHECK(pthread_create(&dnth, NULL, c7_helper_run_entry, dnframe) == 0);
+  usleep(50000);  // 段睡眠中（运行中）取消
+  struct timespec d_start, d_end;
+  clock_gettime(CLOCK_MONOTONIC, &d_start);
+  td_task_group_cancel_all(&c8_group_d2);
+  clock_gettime(CLOCK_MONOTONIC, &d_end);
+  int64_t d_cancel_ms = (d_end.tv_sec - d_start.tv_sec) * 1000 +
+                        (d_end.tv_nsec - d_start.tv_nsec) / 1000000;
+  CHECK(d_cancel_ms < 150);  // 取消全部不等长段跑完
+  CHECK(td_task_state(dn) == TD_TASK_STATE_CANCELLED);
+  CHECK(g_c7_long_reached == 0);  // 段尚未跑到检查点
+  pthread_join(dnth, NULL);
+  CHECK(g_c7_long_reached == 1);  // 段睡满后跑到检查点才停
+  CHECK(td_task_state(dn) == TD_TASK_STATE_CANCELLED);
+  td_task_finish(dn);
+
+  // E1. 空组：全部完成 立即完成（等待它不挂起）。
+  void* eall = td_task_group_all_done(&c8_group_e);
+  CHECK(td_task_state(eall) == TD_TASK_STATE_OK);
+  CHECK(td_task_is_done(eall) == 1);
+
+  // E2. 组离开作用域任务继续运行：登记成员后丢掉组指针（局部变量
+  //     置空，模拟 Tie 作用域退出——注册表不随作用域释放），成员
+  //     仍能完成；事后用原指针取 全部完成，仍按成员结果完成。
+  void* e2g = &c8_group_e2;
+  void* e2m1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* e2m2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(e2g, e2m1);
+  td_task_group_start(e2g, e2m2);
+  void* e2holder = e2g;
+  e2g = NULL;  // 离开作用域：组指针丢掉（注册表仍在）
+  td_task_complete(e2m1);
+  td_task_complete(e2m2);
+  void* e2all = td_task_group_all_done(e2holder);
+  CHECK(td_task_state(e2all) == TD_TASK_STATE_OK);
+
+  // E3. 登记时已终态的成员：按登记顺序记首个结果。h1 先登记（42），
+  //     h2 后登记（77，失败在先）→ 以登记顺序第一个 42 失败。
+  void* e3m = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_complete(e3m);  // 注册前已完成
+  td_task_group_start(&c8_group_e3, e3m);
+  void* e3all = td_task_group_all_done(&c8_group_e3);
+  CHECK(td_task_state(e3all) == TD_TASK_STATE_OK);
+  void* e4m1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* e4m2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_fail(e4m2, 77, &c8_err_77);  // h2 先失败（但后登记）
+  td_task_fail(e4m1, 42, &c8_err_42);
+  td_task_group_start(&c8_group_e4, e4m1);
+  td_task_group_start(&c8_group_e4, e4m2);
+  void* e4all = td_task_group_all_done(&c8_group_e4);
+  CHECK(td_task_state(e4all) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(e4all) == 42);
+  CHECK(td_task_error_message(e4all) == &c8_err_42);
+
+  // F. 重复/跨组登记与 NULL 防御：同组重复是无操作，跨组忽略；
+  //    全部完成(NULL) 回 NULL，取消全部(NULL/空组) 是无操作。
+  void* fm = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_f, fm);
+  td_task_group_start(&c8_group_f, fm);   // 同组重复：无操作
+  td_task_group_start(&c8_group_f2, fm);  // 跨组：忽略
+  td_task_complete(fm);
+  void* fall = td_task_group_all_done(&c8_group_f);
+  CHECK(td_task_state(fall) == TD_TASK_STATE_OK);
+  void* fall2 = td_task_group_all_done(&c8_group_f2);
+  CHECK(td_task_state(fall2) == TD_TASK_STATE_OK);  // 空组（fm 未登记进来）
+  td_task_group_start(NULL, fm);
+  td_task_group_start(&c8_group_f, NULL);
+  CHECK(td_task_group_all_done(NULL) == NULL);
+  td_task_group_cancel_all(NULL);
+  td_task_group_cancel_all(&c8_group_never);
+
+  // H. 直接取消 全部完成 任务：等待者按取消传播；组随后完成时
+  //    跳过已终态的待决任务，不崩。
+  void* hm = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_h, hm);
+  void* hall = td_task_group_all_done(&c8_group_h);
+  g_c6_awaited = hall;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* hwframe = c6_make_frame();
+  void* hw = td_task_new(hwframe, c6_entry_wait_int);
+  c6_entry_wait_int(hwframe);  // 登记，挂起
+  td_task_finish(hw);
+  CHECK(td_task_cancel(hall) == 1);
+  CHECK(td_task_state(hall) == TD_TASK_STATE_CANCELLED);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(td_task_state(hw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(hw) == TD_TASK_CANCELLED);
+  td_task_finish(hw);
+  td_task_complete(hm);  // 组完成时跳过已终态的 hall，不崩
+  CHECK(td_task_state(hall) == TD_TASK_STATE_CANCELLED);
+
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -5384,6 +5637,7 @@ int main(void) {
   test_activity_carrier_js_w83();  // D-INT-83: Activity 载体 JS 桥 + $code 类加载
   test_task_scheduler_c6();  // 第 4 阶段 C6：运行时调度器
   test_coro_cancel_error_c7();  // 第 4 阶段 C7：取消与错误传播
+  test_coro_task_group_c8();  // 第 4 阶段 C8：任务组
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);

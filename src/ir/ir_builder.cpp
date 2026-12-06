@@ -3645,6 +3645,70 @@ IrValue IrBuilder::lower_task_api_call(const HirExpr& e, FuncState& st) {
   return load_local(st, slot, text_type(), range);
 }
 
+// 第 4 阶段 C8：任务组 API 接线（设计稿 §3.3；决策 S4-C4 (a)、
+// S4-C12 (a1)+(b1)；运行时本体见 td_runtime.c 的 td_task_group_*）。
+// 接收者为 任务组 类且方法名在三名之内时降为运行时组接口调用
+// （CallNative；占位方法不进 IR，通用虚调用路径会在此报“不在虚表中”，
+// 与 C7 的任务 API 同款，见 D-63）：
+//   启动(异步调用) -> td_task_group_start(组, 任务) -> 空（实参经
+//                     lower_expr 走热启动、得任务对象；实参不是异步
+//                     调用时不拦截、落回通用路径大声失败——sema 已
+//                     报 TD-F-521，见 D-45）
+//   全部完成()      -> td_task_group_all_done(组) -> 任务<空>（每次调用
+//                     新建一个状态占位任务；`等待` 它走同一挂起登记
+//                     机制，见 D-66）
+//   取消全部()      -> td_task_group_cancel_all(组) -> 空（只置标志即
+//                     返回，不等待）
+// 空组接收者按普通实例调用语义 CheckNull（与 lower_task_api_call 同款）。
+bool IrBuilder::lower_task_group_call(const HirExpr& e, FuncState& st,
+                                      IrValue* out) {
+  if (e.object == nullptr || e.object->type == nullptr ||
+      e.callee == nullptr)
+    return false;
+  // 接收者须为 任务组 类（短名比对：真实 stdlib 为“结绳.安卓.任务组”，
+  // IR 单元测试里为“示例.任务组”）。
+  IrType recv = ir_type_from(e.object->type);
+  if (recv.kind != IrTypeKind::Class) return false;
+  const std::string& qn = recv.qualified_name;
+  size_t dot = qn.find_last_of('.');
+  std::string short_name = (dot == std::string::npos)
+                               ? qn
+                               : qn.substr(dot + 1);
+  if (short_name != "任务组") return false;
+  if (e.name != "启动" && e.name != "全部完成" && e.name != "取消全部")
+    return false;
+  if (e.name == "启动") {
+    // 实参数量/形态由 sema 把关（D-45）；此处只拦截良构形态，
+    // 否则落回通用路径大声失败。
+    if (e.args.size() != 1 || e.args[0] == nullptr ||
+        e.args[0]->callee == nullptr || !e.args[0]->callee->is_async)
+      return false;
+  } else if (!e.args.empty()) {
+    return false;
+  }
+  IrValue group = lower_expr(*e.object, st);
+  if (failed_) return false;
+  check_null(st, group, e.range);
+  const SourceRange& range = e.range;
+  if (e.name == "启动") {
+    IrValue task = lower_expr(*e.args[0], st);
+    if (failed_) return false;
+    emit_task_call(st, "td_task_group_start", void_type(), {group, task},
+                   range);
+    *out = IrValue{};
+    return true;
+  }
+  if (e.name == "全部完成") {
+    *out = emit_task_call(st, "td_task_group_all_done",
+                          ir_type_from(e.type), {group}, range);
+    return true;
+  }
+  emit_task_call(st, "td_task_group_cancel_all", void_type(), {group},
+                 range);
+  *out = IrValue{};
+  return true;
+}
+
 IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
   // 第 4 阶段 C4：异步方法调用 = 热启动（设计稿 §6.6，见
   // lower_async_call）：创建任务对象 + 帧，同步执行第 0 段直到第一
@@ -3659,6 +3723,13 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
   if (IrValue api = lower_task_api_call(e, st); api.kind != IrValue::Kind::None) {
     return api;
   }
+  if (failed_) return IrValue{};
+  // 第 4 阶段 C8：任务组 API 接线（启动/全部完成/取消全部）。命中时
+  // 降为运行时组接口调用（见 lower_task_group_call；启动/取消全部
+  // 返回 空，*out 为无值——C7 的“空值 = 未命中”协议在此不适用，
+  // 故用 bool 返回值区分命中与否，见 D-67）。
+  IrValue group_out;
+  if (lower_task_group_call(e, st, &group_out)) return group_out;
   if (failed_) return IrValue{};
   IrInstruction call;
   IrType return_type = ir_type_from(e.type);

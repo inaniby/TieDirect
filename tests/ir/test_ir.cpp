@@ -3437,6 +3437,119 @@ void test_coro_task_api_lowers_to_runtime() {
         "coro_task_api_no_virtual_call", r.dump);
 }
 
+// 第 4 阶段 C8：任务组 API 接线（启动/全部完成/取消全部）+ 等待
+// 组.全部完成 的降法形态。stdlib/任务.t 的测试版声明（IR 单元测试
+// 不加载 stdlib；与 tests/sema/test_sema.cpp 的 task_class_decl 同款，
+// 方法均为占位形态）。
+ClassDecl* coro_task_group_class_decl(Builder& b) {
+  ClassDecl* g = b.klass("任务组");
+  auto add = [&](const std::string& name, std::vector<Param> params,
+                 TypeRef* ret) {
+    MethodDecl* m = b.method(name, std::move(params), ret, nullptr);
+    m->is_placeholder = true;
+    g->members.push_back(m);
+  };
+  add("启动", std::vector<Param>{b.param("调用", b.tref("对象"))},
+      b.tref("空"));
+  add("全部完成", {}, coro_task_tref(b, "空"));
+  add("取消全部", {}, b.tref("空"));
+  return g;
+}
+
+CreateExpr* coro_create(Builder& b, const std::string& name) {
+  auto* e = b.mk<CreateExpr>();
+  e->type = b.tref(name);
+  return e;
+}
+
+void test_coro_task_group_lowers_to_runtime() {
+  // C8：任务组的三个 API 成员（启动/全部完成/取消全部）降为运行时
+  // 组接口调用，不再走通用虚调用（C8 前实测：占位方法不在虚表中，
+  // 与 C7 的任务 API 同款 TD-I-102）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(coro_task_class_decl(b));
+  cu->classes.push_back(coro_task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(coro_async_method(b, "取数", b.tref("整数"),
+                                         b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  body.push_back(
+      b.var_decl("组", b.tref("任务组"), coro_create(b, "任务组")));
+  body.push_back(b.expr_stmt(b.call(
+      b.ident("组"), "启动", {b.call(b.this_expr(), "取数")})));
+  body.push_back(
+      b.expr_stmt(b.call(b.ident("组"), "取消全部")));
+  body.push_back(b.var_decl("全部", coro_task_tref(b, "空"),
+                            b.call(b.ident("组"), "全部完成")));
+  body.push_back(b.var_decl("d", b.tref("逻辑型"),
+                            b.field(b.ident("全部"), "是否完成")));
+  body.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_task_group_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.流程");
+  check(fn != nullptr, "coro_task_group_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(coro_count_native_symbol(*fn, "td_task_group_start") == 1,
+        "coro_task_group_start_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_group_all_done") == 1,
+        "coro_task_group_all_done_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_group_cancel_all") == 1,
+        "coro_task_group_cancel_all_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_is_done") == 1,
+        "coro_task_group_all_done_result_is_task", r.dump);
+  check(coro_count_op(*fn, IrOp::CallVirtual) == 0,
+        "coro_task_group_no_virtual_call", r.dump);
+}
+
+void test_coro_await_group_all_done() {
+  // C8：`等待 组.全部完成()` 走同一挂起登记机制——段尾登记依赖 +
+  // Suspend，2 段；全部完成 的调用本身降为 td_task_group_all_done。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(coro_task_class_decl(b));
+  cu->classes.push_back(coro_task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(coro_async_method(b, "取数", b.tref("整数"),
+                                         b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  body.push_back(
+      b.var_decl("组", b.tref("任务组"), coro_create(b, "任务组")));
+  body.push_back(b.expr_stmt(b.call(
+      b.ident("组"), "启动", {b.call(b.this_expr(), "取数")})));
+  body.push_back(b.expr_stmt(
+      coro_await(b, b.call(b.ident("组"), "全部完成"))));
+  body.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "等组", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_await_group_all_done_pipeline",
+        r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.等组");
+  check(fn != nullptr, "coro_await_group_all_done_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(fn->is_state_machine, "coro_await_group_all_done_is_state_machine",
+        r.dump);
+  check(fn->state_machine_segments == 2,
+        "coro_await_group_all_done_two_segments", r.dump);
+  check(coro_count_op(*fn, IrOp::Suspend) == 1,
+        "coro_await_group_all_done_one_suspend", r.dump);
+  check(coro_has_native(*fn, "td_task_group_all_done"),
+        "coro_await_group_all_done_emits_native", r.dump);
+  check(coro_has_native(*fn, "td_task_group_start"),
+        "coro_await_group_all_done_start_emits_native", r.dump);
+  check(coro_has_native(*fn, "td_task_await_register"),
+        "coro_await_group_all_done_registers_waiter", r.dump);
+}
+
 void test_coro_resume_block_checks_after_reregister() {
   // C7：恢复块在重登记之后再查取消/失败。慢速路径下，被等任务在
   // 等待者挂起后才失败/取消，恢复入口进恢复块时帧标志尚未写（写
@@ -3550,6 +3663,9 @@ int main() {
   // 第 4 阶段 C7：任务 API 接线 + 恢复块重登记后检查。
   test_coro_task_api_lowers_to_runtime();
   test_coro_resume_block_checks_after_reregister();
+  // 第 4 阶段 C8：任务组 API 接线 + 等待组全部完成。
+  test_coro_task_group_lowers_to_runtime();
+  test_coro_await_group_all_done();
   std::cout << "ir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

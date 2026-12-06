@@ -4441,6 +4441,8 @@ struct TdTask {
   TdTask* awaiting;         // 当前登记在其等待者链表里的被等任务（无则 NULL）
   TdWaiterNode* waiters;    // 等待本任务的任务链表
   TdDedicatedChan* ded;     // 独立线程通道（仅 dedicated 任务有）
+  struct TdTaskGroup* group;  // 所属任务组（第 4 阶段 C8：经 组.启动 登记；
+                              // 无组时 NULL；任务只归属一个组，不改组）
   // 挂起标志（D-62）：入口函数已 Suspend 返回、当前未在执行。由
   // td_task_run_entry 跑后清理 / td_task_finish 在入口返回后（任务
   // 仍 pending 时）置 1，由 run_entry 在调用入口前清 0；只在持
@@ -4485,6 +4487,11 @@ static int64_t td_frame_i64(const void* frame, int32_t off) {
 static void td_task_ui_enqueue(TdTask* t);
 static void td_task_pool_enqueue(TdTask* t, int32_t home);
 static void td_task_dedicated_enqueue(TdTask* t);
+// 前向声明（任务组通知函数定义在本节后半；三处终态转移点用）。
+static void td_task_group_on_member_terminal_locked(
+    TdTask* member, TdWaiterNode** wake);
+static void td_task_append_waiters(TdWaiterNode** wake,
+                                   TdWaiterNode* list);
 // 前向声明（池大小函数定义在本节后半；td_task_new_impl 用）。
 static int32_t td_task_pool_size_locked(void);
 // 独立线程编号计数器（首个为 N+1，N = 在线 CPU 数；单调分配，不复用）。
@@ -4674,6 +4681,11 @@ static void td_task_terminal_locked(TdTask* t, int32_t state, int32_t err_code,
     t->frame = NULL;
   }
   *out_waiters = td_task_take_waiters_locked(t);
+  // 第 4 阶段 C8：成员终态时通知其任务组（可能完成待决的 全部完成
+  // 任务，其等待者拼进同一恢复链表、由调用方在锁外恢复）。
+  TdWaiterNode* group_wake = NULL;
+  td_task_group_on_member_terminal_locked(t, &group_wake);
+  td_task_append_waiters(out_waiters, group_wake);
 }
 
 void td_task_complete(void* task) {
@@ -4734,6 +4746,11 @@ int32_t td_task_cancel(void* task) {
     td_frame_set_i32(t->frame, TD_TASK_FRAME_STATE, -1);
   }
   wake = td_task_take_waiters_locked(t);
+  // 第 4 阶段 C8：成员终态时通知其任务组（同 td_task_terminal_locked
+  // 的组通知；取消亦可能完成待决的 全部完成 任务）。
+  TdWaiterNode* group_wake = NULL;
+  td_task_group_on_member_terminal_locked(t, &group_wake);
+  td_task_append_waiters(&wake, group_wake);
   if (t->awaiting != NULL) {
     // 挂起中：从被等任务的等待者链表摘掉（此后完成被等任务不再唤醒）。
     td_task_unlink_waiter_locked(t->awaiting, t);
@@ -4798,6 +4815,11 @@ static int64_t td_await_register_impl(TdTask* awaited, TdTask* waiter) {
     waiter->err_msg = cancelled ? NULL : awaited->err_msg;
     waiter->result_bits = 0;
     wake = td_task_take_waiters_locked(waiter);
+    // 第 4 阶段 C8：等待者经传播转为终态、且它是组成员时，通知其
+    // 任务组（同 td_task_terminal_locked 的组通知）。
+    TdWaiterNode* group_wake = NULL;
+    td_task_group_on_member_terminal_locked(waiter, &group_wake);
+    td_task_append_waiters(&wake, group_wake);
     pthread_mutex_unlock(&g_td_task_lock);
     td_resume_list(wake);
     return 0;
@@ -4928,6 +4950,238 @@ const TdString* td_task_error_message(void* task) {
   const TdString* msg = t->err_msg;
   pthread_mutex_unlock(&g_td_task_lock);
   return msg;
+}
+
+// ---------------------------------------------------------------------------
+// 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；决策 S4-C4 (a)、
+// S4-C12 (a1)+(b1)；契约见 DEVIATIONS.md D-66）。
+//
+// 组状态存在运行时侧的组注册表里（键为 Tie 任务组 对象指针，只比较、
+// 不解引用；注册表项与成员数组随进程永生、不释放，与任务对象本身
+// 不回收同款——见本节首注释）。组对象离开 Tie 作用域时无任何释放
+// 动作（语言无析构/终结器）：未完成的成员继续运行，想停须显式
+// 取消全部 或 等待 全部完成（设计稿 §3.3 写死）。
+//
+// 同步：组注册表与成员终态通知只由 g_td_task_lock 保护（与任务状态
+// 与等待者链表同一把锁）；成员终态的三个转移点（complete/fail 的
+// td_task_terminal_locked、td_task_cancel、td_task_await_register
+// 的等待者传播路径）都在持锁时调 td_task_group_on_member_terminal_locked。
+// ---------------------------------------------------------------------------
+
+// 一组跟踪状态（注册表项）。
+struct TdTaskGroup {
+  void* tie_obj;             // Tie 任务组 对象指针（注册表键）
+  TdTask** members;          // 启动登记的成员（只增不减；任务对象不回收）
+  size_t member_count;
+  size_t member_cap;
+  // 首个非成功结果（按完成顺序第一个，S4-C4 (a)；0 = 尚无）：
+  // TD_TASK_STATE_FAILED(2) 或 TD_TASK_STATE_CANCELLED(3)。
+  int32_t first_outcome;
+  int32_t first_err_code;    // 失败码（取消时 TD_TASK_CANCELLED）
+  const TdString* first_err_msg;  // 借用指针
+  TdTask** waiters;          // 待决的 全部完成 任务（每调一次一个）
+  size_t waiter_count;
+  size_t waiter_cap;
+  struct TdTaskGroup* next;  // 注册表链表
+};
+
+// 组注册表（只在持 g_td_task_lock 时读写）。
+static struct TdTaskGroup* g_td_task_groups = NULL;
+
+// 把 waiter 链表拼到 *wake 尾部（调用方在锁外恢复；节点由
+// td_resume_list 释放）。
+static void td_task_append_waiters(TdWaiterNode** wake,
+                                   TdWaiterNode* list) {
+  if (list == NULL) return;
+  if (*wake == NULL) {
+    *wake = list;
+    return;
+  }
+  TdWaiterNode* tail = *wake;
+  while (tail->next != NULL) tail = tail->next;
+  tail->next = list;
+}
+
+// 往动态数组里追加一个任务指针（调用方持 g_td_task_lock）。
+static void td_task_group_push_task(TdTask*** arr, size_t* count,
+                                    size_t* cap, TdTask* t) {
+  if (*count == *cap) {
+    size_t ncap = (*cap == 0) ? 4 : (*cap * 2);
+    TdTask** n = (TdTask**)td_alloc((int64_t)(ncap * sizeof(TdTask*)));
+    if (n == NULL) td_panic_alloc(0, 0);
+    if (*arr != NULL) {
+      memcpy(n, *arr, *count * sizeof(TdTask*));
+      free(*arr);
+    }
+    *arr = n;
+    *cap = ncap;
+  }
+  (*arr)[(*count)++] = t;
+}
+
+// 按 Tie 对象指针找组（调用方持 g_td_task_lock；无则 NULL，不建）。
+static struct TdTaskGroup* td_task_group_find_locked(void* tie_obj) {
+  for (struct TdTaskGroup* g = g_td_task_groups; g != NULL; g = g->next)
+    if (g->tie_obj == tie_obj) return g;
+  return NULL;
+}
+
+// 按 Tie 对象指针找组，无则建（调用方持 g_td_task_lock）。
+static struct TdTaskGroup* td_task_group_find_or_create_locked(
+    void* tie_obj) {
+  struct TdTaskGroup* g = td_task_group_find_locked(tie_obj);
+  if (g != NULL) return g;
+  g = (struct TdTaskGroup*)td_alloc(sizeof(struct TdTaskGroup));
+  if (g == NULL) td_panic_alloc(0, 0);
+  memset(g, 0, sizeof(*g));
+  g->tie_obj = tie_obj;
+  g->next = g_td_task_groups;
+  g_td_task_groups = g;
+  return g;
+}
+
+// 成员任务终态时的组通知（须持 g_td_task_lock；member 已终态）。
+//   - 失败/取消时，若组尚无首个非成功结果，按完成顺序记下它
+//     （S4-C4：首个失败按完成顺序第一个；失败与取消之间同样以先
+//     到达者为准，见 D-66）；
+//   - 全部成员终态时，按记下的首个结果完成全部待决的 全部完成
+//     任务（无失败/取消即成功），其等待者拼进 *wake、由调用方在
+//     锁外恢复；已终态（用户直接取消等）的待决任务跳过并摘掉。
+//     全部完成 任务是一次性的，完成后待决表清空。
+//   - 本函数在 td_task_terminal_locked 内调用时，待决的 全部完成
+//     任务经 td_task_terminal_locked 转移（其 group 为 NULL，不递归）。
+static void td_task_group_on_member_terminal_locked(
+    TdTask* member, TdWaiterNode** wake) {
+  struct TdTaskGroup* g = member->group;
+  if (g == NULL) return;
+  if (g->first_outcome == 0 && member->state != TD_TASK_STATE_OK) {
+    g->first_outcome = member->state;  // FAILED(2) 或 CANCELLED(3)
+    g->first_err_code = member->err_code;
+    g->first_err_msg = member->err_msg;
+  }
+  for (size_t i = 0; i < g->member_count; ++i)
+    if (g->members[i]->state == TD_TASK_STATE_PENDING) return;
+  // 全部成员终态：完成待决的 全部完成 任务。
+  for (size_t i = 0; i < g->waiter_count; ++i) {
+    TdTask* w = g->waiters[i];
+    if (w->state != TD_TASK_STATE_PENDING) continue;  // 已终态：跳过并摘掉
+    TdWaiterNode* w2 = NULL;
+    if (g->first_outcome == TD_TASK_STATE_FAILED) {
+      td_task_terminal_locked(w, TD_TASK_STATE_FAILED, g->first_err_code,
+                              g->first_err_msg, &w2);
+    } else if (g->first_outcome == TD_TASK_STATE_CANCELLED) {
+      td_task_terminal_locked(w, TD_TASK_STATE_CANCELLED,
+                              TD_TASK_CANCELLED, NULL, &w2);
+    } else {
+      td_task_terminal_locked(w, TD_TASK_STATE_OK, 0, NULL, &w2);
+    }
+    td_task_append_waiters(wake, w2);
+  }
+  g->waiter_count = 0;
+}
+
+// 全部完成 任务的内部构造：无帧、无入口的状态占位任务（与 C9 平台
+// 任务同款形态——frame/entry 为 NULL 的任务只承载终态，供等待者登记，
+// 本身永不执行入口函数；td_task_run_entry 见 entry NULL 即返回）。
+// 归属按调用点当前线程（S4-C3 (a1)，与 td_task_new 同款）。
+static void* td_task_group_all_done_task_new(void) {
+  TdTask* t = (TdTask*)td_alloc(sizeof(TdTask));
+  if (t == NULL) td_panic_alloc(0, 0);
+  memset(t, 0, sizeof(*t));
+  t->state = TD_TASK_STATE_PENDING;
+  t->entry = NULL;
+  t->frame = NULL;
+  pthread_mutex_lock(&g_td_sched_lock);
+  t->home_sched = td_task_current_home_locked();
+  pthread_mutex_unlock(&g_td_sched_lock);
+  return t;
+}
+
+void td_task_group_start(void* group, void* task) {
+  if (group == NULL || task == NULL) return;
+  TdTask* t = (TdTask*)task;
+  TdWaiterNode* wake = NULL;
+  pthread_mutex_lock(&g_td_task_lock);
+  struct TdTaskGroup* g = td_task_group_find_locked(group);
+  if (t->group != NULL) {
+    // 已有所属组：同一组内重复登记是无操作；跨组登记忽略并打日志
+    // （S4-C12 (b1)：任务只归属启动它的组，不事后改组）。
+    if (t->group != g)
+      td_log(1, "task group: task already in another group, ignored");
+    pthread_mutex_unlock(&g_td_task_lock);
+    return;
+  }
+  if (g == NULL) g = td_task_group_find_or_create_locked(group);
+  t->group = g;
+  td_task_group_push_task(&g->members, &g->member_count, &g->member_cap,
+                          t);
+  // 已终态的成员（热启动第 0 段内已完成）：按登记顺序记首个结果，
+  // 并可能立即完成待决的 全部完成 任务。
+  if (t->state != TD_TASK_STATE_PENDING)
+    td_task_group_on_member_terminal_locked(t, &wake);
+  pthread_mutex_unlock(&g_td_task_lock);
+  td_resume_list(wake);
+}
+
+void* td_task_group_all_done(void* group) {
+  if (group == NULL) return NULL;
+  // 先建任务（只取调度器锁，不持任务锁——两锁永不嵌套，见本节首注释）。
+  void* out = td_task_group_all_done_task_new();
+  TdTask* task = (TdTask*)out;
+  TdWaiterNode* wake = NULL;
+  pthread_mutex_lock(&g_td_task_lock);
+  struct TdTaskGroup* g = td_task_group_find_or_create_locked(group);
+  td_task_group_push_task(&g->waiters, &g->waiter_count, &g->waiter_cap,
+                          task);
+  // 成员已全部终态（含空组）时立即按首个结果完成本任务，否则
+  // `等待` 它会先挂起再恢复，多一次往返。
+  int all_done = 1;
+  for (size_t i = 0; i < g->member_count; ++i)
+    if (g->members[i]->state == TD_TASK_STATE_PENDING) {
+      all_done = 0;
+      break;
+    }
+  if (all_done) {
+    // 从待决表摘掉本任务（本函数内直接完成，不走成员通知路径）。
+    --g->waiter_count;
+    TdWaiterNode* w2 = NULL;
+    if (g->first_outcome == TD_TASK_STATE_FAILED) {
+      td_task_terminal_locked(task, TD_TASK_STATE_FAILED,
+                              g->first_err_code, g->first_err_msg, &w2);
+    } else if (g->first_outcome == TD_TASK_STATE_CANCELLED) {
+      td_task_terminal_locked(task, TD_TASK_STATE_CANCELLED,
+                              TD_TASK_CANCELLED, NULL, &w2);
+    } else {
+      td_task_terminal_locked(task, TD_TASK_STATE_OK, 0, NULL, &w2);
+    }
+    td_task_append_waiters(&wake, w2);
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
+  td_resume_list(wake);
+  return out;
+}
+
+void td_task_group_cancel_all(void* group) {
+  if (group == NULL) return;
+  pthread_mutex_lock(&g_td_task_lock);
+  struct TdTaskGroup* g = td_task_group_find_locked(group);
+  if (g == NULL || g->member_count == 0) {
+    pthread_mutex_unlock(&g_td_task_lock);
+    return;
+  }
+  // 快照成员指针（成员只增不减、任务对象不回收，快照稳定），锁外
+  // 逐个取消——td_task_cancel 内会触发组通知（取同一把锁），故不
+  // 能持锁调它。
+  size_t n = g->member_count;
+  TdTask** members = (TdTask**)td_alloc((int64_t)(n * sizeof(TdTask*)));
+  if (members == NULL) td_panic_alloc(0, 0);
+  memcpy(members, g->members, n * sizeof(TdTask*));
+  pthread_mutex_unlock(&g_td_task_lock);
+  // 逐个取消（S4-C12 (a1)：只置标志即返回，不等待成员完成——
+  // td_task_cancel 本身是同步置标志 + 终态转移，不等段执行/恢复；
+  // 运行中段跑完当前段才停，等待者只在恢复点感知，见 D-66）。
+  for (size_t i = 0; i < n; ++i) td_task_cancel(members[i]);
+  free(members);
 }
 
 // ---------------------------------------------------------------------------
