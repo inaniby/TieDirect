@@ -9,6 +9,20 @@
 
 namespace tiedirect {
 
+namespace {
+
+// 第 4 阶段 C4：异步标记 + await 提升（定义见文件末尾）。
+// mark_async 把 sema 的 @异步方法 / has_await 写回记到 HirFunction
+// 上；含等待的异步方法随后由 hoist_awaits 归一（A-normal form）。
+void hoist_awaits(HirFunction& fn);
+inline void mark_async(HirFunction& fn, const Symbol* sym, bool has_await) {
+  fn.is_async = sym->is_async;
+  fn.has_await = has_await;
+  if (fn.is_async && fn.has_await) hoist_awaits(fn);
+}
+
+}  // namespace
+
 HirBuilder::HirBuilder(const std::vector<SemaFile>& files,
                        SymbolTable& table,
                        const std::vector<GenericInstantiation>&
@@ -474,37 +488,25 @@ std::unique_ptr<HirFunction> HirBuilder::lower_method(
     const AstCompilationUnit& unit, const std::string& file_path,
     const LowerCtx& ctx) {
   (void)cls_sym;  // the owning class lives on ctx.cls
-  if (decl_symbol(&m) == nullptr) return nullptr;  // compiled-out / error
+  const Symbol* sym = decl_symbol(&m);
+  if (sym == nullptr) return nullptr;  // compiled-out / error
   if (m.is_placeholder) return nullptr;            // `= ...`: no IR
-  if (m.has_await) {
-    // §2.4 #4 / §3.10: an async method must not reach IR unexpanded.
-    diags_.error("TD-F-306",
-                 "暂不支持：异步方法（完整协程在第 4 阶段以后；第 1 阶段"
-                 "只接受标注）",
-                 m.range, file_path);
-    failed_ = true;
-    return nullptr;
-  }
-  return lower_callable(decl_symbol(&m), m.params, m.return_type, m.body,
-                        m.is_single_line, unit, file_path, ctx);
+  auto fn = lower_callable(sym, m.params, m.return_type, m.body,
+                           m.is_single_line, unit, file_path, ctx);
+  if (fn != nullptr) mark_async(*fn, sym, m.has_await);
+  return fn;
 }
 
 std::unique_ptr<HirFunction> HirBuilder::lower_property_read(
     const PropertyReadDecl& p, const Symbol* cls_sym,
     const AstCompilationUnit& unit, const std::string& file_path,
     const LowerCtx& ctx) {
-  if (decl_symbol(&p) == nullptr) return nullptr;
-  if (p.has_await) {
-    diags_.error("TD-F-306",
-                 "暂不支持：异步方法（完整协程在第 4 阶段以后；第 1 阶段"
-                 "只接受标注）",
-                 p.range, file_path);
-    failed_ = true;
-    return nullptr;
-  }
+  const Symbol* sym = decl_symbol(&p);
+  if (sym == nullptr) return nullptr;
   // Property reads lower as methods named 取<属性名>.
-  auto fn = lower_callable(decl_symbol(&p), {}, p.return_type, p.body,
+  auto fn = lower_callable(sym, {}, p.return_type, p.body,
                            false, unit, file_path, ctx);
+  if (fn != nullptr) mark_async(*fn, sym, p.has_await);
   if (fn != nullptr) {
     std::string base = fn->qualified_name;
     size_t dot = base.rfind('.');
@@ -522,18 +524,12 @@ std::unique_ptr<HirFunction> HirBuilder::lower_property_write(
     const PropertyWriteDecl& p, const Symbol* cls_sym,
     const AstCompilationUnit& unit, const std::string& file_path,
     const LowerCtx& ctx) {
-  if (decl_symbol(&p) == nullptr) return nullptr;
-  if (p.has_await) {
-    diags_.error("TD-F-306",
-                 "暂不支持：异步方法（完整协程在第 4 阶段以后；第 1 阶段"
-                 "只接受标注）",
-                 p.range, file_path);
-    failed_ = true;
-    return nullptr;
-  }
+  const Symbol* sym = decl_symbol(&p);
+  if (sym == nullptr) return nullptr;
   // Property writes lower as methods named 置<属性名>.
-  auto fn = lower_callable(decl_symbol(&p), {p.param}, nullptr, p.body,
+  auto fn = lower_callable(sym, {p.param}, nullptr, p.body,
                            false, unit, file_path, ctx);
+  if (fn != nullptr) mark_async(*fn, sym, p.has_await);
   if (fn != nullptr) {
     std::string base = fn->qualified_name;
     size_t dot = base.rfind('.');
@@ -848,14 +844,28 @@ std::unique_ptr<HirStmt> HirBuilder::lower_stmt(const AstStmt* s,
     if (lowered == nullptr) failed_ = true;
     return lowered;
   }
-  // 第 4 阶段 C2：`失败` 的 HIR 形态（FailTask 节点 + 状态机降法）
-  // 由 C4 接管；未展开即进入 HIR 时报 TD-I-102（与 lower_expr 的
-  // AwaitExpr 同款处理），不静默丢弃。
-  if (dynamic_cast<const FailStmt*>(s) != nullptr) {
-    diags_.error("TD-I-102", "失败 未展开即进入 HIR（降法待第 4 阶段 C4）",
-                 s->range, ctx.file_path);
-    failed_ = true;
-    return nullptr;
+  // 第 4 阶段 C4：`失败` 下沉为 HIR FailTask 节点（expr = 错误码，
+  // fail_message = 信息）；IR 段降为 td_task_fail + 返回（终结形态
+  // 同 返回，设计稿 §4.5）。只许在异步方法内（sema TD-F-520 已核对）。
+  if (auto* fs = dynamic_cast<const FailStmt*>(s)) {
+    auto out = std::make_unique<HirStmt>();
+    out->kind = HirStmt::Kind::FailTask;
+    out->range = s->range;
+    if (fs->code != nullptr) {
+      out->expr = lower_expr(fs->code, ctx);
+      if (out->expr == nullptr) {
+        failed_ = true;
+        return nullptr;
+      }
+    }
+    if (fs->message != nullptr) {
+      out->fail_message = lower_expr(fs->message, ctx);
+      if (out->fail_message == nullptr) {
+        failed_ = true;
+        return nullptr;
+      }
+    }
+    return out;
   }
   // EventBlockDecl inside a method body never reaches HIR: sema
   // reports TD-F-312 (stage-2 §4 item 2, S2-N25). The old silent-drop
@@ -2414,11 +2424,27 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
     }
     return out;
   }
-  if (dynamic_cast<const AwaitExpr*>(e) != nullptr) {
-    diags_.error("TD-I-102", "等待 未展开即进入 HIR（脱糖失败）", e->range,
-                 ctx.file_path);
-    failed_ = true;
-    return nullptr;
+  if (auto* aw = dynamic_cast<const AwaitExpr*>(e)) {
+    // 第 4 阶段 C4：AwaitExpr 下沉为 HIR Await 节点（操作数 = 任意
+    // 任务表达式，类型 = 被等任务的元素类型 T）。语句级归一（提升）
+    // 与段切分由后段接管：HirBuilder::mark_async 后的 hoist_awaits
+    // 把它归一为 `__await#<k> = 等待 <任务>`，IrBuilder 的状态机
+    // 降法在该位置切分段并挂起（设计稿 §6.4–§6.5）。
+    if (aw->operand == nullptr) {
+      failed_ = true;
+      return nullptr;
+    }
+    auto operand = lower_expr(aw->operand, ctx);
+    if (operand == nullptr) {
+      failed_ = true;
+      return nullptr;
+    }
+    auto out = std::make_unique<HirExpr>();
+    out->kind = HirExpr::Kind::Await;
+    out->range = e->range;
+    out->type = desugar_.subst_type(expr_type(e), ctx);
+    out->object = std::move(operand);
+    return out;
   }
   if (auto* et = dynamic_cast<const EventTriggerExpr*>(e)) {
     auto out = std::make_unique<HirStmt>();
@@ -2455,5 +2481,410 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
   }
   return nullptr;
 }
+
+namespace {
+
+// ---- 第 4 阶段 C4：await 提升（A-normal form）----
+//
+// 目标：IR 段的状态机降法只在语句边界切分段（见 IrBuilder）；表达式
+// 里的 `等待` 须先归一为语句级形态，否则挂起时会切断正在求值的表达
+// 式临时变量（临时变量须支配其使用点，挂起恢复路径绕过定义点即破
+// 坏该不变式）。本提升把每个 `等待` 改写为：
+//
+//   __await#<k> = 等待 <任务>；   // 语句级，IR 段在此切分
+//   ……原表达式中 `等待 …` 换成对 __await#<k> 的引用……
+//
+// 并把同一表达式里位于 `等待` 之前的非 await 子表达式溢出到
+// `__hoist#<j>` 临时变量（先求值、后引用），保住源码求值顺序。
+// 命名用 `#`（`__await#<k>` / `__hoist#<j>`）：`#` 不是源码标识符
+// 字符，不可能与用户变量重名（与 IR 段的 `__loop#<n>` 槽位同款）。
+// 提升是纯 HIR→HIR 改写，不动语义；提升出的 VarDecl 标 auto_created。
+//
+// 不提升的位置（留给 IR 段报 TD-I-104，见 IrBuilder）：循环首部
+// 表达式（条件/起止/步长/被遍历源——每轮求值，提升到循环外是错的）、
+// Match 的模式（每臂按序求值，提升到 match 外是错的）、try 体内
+// 的 `等待`（finally 内联与挂起的交互未定，C4 不展开）。
+
+bool stmt_has_await(const HirStmt& s);
+bool expr_has_await(const HirExpr& e) {
+  if (e.kind == HirExpr::Kind::Await) return true;
+  if (e.object != nullptr && expr_has_await(*e.object)) return true;
+  if (e.rhs != nullptr && expr_has_await(*e.rhs)) return true;
+  if (e.length != nullptr && expr_has_await(*e.length)) return true;
+  if (e.value != nullptr && expr_has_await(*e.value)) return true;
+  for (const auto& el : e.elements)
+    if (el != nullptr && expr_has_await(*el)) return true;
+  for (const auto& a : e.args)
+    if (a != nullptr && expr_has_await(*a)) return true;
+  for (const auto& s : e.seq_stmts)
+    if (s != nullptr && stmt_has_await(*s)) return true;
+  return false;
+}
+
+bool stmt_has_await(const HirStmt& s) {
+  if (s.init != nullptr && expr_has_await(*s.init)) return true;
+  if (s.expr != nullptr && expr_has_await(*s.expr)) return true;
+  if (s.target != nullptr && expr_has_await(*s.target)) return true;
+  if (s.index != nullptr && expr_has_await(*s.index)) return true;
+  if (s.cond != nullptr && expr_has_await(*s.cond)) return true;
+  if (s.fail_message != nullptr && expr_has_await(*s.fail_message))
+    return true;
+  if (s.scrutinee != nullptr && expr_has_await(*s.scrutinee)) return true;
+  if (s.event_target != nullptr && expr_has_await(*s.event_target))
+    return true;
+  for (const auto& a : s.event_args)
+    if (a != nullptr && expr_has_await(*a)) return true;
+  if (s.code_call != nullptr)
+    for (const auto& a : s.code_call->args)
+      if (a != nullptr && expr_has_await(*a)) return true;
+  if (s.code_method_call != nullptr)
+    for (const auto& a : s.code_method_call->args)
+      if (a != nullptr && expr_has_await(*a)) return true;
+  for (const auto& sub : s.stmts)
+    if (sub != nullptr && stmt_has_await(*sub)) return true;
+  if (s.then_block != nullptr && stmt_has_await(*s.then_block)) return true;
+  for (const auto& ei : s.else_ifs) {
+    if (ei.cond != nullptr && expr_has_await(*ei.cond)) return true;
+    if (ei.block != nullptr && stmt_has_await(*ei.block)) return true;
+  }
+  if (s.else_block != nullptr && stmt_has_await(*s.else_block)) return true;
+  for (const auto& arm : s.arms) {
+    for (const auto& p : arm.patterns)
+      if (p != nullptr && expr_has_await(*p)) return true;
+    if (arm.block != nullptr && stmt_has_await(*arm.block)) return true;
+  }
+  if (s.loop_start != nullptr && expr_has_await(*s.loop_start)) return true;
+  if (s.loop_end != nullptr && expr_has_await(*s.loop_end)) return true;
+  if (s.loop_step != nullptr && expr_has_await(*s.loop_step)) return true;
+  if (s.loop_source != nullptr && expr_has_await(*s.loop_source))
+    return true;
+  if (s.loop_cond != nullptr && expr_has_await(*s.loop_cond)) return true;
+  if (s.loop_body != nullptr && stmt_has_await(*s.loop_body)) return true;
+  if (s.loop_step_stmt != nullptr && stmt_has_await(*s.loop_step_stmt))
+    return true;
+  if (s.try_block != nullptr && stmt_has_await(*s.try_block)) return true;
+  for (const auto& c : s.catches)
+    if (c.block != nullptr && stmt_has_await(*c.block)) return true;
+  if (s.finally_block != nullptr && stmt_has_await(*s.finally_block))
+    return true;
+  return false;
+}
+
+void hoist_stmt_list(std::vector<std::unique_ptr<HirStmt>>& stmts,
+                     int& await_counter, int& hoist_counter);
+std::unique_ptr<HirExpr> hoist_expr(std::unique_ptr<HirExpr> e,
+                                    std::vector<std::unique_ptr<HirStmt>>& out,
+                                    int& await_counter, int& hoist_counter);
+
+// 处理一个子表达式槽位：含 await 则递归提升；否则若其后仍有含 await
+// 的兄弟，按求值顺序先溢出到 __hoist 临时变量再引用。
+std::unique_ptr<HirExpr> hoist_child(
+    std::unique_ptr<HirExpr> child, bool later_has_await,
+    std::vector<std::unique_ptr<HirStmt>>& out, int& await_counter,
+    int& hoist_counter) {
+  if (child == nullptr) return nullptr;
+  if (expr_has_await(*child))
+    return hoist_expr(std::move(child), out, await_counter, hoist_counter);
+  if (later_has_await) {
+    auto decl = std::make_unique<HirStmt>();
+    decl->kind = HirStmt::Kind::VarDecl;
+    decl->range = child->range;
+    decl->name = "__hoist#" + std::to_string(hoist_counter++);
+    decl->declared_type = child->type;
+    decl->auto_created = true;
+    std::string name = decl->name;
+    const Type* type = child->type;
+    SourceRange range = child->range;
+    decl->init = std::move(child);
+    out.push_back(std::move(decl));
+    auto ref = std::make_unique<HirExpr>();
+    ref->kind = HirExpr::Kind::Local;
+    ref->range = range;
+    ref->type = type;
+    ref->name = name;
+    return ref;
+  }
+  return child;
+}
+
+std::unique_ptr<HirExpr> hoist_expr(
+    std::unique_ptr<HirExpr> e, std::vector<std::unique_ptr<HirStmt>>& out,
+    int& await_counter, int& hoist_counter) {
+  if (e == nullptr || !expr_has_await(*e)) return e;
+  if (e->kind == HirExpr::Kind::Await) {
+    std::unique_ptr<HirExpr> operand = hoist_expr(
+        std::move(e->object), out, await_counter, hoist_counter);
+    auto decl = std::make_unique<HirStmt>();
+    decl->kind = HirStmt::Kind::VarDecl;
+    decl->range = e->range;
+    decl->name = "__await#" + std::to_string(await_counter++);
+    decl->declared_type = e->type;
+    decl->auto_created = true;
+    std::string name = decl->name;
+    const Type* type = e->type;
+    SourceRange range = e->range;
+    auto aw = std::make_unique<HirExpr>();
+    aw->kind = HirExpr::Kind::Await;
+    aw->range = range;
+    aw->type = type;
+    aw->object = std::move(operand);
+    decl->init = std::move(aw);
+    out.push_back(std::move(decl));
+    auto ref = std::make_unique<HirExpr>();
+    ref->kind = HirExpr::Kind::Local;
+    ref->range = range;
+    ref->type = type;
+    ref->name = name;
+    return ref;
+  }
+  switch (e->kind) {
+    case HirExpr::Kind::Binary: {
+      bool rhs_has = e->rhs != nullptr && expr_has_await(*e->rhs);
+      e->object = hoist_child(std::move(e->object), rhs_has, out,
+                              await_counter, hoist_counter);
+      e->rhs = hoist_child(std::move(e->rhs), false, out, await_counter,
+                           hoist_counter);
+      return e;
+    }
+    case HirExpr::Kind::Unary:
+    case HirExpr::Kind::FieldRead:
+    case HirExpr::Kind::Cast:
+    case HirExpr::Kind::Belongs:
+      e->object = hoist_expr(std::move(e->object), out, await_counter,
+                             hoist_counter);
+      return e;
+    case HirExpr::Kind::IndexRead: {
+      bool rhs_has = e->rhs != nullptr && expr_has_await(*e->rhs);
+      e->object = hoist_child(std::move(e->object), rhs_has, out,
+                              await_counter, hoist_counter);
+      e->rhs = hoist_child(std::move(e->rhs), false, out, await_counter,
+                           hoist_counter);
+      return e;
+    }
+    case HirExpr::Kind::Call: {
+      bool any_arg_has = false;
+      for (const auto& a : e->args)
+        if (a != nullptr && expr_has_await(*a)) any_arg_has = true;
+      e->object = hoist_child(std::move(e->object), any_arg_has, out,
+                              await_counter, hoist_counter);
+      for (size_t i = 0; i < e->args.size(); ++i) {
+        bool later_has = false;
+        for (size_t j = i + 1; j < e->args.size(); ++j)
+          if (e->args[j] != nullptr && expr_has_await(*e->args[j]))
+            later_has = true;
+        e->args[i] = hoist_child(std::move(e->args[i]), later_has, out,
+                                 await_counter, hoist_counter);
+      }
+      return e;
+    }
+    case HirExpr::Kind::Tuple:
+    case HirExpr::Kind::ArrayCtor:
+    case HirExpr::Kind::Create: {
+      for (size_t i = 0; i < e->elements.size(); ++i) {
+        bool later_has = false;
+        for (size_t j = i + 1; j < e->elements.size(); ++j)
+          if (e->elements[j] != nullptr && expr_has_await(*e->elements[j]))
+            later_has = true;
+        e->elements[i] = hoist_child(std::move(e->elements[i]), later_has,
+                                     out, await_counter, hoist_counter);
+      }
+      if (e->length != nullptr)
+        e->length = hoist_expr(std::move(e->length), out, await_counter,
+                               hoist_counter);
+      return e;
+    }
+    case HirExpr::Kind::Seq:
+      hoist_stmt_list(e->seq_stmts, await_counter, hoist_counter);
+      if (e->value != nullptr)
+        e->value = hoist_expr(std::move(e->value), out, await_counter,
+                              hoist_counter);
+      return e;
+    case HirExpr::Kind::SyntheticNew: {
+      for (size_t i = 0; i < e->args.size(); ++i) {
+        bool later_has = false;
+        for (size_t j = i + 1; j < e->args.size(); ++j)
+          if (e->args[j] != nullptr && expr_has_await(*e->args[j]))
+            later_has = true;
+        e->args[i] = hoist_child(std::move(e->args[i]), later_has, out,
+                                 await_counter, hoist_counter);
+      }
+      return e;
+    }
+    default:
+      // 字面量 / Local / CodeRefValue 等无子表达式：expr_has_await
+      // 为真只可能来自未列出的子节点形态，保守起见原样返回（IR 段
+      // 遇残留 Await 即报 TD-I-104，不静默）。
+      return e;
+  }
+}
+
+// 提升一个子块（Block 或单条语句）：提升出的语句留在块内；单条语句
+// 提升出多条时包成 Block。HIR 侧子块恒为 Block，非 Block 分支只作
+// 防御（单行体在 HIR 化时已包成 Block）。
+void hoist_stmt_into(std::unique_ptr<HirStmt> s,
+                     std::vector<std::unique_ptr<HirStmt>>& out,
+                     int& await_counter, int& hoist_counter);
+void hoist_sub_block(std::unique_ptr<HirStmt>& blk, int& await_counter,
+                     int& hoist_counter) {
+  if (blk == nullptr) return;
+  if (blk->kind == HirStmt::Kind::Block) {
+    hoist_stmt_list(blk->stmts, await_counter, hoist_counter);
+    return;
+  }
+  std::vector<std::unique_ptr<HirStmt>> tmp;
+  SourceRange range = blk->range;
+  hoist_stmt_into(std::move(blk), tmp, await_counter, hoist_counter);
+  if (tmp.size() == 1) {
+    blk = std::move(tmp[0]);
+  } else if (!tmp.empty()) {
+    auto b = std::make_unique<HirStmt>();
+    b->kind = HirStmt::Kind::Block;
+    b->range = range;
+    b->stmts = std::move(tmp);
+    blk = std::move(b);
+  }
+}
+
+// 递归处理一条语句的嵌套语句表（块/分支/循环体/try/match 臂），不碰
+// 本语句自身的表达式（那是 hoist_stmt_into 的事）。
+void hoist_nested(HirStmt& s, int& await_counter, int& hoist_counter) {
+  switch (s.kind) {
+    case HirStmt::Kind::Block:
+      hoist_stmt_list(s.stmts, await_counter, hoist_counter);
+      return;
+    case HirStmt::Kind::If:
+      hoist_sub_block(s.then_block, await_counter, hoist_counter);
+      for (auto& ei : s.else_ifs) {
+        hoist_sub_block(ei.block, await_counter, hoist_counter);
+      }
+      hoist_sub_block(s.else_block, await_counter, hoist_counter);
+      return;
+    case HirStmt::Kind::Match:
+      for (auto& arm : s.arms) hoist_sub_block(arm.block, await_counter, hoist_counter);
+      return;
+    case HirStmt::Kind::Loop:
+      // 循环首部表达式不提升（见文件头注释）；只提升体与步长语句。
+      hoist_sub_block(s.loop_body, await_counter, hoist_counter);
+      hoist_sub_block(s.loop_step_stmt, await_counter, hoist_counter);
+      return;
+    case HirStmt::Kind::Try:
+      hoist_sub_block(s.try_block, await_counter, hoist_counter);
+      for (auto& c : s.catches) hoist_sub_block(c.block, await_counter, hoist_counter);
+      hoist_sub_block(s.finally_block, await_counter, hoist_counter);
+      return;
+    default:
+      return;
+  }
+}
+
+// 提升一条语句：先递归嵌套语句表，再提升本语句自身表达式里的 await
+// （提升出的语句插到本语句之前，即 out 的当前位置）。
+void hoist_stmt_into(std::unique_ptr<HirStmt> s,
+                     std::vector<std::unique_ptr<HirStmt>>& out,
+                     int& await_counter, int& hoist_counter) {
+  if (s == nullptr) return;
+  hoist_nested(*s, await_counter, hoist_counter);
+  switch (s->kind) {
+    case HirStmt::Kind::VarDecl:
+      if (s->init != nullptr)
+        s->init = hoist_expr(std::move(s->init), out, await_counter,
+                             hoist_counter);
+      break;
+    case HirStmt::Kind::Assign:
+      if (s->expr != nullptr)
+        s->expr = hoist_expr(std::move(s->expr), out, await_counter,
+                             hoist_counter);
+      if (s->target != nullptr)
+        s->target = hoist_expr(std::move(s->target), out, await_counter,
+                               hoist_counter);
+      break;
+    case HirStmt::Kind::ExprStmt:
+    case HirStmt::Kind::CallStmt:
+    case HirStmt::Kind::Return:
+    case HirStmt::Kind::Throw:
+      if (s->expr != nullptr)
+        s->expr = hoist_expr(std::move(s->expr), out, await_counter,
+                             hoist_counter);
+      break;
+    case HirStmt::Kind::FailTask:
+      if (s->expr != nullptr)
+        s->expr = hoist_expr(std::move(s->expr), out, await_counter,
+                             hoist_counter);
+      if (s->fail_message != nullptr)
+        s->fail_message = hoist_expr(std::move(s->fail_message), out,
+                                     await_counter, hoist_counter);
+      break;
+    case HirStmt::Kind::If:
+      if (s->cond != nullptr)
+        s->cond = hoist_expr(std::move(s->cond), out, await_counter,
+                             hoist_counter);
+      for (auto& ei : s->else_ifs)
+        if (ei.cond != nullptr)
+          ei.cond = hoist_expr(std::move(ei.cond), out, await_counter,
+                               hoist_counter);
+      break;
+    case HirStmt::Kind::Match:
+      if (s->scrutinee != nullptr)
+        s->scrutinee = hoist_expr(std::move(s->scrutinee), out,
+                                  await_counter, hoist_counter);
+      break;
+    case HirStmt::Kind::StoreField:
+      if (s->target != nullptr)
+        s->target = hoist_expr(std::move(s->target), out, await_counter,
+                               hoist_counter);
+      if (s->expr != nullptr)
+        s->expr = hoist_expr(std::move(s->expr), out, await_counter,
+                             hoist_counter);
+      break;
+    case HirStmt::Kind::StoreElem:
+      if (s->target != nullptr)
+        s->target = hoist_expr(std::move(s->target), out, await_counter,
+                               hoist_counter);
+      if (s->index != nullptr)
+        s->index = hoist_expr(std::move(s->index), out, await_counter,
+                              hoist_counter);
+      if (s->expr != nullptr)
+        s->expr = hoist_expr(std::move(s->expr), out, await_counter,
+                             hoist_counter);
+      break;
+    case HirStmt::Kind::RegisterEvent:
+      if (s->event_target != nullptr)
+        s->event_target = hoist_expr(std::move(s->event_target), out,
+                                     await_counter, hoist_counter);
+      break;
+    case HirStmt::Kind::TriggerEvent:
+      for (auto& a : s->event_args)
+        a = hoist_expr(std::move(a), out, await_counter, hoist_counter);
+      break;
+    case HirStmt::Kind::CodeCall:
+      if (s->code_call != nullptr)
+        for (auto& a : s->code_call->args)
+          a = hoist_expr(std::move(a), out, await_counter, hoist_counter);
+      break;
+    case HirStmt::Kind::CodeMethodCall:
+      if (s->code_method_call != nullptr)
+        for (auto& a : s->code_method_call->args)
+          a = hoist_expr(std::move(a), out, await_counter, hoist_counter);
+      break;
+    default:
+      break;
+  }
+  out.push_back(std::move(s));
+}
+
+void hoist_stmt_list(std::vector<std::unique_ptr<HirStmt>>& stmts,
+                     int& await_counter, int& hoist_counter) {
+  std::vector<std::unique_ptr<HirStmt>> out;
+  for (auto& s : stmts) hoist_stmt_into(std::move(s), out, await_counter, hoist_counter);
+  stmts = std::move(out);
+}
+
+void hoist_awaits(HirFunction& fn) {
+  int await_counter = 0;
+  int hoist_counter = 0;
+  hoist_stmt_list(fn.body, await_counter, hoist_counter);
+}
+
+}  // namespace
 
 }  // namespace tiedirect

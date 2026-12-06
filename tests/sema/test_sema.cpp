@@ -1401,10 +1401,10 @@ void test_await_int_reports_518() {
 }
 
 void test_await_async_call_reports_518() {
-  // C2 边界：异步方法调用尚未返回 `任务<T>`（设计稿 §4.2 的调用
-  // 规则须待 C4 降法接热启动——任务对象在调用点创建，C2 不接线），
-  // 现阶段 `等待 异步调用()` 的操作数类型是 T 而非 `任务<T>`，
-  // 报 TD-F-518。C4 接线时本测试改向。
+  // C4 改向（原 C2 边界）：异步方法调用在调用点返回 `任务<T>`（设计
+  // 稿 §4.2，热启动——任务对象在调用点创建），`等待 异步调用()` 的
+  // 操作数类型即 `任务<T>`，不再报 TD-F-518，编过。测试名保留 C2
+  // 锁定名（改向不断链），含义已反转：现为正向断言。
   Builder b;
   AstCompilationUnit* cu = b.unit("示例");
   ClassDecl* c = b.klass("主窗口");
@@ -1418,8 +1418,7 @@ void test_await_async_call_reports_518() {
       async_method(b, "用数", b.tref("空"), b.block(std::move(body))));
   cu->classes.push_back(c);
   SemaResult r = run_sema1(b, cu);
-  check(!r.ok && has_code(r.diags, "TD-F-518"),
-        "await_async_call_reports_518", dump_diags(r.diags));
+  check(r.ok, "await_async_call_reports_518", dump_diags(r.diags));
 }
 
 void test_async_missing_return_519() {

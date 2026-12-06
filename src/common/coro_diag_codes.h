@@ -24,6 +24,13 @@
 //
 // C3（2026-12-06）：TD-F-521 已接线（sema.cpp：用户直接 `创建 任务<…>()`、
 // `任务组.启动` 的操作数不是异步方法调用）。TD-I-104 仍为占位（C4 接线）。
+//
+// C4（2026-12-06）：TD-I-104 已接线（ir_builder.cpp 的 error_coro：
+// Suspend 位置/操作数非法、帧字段缺失、不支持的等待位置；ir_verify.cpp
+// 的 Suspend 与帧类形态核对）。TD-F-306 的 HIR 三处异步用点已退役
+// （hir_builder.cpp：含等待的方法照常下沉到 IR，码保留供族内其它
+// “暂不支持”用）。`test_await_async_call_reports_518` 改向：异步调用
+// 在调用点返回 `任务<T>`，`等待 异步调用()` 编过（正向断言，名保留）。
 
 namespace tiedirect {
 

@@ -36,6 +36,11 @@ struct HirExpr {
     IndexRead,   // array element read (IR: load_elem); [] overloads are Calls
     Tuple,       // tuple value (only as a call/assign argument)
     CodeRefValue, // a resolved #... reference point as a value
+    Await,       // 第 4 阶段 C4：`等待 <任务>`（操作数在 object，类型为
+                 // 被等任务的元素类型 T）。HIR 侧只承载，降法在 IR 段：
+                 // HirBuilder 的 await 提升（A-normal form）先把它归一
+                 // 为语句级 `__await#<k> = 等待 <任务>`，IR 段在该位置
+                 // 切分段并挂起。其它位置的 Await 到 IR 即 TD-I-104。
     SyntheticNew // `new` 匿名类 / lambda 降成的合成内部类构造调用（W3）：
     // name = 合成类限定名（点分隔，如 "示例.主窗口$1"）；args = 捕获值
     // （按合成字段顺序；匿名类时构造实参在前、捕获值在后，见
@@ -95,8 +100,12 @@ struct HirStmt {
     CallStmt,    // a call executed for effect (init sequences)
     Try,         // try-catch-finally (stage-3 W2, @code Java subset)
     Throw,       // throw <exception expr> (stage-3 W2; uses `expr`)
-    CodeMethodCall  // @code 块降成的合成方法调用（第 3 段 W4）：原生侧
+    CodeMethodCall,  // @code 块降成的合成方法调用（第 3 段 W4）：原生侧
     // 一次 JNI 调用到持有类的 $code$<N> 静态方法（语句位，返回值丢弃）。
+    FailTask,       // 第 4 阶段 C4：`失败(错误码, 信息)`（C2 的 FailStmt
+                    // 的 HIR 形态；expr = 错误码，fail_message = 信息）。
+                    // 只许在异步方法内（sema TD-F-520 已核对）；IR 段
+                    // 降为 td_task_fail + 返回（终结形态同 返回）。
   };
   Kind kind = Kind::Block;
   SourceRange range;
@@ -191,6 +200,9 @@ struct HirStmt {
   std::vector<TryCatch> catches;
   std::unique_ptr<HirStmt> finally_block;
 
+  // FailTask：`失败` 的信息表达式（expr = 错误码）。
+  std::unique_ptr<HirExpr> fail_message;
+
   // CodeMethodCall (@code 合成方法调用，第 3 段 W4)：持有类限定名
   // （点分隔，如 "示例.主窗口$Code"）、合成方法名（"$code$<N>"）、
   // 完整签名（参数 = #引用点/包围局部，按首次出现顺序；返回类型 =
@@ -238,6 +250,12 @@ struct HirFunction {
   // DEX 侧为其所在类生成载体形态（方法上发 RuntimeVisibleAnnotations），
   // 方法体本身仍为原生结绳方法（不进 is_dex）。
   bool is_js_interface = false;
+  // 第 4 阶段 C4：is_async = 方法带 @异步方法 标注（sema 写回）；
+  // has_await = 体内含 `等待`（sema 写回，见 MethodDecl.has_await）。
+  // IR 段以 is_async 为状态机降法的触发器（无等待的异步方法亦降
+  // 为单段状态机——调用点热启动仍须创建任务，返回须完成任务）。
+  bool is_async = false;
+  bool has_await = false;
   SourceRange range;
 };
 

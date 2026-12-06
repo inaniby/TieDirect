@@ -416,7 +416,11 @@ PropertyResolution TypeChecker::resolve_property(const Type* receiver_type,
            m->signature.return_type != interner_.void_type())) {
         out.kind = PropertyResolution::Kind::Getter;
         out.symbol = m;
-        out.type = m->signature.return_type;
+        // 第 4 阶段 C4：异步属性读同异步方法调用，读出的是 `任务<T>`
+        //（热启动）；同步属性读仍为属性类型。
+        out.type = m->is_async && m->signature.return_type != nullptr
+                       ? interner_.task_of(m->signature.return_type)
+                       : m->signature.return_type;
         return out;
       }
     }

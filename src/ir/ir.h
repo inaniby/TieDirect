@@ -172,6 +172,12 @@ enum class IrOp : uint16_t {
   LoadClass,     // result = 类对象（java.lang.Class）；class_name =
                  // 目标类二进制名（斜杠）。原生侧经 Activity 类加载
                  // 器取（td_jni_load_app_class）；DEX 侧发 const-class。
+  Suspend,       // 第 4 阶段 C4：显式挂起点终结符（设计稿 §6.5）。
+                 // 操作数 [0] = 被等任务（Task 类型），[1] = 下一段
+                 // 标号（ConstInt）；无 result。只许出现在异步方法
+                 // 的状态机入口函数内（ir_verify 核对，否则 TD-I-104）；
+                 // 原生 isel 把它展开为帧保存 + 返回序列（C5），DEX
+                 // 侧遇它即 TD-I-102（C13）。
 };
 
 bool ir_op_is_terminator(IrOp op);
@@ -319,6 +325,14 @@ struct IrFunction {
   bool is_js_trampoline = false;
   std::string js_method_name;
   std::string js_jni_signature;
+  // 第 4 阶段 C4：状态机入口函数（异步方法降法产物，设计稿 §6）。
+  // is_state_machine 为真时：签名为 (帧: <方法限定名>$Frame) -> 空
+  // （单参数为帧对象，调用方热启动/调度器恢复均只传帧）；blocks[0]
+  // 为状态分发块（按帧 __state 分发到各段入口）；state_machine_segments
+  // 为段数（= 等待点数 + 1）。ir_verify 核对 Suspend 只出现于此类
+  // 函数内、操作数类型正确、帧类字段完备，否则 TD-I-104。
+  bool is_state_machine = false;
+  uint32_t state_machine_segments = 0;
 };
 
 // Synthetic inner class (stage-3 W3): the lowering product of an

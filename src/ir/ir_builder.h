@@ -59,6 +59,49 @@ class IrBuilder {
     std::set<const HirStmt*> finallys_inlining;
     // Name -> slot for locals already allocated in this function.
     std::map<std::string, uint32_t> slot_by_name;
+
+    // 第 4 阶段 C4：状态机降法上下文（只在异步方法内有效；见
+    // lower_state_machine / lower_await_stmt / lower_async_call）。
+    struct StateMachine {
+      bool active = false;
+      // 异步方法声明的结果类型 T（空 = void）；帧 __result 字段即此类型。
+      const Type* result_type = nullptr;
+      bool result_is_void = false;
+      // 帧类（字段在降法中逐步补齐；lower_state_machine 末尾由
+      // IrBuilder::frame_classes_ 并入模块类表）。
+      std::string frame_class_name;
+      IrType frame_type;  // Class(frame_class_name)
+      IrClass frame_class;
+      uint32_t frame_slot = 0;  // 帧参槽位（入口函数唯一参数的槽位）
+      // 提升的局部：VarDecl 节点 -> {帧字段名, 类型}（HIR 存活分析
+      // 结果；字段名 `__live_<原名>__<n>`，带原变量名后缀，禁止随机名）。
+      struct PromotedLocal {
+        std::string field;
+        IrType type;
+      };
+      std::map<const HirStmt*, PromotedLocal> promoted;
+      // VarDecl 节点 -> 已分配的 IR 槽位（lower_stmt VarDecl 处登记；
+      // 挂起保存/恢复时按节点查槽位，不受同名遮挡影响）。
+      std::map<const HirStmt*, uint32_t> decl_slots;
+      // 参数槽位 -> {帧字段名, 类型}（字段名 `__live_<参数名>`；调用
+      // 方热启动按同名写入，入口函数按同名读出）。
+      std::map<uint32_t, PromotedLocal> params;
+      // 含 await 的语句子树（HIR 分析结果）：循环/匹配降法据此决定
+      // 其内部槽位是否进帧。
+      std::set<const HirStmt*> stmts_with_await;
+      // 帧支撑槽位（循环/匹配内部槽，如循环变量/终值/步长、match 的
+      // scrutinee）：{槽位, 字段名, 类型}，在降法中随分配逐步登记。
+      struct FrameSlot {
+        uint32_t slot = 0;
+        std::string field;
+        IrType type;
+      };
+      std::vector<FrameSlot> frame_slots;
+      // await 点：序号 -> 恢复块 id（段 k+1 的入口）。
+      std::vector<uint32_t> resume_blocks;
+      uint32_t next_await = 0;
+    };
+    std::unique_ptr<StateMachine> sm;
   };
 
   HirModule* hir_;
@@ -73,6 +116,9 @@ class IrBuilder {
   // (adding to module_->classes mid-lowering would invalidate the
   // class_by_name_ pointers).
   std::set<std::string> external_classes_;
+  // 第 4 阶段 C4：异步方法的状态机帧类（由 lower_state_machine 逐个
+  // 填入，与 external_classes_ 同款理由在 build() 末尾并入模块类表）。
+  std::vector<IrClass> frame_classes_;
   // @code 合成方法调用站号（第 3 段 W4）：CallCode 的 symbol 编
   // "code<N>:$code$<M>"，N 为模块内顺序号（0 起）；原生 isel 侧加
   // 基址 kJniCodeSiteBase（10000）得 .bss 缓存槽，与 bind<N> 的槽
@@ -80,6 +126,10 @@ class IrBuilder {
   uint32_t next_code_site_ = 0;
 
   void error(const SourceRange& range, const std::string& message);
+  // 第 4 阶段 C4：状态机降法失败报 TD-I-104（与 error 的 TD-I-102
+  // 区分：TD-I-102 是通用降法失败，TD-I-104 专指状态机降法失败——
+  // Suspend 位置/操作数非法、帧字段缺失、不支持的等待位置）。
+  void error_coro(const SourceRange& range, const std::string& message);
 
   // Module-level passes.
   void build_class_table();
@@ -133,6 +183,68 @@ class IrBuilder {
   void lower_block(const HirStmt& block, FuncState& st);
   IrValue lower_expr(const HirExpr& e, FuncState& st);
   IrValue lower_call_expr(const HirExpr& e, FuncState& st);
+  // 第 4 阶段 C4：状态机降法（设计稿 §6）。
+  // lower_state_machine：异步方法 -> 帧类型 + 入口函数（单函数 +
+  // 状态标号分发）；lower_await_stmt：语句级等待点的段切分与挂起
+  // 协议；lower_async_call：异步方法调用点的热启动。
+  void lower_state_machine(const HirFunction& fn, IrFunction* out);
+  void lower_await_stmt(const HirStmt& stmt, FuncState& st);
+  IrValue lower_async_call(const HirExpr& e, FuncState& st);
+  // 状态机帧访问（frame_value 为帧对象值；字段名须在帧类中存在）。
+  // load/store_frame_field 用当前函数的帧类（st.sm）；_as 变体用
+  // 显式帧类名——热启动写被调方法的帧时须用被调方法的帧类名
+  // （两者字段布局不同，class_name 错即后端按错偏移读写）。
+  IrValue load_frame(FuncState& st, const SourceRange& range);
+  IrValue load_frame_field(FuncState& st, IrValue frame_value,
+                           const std::string& field, const IrType& type,
+                           const SourceRange& range);
+  void store_frame_field(FuncState& st, IrValue frame_value,
+                         const std::string& field, IrValue value,
+                         const SourceRange& range);
+  IrValue load_frame_field_as(FuncState& st, IrValue frame_value,
+                              const std::string& frame_class,
+                              const std::string& field, const IrType& type,
+                              const SourceRange& range);
+  void store_frame_field_as(FuncState& st, IrValue frame_value,
+                            const std::string& frame_class,
+                            const std::string& field, IrValue value,
+                            const SourceRange& range);
+  // 运行时任务 helper 调用（CallNative，helper 本体由 C6 实现）：
+  // td_task_new / td_task_complete / td_task_fail /
+  // td_task_await_register / td_task_is_done。
+  IrValue emit_task_call(FuncState& st, const std::string& symbol,
+                         const IrType& result_type,
+                         const std::vector<IrValue>& args,
+                         const SourceRange& range);
+  void emit_branch_to(FuncState& st, IrValue cond, uint32_t then_bb,
+                      uint32_t else_bb, const SourceRange& range);
+  // 二元比较/逻辑运算（结果恒为逻辑型；Eq/Ne 用于状态分发与错误检查）。
+  IrValue emit_binary(FuncState& st, IrOp op, IrValue lhs, IrValue rhs,
+                      const SourceRange& range);
+  void emit_void_return(FuncState& st, const SourceRange& range);
+  // 恢复点检查（设计稿 §6.5）：帧已取消 / 已失败时直接返回（任务
+  // 已由运行时置为终态，无须再执行本段）。
+  void emit_return_if_frame_cancelled(FuncState& st,
+                                      const SourceRange& range);
+  void emit_return_if_frame_failed(FuncState& st, const SourceRange& range);
+  // 挂起前保存 / 恢复时还原的帧条目快照（参数 + 已提升局部 +
+  // 已登记的帧支撑槽位；保存时跳过尚未分配槽位的声明——其值在挂起
+  // 点尚不存在，恢复后首次使用前必由声明初始化）。
+  std::vector<FuncState::StateMachine::FrameSlot> snapshot_frame_entries(
+      FuncState& st);
+  void save_frame_entries(FuncState& st,
+                          const std::vector<FuncState::StateMachine::FrameSlot>& entries,
+                          const SourceRange& range);
+  void restore_frame_entries(FuncState& st,
+                             const std::vector<FuncState::StateMachine::FrameSlot>& entries,
+                             const SourceRange& range);
+  // 帧类加字段（重名须同类型，否则 TD-I-104）。
+  void add_frame_field(FuncState& st, const std::string& field,
+                       const IrType& type, const SourceRange& range);
+  // 循环/匹配内部槽位进帧（子树含 await 时）：登记支撑槽位并加帧字段。
+  void register_frame_slot(FuncState& st, uint32_t slot,
+                           const std::string& field, const IrType& type,
+                           const SourceRange& range);
   IrValue lower_code_call(const HirStmt& stmt, FuncState& st);
   // @code 合成方法调用（第 3 段 W4）：CodeMethodCall -> CallCode
   // （JNI 调用；站号取 next_code_site_ 顺序号）。

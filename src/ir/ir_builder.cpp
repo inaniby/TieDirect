@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <set>
 
+#include "common/coro_diag_codes.h"
 #include "sema/ast_util.h"
 
 namespace tiedirect {
@@ -77,6 +78,16 @@ IrType ptr_type() {
   t.kind = IrTypeKind::Ptr;
   return t;
 }
+IrType void_type() {
+  IrType t;
+  t.kind = IrTypeKind::Void;
+  return t;
+}
+IrType text_type() {
+  IrType t;
+  t.kind = IrTypeKind::Text;
+  return t;
+}
 
 // 载体触发内置名（D-INT-31）：权限/广播内置调用须记进 binding_refs_，
 // build_carriers（设计 §2.1）从 IR 事件表 + binding_refs 现算需要哪些
@@ -94,9 +105,383 @@ bool is_carrier_trigger_builtin(const std::string& name) {
 
 }  // namespace
 
+namespace {
+
+// ---- 第 4 阶段 C4：异步方法存活分析（HIR 层，设计稿 §6.2）----
+//
+// 决定哪些局部变量须进帧（跨 `等待` 存活）：VarDecl 在 await k 之前
+// 定义（或与 k 同处一个循环体——循环回边使下轮的定义/使用仍跨挂起）
+// 且在 k 之后使用，即进帧。参数恒进帧（入口函数只接帧）。提升出
+// 的 `__await#<k>` 不进帧（恢复时由登记重取）；`__hoist#<j>` 按普
+// 通规则（其声明位置即提升位置，必在 await 之前）。
+//
+// 作用域：名字 -> VarDecl 节点；nullptr = 不可提升绑定（参数 / 循环
+// 变量 / catch 变量——参数恒在帧；循环变量只在循环体内用、恢复后
+// 由循环头重新求值；catch 变量在 try 内、try 内 await 被拒）。
+// 循环/匹配的 IR 内部槽位（循环变量/终值/步长、match scrutinee）
+// 不在本分析内，另由帧支撑槽位处理（见 register_frame_slot）。
+//
+// 过近似（见 DEVIATIONS.md D-49）：循环体内同名遮挡声明的 def/use
+// 共享循环集合时一并提升——保守但正确（多存不多错）；保存时跳过
+// 尚未分配槽位的声明（见 save_frame_entries）。
+
+struct CoroPromoted {
+  std::string field;
+  IrType type;
+};
+
+struct CoroAnalysis {
+  std::map<const HirStmt*, CoroPromoted> promoted;
+  std::set<const HirStmt*> stmts_with_await;
+  uint32_t await_count = 0;
+};
+
+struct CoroAnalyzer {
+  const HirFunction& fn;
+  std::vector<std::map<std::string, const HirStmt*>> scopes;
+  std::vector<const HirStmt*> loops;
+  uint64_t pos = 0;
+  struct Event {
+    uint64_t pos = 0;
+    std::vector<const HirStmt*> loops;
+  };
+  std::map<const HirStmt*, std::vector<Event>> defs;
+  std::map<const HirStmt*, std::vector<Event>> uses;
+  std::vector<Event> awaits;
+  std::map<const HirStmt*, std::string> decl_names;
+  std::set<const HirStmt*> stmts_with_await;
+
+  explicit CoroAnalyzer(const HirFunction& f) : fn(f) {}
+
+  const HirStmt* resolve(const std::string& name) const {
+    for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+      auto found = it->find(name);
+      if (found != it->end()) return found->second;
+    }
+    return nullptr;
+  }
+
+  static bool shares_loop(const std::vector<const HirStmt*>& a,
+                          const std::vector<const HirStmt*>& b) {
+    for (const HirStmt* x : a)
+      for (const HirStmt* y : b)
+        if (x == y) return true;
+    return false;
+  }
+
+  CoroAnalysis run() {
+    scopes.push_back({});
+    for (const std::string& p : fn.param_names) scopes.back()[p] = nullptr;
+    walk_stmts(fn.body);
+    scopes.pop_back();
+    CoroAnalysis out;
+    out.await_count = static_cast<uint32_t>(awaits.size());
+    out.stmts_with_await = stmts_with_await;
+    // 提升判定：对每个声明，任一 await k 满足（k 前定义 且 k 后使用）。
+    // 字段按首次定义顺序编号 `__live_<原名>__<n>`（确定性、无随机名）。
+    std::vector<std::pair<uint64_t, const HirStmt*>> order;
+    for (const auto& kv : defs) order.push_back({kv.second.front().pos, kv.first});
+    std::sort(order.begin(), order.end());
+    uint32_t n = 0;
+    for (const auto& entry : order) {
+      const HirStmt* decl = entry.second;
+      auto dit = defs.find(decl);
+      auto uit = uses.find(decl);
+      if (uit == uses.end()) continue;
+      bool promoted = false;
+      for (const Event& aw : awaits) {
+        bool def_before = false;
+        for (const Event& d : dit->second)
+          if (d.pos < aw.pos || shares_loop(d.loops, aw.loops)) {
+            def_before = true;
+            break;
+          }
+        bool use_after = false;
+        for (const Event& u : uit->second)
+          if (u.pos > aw.pos || shares_loop(u.loops, aw.loops)) {
+            use_after = true;
+            break;
+          }
+        if (def_before && use_after) {
+          promoted = true;
+          break;
+        }
+      }
+      if (!promoted) continue;
+      CoroPromoted cp;
+      cp.field = "__live_" + decl_names[decl] + "__" + std::to_string(n++);
+      cp.type = ir_type_from(decl->declared_type);
+      out.promoted[decl] = std::move(cp);
+    }
+    return out;
+  }
+
+  void record_def(const HirStmt* decl) {
+    Event e;
+    e.pos = pos++;
+    e.loops = loops;
+    defs[decl].push_back(e);
+  }
+  void record_use(const HirStmt* decl) {
+    Event e;
+    e.pos = pos++;
+    e.loops = loops;
+    uses[decl].push_back(e);
+  }
+  void record_await() {
+    Event e;
+    e.pos = pos++;
+    e.loops = loops;
+    awaits.push_back(e);
+  }
+
+  void walk_stmts(const std::vector<std::unique_ptr<HirStmt>>& stmts) {
+    for (const auto& s : stmts)
+      if (s != nullptr) walk_stmt(*s);
+  }
+
+  // 返回：子树是否含 await（供 stmts_with_await 填充）。
+  bool walk_stmt(const HirStmt& s) {
+    switch (s.kind) {
+      case HirStmt::Kind::Block: {
+        scopes.push_back({});
+        bool has = false;
+        for (const auto& sub : s.stmts)
+          if (sub != nullptr && walk_stmt(*sub)) has = true;
+        scopes.pop_back();
+        return has;
+      }
+      case HirStmt::Kind::VarDecl: {
+        bool has = false;
+        if (s.init != nullptr) {
+          if (s.init->kind == HirExpr::Kind::Await) {
+            // 提升出的 __await#<k>：不记 def（恢复时由登记重取），
+            // 也不进作用域（后续对它的引用不计入存活分析）；但操作
+            // 数里的使用仍要记（在 await 之前）。
+            if (s.init->object != nullptr) walk_expr(*s.init->object);
+            record_await();
+            has = true;
+          } else {
+            has = walk_expr(*s.init);
+          }
+        }
+        if (!(s.init != nullptr &&
+              s.init->kind == HirExpr::Kind::Await)) {
+          scopes.back()[s.name] = &s;
+          decl_names[&s] = s.name;
+          record_def(&s);
+        }
+        return has;
+      }
+      case HirStmt::Kind::Assign: {
+        bool has = false;
+        if (s.expr != nullptr && walk_expr(*s.expr)) has = true;
+        if (s.target != nullptr) {
+          if (s.target->kind == HirExpr::Kind::Local) {
+            const HirStmt* decl = resolve(s.target->name);
+            if (decl != nullptr) record_def(decl);
+          } else if (walk_expr(*s.target)) {
+            has = true;
+          }
+        }
+        return has;
+      }
+      case HirStmt::Kind::ExprStmt:
+      case HirStmt::Kind::CallStmt:
+      case HirStmt::Kind::Return:
+      case HirStmt::Kind::Throw:
+        return s.expr != nullptr && walk_expr(*s.expr);
+      case HirStmt::Kind::FailTask: {
+        bool has = false;
+        if (s.expr != nullptr && walk_expr(*s.expr)) has = true;
+        if (s.fail_message != nullptr && walk_expr(*s.fail_message))
+          has = true;
+        return has;
+      }
+      case HirStmt::Kind::If: {
+        bool has = false;
+        if (s.cond != nullptr && walk_expr(*s.cond)) has = true;
+        for (const auto& ei : s.else_ifs) {
+          if (ei.cond != nullptr && walk_expr(*ei.cond)) has = true;
+          if (ei.block != nullptr && walk_stmt(*ei.block)) has = true;
+        }
+        if (s.then_block != nullptr && walk_stmt(*s.then_block)) has = true;
+        if (s.else_block != nullptr && walk_stmt(*s.else_block)) has = true;
+        return has;
+      }
+      case HirStmt::Kind::Match: {
+        bool has = false;
+        if (s.scrutinee != nullptr && walk_expr(*s.scrutinee)) has = true;
+        for (const auto& arm : s.arms) {
+          for (const auto& p : arm.patterns)
+            if (p != nullptr && walk_expr(*p)) has = true;
+          if (arm.block != nullptr && walk_stmt(*arm.block)) has = true;
+        }
+        if (has) stmts_with_await.insert(&s);
+        return has;
+      }
+      case HirStmt::Kind::Loop: {
+        bool has = false;
+        // 首部表达式在循环变量作用域之外求值（IR 段：await 在首部
+        // 即 TD-I-104，此处仍走一遍记事件，降法失败时分析结果无用）。
+        if (s.loop_start != nullptr && walk_expr(*s.loop_start)) has = true;
+        if (s.loop_end != nullptr && walk_expr(*s.loop_end)) has = true;
+        if (s.loop_step != nullptr && walk_expr(*s.loop_step)) has = true;
+        if (s.loop_source != nullptr && walk_expr(*s.loop_source))
+          has = true;
+        if (s.loop_cond != nullptr && walk_expr(*s.loop_cond)) has = true;
+        loops.push_back(&s);
+        scopes.push_back({});
+        if (!s.loop_var.empty()) scopes.back()[s.loop_var] = nullptr;
+        if (!s.loop_item.empty()) scopes.back()[s.loop_item] = nullptr;
+        if (!s.loop_key.empty()) scopes.back()[s.loop_key] = nullptr;
+        if (!s.loop_value.empty()) scopes.back()[s.loop_value] = nullptr;
+        if (s.loop_body != nullptr && walk_stmt(*s.loop_body)) has = true;
+        if (s.loop_step_stmt != nullptr && walk_stmt(*s.loop_step_stmt))
+          has = true;
+        scopes.pop_back();
+        loops.pop_back();
+        if (has) stmts_with_await.insert(&s);
+        return has;
+      }
+      case HirStmt::Kind::Try: {
+        bool has = false;
+        if (s.try_block != nullptr && walk_stmt(*s.try_block)) has = true;
+        for (const auto& c : s.catches) {
+          scopes.push_back({});
+          if (!c.var_name.empty()) scopes.back()[c.var_name] = nullptr;
+          if (c.block != nullptr && walk_stmt(*c.block)) has = true;
+          scopes.pop_back();
+        }
+        if (s.finally_block != nullptr && walk_stmt(*s.finally_block))
+          has = true;
+        return has;
+      }
+      case HirStmt::Kind::StoreField: {
+        bool has = false;
+        if (s.target != nullptr && walk_expr(*s.target)) has = true;
+        if (s.expr != nullptr && walk_expr(*s.expr)) has = true;
+        return has;
+      }
+      case HirStmt::Kind::StoreElem: {
+        bool has = false;
+        if (s.target != nullptr && walk_expr(*s.target)) has = true;
+        if (s.index != nullptr && walk_expr(*s.index)) has = true;
+        if (s.expr != nullptr && walk_expr(*s.expr)) has = true;
+        return has;
+      }
+      case HirStmt::Kind::RegisterEvent:
+        return s.event_target != nullptr && walk_expr(*s.event_target);
+      case HirStmt::Kind::TriggerEvent: {
+        bool has = false;
+        for (const auto& a : s.event_args)
+          if (a != nullptr && walk_expr(*a)) has = true;
+        return has;
+      }
+      case HirStmt::Kind::CodeCall: {
+        bool has = false;
+        if (s.code_call != nullptr) {
+          for (const auto& a : s.code_call->args)
+            if (a != nullptr && walk_expr(*a)) has = true;
+          if (!s.code_call->assign_target.empty()) {
+            const HirStmt* decl = resolve(s.code_call->assign_target);
+            if (decl != nullptr) record_def(decl);
+          }
+        }
+        return has;
+      }
+      case HirStmt::Kind::CodeMethodCall: {
+        bool has = false;
+        if (s.code_method_call != nullptr)
+          for (const auto& a : s.code_method_call->args)
+            if (a != nullptr && walk_expr(*a)) has = true;
+        return has;
+      }
+      default:
+        return false;
+    }
+  }
+
+  bool walk_expr(const HirExpr& e) {
+    switch (e.kind) {
+      case HirExpr::Kind::Local: {
+        const HirStmt* decl = resolve(e.name);
+        if (decl != nullptr) record_use(decl);
+        return false;
+      }
+      case HirExpr::Kind::Await: {
+        bool has = false;
+        if (e.object != nullptr && walk_expr(*e.object)) has = true;
+        record_await();
+        (void)has;
+        return true;
+      }
+      case HirExpr::Kind::Binary:
+        return (e.object != nullptr && walk_expr(*e.object)) ||
+               (e.rhs != nullptr && walk_expr(*e.rhs));
+      case HirExpr::Kind::Unary:
+      case HirExpr::Kind::FieldRead:
+      case HirExpr::Kind::Cast:
+      case HirExpr::Kind::Belongs:
+        return e.object != nullptr && walk_expr(*e.object);
+      case HirExpr::Kind::IndexRead:
+        return (e.object != nullptr && walk_expr(*e.object)) ||
+               (e.rhs != nullptr && walk_expr(*e.rhs));
+      case HirExpr::Kind::Call: {
+        bool has = false;
+        if (e.object != nullptr && walk_expr(*e.object)) has = true;
+        for (const auto& a : e.args)
+          if (a != nullptr && walk_expr(*a)) has = true;
+        return has;
+      }
+      case HirExpr::Kind::Tuple:
+      case HirExpr::Kind::ArrayCtor:
+      case HirExpr::Kind::Create: {
+        bool has = false;
+        for (const auto& el : e.elements)
+          if (el != nullptr && walk_expr(*el)) has = true;
+        if (e.length != nullptr && walk_expr(*e.length)) has = true;
+        return has;
+      }
+      case HirExpr::Kind::Seq: {
+        // seq_stmts 内的 await 由 walk_stmt 计入 awaits；用计数差
+        // 汇总 has（否则含 await 的 Seq 在循环体内不会把循环标进
+        // stmts_with_await，循环内部槽位丢帧备份）。
+        size_t before = awaits.size();
+        walk_stmts(e.seq_stmts);
+        bool has = awaits.size() > before;
+        if (e.value != nullptr && walk_expr(*e.value)) has = true;
+        return has;
+      }
+      case HirExpr::Kind::SyntheticNew: {
+        bool has = false;
+        for (const auto& a : e.args)
+          if (a != nullptr && walk_expr(*a)) has = true;
+        return has;
+      }
+      default:
+        return false;
+    }
+  }
+};
+
+CoroAnalysis analyze_coro_body(const HirFunction& fn) {
+  CoroAnalyzer analyzer(fn);
+  return analyzer.run();
+}
+
+}  // namespace
+
 void IrBuilder::error(const SourceRange& range, const std::string& message) {
   failed_ = true;
   diags_.error(kLowerCode, message, range);
+}
+
+// 第 4 阶段 C4：状态机降法失败（TD-I-104，设计稿 §11）。
+void IrBuilder::error_coro(const SourceRange& range,
+                           const std::string& message) {
+  failed_ = true;
+  diags_.error(kCoroDiagLoweringFailed, message, range);
 }
 
 std::unique_ptr<IrModule> IrBuilder::build() {
@@ -153,6 +538,13 @@ std::unique_ptr<IrModule> IrBuilder::build() {
     stub.is_external = true;
     module_->classes.push_back(stub);
   }
+
+  // 第 4 阶段 C4：状态机帧类（lower_state_machine 逐个填入；与
+  // external stubs 同款理由在最终排序前并入——帧类名须进类表，
+  // Alloc / LoadField / StoreField 的核对才认）。
+  for (auto& frame_class : frame_classes_)
+    module_->classes.push_back(std::move(frame_class));
+  frame_classes_.clear();
 
   // JS trampoline synthesis (stage-3 W6): one native forwarder per JS
   // interface method, before the final sort (the trampolines sort with
@@ -930,6 +1322,14 @@ IrSyntheticClass IrBuilder::build_synthetic_class(
 }
 
 void IrBuilder::lower_function(const HirFunction& fn, IrFunction* out) {
+  // 第 4 阶段 C4：异步方法不走普通降法，改走状态机降法（设计稿 §6）：
+  // 帧类型 + 入口函数（单函数 + 状态标号分发）。异步方法不进 DEX
+  // 合成类/$code 持有类（out 非空时 is_async 不应为真——见
+  // lower_state_machine 的 TD-I-104 护栏）。
+  if (fn.is_async) {
+    lower_state_machine(fn, out);
+    return;
+  }
   FuncState st;
   st.fn = &fn;
   // 第 3 段 W4：DEX 方法 = 合成类/$code 持有类方法（out 非空）或
@@ -1016,6 +1416,603 @@ void IrBuilder::lower_function(const HirFunction& fn, IrFunction* out) {
     module_->functions.push_back(std::move(irfn));
 }
 
+// ---- 第 4 阶段 C4：状态机降法（设计稿 §6）----
+//
+// 异步方法 -> 帧类型 + 入口函数：
+//   帧 `<方法限定名>$Frame`（堆上结构体）：固定前缀（__state / __task /
+//   __result / __err_code / __err_msg / __cancelled / __home_sched，
+//   §6.2 顺序）+ 参数（`__live_<参数名>`，含 本对象）+ 跨段存活局部
+//   （`__live_<原名>__<n>`）+ 每 await 一点一个 `__await_task_<k>` +
+//   含 await 的循环/匹配的内部槽位（`__live_<槽位名>`）。
+//   入口函数签名 `(帧) -> 空`（单参数为帧对象）；blocks[0] 为状态
+//   分发块（按帧 __state 分发到各段入口：0 -> 段 0，k+1 -> 第 k 个
+//   等待点的恢复块，-1/其它 -> 返回）；段数 = 等待点数 + 1。
+//   段尾三选一：挂起（登记依赖 + 置段号 + Suspend）、完成（填结果槽
+//   + td_task_complete + 返回）、落入下一段（直接跳，无 Suspend）。
+//   快速路径（S4-C10）：段尾 td_task_is_done 检查，被等任务已完成
+//   时直接取值、不登记依赖、不发 Suspend（同一段内执行）；已失败/
+//   已取消同样快速传播（登记时运行时把错误/取消写进本任务帧，
+//   随后检查即返回，不挂起）。
+//   helper 契约（C6 实现本体，见 DEVIATIONS.md D-48）：
+//   td_task_new(frame, entry) -> Ptr（建任务、绑帧、置帧 __task 与
+//   固定前缀初值）；td_task_complete(task)（结果已在帧 __result）；
+//   td_task_fail(task, code, msg)；td_task_await_register(awaited,
+//   waiter) -> T（被等任务已成功时直接回值且不登记；已失败/已取消
+//   时把同一错误/取消写进等待者帧并回占位值；未决时登记并回占位值）；
+//   td_task_is_done(task) -> Bool（是否已终态）。
+
+void IrBuilder::add_frame_field(FuncState& st, const std::string& field,
+                                const IrType& type,
+                                const SourceRange& range) {
+  FuncState::StateMachine& sm = *st.sm;
+  for (const IrField& f : sm.frame_class.fields) {
+    if (f.name != field) continue;
+    if (f.type != type) {
+      error_coro(range, "内部错误：帧字段 '" + field + "' 类型冲突（HIR 不一致）");
+      return;
+    }
+    return;  // 已存在且同类型：幂等。
+  }
+  IrField f;
+  f.name = field;
+  f.type = type;
+  sm.frame_class.fields.push_back(f);
+}
+
+void IrBuilder::register_frame_slot(FuncState& st, uint32_t slot,
+                                    const std::string& field,
+                                    const IrType& type,
+                                    const SourceRange& range) {
+  FuncState::StateMachine& sm = *st.sm;
+  add_frame_field(st, field, type, range);
+  if (failed_) return;
+  for (const auto& fs : sm.frame_slots)
+    if (fs.slot == slot) return;  // 已登记：幂等。
+  FuncState::StateMachine::FrameSlot entry;
+  entry.slot = slot;
+  entry.field = field;
+  entry.type = type;
+  sm.frame_slots.push_back(entry);
+}
+
+IrValue IrBuilder::load_frame(FuncState& st, const SourceRange& range) {
+  FuncState::StateMachine& sm = *st.sm;
+  return load_local(st, sm.frame_slot, sm.frame_type, range);
+}
+
+IrValue IrBuilder::load_frame_field(FuncState& st, IrValue frame_value,
+                                    const std::string& field,
+                                    const IrType& type,
+                                    const SourceRange& range) {
+  return load_frame_field_as(st, frame_value, st.sm->frame_class_name,
+                             field, type, range);
+}
+
+IrValue IrBuilder::load_frame_field_as(FuncState& st, IrValue frame_value,
+                                       const std::string& frame_class,
+                                       const std::string& field,
+                                       const IrType& type,
+                                       const SourceRange& range) {
+  IrInstruction instr;
+  instr.op = IrOp::LoadField;
+  instr.result = new_temp(st, type, range);
+  instr.field_name = field;
+  instr.class_name = frame_class;
+  instr.operands.push_back(frame_value);
+  instr.range = range;
+  IrValue out = instr.result;
+  emit(st, instr);
+  return out;
+}
+
+void IrBuilder::store_frame_field(FuncState& st, IrValue frame_value,
+                                  const std::string& field, IrValue value,
+                                  const SourceRange& range) {
+  store_frame_field_as(st, frame_value, st.sm->frame_class_name, field,
+                       value, range);
+}
+
+void IrBuilder::store_frame_field_as(FuncState& st, IrValue frame_value,
+                                     const std::string& frame_class,
+                                     const std::string& field, IrValue value,
+                                     const SourceRange& range) {
+  IrInstruction instr;
+  instr.op = IrOp::StoreField;
+  instr.field_name = field;
+  instr.class_name = frame_class;
+  instr.operands.push_back(frame_value);
+  instr.operands.push_back(value);
+  instr.range = range;
+  emit(st, instr);
+}
+
+IrValue IrBuilder::emit_task_call(FuncState& st, const std::string& symbol,
+                                  const IrType& result_type,
+                                  const std::vector<IrValue>& args,
+                                  const SourceRange& range) {
+  IrInstruction call;
+  call.op = IrOp::CallNative;
+  call.symbol = symbol;
+  call.has_signature = true;
+  call.signature.return_type = result_type;
+  for (const IrValue& a : args) call.signature.params.push_back(a.type);
+  call.range = range;
+  if (!is_void(result_type)) call.result = new_temp(st, result_type, range);
+  call.operands = args;
+  IrValue out = call.result;
+  emit(st, call);
+  return out;
+}
+
+void IrBuilder::emit_branch_to(FuncState& st, IrValue cond, uint32_t then_bb,
+                               uint32_t else_bb, const SourceRange& range) {
+  // Branch 的目标块以 ConstInt 操作数编码（与 If/Match 降法同款）：
+  // operands = [条件, then 块号, else 块号]。
+  IrInstruction br;
+  br.op = IrOp::Branch;
+  br.operands.push_back(cond);
+  IrValue then_v;
+  then_v.kind = IrValue::Kind::ConstInt;
+  then_v.type = i32_type();
+  then_v.int_value = static_cast<int64_t>(then_bb);
+  IrValue else_v = then_v;
+  else_v.int_value = static_cast<int64_t>(else_bb);
+  br.operands.push_back(then_v);
+  br.operands.push_back(else_v);
+  br.range = range;
+  emit(st, br);
+}
+
+IrValue IrBuilder::emit_binary(FuncState& st, IrOp op, IrValue lhs,
+                               IrValue rhs, const SourceRange& range) {
+  IrInstruction instr;
+  instr.op = op;
+  instr.result = new_temp(st, bool_type(), range);
+  instr.operands.push_back(lhs);
+  instr.operands.push_back(rhs);
+  instr.range = range;
+  IrValue out = instr.result;
+  emit(st, instr);
+  return out;
+}
+
+void IrBuilder::emit_void_return(FuncState& st, const SourceRange& range) {
+  IrInstruction ret;
+  ret.op = IrOp::Return;
+  ret.range = range;
+  emit(st, ret);
+}
+
+void IrBuilder::emit_return_if_frame_cancelled(FuncState& st,
+                                               const SourceRange& range) {
+  IrValue frame = load_frame(st, range);
+  IrValue cancelled =
+      load_frame_field(st, frame, "__cancelled", bool_type(), range);
+  uint32_t ret_bb = new_block(st, range);
+  uint32_t next_bb = new_block(st, range);
+  emit_branch_to(st, cancelled, ret_bb, next_bb, range);
+  st.current_block = ret_bb;
+  emit_void_return(st, range);
+  st.current_block = next_bb;
+}
+
+void IrBuilder::emit_return_if_frame_failed(FuncState& st,
+                                            const SourceRange& range) {
+  IrValue frame = load_frame(st, range);
+  IrValue err = load_frame_field(st, frame, "__err_code", i32_type(), range);
+  IrValue nonzero = emit_binary(st, IrOp::Ne, err,
+                                const_int(0, i32_type(), range), range);
+  uint32_t ret_bb = new_block(st, range);
+  uint32_t next_bb = new_block(st, range);
+  emit_branch_to(st, nonzero, ret_bb, next_bb, range);
+  st.current_block = ret_bb;
+  emit_void_return(st, range);
+  st.current_block = next_bb;
+}
+
+std::vector<IrBuilder::FuncState::StateMachine::FrameSlot>
+IrBuilder::snapshot_frame_entries(FuncState& st) {
+  FuncState::StateMachine& sm = *st.sm;
+  std::vector<FuncState::StateMachine::FrameSlot> entries;
+  // 参数：槽位在入口函数建帧时已分配（见 lower_state_machine）。
+  for (const auto& kv : sm.params) {
+    FuncState::StateMachine::FrameSlot entry;
+    entry.slot = kv.first;
+    entry.field = kv.second.field;
+    entry.type = kv.second.type;
+    entries.push_back(entry);
+  }
+  // 已提升局部：只含已分配槽位的声明（见 save_frame_entries 注释）。
+  for (const auto& kv : sm.promoted) {
+    auto slot_it = sm.decl_slots.find(kv.first);
+    if (slot_it == sm.decl_slots.end()) continue;
+    FuncState::StateMachine::FrameSlot entry;
+    entry.slot = slot_it->second;
+    entry.field = kv.second.field;
+    entry.type = kv.second.type;
+    entries.push_back(entry);
+  }
+  // 已登记的帧支撑槽位（循环/匹配内部槽）。
+  for (const auto& fs : sm.frame_slots) entries.push_back(fs);
+  return entries;
+}
+
+void IrBuilder::save_frame_entries(
+    FuncState& st,
+    const std::vector<FuncState::StateMachine::FrameSlot>& entries,
+    const SourceRange& range) {
+  IrValue frame = load_frame(st, range);
+  for (const auto& entry : entries) {
+    IrValue v = load_local(st, entry.slot, entry.type, range);
+    store_frame_field(st, frame, entry.field, v, range);
+  }
+}
+
+void IrBuilder::restore_frame_entries(
+    FuncState& st,
+    const std::vector<FuncState::StateMachine::FrameSlot>& entries,
+    const SourceRange& range) {
+  IrValue frame = load_frame(st, range);
+  for (const auto& entry : entries) {
+    IrValue v = load_frame_field(st, frame, entry.field, entry.type, range);
+    store_local(st, entry.slot, v, range);
+  }
+}
+
+void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
+  // 护栏：异步方法只许走模块函数路径（DEX 合成类 / $code 持有类方
+  // 法不应为异步——sema 也不接受那里的 @异步方法；此处 fail-closed）。
+  if (out != nullptr) {
+    error_coro(fn.range, "内部错误：异步方法进入 DEX 合成路径（HIR 不一致）");
+    return;
+  }
+  FuncState st;
+  st.fn = &fn;
+  st.is_dex = false;
+  st.sm = std::make_unique<FuncState::StateMachine>();
+  FuncState::StateMachine& sm = *st.sm;
+  sm.active = true;
+
+  // 1. 存活分析（HIR 层，见 analyze_coro_body）。
+  CoroAnalysis analysis = analyze_coro_body(fn);
+  sm.stmts_with_await = analysis.stmts_with_await;
+  sm.promoted.clear();
+  for (const auto& kv : analysis.promoted) {
+    FuncState::StateMachine::PromotedLocal pl;
+    pl.field = kv.second.field;
+    pl.type = kv.second.type;
+    sm.promoted[kv.first] = pl;
+  }
+
+  // 2. 结果类型与帧类（固定前缀按设计稿 §6.2 顺序）。
+  const Type* result_type = fn.signature.return_type;
+  sm.result_type = result_type;
+  sm.result_is_void =
+      result_type == nullptr || is_void(ir_type_from(result_type));
+  sm.frame_class_name = fn.qualified_name + "$Frame";
+  sm.frame_type.kind = IrTypeKind::Class;
+  sm.frame_type.qualified_name = sm.frame_class_name;
+  sm.frame_class.qualified_name = sm.frame_class_name;
+  auto add_fixed = [&](const std::string& name, const IrType& type) {
+    IrField f;
+    f.name = name;
+    f.type = type;
+    sm.frame_class.fields.push_back(f);
+  };
+  add_fixed("__state", i32_type());
+  add_fixed("__task", ptr_type());
+  if (!sm.result_is_void) add_fixed("__result", ir_type_from(result_type));
+  add_fixed("__err_code", i32_type());
+  add_fixed("__err_msg", text_type());
+  add_fixed("__cancelled", bool_type());
+  add_fixed("__home_sched", i32_type());
+
+  // 3. 入口函数：签名 (帧) -> 空；唯一参数 __frame 占槽位 0。
+  IrFunction irfn;
+  irfn.qualified_name = fn.qualified_name;
+  irfn.class_name = fn.class_name;
+  irfn.signature.return_type = void_type();
+  irfn.signature.params.push_back(sm.frame_type);
+  irfn.signature.name = fn.signature.name;
+  irfn.signature.qualified_name = fn.qualified_name;
+  irfn.range = fn.range;
+  irfn.is_event_handler = fn.is_event_handler;
+  irfn.is_init = fn.is_init;
+  irfn.is_lifecycle_override = fn.is_lifecycle_override;
+  irfn.is_js_interface = fn.is_js_interface;
+  irfn.is_state_machine = true;
+  IrParam frame_p;
+  frame_p.name = "__frame";
+  frame_p.type = sm.frame_type;
+  frame_p.slot = 0;
+  irfn.params.push_back(frame_p);
+  st.ir = &irfn;
+  st.next_slot = 1;
+  sm.frame_slot = 0;
+  st.scopes.push_back({});
+  st.scopes.back()["__frame"] = 0;
+
+  // 4. 参数槽位（局部槽位，非入口参数）：bb0 每次进入时从帧读出；
+  //    挂起保存 / 恢复还原时与提升局部同款处理。
+  for (size_t i = 0; i < fn.param_names.size(); ++i) {
+    IrType type;
+    if (fn.signature.has_this) {
+      type = i == 0 ? ir_type_from(fn.signature.this_type)
+                    : (i - 1) < fn.signature.params.size()
+                          ? ir_type_from(fn.signature.params[i - 1].type)
+                          : IrType{};
+    } else {
+      type = i < fn.signature.params.size()
+                 ? ir_type_from(fn.signature.params[i].type)
+                 : IrType{};
+    }
+    if (is_void(type)) {
+      error_coro(fn.range, "内部错误：异步方法参数类型为空（HIR 不一致）");
+      return;
+    }
+    std::string field = "__live_" + fn.param_names[i];
+    IrField f;
+    f.name = field;
+    f.type = type;
+    sm.frame_class.fields.push_back(f);
+    uint32_t slot = alloc_slot(st, fn.param_names[i], type);
+    FuncState::StateMachine::PromotedLocal pl;
+    pl.field = field;
+    pl.type = type;
+    sm.params[slot] = pl;
+    st.scopes.back()[fn.param_names[i]] = slot;
+  }
+  // 提升局部的帧字段（分析已定字段名与类型）。
+  for (const auto& kv : sm.promoted) {
+    IrField f;
+    f.name = kv.second.field;
+    f.type = kv.second.type;
+    sm.frame_class.fields.push_back(f);
+  }
+
+  // 5. 体降法：bb0 留空（分发在体降完后填——恢复块 id 须先知道），
+  //    段 0 为第一体块；帧参数先存槽（bb0 的分发与参数读出在第 7 步
+  //    与分发一起填）。
+  uint32_t dispatch_bb = new_block(st, fn.range);
+  uint32_t seg0_bb = new_block(st, fn.range);
+  st.current_block = seg0_bb;
+  lower_stmt_list(fn.body, st);
+  if (failed_) return;
+
+  // 6. 落尾：空结果的方法以完成态收尾（填结果槽无、标记完成、返回）；
+  //    非空结果落尾是 sema 已报的缺失返回（TD-F-519），此处
+  //    Unreachable 兜底（与普通降法同款）。
+  if (!current_closed(st)) {
+    if (sm.result_is_void) {
+      IrValue frame = load_frame(st, fn.range);
+      IrValue self =
+          load_frame_field(st, frame, "__task", ptr_type(), fn.range);
+      emit_task_call(st, "td_task_complete", void_type(), {self}, fn.range);
+      emit_void_return(st, fn.range);
+    } else {
+      IrInstruction un;
+      un.op = IrOp::Unreachable;
+      un.range = fn.range;
+      emit(st, un);
+    }
+  }
+  if (failed_) return;
+
+  // 7. 填 bb0：帧参数存槽 -> 参数读出 -> 状态分发（0 -> 段 0，
+  //    k+1 -> 第 k 个等待点的恢复块，-1/其它 -> 返回）。
+  irfn.state_machine_segments = sm.next_await + 1;
+  st.current_block = dispatch_bb;
+  {
+    IrValue in;
+    in.kind = IrValue::Kind::Param;
+    in.type = sm.frame_type;
+    in.id = 0;
+    in.name = "__frame";
+    store_local(st, 0, in, fn.range);
+    IrValue frame = load_frame(st, fn.range);
+    for (const auto& kv : sm.params) {
+      IrValue v =
+          load_frame_field(st, frame, kv.second.field, kv.second.type, fn.range);
+      store_local(st, kv.first, v, fn.range);
+    }
+    for (uint32_t k = 0; k < sm.next_await; ++k) {
+      IrValue state =
+          load_frame_field(st, frame, "__state", i32_type(), fn.range);
+      IrValue is_k = emit_binary(st, IrOp::Eq, state,
+                                 const_int(static_cast<int64_t>(k) + 1,
+                                           i32_type(), fn.range),
+                                 fn.range);
+      uint32_t else_bb = new_block(st, fn.range);
+      emit_branch_to(st, is_k, sm.resume_blocks[k], else_bb, fn.range);
+      st.current_block = else_bb;
+    }
+    // 段 0 的分发：state == 0 -> 段 0，否则（-1 完成态或未知）返回。
+    IrValue state =
+        load_frame_field(st, frame, "__state", i32_type(), fn.range);
+    IrValue is_0 = emit_binary(st, IrOp::Eq, state,
+                               const_int(0, i32_type(), fn.range), fn.range);
+    uint32_t ret_bb = new_block(st, fn.range);
+    emit_branch_to(st, is_0, seg0_bb, ret_bb, fn.range);
+    st.current_block = ret_bb;
+    emit_void_return(st, fn.range);
+  }
+  if (failed_) return;
+  frame_classes_.push_back(std::move(sm.frame_class));
+  module_->functions.push_back(std::move(irfn));
+}
+
+// 语句级等待点（HIR 提升已归一为 `__await#<k> = 等待 <任务>`；其它
+// 形态的 Await 到 lower_expr 即 TD-I-104）。协议（设计稿 §6.5，
+// helper 契约见本文件首注释）：
+//   段尾：登记依赖（td_task_await_register；被等任务已终态时直接回
+//   值且不登记，已失败/已取消时错误/取消已写进本任务帧）-> 查本任务
+//   已取消/已失败（快速传播，S4-C10 (b1)，直接返回）-> 查被等任务
+//   已完成（快速路径，S4-C10 (a1)，同一段内取值继续，不挂起）->
+//   未决：保存已提升局部进帧、置段号、Suspend（被等任务、下一段号）
+//   恢复：先查取消、再查失败（设计稿 §6.5 顺序）-> 还原已提升局部
+//   -> 重登记取被等任务值 -> 续行。
+void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
+  FuncState::StateMachine& sm = *st.sm;
+  const HirExpr& aw = *stmt.init;
+  if (!st.tries.empty()) {
+    error_coro(stmt.range,
+               "等待 在 try 体内暂不支持（第 4 阶段 C4；finally 内联与"
+               "挂起的交互未定）");
+    return;
+  }
+  uint32_t k = sm.next_await++;
+  uint32_t await_slot = lookup_slot(st, stmt.name, stmt.range);
+  if (failed_) return;
+  IrType await_type = ir_type_from(aw.type);
+  bool await_is_void = is_void(await_type);
+
+  // 1. 被等任务。
+  IrValue task = lower_expr(*aw.object, st);
+  if (failed_) return;
+  // 2. 登记依赖 + 取值。
+  IrValue frame = load_frame(st, stmt.range);
+  IrValue self = load_frame_field(st, frame, "__task", ptr_type(), stmt.range);
+  IrValue v = emit_task_call(st, "td_task_await_register", await_type,
+                             {task, self}, stmt.range);
+  // 3. 本任务已取消 / 已失败（登记时运行时快速传播）-> 直接返回。
+  emit_return_if_frame_cancelled(st, stmt.range);
+  emit_return_if_frame_failed(st, stmt.range);
+  // 4. 快速路径：被等任务已完成 -> 同一段内取值继续，不挂起。
+  IrValue done = emit_task_call(st, "td_task_is_done", bool_type(), {task},
+                                stmt.range);
+  uint32_t fast_bb = new_block(st, stmt.range);
+  uint32_t slow_bb = new_block(st, stmt.range);
+  uint32_t resume_bb = new_block(st, stmt.range);
+  uint32_t cont_bb = new_block(st, stmt.range);
+  sm.resume_blocks.push_back(resume_bb);
+  std::string task_field = "__await_task_" + std::to_string(k);
+  add_frame_field(st, task_field, task.type, stmt.range);
+  if (failed_) return;
+  // 保存快照在切分时取（保存与恢复用同一快照，不一致即 TD-I-104）。
+  std::vector<FuncState::StateMachine::FrameSlot> snapshot =
+      snapshot_frame_entries(st);
+  emit_branch_to(st, done, fast_bb, slow_bb, stmt.range);
+  // 快速路径：存值 -> 续行。
+  st.current_block = fast_bb;
+  if (!await_is_void) store_local(st, await_slot, v, stmt.range);
+  jump_to(st, cont_bb, stmt.range);
+  // 慢速路径：保存被等任务 + 已提升局部 -> 置段号 -> 挂起。
+  st.current_block = slow_bb;
+  IrValue frame2 = load_frame(st, stmt.range);
+  store_frame_field(st, frame2, task_field, task, stmt.range);
+  save_frame_entries(st, snapshot, stmt.range);
+  store_frame_field(st, frame2, "__state",
+                    const_int(static_cast<int64_t>(k) + 1, i32_type(),
+                              stmt.range),
+                    stmt.range);
+  IrInstruction susp;
+  susp.op = IrOp::Suspend;
+  susp.operands.push_back(task);
+  susp.operands.push_back(
+      const_int(static_cast<int64_t>(k) + 1, i32_type(), stmt.range));
+  susp.range = stmt.range;
+  emit(st, susp);
+  // 恢复块：先查取消、再查失败 -> 还原已提升局部 -> 重登记取被等
+  // 任务值 -> 续行。
+  st.current_block = resume_bb;
+  emit_return_if_frame_cancelled(st, stmt.range);
+  emit_return_if_frame_failed(st, stmt.range);
+  restore_frame_entries(st, snapshot, stmt.range);
+  IrValue frame3 = load_frame(st, stmt.range);
+  IrValue task2 =
+      load_frame_field(st, frame3, task_field, task.type, stmt.range);
+  IrValue self2 =
+      load_frame_field(st, frame3, "__task", ptr_type(), stmt.range);
+  IrValue v2 = emit_task_call(st, "td_task_await_register", await_type,
+                              {task2, self2}, stmt.range);
+  if (!await_is_void) store_local(st, await_slot, v2, stmt.range);
+  jump_to(st, cont_bb, stmt.range);
+  // 续行块：段 k+1 的体从这里继续。
+  st.current_block = cont_bb;
+}
+
+// 异步方法调用点 = 热启动（设计稿 §6.6）：创建任务对象 + 帧
+// （td_task_new）、参数进帧、同步执行第 0 段直到第一个挂起点或
+// 完成、返回任务对象。第 0 段失败 -> 任务直接为失败态（S4-C8 (a1)，
+// 入口函数内 td_task_fail 已置终态）；第 0 段不限步（S4-C8 (b1)，
+// 同步调用即跑完第 0 段全程）。
+// 注意：虚调用也按静态目标热启动（帧/入口函数由静态目标决定）；
+// 覆写异步方法的虚分发是 C4 的已知局限（见 DEVIATIONS.md D-51）。
+IrValue IrBuilder::lower_async_call(const HirExpr& e, FuncState& st) {
+  // 入口函数名：被调方法的 HIR 函数限定名（lower_method /
+  // lower_property_read / lower_property_write 所定）。注意 callee->
+  // qualified_name 已是方法全名（含方法名），不可再拼 e.name（既有
+  // 静态调用路径 `qualified_name + "." + name` 在此会把方法名拼两
+  // 遍——见 probe：`示例.主窗口.取数.取数`，既有 bug，不在此修）；
+  // 属性存取器（取<属性>/置<属性>）的 HIR 函数名是类名 + "." +
+  // e.name（e.name 已是取/置形态），故用 owner_class 拼。
+  std::string entry_name;
+  if (e.callee->owner_class != nullptr) {
+    entry_name = e.callee->owner_class->qualified_name + "." + e.name;
+  } else {
+    entry_name = e.callee->qualified_name;
+  }
+  std::string frame_class_name = entry_name + "$Frame";
+  IrType frame_type;
+  frame_type.kind = IrTypeKind::Class;
+  frame_type.qualified_name = frame_class_name;
+  IrType task_type = ir_type_from(e.type);
+  bool task_is_void = is_void(task_type);
+
+  // 1. 帧 = Alloc(帧类)；任务 = td_task_new(帧, 入口函数)。
+  IrInstruction alloc;
+  alloc.op = IrOp::Alloc;
+  alloc.class_name = frame_class_name;
+  alloc.result = new_temp(st, frame_type, e.range);
+  alloc.range = e.range;
+  IrValue frame = alloc.result;
+  emit(st, alloc);
+  IrValue entry_ref;
+  entry_ref.kind = IrValue::Kind::GlobalRef;
+  entry_ref.type = ptr_type();
+  entry_ref.name = entry_name;
+  IrValue task = emit_task_call(st, "td_task_new",
+                                task_is_void ? void_type() : task_type,
+                                {frame, entry_ref}, e.range);
+  // 2. 参数进帧（接收者 + 实参，按签名顺序；HIR 调用实参已带转换，
+  //    类型与形参一致）。
+  if (e.object != nullptr && e.signature.has_this) {
+    IrValue receiver = lower_expr(*e.object, st);
+    if (failed_) return IrValue{};
+    check_null(st, receiver, e.range);
+    // 被调方法的帧：字段的 class_name 须是被调方法的帧类（调用方
+    // 帧类的布局不同，错写即后端按错偏移读写——见 store_frame_field_as）。
+    store_frame_field_as(st, frame, frame_class_name, "__live_本对象",
+                         receiver, e.range);
+  }
+  for (size_t i = 0; i < e.args.size(); ++i) {
+    if (e.args[i] == nullptr) continue;
+    IrValue arg = lower_expr(*e.args[i], st);
+    if (failed_) return IrValue{};
+    std::string field = "__live_" +
+                        (i < e.signature.params.size()
+                             ? e.signature.params[i].name
+                             : std::to_string(i));
+    store_frame_field_as(st, frame, frame_class_name, field, arg, e.range);
+  }
+  // 3. 同步执行第 0 段：Call(入口函数, 帧)。
+  IrInstruction call;
+  call.op = IrOp::Call;
+  call.symbol = entry_name;
+  call.has_signature = true;
+  call.signature.return_type = void_type();
+  call.signature.params.push_back(frame_type);
+  call.signature.name = e.name;
+  call.signature.qualified_name = entry_name;
+  call.operands.push_back(frame);
+  call.range = e.range;
+  emit(st, call);
+  // 4. 返回任务对象（语句位丢弃时 e.type 为空，任务即丢弃——
+  //    fire-and-forget，td_task_new 仍以空返回发出）。
+  if (task_is_void) return IrValue{};
+  return task;
+}
+
 void IrBuilder::lower_stmt_list(
     const std::vector<std::unique_ptr<HirStmt>>& stmts, FuncState& st) {
   for (const auto& s : stmts) {
@@ -1051,6 +2048,23 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
                               std::to_string(st.ir->locals.size());
       uint32_t slot = alloc_slot(st, slot_name, type);
       st.scopes.back()[stmt.name] = slot;
+      // 第 4 阶段 C4：登记声明 -> 槽位（挂起保存/恢复按节点查槽位，
+      // 不受同名遮挡影响；见 snapshot_frame_entries）。
+      if (st.sm != nullptr) st.sm->decl_slots[&stmt] = slot;
+      if (stmt.init != nullptr &&
+          stmt.init->kind == HirExpr::Kind::Await) {
+        // 语句级等待点（HIR 提升已归一）：状态机切分（见
+        // lower_await_stmt）；非状态机上下文遇 Await 即 TD-I-104
+        //（同步函数内不应有 Await——sema TD-F-304 已拦截，此处
+        // fail-closed）。
+        if (st.sm == nullptr || !st.sm->active) {
+          error_coro(stmt.range,
+                     "等待 只许在异步方法内（HIR 不一致）");
+          return;
+        }
+        lower_await_stmt(stmt, st);
+        return;
+      }
       if (stmt.init != nullptr) {
         IrValue value = lower_expr(*stmt.init, st);
         if (failed_) return;
@@ -1118,9 +2132,8 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
       // return inside a finally overwrites the same slot (finally's
       // return wins) and closes the block, so the outer return below
       // is skipped via current_closed.
-      IrInstruction ret;
-      ret.op = IrOp::Return;
-      ret.range = stmt.range;
+      IrValue ret_value;
+      bool has_value = false;
       if (stmt.expr != nullptr) {
         IrValue value = lower_expr(*stmt.expr, st);
         if (failed_) return;
@@ -1131,18 +2144,64 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
             store_local(st, slot, value, stmt.range);
             run_finallys_for_exit(st, stmt.range, -1);
             if (current_closed(st)) return;
-            IrValue saved = load_local(st, slot, value.type, stmt.range);
-            ret.operands.push_back(saved);
-            emit(st, ret);
-            return;
+            ret_value = load_local(st, slot, value.type, stmt.range);
+            has_value = true;
           }
         }
-        ret.operands.push_back(value);
+        if (!has_value) {
+          ret_value = value;
+          has_value = true;
+        }
       } else if (!st.tries.empty()) {
         run_finallys_for_exit(st, stmt.range, -1);
         if (current_closed(st)) return;
       }
+      if (st.sm != nullptr && st.sm->active) {
+        // 第 4 阶段 C4：异步方法内 `返回 值` 使任务以值完成（设计稿
+        // §4.4）：值进帧 __result，再调 td_task_complete，最后空返回
+        // （入口函数签名为 (帧) -> 空）。
+        IrValue frame = load_frame(st, stmt.range);
+        if (has_value && !st.sm->result_is_void)
+          store_frame_field(st, frame, "__result", ret_value, stmt.range);
+        IrValue self =
+            load_frame_field(st, frame, "__task", ptr_type(), stmt.range);
+        if (failed_) return;
+        emit_task_call(st, "td_task_complete", void_type(), {self},
+                       stmt.range);
+        emit_void_return(st, stmt.range);
+        return;
+      }
+      IrInstruction ret;
+      ret.op = IrOp::Return;
+      ret.range = stmt.range;
+      if (has_value) ret.operands.push_back(ret_value);
       emit(st, ret);
+      return;
+    }
+    case HirStmt::Kind::FailTask: {
+      // 第 4 阶段 C4：`失败(错误码, 信息)` 使当前任务以失败完成
+      // （设计稿 §4.5）；只许在异步方法内（sema TD-F-520 已核对，
+      // 此处遇非状态机上下文即 TD-I-104）。
+      if (st.sm == nullptr || !st.sm->active) {
+        error_coro(stmt.range, "失败 只许在异步方法内（HIR 不一致）");
+        return;
+      }
+      if (stmt.expr == nullptr || stmt.fail_message == nullptr) {
+        error_coro(stmt.range,
+                   "内部错误：失败 缺错误码或信息（HIR 不一致）");
+        return;
+      }
+      IrValue code = lower_expr(*stmt.expr, st);
+      if (failed_) return;
+      IrValue msg = lower_expr(*stmt.fail_message, st);
+      if (failed_) return;
+      IrValue frame = load_frame(st, stmt.range);
+      IrValue self =
+          load_frame_field(st, frame, "__task", ptr_type(), stmt.range);
+      if (failed_) return;
+      emit_task_call(st, "td_task_fail", void_type(), {self, code, msg},
+                     stmt.range);
+      emit_void_return(st, stmt.range);
       return;
     }
     case HirStmt::Kind::If: {
@@ -1211,6 +2270,14 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
           "__match#" + std::to_string(st.ir->locals.size());
       uint32_t scrut_slot = alloc_slot(st, scrut_name, scrut_type);
       store_local(st, scrut_slot, scrut, stmt.range);
+      // 第 4 阶段 C4：臂体内含 await 时 scrutinee 槽位进帧（臂体挂起
+      // 后恢复须重读同一 scrutinee 值）。
+      if (st.sm != nullptr && st.sm->active &&
+          st.sm->stmts_with_await.count(&stmt) != 0) {
+        register_frame_slot(st, scrut_slot, "__live_" + scrut_name,
+                            scrut_type, stmt.range);
+        if (failed_) return;
+      }
       uint32_t join_bb = new_block(st, stmt.range);
       for (const auto& arm : stmt.arms) {
         if (arm.patterns.empty()) {
@@ -1263,6 +2330,12 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
       return;
     }
     case HirStmt::Kind::Loop: {
+      // 第 4 阶段 C4：子树含 await 时，循环内部槽位（循环变量/终值/
+      // 步长、被遍历源/下标/长度/迭代器、每轮条目）进帧——挂起后恢
+      // 复须回到同一轮次（见 register_frame_slot）。
+      bool loop_has_await =
+          st.sm != nullptr && st.sm->active &&
+          st.sm->stmts_with_await.count(&stmt) != 0;
       uint32_t exit_bb = new_block(st, stmt.range);
       uint32_t step_bb = 0;
       uint32_t cond_bb = 0;
@@ -1280,6 +2353,15 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
           store_local(st, var_slot, start_v, stmt.range);
           store_local(st, end_slot, end_v, stmt.range);
           store_local(st, step_slot, step_v, stmt.range);
+          if (loop_has_await) {
+            register_frame_slot(st, var_slot, "__live_" + base + "_var",
+                                elem_type, stmt.range);
+            register_frame_slot(st, end_slot, "__live_" + base + "_end",
+                                elem_type, stmt.range);
+            register_frame_slot(st, step_slot, "__live_" + base + "_step",
+                                elem_type, stmt.range);
+            if (failed_) return;
+          }
           cond_bb = new_block(st, stmt.range);
           uint32_t body_bb = new_block(st, stmt.range);
           step_bb = new_block(st, stmt.range);
@@ -1343,6 +2425,11 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
           std::string base = "__loop#" + std::to_string(st.ir->locals.size());
           uint32_t src_slot = alloc_slot(st, base + "_src", src_type);
           store_local(st, src_slot, src, stmt.range);
+          if (loop_has_await) {
+            register_frame_slot(st, src_slot, "__live_" + base + "_src",
+                                src_type, stmt.range);
+            if (failed_) return;
+          }
           cond_bb = new_block(st, stmt.range);
           uint32_t body_bb = new_block(st, stmt.range);
           step_bb = new_block(st, stmt.range);
@@ -1354,6 +2441,11 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
             idx_slot = alloc_slot(st, base + "_idx", i32_type());
             store_local(st, idx_slot, const_int(0, i32_type(), stmt.range),
                         stmt.range);
+            if (loop_has_await) {
+              register_frame_slot(st, idx_slot, "__live_" + base + "_idx",
+                                  i32_type(), stmt.range);
+              if (failed_) return;
+            }
             if (src_type.kind == IrTypeKind::Array) {
               IrValue src_v = load_local(st, src_slot, src_type, stmt.range);
               IrInstruction alen;
@@ -1365,6 +2457,11 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
               emit(st, alen);
               len_slot = alloc_slot(st, base + "_len", i32_type());
               store_local(st, len_slot, len, stmt.range);
+              if (loop_has_await) {
+                register_frame_slot(st, len_slot, "__live_" + base + "_len",
+                                    i32_type(), stmt.range);
+                if (failed_) return;
+              }
             }
           } else {
             // Iterator protocol: 迭代器() / 有下一个() / 下一个().
@@ -1391,6 +2488,11 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
             emit(st, call);
             it_slot = alloc_slot(st, base + "_it", it_type);
             store_local(st, it_slot, it, stmt.range);
+            if (loop_has_await) {
+              register_frame_slot(st, it_slot, "__live_" + base + "_it",
+                                  it_type, stmt.range);
+              if (failed_) return;
+            }
           }
           jump_to(st, cond_bb, stmt.range);
           st.current_block = cond_bb;
@@ -1505,6 +2607,11 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
                 "__item#" + std::to_string(st.ir->locals.size());
             uint32_t item_slot = alloc_slot(st, item_name, elem);
             store_local(st, item_slot, item, stmt.range);
+            if (loop_has_await) {
+              register_frame_slot(st, item_slot, "__live_" + item_name, elem,
+                                  stmt.range);
+              if (failed_) return;
+            }
             st.scopes.back()[stmt.loop_item] = item_slot;
           } else {
             IrValue it_v = load_local(st, it_slot,
@@ -1561,6 +2668,13 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
             uint32_t val_slot = alloc_slot(st, base2 + "_v", val_type);
             store_local(st, key_slot, key, stmt.range);
             store_local(st, val_slot, val, stmt.range);
+            if (loop_has_await) {
+              register_frame_slot(st, key_slot, "__live_" + base2 + "_k",
+                                  key_type, stmt.range);
+              register_frame_slot(st, val_slot, "__live_" + base2 + "_v",
+                                  val_type, stmt.range);
+              if (failed_) return;
+            }
             st.scopes.back()[stmt.loop_key] = key_slot;
             st.scopes.back()[stmt.loop_value] = val_slot;
           }
@@ -2369,12 +3483,31 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
           return IrValue{};
       }
     }
+    // CodeRefValue 未能决议时落到 switch 后的通用错误（与插入 Await
+    // 分支之前一致——此处 break 而非 fallthrough，避免 -Werror。
+    break;
+    case HirExpr::Kind::Await:
+      // 第 4 阶段 C4：Await 只许以语句级 `__await#<k> = 等待 …` 形态
+      // 出现（HIR 提升已归一，见 lower_stmt 的 VarDecl 分支）；其它
+      // 位置（循环首部、Match 模式、try 体内、合成类方法体）暂不支
+      // 持，报 TD-I-104（设计稿 §6.4 与 DEVIATIONS.md D-48）。
+      error_coro(e.range,
+                 "等待 出现在不支持的位置（循环首部 / Match 模式 / try "
+                 "体内暂不支持）");
+      return IrValue{};
   }
   error(e.range, "内部错误：未知 HIR 表达式");
   return IrValue{};
 }
 
 IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
+  // 第 4 阶段 C4：异步方法调用 = 热启动（设计稿 §6.6，见
+  // lower_async_call）：创建任务对象 + 帧，同步执行第 0 段直到第一
+  // 个挂起点或完成，返回任务对象。属性读/写（取<属性>/置<属性>）
+  // 同款（callee 为存取器符号，name 已是取/置形态）。
+  if (e.callee != nullptr && e.callee->is_async) {
+    return lower_async_call(e, st);
+  }
   IrInstruction call;
   IrType return_type = ir_type_from(e.type);
   bool is_void_ret = is_void(return_type);

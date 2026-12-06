@@ -1647,6 +1647,14 @@ class FunctionEmitter {
         emit_return(inst);
         return;
       }
+      case IrOp::Suspend:
+        // 第 4 阶段 C4：Suspend 是状态机挂起点终结符，原生侧的展开
+        // （帧保存 + 返回序列，C5）未到；遇它即报错，不静默跳过。
+        report(kErrUnsupported,
+               "暂不支持：协程挂起点（Suspend）的原生展开在第 4 阶段 C5",
+               inst.range);
+        buf().udf();
+        return;
     }
     report(kErrUnsupported, "不支持的 IR 指令", inst.range);
     buf().udf();

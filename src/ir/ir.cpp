@@ -104,7 +104,7 @@ std::string IrValue::to_string() const {
 
 bool ir_op_is_terminator(IrOp op) {
   return op == IrOp::Jump || op == IrOp::Branch || op == IrOp::Return ||
-         op == IrOp::Unreachable || op == IrOp::Throw;
+         op == IrOp::Unreachable || op == IrOp::Throw || op == IrOp::Suspend;
 }
 
 const char* ir_op_name(IrOp op) {
@@ -166,6 +166,7 @@ const char* ir_op_name(IrOp op) {
     case IrOp::SynthNew: return "synth_new";
     case IrOp::CallCode: return "call_code";
     case IrOp::LoadClass: return "load_class";
+    case IrOp::Suspend: return "suspend";
   }
   return "nop";
 }

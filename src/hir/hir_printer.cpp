@@ -158,6 +158,15 @@ struct Printer {
       case HirExpr::Kind::CodeRefValue:
         out += "#引用";
         return;
+      case HirExpr::Kind::Await: {
+        std::string saved = out;
+        out.clear();
+        if (e.object != nullptr) print_expr(*e.object);
+        std::string text = out;
+        out = saved;
+        out += "等待 " + text;
+        return;
+      }
     }
   }
 
@@ -446,6 +455,18 @@ struct Printer {
         std::string text = out;
         out = saved;
         line("throw " + text + " ; " + at(s.range));
+        return;
+      }
+      case HirStmt::Kind::FailTask: {
+        std::string saved = out;
+        out.clear();
+        if (s.expr != nullptr) print_expr(*s.expr);
+        std::string code = out;
+        out.clear();
+        if (s.fail_message != nullptr) print_expr(*s.fail_message);
+        std::string msg = out;
+        out = saved;
+        line("失败(" + code + ", " + msg + ") ; " + at(s.range));
         return;
       }
     }

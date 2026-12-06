@@ -4503,11 +4503,11 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
   }
   // 第 4 阶段 C3：任务组.启动 只许异步方法调用（设计稿 §3.3 /
   // S4-C12 (b1)；操作数不是异步方法调用报 TD-F-521）。启动的形参在
-  // stdlib 任务.t 里写作 对象 是占位——异步调用在 C3 仍返回结果类型
-  // T（调用点任务对象由 C4/C5 热启动降法创建），声明处无法写出
-  // “异步调用”这一形态，故此处不走普通重载/实参检查，改做形态检查：
-  // 实参须恰为一个 CallExpr，且其决议目标为 @异步方法。参数个数不对
-  // 时落回普通流程（TD-F-301，无匹配重载）。
+  // stdlib 任务.t 里写作 对象 是占位——声明处无法写出“异步调用”这
+  // 一形态，故此处不走普通重载/实参检查，改做形态检查：实参须恰为
+  // 一个 CallExpr，且其决议目标为 @异步方法。参数个数不对时落回
+  // 普通流程（TD-F-301，无匹配重载）。（C4：异步调用在调用点已
+  // 返回 任务<T>，此处只查形态，不按形参类型检查实参。）
   if (method_name == "启动" && recv_cls != nullptr &&
       recv_cls->name == "任务组" && !method_cands.empty() &&
       e.args.size() == 1) {
@@ -4692,8 +4692,15 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
     }
   }
   FunctionSignature sig = table_.substituted_signature(callee, recv_base);
-  set_expr_type(&e, sig.return_type != nullptr ? sig.return_type
-                                               : interner_.void_type());
+  const Type* ret = sig.return_type != nullptr ? sig.return_type
+                                               : interner_.void_type();
+  // 第 4 阶段 C4（设计稿 §4.2）：调用异步方法得 `任务<T>`（热启动；
+  // 任务对象在调用点创建，IR 段降法见 IrBuilder）。C2 之前此处返回
+  // 结果类型 T，`等待 异步调用()` 因操作数非任务而报 TD-F-518；
+  // C4 起调用点类型即任务，等待编过（test_await_async_call_reports_518
+  // 改向，见 tests/sema/test_sema.cpp）。
+  if (callee->is_async) ret = interner_.task_of(ret);
+  set_expr_type(&e, ret);
   (void)receiver_is_this;
   return expr_type(&e);
 }
