@@ -1544,6 +1544,295 @@ void test_fail_only_body_no_519() {
   check(r.ok, "fail_only_body_no_519", r.ok ? "" : dump_diags(r.diags));
 }
 
+// --- 第 4 阶段 C3：任务<T> / 任务组 标准库 -------------------------------
+
+// stdlib/任务.t 的测试版声明（sema 单元测试不加载 stdlib，故在测试 CU
+// 内复述一份：泛型类 任务<T> + 任务组，方法均为占位形态）。
+ClassDecl* task_class_decl(Builder& b) {
+  ClassDecl* t = b.klass("任务");
+  GenericParam gp;
+  gp.name = "T";
+  t->generic_params.push_back(gp);
+  auto add = [&](const std::string& name, std::vector<Param> params,
+                 TypeRef* ret) {
+    MethodDecl* m = b.method(name, std::move(params), ret, nullptr);
+    m->is_placeholder = true;
+    t->members.push_back(m);
+  };
+  add("取消", {}, b.tref("逻辑型"));
+  add("是否完成", {}, b.tref("逻辑型"));
+  add("是否成功", {}, b.tref("逻辑型"));
+  add("是否取消", {}, b.tref("逻辑型"));
+  add("错误码", {}, b.tref("整数"));
+  add("错误信息", {}, b.tref("文本"));
+  return t;
+}
+
+ClassDecl* task_group_class_decl(Builder& b) {
+  ClassDecl* g = b.klass("任务组");
+  auto add = [&](const std::string& name, std::vector<Param> params,
+                 TypeRef* ret) {
+    MethodDecl* m = b.method(name, std::move(params), ret, nullptr);
+    m->is_placeholder = true;
+    g->members.push_back(m);
+  };
+  add("启动", params_of(b.param("调用", b.tref("对象"))), b.tref("空"));
+  add("全部完成", {}, task_tref(b, "空"));
+  add("取消全部", {}, b.tref("空"));
+  return g;
+}
+
+CreateExpr* create_expr(Builder& b, TypeRef* type) {
+  auto* e = b.mk<CreateExpr>();
+  e->type = type;
+  return e;
+}
+
+void test_task_monomorphize_request() {
+  // C3 正向：任务<文本> 与 任务<整数> 各单态化一个具体类（名确定性、
+  // 无随机名）；同一 T 去重（两个 任务<文本> 只记一次）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("a", task_tref(b, "文本")));
+  body.push_back(b.var_decl("a2", task_tref(b, "文本")));
+  body.push_back(b.var_decl("n", task_tref(b, "整数")));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  std::string names;
+  if (r.sema != nullptr)
+    for (const auto& req : r.sema->generic_instantiations())
+      names += (names.empty() ? "" : ",") + req.concrete_name;
+  check(r.ok && r.sema->generic_instantiations().size() == 2 &&
+            names == "示例.任务__文本,示例.任务__整数",
+        "task_monomorphize_request",
+        r.ok ? ("requests=" + names) : dump_diags(r.diags));
+}
+
+void test_task_void_and_nullable() {
+  // C3 正向：T 省略返回类型即 空（写作 任务<空>）；可空形态 任务<T>?
+  // 沿用既有可空包装。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("a", task_tref(b, "空")));
+  TypeRef* nullable_task = task_tref(b, "文本");
+  nullable_task->nullable = true;
+  body.push_back(b.var_decl("n", nullable_task));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  std::string names;
+  if (r.sema != nullptr)
+    for (const auto& req : r.sema->generic_instantiations())
+      names += (names.empty() ? "" : ",") + req.concrete_name;
+  check(r.ok && r.sema->generic_instantiations().size() == 2 &&
+            names == "示例.任务__空,示例.任务__文本",
+        "task_void_and_nullable",
+        r.ok ? ("requests=" + names) : dump_diags(r.diags));
+}
+
+void test_task_api_members_ok() {
+  // C3 正向：任务<T> 的 API 成员决议正确（取消/是否完成/是否成功/
+  // 是否取消/错误码/错误信息）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "文本")));
+  auto* cancel_call = b.call(b.ident("t"), "取消");
+  body.push_back(b.var_decl("ok", b.tref("逻辑型"), cancel_call));
+  auto* done_read = b.field(b.ident("t"), "是否完成");
+  body.push_back(b.var_decl("d", b.tref("逻辑型"), done_read));
+  auto* success_read = b.field(b.ident("t"), "是否成功");
+  body.push_back(b.var_decl("s", b.tref("逻辑型"), success_read));
+  auto* cancelled_read = b.field(b.ident("t"), "是否取消");
+  body.push_back(b.var_decl("x", b.tref("逻辑型"), cancelled_read));
+  auto* code_read = b.field(b.ident("t"), "错误码");
+  body.push_back(b.var_decl("e", b.tref("整数"), code_read));
+  auto* msg_read = b.field(b.ident("t"), "错误信息");
+  body.push_back(b.var_decl("m", b.tref("文本"), msg_read));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "task_api_members_ok", r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(cancel_call) != nullptr &&
+            expr_type(cancel_call)->to_string() == "逻辑型",
+        "task_api_cancel_type", "not 逻辑型");
+  check(is_property_access_expr(done_read), "task_api_done_is_property",
+        "是否完成 not resolved as property");
+  check(expr_type(code_read) != nullptr &&
+            expr_type(code_read)->to_string() == "整数",
+        "task_api_code_type", "not 整数");
+  check(expr_type(msg_read) != nullptr &&
+            expr_type(msg_read)->to_string() == "文本",
+        "task_api_msg_type", "not 文本");
+}
+
+void test_task_create_reports_521() {
+  // C3 负向：用户直接 创建 任务<文本>() 报 TD-F-521。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "文本"),
+                            create_expr(b, task_tref(b, "文本"))));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-521"), "task_create_reports_521",
+        dump_diags(r.diags));
+}
+
+void test_task_group_create_and_cancel_all_ok() {
+  // C3 正向：创建 任务组() 与 组.取消全部() 编过。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  body.push_back(b.expr_stmt(b.call(b.ident("tg"), "取消全部")));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "task_group_create_and_cancel_all_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_task_group_start_async_ok() {
+  // C3 正向：组.启动(异步方法调用) 编过。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "取数", b.tref("整数"),
+                                    b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  body.push_back(b.expr_stmt(
+      b.call(b.ident("tg"), "启动", {b.call(nullptr, "取数")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "task_group_start_async_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_task_group_start_task_variable_reports_521() {
+  // C3 负向：组.启动(任务变量) 报 TD-F-521（不许事后加入已存在的任务）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "文本")));
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  body.push_back(
+      b.expr_stmt(b.call(b.ident("tg"), "启动", {b.ident("t")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-521"),
+        "task_group_start_task_variable_reports_521", dump_diags(r.diags));
+}
+
+void test_task_group_start_sync_call_reports_521() {
+  // C3 负向：组.启动(普通方法调用) 报 TD-F-521。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(
+      b.method("取数", {}, b.tref("整数"), b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  body.push_back(b.expr_stmt(
+      b.call(b.ident("tg"), "启动", {b.call(nullptr, "取数")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-521"),
+        "task_group_start_sync_call_reports_521", dump_diags(r.diags));
+}
+
+void test_task_group_start_no_arg_reports_301() {
+  // C3 边界：组.启动() 无实参时落回普通流程，报 TD-F-301（无匹配重载）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  body.push_back(b.expr_stmt(b.call(b.ident("tg"), "启动")));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "task_group_start_no_arg_reports_301", dump_diags(r.diags));
+}
+
+void test_task_group_await_all_ok() {
+  // C3 正向：等待 组.全部完成() 编过（全部完成() 返回 任务<空>）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.call(b.ident("tg"), "全部完成");
+  body.push_back(b.expr_stmt(await_expr));
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "task_group_await_all_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_task_member_without_decl_reports_301() {
+  // C3 边界：未声明 任务 类时（无 stdlib 的旧用例，如 C2 的测试），
+  // 任务<文本> 类型仍可解析，但成员决议无处可查，报 TD-F-301
+  // （不崩溃、不误报 TD-F-521）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "文本")));
+  body.push_back(b.var_decl("ok", b.tref("逻辑型"),
+                            b.call(b.ident("t"), "取消")));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301") &&
+            !has_code(r.diags, "TD-F-521"),
+        "task_member_without_decl_reports_301", dump_diags(r.diags));
+}
+
 // 在 Sema 结果里找类成员符号（无则返回 nullptr；供注解置位断言用）。
 const Symbol* find_method_symbol(SemaResult& r, const std::string& cls_name,
                                  const std::string& method_name) {
@@ -4193,6 +4482,17 @@ int main() {
   test_fail_in_async_ok();
   test_fail_wrong_code_type_302();
   test_fail_only_body_no_519();
+  test_task_monomorphize_request();
+  test_task_void_and_nullable();
+  test_task_api_members_ok();
+  test_task_create_reports_521();
+  test_task_group_create_and_cancel_all_ok();
+  test_task_group_start_async_ok();
+  test_task_group_start_task_variable_reports_521();
+  test_task_group_start_sync_call_reports_521();
+  test_task_group_start_no_arg_reports_301();
+  test_task_group_await_all_ok();
+  test_task_member_without_decl_reports_301();
   test_async_dedicated_thread_true();
   test_async_dedicated_thread_false();
   test_async_dedicated_thread_default();

@@ -649,6 +649,56 @@ def main():
         ok_json = False
     check("diagnose-json-first-error",
           rc == 1 and ok_json, f"rc={rc} out={out!r}")
+    # ---- diagnose：C3 任务<T> / 任务组（走真实 stdlib/任务.t）----
+    task_ok_t = os.path.join(work, "task_ok.t")
+    with open(task_ok_t, "w", encoding="utf-8") as f:
+        f.write("包名 示例\n\n"
+                "导入 结绳.安卓\n\n"
+                "类 主窗口\n"
+                "    @异步方法\n"
+                "    方法 取数(): 整数\n"
+                "        返回 1\n"
+                "    结束 方法\n\n"
+                "    方法 演示()\n"
+                "        变量 组: 任务组 = 创建 任务组()\n"
+                "        组.启动(取数())\n"
+                "        组.取消全部()\n"
+                "    结束 方法\n\n"
+                "    @异步方法\n"
+                "    方法 流程(): 空\n"
+                "        变量 组: 任务组 = 创建 任务组()\n"
+                "        组.启动(取数())\n"
+                "        等待 组.全部完成()\n"
+                "        变量 t: 任务<文本>\n"
+                "        变量 d: 逻辑型 = t.是否完成\n"
+                "        变量 s: 逻辑型 = t.是否成功\n"
+                "        变量 e: 整数 = t.错误码\n"
+                "        变量 m: 文本 = t.错误信息\n"
+                "        变量 ok: 逻辑型 = t.取消()\n"
+                "    结束 方法\n"
+                "结束 类\n")
+    rc, out, err = run(["diagnose", task_ok_t])
+    check("diagnose-task-api-ok",
+          rc == 0 and out.strip() == "ok", f"rc={rc} out={out!r} err={err!r}")
+    task_bad_t = os.path.join(work, "task_bad.t")
+    with open(task_bad_t, "w", encoding="utf-8") as f:
+        f.write("包名 示例\n\n"
+                "导入 结绳.安卓\n\n"
+                "类 主窗口\n"
+                "    方法 演示()\n"
+                "        变量 t: 任务<文本> = 创建 任务<文本>()\n"
+                "    结束 方法\n"
+                "结束 类\n")
+    rc, out, err = run(["diagnose", task_bad_t, "--json"])
+    ok_json = False
+    try:
+        data = json.loads(out)
+        ok_json = (data.get("first_error", {}).get("code") == "TD-F-521"
+                   and data.get("error_count") == 1)
+    except Exception:
+        ok_json = False
+    check("diagnose-task-create-521",
+          rc == 1 and ok_json, f"rc={rc} out={out!r}")
     rc, out, err = run(["diagnose", os.path.join(work, "nope.t")])
     check("diagnose-missing-file",
           rc == 2 and "CLI-001" in err, f"rc={rc} err={err!r}")

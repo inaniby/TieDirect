@@ -32,7 +32,8 @@ enum class TypeKind : uint8_t {
   Object,   // 对象 (root of the class hierarchy)
   Class,    // class reference by qualified name
   Array,    // `T[]`, element in `element`
-  Task,     // 任务<T>: stage-1 placeholder only, never materialised
+  Task,     // 任务<T>: formal generic class (stage 4 C3); the type is a
+             // heap task object, lowered as IrTypeKind::Task (pointer)
   Tuple,    // (A, B, ...) multi-expression; elements in `tuple_elems`
   Function  // function value (signature carried; stage 1: methods only)
 };

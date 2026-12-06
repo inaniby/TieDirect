@@ -54,7 +54,15 @@ const Type* Generics::resolve_plain(const TypeRef& ref,
     if (ref.nullable) t = interner_.nullable_of(t);
     return t;
   }
-  // 任务<T>: placeholder type (stage 1 accepts the annotation only).
+  // 任务<T>: formal generic class (stage 4 C3; design §3.1 / S4-C7 (a2)).
+  // The type stays TypeKind::Task (task_of -- the await check, IR
+  // mapping and calling convention all key on it); per-T
+  // monomorphization goes through the existing generic-instantiation
+  // mechanism with the deterministic concrete name (mangle_concrete_name,
+  // e.g. 结绳.安卓.任务__文本), so each T gets one concrete class and no
+  // random names appear. When the stdlib declaration is absent (sema
+  // unit tests without stdlib), the type still resolves and no request
+  // is recorded.
   if (ref.name == "任务") {
     if (ref.generic_args.size() != 1) {
       diags_.error("TD-F-302", "任务须恰带一个类型实参", ref.range, file_path);
@@ -62,6 +70,32 @@ const Type* Generics::resolve_plain(const TypeRef& ref,
     }
     const Type* arg = resolve_type_ref(*ref.generic_args[0], file_path);
     if (arg == nullptr) return nullptr;
+    if (const Symbol* def = table_.lookup_task_class()) {
+      std::vector<const Type*> args{arg};
+      std::string concrete = mangle_concrete_name(def->qualified_name, args);
+      // Clash disambiguation: deterministic __2/__3 suffix (same as
+      // resolve_type_ref step 3 below).
+      std::string candidate = concrete;
+      int suffix = 2;
+      while (table_.lookup_class(candidate) != nullptr &&
+             table_.lookup_class(candidate)->generic_def != def) {
+        candidate = concrete + "__" + std::to_string(suffix++);
+      }
+      concrete = candidate;
+      const Type* inst = interner_.generic_instance(def->qualified_name,
+                                                    args, concrete);
+      // Dedup: same (generic class + args) registers once.
+      bool seen = false;
+      for (const auto& r : requests_)
+        if (r.concrete_name == concrete) seen = true;
+      if (!seen) {
+        Symbol* sym =
+            table_.add_generic_instance(def, args, concrete, ref.range);
+        requests_.push_back(GenericInstantiation{def->qualified_name, args,
+                                                concrete, inst, sym,
+                                                ref.range});
+      }
+    }
     const Type* t = interner_.task_of(arg);
     if (ref.nullable) t = interner_.nullable_of(t);
     return t;
@@ -90,7 +124,8 @@ const Type* Generics::resolve_type_ref(const TypeRef& ref,
     return t;
   };
 
-  // 1. Built-in / 任务 placeholder (no class lookup needed).
+  // 1. Built-in / 任务 (no class lookup needed; 任务 monomorphizes
+  // through resolve_plain, see above).
   // resolve_plain reports its own diagnostics and returns nullptr on error.
   if (interner_.builtin_named(ref.name) != nullptr || ref.name == "任务")
     return resolve_plain(ref, file_path);

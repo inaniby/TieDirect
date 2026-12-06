@@ -154,6 +154,12 @@ class SymbolTable {
 
   // -- lookup ---------------------------------------------------------------
   const Symbol* lookup_class(const std::string& qualified_name) const;
+  // The 任务<T> generic class declaration (stdlib/任务.t, package
+  // 结绳.安卓; 第 4 阶段 C3): prefers the stdlib declaration, falls back
+  // to a unique short-name match (sema unit tests declare 任务 in their
+  // own package). nullptr when absent (no stdlib / no declaration) --
+  // callers fall back to the bare Task type without member resolution.
+  const Symbol* lookup_task_class() const;
   // All classes whose short name matches (for same-file / same-package
   // resolution steps).
   std::vector<const Symbol*> lookup_class_by_short_name(

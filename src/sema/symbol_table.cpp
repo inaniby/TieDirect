@@ -166,6 +166,15 @@ const Symbol* SymbolTable::lookup_class(
   return it == classes_.end() ? nullptr : it->second;
 }
 
+// 第 4 阶段 C3：任务<T> 的泛型类声明（stdlib/任务.t）。标准库声明优先；
+// 无标准库时（sema 单元测试）退为短名唯一匹配；无声明时返回 nullptr。
+const Symbol* SymbolTable::lookup_task_class() const {
+  if (const Symbol* s = lookup_class("结绳.安卓.任务")) return s;
+  std::vector<const Symbol*> by_short = lookup_class_by_short_name("任务");
+  if (by_short.size() == 1) return by_short[0];
+  return nullptr;
+}
+
 std::vector<const Symbol*> SymbolTable::lookup_class_by_short_name(
     const std::string& short_name) const {
   auto it = by_short_name_.find(short_name);

@@ -3905,6 +3905,15 @@ const Type* Sema::check_expr(AstExpr* e, Ctx& ctx) {
     const Type* t = checker_.resolve_type_ref(*ce->type, nctx);
     if (t == nullptr) return nullptr;
     const Type* base = t->nullable ? t->non_nullable(interner_) : t;
+    // 第 4 阶段 C3（设计稿 §3.1 / S4-N1）：任务<T> 无公开构造器，只由
+    // 异步方法调用与平台 API 产生；用户直接创建报 TD-F-521。
+    if (base->kind == TypeKind::Task) {
+      diags_.error(kCoroDiagTaskMisuse,
+                   "任务<T> 不能由用户代码直接创建（无公开构造器；只由"
+                   "异步方法调用与平台 API 产生）",
+                   e->range, ctx.file_path);
+      return nullptr;
+    }
     if (base->kind != TypeKind::Class) {
       diags_.error("TD-F-302",
                    "创建 的目标须为类类型（实际 " + t->to_string() + "）",
@@ -4414,6 +4423,12 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
     recv_cls = table_.lookup_class(recv_base->qualified_name);
   if (recv_cls == nullptr && recv_base->kind == TypeKind::Text)
     recv_cls = table_.lookup_class("文本");  // built-in class 文本
+  // 第 4 阶段 C3：任务<T> 的成员（取消/是否完成/错误码等）在 stdlib
+  // 任务.t 的泛型类 任务<T> 上声明；Task 类型本身无类符号可查，映射
+  // 到该泛型类声明上决议（成员类型不涉 T，无须代入）。无声明时
+  // （sema 单元测试）recv_cls 仍为空，按原路报 TD-F-301。
+  if (recv_cls == nullptr && recv_base->kind == TypeKind::Task)
+    recv_cls = table_.lookup_task_class();
   if (recv_cls == nullptr) {
     diags_.error("TD-F-301",
                  "类型“" + receiver_type->to_string() + "”上未找到方法“" +
@@ -4485,6 +4500,41 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
     const Type* t = check_expr(a, ctx);
     if (t == nullptr) return nullptr;
     arg_types.push_back(t);
+  }
+  // 第 4 阶段 C3：任务组.启动 只许异步方法调用（设计稿 §3.3 /
+  // S4-C12 (b1)；操作数不是异步方法调用报 TD-F-521）。启动的形参在
+  // stdlib 任务.t 里写作 对象 是占位——异步调用在 C3 仍返回结果类型
+  // T（调用点任务对象由 C4/C5 热启动降法创建），声明处无法写出
+  // “异步调用”这一形态，故此处不走普通重载/实参检查，改做形态检查：
+  // 实参须恰为一个 CallExpr，且其决议目标为 @异步方法。参数个数不对
+  // 时落回普通流程（TD-F-301，无匹配重载）。
+  if (method_name == "启动" && recv_cls != nullptr &&
+      recv_cls->name == "任务组" && !method_cands.empty() &&
+      e.args.size() == 1) {
+    const Symbol* start_callee = nullptr;
+    for (const Symbol* c : method_cands)
+      if (c->is_method_like()) {
+        start_callee = c;
+        break;
+      }
+    if (start_callee != nullptr) {
+      bool operand_is_async_call = false;
+      if (auto* arg_call = dynamic_cast<CallExpr*>(e.args[0])) {
+        const Symbol* inner = expr_callee(arg_call);
+        operand_is_async_call = inner != nullptr && inner->is_async;
+      }
+      if (!operand_is_async_call) {
+        diags_.error(kCoroDiagTaskMisuse,
+                     "任务组.启动 的操作数须为异步方法调用（已存在的"
+                     "任务不能事后加入组）",
+                     e.range, ctx.file_path);
+        return nullptr;
+      }
+      e.filled_args = e.args;
+      set_expr_callee(&e, start_callee);
+      set_expr_type(&e, interner_.void_type());
+      return expr_type(&e);
+    }
   }
   const Symbol* callee = checker_.resolve_overload(method_cands, arg_types,
                                                     e.range, method_name);

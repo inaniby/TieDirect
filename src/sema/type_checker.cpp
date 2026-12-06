@@ -361,14 +361,20 @@ PropertyResolution TypeChecker::resolve_property(const Type* receiver_type,
       receiver_type->nullable
           ? receiver_type->non_nullable(interner_)
           : receiver_type;
-  if (base->kind != TypeKind::Class && base->kind != TypeKind::Text) {
+  if (base->kind != TypeKind::Class && base->kind != TypeKind::Text &&
+      base->kind != TypeKind::Task) {
     diags_.error("TD-F-301",
                  "类型“" + base->to_string() + "”上未找到属性或字段“" +
                      name + "”",
                  range, "");
     return out;
   }
-  const Symbol* cls = table_.lookup_class(base->qualified_name);
+  // 第 4 阶段 C3：任务<T> 的属性读（是否完成/是否成功/是否取消/
+  // 错误码/错误信息）在 stdlib 任务.t 的泛型类 任务<T> 上声明；同
+  // check_call 的映射（成员类型不涉 T，无须代入）。
+  const Symbol* cls = base->kind == TypeKind::Task
+                          ? table_.lookup_task_class()
+                          : table_.lookup_class(base->qualified_name);
   if (cls == nullptr) {
     // Built-in 文本 has no fields; only its methods exist.
     diags_.error("TD-F-301",
