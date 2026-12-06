@@ -657,6 +657,54 @@
     在真机调试器上的一致性未验证；段首行断言以映射文件查表 + 探针
     程序为准（见设计稿 §12 C14 行验收注）。
 
+- **D-75** Activity 载体无 ALooper 的缺口——V-C3/V-C5/V-C6 真机恢复
+  路径核查结论（第 4 阶段 C15；设计稿 §7.3、§12 C15 行、§13.2；
+  决策 S4-C15 (a)；D-60/D-70/D-72/D-73 的收口）：
+  - 缺口本体（代码核查，非推测）：Activity 载体无 NativeActivity
+    输入队列，主线程无预备好的 native looper（Java Looper 不产生
+    ALooper）；`td_task_ui_attach_looper` 无 looper 可挂，
+    `td_task_ui_wake` 在无 eventfd 时 `ALooper_forThread()` 取 NULL
+    即无操作。故工作池线程完成、恢复投递到 UI 归属的任务只入队
+    不唤醒（`td_task_resume` → `td_task_ui_enqueue`，
+    见 `td_runtime.c` 5948–5951 注释）。UI 恢复队列的排空点只有三
+    处：显式 `td_task_drain_ui_resumes()` 调用、ALooper eventfd
+    回调（Activity 载体上不存在）、三个任务分发器内的 D-70 (ii)
+    条件排空（`td_task_dispatch_permission_result` /
+    `td_task_dispatch_tts_done` / `td_task_dispatch_tts_error` 在
+    调用线程是已记录 UI 线程时同步排空）。事件分发
+    （`td_event_fire`，含触摸按下）不排空。
+  - V-C5 可过（有前提）：UI恢复流程等的是权限任务；
+    `onRequestPermissionsResult` 由 Android 在主（UI）线程投递
+    （D-70 的前提），分发器内 `td_task_on_ui_thread()` 为真 → 同步
+    排空 → 恢复段在 UI 线程上执行（R-C7：回调线程 = UI 线程时排空
+    仍是 UI 线程执行，不在回调线程直接跑状态机段）。前提是权限
+    未授予、真挂起：已授予时 `td_request_permission_task` 经
+    granted_sync 同步完成，`等待` 走快速路径、不挂起、不测恢复；
+    测试说明要求先在设置里撤销录音权限重测。演示页用独立权限
+    RECORD_AUDIO，使 V-C5 首次点按即真挂起（不与 V-C1 的 CAMERA
+    抢同一权限的首次弹窗）。
+  - V-C6 到达时机未定（须真机观察，不预断）：TTS 回调按 D-72 注释
+    走 Binder 线程 → 分发器内不排空 → 恢复只入队，须等下一次 UI
+    线程分发（如一次权限回调）排空；“朗读完成”是否在朗读结束后
+    立即出现，取决于 TTS 回调实际线程——代码注释称 Binder 线程，
+    未在真机上核实。测试说明把到达时机列为观察项：立即出现则
+    回调在 UI 线程（或另有排空），迟到下一次权限回调后才出现则
+    证实 Binder 线程 stall。事件形态 V10 不受此限（事件块在调用
+    线程上直接执行，不经恢复队列）。
+  - V-C3 取消传播的观测口径：`td_task_cancel` 使被取消任务立即
+    终态，等待者经 `td_resume_list` → `td_task_resume` 入 UI 队列
+    （不排空）；等待者以已取消完成须等一次排空。演示页的取消点按
+    同步可观测内层任务已取消（`是否取消` 真）；传播到等待者由下一
+    次点按的复查行观测——复查时仍挂起，即说明自取消后尚无 UI 线程
+    分发来排空恢复队列，如实记录，不硬凑。
+  - 工作池完成 → UI 恢复的跨线程路径仍无唤醒机制（已知局限）：
+    无 looper、无 post 目标（D-73 末段的 post 机制不在 C13 范围、
+    未做）；触发条件是恢复投递的归属为 UI 线程、而完成方不在 UI
+    线程上（工作池线程完成、Binder 线程回调完成）；绕法是宿主显
+    式调 `td_task_drain_ui_resumes()`（测试用），或经 JNI post 到
+    UI 线程（未实现）。修法须另立项（在载体里加 post 目标，或在
+    运行时准备 UI 线程 ALooper 并泵它），不在本项内静默宣称已通。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；

@@ -851,7 +851,7 @@ def main():
             # ---- C14：状态机行号映射（设计稿 §6.7 / §12 C14 行）----
             # .tie/line-map.txt 须含两异步方法的段首行与帧字段条目；
             # 段 1 首指令是等待结果赋值，属等待语句本身，故段 1 ->
-            # 等待行（申请权限流程 51、朗读流程 77），与 DWARF 行程序
+            # 等待行（申请权限流程 89、朗读流程 127），与 DWARF 行程序
             # 一致。文件路径为绝对路径（sources 为绝对路径），按后缀匹配。
             lm_path = os.path.join(coro_proj, ".tie", "line-map.txt")
             lm = ""
@@ -859,30 +859,69 @@ def main():
                 lm = open(lm_path, encoding="utf-8").read()
             check("build-apk-coro-demo-line-map-segments",
                   re.search(r"申请权限流程\$StateMachine 0 -> "
-                            r"\S+src/main\.t:51", lm) is not None
+                            r"\S+src/main\.t:89", lm) is not None
                   and re.search(r"申请权限流程\$StateMachine 1 -> "
-                                r"\S+src/main\.t:51", lm) is not None
+                                r"\S+src/main\.t:89", lm) is not None
                   and re.search(r"朗读流程\$StateMachine 0 -> "
-                                r"\S+src/main\.t:65", lm) is not None
+                                r"\S+src/main\.t:115", lm) is not None
                   and re.search(r"朗读流程\$StateMachine 1 -> "
-                                r"\S+src/main\.t:77", lm) is not None,
+                                r"\S+src/main\.t:127", lm) is not None,
                   f"line-map={lm!r}")
             check("build-apk-coro-demo-line-map-frame-fields",
                   # 帧共 9 字段：7 个固定 + 本对象 + __await_task_0。许可/任务
                   # 不进帧——许可由等待本身定义（恢复时由任务结果赋值）、
                   # 任务被等待消耗、之后未用；跨等待存活的局部才进帧。
                   re.search(r"协程演示\.申请权限流程\$Frame\.__live_本对象 7 -> "
-                            r"\S+src/main\.t:50", lm) is not None
+                            r"\S+src/main\.t:88", lm) is not None
                   and re.search(r"协程演示\.申请权限流程\$Frame\.__await_task_0 8 -> "
-                                r"\S+src/main\.t:51", lm) is not None
+                                r"\S+src/main\.t:89", lm) is not None
                   and re.search(r"协程演示\.申请权限流程\$Frame\.__state 0 -> "
-                                r"\S+src/main\.t:50", lm) is not None
+                                r"\S+src/main\.t:88", lm) is not None
                   and re.search(r"协程演示\.朗读流程\$Frame\.__await_task_0 8 -> "
-                                r"\S+src/main\.t:77", lm) is not None
+                                r"\S+src/main\.t:127", lm) is not None
                   and re.search(r"协程演示\.朗读流程\$Frame\.__live_本对象 7 -> "
-                                r"\S+src/main\.t:62", lm) is not None
+                                r"\S+src/main\.t:112", lm) is not None
                   and "__live_许可__0" not in lm
                   and "__live_任务__0" not in lm,
+                  f"line-map={lm!r}")
+            # ---- C15：新增演示页（V-C2 循环、V-C3 长任务、V-C4 失败、
+            # V-C5 UI 恢复）的段首行与帧字段条目 ----
+            # 循环演示：段 0 -> 体首行 142（计数声明），段 1 -> 等待行
+            # 144；计数跨等待进帧（__live_计数__0），循环内部槽位
+            # （__loop#2_var/end/step）与许可（__live_许可__1）亦进帧。
+            # 会失败的方法无等待，只一段；失败等待者/UI恢复流程各两段。
+            check("build-apk-coro-demo-line-map-c15",
+                  re.search(r"循环演示\$StateMachine 0 -> "
+                            r"\S+src/main\.t:142", lm) is not None
+                  and re.search(r"循环演示\$StateMachine 1 -> "
+                                r"\S+src/main\.t:144", lm) is not None
+                  and re.search(r"循环演示\$Frame\.__live_计数__0 8 -> "
+                                r"\S+src/main\.t:142", lm) is not None
+                  and re.search(r"循环演示\$Frame\.__live_许可__1 9 -> "
+                                r"\S+src/main\.t:144", lm) is not None
+                  and re.search(r"循环演示\$Frame\.__live___loop#2_var 10 -> "
+                                r"\S+src/main\.t:143", lm) is not None
+                  and re.search(r"循环演示\$Frame\.__await_task_0 13 -> "
+                                r"\S+src/main\.t:144", lm) is not None
+                  and re.search(r"长任务流程\$StateMachine 0 -> "
+                                r"\S+src/main\.t:169", lm) is not None
+                  and re.search(r"长任务流程\$StateMachine 1 -> "
+                                r"\S+src/main\.t:169", lm) is not None
+                  and re.search(r"长任务等待者\$StateMachine 0 -> "
+                                r"\S+src/main\.t:175", lm) is not None
+                  and re.search(r"长任务等待者\$StateMachine 1 -> "
+                                r"\S+src/main\.t:176", lm) is not None
+                  and re.search(r"失败等待者\$StateMachine 0 -> "
+                                r"\S+src/main\.t:220", lm) is not None
+                  and re.search(r"失败等待者\$StateMachine 1 -> "
+                                r"\S+src/main\.t:220", lm) is not None
+                  and re.search(r"会失败的方法\$StateMachine 0 -> "
+                                r"\S+src/main\.t:215", lm) is not None
+                  and "会失败的方法$StateMachine 1" not in lm
+                  and re.search(r"UI恢复流程\$StateMachine 0 -> "
+                                r"\S+src/main\.t:256", lm) is not None
+                  and re.search(r"UI恢复流程\$StateMachine 1 -> "
+                                r"\S+src/main\.t:256", lm) is not None,
                   f"line-map={lm!r}")
             # diagnose --map：据映射文件把段号反查到源码行。方法限定名
             # 为 包.类.方法（示例.协程演示.协程演示.申请权限流程）。
@@ -891,14 +930,21 @@ def main():
                                 "示例.协程演示.协程演示.申请权限流程",
                                 "--segment", "1"])
             check("diagnose-map-segment",
-                  rc == 0 and "src/main.t:51" in out,
+                  rc == 0 and "src/main.t:89" in out,
                   f"rc={rc} out={out!r} err={err!r}")
             rc, out, err = run(["diagnose", "--map", lm_path,
                                 "--method",
                                 "示例.协程演示.协程演示.朗读流程",
                                 "--segment", "0"])
             check("diagnose-map-segment-0",
-                  rc == 0 and "src/main.t:65" in out,
+                  rc == 0 and "src/main.t:115" in out,
+                  f"rc={rc} out={out!r} err={err!r}")
+            rc, out, err = run(["diagnose", "--map", lm_path,
+                                "--method",
+                                "示例.协程演示.协程演示.循环演示",
+                                "--segment", "1"])
+            check("diagnose-map-segment-c15-loop",
+                  rc == 0 and "src/main.t:144" in out,
                   f"rc={rc} out={out!r} err={err!r}")
             rc, out, err = run(["diagnose", "--map", lm_path,
                                 "--method",
@@ -923,7 +969,7 @@ def main():
                   rc == 0 and "dex: line map " in out
                   and "coro: 示例.协程演示.协程演示.申请权限流程"
                       "$StateMachine 1 -> " in out
-                  and "src/main.t:51" in out,
+                  and "src/main.t:89" in out,
                   f"rc={rc} out={out!r} err={err!r}")
     else:
         skip("build-apk-coro-demo", "no android.jar on this machine")

@@ -3127,6 +3127,93 @@ void test_coro_fast_path_branch_structure() {
   check(slow_ok, "coro_fast_path_pending_branch_ends_with_suspend", r.dump);
 }
 
+// ---- 第 4 阶段 C15：标号分发（设计稿 §6.3 / §6.5）----
+//
+// 入口函数按帧 __state 分发到各段：每段 k+1 一个 Eq(__state, k+1) +
+// Branch（真 -> 第 k 个等待点的恢复块），最后 Eq(__state, 0) +
+// Branch（真 -> 段 0，假 -> 返回，-1 完成态落此）。段数已由
+// test_coro_single/double_await_* 断言；此处断言分发链形态：
+// __state 的读恰为段数次（每分发一次读一次），含 __state 读的块恰
+// 为段数个、每块以 Branch 结尾，Eq 的立即数集合恰为 {0..段数-1}。
+// Eq 的收集只限含 __state 读的分发块（恢复块的失败检查用 Ne，
+// 不进此集合；见 emit_return_if_frame_failed）。
+void test_coro_state_dispatch_for(const IrFunction& fn, uint32_t segments,
+                                  const std::string& tag) {
+  size_t state_loads = 0;
+  size_t dispatch_blocks = 0;
+  std::vector<int64_t> eq_consts;
+  for (const IrBasicBlock& bb : fn.blocks) {
+    bool has_state_load = false;
+    for (const IrInstruction& in : bb.instructions) {
+      if (in.op == IrOp::LoadField && in.field_name == "__state") {
+        ++state_loads;
+        has_state_load = true;
+      }
+    }
+    if (!has_state_load) continue;
+    ++dispatch_blocks;
+    check(!bb.instructions.empty() &&
+              bb.instructions.back().op == IrOp::Branch,
+          tag + "_dispatch_block_ends_with_branch", "");
+    for (const IrInstruction& in : bb.instructions) {
+      if (in.op != IrOp::Eq || in.operands.size() != 2) continue;
+      for (const IrValue& op : in.operands)
+        if (op.kind == IrValue::Kind::ConstInt)
+          eq_consts.push_back(op.int_value);
+    }
+  }
+  check(state_loads == segments, tag + "_state_loads_eq_segments", "");
+  check(dispatch_blocks == segments, tag + "_dispatch_blocks_eq_segments",
+        "");
+  bool present[4] = {false, false, false, false};
+  for (int64_t c : eq_consts)
+    if (c >= 0 && c < 4) present[c] = true;
+  bool consts_ok = eq_consts.size() == segments;
+  for (uint32_t i = 0; i < segments && consts_ok; ++i)
+    consts_ok = present[i];
+  check(consts_ok, tag + "_dispatch_eq_consts_0_to_segments", "");
+}
+
+void test_coro_state_dispatch() {
+  {
+    Builder b;
+    IrPipeline r = coro_single_await_program(b);
+    check(r.ok && r.verified, "coro_dispatch_single_pipeline", r.detail);
+    if (!r.ok) return;
+    const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取标题");
+    check(fn != nullptr, "coro_dispatch_single_fn_exists", r.dump);
+    if (fn == nullptr) return;
+    test_coro_state_dispatch_for(*fn, 2, "coro_dispatch_single");
+  }
+  {
+    Builder b;
+    // 双等待探针：取两标题（3 段），复用 double_await 的体结构——
+    // 此处直接复用 coro_double_await 的程序构造（见
+    // test_coro_double_await_three_segments 的体）。
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("t1", coro_task_tref(b, "文本")));
+    body.push_back(b.var_decl("t2", coro_task_tref(b, "文本")));
+    body.push_back(b.var_decl(
+        "x", b.tref("文本"), coro_await(b, b.ident("t1"))));
+    body.push_back(b.var_decl(
+        "y", b.tref("文本"), coro_await(b, b.ident("t2"))));
+    body.push_back(b.ret());
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    c->members.push_back(
+        coro_async_method(b, "取两标题", b.tref("空"), b.block(std::move(body))));
+    cu->classes.push_back(c);
+    BindingTable bindings;
+    IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+    check(r.ok && r.verified, "coro_dispatch_double_pipeline", r.detail);
+    if (!r.ok) return;
+    const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取两标题");
+    check(fn != nullptr, "coro_dispatch_double_fn_exists", r.dump);
+    if (fn == nullptr) return;
+    test_coro_state_dispatch_for(*fn, 3, "coro_dispatch_double");
+  }
+}
+
 // ---- 第 4 阶段 C14：调试与行号映射（设计稿 §6.7 / §12 C14 行）----
 //
 // 段首行：段 0 -> 方法体首语句行，段 k+1 -> 第 k 个等待点的恢复段首
@@ -4155,6 +4242,8 @@ int main() {
   test_coro_suspend_wrong_operand_type_reports_104();
   test_coro_suspend_bad_segment_reports_104();
   test_coro_fast_path_branch_structure();
+  // 第 4 阶段 C15：标号分发（补齐 §13.1 的分发断言）。
+  test_coro_state_dispatch();
   // 第 4 阶段 C14：调试与行号映射。
   test_coro_segment_lines();
   test_coro_frame_field_names_traceable();
