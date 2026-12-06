@@ -7,7 +7,7 @@
 //   // comment (whole line, or trailing after a declaration)
 //   @导入Java("android/app/Activity")        // file top level
 //   @异常映射("java/io/IOException", 2)       // file top level (stage-3 W2)
-//   @指代类("android/app/Activity")          // class header
+//   @指代类("android.app.Activity")          // class header
 //   @TiecodeClass("活动")                    // class header (alt. form)
 //   @TiecodeAlias("android/app/Activity")    // class header
 //   @输出名("Activity")                      // class / member header

@@ -32,6 +32,14 @@ std::string unquote(const std::string& s) {
     return s.substr(1, s.size() - 2);
   return s;
 }
+// Dots to JVM binary-name slashes (D-INT-100: `@指代类` 用 `.` 分隔，
+// 内部仍转 `/` 形态供 DEX/类查找用）。
+std::string dots_to_slashes(const std::string& s) {
+  std::string out = s;
+  for (char& c : out)
+    if (c == '.') c = '/';
+  return out;
+}
 std::string trim(const std::string& s) {
   size_t a = s.find_first_not_of(" \t\r");
   if (a == std::string::npos) return "";
@@ -278,7 +286,21 @@ void Sema::enter_file(SemaFile& file) {
       if (ann->name == "禁止创建对象") sym->no_create = true;
       if (ann->name == "指代类") {
         sym->kind = SymbolKind::BindingClass;
-        sym->binding_binary_name = unquote(annotation_string_arg(*ann, 0));
+        // D-INT-100：第 4 阶段把类路径分隔符从 `/` 改为 `.`（用户
+        // 2026-12-05 20:38 定，`/` 不适合）。`.` 形态转二进制名（`/`）
+        // 供 DEX/类查找；`/` 形态不再接受，报 TD-F-313（新码，全仓
+        // 无冲突，见 C-18）。
+        std::string ref = unquote(annotation_string_arg(*ann, 0));
+        if (ref.find('/') != std::string::npos) {
+          diags_.error("TD-F-313",
+                       "@指代类 类路径请用 . 分隔，如 android.webkit.WebView"
+                       "（不支持 /）",
+                       ann->range, file.file_path);
+          // 仍按原值登记二进制名，避免级联报错；编译因 TD-F-313 失败。
+          sym->binding_binary_name = ref;
+        } else {
+          sym->binding_binary_name = dots_to_slashes(ref);
+        }
       }
     }
     dispatch_annotations(cls.annotations, sym, cls.range, file.file_path,

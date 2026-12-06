@@ -555,7 +555,10 @@ int main(int argc, char** argv) {
         sig_params += to_type_name(parts[i]);
       }
       std::string sig_ret = to_type_name(ret);
-      std::string dt_text = "@指代类(\"" + cls->binary_name + "\")\n";
+      // D-INT-100：`@指代类` 类路径分隔符从 `/` 改为 `.`。
+      std::string dotted_name = cls->binary_name;
+      std::replace(dotted_name.begin(), dotted_name.end(), '/', '.');
+      std::string dt_text = "@指代类(\"" + dotted_name + "\")\n";
       dt_text += "类 测试类\n";
       dt_text += "  @TiecodeMethod(\"" + meth->name + "(" + sig_params +
                  "): " + sig_ret + "\")\n";
@@ -574,12 +577,19 @@ int main(int argc, char** argv) {
                 HasCode(dv2, "DT-211"),
             "dt: wrong method name -> DT-211");
       // R5: constructor declaration.
-      std::string ctor_text = "@指代类(\"" + cls->binary_name +
+      std::string ctor_text = "@指代类(\"" + dotted_name +
                               "\")\n类 测试类二\n  方法 创建()\n";
       Diagnostics dv3;
       Check(!validate_dt_text(ctor_text, "ctor.d.t", t, dv3) &&
                 HasCode(dv3, "DT-214"),
             "dt: constructor declaration -> DT-214");
+      // D-INT-100 负向：`.d.t` 里 `@指代类` 类路径用 `/` 分隔 → DT-233。
+      std::string slash_text =
+          "@指代类(\"" + cls->binary_name + "\")\n类 测试类三\n";
+      Diagnostics dv_slash;
+      Check(!validate_dt_text(slash_text, "slash.d.t", t, dv_slash) &&
+                HasCode(dv_slash, "DT-233"),
+            "dt: ref-class slash form -> DT-233");
       // Syntax error.
       Diagnostics dv4;
       Check(!validate_dt_text("这不是合法的声明行\n", "syn.d.t", t, dv4) &&

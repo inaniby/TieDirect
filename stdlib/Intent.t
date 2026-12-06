@@ -14,6 +14,6 @@
 // GPLv3 红线：只学设计，不复制、不翻译安卓基本库。
 包名 android.content
 
-@指代类("android/content/Intent")
+@指代类("android.content.Intent")
 类 Intent
 结束 类

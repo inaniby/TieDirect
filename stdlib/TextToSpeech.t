@@ -20,6 +20,6 @@
 // GPLv3 红线：只学设计，不复制、不翻译安卓基本库。
 包名 android.speech.tts
 
-@指代类("android/speech/tts/TextToSpeech")
+@指代类("android.speech.tts.TextToSpeech")
 类 TextToSpeech
 结束 类

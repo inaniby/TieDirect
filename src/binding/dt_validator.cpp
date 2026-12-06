@@ -264,6 +264,15 @@ bool validate_dt_text(const std::string& text, const std::string& path,
     }
     std::string binary_name;
     if (ref_class != nullptr) {
+      // D-INT-100：`@指代类` 类路径分隔符从 `/` 改为 `.`（用户
+      // 2026-12-05 20:38 定）。`/` 形态不再接受，报 DT-233（新码，
+      // 全仓无冲突）；仍转二进制名，避免级联报错。
+      if (ref_class->value.find('/') != std::string::npos) {
+        Report(diags, "DT-233",
+               "@指代类 类路径请用 . 分隔，如 android.webkit.WebView"
+               "（不支持 /）",
+               path, cls.line);
+      }
       binary_name = DotsToSlashes(ref_class->value);
     } else if (tiecode_class != nullptr) {
       if (output_name == nullptr && alias == nullptr) {

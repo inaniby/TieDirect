@@ -3673,12 +3673,13 @@ void test_java_hash_ref_java_typed_field_ok() {
   // P12b 正向：字段以 Java 指代类声明时，#引用赋给同类型 Java 变量
   // 合法（webview-demo 的 copy-to-local 形态；类型一致，无转换）。
   // 指代类（stdlib/WebView.t 同款）：包名 android.webkit + 类 WebView
-  // + @指代类("android/webkit/WebView")，使结绳限定名与 Java 限定名
+  // + @指代类("android.webkit.WebView")，使结绳限定名与 Java 限定名
   // 逐字一致；字段类型写简单名 WebView 即解析到该指代类。
+  // D-INT-100：分隔符从 `/` 改为 `.`。
   AstCompilationUnit* cu_lib = b.unit("android.webkit");
   ClassDecl* proxy = b.klass("WebView");
   AnnotationArg arg;
-  arg.value = b.lit_str("android/webkit/WebView");
+  arg.value = b.lit_str("android.webkit.WebView");
   proxy->annotations.push_back(b.annotation("指代类", {arg}));
   cu_lib->classes.push_back(proxy);
   AstCompilationUnit* cu = b.unit("示例");
@@ -3695,6 +3696,28 @@ void test_java_hash_ref_java_typed_field_ok() {
       run_sema_with_bindings(b, {{cu_lib, "WebView.t"}, {cu, "主.t"}},
                              bindings);
   check(r.ok, "java_hash_ref_java_typed_field_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+// D-INT-100 负向：`@指代类` 类路径用 `/` 分隔 → TD-F-313（`/` 不再
+// 接受，须改用 `.`，如 android.webkit.WebView）。
+void test_ref_class_slash_form_rejected() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = b.unit("android.webkit");
+  ClassDecl* proxy = b.klass("WebView");
+  AnnotationArg arg;
+  arg.value = b.lit_str("android/webkit/WebView");
+  proxy->annotations.push_back(b.annotation("指代类", {arg}));
+  cu_lib->classes.push_back(proxy);
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  cu->classes.push_back(c);
+  SemaResult r =
+      run_sema_with_bindings(b, {{cu_lib, "WebView.t"}, {cu, "主.t"}},
+                             bindings);
+  check(!r.ok && has_code(r.diags, "TD-F-313"),
+        "ref_class_slash_form_rejected",
         r.ok ? "" : dump_diags(r.diags));
 }
 
@@ -3901,6 +3924,7 @@ int main() {
   test_java_null_literal_no_type();  // 第 3 段 W11：P8
   test_java_hash_ref_subtype_no_implicit();  // 第 3 段 W11：P12
   test_java_hash_ref_java_typed_field_ok();  // 第 3 段 W11：P12b
+  test_ref_class_slash_form_rejected();  // D-INT-100：`/` 形态 → TD-F-313
   test_java_hash_ref_view_no_implicit();  // 第 3 段 W11：P4
   std::cout << "sema: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;

@@ -19,6 +19,6 @@
 // GPLv3 红线：只学设计，不复制、不翻译安卓基本库。
 包名 android.webkit
 
-@指代类("android/webkit/WebView")
+@指代类("android.webkit.WebView")
 类 WebView
 结束 类
