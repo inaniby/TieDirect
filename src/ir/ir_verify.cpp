@@ -18,6 +18,12 @@ constexpr const char* kTypeCode = "TD-I-103";
 // 第 4 阶段 C4：状态机降法失败（TD-I-104）——Suspend 位置/操作数非法、
 // 帧类字段缺失（设计稿 §11）。
 constexpr const char* kCoroCode = kCoroDiagLoweringFailed;
+// D-INT-102：载体字段重定向签名非法（TD-I-105）——td_activity_field_
+// get/set[_text] 的 (name_id, sig_id) 须指向字符串表里的非空串；
+// 空签名（任务<…> 字段曾因描述符返 "" 而 intern 空串）使运行时报
+// "activity field: bad name/sig id"、get 返 0 / set 空操作，调用点
+// 随后空引用 panic（V-C3）。
+constexpr const char* kFieldSigCode = "TD-I-105";
 
 bool is_numeric(const IrType& t) {
   switch (t.kind) {
@@ -1156,6 +1162,33 @@ struct Checker {
       error(instr.range, kTypeCode, "非空调用缺少结果值");
     } else if (!(instr.result.type == instr.signature.return_type)) {
       error(instr.range, kTypeCode, "调用结果类型与签名返回类型不一致");
+    }
+    // D-INT-102 (TD-I-105): 载体字段重定向的 (name_id, sig_id) 须指向
+    // 字符串表里的非空串。空签名在运行时只报 warning、get 返 0 /
+    // set 空操作，调用点随后空引用 panic；此处在编译期拦截。
+    if (instr.op == IrOp::CallNative &&
+        (instr.symbol == "td_activity_field_get" ||
+         instr.symbol == "td_activity_field_set" ||
+         instr.symbol == "td_activity_field_get_text" ||
+         instr.symbol == "td_activity_field_set_text")) {
+      for (size_t i = 0; i < 2; ++i) {
+        if (i >= instr.operands.size() ||
+            instr.operands[i].kind != IrValue::Kind::ConstInt) {
+          error(instr.range, kFieldSigCode,
+                "载体字段重定向第 " + std::to_string(i + 1) +
+                    " 个实参须为字符串表 id 常量");
+          continue;
+        }
+        int64_t id = instr.operands[i].int_value;
+        if (id < 0 ||
+            id >= static_cast<int64_t>(module.string_table.size()) ||
+            module.string_table[static_cast<size_t>(id)].empty()) {
+          error(instr.range, kFieldSigCode,
+                std::string("载体字段重定向") +
+                    (i == 0 ? "字段名" : "签名") +
+                    "为空或越界（D-INT-102：空签名致运行时 bad name/sig id）");
+        }
+      }
     }
   }
 };

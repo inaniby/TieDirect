@@ -84,6 +84,11 @@ IrType i32_type() {
   t.kind = IrTypeKind::I32;
   return t;
 }
+IrType i64_type() {
+  IrType t;
+  t.kind = IrTypeKind::I64;
+  return t;
+}
 IrType text_type() {
   IrType t;
   t.kind = IrTypeKind::Text;
@@ -2216,6 +2221,59 @@ void test_activity_this_field_carrier_ir() {
   }
 }
 
+// D-INT-102（TD-I-105）：载体字段重定向的 (name_id, sig_id) 为空串
+// 时 IR 校验器须拒收。手写模块：td_activity_field_get 的签名操作数
+// 指向字符串表里的空串（旧行为下任务<…> 字段即 intern 此形态）。
+void test_activity_field_empty_sig_td_i_105() {
+  IrModule m;
+  m.module_name = "test";
+  m.files = {"主.t"};
+  m.string_table.push_back("长任务外");
+  m.string_table.push_back("");  // 空签名：旧行为的任务字段形态
+  IrFunction fn;
+  fn.qualified_name = "示例.主窗口.开始长任务";
+  fn.signature.return_type = void_type();
+  fn.signature.name = "开始长任务";
+  fn.signature.qualified_name = fn.qualified_name;
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction call;
+  call.op = IrOp::CallNative;
+  call.symbol = "td_activity_field_get";
+  IrValue name_v = const_int(0);
+  IrValue sig_v = const_int(1);
+  call.operands.push_back(name_v);
+  call.operands.push_back(sig_v);
+  IrSignature csig;
+  csig.name = "td_activity_field_get";
+  csig.return_type.kind = IrTypeKind::I64;
+  csig.params.push_back(i32_type());
+  csig.params.push_back(i32_type());
+  call.signature = csig;
+  call.has_signature = true;
+  call.result = temp(0, i64_type());
+  call.range = make_range(0, 1, 1);
+  bb.instructions.push_back(call);
+  IrInstruction ret;
+  ret.op = IrOp::Return;
+  ret.range = make_range(0, 2, 1);
+  bb.instructions.push_back(ret);
+  fn.blocks.push_back(bb);
+  m.functions.push_back(fn);
+  Diagnostics diags;
+  bool ok = verify_ir(m, diags, nullptr);
+  check(!ok, "activity_field_empty_sig_td_i_105_rejected", "");
+  check(diags.first_error().code == "TD-I-105",
+        "activity_field_empty_sig_td_i_105_code",
+        diags.has_errors() ? diags.first_error().code : "(no error)");
+  // 正面对照：签名改为 "J" 后须通过。
+  m.string_table[1] = "J";
+  Diagnostics diags2;
+  check(verify_ir(m, diags2, nullptr),
+        "activity_field_valid_sig_td_i_105_passes",
+        diags2.has_errors() ? diags2.first_error().message : "");
+}
+
 void test_java_js_wrap_nested_td_i_102() {
   Builder b;
   BindingTable bindings = make_java_bindings();
@@ -3755,6 +3813,82 @@ ClassDecl* coro_task_class_decl(Builder& b) {
   return t;
 }
 
+// D-INT-102：任务<…> 类型活动字段在 native 方法里读写时，载体字段
+// 重定向的签名须为 "J"（原生句柄），且 IR 校验器（TD-I-105）须放行。
+// 旧行为：ir_type_descriptor(Task) 返 ""，重定向 intern 空签名、
+// 载体跳过该字段，运行时 GetFieldID 查不到（bad name/sig id）、
+// get 返 0，调用点随后空引用 panic（V-C3：开始长任务 main.t:182
+// `如果 本对象.长任务外.是否完成 则`）。
+void test_activity_task_field_carrier_sig_j() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  cu_lib->classes.push_back(act);
+  AstCompilationUnit* cu = b.unit("示例");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  cu->classes.push_back(coro_task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  VarDecl* task_decl = b.var_decl("长任务外", coro_task_tref(b, "空"));
+  task_decl->is_field = true;
+  c->members.push_back(task_decl);
+  // 异步方法：长任务等待者(): 空（体为空返回；调用点返回任务<空>）。
+  c->members.push_back(coro_async_method(
+      b, "长任务等待者", b.tref("空"), b.block1(b.ret())));
+  // 同步方法：本对象.长任务外 = 长任务等待者();
+  //           变量 完成 = 本对象.长任务外.是否完成;
+  auto* call_task = b.call(b.this_expr(), "长任务等待者");
+  auto* assign = b.mk<BinaryExpr>();
+  assign->op = BinaryOp::Assign;
+  assign->lhs = b.field(b.this_expr(), "长任务外");
+  assign->rhs = call_task;
+  auto* read_done = b.var_decl(
+      "完成", b.tref("逻辑型"),
+      b.field(b.field(b.this_expr(), "长任务外"), "是否完成"));
+  c->members.push_back(b.method(
+      "开始长任务", {}, nullptr,
+      b.block({b.expr_stmt(assign), read_done})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(
+      b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(r.ok, "activity_task_field_carrier_sig_j", r.detail);
+  if (!r.ok) return;
+  check(r.verified, "activity_task_field_carrier_sig_j_verify", r.detail);
+  check(r.dump.find("td_activity_field_get") != std::string::npos,
+        "activity_task_field_carrier_sig_j_get", r.detail);
+  check(r.dump.find("td_activity_field_set") != std::string::npos,
+        "activity_task_field_carrier_sig_j_set", r.detail);
+  // 两处重定向的签名操作数（字符串表 id）须解析为 "J"。
+  bool saw_get = false, saw_set = false;
+  for (const IrFunction& fn : r.module->functions) {
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::CallNative) continue;
+        if (in.symbol != "td_activity_field_get" &&
+            in.symbol != "td_activity_field_set")
+          continue;
+        if (in.operands.size() < 2 ||
+            in.operands[1].kind != IrValue::Kind::ConstInt)
+          continue;
+        int64_t id = in.operands[1].int_value;
+        if (id < 0 ||
+            id >= static_cast<int64_t>(r.module->string_table.size()))
+          continue;
+        if (r.module->string_table[static_cast<size_t>(id)] == "J") {
+          if (in.symbol == "td_activity_field_get") saw_get = true;
+          if (in.symbol == "td_activity_field_set") saw_set = true;
+        }
+      }
+    }
+  }
+  check(saw_get, "activity_task_field_carrier_sig_j_get_sig", r.detail);
+  check(saw_set, "activity_task_field_carrier_sig_j_set_sig", r.detail);
+}
+
 size_t coro_count_native_symbol(const IrFunction& fn,
                                 const std::string& symbol) {
   size_t n = 0;
@@ -4188,6 +4322,8 @@ int main() {
   test_java_bare_field_td_i_102();
   // D-INT-66：Activity 本对象字段读写走载体。
   test_activity_this_field_carrier_ir();
+  test_activity_task_field_carrier_sig_j();  // D-INT-102：任务字段以 J
+  test_activity_field_empty_sig_td_i_105();  // D-INT-102：TD-I-105
   test_java_js_wrap_nested_td_i_102();
   test_java_chained_call_td_i_102();
   test_java_char_to_string_td_i_103();  // 第 3 段 W11：P6

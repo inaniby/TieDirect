@@ -863,7 +863,10 @@ IrValue IrBuilder::emit_carrier_field_get(FuncState& st,
                                           const IrType& field_type,
                                           const SourceRange& range) {
   uint32_t name_id = intern_string(field_name);
-  std::string sig = ir_type_descriptor(field_type);
+  // D-INT-102: 载体字段描述符走 ir_carrier_field_descriptor——任务<…>
+  // 以 J（原生句柄）存放；ir_type_descriptor(Task) 返 ""，用它会使
+  // 运行时报 bad name/sig id、get 返 0（V-C3 崩溃根因）。
+  std::string sig = ir_carrier_field_descriptor(field_type);
   uint32_t sig_id = intern_string(sig);
   bool is_text = field_type.kind == IrTypeKind::Text;
   std::string helper =
@@ -900,7 +903,8 @@ void IrBuilder::emit_carrier_field_set(FuncState& st,
                                        const IrType& field_type, IrValue value,
                                        const SourceRange& range) {
   uint32_t name_id = intern_string(field_name);
-  std::string sig = ir_type_descriptor(field_type);
+  // D-INT-102：同 emit_carrier_field_get，任务<…> 以 J 存放。
+  std::string sig = ir_carrier_field_descriptor(field_type);
   uint32_t sig_id = intern_string(sig);
   bool is_text = field_type.kind == IrTypeKind::Text;
   std::string helper =

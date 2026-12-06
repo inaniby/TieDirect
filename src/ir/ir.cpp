@@ -259,6 +259,15 @@ std::string ir_type_descriptor(const IrType& t) {
   return "";
 }
 
+// D-INT-102: carrier-field descriptor (see ir.h). A 任务<…> value is a
+// native handle, so its carrier field is a J; ir_type_descriptor(Task)
+// stays "" (Task has no general DEX form: synthetic-class capture still
+// errors TD-D-107, $code Task-field access still errors).
+std::string ir_carrier_field_descriptor(const IrType& t) {
+  if (t.kind == IrTypeKind::Task) return "J";
+  return ir_type_descriptor(t);
+}
+
 std::string ir_signature_descriptor(const IrSignature& sig) {
   std::string out = "(";
   for (const IrType& p : sig.params) {

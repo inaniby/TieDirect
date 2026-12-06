@@ -643,6 +643,13 @@ static void test_activity_fields_materialized_on_carrier() {
   f_title.name = "标题";
   f_title.type = text_type();
   cls.fields.push_back(f_title);
+  // D-INT-102：任务<…> 类型活动字段以 J（原生句柄）物化在载体上；
+  // 旧行为（ir_type_descriptor 返 ""）跳过它，运行时 GetFieldID
+  // 查不到、td_activity_field_get/set 报 bad name/sig id。
+  IrField f_task;
+  f_task.name = "长任务外";
+  f_task.type.kind = IrTypeKind::Task;
+  cls.fields.push_back(f_task);
   IrField f_handle;
   f_handle.name = "句柄";
   f_handle.type.kind = IrTypeKind::Ptr;
@@ -678,15 +685,18 @@ static void test_activity_fields_materialized_on_carrier() {
       find_class(set, "com/example/ttsdemo/TieDirectActivity");
   CHECK(activity != nullptr);
   if (activity == nullptr) return;
-  // mNativeHandle + 语音 + 标题；句柄（Ptr）与计数（static）不物化。
-  CHECK(activity->fields.size() == 3);
+  // mNativeHandle + 语音 + 标题 + 长任务外（J）；句柄（Ptr）与计数
+  // （static）不物化。
+  CHECK(activity->fields.size() == 4);
   const CarrierField* voice = nullptr;
   const CarrierField* title = nullptr;
+  const CarrierField* task = nullptr;
   for (const CarrierField& f : activity->fields) {
     if (f.name == "语音") voice = &f;
     if (f.name == "标题") title = &f;
+    if (f.name == "长任务外") task = &f;
   }
-  CHECK(voice != nullptr && title != nullptr);
+  CHECK(voice != nullptr && title != nullptr && task != nullptr);
   if (voice != nullptr) {
     CHECK(voice->type == "Landroid/speech/tts/TextToSpeech;");
     CHECK(voice->access_flags == 0x1);  // ACC_PUBLIC
@@ -694,6 +704,10 @@ static void test_activity_fields_materialized_on_carrier() {
   if (title != nullptr) {
     CHECK(title->type == "Ljava/lang/String;");
     CHECK(title->access_flags == 0x1);
+  }
+  if (task != nullptr) {
+    CHECK(task->type == "J");
+    CHECK(task->access_flags == 0x1);
   }
 }
 

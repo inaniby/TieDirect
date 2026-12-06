@@ -705,6 +705,28 @@
     UI 线程（未实现）。修法须另立项（在载体里加 post 目标，或在
     运行时准备 UI 线程 ALooper 并泵它），不在本项内静默宣称已通。
 
+- **D-76** 任务<…> 类型活动字段的载体形态（D-INT-102；V-C3 崩溃
+  根因）：`ir_type_descriptor(Task)` 返 `""`（任务无通用 DEX
+  形态），故旧行为下两处同时失效——`emit_carrier_field_get/set`
+  把空串 intern 为 JNI 签名（运行时 `td_activity_field_resolve`
+  因空签名报 `activity field: bad name/sig id`、get 返 0 / set 空
+  操作）、DEX 载体字段物化因描述符为空跳过该字段。`开始长任务`
+  读 `本对象.长任务外` 得空任务，`是否完成` 判空后 panic
+  （main.t:182）。修法（针对性，不改全局描述符）：任务值是原生
+  堆指针（i64 句柄，`type_size_bytes(Task) == 8`），载体字段以 `J`
+  存放——新增 `ir_carrier_field_descriptor()`（Task → `"J"`，
+  其余同 `ir_type_descriptor`），`emit_carrier_field_get/set` 与
+  DEX 载体字段物化均走它；IR 校验器新增 **TD-I-105**：
+  `td_activity_field_get/set[_text]` 的 (name_id, sig_id) 须指向
+  字符串表里的非空串（编译期拦截空签名）。
+  - 不改全局描述符的既有约束（保住）：合成类捕获任务仍报
+    TD-D-107（`synth_classes.cpp` 的 `carrier_type_descriptor`
+    未改）、JS 接口 Task 参数仍因空描述符被拦、
+    `ir_signature_descriptor` 对 Task 参数仍返空。
+  - 已知局限：$code 里读写 `任务<…>` 类型活动字段仍报“字段类型
+    无 DEX 描述符”fail-closed（`field_type_descriptor` 未改，需
+    `is_wide(任务)` 与 DEX 寄存器分配联动，另立项）。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；

@@ -2794,7 +2794,9 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
     // 绳活动类在 DEX 里无 class_def，字段引用须落在载体上（字段
     // 引用改写见 ir_to_dalvik.cpp 的 field_declaring_class）。
     // public：$Code 持有类与载体不在同一包，private 不可访问。
-    // 无 DEX 描述符的类型（Task/Ptr）不物化；同名以后代（最派生）
+    // 无描述符的类型（Ptr）不物化；任务<…> 以 J（原生句柄）物化
+    // （D-INT-102：ir_type_descriptor(Task) 返 ""，若此处跳过则
+    // 载体无此字段，运行时 GetFieldID 查不到；同名以后代（最派生）
     // 为准。原生结构体字段与此是两份存储，本轮不同步（见报告）。
     {
       std::set<std::string> seen_field;
@@ -2806,7 +2808,7 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
         for (const IrField& f : ac->fields) {
           if (f.is_static) continue;
           if (!seen_field.insert(f.name).second) continue;
-          std::string desc = ir_type_descriptor(f.type);
+          std::string desc = ir_carrier_field_descriptor(f.type);
           if (desc.empty()) continue;
           CarrierField cf;
           cf.name = f.name;
