@@ -180,9 +180,21 @@
 - **D-52** 异步方法的虚表项保持源码签名（第 4 阶段 C4）：`IrClass.methods`
   不改——全部调用点都走热启动，该虚表项是死的；改它会改虚表槽位键
   （`name + signature.to_string()`），牵连既有虚表布局。
-- **D-53** `td_task_await_register` 返回 `T` 的调用约定（第 4 阶段 C4，
-  待 C5/C6 定）：`T` 为浮点（f32/f64）时返回值走哪个寄存器（C 函数
-  返回字 vs FP 寄存器）未定；C4 只发调用，不阻塞。
+- **D-53** `td_task_await_register` 返回 `T` 的调用约定（第 4 阶段
+  C4 留待，C5 定案）：`T` 走 AAPCS64 的自然返回寄存器——非浮点
+  （整数/指针/引用/逻辑型）在 x0；f32 在 s0、f64 在 d0。C 语言一个
+  符号只能有一种返回类型，故浮点 `T` 用按宽度分出的符号（C6 实现
+  三个入口，本体共享；`ir_builder.cpp` 的 `await_register_symbol`
+  按 `await_type` 选符号，两处登记点——段尾与恢复块——同款）：
+  `td_task_await_register`（非浮点 T）、
+  `td_task_await_register_f32`（T=f32，C 声明 `float ...(...)`）、
+  `td_task_await_register_f64`（T=f64，C 声明 `double ...(...)`）。
+  后端通用 `CallNative` 路径已按返回类型取 x0/s0/d0
+  （`calling_convention.cpp` 的 `layout_ret` + `move_call_result`），
+  三个符号都不用后端特判。未选的另一候选是“返回值恒走 x0（原值
+  位）”：它须给后端加位转换（GPR↔FPR 的 fmov 编码器尚无此形态，
+  且 D-INT-66 已明言浮点经 i64 位传“无位转换 op”而排除在载体字段
+  重定向之外），故否决。
 - **D-54** 异步方法的参数恒进帧（第 4 阶段 C4）：入口函数只接帧（单
   参数 `__frame`），参数槽位在 bb0 每次进入时从帧读出（段 0 与恢复
   同款）；挂起保存/恢复还原时参数与提升局部同款处理。
@@ -202,6 +214,23 @@
   `load/store_frame_field` 拆出 `_as` 变体（显式帧类名），热启动
   传被调方法的帧类名；单测 `coro_hot_start_param_store_frame_class`
   断言 `__live_本对象` 的 StoreField 标被调帧类。
+
+- **D-57** `Suspend` 的原生展开（第 4 阶段 C5）：展开只是返回序列
+  （`emit_epilogue`，即恢复调用方栈帧 + `ret`），不另发 helper
+  调用、不重存帧——帧保存（已提升局部 + `__state` 置下一段号）
+  已由 C4 的降法在 `Suspend` 之前以普通 `StoreField` 发出（见
+  `lower_await_stmt` 的慢速路径），原生侧复用通用字段读写；恢复
+  时入口函数按帧 `__state` 重新分发。`Suspend` 的操作数（被等任务/
+  下一段标号）原生侧不再读取，只由 `ir_verify` 核对（TD-I-104）；
+  驱动先跑 `verify_ir` 才进后端（`driver.cpp`），故后端可假定其良
+  构；直接驱动后端而绕过校验时，操作数不足仍报 TD-N-201（防静默
+  跳过，与 `Jump` 的缺操作数处理同款）。帧访问与热启动调用点
+  （`Alloc` + `td_task_new` + 参数进帧 + 同步 `Call` 入口函数）
+  均走既有通用路径（`emit_load/store_field` 按 `class_name` 取
+  `ClassLayout` 偏移；`emit_call` 按 `layout_args`/`layout_ret`），
+  C5 未加特判；帧字段偏移与 IR 布局一致由后端单测
+  `coro_suspend_emit_frame_offsets` 核对（`__state`@8 等，见
+  `tests/backend-aarch64/test_backend.cpp`）。
 
 ## 接口改动（相对设计草图）
 

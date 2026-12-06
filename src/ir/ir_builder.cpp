@@ -1438,8 +1438,9 @@ void IrBuilder::lower_function(const HirFunction& fn, IrFunction* out) {
 //   固定前缀初值）；td_task_complete(task)（结果已在帧 __result）；
 //   td_task_fail(task, code, msg)；td_task_await_register(awaited,
 //   waiter) -> T（被等任务已成功时直接回值且不登记；已失败/已取消
-//   时把同一错误/取消写进等待者帧并回占位值；未决时登记并回占位值）；
-//   td_task_is_done(task) -> Bool（是否已终态）。
+//   时把同一错误/取消写进等待者帧并回占位值；未决时登记并回占位值；
+//   浮点 T 按宽度分符号，见 await_register_symbol / DEVIATIONS.md
+//   D-53）；td_task_is_done(task) -> Bool（是否已终态）。
 
 void IrBuilder::add_frame_field(FuncState& st, const std::string& field,
                                 const IrType& type,
@@ -1525,6 +1526,30 @@ void IrBuilder::store_frame_field_as(FuncState& st, IrValue frame_value,
   instr.range = range;
   emit(st, instr);
 }
+
+namespace {
+
+// 第 4 阶段 C5（D-53 定案）：`td_task_await_register` 返回 T 的调用
+// 约定。T 走 AAPCS64 的自然返回寄存器：非浮点（整数/指针/引用/
+// 逻辑型）在 x0；f32 在 s0、f64 在 d0。C 语言一个符号只能有一种返回
+// 类型，故浮点 T 用按宽度分出的符号（C6 实现三个入口，本体共享）：
+//   td_task_await_register     — 非浮点 T（x0）
+//   td_task_await_register_f32 — T = f32（s0）
+//   td_task_await_register_f64 — T = f64（d0）
+// 后端的通用 CallNative 路径已按返回类型取 x0/s0/d0（layout_ret），
+// 故三个符号都不用后端特判。注意：await_type 为空（`等待` 不产值）
+// 时走非浮点符号（返回类型即 void，无寄存器可言）。
+std::string await_register_symbol(const IrType& await_type) {
+  if (await_type.kind == IrTypeKind::F32) {
+    return "td_task_await_register_f32";
+  }
+  if (await_type.kind == IrTypeKind::F64) {
+    return "td_task_await_register_f64";
+  }
+  return "td_task_await_register";
+}
+
+}  // namespace
 
 IrValue IrBuilder::emit_task_call(FuncState& st, const std::string& symbol,
                                   const IrType& result_type,
@@ -1872,8 +1897,8 @@ void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
   // 2. 登记依赖 + 取值。
   IrValue frame = load_frame(st, stmt.range);
   IrValue self = load_frame_field(st, frame, "__task", ptr_type(), stmt.range);
-  IrValue v = emit_task_call(st, "td_task_await_register", await_type,
-                             {task, self}, stmt.range);
+  IrValue v = emit_task_call(st, await_register_symbol(await_type),
+                             await_type, {task, self}, stmt.range);
   // 3. 本任务已取消 / 已失败（登记时运行时快速传播）-> 直接返回。
   emit_return_if_frame_cancelled(st, stmt.range);
   emit_return_if_frame_failed(st, stmt.range);
@@ -1923,8 +1948,8 @@ void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
       load_frame_field(st, frame3, task_field, task.type, stmt.range);
   IrValue self2 =
       load_frame_field(st, frame3, "__task", ptr_type(), stmt.range);
-  IrValue v2 = emit_task_call(st, "td_task_await_register", await_type,
-                              {task2, self2}, stmt.range);
+  IrValue v2 = emit_task_call(st, await_register_symbol(await_type),
+                              await_type, {task2, self2}, stmt.range);
   if (!await_is_void) store_local(st, await_slot, v2, stmt.range);
   jump_to(st, cont_bb, stmt.range);
   // 续行块：段 k+1 的体从这里继续。

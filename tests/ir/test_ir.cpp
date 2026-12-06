@@ -3170,6 +3170,64 @@ void test_coro_hot_start_emits_task_new() {
         "coro_hot_start_callee_is_single_segment_state_machine", r.dump);
 }
 
+// D-53 定案（第 4 阶段 C5）：`td_task_await_register` 返回 T 的调用
+// 约定——非浮点 T 用 `td_task_await_register`（x0）；f32 用
+// `td_task_await_register_f32`（s0）；f64 用
+// `td_task_await_register_f64`（d0）。每种 T 一个程序：单 `等待` 的
+// 异步方法，断言两处登记点（段尾 + 恢复块）的符号一致，且无其它
+// await_register 符号。
+IrPipeline coro_await_typed_program(Builder& b, const std::string& elem) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", coro_task_tref(b, elem)));
+  body.push_back(
+      b.var_decl("x", b.tref(elem.c_str()), coro_await(b, b.ident("t"))));
+  body.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "取数", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  return run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+}
+
+void test_coro_await_register_symbol_by_result_type() {
+  struct Case {
+    const char* elem;
+    const char* symbol;
+  };
+  const Case cases[] = {
+      {"文本", "td_task_await_register"},
+      {"整数", "td_task_await_register"},
+      {"单精度", "td_task_await_register_f32"},
+      {"双精度", "td_task_await_register_f64"},
+  };
+  for (const Case& c : cases) {
+    Builder b;
+    IrPipeline r = coro_await_typed_program(b, c.elem);
+    check(r.ok && r.verified, "coro_await_register_symbol_pipeline",
+          r.detail);
+    if (!r.ok) continue;
+    const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取数");
+    check(fn != nullptr, "coro_await_register_symbol_fn_exists", r.dump);
+    if (fn == nullptr) continue;
+    size_t n = 0;
+    bool other = false;
+    for (const IrBasicBlock& bb : fn->blocks)
+      for (const IrInstruction& in : bb.instructions)
+        if (in.op == IrOp::CallNative &&
+            in.symbol.rfind("td_task_await_register", 0) == 0) {
+          if (in.symbol == c.symbol) {
+            ++n;
+          } else {
+            other = true;
+          }
+        }
+    check(n == 2, "coro_await_register_symbol_two_sites", r.dump);
+    check(!other, "coro_await_register_symbol_no_other", r.dump);
+  }
+}
+
 int main() {
   test_greeting_pipeline();
   test_permission_builtin_lowering();
@@ -3255,6 +3313,8 @@ int main() {
   test_coro_suspend_bad_segment_reports_104();
   test_coro_fast_path_branch_structure();
   test_coro_hot_start_emits_task_new();
+  // 第 4 阶段 C5：D-53 调用约定（浮点 T 按宽度分符号）。
+  test_coro_await_register_symbol_by_result_type();
   std::cout << "ir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

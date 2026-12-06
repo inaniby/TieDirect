@@ -2622,6 +2622,512 @@ void test_js_trampoline_emit() {
 
 }  // namespace
 
+// 第 4 阶段 C5：协程 Suspend 的原生展开 + 帧访问 + 热启动调用点。
+//
+// 手写 IR，形态与 ir_builder 对下列程序的降法一致（见
+// tests/ir/test_ir.cpp 的 coro_single_await_program）：
+//   @异步方法 方法 取标题(): 空
+//       变量 问候: 文本 = "你好"（跨段使用 -> 进帧）
+//       变量 t: 任务<文本>（无初值 -> 空任务）
+//       变量 x: 文本 = 等待 t
+//       文本.输出(问候)
+//       返回
+// 入口函数 (帧) -> 空，blocks[0] 为状态分发；段 0 含登记依赖、取消/
+// 失败快查、快速路径分支与慢速路径（存 __await_task_0、置
+// __state=1、Suspend）；恢复块重登记后续行；落尾 td_task_complete +
+// 返回。另含一同步调用方（热启动：Alloc 帧 + td_task_new + 参数进
+// 帧 + 同步 Call 入口函数，返回任务）与一浮点登记调用方（D-53：
+// td_task_await_register_f32，返回 单精度）。
+//
+// 帧布局（§6.2 顺序，ClassLayout 规则：虚表 @0、字段自 8 起按自然
+// 对齐）：__state@8、__task@16、__err_code@24、__err_msg@32、
+// __cancelled@40、__home_sched@44、__live_本对象@48、__live_问候
+// @56、__await_task_0@64；对象大小 72。
+const char* kCoroEntry = "示例.应用.主窗口.取标题";
+const char* kCoroFrame = "示例.应用.主窗口.取标题$Frame";
+const char* kCoroCaller = "示例.应用.主窗口.启动取标题";
+const char* kCoroFloat = "示例.应用.主窗口.取浮点";
+
+IrType task_ty(const IrType& elem) {
+  IrType t;
+  t.kind = IrTypeKind::Task;
+  t.element = std::make_shared<IrType>(elem);
+  return t;
+}
+
+IrValue const_null(IrType type) {
+  IrValue v;
+  v.kind = IrValue::Kind::ConstNull;
+  v.type = type;
+  return v;
+}
+
+IrValue global_ref(const std::string& name) {
+  IrValue v;
+  v.kind = IrValue::Kind::GlobalRef;
+  v.type = ty(IrTypeKind::Ptr);
+  v.name = name;
+  return v;
+}
+
+IrInstruction jump_to(uint32_t target, SourceRange loc) {
+  IrInstruction j = instr(IrOp::Jump, loc);
+  j.operands = {const_int(target, ty(IrTypeKind::I32))};
+  return j;
+}
+
+IrInstruction branch_to(IrValue cond, uint32_t then_bb, uint32_t else_bb,
+                        SourceRange loc) {
+  IrInstruction b = instr(IrOp::Branch, loc);
+  b.operands = {cond, const_int(then_bb, ty(IrTypeKind::I32)),
+                const_int(else_bb, ty(IrTypeKind::I32))};
+  return b;
+}
+
+// True when `words` contains an unsigned-offset load/store with the
+// given opcode top bits (bits [31:22]) and scaled immediate.
+bool has_mem_imm(const std::vector<uint32_t>& words, uint32_t opcode,
+                 uint32_t scaled_imm) {
+  for (uint32_t w : words) {
+    if ((w & 0xFFC00000) == opcode && ((w >> 10) & 0xFFF) == scaled_imm) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<uint32_t> section_words(const ElfFile& elf,
+                                    const ElfSectionInfo& sec) {
+  std::vector<uint8_t> code = elf.section_bytes(sec);
+  std::vector<uint32_t> words;
+  for (size_t i = 0; i + 4 <= code.size(); i += 4) {
+    words.push_back(read_u32(code, i));
+  }
+  return words;
+}
+
+IrModule make_coro_module() {
+  IrModule mod = make_greeting_module();
+  const IrType window_ty = class_ty(kWindow);
+  const IrType frame_ty = class_ty(kCoroFrame);
+  const IrType text_ty = ty(IrTypeKind::Text);
+  const IrType task_text_ty = task_ty(text_ty);
+  const IrType ptr_ty = ty(IrTypeKind::Ptr);
+  const IrType i32_ty = ty(IrTypeKind::I32);
+  const IrType bool_ty = ty(IrTypeKind::Bool);
+  const IrType void_ty = ty(IrTypeKind::Void);
+  const SourceRange loc = range(0, 12);
+
+  // 帧类（§6.2 顺序；无 __result：方法返回 空）。
+  IrClass frame;
+  frame.qualified_name = kCoroFrame;
+  frame.fields = {IrField{"__state", i32_ty, false},
+                  IrField{"__task", ptr_ty, false},
+                  IrField{"__err_code", i32_ty, false},
+                  IrField{"__err_msg", text_ty, false},
+                  IrField{"__cancelled", bool_ty, false},
+                  IrField{"__home_sched", i32_ty, false},
+                  IrField{"__live_本对象", window_ty, false},
+                  IrField{"__live_问候", text_ty, false},
+                  IrField{"__await_task_0", task_text_ty, false}};
+  mod.classes.push_back(frame);
+
+  auto load_field = [&](std::vector<IrInstruction>& insts, uint32_t id,
+                        IrValue obj, const std::string& field, IrType type) {
+    IrInstruction ld = with_result(instr(IrOp::LoadField, loc), id, type);
+    ld.field_name = field;
+    ld.class_name = kCoroFrame;
+    ld.operands = {obj};
+    insts.push_back(ld);
+  };
+  auto store_field = [&](std::vector<IrInstruction>& insts, IrValue obj,
+                         const std::string& field, IrValue value) {
+    IrInstruction st = instr(IrOp::StoreField, loc);
+    st.field_name = field;
+    st.class_name = kCoroFrame;
+    st.operands = {obj, value};
+    insts.push_back(st);
+  };
+  auto load_local = [&](std::vector<IrInstruction>& insts, uint32_t id,
+                        uint32_t slot, IrType type) {
+    IrInstruction ld = with_result(instr(IrOp::LoadLocal, loc), id, type);
+    ld.slot = slot;
+    insts.push_back(ld);
+  };
+  auto store_local = [&](std::vector<IrInstruction>& insts, uint32_t slot,
+                         IrValue value) {
+    IrInstruction st = instr(IrOp::StoreLocal, loc);
+    st.slot = slot;
+    st.operands = {value};
+    insts.push_back(st);
+  };
+  auto native_call = [&](std::vector<IrInstruction>& insts, uint32_t id,
+                         const std::string& symbol, IrType ret,
+                         std::vector<IrType> params,
+                         std::vector<IrValue> operands) {
+    IrInstruction c = with_result(instr(IrOp::CallNative, loc), id, ret);
+    c.symbol = symbol;
+    c.signature = sig(ret, params);
+    c.has_signature = true;
+    c.operands = operands;
+    insts.push_back(c);
+  };
+  auto native_call_void = [&](std::vector<IrInstruction>& insts,
+                              const std::string& symbol,
+                              std::vector<IrType> params,
+                              std::vector<IrValue> operands) {
+    IrInstruction c = instr(IrOp::CallNative, loc);
+    c.symbol = symbol;
+    c.signature = sig(void_ty, params);
+    c.has_signature = true;
+    c.operands = operands;
+    insts.push_back(c);
+  };
+
+  // 入口函数：(帧) -> 空；槽位 0=__frame，1=本对象，2=问候，3=t，4=x。
+  IrFunction entry;
+  entry.qualified_name = kCoroEntry;
+  entry.class_name = kWindow;
+  entry.signature = sig(void_ty, {frame_ty});
+  entry.params = {IrParam{"__frame", frame_ty, 0}};
+  entry.locals = {IrLocal{"本对象", window_ty, 1},
+                  IrLocal{"问候", text_ty, 2},
+                  IrLocal{"t", task_text_ty, 3},
+                  IrLocal{"x", text_ty, 4}};
+  entry.range = loc;
+  entry.is_state_machine = true;
+  entry.state_machine_segments = 2;
+  {
+    // bb0：状态分发（__state==1 -> 恢复块 bb10，否则 bb1）。
+    std::vector<IrInstruction> insts = entry_stores(entry);
+    load_local(insts, 0, 0, frame_ty);
+    load_field(insts, 1, temp(0, frame_ty), "__live_本对象", window_ty);
+    store_local(insts, 1, temp(1, window_ty));
+    load_field(insts, 2, temp(0, frame_ty), "__state", i32_ty);
+    IrInstruction eq = with_result(instr(IrOp::Eq, loc), 3, bool_ty);
+    eq.operands = {temp(2, i32_ty), const_int(1, i32_ty)};
+    insts.push_back(eq);
+    insts.push_back(branch_to(temp(3, bool_ty), 10, 1, loc));
+    entry.blocks.push_back(block(0, insts));
+  }
+  {
+    // bb1：__state==0 -> 段 0（bb2），否则返回（bb15）。
+    std::vector<IrInstruction> insts;
+    load_local(insts, 4, 0, frame_ty);
+    load_field(insts, 5, temp(4, frame_ty), "__state", i32_ty);
+    IrInstruction eq = with_result(instr(IrOp::Eq, loc), 6, bool_ty);
+    eq.operands = {temp(5, i32_ty), const_int(0, i32_ty)};
+    insts.push_back(eq);
+    insts.push_back(branch_to(temp(6, bool_ty), 2, 15, loc));
+    entry.blocks.push_back(block(1, insts));
+  }
+  {
+    // bb2：段 0——问候初值、登记依赖、取消/失败快查。
+    std::vector<IrInstruction> insts;
+    native_call(insts, 7, "td_string_from_utf8", text_ty, {i32_ty},
+                {const_int(0, i32_ty)});
+    store_local(insts, 2, temp(7, text_ty));
+    store_local(insts, 3, const_null(task_text_ty));
+    load_local(insts, 8, 3, task_text_ty);
+    load_local(insts, 9, 0, frame_ty);
+    load_field(insts, 10, temp(9, frame_ty), "__task", ptr_ty);
+    native_call(insts, 11, "td_task_await_register", text_ty,
+                {task_text_ty, ptr_ty}, {temp(8, task_text_ty), temp(10, ptr_ty)});
+    load_local(insts, 12, 0, frame_ty);
+    load_field(insts, 13, temp(12, frame_ty), "__cancelled", bool_ty);
+    insts.push_back(branch_to(temp(13, bool_ty), 3, 4, loc));
+    entry.blocks.push_back(block(2, insts));
+  }
+  entry.blocks.push_back(block(3, {instr(IrOp::Return, loc)}));
+  {
+    // bb4：失败快查（__err_code != 0 -> 返回 bb5，否则 bb6）。
+    std::vector<IrInstruction> insts;
+    load_local(insts, 14, 0, frame_ty);
+    load_field(insts, 15, temp(14, frame_ty), "__err_code", i32_ty);
+    IrInstruction ne = with_result(instr(IrOp::Ne, loc), 16, bool_ty);
+    ne.operands = {temp(15, i32_ty), const_int(0, i32_ty)};
+    insts.push_back(ne);
+    insts.push_back(branch_to(temp(16, bool_ty), 5, 6, loc));
+    entry.blocks.push_back(block(4, insts));
+  }
+  entry.blocks.push_back(block(5, {instr(IrOp::Return, loc)}));
+  {
+    // bb6：快速路径（td_task_is_done -> bb7 快 / bb8 慢）。
+    std::vector<IrInstruction> insts;
+    native_call(insts, 17, "td_task_is_done", bool_ty, {task_text_ty},
+                {temp(8, task_text_ty)});
+    insts.push_back(branch_to(temp(17, bool_ty), 7, 8, loc));
+    entry.blocks.push_back(block(6, insts));
+  }
+  {
+    // bb7：快速路径——存值续行（bb9）。
+    std::vector<IrInstruction> insts;
+    store_local(insts, 4, temp(11, text_ty));
+    insts.push_back(jump_to(9, loc));
+    entry.blocks.push_back(block(7, insts));
+  }
+  {
+    // bb8：慢速路径——存被等任务 + 已提升局部、置段号、Suspend。
+    std::vector<IrInstruction> insts;
+    load_local(insts, 18, 0, frame_ty);
+    load_local(insts, 19, 1, window_ty);
+    store_field(insts, temp(18, frame_ty), "__live_本对象",
+                temp(19, window_ty));
+    load_local(insts, 20, 2, text_ty);
+    store_field(insts, temp(18, frame_ty), "__live_问候",
+                temp(20, text_ty));
+    store_field(insts, temp(18, frame_ty), "__await_task_0",
+                temp(8, task_text_ty));
+    store_field(insts, temp(18, frame_ty), "__state",
+                const_int(1, i32_ty));
+    IrInstruction susp = instr(IrOp::Suspend, loc);
+    susp.operands = {temp(8, task_text_ty), const_int(1, i32_ty)};
+    insts.push_back(susp);
+    entry.blocks.push_back(block(8, insts));
+  }
+  {
+    // bb9：续行——输出问候、标记完成、返回。
+    std::vector<IrInstruction> insts;
+    load_local(insts, 21, 2, text_ty);
+    IrInstruction print = instr(IrOp::CallBuiltin, loc);
+    print.symbol = "td_print";
+    print.signature = sig(void_ty, {text_ty});
+    print.has_signature = true;
+    print.operands = {temp(21, text_ty)};
+    insts.push_back(print);
+    load_local(insts, 22, 0, frame_ty);
+    load_field(insts, 23, temp(22, frame_ty), "__task", ptr_ty);
+    native_call_void(insts, "td_task_complete", {ptr_ty},
+                     {temp(23, ptr_ty)});
+    insts.push_back(instr(IrOp::Return, loc));
+    entry.blocks.push_back(block(9, insts));
+  }
+  {
+    // bb10：恢复块——取消快查（-> bb13 返回，否则 bb11）。
+    std::vector<IrInstruction> insts;
+    load_local(insts, 24, 0, frame_ty);
+    load_field(insts, 25, temp(24, frame_ty), "__cancelled", bool_ty);
+    insts.push_back(branch_to(temp(25, bool_ty), 13, 11, loc));
+    entry.blocks.push_back(block(10, insts));
+  }
+  {
+    // bb11：恢复块——失败快查（-> bb12 返回，否则 bb14）。
+    std::vector<IrInstruction> insts;
+    load_local(insts, 26, 0, frame_ty);
+    load_field(insts, 27, temp(26, frame_ty), "__err_code", i32_ty);
+    IrInstruction ne = with_result(instr(IrOp::Ne, loc), 28, bool_ty);
+    ne.operands = {temp(27, i32_ty), const_int(0, i32_ty)};
+    insts.push_back(ne);
+    insts.push_back(branch_to(temp(28, bool_ty), 12, 14, loc));
+    entry.blocks.push_back(block(11, insts));
+  }
+  entry.blocks.push_back(block(12, {instr(IrOp::Return, loc)}));
+  entry.blocks.push_back(block(13, {instr(IrOp::Return, loc)}));
+  {
+    // bb14：恢复块——还原已提升局部、重登记取值、续行（bb9）。
+    std::vector<IrInstruction> insts;
+    load_local(insts, 29, 0, frame_ty);
+    load_field(insts, 30, temp(29, frame_ty), "__live_本对象", window_ty);
+    store_local(insts, 1, temp(30, window_ty));
+    load_field(insts, 31, temp(29, frame_ty), "__live_问候", text_ty);
+    store_local(insts, 2, temp(31, text_ty));
+    load_field(insts, 32, temp(29, frame_ty), "__await_task_0",
+               task_text_ty);
+    load_field(insts, 33, temp(29, frame_ty), "__task", ptr_ty);
+    native_call(insts, 34, "td_task_await_register", text_ty,
+                {task_text_ty, ptr_ty},
+                {temp(32, task_text_ty), temp(33, ptr_ty)});
+    store_local(insts, 4, temp(34, text_ty));
+    insts.push_back(jump_to(9, loc));
+    entry.blocks.push_back(block(14, insts));
+  }
+  entry.blocks.push_back(block(15, {instr(IrOp::Return, loc)}));
+  mod.functions.push_back(entry);
+
+  // 热启动调用方：Alloc 帧 + td_task_new + 参数进帧 + 同步 Call 入口
+  // 函数，返回任务对象。
+  IrFunction caller;
+  caller.qualified_name = kCoroCaller;
+  caller.class_name = kWindow;
+  caller.signature = sig(task_text_ty, {}, true, window_ty);
+  caller.params = {IrParam{"本对象", window_ty, 0}};
+  caller.range = loc;
+  {
+    std::vector<IrInstruction> insts = entry_stores(caller);
+    IrInstruction alloc = with_result(instr(IrOp::Alloc, loc), 0, frame_ty);
+    alloc.class_name = kCoroFrame;
+    insts.push_back(alloc);
+    native_call(insts, 1, "td_task_new", task_text_ty, {frame_ty, ptr_ty},
+                {temp(0, frame_ty), global_ref(kCoroEntry)});
+    load_local(insts, 2, 0, window_ty);
+    store_field(insts, temp(0, frame_ty), "__live_本对象",
+                temp(2, window_ty));
+    IrInstruction call = instr(IrOp::Call, loc);
+    call.symbol = kCoroEntry;
+    call.signature = sig(void_ty, {frame_ty});
+    call.has_signature = true;
+    call.operands = {temp(0, frame_ty)};
+    insts.push_back(call);
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(1, task_text_ty)};
+    insts.push_back(ret);
+    caller.blocks = {block(0, insts)};
+  }
+  mod.functions.push_back(caller);
+
+  // 浮点登记调用方（D-53）：td_task_await_register_f32 返回 单精度。
+  // 空任务占位（仅断言调用/返回路径，不执行）。
+  IrFunction float_fn;
+  float_fn.qualified_name = kCoroFloat;
+  float_fn.class_name = kWindow;
+  float_fn.signature = sig(ty(IrTypeKind::F32), {}, true, window_ty);
+  float_fn.params = {IrParam{"本对象", window_ty, 0}};
+  float_fn.range = loc;
+  {
+    std::vector<IrInstruction> insts = entry_stores(float_fn);
+    native_call(insts, 0, "td_task_await_register_f32",
+                ty(IrTypeKind::F32), {ptr_ty, ptr_ty},
+                {const_null(ptr_ty), const_null(ptr_ty)});
+    IrInstruction ret = instr(IrOp::Return, loc);
+    ret.operands = {temp(0, ty(IrTypeKind::F32))};
+    insts.push_back(ret);
+    float_fn.blocks = {block(0, insts)};
+  }
+  mod.functions.push_back(float_fn);
+
+  auto method = [&](const std::string& name, IrSignature signature,
+                    uint32_t slot) {
+    IrMethodInfo info;
+    info.name = name;
+    info.signature = signature;
+    info.signature.name = name;
+    info.signature.qualified_name = std::string(kWindow) + "." + name;
+    info.vtable_slot = slot;
+    return info;
+  };
+  mod.classes[0].methods.push_back(
+      // D-52：异步方法的虚表项保持源码签名（() -> 空，实例方法），
+      // 不取入口函数的 (帧) -> 空签名。
+      method("取标题", sig(void_ty, {}, true, window_ty), 6));
+  mod.classes[0].methods.push_back(
+      method("启动取标题", sig(task_text_ty, {}, true, window_ty), 7));
+  mod.classes[0].methods.push_back(
+      method("取浮点", sig(ty(IrTypeKind::F32), {}, true, window_ty), 8));
+  return mod;
+}
+
+void test_coro_suspend_emit(const std::string& out_dir) {
+  IrModule mod = make_coro_module();
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  // TD-N-201 已拆除：含 Suspend 的程序可进后端，不再止于“暂不支持”。
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  std::vector<ElfSymbolInfo> syms = read_symbols(elf);
+
+  // 入口函数符号存在且为全局函数。
+  const std::string entry_sym = mangle_name(kCoroEntry);
+  bool found_entry = false;
+  for (const ElfSymbolInfo& s : syms) {
+    if (s.name == entry_sym) {
+      found_entry = true;
+      CHECK(s.bind == 1);  // STB_GLOBAL
+      CHECK(s.type == 2);  // STT_FUNC
+      CHECK(s.shndx != 0);
+    }
+  }
+  CHECK(found_entry);
+
+  const ElfSectionInfo* entry_text = elf.find(".text." + entry_sym);
+  CHECK(entry_text != nullptr);
+  if (entry_text != nullptr) {
+    std::vector<ElfReloc> relocs =
+        read_relocs(elf, ".rela" + entry_text->name);
+    bool saw_register = false, saw_done = false, saw_complete = false,
+         saw_str = false;
+    for (const ElfReloc& r : relocs) {
+      if (r.type == 283 /* R_AARCH64_CALL26 */ && r.sym < syms.size()) {
+        if (syms[r.sym].name == "td_task_await_register") {
+          saw_register = true;
+        }
+        if (syms[r.sym].name == "td_task_is_done") saw_done = true;
+        if (syms[r.sym].name == "td_task_complete") saw_complete = true;
+        if (syms[r.sym].name == "td_string_from_utf8") saw_str = true;
+      }
+    }
+    CHECK(saw_register);
+    CHECK(saw_done);
+    CHECK(saw_complete);
+    CHECK(saw_str);
+    // 帧字段偏移与 IR 布局一致（§6.2 顺序）：__state@8 的读写、
+    // __await_task_0@64 的读写；Suspend 展开为 ret（入口函数共 7 处
+    // 返回：6 处 Return + 1 处 Suspend）。
+    std::vector<uint32_t> words = section_words(elf, *entry_text);
+    CHECK(has_mem_imm(words, 0xB9800000, 2));  // ldrsw __state, [x, #8]
+    CHECK(has_mem_imm(words, 0xB9000000, 2));  // str __state, [x, #8]
+    CHECK(has_mem_imm(words, 0xF9400000, 8));  // ldr __await_task_0, [x, #64]
+    CHECK(has_mem_imm(words, 0xF9000000, 8));  // str __await_task_0, [x, #64]
+    size_t rets = 0;
+    for (uint32_t w : words) {
+      if (w == 0xD65F03C0) ++rets;  // ret
+    }
+    CHECK(rets == 7);
+  }
+
+  // 帧类虚表存在（Alloc 往帧首写虚表指针，段须存在）。
+  CHECK(elf.find(".data.rel.ro." + mangle_name(kCoroFrame) + ".vtable") !=
+        nullptr);
+
+  // 热启动调用方：CALL26 到 td_task_new 与入口函数；Alloc 的帧大小 72。
+  const ElfSectionInfo* caller_text =
+      elf.find(".text." + mangle_name(kCoroCaller));
+  CHECK(caller_text != nullptr);
+  if (caller_text != nullptr) {
+    std::vector<ElfReloc> relocs =
+        read_relocs(elf, ".rela" + caller_text->name);
+    bool saw_new = false, saw_entry = false;
+    for (const ElfReloc& r : relocs) {
+      if (r.type == 283 /* R_AARCH64_CALL26 */ && r.sym < syms.size()) {
+        if (syms[r.sym].name == "td_task_new") saw_new = true;
+        if (syms[r.sym].name == entry_sym) saw_entry = true;
+      }
+    }
+    CHECK(saw_new);
+    CHECK(saw_entry);
+    std::vector<uint32_t> words = section_words(elf, *caller_text);
+    bool saw_alloc_size = false;
+    for (uint32_t w : words) {
+      if (w == 0xD2800900) saw_alloc_size = true;  // movz x0, #72
+    }
+    CHECK(saw_alloc_size);
+  }
+
+  // 浮点登记调用（D-53）：td_task_await_register_f32 的 CALL26。
+  const ElfSectionInfo* float_text =
+      elf.find(".text." + mangle_name(kCoroFloat));
+  CHECK(float_text != nullptr);
+  if (float_text != nullptr) {
+    std::vector<ElfReloc> relocs =
+        read_relocs(elf, ".rela" + float_text->name);
+    bool saw_f32 = false;
+    for (const ElfReloc& r : relocs) {
+      if (r.type == 283 /* R_AARCH64_CALL26 */ && r.sym < syms.size() &&
+          syms[r.sym].name == "td_task_await_register_f32") {
+        saw_f32 = true;
+      }
+    }
+    CHECK(saw_f32);
+  }
+
+  // 写 coro.o：供外部反汇编抽查与 .so 链接检查（run_tests.py 外）。
+  if (!out_dir.empty()) {
+    write_file(out_dir + "/coro.o", obj.bytes);
+  }
+}
+
 int main(int argc, char** argv) {
   const std::string out_dir = argc > 1 ? argv[1] : "";
   test_calling_convention();
@@ -2646,6 +3152,7 @@ int main(int argc, char** argv) {
   test_activity_carrier_entry();  // D-INT-80: Activity 载体 JNI 入口
   test_permission_builtin_emit();
   test_js_trampoline_emit();
+  test_coro_suspend_emit(out_dir);  // 第 4 阶段 C5
   std::cout << "backend-aarch64: " << g_pass << " passed, " << g_fail
             << " failed\n";
   return g_fail == 0 ? 0 : 1;

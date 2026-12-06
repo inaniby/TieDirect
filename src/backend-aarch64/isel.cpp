@@ -1648,12 +1648,14 @@ class FunctionEmitter {
         return;
       }
       case IrOp::Suspend:
-        // 第 4 阶段 C4：Suspend 是状态机挂起点终结符，原生侧的展开
-        // （帧保存 + 返回序列，C5）未到；遇它即报错，不静默跳过。
-        report(kErrUnsupported,
-               "暂不支持：协程挂起点（Suspend）的原生展开在第 4 阶段 C5",
-               inst.range);
-        buf().udf();
+        // 第 4 阶段 C5：Suspend 是状态机挂起点终结符。C4 的降法已在
+        // Suspend 之前把已提升的局部变量与下一段号存进帧
+        // （StoreField 到帧字段），故原生展开只剩返回序列：恢复调用方
+        // 栈帧并返回调度器（热启动的同步 Call，或 td_task_resume 的
+        // 恢复调用）。操作数 [0]（被等任务）/[1]（下一段标号）只作
+        // ir_verify 的核对之用（TD-I-104），原生侧不再读取；恢复时
+        // 入口函数按帧 __state 重新分发（见 dispatch 块）。
+        emit_suspend(inst);
         return;
     }
     report(kErrUnsupported, "不支持的 IR 指令", inst.range);
@@ -2457,6 +2459,24 @@ class FunctionEmitter {
       } else {
         materialize_into(value, 0, false, 0);
       }
+    }
+    emit_epilogue();
+  }
+
+  // Suspend: the state machine's suspend terminator (stage-4 C5).
+  // The frame saves already happened in IR (StoreField before the
+  // Suspend), so the expansion is only the return sequence: restore
+  // the caller's frame and return to the scheduler. The operands
+  // ([0] awaited task, [1] next segment) are verified by ir_verify
+  // (TD-I-104) and are not read here; a malformed Suspend reaching
+  // isel directly (without verify_ir) is a backend diagnostic, never
+  // silently skipped.
+  void emit_suspend(const IrInstruction& inst) {
+    if (inst.operands.size() != 2) {
+      report(kErrUnsupported, "挂起点缺少操作数（被等任务、下一段标号）",
+             inst.range);
+      buf().udf();
+      return;
     }
     emit_epilogue();
   }
