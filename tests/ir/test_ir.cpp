@@ -3228,6 +3228,127 @@ void test_coro_await_register_symbol_by_result_type() {
   }
 }
 
+// D-58/D-62（第 4 阶段 C6）：帧 `__result` 在固定前缀之后；
+// `等待` 的保存（被等任务 + 已提升局部）与置段号在登记之前；
+// 慢速路径只剩 Suspend，不再写帧。
+void test_coro_await_save_before_register() {
+  Builder b;
+  IrPipeline r = coro_single_await_program(b);
+  check(r.ok && r.verified, "coro_await_save_before_register_pipeline",
+        r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取标题");
+  check(fn != nullptr, "coro_await_save_before_register_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  // 按块顺序线性扫描：第一个 td_task_await_register 之前须已出现
+  // __state 与 __await_task_0 的 StoreField。
+  bool saw_state = false, saw_await_task = false, saw_register = false;
+  bool order_ok = false;
+  for (const IrBasicBlock& bb : fn->blocks) {
+    for (const IrInstruction& in : bb.instructions) {
+      if (in.op == IrOp::StoreField && in.field_name == "__state")
+        saw_state = true;
+      if (in.op == IrOp::StoreField && in.field_name == "__await_task_0")
+        saw_await_task = true;
+      if (in.op == IrOp::CallNative &&
+          in.symbol.rfind("td_task_await_register", 0) == 0) {
+        saw_register = true;
+        order_ok = saw_state && saw_await_task;
+        break;
+      }
+    }
+    if (saw_register) break;
+  }
+  check(saw_register, "coro_await_save_before_register_found", r.dump);
+  check(order_ok, "coro_await_save_before_register_order", r.dump);
+  // 慢速路径（以 Suspend 结尾的块）不再写帧：只有 Suspend。
+  bool slow_ok = false;
+  for (const IrBasicBlock& bb : fn->blocks) {
+    if (!bb.instructions.empty() &&
+        bb.instructions.back().op == IrOp::Suspend) {
+      slow_ok = coro_count_op_in_block(bb, IrOp::StoreField) == 0;
+    }
+  }
+  check(slow_ok, "coro_await_slow_path_no_frame_store", r.dump);
+  // D-58：__result 在 __home_sched 之后；void T（取标题返回 空）
+  // 也占一个哑槽位（字段存在）。
+  const IrClass* frame =
+      coro_find_class(*r.module, "示例.主窗口.取标题$Frame");
+  check(frame != nullptr, "coro_await_save_before_register_frame_exists",
+        r.dump);
+  if (frame == nullptr) return;
+  int home_idx = -1, result_idx = -1;
+  for (size_t i = 0; i < frame->fields.size(); ++i) {
+    if (frame->fields[i].name == "__home_sched") home_idx = (int)i;
+    if (frame->fields[i].name == "__result") result_idx = (int)i;
+  }
+  check(result_idx > home_idx && home_idx >= 0,
+        "coro_frame_result_after_prefix", r.dump);
+}
+
+// D-59/D-61（第 4 阶段 C6）：@异步方法(独立线程=真) 的调用点发
+// td_task_new_dedicated（不是 td_task_new）；热启动调用点发
+// td_task_finish（终态则释放帧）。
+void test_coro_hot_start_dedicated_and_finish() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  // 独立线程的异步方法。
+  MethodDecl* ded = b.method("取数", {}, b.tref("整数"),
+                             b.block1(b.ret(b.lit(1))));
+  {
+    AnnotationArg arg;
+    arg.name = "独立线程";
+    auto* lit = b.mk<BoolLiteral>();
+    lit->value = true;
+    arg.value = lit;
+    ded->annotations.push_back(b.annotation("异步方法", {arg}));
+  }
+  c->members.push_back(ded);
+  // 普通异步方法。
+  c->members.push_back(coro_async_method(b, "取常数", b.tref("整数"),
+                                        b.block1(b.ret(b.lit(2)))));
+  std::vector<AstStmt*> body1;
+  body1.push_back(b.var_decl("x", b.tref("整数"),
+                             coro_await(b, b.call(b.this_expr(), "取数"))));
+  body1.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "用数", b.tref("空"), b.block(std::move(body1))));
+  std::vector<AstStmt*> body2;
+  body2.push_back(b.var_decl("y", b.tref("整数"),
+                             coro_await(b, b.call(b.this_expr(), "取常数"))));
+  body2.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "用数二", b.tref("空"), b.block(std::move(body2))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_hot_start_dedicated_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* ded_caller = coro_find_fn(*r.module, "示例.主窗口.用数");
+  check(ded_caller != nullptr, "coro_hot_start_dedicated_fn_exists",
+        r.dump);
+  if (ded_caller != nullptr) {
+    check(coro_has_native(*ded_caller, "td_task_new_dedicated"),
+          "coro_hot_start_dedicated_emits_new_dedicated", r.dump);
+    check(!coro_has_native(*ded_caller, "td_task_new"),
+          "coro_hot_start_dedicated_no_plain_new", r.dump);
+    check(coro_has_native(*ded_caller, "td_task_finish"),
+          "coro_hot_start_dedicated_emits_finish", r.dump);
+  }
+  const IrFunction* plain_caller =
+      coro_find_fn(*r.module, "示例.主窗口.用数二");
+  check(plain_caller != nullptr, "coro_hot_start_plain_fn_exists", r.dump);
+  if (plain_caller != nullptr) {
+    check(coro_has_native(*plain_caller, "td_task_new"),
+          "coro_hot_start_plain_emits_new", r.dump);
+    check(!coro_has_native(*plain_caller, "td_task_new_dedicated"),
+          "coro_hot_start_plain_no_dedicated_new", r.dump);
+    check(coro_has_native(*plain_caller, "td_task_finish"),
+          "coro_hot_start_plain_emits_finish", r.dump);
+  }
+}
+
 int main() {
   test_greeting_pipeline();
   test_permission_builtin_lowering();
@@ -3315,6 +3436,9 @@ int main() {
   test_coro_hot_start_emits_task_new();
   // 第 4 阶段 C5：D-53 调用约定（浮点 T 按宽度分符号）。
   test_coro_await_register_symbol_by_result_type();
+  // 第 4 阶段 C6：D-58/D-59/D-61/D-62。
+  test_coro_await_save_before_register();
+  test_coro_hot_start_dedicated_and_finish();
   std::cout << "ir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

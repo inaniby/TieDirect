@@ -2639,10 +2639,10 @@ void test_js_trampoline_emit() {
 // 帧 + 同步 Call 入口函数，返回任务）与一浮点登记调用方（D-53：
 // td_task_await_register_f32，返回 单精度）。
 //
-// 帧布局（§6.2 顺序，ClassLayout 规则：虚表 @0、字段自 8 起按自然
+// 帧布局（D-58 顺序，ClassLayout 规则：虚表 @0、字段自 8 起按自然
 // 对齐）：__state@8、__task@16、__err_code@24、__err_msg@32、
-// __cancelled@40、__home_sched@44、__live_本对象@48、__live_问候
-// @56、__await_task_0@64；对象大小 72。
+// __cancelled@40、__home_sched@44、__result@48（void T 的指针哑槽位）、
+// __live_本对象@56、__live_问候@64、__await_task_0@72；对象大小 80。
 const char* kCoroEntry = "示例.应用.主窗口.取标题";
 const char* kCoroFrame = "示例.应用.主窗口.取标题$Frame";
 const char* kCoroCaller = "示例.应用.主窗口.启动取标题";
@@ -2718,7 +2718,7 @@ IrModule make_coro_module() {
   const IrType void_ty = ty(IrTypeKind::Void);
   const SourceRange loc = range(0, 12);
 
-  // 帧类（§6.2 顺序；无 __result：方法返回 空）。
+  // 帧类（D-58 顺序；__result 为 void T 的指针哑槽位 @48）。
   IrClass frame;
   frame.qualified_name = kCoroFrame;
   frame.fields = {IrField{"__state", i32_ty, false},
@@ -2727,6 +2727,7 @@ IrModule make_coro_module() {
                   IrField{"__err_msg", text_ty, false},
                   IrField{"__cancelled", bool_ty, false},
                   IrField{"__home_sched", i32_ty, false},
+                  IrField{"__result", ptr_ty, false},
                   IrField{"__live_本对象", window_ty, false},
                   IrField{"__live_问候", text_ty, false},
                   IrField{"__await_task_0", task_text_ty, false}};
@@ -3062,14 +3063,14 @@ void test_coro_suspend_emit(const std::string& out_dir) {
     CHECK(saw_done);
     CHECK(saw_complete);
     CHECK(saw_str);
-    // 帧字段偏移与 IR 布局一致（§6.2 顺序）：__state@8 的读写、
-    // __await_task_0@64 的读写；Suspend 展开为 ret（入口函数共 7 处
+    // 帧字段偏移与 IR 布局一致（D-58 顺序）：__state@8 的读写、
+    // __await_task_0@72 的读写；Suspend 展开为 ret（入口函数共 7 处
     // 返回：6 处 Return + 1 处 Suspend）。
     std::vector<uint32_t> words = section_words(elf, *entry_text);
     CHECK(has_mem_imm(words, 0xB9800000, 2));  // ldrsw __state, [x, #8]
     CHECK(has_mem_imm(words, 0xB9000000, 2));  // str __state, [x, #8]
-    CHECK(has_mem_imm(words, 0xF9400000, 8));  // ldr __await_task_0, [x, #64]
-    CHECK(has_mem_imm(words, 0xF9000000, 8));  // str __await_task_0, [x, #64]
+    CHECK(has_mem_imm(words, 0xF9400000, 9));  // ldr __await_task_0, [x, #72]
+    CHECK(has_mem_imm(words, 0xF9000000, 9));  // str __await_task_0, [x, #72]
     size_t rets = 0;
     for (uint32_t w : words) {
       if (w == 0xD65F03C0) ++rets;  // ret
@@ -3081,7 +3082,7 @@ void test_coro_suspend_emit(const std::string& out_dir) {
   CHECK(elf.find(".data.rel.ro." + mangle_name(kCoroFrame) + ".vtable") !=
         nullptr);
 
-  // 热启动调用方：CALL26 到 td_task_new 与入口函数；Alloc 的帧大小 72。
+  // 热启动调用方：CALL26 到 td_task_new 与入口函数；Alloc 的帧大小 80。
   const ElfSectionInfo* caller_text =
       elf.find(".text." + mangle_name(kCoroCaller));
   CHECK(caller_text != nullptr);
@@ -3100,7 +3101,7 @@ void test_coro_suspend_emit(const std::string& out_dir) {
     std::vector<uint32_t> words = section_words(elf, *caller_text);
     bool saw_alloc_size = false;
     for (uint32_t w : words) {
-      if (w == 0xD2800900) saw_alloc_size = true;  // movz x0, #72
+      if (w == 0xD2800A00) saw_alloc_size = true;  // movz x0, #80
     }
     CHECK(saw_alloc_size);
   }

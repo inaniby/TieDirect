@@ -1420,8 +1420,8 @@ void IrBuilder::lower_function(const HirFunction& fn, IrFunction* out) {
 //
 // 异步方法 -> 帧类型 + 入口函数：
 //   帧 `<方法限定名>$Frame`（堆上结构体）：固定前缀（__state / __task /
-//   __result / __err_code / __err_msg / __cancelled / __home_sched，
-//   §6.2 顺序）+ 参数（`__live_<参数名>`，含 本对象）+ 跨段存活局部
+//   __err_code / __err_msg / __cancelled / __home_sched / __result，
+//   见 D-58 的顺序）+ 参数（`__live_<参数名>`，含 本对象）+ 跨段存活局部
 //   （`__live_<原名>__<n>`）+ 每 await 一点一个 `__await_task_<k>` +
 //   含 await 的循环/匹配的内部槽位（`__live_<槽位名>`）。
 //   入口函数签名 `(帧) -> 空`（单参数为帧对象）；blocks[0] 为状态
@@ -1433,14 +1433,17 @@ void IrBuilder::lower_function(const HirFunction& fn, IrFunction* out) {
 //   时直接取值、不登记依赖、不发 Suspend（同一段内执行）；已失败/
 //   已取消同样快速传播（登记时运行时把错误/取消写进本任务帧，
 //   随后检查即返回，不挂起）。
-//   helper 契约（C6 实现本体，见 DEVIATIONS.md D-48）：
+//   helper 契约（C6 实现本体，见 DEVIATIONS.md D-48/D-58–D-61）：
 //   td_task_new(frame, entry) -> Ptr（建任务、绑帧、置帧 __task 与
-//   固定前缀初值）；td_task_complete(task)（结果已在帧 __result）；
+//   固定前缀初值）；td_task_new_dedicated(frame, entry)（独立线程=真
+//   的调用点）；td_task_complete(task)（结果已在帧 __result）；
 //   td_task_fail(task, code, msg)；td_task_await_register(awaited,
 //   waiter) -> T（被等任务已成功时直接回值且不登记；已失败/已取消
 //   时把同一错误/取消写进等待者帧并回占位值；未决时登记并回占位值；
 //   浮点 T 按宽度分符号，见 await_register_symbol / DEVIATIONS.md
-//   D-53）；td_task_is_done(task) -> Bool（是否已终态）。
+//   D-53）；td_task_is_done(task) -> Bool（是否已终态）；
+//   td_task_resume(task)（恢复投递到归属调度器）；td_task_finish(task)
+//   （热启动调用点在同步执行第 0 段之后调，终态则释放帧）。
 
 void IrBuilder::add_frame_field(FuncState& st, const std::string& field,
                                 const IrType& type,
@@ -1709,7 +1712,9 @@ void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
     sm.promoted[kv.first] = pl;
   }
 
-  // 2. 结果类型与帧类（固定前缀按设计稿 §6.2 顺序）。
+  // 2. 结果类型与帧类（固定前缀按 D-58 顺序：__state / __task /
+  //    __err_code / __err_msg / __cancelled / __home_sched / __result——
+  //    __result 在固定前缀之后，且 void T 也占一个 8 字节槽位，见下）。
   const Type* result_type = fn.signature.return_type;
   sm.result_type = result_type;
   sm.result_is_void =
@@ -1726,11 +1731,20 @@ void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
   };
   add_fixed("__state", i32_type());
   add_fixed("__task", ptr_type());
-  if (!sm.result_is_void) add_fixed("__result", ir_type_from(result_type));
   add_fixed("__err_code", i32_type());
   add_fixed("__err_msg", text_type());
   add_fixed("__cancelled", bool_type());
   add_fixed("__home_sched", i32_type());
+  // D-58：__result 恒在固定前缀之后（类型为声明结果类型；void T 时
+  // 以指针占一个 8 字节哑槽位）。运行时按常量偏移读写前缀与 __result，
+  // 帧上无类型信息，故 __result 若插在前缀中间会使 __err_code 等偏移
+  // 随 T 的大小类变化（空 24 / 整数 28 / 文本 32），D-48 的“固定前缀
+  // 布局编译期已知”即不成立；void T 无 __result 时 complete/登记读
+  // __result 还会越过 48 字节帧尾。恒占槽位后前缀偏移恒为
+  // __state@8、__task@16、__err_code@24、__err_msg@32、__cancelled@40、
+  // __home_sched@44、__result@48，与 T 无关。
+  add_fixed("__result", sm.result_is_void ? ptr_type()
+                                           : ir_type_from(result_type));
 
   // 3. 入口函数：签名 (帧) -> 空；唯一参数 __frame 占槽位 0。
   IrFunction irfn;
@@ -1894,15 +1908,37 @@ void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
   // 1. 被等任务。
   IrValue task = lower_expr(*aw.object, st);
   if (failed_) return;
-  // 2. 登记依赖 + 取值。
   IrValue frame = load_frame(st, stmt.range);
   IrValue self = load_frame_field(st, frame, "__task", ptr_type(), stmt.range);
+  // 2. 先保存挂起状态（D-62）：被等任务 + 已提升局部 + 段号，一律在
+  // 登记之前写进帧。登记之后，被等任务的完成方 / 取消方可随时投递
+  // 恢复——恢复入口按帧 __state 分发；若保存与置段号留在登记之后，
+  // 恢复可能与慢速路径尾部（保存 + 置段号）并发执行：恢复读到旧段
+  // 号 0 会重跑第 0 段（用户代码重复执行），或读到保存一半的局部。
+  // 保存与登记之间无用户代码，局部值不变，故提前保存与慢速路径再
+  // 保存一次等价；提前置段号亦无害——__state 只在入口分发时读，
+  // 快速路径续行后 __state 仍为 k+1 不影响执行（再挂起时重写、
+  // 完成时置 -1）。登记之后到 Suspend 之间不再写帧（只有读标志、
+  // 查 is_done 与 Suspend 返回），恢复与尾部的并发即良性（D-60）。
+  std::string task_field = "__await_task_" + std::to_string(k);
+  add_frame_field(st, task_field, task.type, stmt.range);
+  if (failed_) return;
+  // 保存快照在切分时取（保存与恢复用同一快照，不一致即 TD-I-104）。
+  std::vector<FuncState::StateMachine::FrameSlot> snapshot =
+      snapshot_frame_entries(st);
+  store_frame_field(st, frame, task_field, task, stmt.range);
+  save_frame_entries(st, snapshot, stmt.range);
+  store_frame_field(st, frame, "__state",
+                    const_int(static_cast<int64_t>(k) + 1, i32_type(),
+                              stmt.range),
+                    stmt.range);
+  // 3. 登记依赖 + 取值。
   IrValue v = emit_task_call(st, await_register_symbol(await_type),
                              await_type, {task, self}, stmt.range);
-  // 3. 本任务已取消 / 已失败（登记时运行时快速传播）-> 直接返回。
+  // 4. 本任务已取消 / 已失败（登记时运行时快速传播）-> 直接返回。
   emit_return_if_frame_cancelled(st, stmt.range);
   emit_return_if_frame_failed(st, stmt.range);
-  // 4. 快速路径：被等任务已完成 -> 同一段内取值继续，不挂起。
+  // 5. 快速路径：被等任务已完成 -> 同一段内取值继续，不挂起。
   IrValue done = emit_task_call(st, "td_task_is_done", bool_type(), {task},
                                 stmt.range);
   uint32_t fast_bb = new_block(st, stmt.range);
@@ -1910,26 +1946,13 @@ void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
   uint32_t resume_bb = new_block(st, stmt.range);
   uint32_t cont_bb = new_block(st, stmt.range);
   sm.resume_blocks.push_back(resume_bb);
-  std::string task_field = "__await_task_" + std::to_string(k);
-  add_frame_field(st, task_field, task.type, stmt.range);
-  if (failed_) return;
-  // 保存快照在切分时取（保存与恢复用同一快照，不一致即 TD-I-104）。
-  std::vector<FuncState::StateMachine::FrameSlot> snapshot =
-      snapshot_frame_entries(st);
   emit_branch_to(st, done, fast_bb, slow_bb, stmt.range);
   // 快速路径：存值 -> 续行。
   st.current_block = fast_bb;
   if (!await_is_void) store_local(st, await_slot, v, stmt.range);
   jump_to(st, cont_bb, stmt.range);
-  // 慢速路径：保存被等任务 + 已提升局部 -> 置段号 -> 挂起。
+  // 慢速路径：只挂起（保存与置段号已在登记前完成，见第 2 步）。
   st.current_block = slow_bb;
-  IrValue frame2 = load_frame(st, stmt.range);
-  store_frame_field(st, frame2, task_field, task, stmt.range);
-  save_frame_entries(st, snapshot, stmt.range);
-  store_frame_field(st, frame2, "__state",
-                    const_int(static_cast<int64_t>(k) + 1, i32_type(),
-                              stmt.range),
-                    stmt.range);
   IrInstruction susp;
   susp.op = IrOp::Suspend;
   susp.operands.push_back(task);
@@ -1985,6 +2008,9 @@ IrValue IrBuilder::lower_async_call(const HirExpr& e, FuncState& st) {
   bool task_is_void = is_void(task_type);
 
   // 1. 帧 = Alloc(帧类)；任务 = td_task_new(帧, 入口函数)。
+  //    第 4 阶段 C6（D-59）：@异步方法(独立线程=真) 的调用点改发
+  //    td_task_new_dedicated（任务归属一条独立线程，每任务一线程；
+  //    标志在 sema 符号 is_async_dedicated_thread 上，见 sema.cpp C1）。
   IrInstruction alloc;
   alloc.op = IrOp::Alloc;
   alloc.class_name = frame_class_name;
@@ -1996,7 +2022,11 @@ IrValue IrBuilder::lower_async_call(const HirExpr& e, FuncState& st) {
   entry_ref.kind = IrValue::Kind::GlobalRef;
   entry_ref.type = ptr_type();
   entry_ref.name = entry_name;
-  IrValue task = emit_task_call(st, "td_task_new",
+  const std::string task_new_symbol =
+      (e.callee != nullptr && e.callee->is_async_dedicated_thread)
+          ? "td_task_new_dedicated"
+          : "td_task_new";
+  IrValue task = emit_task_call(st, task_new_symbol,
                                 task_is_void ? void_type() : task_type,
                                 {frame, entry_ref}, e.range);
   // 2. 参数进帧（接收者 + 实参，按签名顺序；HIR 调用实参已带转换，
@@ -2032,6 +2062,17 @@ IrValue IrBuilder::lower_async_call(const HirExpr& e, FuncState& st) {
   call.operands.push_back(frame);
   call.range = e.range;
   emit(st, call);
+  // 第 4 阶段 C6（D-61）：第 0 段同步执行完后调 td_task_finish——任务
+  // 若已终态（无等待、或首个等待即快速传播终态）则释放其帧；挂起时
+  // 无操作（帧留待恢复/终态）。恢复路径的帧释放在 td_task_resume 的
+  // 跑后清理；热启动路径无恢复包装，须由此补，否则首个等待即传播
+  // 终态的任务会在此漏一帧。语句位（e.type 为空、任务值已丢弃）时
+  // 从帧 __task 取任务指针。
+  IrValue finish_arg = task;
+  if (task_is_void)
+    finish_arg = load_frame_field_as(st, frame, frame_class_name, "__task",
+                                     ptr_type(), e.range);
+  emit_task_call(st, "td_task_finish", void_type(), {finish_arg}, e.range);
   // 4. 返回任务对象（语句位丢弃时 e.type 为空，任务即丢弃——
   //    fire-and-forget，td_task_new 仍以空返回发出）。
   if (task_is_void) return IrValue{};

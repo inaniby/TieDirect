@@ -72,6 +72,18 @@ ALLOWED_UNDEFINED = {
     "ANativeWindow_getFormat",
     "ANativeWindow_setBuffersGeometry",
     "ANativeWindow_lock", "ANativeWindow_unlockAndPost",
+    # 第 4 阶段 C6：调度器（pthread 在 glibc >= 2.34 与 bionic 里均在
+    # libc 内，无须 -lpthread；eventfd/sysconf/read/write/errno 亦属
+    # libc；ALooper_addFd/removeFd 是弱 libandroid 符号，NDK 链接时
+    # 由 -landroid 解析，与上列 ALooper_* 同款）。
+    "calloc", "eventfd", "sysconf", "read", "write",
+    "__errno_location", "__getauxval",
+    "pthread_cond_broadcast", "pthread_cond_destroy",
+    "pthread_cond_init", "pthread_cond_signal", "pthread_cond_wait",
+    "pthread_create", "pthread_detach", "pthread_join",
+    "pthread_mutex_destroy", "pthread_mutex_init", "pthread_mutex_lock",
+    "pthread_mutex_unlock", "pthread_self",
+    "ALooper_addFd", "ALooper_removeFd",
 }
 
 PASS = 0

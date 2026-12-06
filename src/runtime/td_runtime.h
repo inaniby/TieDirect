@@ -599,6 +599,144 @@ int32_t td_start_activity_for_result(void* handle, void* intent,
                                      int32_t event_no,
                                      int32_t request_code);
 
+// ---------------------------------------------------------------------------
+// 第 4 阶段 C6：协程运行时调度器（设计稿 stage4/STAGE4-CORO-DESIGN.md
+// §7、§10.1；决策 S4-C3/S4-C9/S4-C14/S4-C15；D-48/D-53/D-58–D-61）。
+//
+// 任务对象（TdTask，见 td_runtime.c）与状态机帧分离（S4-C7 (b1)）：
+// 任务对象是堆上句柄（状态/结果/错误/取消/等待者链表），帧由任务对象
+// 持有；任务终态时帧连带释放（结果已先抄进任务对象的 result_bits，
+// 等待者读任务对象、不读已释放的帧）。任务对象本身不回收（无 GC，
+// 与 TdString/TdArray 同款；指针归 Tie 代码持有，终态后仍可查
+// 是否完成/错误码）。
+//
+// 帧固定前缀（D-58：__result 移到固定前缀之后、且 void T 也占一个
+// 8 字节槽位，故以下偏移与 T 无关；运行时按常量偏移读写）：
+//   __state@8 (i32) / __task@16 (ptr) / __err_code@24 (i32) /
+//   __err_msg@32 (ptr) / __cancelled@40 (u8) / __home_sched@44 (i32) /
+//   __result@48 (T 大小；void T 为 8 字节哑槽位)。
+// ---------------------------------------------------------------------------
+
+// 取消码（S4-C9 (c) + D-46）：专用负值，与用户码（>= 0）与 @异常映射
+// 通用码 1 均不重叠。C7 单测断言其值满足约束。
+#define TD_TASK_CANCELLED (-1)
+
+// 归属调度器编号（S4-C3 (a1)+(b1)；帧 __home_sched 字段）：0 = UI 线程
+// （主线程）；1..N = 工作池线程编号（1 起，N = 在线 CPU 数）；
+// > N = 独立线程编号（每 独立线程=真 的任务一个，单调分配）。
+#define TD_TASK_HOME_UI 0
+
+// 状态机帧固定前缀字段偏移（D-58；与 T 无关，见本节首注释）。
+enum TdTaskFrameOffsets {
+  TD_TASK_FRAME_STATE = 8,       // __state i32（-1 = 已完成）
+  TD_TASK_FRAME_TASK = 16,       // __task ptr（所属任务对象）
+  TD_TASK_FRAME_ERR_CODE = 24,   // __err_code i32
+  TD_TASK_FRAME_ERR_MSG = 32,    // __err_msg ptr (TdString*)
+  TD_TASK_FRAME_CANCELLED = 40,  // __cancelled u8（逻辑型）
+  TD_TASK_FRAME_HOME_SCHED = 44, // __home_sched i32
+  TD_TASK_FRAME_RESULT = 48      // __result（T 大小；void T 占 8 字节）
+};
+
+// 任务终态（观测用；td_task_is_done 只报是否终态，不分终态种类）。
+enum TdTaskState {
+  TD_TASK_STATE_PENDING = 0,
+  TD_TASK_STATE_OK = 1,
+  TD_TASK_STATE_FAILED = 2,
+  TD_TASK_STATE_CANCELLED = 3
+};
+
+// 任务 helper（设计稿 §10.1 清单；调用约定见 DEVIATIONS.md D-48/D-53）。
+//   td_task_new(frame, entry) -> 任务对象：建任务、绑帧、置帧 __task 与
+//     固定前缀初值（__state=0、__err_code=0、__cancelled=假、
+//     __err_msg=空、__home_sched=当前调度器）；归属按调用点当前线程
+//     （S4-C3 (a1)）。帧/entry 为 NULL 时返回 NULL（平台任务占位除外，
+//     见 C9）。分配失败即 td_panic_alloc（fail-closed，与字符串构造同款）。
+//   td_task_new_dedicated(frame, entry)：同 td_task_new，但任务归属一条
+//     独立线程（S4-C14 (a)：每任务一线程；线程在首次恢复时起，用完即回收）。
+//     由编译器在 @异步方法(独立线程=真) 的调用点发出（见 D-59）。
+//   td_task_complete(task)：任务以值完成（结果已由状态机先写进帧
+//     __result，本函数把它抄进任务对象后释放帧）；唤醒等待者（恢复投递
+//     到各自的归属调度器）。终态任务上调用是无操作。
+//   td_task_fail(task, code, msg)：任务以失败完成（code >= 0 为用户码；
+//     msg 为借用的 TdString*，可为 NULL）；同样唤醒等待者。终态上无操作。
+//   td_task_cancel(task)：协作式取消（S4-C1 (a1)+(b1)+(c1)、D-60）：
+//     只置标志并立即把挂起中的任务转为已取消态（取消码
+//     TD_TASK_CANCELLED），唤醒其等待者；挂起中的任务另投递一次恢复，
+//     使其在恢复点感知取消后退出（运行中的段不受影响，跑完当前段才停）。
+//     返回 1 表本次调用成功把任务置为取消，0 表任务已终态/已取消。
+//   td_task_await_register(awaited, waiter) -> T：登记 waiter 为 awaited
+//     的等待者（D-53：非浮点 T 走 x0）；awaited 已成功时直接回值且不登记；
+//     已失败/已取消时把同一错误/取消写进 waiter 帧前缀并把 waiter 转为
+//     同一终态（唤醒 waiter 的等待者），回占位值 0；未决时登记并回占位值 0。
+//     waiter 已取消时取消优先（S4-C2 (a1)），不登记。awaited/waiter 任一
+//     为 NULL 时回 0 且不登记。
+//   td_task_await_register_f32/_f64：T = f32/f64 的同款入口（D-53；
+//     返回值走 s0/d0；本体与非浮点入口共享，见 td_runtime.c）。
+//   td_task_resume(task)：把任务的入口函数投递到其归属调度器执行
+//     （UI 线程 / 工作池 / 独立线程）；终态任务上是无操作（只做帧清理）。
+//     平台回调（C9/C13 的 nativeOnTaskEvent）经此恢复挂起任务。
+//   td_task_finish(task)：热启动调用点在同步执行第 0 段之后调（D-61）：
+//     任务若已终态则释放其帧（恢复路径的帧释放在 td_task_resume 的
+//     跑后清理；热启动路径无恢复包装，须由此补）；未终态时无操作。
+//   td_task_is_done(task)：任务是否已终态（成功/失败/取消任一）；
+//     NULL 任务报 1（无任务可等，视同已决——调用方不得对空任务等待）。
+//   td_task_home_sched(task)：观测用：任务的归属调度器编号；NULL 报 -1。
+void* td_task_new(void* frame, void* entry);
+void* td_task_new_dedicated(void* frame, void* entry);
+void td_task_complete(void* task);
+void td_task_fail(void* task, int32_t code, const TdString* msg);
+int32_t td_task_cancel(void* task);
+int64_t td_task_await_register(void* awaited, void* waiter);
+float td_task_await_register_f32(void* awaited, void* waiter);
+double td_task_await_register_f64(void* awaited, void* waiter);
+void td_task_resume(void* task);
+void td_task_finish(void* task);
+int32_t td_task_is_done(void* task);
+int32_t td_task_home_sched(void* task);
+// 观测用（任务<T> API 的运行时侧：是否成功/是否取消/错误码/错误信息
+// 由 C7 经此接线；C6 单测亦用此断言传播结果）：
+//   td_task_state(task)：TdTaskState（NULL 报 PENDING 之外的 -1）；
+//   td_task_error_code(task)：失败码（成功时 0；取消时
+//     TD_TASK_CANCELLED；NULL 报 0）；
+//   td_task_error_message(task)：失败信息（借用指针；无错误时 NULL）。
+int32_t td_task_state(void* task);
+int32_t td_task_error_code(void* task);
+const TdString* td_task_error_message(void* task);
+
+// 工作线程池（语义适配结绳 JVM_多线程.t 的 线程池 类固定池形态，
+// 见 td_runtime.c；只取语义对照，不搬运 JVM 形态源码——D-C1）。
+//   大小 = 在线 CPU 数（固定，不动态缩容）；线程惰性创建（首次投递时起）。
+//   td_task_pool_size()：池大小（在线 CPU 数，[1, 64] 夹取；测不到时 4）。
+//   td_task_pool_stop()：停止（JVM_多线程.t 的 停止固定线程池所有任务：
+//     不再接受新投递，存量恢复跑完后线程退出）。
+//   td_task_pool_wait_stopped()：等待完毕（JVM_多线程.t 的
+//     等待固定线程池执行完毕：等存量跑完、线程退出并 join）。
+//   td_task_pool_live_workers()：观测用：当前存活的工作线程数。
+//   td_task_dedicated_live_count()：观测用：当前存活的独立线程数。
+// 池停后又有投递时，恢复在投递线程内联执行（不复活池；停是关停路径，
+// 正常运行期不停池）。
+int32_t td_task_pool_size(void);
+void td_task_pool_stop(void);
+void td_task_pool_wait_stopped(void);
+int32_t td_task_pool_live_workers(void);
+int32_t td_task_dedicated_live_count(void);
+
+// UI 恢复投递（S4-C15 (a)：复用 ALooper + 新增恢复队列 + eventfd 唤醒）。
+//   td_task_drain_ui_resumes()：同步排空 UI 恢复队列（在调用线程上执行
+//     各任务的入口函数）。Android 上由挂在 UI looper 的 eventfd 回调自动
+//     调；宿主/无 looper 时由测试或宿主泵显式调。td_task_ui_queue_depth()
+//     为观测用：队列当前深度。
+void td_task_drain_ui_resumes(void);
+int32_t td_task_ui_queue_depth(void);
+
+// Test-only state reset: stop + join the pool (when started), drop the
+// queued UI resumes, and forget the recorded UI thread + dedicated
+// counter, so a later test in the same process starts from a clean
+// scheduler. Never called by app code. Does NOT free live task objects
+// (no GC; see the section header) and does NOT detach the calling
+// thread's JNI env.
+void td_test_reset_tasks(void);
+
 // Test-only state reset: drop the single-receiver registration (table
 // entry + held global ref) so a later test in the same process can
 // register again. Never called by app code; it does NOT unregister

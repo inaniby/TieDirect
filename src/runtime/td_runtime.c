@@ -37,10 +37,14 @@
 #include "td_runtime.h"
 #include "td_jni_cache.h"
 
+#include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -89,6 +93,14 @@ typedef struct ANativeActivity {
 } ANativeActivity;
 __attribute__((weak)) ALooper* ALooper_forThread(void);
 __attribute__((weak)) ALooper* ALooper_prepare(int opts);
+// 第 4 阶段 C6：UI 恢复投递（S4-C15 (a)）挂 eventfd 用的 ALooper_addFd /
+// ALooper_removeFd（宿主弱声明；Android 上走 <android/looper.h> 的强符号）。
+__attribute__((weak)) int ALooper_addFd(ALooper* looper, int fd, int ident,
+                                        int events,
+                                        int (*callback)(int fd, int events,
+                                                        void* data),
+                                        void* data);
+__attribute__((weak)) int ALooper_removeFd(ALooper* looper, int fd);
 __attribute__((weak)) void AInputQueue_attachLooper(
     AInputQueue* queue, ALooper* looper, int ident,
     int (*callback)(int fd, int events, void* data), void* data);
@@ -1421,6 +1433,15 @@ void* td_jni_cached_method(int32_t slot) {
 static ANativeActivity* g_td_activity = NULL;
 static ALooper* g_td_looper = NULL;
 static AInputQueue* g_td_input_queue = NULL;
+
+// 第 4 阶段 C6：调度器前向声明（本体在文件末尾的 C6 节；
+// td_input_init / td_activity_init / td_on_input_queue_created 调用）。
+//   td_task_record_ui_thread()：把当前线程记为 UI 线程（主线程，S4-C3
+//     (b1)）；只记第一次，后续调用无操作（重建实例不改 UI 线程身份）。
+//   td_task_ui_attach_looper(looper)：把 UI 恢复队列的 eventfd 挂到该
+//     looper 上（S4-C15 (a)）；无 looper 或宿主无 ALooper_addFd 时无操作。
+static void td_task_record_ui_thread(void);
+static void td_task_ui_attach_looper(void* looper);
 static volatile int g_td_finished = 0;
 static void* g_td_activity_handle = NULL;
 // D-INT-80: the Activity-carrier instance (android.app.Activity
@@ -1938,6 +1959,9 @@ void td_input_init(void* activity) {
   if (activity == NULL) return;
   ANativeActivity* act = (ANativeActivity*)activity;
   g_td_activity = act;
+  // 第 4 阶段 C6：ANativeActivity_onCreate 跑在主线程上（S4-C3 (b1)：
+  // 主线程即 UI 线程），记下它作任务归属的 UI 线程身份。
+  td_task_record_ui_thread();
   // D-INT-64: a second activity instance in the same process (relaunch
   // after BACK, or a new instance on top of a live one) must start
   // with a clean per-instance finish guard. The guard is process
@@ -2047,6 +2071,9 @@ int32_t td_activity_init(void* env, void* activity) {
   td_jni_init_cache();
   td_register_carrier_natives();
   td_register_js_methods();
+  // 第 4 阶段 C6：nativeOnActivityCreate 跑在主线程上（S4-C3 (b1)），
+  // 记下它作任务归属的 UI 线程身份（与 td_input_init 同款）。
+  td_task_record_ui_thread();
   td_log(0, "activity init ok");
   return 1;
 }
@@ -2062,6 +2089,10 @@ void td_on_input_queue_created(void* activity, void* queue) {
   g_td_looper = looper;
   AInputQueue_attachLooper((AInputQueue*)queue, looper, 1, td_on_input,
                            NULL);
+  // 第 4 阶段 C6：输入泵的 looper 也是 UI 恢复队列的 looper（S4-C15
+  // (a)：恢复队列挂同一 looper，不另起泵线程）。队列销毁时不摘 eventfd
+  // （looper 随线程存活，输入队列重建仍用同一 looper）。
+  td_task_ui_attach_looper(looper);
 }
 
 void td_on_input_queue_destroyed(void* activity, void* queue) {
@@ -4313,4 +4344,1032 @@ void td_test_reset_jni(void) {
     *kTdJniClassSlots[n] = NULL;
     *kTdJniMethodSlots[n] = NULL;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 第 4 阶段 C6：协程运行时调度器（设计稿 §7、§10.1；S4-C3/S4-C9/S4-C14/
+// S4-C15；D-48/D-53/D-58–D-61）。
+//
+// 线程池语义适配结绳 JVM_多线程.t 的 线程池 类固定池形态（D-C1：只取
+// 语义对照，不搬运 JVM 形态源码——它是结绳 JVM 目标的类，方法体是 Java
+// 形态，不能直接作原生运行时的线程池）：
+//   提交到固定线程池运行 -> td_task_resume 投递到工作池（惰性建池，
+//     大小 = 在线 CPU 数；池未建时首次投递建池，同 .t 的“空时建池”）；
+//   置固定线程池大小 -> 池大小取在线 CPU 数（固定，不动态缩容；
+//     .t 的“大小 <= 0 时取 availableProcessors()*2”不取——设计定死
+//     在线 CPU 数）；
+//   停止固定线程池所有任务 -> td_task_pool_stop（不再接受新投递，
+//     存量恢复跑完后线程退出，同 ExecutorService.shutdown()）；
+//   等待固定线程池执行完毕 -> td_task_pool_wait_stopped（join 全部
+//     工作线程，同 shutdown + awaitTermination）。
+// 缓存线程池（newCachedThreadPool，无界）不取：设计定固定池。
+//
+// 同步规则：任务状态与等待者链表只由一把全局锁 g_td_task_lock 保护；
+// 段执行（入口函数）不持任何任务锁；队列各有队列锁；调度器表由
+// g_td_sched_lock 保护。锁之间永不嵌套持锁（恢复时先放任务锁再投递），
+// 故无锁序问题。帧的跨线程字段（__cancelled/__err_code/__state 等）
+// 由运行时以原子写更新，入口函数以普通读读取（生成代码的读法；单字
+// 对齐访问在 AArch64/x86-64 上是良性的，见 D-60）。
+//
+// 帧生命周期（D-60）：帧由任务对象持有；任务终态时帧连带释放——
+// complete/fail 在终态转移时抄结果/错误进任务对象后释放帧；取消与
+// 错误传播的提前返回路径上，帧由 td_task_resume 的跑后清理或热启动
+// 调用点的 td_task_finish 释放。任务对象本身不回收（无 GC，与
+// TdString/TdArray 同款；指针归 Tie 代码持有，终态后仍可查
+// 是否完成/错误码）。
+// ---------------------------------------------------------------------------
+
+// ALOOPER_EVENT_INPUT 的值（looper.h：1）。宿主分支无该头文件，用常量。
+#define TD_LOOPER_EVENT_INPUT 1
+// UI 恢复队列挂 looper 用的 ident（输入泵用 1；恢复队列用 2）。
+#define TD_UI_RESUME_LOOPER_IDENT 2
+// 工作池大小夹取（在线 CPU 数；测不到时取后备值）。
+#define TD_TASK_POOL_MIN_THREADS 1
+#define TD_TASK_POOL_MAX_THREADS 64
+#define TD_TASK_POOL_SIZE_FALLBACK 4
+
+typedef struct TdTask TdTask;
+
+// 一条等待关系（waiter 在 awaited 的等待者链表里）。
+typedef struct TdWaiterNode {
+  TdTask* waiter;
+  struct TdWaiterNode* next;
+} TdWaiterNode;
+
+// 一条恢复投递（调度器队列里）。
+typedef struct TdResumeNode {
+  TdTask* task;
+  struct TdResumeNode* next;
+} TdResumeNode;
+
+// 独立线程通道（S4-C14 (a)：每任务一线程）。随任务对象永生、不释放
+// （任务对象本身不回收；通道里的互斥量/条件变量随进程存活，无
+// use-after-free——见 D-60）。
+typedef struct TdDedicatedChan {
+  pthread_t thread;
+  int started;  // 线程已起
+  int exited;   // 线程已退（此后再投递即丢弃，不再入队）
+  pthread_mutex_t lock;
+  pthread_cond_t cond;
+  TdResumeNode* head;
+  TdResumeNode* tail;
+} TdDedicatedChan;
+
+// 任务对象（S4-C7 (b1)：与帧分离；任务持帧指针）。
+struct TdTask {
+  int32_t state;            // TdTaskState（0 pending / 1 ok / 2 failed / 3 cancelled）
+  int32_t err_code;         // 失败码；取消时 TD_TASK_CANCELLED；成功时 0
+  const TdString* err_msg;  // 借用指针；无错误时 NULL
+  int64_t result_bits;      // 帧 __result 的原始 8 字节（complete 时抄入）
+  void* frame;              // 状态机帧（终态时释放，此后 NULL）
+  void (*entry)(void* frame);  // 状态机入口函数（帧) -> 空
+  int32_t home_sched;       // 归属调度器编号（0 UI / 1..N 池 / >N 独立线程）
+  int32_t dedicated;        // 独立线程任务（S4-C14）
+  TdTask* awaiting;         // 当前登记在其等待者链表里的被等任务（无则 NULL）
+  TdWaiterNode* waiters;    // 等待本任务的任务链表
+  TdDedicatedChan* ded;     // 独立线程通道（仅 dedicated 任务有）
+  // 挂起标志（D-62）：入口函数已 Suspend 返回、当前未在执行。由
+  // td_task_run_entry 跑后清理 / td_task_finish 在入口返回后（任务
+  // 仍 pending 时）置 1，由 run_entry 在调用入口前清 0；只在持
+  // g_td_task_lock 时读写。取消据此决定帧的释放方式：挂起中（入口
+  // 未在执行）可直接释放帧；运行中（入口在执行）不得释放、也不投递
+  // 恢复，帧由入口返回路径释放（见 td_task_cancel）。
+  int suspended;
+};
+
+// 任务状态与等待者链表的全局锁（段执行不持锁）。
+static pthread_mutex_t g_td_task_lock = PTHREAD_MUTEX_INITIALIZER;
+// 调度器表锁（UI 线程身份、工作池表、独立编号计数器、eventfd/looper 状态）。
+static pthread_mutex_t g_td_sched_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// 当前线程的归属编号（线程局部；工作池/独立线程入口处设置；主线程为 0
+// 即未设置，走下面的 UI 线程身份判定）。
+static _Thread_local int32_t g_td_thread_home = 0;
+
+// UI 线程身份（S4-C3 (b1)：主线程即 UI 线程）。
+static pthread_t g_td_ui_thread;
+static int g_td_ui_thread_set = 0;
+// 未知线程归属工作池时的轮询计数（须持 g_td_sched_lock）。
+static int32_t g_td_pool_rr = 0;
+
+// 帧固定前缀的读写（D-58：偏移与 T 无关）。写用原子操作（跨线程可见；
+// 入口函数侧以普通读读取，见本节首注释）。
+static void td_frame_set_i32(void* frame, int32_t off, int32_t v) {
+  __atomic_store_n((int32_t*)((char*)frame + off), v, __ATOMIC_RELEASE);
+}
+static void td_frame_set_ptr(void* frame, int32_t off, void* v) {
+  __atomic_store_n((void**)((char*)frame + off), v, __ATOMIC_RELEASE);
+}
+static void td_frame_set_u8(void* frame, int32_t off, uint8_t v) {
+  __atomic_store_n((uint8_t*)((char*)frame + off), v, __ATOMIC_RELEASE);
+}
+static int64_t td_frame_i64(const void* frame, int32_t off) {
+  return __atomic_load_n((const int64_t*)((const char*)frame + off),
+                         __ATOMIC_ACQUIRE);
+}
+
+// 前向声明（调度器投递函数定义在本节后半；td_task_resume 用）。
+static void td_task_ui_enqueue(TdTask* t);
+static void td_task_pool_enqueue(TdTask* t, int32_t home);
+static void td_task_dedicated_enqueue(TdTask* t);
+// 前向声明（池大小函数定义在本节后半；td_task_new_impl 用）。
+static int32_t td_task_pool_size_locked(void);
+// 独立线程编号计数器（首个为 N+1，N = 在线 CPU 数；单调分配，不复用）。
+static int32_t g_td_dedicated_next_home = 0;
+
+// 以下 *_locked helper 须在持 g_td_task_lock 时调用。
+// 从 awaited 的等待者链表里摘掉 waiter（不存在时无操作）。
+static void td_task_unlink_waiter_locked(TdTask* awaited, TdTask* waiter) {
+  if (awaited == NULL || waiter == NULL) return;
+  TdWaiterNode** p = &awaited->waiters;
+  while (*p != NULL) {
+    if ((*p)->waiter == waiter) {
+      TdWaiterNode* dead = *p;
+      *p = dead->next;
+      free(dead);
+      return;
+    }
+    p = &(*p)->next;
+  }
+}
+
+// 把 t 的等待者链表整条摘下并清掉各等待者的 awaiting 指针；返回链表头
+// （调用方在锁外逐个 resume；节点由 td_resume_list 释放）。
+static TdWaiterNode* td_task_take_waiters_locked(TdTask* t) {
+  TdWaiterNode* list = t->waiters;
+  t->waiters = NULL;
+  for (TdWaiterNode* n = list; n != NULL; n = n->next)
+    n->waiter->awaiting = NULL;
+  return list;
+}
+
+// 逐个恢复一串等待者（锁外调；节点在此释放）。
+static void td_resume_list(TdWaiterNode* list) {
+  while (list != NULL) {
+    TdWaiterNode* n = list;
+    list = list->next;
+    TdTask* w = n->waiter;
+    free(n);
+    td_task_resume(w);
+  }
+}
+
+// 在入口函数返回后做跑后清理：任务若已终态（完成/失败/取消传播的提前
+// 返回），释放仍留下的帧；挂起时帧留待下次恢复/终态。入口函数本身
+// 只经此函数调用（调度器三路 + 取消后的内联回退），热启动调用点
+// （生成代码直接 Call 入口）走 td_task_finish。
+static void td_task_run_entry(TdTask* t) {
+  if (t == NULL) return;
+  void (*entry)(void*) = NULL;
+  void* frame = NULL;
+  pthread_mutex_lock(&g_td_task_lock);
+  if (t->state != TD_TASK_STATE_PENDING) {
+    // 终态任务的入口不再运行；顺手释放终态转移后仍留下的帧（见
+    // D-62：取消只在挂起时直接释放帧，运行中取消的帧由入口返回路
+    // 径释放；此处是陈旧恢复投递的安全网——帧在取消时未必已释放，
+    // 入口此刻不在运行，故安全）。
+    if (t->frame != NULL) {
+      free(t->frame);
+      t->frame = NULL;
+    }
+    pthread_mutex_unlock(&g_td_task_lock);
+    return;
+  }
+  entry = t->entry;
+  frame = t->frame;
+  t->suspended = 0;  // 入口即将执行（D-62）
+  pthread_mutex_unlock(&g_td_task_lock);
+  if (entry == NULL || frame == NULL) return;  // 平台占位任务（C9）：无入口可跑
+  entry(frame);
+  pthread_mutex_lock(&g_td_task_lock);
+  if (t->state != TD_TASK_STATE_PENDING) {
+    // 已终态（完成/失败/取消传播的提前返回）：释放帧。
+    if (t->frame != NULL) {
+      free(t->frame);
+      t->frame = NULL;
+    }
+  } else {
+    // 仍 pending：入口已 Suspend 返回，当前未在执行（D-62）。
+    t->suspended = 1;
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
+}
+
+// 当前线程的归属编号（S4-C3 (a1)：以调用点当前线程为准）。须持
+// g_td_sched_lock。工作池/独立线程由线程局部变量直接给出；主线程
+// （UI 线程身份）给 0；未记录 UI 线程时，第一个创建任务的线程成为
+// UI 线程（宿主/测试路径：首个创建即主线程）；未知线程（JNI 回调
+// 线程等后台线程）归属工作池（轮询，见函数末尾与 D-60）。
+static int32_t td_task_current_home_locked(void) {
+  if (g_td_thread_home != 0) return g_td_thread_home;
+  pthread_t self = pthread_self();
+  if (g_td_ui_thread_set && pthread_equal(self, g_td_ui_thread))
+    return TD_TASK_HOME_UI;
+  if (!g_td_ui_thread_set) {
+    g_td_ui_thread = self;
+    g_td_ui_thread_set = 1;
+    return TD_TASK_HOME_UI;
+  }
+  // 未知线程（JNI 回调线程等后台线程）：归属工作池（轮询分配）。
+  // 若默认归属 UI 线程，工作池将永远 unreachable——没有任何代码先
+  // 在池线程上运行，池线程也就永远创建不出池归属的任务（见 D-60）。
+  // 后台线程创建的任务本就跑在后台（热启动在创建线程上），恢复回
+  // 池与其执行位置一致；UI 线程的任务不受影响（主线程必先被识别）。
+  int32_t pool_n = td_task_pool_size_locked();
+  int32_t home = (g_td_pool_rr % pool_n) + 1;
+  ++g_td_pool_rr;
+  return home;
+}
+
+static void td_task_record_ui_thread(void) {
+  pthread_mutex_lock(&g_td_sched_lock);
+  if (!g_td_ui_thread_set) {
+    g_td_ui_thread = pthread_self();
+    g_td_ui_thread_set = 1;
+  }
+  pthread_mutex_unlock(&g_td_sched_lock);
+}
+
+static void* td_task_new_impl(void* frame, void* entry, int dedicated) {
+  TdTask* t = (TdTask*)td_alloc(sizeof(TdTask));
+  if (t == NULL) td_panic_alloc(0, 0);
+  memset(t, 0, sizeof(*t));
+  t->state = TD_TASK_STATE_PENDING;
+  t->entry = (void (*)(void*))entry;
+  t->frame = frame;
+  if (dedicated) {
+    pthread_mutex_lock(&g_td_sched_lock);
+    int32_t pool_n = td_task_pool_size_locked();
+    if (g_td_dedicated_next_home <= pool_n)
+      g_td_dedicated_next_home = pool_n + 1;
+    t->home_sched = g_td_dedicated_next_home++;
+    pthread_mutex_unlock(&g_td_sched_lock);
+    t->dedicated = 1;
+    t->ded = (TdDedicatedChan*)td_alloc(sizeof(TdDedicatedChan));
+    if (t->ded == NULL) td_panic_alloc(0, 0);
+    memset(t->ded, 0, sizeof(*t->ded));
+    (void)pthread_mutex_init(&t->ded->lock, NULL);
+    (void)pthread_cond_init(&t->ded->cond, NULL);
+  } else {
+    pthread_mutex_lock(&g_td_sched_lock);
+    t->home_sched = td_task_current_home_locked();
+    pthread_mutex_unlock(&g_td_sched_lock);
+  }
+  if (frame != NULL) {
+    // 固定前缀初值（D-48/D-58）：帧刚由调用方 Alloc，尚未共享，
+    // 本线程独占写；跨线程可见性由原子写保证。
+    td_frame_set_i32(frame, TD_TASK_FRAME_STATE, 0);
+    td_frame_set_ptr(frame, TD_TASK_FRAME_TASK, t);
+    td_frame_set_i32(frame, TD_TASK_FRAME_ERR_CODE, 0);
+    td_frame_set_ptr(frame, TD_TASK_FRAME_ERR_MSG, NULL);
+    td_frame_set_u8(frame, TD_TASK_FRAME_CANCELLED, 0);
+    td_frame_set_i32(frame, TD_TASK_FRAME_HOME_SCHED, t->home_sched);
+  }
+  return t;
+}
+
+void* td_task_new(void* frame, void* entry) {
+  return td_task_new_impl(frame, entry, 0);
+}
+
+void* td_task_new_dedicated(void* frame, void* entry) {
+  return td_task_new_impl(frame, entry, 1);
+}
+
+// 终态转移（须持 g_td_task_lock；调用方保证 t 非 NULL 且未终态）。
+// 结果/错误先抄进任务对象（等待者读任务对象），再把帧 __state 置 -1
+// 并释放帧；等待者链表整条摘下，由调用方在锁外恢复。
+static void td_task_terminal_locked(TdTask* t, int32_t state, int32_t err_code,
+                                    const TdString* err_msg,
+                                    TdWaiterNode** out_waiters) {
+  t->state = state;
+  t->err_code = err_code;
+  t->err_msg = err_msg;
+  if (t->frame != NULL) {
+    if (state == TD_TASK_STATE_OK) {
+      // __result 在帧 +48（D-58：void T 也有 8 字节槽位，故总可读 8 字节）。
+      t->result_bits = td_frame_i64(t->frame, TD_TASK_FRAME_RESULT);
+    } else {
+      t->result_bits = 0;
+    }
+    td_frame_set_i32(t->frame, TD_TASK_FRAME_STATE, -1);
+    if (state == TD_TASK_STATE_FAILED) {
+      td_frame_set_i32(t->frame, TD_TASK_FRAME_ERR_CODE, err_code);
+      td_frame_set_ptr(t->frame, TD_TASK_FRAME_ERR_MSG, (void*)err_msg);
+    }
+    free(t->frame);
+    t->frame = NULL;
+  }
+  *out_waiters = td_task_take_waiters_locked(t);
+}
+
+void td_task_complete(void* task) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return;
+  TdWaiterNode* wake = NULL;
+  pthread_mutex_lock(&g_td_task_lock);
+  if (t->state != TD_TASK_STATE_PENDING) {
+    pthread_mutex_unlock(&g_td_task_lock);
+    return;
+  }
+  td_task_terminal_locked(t, TD_TASK_STATE_OK, 0, NULL, &wake);
+  pthread_mutex_unlock(&g_td_task_lock);
+  td_resume_list(wake);
+}
+
+void td_task_fail(void* task, int32_t code, const TdString* msg) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return;
+  TdWaiterNode* wake = NULL;
+  pthread_mutex_lock(&g_td_task_lock);
+  if (t->state != TD_TASK_STATE_PENDING) {
+    pthread_mutex_unlock(&g_td_task_lock);
+    return;
+  }
+  td_task_terminal_locked(t, TD_TASK_STATE_FAILED, code, msg, &wake);
+  pthread_mutex_unlock(&g_td_task_lock);
+  td_resume_list(wake);
+}
+
+int32_t td_task_cancel(void* task) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return 0;
+  TdWaiterNode* wake = NULL;
+  pthread_mutex_lock(&g_td_task_lock);
+  // S4-C1 (b1)+(c1)：已终态（含已失败）或已取消时本次调用无效，返回 0。
+  if (t->state != TD_TASK_STATE_PENDING) {
+    pthread_mutex_unlock(&g_td_task_lock);
+    return 0;
+  }
+  // D-62：取消立即把任务转为已取消态（挂起中被取消以已取消态完成；
+  // 运行中的段不受影响——段内不检查，下一恢复点才退出）。帧的释放
+  // 看入口是否在执行（suspended 标志）：挂起中（入口已 Suspend 返
+  // 回、当前未在执行）直接释放帧——不投递恢复（入口的取消退出段不
+  // 再运行；任务已终态，剩余代码本就不该跑）；运行中（入口在执行，
+  // 帧仍被读写）不得释放、也不投递恢复，帧由入口返回路径
+  // （run_entry 跑后清理 / td_task_finish）释放。旧设计“取消投递
+  // 一次恢复、td_task_resume 终态分支释放帧”是错的：释放可能发生在
+  // 入口仍在执行时（运行中取消的段内帧读写、热启动尾部写 __state），
+  // 即 use-after-free（单测场景 F/I 覆盖）。
+  t->state = TD_TASK_STATE_CANCELLED;
+  t->err_code = TD_TASK_CANCELLED;
+  t->err_msg = NULL;
+  t->result_bits = 0;
+  if (t->frame != NULL) {
+    td_frame_set_u8(t->frame, TD_TASK_FRAME_CANCELLED, 1);
+    td_frame_set_i32(t->frame, TD_TASK_FRAME_ERR_CODE, TD_TASK_CANCELLED);
+    td_frame_set_i32(t->frame, TD_TASK_FRAME_STATE, -1);
+  }
+  wake = td_task_take_waiters_locked(t);
+  if (t->awaiting != NULL) {
+    // 挂起中：从被等任务的等待者链表摘掉（此后完成被等任务不再唤醒）。
+    td_task_unlink_waiter_locked(t->awaiting, t);
+    t->awaiting = NULL;
+  }
+  if (t->suspended && t->frame != NULL) {
+    free(t->frame);
+    t->frame = NULL;
+    t->suspended = 0;
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
+  td_resume_list(wake);
+  return 1;
+}
+
+// 登记本体（D-48/D-53）：三入口共享。返回 int64 形态的结果值
+// （非浮点入口直接返回；f32/f64 入口取低 32/64 位重解释）。
+static int64_t td_await_register_impl(TdTask* awaited, TdTask* waiter) {
+  if (awaited == NULL || waiter == NULL) return 0;
+  if (awaited == waiter) {
+    td_log(1, "task await self: ignored");
+    return 0;
+  }
+  TdWaiterNode* wake = NULL;
+  int64_t result = 0;
+  pthread_mutex_lock(&g_td_task_lock);
+  // waiter 已终态（运行中被取消等）：不再登记，直接回占位值；
+  // 生成代码随后查帧取消/失败标志后返回。
+  if (waiter->state != TD_TASK_STATE_PENDING) {
+    pthread_mutex_unlock(&g_td_task_lock);
+    return 0;
+  }
+  if (awaited->state == TD_TASK_STATE_OK) {
+    // 已成功：直接回值且不登记（S4-C10 快速路径的运行时一半；
+    // 另一半在生成代码的 td_task_is_done 检查）。
+    result = awaited->result_bits;
+    pthread_mutex_unlock(&g_td_task_lock);
+    return result;
+  }
+  if (awaited->state == TD_TASK_STATE_FAILED ||
+      awaited->state == TD_TASK_STATE_CANCELLED) {
+    // 已失败/已取消：把同一错误/取消写进 waiter 帧前缀，并把 waiter
+    // 转为同一终态（取消优先于失败，见 S4-C2 (a1)——awaited 已取消即
+    // 走取消分支；waiter 本身已取消在函数首行已拦截）。生成代码随后
+    // 查帧标志后返回；waiter 的等待者在此唤醒（恢复时再传播）。
+    int cancelled = (awaited->state == TD_TASK_STATE_CANCELLED);
+    if (waiter->frame != NULL) {
+      if (cancelled) {
+        td_frame_set_u8(waiter->frame, TD_TASK_FRAME_CANCELLED, 1);
+        td_frame_set_i32(waiter->frame, TD_TASK_FRAME_ERR_CODE,
+                         TD_TASK_CANCELLED);
+      } else {
+        td_frame_set_i32(waiter->frame, TD_TASK_FRAME_ERR_CODE,
+                         awaited->err_code);
+        td_frame_set_ptr(waiter->frame, TD_TASK_FRAME_ERR_MSG,
+                         (void*)awaited->err_msg);
+      }
+      td_frame_set_i32(waiter->frame, TD_TASK_FRAME_STATE, -1);
+    }
+    waiter->state = cancelled ? TD_TASK_STATE_CANCELLED : TD_TASK_STATE_FAILED;
+    waiter->err_code = cancelled ? TD_TASK_CANCELLED : awaited->err_code;
+    waiter->err_msg = cancelled ? NULL : awaited->err_msg;
+    waiter->result_bits = 0;
+    wake = td_task_take_waiters_locked(waiter);
+    pthread_mutex_unlock(&g_td_task_lock);
+    td_resume_list(wake);
+    return 0;
+  }
+  // 未决：登记（幂等——已登记在同一 awaited 上时不再重复登记）。
+  if (waiter->awaiting == awaited) {
+    pthread_mutex_unlock(&g_td_task_lock);
+    return 0;
+  }
+  if (waiter->awaiting != NULL) {
+    // 防御：已登记在另一任务上（正常流程走不到——恢复块重登记前必先
+    // 被摘掉）；先摘掉旧登记再登新记。
+    td_task_unlink_waiter_locked(waiter->awaiting, waiter);
+    waiter->awaiting = NULL;
+  }
+  TdWaiterNode* node = (TdWaiterNode*)td_alloc(sizeof(TdWaiterNode));
+  if (node == NULL) td_panic_alloc(0, 0);
+  node->waiter = waiter;
+  node->next = awaited->waiters;
+  awaited->waiters = node;
+  waiter->awaiting = awaited;
+  pthread_mutex_unlock(&g_td_task_lock);
+  return 0;
+}
+
+int64_t td_task_await_register(void* awaited, void* waiter) {
+  return td_await_register_impl((TdTask*)awaited, (TdTask*)waiter);
+}
+
+float td_task_await_register_f32(void* awaited, void* waiter) {
+  int64_t bits = td_await_register_impl((TdTask*)awaited, (TdTask*)waiter);
+  float f;
+  memcpy(&f, &bits, sizeof(f));  // 低 32 位即 f32 位模式（小端）
+  return f;
+}
+
+double td_task_await_register_f64(void* awaited, void* waiter) {
+  int64_t bits = td_await_register_impl((TdTask*)awaited, (TdTask*)waiter);
+  double d;
+  memcpy(&d, &bits, sizeof(d));
+  return d;
+}
+
+void td_task_resume(void* task) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return;
+  int32_t home;
+  pthread_mutex_lock(&g_td_task_lock);
+  if (t->state != TD_TASK_STATE_PENDING) {
+    // 终态任务的恢复是无操作（D-62）：不释放帧——入口可能仍在执行
+    // （运行中被取消），帧由入口返回路径释放；也不入队（入口不再运行，
+    // 陈旧投递到 run_entry 时由其终态分支处理，帧已 NULL 即无操作）。
+    pthread_mutex_unlock(&g_td_task_lock);
+    return;
+  }
+  home = t->home_sched;
+  pthread_mutex_unlock(&g_td_task_lock);
+  if (home == TD_TASK_HOME_UI) {
+    td_task_ui_enqueue(t);
+    return;
+  }
+  int32_t pool_n = td_task_pool_size();
+  if (home >= 1 && home <= pool_n) {
+    td_task_pool_enqueue(t, home);
+    return;
+  }
+  // home > N：独立线程（S4-C14）。home <= 0 的异常值同样走独立通道
+  // 的内联回退（防御：归属编号损坏时不丢恢复）。
+  td_task_dedicated_enqueue(t);
+}
+
+void td_task_finish(void* task) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return;
+  pthread_mutex_lock(&g_td_task_lock);
+  if (t->state != TD_TASK_STATE_PENDING) {
+    if (t->frame != NULL) {
+      free(t->frame);
+      t->frame = NULL;
+    }
+  } else {
+    // 仍 pending：入口已 Suspend 返回，当前未在执行（D-62）。
+    t->suspended = 1;
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
+}
+
+int32_t td_task_is_done(void* task) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return 1;  // 无任务可等，视同已决（不挂起；见 D-60）
+  pthread_mutex_lock(&g_td_task_lock);
+  int done = (t->state != TD_TASK_STATE_PENDING);
+  pthread_mutex_unlock(&g_td_task_lock);
+  return done;
+}
+
+int32_t td_task_home_sched(void* task) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return -1;
+  pthread_mutex_lock(&g_td_task_lock);
+  int32_t home = t->home_sched;
+  pthread_mutex_unlock(&g_td_task_lock);
+  return home;
+}
+
+int32_t td_task_state(void* task) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return -1;
+  pthread_mutex_lock(&g_td_task_lock);
+  int32_t state = (int32_t)t->state;
+  pthread_mutex_unlock(&g_td_task_lock);
+  return state;
+}
+
+int32_t td_task_error_code(void* task) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return 0;
+  pthread_mutex_lock(&g_td_task_lock);
+  int32_t code = t->err_code;
+  pthread_mutex_unlock(&g_td_task_lock);
+  return code;
+}
+
+const TdString* td_task_error_message(void* task) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return NULL;
+  pthread_mutex_lock(&g_td_task_lock);
+  const TdString* msg = t->err_msg;
+  pthread_mutex_unlock(&g_td_task_lock);
+  return msg;
+}
+
+// ---------------------------------------------------------------------------
+// 工作线程池（固定大小 = 在线 CPU 数；语义见本节首注释的 .t 对照）。
+// ---------------------------------------------------------------------------
+
+typedef struct {
+  pthread_t thread;
+  int started;  // 线程已起
+  int stop;     // 停池：排空存量后退出
+  pthread_mutex_t lock;
+  pthread_cond_t cond;
+  TdResumeNode* head;
+  TdResumeNode* tail;
+} TdPoolWorker;
+
+static TdPoolWorker* g_td_pool_workers = NULL;  // N 项，惰性分配
+static int32_t g_td_pool_size = 0;              // 0 = 未算过
+static int32_t g_td_pool_live = 0;              // 存活工作线程数
+static int g_td_pool_stopped = 0;               // 停池后不再接受投递
+
+// 池大小（须持 g_td_sched_lock；首次调用时算出并缓存）。
+static int32_t td_task_pool_size_locked(void) {
+  if (g_td_pool_size <= 0) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < TD_TASK_POOL_MIN_THREADS) n = TD_TASK_POOL_SIZE_FALLBACK;
+    if (n > TD_TASK_POOL_MAX_THREADS) n = TD_TASK_POOL_MAX_THREADS;
+    g_td_pool_size = (int32_t)n;
+  }
+  return g_td_pool_size;
+}
+
+int32_t td_task_pool_size(void) {
+  pthread_mutex_lock(&g_td_sched_lock);
+  int32_t n = td_task_pool_size_locked();
+  pthread_mutex_unlock(&g_td_sched_lock);
+  return n;
+}
+
+int32_t td_task_pool_live_workers(void) {
+  pthread_mutex_lock(&g_td_sched_lock);
+  int32_t n = g_td_pool_live;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  return n;
+}
+
+static void* td_pool_worker_main(void* arg) {
+  intptr_t idx = (intptr_t)arg;
+  // 线程局部归属：本线程创建的任务归属本线程（S4-C3 (a1)）。
+  g_td_thread_home = (int32_t)idx + 1;
+  TdPoolWorker* w = &g_td_pool_workers[idx];
+  for (;;) {
+    pthread_mutex_lock(&w->lock);
+    while (w->head == NULL && !w->stop)
+      pthread_cond_wait(&w->cond, &w->lock);
+    if (w->head == NULL && w->stop) {
+      // 停池：存量已排空，退出（shutdown 语义）。
+      pthread_mutex_unlock(&w->lock);
+      break;
+    }
+    TdResumeNode* node = w->head;
+    w->head = node->next;
+    if (w->head == NULL) w->tail = NULL;
+    pthread_mutex_unlock(&w->lock);
+    TdTask* task = node->task;
+    free(node);
+    td_task_run_entry(task);
+  }
+  // 退出前 detach（§7.5：已 attach 的线程退出不 detach 会泄漏；
+  // 未调过 JNI 的线程上 detach 是无操作——只 detach 本线程 attach 过的）。
+  td_jni_detach_current_thread();
+  pthread_mutex_lock(&g_td_sched_lock);
+  --g_td_pool_live;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  return NULL;
+}
+
+// 惰性建池（首次投递时）。返回 1 表池可用，0 表池已停（调用方改走内联执行）。
+static int td_pool_ensure_started(void) {
+  pthread_mutex_lock(&g_td_sched_lock);
+  if (g_td_pool_stopped) {
+    pthread_mutex_unlock(&g_td_sched_lock);
+    return 0;
+  }
+  if (g_td_pool_workers != NULL) {
+    pthread_mutex_unlock(&g_td_sched_lock);
+    return 1;
+  }
+  int32_t n = td_task_pool_size_locked();
+  TdPoolWorker* workers = (TdPoolWorker*)calloc((size_t)n, sizeof(TdPoolWorker));
+  if (workers == NULL) {
+    pthread_mutex_unlock(&g_td_sched_lock);
+    td_panic_alloc(0, 0);
+  }
+  g_td_pool_workers = workers;
+  for (int32_t i = 0; i < n; ++i) {
+    (void)pthread_mutex_init(&workers[i].lock, NULL);
+    (void)pthread_cond_init(&workers[i].cond, NULL);
+  }
+  // 先发布表、再起线程（线程一启动就可能读自己的 worker 项）。
+  for (int32_t i = 0; i < n; ++i) {
+    int rc = pthread_create(&workers[i].thread, NULL, td_pool_worker_main,
+                            (void*)(intptr_t)i);
+    if (rc != 0) {
+      // 部分启动失败：已起的线程继续服务（池降级）；未起的槽位永不投递
+      // （投递时查 started，未起即内联执行，见 td_task_pool_enqueue）。
+      td_log(1, "task pool: worker %d failed to start (%d)", (int)i, rc);
+      continue;
+    }
+    workers[i].started = 1;
+    ++g_td_pool_live;
+  }
+  pthread_mutex_unlock(&g_td_sched_lock);
+  return 1;
+}
+
+static void td_task_pool_enqueue(TdTask* t, int32_t home) {
+  int32_t idx = home - 1;
+  if (!td_pool_ensure_started()) {
+    // 池已停：内联执行（不复活池；停是关停路径，正常运行期不停池）。
+    td_task_run_entry(t);
+    return;
+  }
+  // sched 锁持满整个入队：worker 表只在 sched 锁下释放（停池 join 后），
+  // 故 w 指针在入队期间有效。
+  pthread_mutex_lock(&g_td_sched_lock);
+  int started = (g_td_pool_workers != NULL && idx >= 0 &&
+                 idx < g_td_pool_size && g_td_pool_workers[idx].started);
+  if (!started) {
+    pthread_mutex_unlock(&g_td_sched_lock);
+    td_task_run_entry(t);  // 槽位未起（创建失败）：内联执行
+    return;
+  }
+  TdPoolWorker* w = &g_td_pool_workers[idx];
+  TdResumeNode* node = (TdResumeNode*)td_alloc(sizeof(TdResumeNode));
+  if (node == NULL) {
+    pthread_mutex_unlock(&g_td_sched_lock);
+    td_panic_alloc(0, 0);
+  }
+  node->task = t;
+  node->next = NULL;
+  pthread_mutex_lock(&w->lock);
+  if (w->tail != NULL) w->tail->next = node; else w->head = node;
+  w->tail = node;
+  pthread_cond_signal(&w->cond);
+  pthread_mutex_unlock(&w->lock);
+  pthread_mutex_unlock(&g_td_sched_lock);
+}
+
+void td_task_pool_stop(void) {
+  pthread_mutex_lock(&g_td_sched_lock);
+  if (g_td_pool_workers == NULL) {
+    g_td_pool_stopped = 1;
+    pthread_mutex_unlock(&g_td_sched_lock);
+    return;
+  }
+  g_td_pool_stopped = 1;
+  int32_t n = g_td_pool_size;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  for (int32_t i = 0; i < n; ++i) {
+    TdPoolWorker* w = &g_td_pool_workers[i];
+    if (!w->started) continue;
+    pthread_mutex_lock(&w->lock);
+    w->stop = 1;
+    pthread_cond_broadcast(&w->cond);
+    pthread_mutex_unlock(&w->lock);
+  }
+}
+
+void td_task_pool_wait_stopped(void) {
+  pthread_mutex_lock(&g_td_sched_lock);
+  TdPoolWorker* workers = g_td_pool_workers;
+  int32_t n = g_td_pool_size;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  if (workers == NULL) return;
+  for (int32_t i = 0; i < n; ++i) {
+    pthread_mutex_lock(&g_td_sched_lock);
+    int started = workers[i].started;
+    pthread_mutex_unlock(&g_td_sched_lock);
+    if (!started) continue;
+    pthread_join(workers[i].thread, NULL);
+    pthread_mutex_lock(&g_td_sched_lock);
+    workers[i].started = 0;
+    pthread_mutex_unlock(&g_td_sched_lock);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 独立线程（S4-C14 (a)：每任务一线程、用完即回收；恢复投递回该线程）。
+// 通道随任务对象永生（见 TdDedicatedChan 注释），故线程退出与投递
+// 之间无记录释放竞态；线程退出只标 exited + 排空残留节点。
+// ---------------------------------------------------------------------------
+
+static int32_t g_td_dedicated_live = 0;  // 存活独立线程数（原子增减）
+
+int32_t td_task_dedicated_live_count(void) {
+  return __atomic_load_n(&g_td_dedicated_live, __ATOMIC_ACQUIRE);
+}
+
+static void* td_dedicated_main(void* arg) {
+  TdTask* t = (TdTask*)arg;
+  g_td_thread_home = t->home_sched;  // 线程局部：本线程创建的任务归属此线程
+  TdDedicatedChan* chan = t->ded;
+  __atomic_add_fetch(&g_td_dedicated_live, 1, __ATOMIC_RELAXED);
+  for (;;) {
+    pthread_mutex_lock(&chan->lock);
+    while (chan->head == NULL)
+      pthread_cond_wait(&chan->cond, &chan->lock);
+    TdResumeNode* node = chan->head;
+    chan->head = node->next;
+    if (chan->head == NULL) chan->tail = NULL;
+    pthread_mutex_unlock(&chan->lock);
+    TdTask* task = node->task;
+    free(node);
+    td_task_run_entry(task);
+    if (td_task_is_done(task)) break;  // 任务终态 -> 线程回收
+  }
+  // 用完即回收：排空残留恢复（终态任务的无操作恢复），标退出，detach JNI。
+  pthread_mutex_lock(&chan->lock);
+  chan->exited = 1;
+  TdResumeNode* left = chan->head;
+  chan->head = NULL;
+  chan->tail = NULL;
+  pthread_mutex_unlock(&chan->lock);
+  while (left != NULL) {
+    TdResumeNode* n = left;
+    left = left->next;
+    free(n);
+  }
+  td_jni_detach_current_thread();
+  __atomic_sub_fetch(&g_td_dedicated_live, 1, __ATOMIC_RELAXED);
+  return NULL;
+}
+
+static void td_task_dedicated_enqueue(TdTask* t) {
+  TdDedicatedChan* chan = t->ded;
+  if (chan == NULL) {
+    // 无通道（归属编号损坏或非 dedicated 任务误入）：内联执行，不丢恢复。
+    td_task_run_entry(t);
+    return;
+  }
+  pthread_mutex_lock(&g_td_task_lock);
+  int spawn = !chan->started;
+  if (spawn) chan->started = 1;
+  pthread_mutex_unlock(&g_td_task_lock);
+  if (spawn) {
+    // 首次恢复时起线程（热启动已在调用线程跑完第 0 段；任务若在热启动
+    // 已完成则根本不会走到恢复，故此处起线程必有段可跑）。
+    int rc = pthread_create(&chan->thread, NULL, td_dedicated_main, (void*)t);
+    if (rc != 0) {
+      td_log(1, "task dedicated: thread create failed (%d), running inline",
+             rc);
+      pthread_mutex_lock(&g_td_task_lock);
+      chan->started = 0;
+      pthread_mutex_unlock(&g_td_task_lock);
+      td_task_run_entry(t);
+      return;
+    }
+    (void)pthread_detach(chan->thread);  // 用完即回收，无 join
+  }
+  TdResumeNode* node = (TdResumeNode*)td_alloc(sizeof(TdResumeNode));
+  if (node == NULL) td_panic_alloc(0, 0);
+  node->task = t;
+  node->next = NULL;
+  pthread_mutex_lock(&chan->lock);
+  if (chan->exited) {
+    // 线程已退：任务已终态，本恢复是无操作；节点直接丢弃（不入队）。
+    pthread_mutex_unlock(&chan->lock);
+    free(node);
+    return;
+  }
+  if (chan->tail != NULL) chan->tail->next = node; else chan->head = node;
+  chan->tail = node;
+  pthread_cond_signal(&chan->cond);
+  pthread_mutex_unlock(&chan->lock);
+}
+
+// ---------------------------------------------------------------------------
+// UI 恢复投递（S4-C15 (a)：复用 ALooper + 新增恢复队列 + eventfd 唤醒）。
+//
+// 恢复队列挂 UI 线程的 looper（输入泵的同一 looper；td_on_input_queue_
+// created 时挂接，td_task_resume 在 UI 线程首次恢复时若尚未挂接也试挂）。
+// td_task_resume 入队后写 eventfd 唤醒 looper；looper 回调排空队列，
+// 在 looper 线程（UI 线程）上执行各任务的入口函数。不另起泵线程。
+//
+// 已知局限（Activity 载体路径）：Activity 载体没有 NativeActivity 的
+// 输入队列、主线程也没有预备好的 native looper（Java Looper 不产生
+// ALooper），故该路径上无 looper 可挂、恢复只入队不唤醒，须由宿主
+// 显式调 td_task_drain_ui_resumes() 排空，或由后续项（C9/C13）经 JNI
+// post 到 UI 线程。本项不静默宣称该路径已通——见 DEVIATIONS.md D-60。
+// 宿主（无 libandroid）同款：无 looper，测试显式排空。
+// ---------------------------------------------------------------------------
+
+static pthread_mutex_t g_td_ui_queue_lock = PTHREAD_MUTEX_INITIALIZER;
+static TdResumeNode* g_td_ui_queue_head = NULL;
+static TdResumeNode* g_td_ui_queue_tail = NULL;
+static int g_td_ui_eventfd = -1;
+static void* g_td_ui_looper = NULL;  // ALooper*（eventfd 已挂到的 looper）
+
+void td_task_drain_ui_resumes(void) {
+  for (;;) {
+    pthread_mutex_lock(&g_td_ui_queue_lock);
+    TdResumeNode* node = g_td_ui_queue_head;
+    if (node != NULL) {
+      g_td_ui_queue_head = node->next;
+      if (g_td_ui_queue_head == NULL) g_td_ui_queue_tail = NULL;
+    }
+    pthread_mutex_unlock(&g_td_ui_queue_lock);
+    if (node == NULL) break;
+    TdTask* task = node->task;
+    free(node);
+    // 在调用线程（looper 回调时即 UI 线程）上执行入口函数。
+    td_task_run_entry(task);
+  }
+}
+
+int32_t td_task_ui_queue_depth(void) {
+  int32_t n = 0;
+  pthread_mutex_lock(&g_td_ui_queue_lock);
+  for (TdResumeNode* p = g_td_ui_queue_head; p != NULL; p = p->next) ++n;
+  pthread_mutex_unlock(&g_td_ui_queue_lock);
+  return n;
+}
+
+// eventfd 回调（ALooper 回调签名）：先排空 eventfd 计数器（水平触发下
+// 不读会忙循环），再排空 UI 恢复队列。
+static int32_t td_task_ui_resume_cb(int32_t fd, int32_t events, void* data) {
+  (void)events;
+  (void)data;
+  uint64_t buf;
+  for (;;) {
+    ssize_t n = read(fd, &buf, sizeof(buf));
+    if (n <= 0) break;  // EAGAIN（已空）或其它错误：停止读
+  }
+  td_task_drain_ui_resumes();
+  return 1;
+}
+
+static void td_task_ui_attach_looper(void* looper) {
+  if (looper == NULL) return;
+#ifndef __ANDROID__
+  if (ALooper_addFd == NULL) return;  // 宿主无 libandroid：不挂 looper
+#endif
+  pthread_mutex_lock(&g_td_sched_lock);
+  if (g_td_ui_looper == looper && g_td_ui_eventfd >= 0) {
+    pthread_mutex_unlock(&g_td_sched_lock);
+    return;
+  }
+  if (g_td_ui_eventfd < 0) {
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd < 0) {
+      td_log(1, "task ui: eventfd failed (%d)", errno);
+      pthread_mutex_unlock(&g_td_sched_lock);
+      return;
+    }
+    g_td_ui_eventfd = fd;
+  }
+  if (g_td_ui_looper != NULL && g_td_ui_looper != looper) {
+#ifndef __ANDROID__
+    if (ALooper_removeFd != NULL)
+      ALooper_removeFd((ALooper*)g_td_ui_looper, g_td_ui_eventfd);
+#else
+    ALooper_removeFd((ALooper*)g_td_ui_looper, g_td_ui_eventfd);
+#endif
+  }
+  int rc = ALooper_addFd((ALooper*)looper, g_td_ui_eventfd,
+                         TD_UI_RESUME_LOOPER_IDENT, TD_LOOPER_EVENT_INPUT,
+                         td_task_ui_resume_cb, NULL);
+  if (rc != 1) {
+    td_log(1, "task ui: ALooper_addFd failed (%d)", rc);
+    pthread_mutex_unlock(&g_td_sched_lock);
+    return;
+  }
+  g_td_ui_looper = looper;
+  pthread_mutex_unlock(&g_td_sched_lock);
+}
+
+// 写 eventfd 唤醒 looper（EINTR 重试；EAGAIN 即计数器已满——队列里已有
+// 待处理项，回调会排空，故忽略）。
+static void td_eventfd_wake(int fd) {
+  uint64_t one = 1;
+  ssize_t n;
+  do {
+    n = write(fd, &one, sizeof(one));
+  } while (n < 0 && errno == EINTR);
+}
+
+static void td_task_ui_wake(void) {
+  int fd;
+  pthread_mutex_lock(&g_td_sched_lock);
+  fd = g_td_ui_eventfd;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  if (fd >= 0) {
+    td_eventfd_wake(fd);
+    return;
+  }
+  // 无 eventfd：试着挂当前线程的 looper（UI 线程首次恢复时挂接；
+  // 工作池线程上 ALooper_forThread 一般为 NULL，不挂接）。
+  void* looper = NULL;
+#ifndef __ANDROID__
+  if (ALooper_forThread != NULL) looper = ALooper_forThread();
+#else
+  looper = ALooper_forThread();
+#endif
+  if (looper != NULL) {
+    td_task_ui_attach_looper(looper);
+    pthread_mutex_lock(&g_td_sched_lock);
+    fd = g_td_ui_eventfd;
+    pthread_mutex_unlock(&g_td_sched_lock);
+    if (fd >= 0) td_eventfd_wake(fd);
+  }
+}
+
+static void td_task_ui_enqueue(TdTask* t) {
+  TdResumeNode* node = (TdResumeNode*)td_alloc(sizeof(TdResumeNode));
+  if (node == NULL) td_panic_alloc(0, 0);
+  node->task = t;
+  node->next = NULL;
+  pthread_mutex_lock(&g_td_ui_queue_lock);
+  if (g_td_ui_queue_tail != NULL) g_td_ui_queue_tail->next = node;
+  else g_td_ui_queue_head = node;
+  g_td_ui_queue_tail = node;
+  pthread_mutex_unlock(&g_td_ui_queue_lock);
+  td_task_ui_wake();
+}
+
+void td_test_reset_tasks(void) {
+  // 停池并等线程退出（join），再清 UI 队列与调度器身份。测试内单线程
+  // 调；生产代码不调。任务对象不释放（无 GC，见本节首注释）。
+  td_task_pool_stop();
+  td_task_pool_wait_stopped();
+  pthread_mutex_lock(&g_td_ui_queue_lock);
+  TdResumeNode* q = g_td_ui_queue_head;
+  g_td_ui_queue_head = NULL;
+  g_td_ui_queue_tail = NULL;
+  pthread_mutex_unlock(&g_td_ui_queue_lock);
+  while (q != NULL) {
+    TdResumeNode* n = q;
+    q = q->next;
+    free(n);
+  }
+  pthread_mutex_lock(&g_td_sched_lock);
+  if (g_td_pool_workers != NULL) {
+    for (int32_t i = 0; i < g_td_pool_size; ++i) {
+      pthread_mutex_destroy(&g_td_pool_workers[i].lock);
+      pthread_cond_destroy(&g_td_pool_workers[i].cond);
+    }
+    free(g_td_pool_workers);
+    g_td_pool_workers = NULL;
+  }
+  g_td_pool_stopped = 0;
+  g_td_pool_live = 0;
+  g_td_ui_thread_set = 0;
+  g_td_dedicated_next_home = 0;
+  // eventfd/looper 保持（进程级资源；looper 仍是同一线程的 looper，
+  // 复用无妨）。UI 队列已排空。
+  pthread_mutex_unlock(&g_td_sched_lock);
 }

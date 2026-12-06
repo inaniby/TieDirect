@@ -22,10 +22,13 @@
 // last because it fills the 16-slot table.
 //
 // Usage: test_runtime   (prints "runtime: N passed, M failed")
+#define _DEFAULT_SOURCE  // usleep (第 4 阶段 C6 的轮询等待用）
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "runtime/td_jni_cache.h"
@@ -367,6 +370,11 @@ static int g_attach_count;
 // DetachCurrentThread call count.
 static int32_t g_get_env_ret = 0;
 static int32_t g_attach_ret = 0;
+// 第 4 阶段 C6：非主线程的 GetEnv 也报 JNI_EDETACHED（工作池/独立
+// 线程首次调 JNI 时走 attach）。置 1 时才生效；主线程的 GetEnv 恒
+// 成功（g_main_tid 在 setup_fake_jni 里记录，即调用它的主线程）。
+static int g_get_env_detach_nonmain = 0;
+static pthread_t g_main_tid;
 static void* g_attach_args = NULL;
 static int32_t g_attach_args_version = 0;
 static const char* g_attach_args_name = NULL;
@@ -1003,6 +1011,10 @@ static int32_t fake_get_env(void* vm, void** env, int32_t version) {
   (void)version;
   ++g_get_env_count;
   if (g_get_env_ret != 0) return g_get_env_ret;
+  // 第 4 阶段 C6：工作池/独立线程模式下，非主线程视为未 attach。
+  if (g_get_env_detach_nonmain &&
+      !pthread_equal(pthread_self(), g_main_tid))
+    return -2;  // JNI_EDETACHED
   *env = g_fake_jni_env_obj;
   return 0;  // JNI_OK
 }
@@ -1036,6 +1048,8 @@ static int32_t fake_detach(void* vm) {
 }
 
 static void setup_fake_jni(void) {
+  // 第 4 阶段 C6：主线程身份（fake_get_env 的非主线程模式用）。
+  g_main_tid = pthread_self();
   memset(g_env_table, 0, sizeof(g_env_table));
   g_env_table[6] = fake_find_class;
   g_env_table[15] = fake_exception_occurred;
@@ -4540,6 +4554,604 @@ static void test_activity_carrier_js_w83(void) {
   td_test_reset_activity();
 }
 
+// ---------------------------------------------------------------------------
+// 第 4 阶段 C6：运行时调度器（td_task_* helper + 工作池 + 独立线程 +
+// UI 恢复投递）。入口函数按生成代码的形态写：读帧 __state 分发，段 0
+// 调 td_task_await_register 登记/取快值，未决则置下一段号后 return
+// （Suspend），恢复段再登记取终值后完成自己。测试在主线程上热启动
+// （直接调入口函数），再由主线程/另一线程完成被等任务、显式排空 UI
+// 队列，断言恢复的线程。帧由测试 calloc 64 字节，运行时在终态时释放
+// （complete/fail 转移时、恢复跑后清理、td_task_finish），故测试在
+// 终态后不再读帧（只读任务对象与共享状态）。
+// ---------------------------------------------------------------------------
+
+// 64 字节测试帧（固定前缀 48 + __result 8 + 8 余量），按 TD_TASK_FRAME_*
+// 偏移读写。
+static void* c6_make_frame(void) { return calloc(1, 64); }
+
+static int32_t c6_frame_i32(void* frame, int off) {
+  int32_t v;
+  memcpy(&v, (char*)frame + off, 4);
+  return v;
+}
+
+static void c6_frame_set_i32(void* frame, int off, int32_t v) {
+  memcpy((char*)frame + off, &v, 4);
+}
+
+static void* c6_frame_ptr(void* frame, int off) {
+  void* v;
+  memcpy(&v, (char*)frame + off, sizeof(void*));
+  return v;
+}
+
+static void c6_entry_noop(void* frame) { (void)frame; }
+
+// C6 共享状态（入口函数与测试主线之间；入口在任意线程上跑，只写
+// 自己的槽位，测试主线轮询读——单字对齐访问，见 D-60）。
+static void* g_c6_awaited;
+static void* g_c6_awaited2;
+static int64_t g_c6_wait_result;
+static float g_c6_wait_f32;
+static double g_c6_wait_f64;
+static int g_c6_wait_runs;
+static pthread_t g_c6_wait_thread;
+static void* g_c6_pool_outer;
+static pthread_t g_c6_helper_thread;
+static int g_c6_helper_created;
+static int g_c6_b_done;
+static int g_c6_pool_started;
+static pthread_t g_c6_pool_thread1;
+static pthread_t g_c6_pool_thread2;
+static int g_c6_pool_thread2_set;
+static int g_c6_nested_home;
+static void* g_c6_ded_awaited_a;
+static void* g_c6_ded_awaited_b;
+static void* g_c6_ded_awaited_c;  // 场景 I：运行中取消的被等任务
+static int g_c6_ded_started_a;
+static int g_c6_ded_started_b;
+static int g_c6_ded_started_c;    // 场景 I：恢复段已开始（在睡）
+static int g_c6_ded_done_a;
+static int g_c6_ded_done_b;
+static int g_c6_ded_done_c;       // 场景 I：恢复段已返回
+static int32_t g_c6_ded_c_state_read;      // 场景 I：睡醒后读到的帧 __state
+static int g_c6_ded_c_cancelled_read;      // 场景 I：睡醒后读到的帧 __cancelled
+static pthread_t g_c6_ded_thread_a;
+static pthread_t g_c6_ded_thread_b;
+static struct timespec g_c6_ded_start_a;
+static struct timespec g_c6_ded_end_a;
+static struct timespec g_c6_ded_start_b;
+static struct timespec g_c6_ded_end_b;
+
+// 轮询一个 int 标志到置位（timeout_ms 上限，超时即返回，由调用方
+// CHECK 断言——测试永不挂死）。
+static void c6_wait_flag(volatile int* flag, int timeout_ms) {
+  int waited = 0;
+  while (*flag == 0 && waited < timeout_ms) {
+    usleep(1000);
+    waited += 1;
+  }
+}
+
+static int c6_timespec_before(const struct timespec* a,
+                              const struct timespec* b) {
+  if (a->tv_sec != b->tv_sec) return a->tv_sec < b->tv_sec;
+  return a->tv_nsec < b->tv_nsec;
+}
+
+// 等待一个整数任务（int64 变体）：快值直接取，未决登记后挂起，失败/
+// 取消已在帧前缀传播时直接返回（任务已终态，见 D-48/D-60）。
+static void c6_entry_wait_int(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  ++g_c6_wait_runs;
+  g_c6_wait_thread = pthread_self();
+  int64_t v = td_task_await_register(g_c6_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_c6_wait_result = v;
+  td_task_complete(self);
+}
+
+static void c6_entry_wait_f32(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  float v = td_task_await_register_f32(g_c6_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_c6_wait_f32 = v;
+  td_task_complete(self);
+}
+
+static void c6_entry_wait_f64(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  double v = td_task_await_register_f64(g_c6_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_c6_wait_f64 = v;
+  td_task_complete(self);
+}
+
+// 池探针嵌套任务：在池线程上恢复，JNIEnv 应已缓存（不再 attach）。
+static void c6_entry_pool_nested(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  (void)td_jni_env();
+  int64_t v = td_task_await_register(g_c6_awaited2, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_awaited2)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  (void)v;
+  g_c6_pool_thread2 = pthread_self();
+  g_c6_pool_thread2_set = 1;
+  td_task_complete(self);
+}
+
+// 池探针外层任务：恢复段跑在归属池线程上，首次调 JNI 应 attach，
+// 并在池线程上再创建一个任务（归属应是同一池线程编号）。
+static void c6_entry_pool_outer(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  int64_t v = td_task_await_register(g_c6_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  (void)v;
+  (void)td_jni_env();
+  g_c6_pool_thread1 = pthread_self();
+  g_c6_pool_started = 1;
+  void* nframe = c6_make_frame();
+  void* nested = td_task_new(nframe, c6_entry_pool_nested);
+  g_c6_nested_home = td_task_home_sched(nested);
+  c6_entry_pool_nested(nframe);  // 热启动第 0 段（登记后挂起）
+  td_task_finish(nested);
+  td_task_complete(self);
+}
+
+// 在 helper 线程（未知线程 → 归属工作池，轮询）上创建外层任务并
+// 热启动第 0 段。
+static void* c6_helper_create_outer(void* arg) {
+  (void)arg;
+  g_c6_helper_thread = pthread_self();
+  void* frame = c6_make_frame();
+  void* outer = td_task_new(frame, c6_entry_pool_outer);
+  g_c6_pool_outer = outer;
+  c6_entry_pool_outer(frame);
+  td_task_finish(outer);  // 挂起：无操作（D-61）
+  g_c6_helper_created = 1;
+  return NULL;
+}
+
+// 在另一线程上完成被等任务（跨线程投递）。
+static void* c6_helper_complete(void* arg) {
+  (void)arg;
+  td_task_complete(g_c6_awaited);
+  g_c6_b_done = 1;
+  return NULL;
+}
+
+// 独立线程探针：恢复段睡 500ms，与另一独立任务重叠执行。
+static void c6_entry_ded_a(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  int64_t v = td_task_await_register(g_c6_ded_awaited_a, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_ded_awaited_a)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  (void)v;
+  (void)td_jni_env();
+  g_c6_ded_thread_a = pthread_self();
+  clock_gettime(CLOCK_MONOTONIC, &g_c6_ded_start_a);
+  g_c6_ded_started_a = 1;
+  usleep(500000);
+  clock_gettime(CLOCK_MONOTONIC, &g_c6_ded_end_a);
+  g_c6_ded_done_a = 1;
+  td_task_complete(self);
+}
+
+static void c6_entry_ded_b(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  int64_t v = td_task_await_register(g_c6_ded_awaited_b, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_ded_awaited_b)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  (void)v;
+  (void)td_jni_env();
+  g_c6_ded_thread_b = pthread_self();
+  clock_gettime(CLOCK_MONOTONIC, &g_c6_ded_start_b);
+  g_c6_ded_started_b = 1;
+  usleep(500000);
+  clock_gettime(CLOCK_MONOTONIC, &g_c6_ded_end_b);
+  g_c6_ded_done_b = 1;
+  td_task_complete(self);
+}
+
+// 场景 I：运行中取消探针。恢复段睡 300ms（模拟长段）；主线在其
+// 睡眠中取消本任务。睡醒后读帧字段（帧必须仍有效——运行中取消不
+// 得释放帧，D-62），见取消标志后直接返回（不完成自己；任务已由
+// 取消置为终态，帧由 run_entry 跑后清理释放）。
+static void c6_entry_ded_c(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  int64_t v = td_task_await_register(g_c6_ded_awaited_c, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_ded_awaited_c)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  (void)v;
+  (void)td_jni_env();
+  g_c6_ded_started_c = 1;
+  usleep(300000);
+  // 帧必须仍有效：取消写进帧的标志（__state=-1、__cancelled=1）应
+  // 可读；旧实现会在此读到已释放的帧（use-after-free）。
+  g_c6_ded_c_state_read = c6_frame_i32(frame, TD_TASK_FRAME_STATE);
+  g_c6_ded_c_cancelled_read = ((char*)frame)[TD_TASK_FRAME_CANCELLED];
+  if (g_c6_ded_c_cancelled_read != 0) {
+    g_c6_ded_done_c = 1;
+    return;
+  }
+  g_c6_ded_done_c = 1;
+  td_task_complete(self);
+}
+
+static void test_task_scheduler_c6(void) {
+  // 取消码取值（S4-C9 (c)：负值，与用户码 >= 0、通用码 1 均不重叠）。
+  CHECK(TD_TASK_CANCELLED == -1);
+  CHECK(TD_TASK_CANCELLED < 0);
+  CHECK(TD_TASK_CANCELLED != 1);
+  // 空任务语义（D-60）：无任务可等，视同已决，不挂起。
+  CHECK(td_task_is_done(NULL) == 1);
+  CHECK(td_task_state(NULL) == -1);
+  CHECK(td_task_error_code(NULL) == 0);
+  CHECK(td_task_error_message(NULL) == NULL);
+  CHECK(td_task_home_sched(NULL) == -1);
+
+  // 池大小 = 在线 CPU 数（夹取 [1, 64]）。
+  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  if (cpus < 1) cpus = 4;
+  if (cpus > 64) cpus = 64;
+  CHECK(td_task_pool_size() == (int32_t)cpus);
+
+  // A. 前缀初值与归属（主线程创建 → UI 线程 0）；快值直接回值。
+  void* bframe = c6_make_frame();
+  void* b = td_task_new(bframe, c6_entry_noop);
+  CHECK(td_task_home_sched(b) == TD_TASK_HOME_UI);
+  CHECK(c6_frame_i32(bframe, TD_TASK_FRAME_STATE) == 0);
+  CHECK(c6_frame_ptr(bframe, TD_TASK_FRAME_TASK) == b);
+  CHECK(c6_frame_i32(bframe, TD_TASK_FRAME_ERR_CODE) == 0);
+  CHECK(c6_frame_ptr(bframe, TD_TASK_FRAME_ERR_MSG) == NULL);
+  CHECK(((char*)bframe)[TD_TASK_FRAME_CANCELLED] == 0);
+  CHECK(c6_frame_i32(bframe, TD_TASK_FRAME_HOME_SCHED) ==
+        TD_TASK_HOME_UI);
+  CHECK(td_task_is_done(b) == 0);
+  CHECK(td_task_state(b) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_error_code(b) == 0);
+  int64_t r42 = 42;
+  memcpy((char*)bframe + TD_TASK_FRAME_RESULT, &r42, 8);
+  td_task_complete(b);  // 结果已在帧 __result，不带结果参数（D-48）
+  CHECK(td_task_is_done(b) == 1);
+  CHECK(td_task_state(b) == TD_TASK_STATE_OK);
+  // 帧已由 complete 释放（此后不读 bframe）。
+  g_c6_awaited = b;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* wframe = c6_make_frame();
+  void* w = td_task_new(wframe, c6_entry_wait_int);
+  c6_entry_wait_int(wframe);  // 热启动第 0 段：已成功任务直接回值
+  CHECK(g_c6_wait_result == 42);
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(td_task_is_done(w) == 1);
+  CHECK(td_task_state(w) == TD_TASK_STATE_OK);
+  td_task_finish(w);  // 终态：释放帧（热启动调用点的责任，D-61）
+  CHECK(td_task_cancel(w) == 0);  // 已终态：取消是 no-op
+
+  // B. f32/f64 变体（D-53）：位模式断言（数值转换会算错）。
+  void* b32frame = c6_make_frame();
+  void* b32 = td_task_new(b32frame, c6_entry_noop);
+  float f32v = 1.5f;
+  memcpy((char*)b32frame + TD_TASK_FRAME_RESULT, &f32v, 4);
+  td_task_complete(b32);
+  g_c6_awaited = b32;
+  g_c6_wait_f32 = 0.0f;
+  void* w32frame = c6_make_frame();
+  void* w32 = td_task_new(w32frame, c6_entry_wait_f32);
+  c6_entry_wait_f32(w32frame);
+  CHECK(g_c6_wait_f32 == 1.5f);
+  CHECK(td_task_is_done(w32) == 1);
+  td_task_finish(w32);
+  void* b64frame = c6_make_frame();
+  void* b64 = td_task_new(b64frame, c6_entry_noop);
+  double f64v = 2.5;
+  memcpy((char*)b64frame + TD_TASK_FRAME_RESULT, &f64v, 8);
+  td_task_complete(b64);
+  g_c6_awaited = b64;
+  g_c6_wait_f64 = 0.0;
+  void* w64frame = c6_make_frame();
+  void* w64 = td_task_new(w64frame, c6_entry_wait_f64);
+  c6_entry_wait_f64(w64frame);
+  CHECK(g_c6_wait_f64 == 2.5);
+  CHECK(td_task_is_done(w64) == 1);
+  td_task_finish(w64);
+
+  // C. 失败传播：等待者得同一错误码/信息，并转失败态。
+  static TdString c6_err_msg = {NULL, 12, "演示错误"};
+  void* fbframe = c6_make_frame();
+  void* fb = td_task_new(fbframe, c6_entry_noop);
+  td_task_fail(fb, 42, &c6_err_msg);
+  CHECK(td_task_state(fb) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(fb) == 42);
+  CHECK(td_task_error_message(fb) == &c6_err_msg);
+  g_c6_awaited = fb;
+  void* fwframe = c6_make_frame();
+  void* fw = td_task_new(fwframe, c6_entry_wait_int);
+  c6_entry_wait_int(fwframe);  // 登记时直接传播，不挂起
+  CHECK(c6_frame_i32(fwframe, TD_TASK_FRAME_ERR_CODE) == 42);
+  CHECK(c6_frame_ptr(fwframe, TD_TASK_FRAME_ERR_MSG) == &c6_err_msg);
+  CHECK(td_task_is_done(fw) == 1);
+  CHECK(td_task_state(fw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(fw) == 42);
+  CHECK(td_task_error_message(fw) == &c6_err_msg);
+  td_task_finish(fw);
+
+  // D. 取消传播：等待者得取消（帧 __cancelled=1、err_code=-1）。
+  void* cbframe = c6_make_frame();
+  void* cb = td_task_new(cbframe, c6_entry_noop);
+  CHECK(td_task_cancel(cb) == 1);  // 首次取消成功
+  CHECK(td_task_cancel(cb) == 0);  // 重复取消是 no-op
+  CHECK(td_task_state(cb) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(cb) == TD_TASK_CANCELLED);
+  g_c6_awaited = cb;
+  void* cwframe = c6_make_frame();
+  void* cw = td_task_new(cwframe, c6_entry_wait_int);
+  c6_entry_wait_int(cwframe);
+  CHECK(((char*)cwframe)[TD_TASK_FRAME_CANCELLED] != 0);
+  CHECK(c6_frame_i32(cwframe, TD_TASK_FRAME_ERR_CODE) ==
+        TD_TASK_CANCELLED);
+  CHECK(td_task_state(cw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(cw) == TD_TASK_CANCELLED);
+  td_task_finish(cw);
+
+  // E. 归属投递：UI 线程创建的任务恢复在 UI 线程（本线程排空）。
+  void* ebframe = c6_make_frame();
+  void* eb = td_task_new(ebframe, c6_entry_noop);
+  int64_t e7 = 7;
+  memcpy((char*)ebframe + TD_TASK_FRAME_RESULT, &e7, 8);
+  g_c6_awaited = eb;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* ewframe = c6_make_frame();
+  void* ew = td_task_new(ewframe, c6_entry_wait_int);
+  c6_entry_wait_int(ewframe);  // 第 0 段：登记，未决，挂起
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(td_task_is_done(ew) == 0);
+  td_task_finish(ew);  // 挂起：无操作（D-61）
+  CHECK(td_task_is_done(ew) == 0);
+  g_c6_b_done = 0;
+  pthread_t completer;
+  CHECK(pthread_create(&completer, NULL, c6_helper_complete, NULL) == 0);
+  c6_wait_flag(&g_c6_b_done, 5000);
+  CHECK(g_c6_b_done == 1);
+  pthread_join(completer, NULL);
+  CHECK(td_task_is_done(eb) == 1);
+  // 恢复只入队、未内联执行：等待者尚未再跑，UI 队列深 1。
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(td_task_ui_queue_depth() == 1);
+  // 显式排空（宿主/无 looper 路径）：恢复在排空线程（= UI 线程）上跑。
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(g_c6_wait_result == 7);
+  CHECK(td_task_is_done(ew) == 1);
+  CHECK(pthread_equal(g_c6_wait_thread, pthread_self()));
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // F. 挂起中取消：取消返回 1，等待者以已取消完成；帧由取消直接
+  //    释放（挂起中，入口未在执行，D-62），不投递恢复；此后完成被
+  //    等任务不再唤醒等待者。
+  void* fb2frame = c6_make_frame();
+  void* fb2 = td_task_new(fb2frame, c6_entry_noop);
+  g_c6_awaited = fb2;
+  g_c6_wait_runs = 0;
+  void* fw2frame = c6_make_frame();
+  void* fw2 = td_task_new(fw2frame, c6_entry_wait_int);
+  c6_entry_wait_int(fw2frame);  // 登记，挂起
+  CHECK(g_c6_wait_runs == 1);
+  td_task_finish(fw2);  // 热启动调用点：挂起，置 suspended（D-62）
+  CHECK(td_task_cancel(fw2) == 1);
+  CHECK(td_task_state(fw2) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(fw2) == TD_TASK_CANCELLED);
+  CHECK(td_task_cancel(fw2) == 0);
+  // 无恢复投递（帧已由取消释放，入口不再运行）；排空后入口不重跑。
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(td_task_is_done(fw2) == 1);
+  // 被等任务完成：已摘掉的等待者不再被唤醒。
+  td_task_complete(fb2);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 1);
+
+  // G. 工作池：后台线程创建的任务归属池；恢复在同一池线程上；
+  //    池线程首次调 JNI 时 attach，停池退出时 detach。
+  g_get_env_ret = 0;
+  g_get_env_detach_nonmain = 1;  // 非主线程 GetEnv 报 -2 → attach
+  int attach_before = g_attach_count;
+  int detach_before = g_jni_detach_count;
+  void* gbframe = c6_make_frame();
+  void* gb = td_task_new(gbframe, c6_entry_noop);
+  g_c6_awaited = gb;
+  void* gb2frame = c6_make_frame();
+  void* gb2 = td_task_new(gb2frame, c6_entry_noop);
+  g_c6_awaited2 = gb2;
+  g_c6_helper_created = 0;
+  g_c6_pool_started = 0;
+  g_c6_pool_thread2_set = 0;
+  pthread_t helper;
+  CHECK(pthread_create(&helper, NULL, c6_helper_create_outer, NULL) == 0);
+  c6_wait_flag(&g_c6_helper_created, 5000);
+  CHECK(g_c6_helper_created == 1);
+  // 注意：此时不 join helper——它已退出但未 join（僵尸态），其
+  // pthread_t 在 join 前不会被复用；下面的比较（恢复线程不是
+  // helper 线程）依赖这一点。若先 join，池工作线程可能复用同一
+  // pthread_t 值，使比较误报。
+  // 外层任务已挂起（登记在 awaited 上），归属为某一池线程。
+  void* outer = g_c6_pool_outer;
+  int32_t outer_home = td_task_home_sched(outer);
+  CHECK(outer_home >= 1 && outer_home <= td_task_pool_size());
+  // 完成被等任务 → 恢复投递到归属池线程。
+  td_task_complete(gb);
+  c6_wait_flag(&g_c6_pool_started, 5000);
+  CHECK(g_c6_pool_started == 1);
+  // 恢复跑在池线程上（非主线程、非 helper 线程）。
+  CHECK(!pthread_equal(g_c6_pool_thread1, pthread_self()));
+  CHECK(!pthread_equal(g_c6_pool_thread1, g_c6_helper_thread));
+  // 嵌套任务归属同一池线程（在池线程上创建）。
+  CHECK(g_c6_nested_home == outer_home);
+  // 池线程已 attach（外层恢复段调了 td_jni_env）。
+  CHECK(g_attach_count - attach_before == 1);
+  // 嵌套任务的恢复也在同一池线程上（亲和）。
+  td_task_complete(gb2);
+  c6_wait_flag(&g_c6_pool_thread2_set, 5000);
+  CHECK(g_c6_pool_thread2_set == 1);
+  CHECK(pthread_equal(g_c6_pool_thread2, g_c6_pool_thread1));
+  CHECK(g_attach_count - attach_before == 1);  // 嵌套段用缓存 env
+  pthread_join(helper, NULL);  // 池线程身份已断言完，此刻才 join
+  // 停池：存量跑完（已跑完），线程退出并 detach；live 归 0。
+  td_task_pool_stop();
+  td_task_pool_wait_stopped();
+  CHECK(td_task_pool_live_workers() == 0);
+  CHECK(g_jni_detach_count - detach_before ==
+        g_attach_count - attach_before);
+  // 停池后可重复停/等（幂等）。
+  td_task_pool_stop();
+  td_task_pool_wait_stopped();
+  CHECK(td_task_pool_live_workers() == 0);
+
+  // H. 独立线程：两任务并行执行，各自独占线程；终态后线程回收。
+  void* dfa_frame = c6_make_frame();
+  void* dfa = td_task_new(dfa_frame, c6_entry_noop);
+  g_c6_ded_awaited_a = dfa;
+  void* dfb_frame = c6_make_frame();
+  void* dfb = td_task_new(dfb_frame, c6_entry_noop);
+  g_c6_ded_awaited_b = dfb;
+  void* da_frame = c6_make_frame();
+  void* da = td_task_new_dedicated(da_frame, c6_entry_ded_a);
+  void* db_frame = c6_make_frame();
+  void* db = td_task_new_dedicated(db_frame, c6_entry_ded_b);
+  int32_t home_a = td_task_home_sched(da);
+  int32_t home_b = td_task_home_sched(db);
+  CHECK(home_a > td_task_pool_size());
+  CHECK(home_b > td_task_pool_size());
+  CHECK(home_a != home_b);
+  // 热启动第 0 段（主线程上登记后挂起）。
+  g_c6_ded_started_a = 0;
+  g_c6_ded_started_b = 0;
+  g_c6_ded_done_a = 0;
+  g_c6_ded_done_b = 0;
+  c6_entry_ded_a(da_frame);
+  c6_entry_ded_b(db_frame);
+  td_task_finish(da);
+  td_task_finish(db);
+  int d_attach_before = g_attach_count;
+  int d_detach_before = g_jni_detach_count;
+  // 两被等任务都完成 → 两独立线程同时恢复。
+  td_task_complete(dfa);
+  td_task_complete(dfb);
+  c6_wait_flag(&g_c6_ded_started_a, 5000);
+  c6_wait_flag(&g_c6_ded_started_b, 5000);
+  CHECK(g_c6_ded_started_a == 1);
+  CHECK(g_c6_ded_started_b == 1);
+  // 并行进行中：两线程都存活（各睡 500ms，主线在 200ms 内轮询到）。
+  int live_waited = 0;
+  while (td_task_dedicated_live_count() != 2 && live_waited < 200) {
+    usleep(2000);
+    live_waited += 2;
+  }
+  CHECK(td_task_dedicated_live_count() == 2);
+  CHECK(!pthread_equal(g_c6_ded_thread_a, g_c6_ded_thread_b));
+  CHECK(!pthread_equal(g_c6_ded_thread_a, pthread_self()));
+  CHECK(!pthread_equal(g_c6_ded_thread_b, pthread_self()));
+  // 执行区间重叠（各睡 500ms，先后启动差远小于 500ms）。
+  c6_wait_flag(&g_c6_ded_done_a, 5000);
+  c6_wait_flag(&g_c6_ded_done_b, 5000);
+  CHECK(g_c6_ded_done_a == 1);
+  CHECK(g_c6_ded_done_b == 1);
+  CHECK(c6_timespec_before(&g_c6_ded_start_a, &g_c6_ded_end_b));
+  CHECK(c6_timespec_before(&g_c6_ded_start_b, &g_c6_ded_end_a));
+  // 终态后线程回收（轮询 live 归 0）。
+  int dead_waited = 0;
+  while (td_task_dedicated_live_count() != 0 && dead_waited < 5000) {
+    usleep(2000);
+    dead_waited += 2;
+  }
+  CHECK(td_task_dedicated_live_count() == 0);
+  CHECK(g_attach_count - d_attach_before == 2);
+  CHECK(g_jni_detach_count - d_detach_before == 2);
+
+  // I. 运行中取消（D-62）：段执行中取消不释放帧、不投递恢复；
+  //    段睡醒后读帧仍有效、见取消标志后返回，帧由跑后清理释放。
+  void* dfc_frame = c6_make_frame();
+  void* dfc = td_task_new(dfc_frame, c6_entry_noop);
+  g_c6_ded_awaited_c = dfc;
+  void* dc_frame = c6_make_frame();
+  void* dc = td_task_new_dedicated(dc_frame, c6_entry_ded_c);
+  CHECK(td_task_home_sched(dc) > td_task_pool_size());
+  g_c6_ded_started_c = 0;
+  g_c6_ded_done_c = 0;
+  c6_entry_ded_c(dc_frame);  // 热启动第 0 段（登记后挂起）
+  td_task_finish(dc);
+  int i_attach_before = g_attach_count;
+  int i_detach_before = g_jni_detach_count;
+  td_task_complete(dfc);  // 恢复投递到独立线程
+  c6_wait_flag(&g_c6_ded_started_c, 5000);
+  CHECK(g_c6_ded_started_c == 1);
+  usleep(100000);  // 段睡眠中（运行中）取消
+  CHECK(td_task_cancel(dc) == 1);
+  CHECK(td_task_state(dc) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(dc) == TD_TASK_CANCELLED);
+  // 运行中取消不投递恢复（入口自己在恢复点退出，不需要再跑一次）。
+  CHECK(td_task_ui_queue_depth() == 0);
+  c6_wait_flag(&g_c6_ded_done_c, 5000);
+  CHECK(g_c6_ded_done_c == 1);
+  // 睡醒后读到的帧字段是取消写的值（帧未被提前释放）。
+  CHECK(g_c6_ded_c_state_read == -1);
+  CHECK(g_c6_ded_c_cancelled_read != 0);
+  CHECK(td_task_is_done(dc) == 1);
+  int i_dead_waited = 0;
+  while (td_task_dedicated_live_count() != 0 && i_dead_waited < 5000) {
+    usleep(2000);
+    i_dead_waited += 2;
+  }
+  CHECK(td_task_dedicated_live_count() == 0);
+  CHECK(g_attach_count - i_attach_before == 1);
+  CHECK(g_jni_detach_count - i_detach_before == 1);
+
+  // 收尾：恢复 fake JNI 缺省，重置调度器状态（池已停，幂等）。
+  g_get_env_detach_nonmain = 0;
+  g_get_env_ret = 0;
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -4580,6 +5192,7 @@ int main(void) {
   test_activity_carrier_dispatch();  // D-INT-80: dispatch 触摸/按键
   test_activity_carrier_destroy();  // D-INT-80: nativeOnDestroy
   test_activity_carrier_js_w83();  // D-INT-83: Activity 载体 JS 桥 + $code 类加载
+  test_task_scheduler_c6();  // 第 4 阶段 C6：运行时调度器
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);

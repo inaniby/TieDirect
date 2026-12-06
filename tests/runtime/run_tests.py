@@ -19,7 +19,7 @@ def main() -> int:
     os.makedirs(BUILD, exist_ok=True)
     binary = os.path.join(BUILD, "test_runtime")
     cmd = [
-        "gcc", "-std=c17", "-Wall", "-Wextra", "-Werror",
+        "gcc", "-std=c17", "-Wall", "-Wextra", "-Werror", "-pthread",
         "-I" + SRC,
         TEST,
         os.path.join(SRC, "runtime", "td_runtime.c"),

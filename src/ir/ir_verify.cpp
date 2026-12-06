@@ -325,11 +325,11 @@ struct Checker {
       error(fn.range, kVerifyCode,
             "函数 '" + fn.qualified_name + "' 入口块不是 bb0");
     }
-    // 第 4 阶段 C4：状态机入口函数的形态核对（设计稿 §6.3–§6.4）：
+    // 第 4 阶段 C4/C6：状态机入口函数的形态核对（设计稿 §6.3–§6.4）：
     // 签名 (帧) -> 空（单参数为帧类），帧类 `<方法限定名>$Frame` 在
-    // 类表中且含固定前缀字段（__result 的有无取决于声明结果类型，
-    // 入口签名是空、无法从签名得知，故只核对恒有的六个字段；其余
-    // 字段由 LoadField/StoreField 的既有核对覆盖）。
+    // 类表中且含固定前缀字段（D-58：__result 恒有——void T 时为指针
+    // 哑槽位，类型不核对，只核对存在；其余字段由 LoadField/StoreField
+    // 的既有核对覆盖）。
     if (fn.is_state_machine) {
       std::string frame_name = fn.qualified_name + "$Frame";
       if (fn.signature.params.size() != 1 ||
@@ -366,6 +366,11 @@ struct Checker {
                   "状态机帧类 '" + frame_name + "' 字段 '" + fixed.first +
                       "' 类型错误");
           }
+        }
+        // D-58：__result 恒有（void T 时为指针哑槽位），只核对存在。
+        if (find_field(frame_name, "__result") == nullptr) {
+          error(fn.range, kCoroCode,
+                "状态机帧类 '" + frame_name + "' 缺字段 '__result'");
         }
       }
     }
