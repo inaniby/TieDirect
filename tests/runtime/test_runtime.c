@@ -5595,6 +5595,289 @@ static void test_coro_task_group_c8(void) {
   td_test_reset_tasks();
 }
 
+// 第 4 阶段 C9：平台任务形态——权限（设计稿 §8.2、§9.2；决策
+// S4-C5 (a)、S4-C6 (a)；契约见 DEVIATIONS.md D-69–D-71）。场景只用
+// UI 归属任务（主线程创建、显式排空恢复队列），不依赖工作池；回调
+// 线程 ≠ 执行线程场景用裸 pthread 调分发器。
+static void* g_c9_awaited;
+static void* g_c9_wait_result;
+static int g_c9_wait_runs;
+static pthread_t g_c9_wait_thread;
+static int g_c9_dispatch_done;
+static int32_t g_c9_dispatch_on_ui;
+
+// 指针值等待者（与 c6_entry_wait_int 同款，只把结果位当指针存下）。
+static void c9_entry_wait_ptr(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  ++g_c9_wait_runs;
+  g_c9_wait_thread = pthread_self();
+  int64_t v = td_task_await_register(g_c9_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c9_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_c9_wait_result = (void*)(intptr_t)v;
+  td_task_complete(self);
+}
+
+// 挂起一个指针值等待者（主线程创建、UI 归属），返回等待者任务。
+static void* c9_suspend_ptr_waiter(void* awaited) {
+  g_c9_awaited = awaited;
+  g_c9_wait_result = NULL;
+  g_c9_wait_runs = 0;
+  void* frame = c6_make_frame();
+  void* w = td_task_new(frame, c9_entry_wait_ptr);
+  c9_entry_wait_ptr(frame);  // 登记，挂起
+  td_task_finish(w);
+  return w;
+}
+
+static int c9_result_byte(void* result, int off) {
+  return result != NULL ? (int)((char*)result)[off] : -1;
+}
+
+static void* c9_helper_dispatch(void* arg) {
+  (void)arg;
+  g_c9_dispatch_on_ui = td_task_on_ui_thread();
+  td_task_dispatch_permission_result(9001, 1, 0);
+  g_c9_dispatch_done = 1;
+  return NULL;
+}
+
+static void test_coro_permission_task_c9(void) {
+  td_test_reset_tasks();
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  void* env = g_fake_jni_env_obj;
+  TdString perm = make_td_string("android.permission.CAMERA");
+  TdString cls = make_class_name("示例.应用.主窗口");
+
+  // A. 登记表：注册/查/摘、重复拒绝（不覆盖）、查不到返 NULL、满拒。
+  void* ra = td_task_new_platform();
+  void* rb = td_task_new_platform();
+  CHECK(td_task_registry_register(100, ra) == 1);
+  CHECK(td_task_registry_lookup(100) == ra);
+  CHECK(td_task_registry_register(100, rb) == 0);  // 重复，不覆盖
+  CHECK(td_task_registry_lookup(100) == ra);
+  CHECK(td_task_registry_lookup(999) == NULL);
+  td_task_registry_remove(100);
+  CHECK(td_task_registry_lookup(100) == NULL);
+  td_task_registry_remove(100);  // 未登记时无操作，不崩
+  void* fill[32];
+  for (int i = 0; i < 32; ++i) {
+    fill[i] = td_task_new_platform();
+    CHECK(td_task_registry_register(1000 + i, fill[i]) == 1);
+  }
+  void* extra = td_task_new_platform();
+  CHECK(td_task_registry_register(2000, extra) == 0);  // 满
+  for (int i = 0; i < 32; ++i) td_task_registry_remove(1000 + i);
+
+  // B. 占位任务 + 以值完成：等待者经 `等待` 取到结果指针。
+  void* bt = td_task_new_platform();
+  CHECK(td_task_registry_register(3001, bt) == 1);
+  void* bw = c9_suspend_ptr_waiter(bt);
+  CHECK(g_c9_wait_runs == 1);
+  CHECK(td_task_is_done(bw) == 0);
+  char* bresult = (char*)td_alloc(TD_PERMISSION_RESULT_SIZE);
+  memset(bresult, 0, TD_PERMISSION_RESULT_SIZE);
+  bresult[TD_PERMISSION_RESULT_GRANTED_OFF] = 1;
+  td_task_complete_with_result(bt, (int64_t)(intptr_t)bresult);
+  CHECK(td_task_state(bt) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(3001) == NULL);  // 终态注销
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == bresult);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_OK);
+  td_task_finish(bw);
+
+  // C. 分发构造的结果对象布局：四组合的 @8/@9 字段（D-69）。
+  //    分发在 UI 线程（主线程）上，D-70 条件排空使等待者在分发内
+  //    同步恢复——分发返回时等待者已跑完。
+  static const int c9_combos[4][2] = {{1, 0}, {0, 0}, {0, 1}, {1, 1}};
+  for (int i = 0; i < 4; ++i) {
+    void* ct = td_task_new_platform();
+    CHECK(td_task_registry_register(3100 + i, ct) == 1);
+    void* cw = c9_suspend_ptr_waiter(ct);
+    td_task_dispatch_permission_result(3100 + i, c9_combos[i][0],
+                                      c9_combos[i][1]);
+    CHECK(g_c9_wait_runs == 2);  // 已在分发内排空恢复
+    CHECK(td_task_state(cw) == TD_TASK_STATE_OK);
+    CHECK(c9_result_byte(g_c9_wait_result,
+                         TD_PERMISSION_RESULT_GRANTED_OFF) ==
+          c9_combos[i][0]);
+    CHECK(c9_result_byte(g_c9_wait_result,
+                         TD_PERMISSION_RESULT_PERMANENT_OFF) ==
+          c9_combos[i][1]);
+    CHECK(td_task_registry_lookup(3100 + i) == NULL);
+    td_task_finish(cw);
+  }
+
+  // D. 回调线程 ≠ 执行线程：等待者 UI 归属（主线程创建），另一线程
+  //    调分发器；恢复只入队不内联执行，主线程排空后等待者在主线程
+  //    上跑（D-70 方案 (ii)，R-C7）。
+  void* dt = td_task_new_platform();
+  CHECK(td_task_registry_register(9001, dt) == 1);
+  void* dw = c9_suspend_ptr_waiter(dt);
+  CHECK(td_task_ui_queue_depth() == 0);
+  g_c9_dispatch_done = 0;
+  g_c9_dispatch_on_ui = -1;
+  pthread_t dispatcher;
+  CHECK(pthread_create(&dispatcher, NULL, c9_helper_dispatch, NULL) == 0);
+  c6_wait_flag(&g_c9_dispatch_done, 5000);
+  CHECK(g_c9_dispatch_done == 1);
+  pthread_join(dispatcher, NULL);
+  CHECK(g_c9_dispatch_on_ui == 0);  // 分发线程不是 UI 线程，不排空
+  CHECK(td_task_state(dt) == TD_TASK_STATE_OK);
+  CHECK(g_c9_wait_runs == 1);  // 恢复只入队、未内联执行
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();  // 主线程（= UI 线程）排空
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(pthread_equal(g_c9_wait_thread, pthread_self()));
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_GRANTED_OFF) == 1);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_PERMANENT_OFF) == 0);
+  CHECK(td_task_state(dw) == TD_TASK_STATE_OK);
+  td_task_finish(dw);
+
+  // E. 未知请求码分发：丢弃并打日志，不崩溃、不入队。
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_dispatch_permission_result(4242, 1, 0);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // F. 取消后分发丢弃：取消注销登记；取消被等任务会投递一次恢复
+  //    （与直接取消等待者不同，见 C6 场景 F 的注释），排空后等待者
+  //    以已取消完成；随后到达的回调查不到任务，不崩溃、不再唤醒。
+  void* ft = td_task_new_platform();
+  CHECK(td_task_registry_register(3201, ft) == 1);
+  void* fw = c9_suspend_ptr_waiter(ft);
+  CHECK(td_task_cancel(ft) == 1);
+  CHECK(td_task_registry_lookup(3201) == NULL);
+  CHECK(td_task_ui_queue_depth() == 1);  // 等待者的恢复已入队
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(fw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(fw) == TD_TASK_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_dispatch_permission_result(3201, 1, 0);  // 陈旧回调，丢弃
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(fw);
+
+  // G. td_request_permission_task 的 fake-JNI 路径（与
+  //    test_permission_builtins 同款 fake 夹具）：已授予 → 任务立即
+  //    以 {真, 假} 完成，事件同步触发；未授予 → 任务挂起 + 请求发出
+  //    + 登记表有条目，随后 td_on_permission_result 回调以值完成；
+  //    请求表满 → 任务立即以通用码 1 失败。
+  //    fake 活动（td_activity_jobject 经 td_input_init 的 fallback
+  //    见 FAKE_ACTIVITY_OBJ，供永久拒绝的 rationale 判定用）。
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  td_event_register(h1, &cls, 5, (void*)handler_record);
+  // test_request_table 的满表子测留了 16 条待决请求（码 200..215，
+  // 从不摘除）；任务形态的申请须先占表位，故先腾空，G 末尾再原样
+  // 补回（不改套件既有的全局状态）。
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    td_request_remove(TD_REQUEST_PERMISSION, 200 + i);
+
+  // G1. 已授予：无请求发出、无登记残留，事件同步触发一次。
+  g_call_int_ret = 0;  // PERMISSION_GRANTED
+  g_call_void_count = 0;
+  g_h_calls = 0;
+  void* g1 = td_request_permission_task(h1, &perm, 5, 7001);
+  CHECK(g1 != NULL);
+  CHECK(td_task_state(g1) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(7001) == NULL);
+  CHECK(g_call_void_count == 0);
+  CHECK(g_h_calls == 1);  // 事件同步触发
+  CHECK(g_h_args[1] == 1 && g_h_args[2] == 0);
+  void* g1w = c9_suspend_ptr_waiter(g1);  // 已终态：直接取到值
+  CHECK(g_c9_wait_runs == 1);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_GRANTED_OFF) == 1);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_PERMANENT_OFF) == 0);
+  td_task_finish(g1w);
+
+  // G2. 未授予 → 挂起；回调拒绝 + 永久拒绝 → 任务以 (0, 1) 完成，
+  //     事件与任务同一回调到达（事件先行）。
+  g_call_int_ret = -1;  // PERMISSION_DENIED
+  g_call_void_count = 0;
+  g_new_object_array_count = 0;
+  g_h_calls = 0;
+  void* g2 = td_request_permission_task(h1, &perm, 5, 7002);
+  CHECK(g2 != NULL);
+  CHECK(td_task_is_done(g2) == 0);
+  CHECK(td_task_registry_lookup(7002) == g2);
+  CHECK(g_call_void_count == 1);  // requestPermissions 已发出
+  CHECK(g_call_void_arg1 == 7002);
+  void* g2w = c9_suspend_ptr_waiter(g2);
+  g_grant_elems[0] = -1;  // PERMISSION_DENIED
+  g_call_boolean_ret = 0;  // shouldShow... == false → 永久拒绝
+  g_h_calls = 0;
+  td_on_permission_result(env, NULL, 0, 7002, FAKE_CLASS_OBJ,
+                          FAKE_CLASS_OBJ);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_args[1] == 0 && g_h_args[2] == 1);  // 事件侧 (拒绝, 永久)
+  CHECK(td_task_state(g2) == TD_TASK_STATE_OK);  // 拒绝不算任务失败
+  CHECK(td_task_registry_lookup(7002) == NULL);
+  CHECK(g_c9_wait_runs == 2);  // 回调在 UI 线程，分发内已排空
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_GRANTED_OFF) == 0);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_PERMANENT_OFF) == 1);
+  td_task_finish(g2w);
+
+  // G3. 未授予 → 挂起；回调授予 → 任务以 (1, 0) 完成。
+  g_call_int_ret = -1;
+  g_call_void_count = 0;
+  void* g3 = td_request_permission_task(h1, &perm, 5, 7003);
+  CHECK(g3 != NULL);
+  CHECK(td_task_is_done(g3) == 0);
+  void* g3w = c9_suspend_ptr_waiter(g3);
+  g_grant_elems[0] = 0;  // PERMISSION_GRANTED
+  g_h_calls = 0;
+  td_on_permission_result(env, NULL, 0, 7003, FAKE_CLASS_OBJ,
+                          FAKE_CLASS_OBJ);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_args[1] == 1 && g_h_args[2] == 0);
+  CHECK(td_task_state(g3) == TD_TASK_STATE_OK);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_GRANTED_OFF) == 1);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_PERMANENT_OFF) == 0);
+  td_task_finish(g3w);
+
+  // G4. 请求表满 → 申请发不出去，任务立即以通用码 1 失败，不挂起。
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    CHECK(td_request_register(TD_REQUEST_PERMISSION, 8000 + i, h1, 5) == 1);
+  g_call_void_count = 0;
+  void* g4 = td_request_permission_task(h1, &perm, 5, 7004);
+  CHECK(g4 != NULL);
+  CHECK(td_task_state(g4) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(g4) == 1);
+  CHECK(td_task_registry_lookup(7004) == NULL);
+  CHECK(g_call_void_count == 0);
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    td_request_remove(TD_REQUEST_PERMISSION, 8000 + i);
+
+  // G5. NULL 入参：不建任务。
+  CHECK(td_request_permission_task(NULL, &perm, 5, 7005) == NULL);
+  CHECK(td_request_permission_task(h1, NULL, 5, 7005) == NULL);
+  // 补回 test_request_table 的满表残留（见 G 开头），恢复进入本
+  // 测试前的全局状态。
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    CHECK(td_request_register(TD_REQUEST_PERMISSION, 200 + i, h1, 1) == 1);
+
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -5638,6 +5921,7 @@ int main(void) {
   test_task_scheduler_c6();  // 第 4 阶段 C6：运行时调度器
   test_coro_cancel_error_c7();  // 第 4 阶段 C7：取消与错误传播
   test_coro_task_group_c8();  // 第 4 阶段 C8：任务组
+  test_coro_permission_task_c9();  // 第 4 阶段 C9：权限任务形态
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);

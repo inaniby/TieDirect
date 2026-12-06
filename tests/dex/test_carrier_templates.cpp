@@ -218,6 +218,27 @@ static void test_binding_ref_triggers() {
     CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectActivity");
   }
   {
+    // 第 4 阶段 C9：只调任务形态 请求权限（无事件块、无事件形态调用）
+    // 同样触发 Activity 载体，且含 onRequestPermissionsResult 转发
+    // （回调经 JNI 回原生分发给挂起任务；见 D-70）。
+    Diagnostics diags;
+    IrModule ir =
+        make_ir({}, "com.example.demo", {"td_request_permission_task"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    CHECK(set.classes.size() == 1);
+    CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectActivity");
+    const CarrierMethod* perm =
+        find_method(set.classes[0], "onRequestPermissionsResult");
+    const CarrierMethod* nat_perm =
+        find_method(set.classes[0], "nativeOnPermissionResult");
+    CHECK(perm != nullptr && nat_perm != nullptr);
+    if (perm != nullptr)
+      CHECK(perm->descriptor == "(I[Ljava/lang/String;[I)V");
+    if (nat_perm != nullptr)
+      CHECK(nat_perm->descriptor == "(JI[Ljava/lang/String;[I)V");
+  }
+  {
     // 第 3 段 W6：只写 #获得返回数据 事件块（无内置调用）同样触发
     // Activity 载体（needs_activity 的事件名分支）。
     Diagnostics diags;

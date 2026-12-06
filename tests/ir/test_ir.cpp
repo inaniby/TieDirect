@@ -3570,6 +3570,134 @@ void test_coro_resume_block_checks_after_reregister() {
         "coro_resume_post_register_err_code_reads_3", r.dump);
 }
 
+// 第 4 阶段 C9：权限任务形态降法（请求权限 的任务形态重载）。
+// stdlib 活动.t 形态：申请权限完毕为 2 号事件；活动类含两形态
+// 请求权限（逻辑型事件形态 + 任务<权限结果>任务形态）；结果类
+// 权限结果（两逻辑型字段）与泛型类 任务<T>（coro_task_class_decl）。
+// 演示类：异步方法 流程 内 `等待 请求权限(...)`（任务形态，请求码 1），
+// 创建完毕事件块内 `变量 已发: 逻辑型 = 请求权限(...)`（事件形态，
+// 请求码 2）——两形态同一模块共存。
+void test_coro_permission_task_lowers_to_runtime() {
+  Builder b;
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  auto virt = [&](const std::string& name, std::vector<Param> params) {
+    MethodDecl* m = b.method(name, std::move(params));
+    m->annotations.push_back(b.annotation("虚拟事件"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  virt("创建完毕", {});
+  virt("申请权限完毕",
+       std::vector<Param>{b.param("权限名", b.tref("文本")),
+                          b.param("已授予", b.tref("逻辑型")),
+                          b.param("永久拒绝", b.tref("逻辑型"))});
+  auto perm_bool = b.method(
+      "请求权限",
+      std::vector<Param>{b.param("权限名", b.tref("文本"))},
+      b.tref("逻辑型"));
+  perm_bool->is_placeholder = true;
+  act->members.push_back(perm_bool);
+  auto perm_task = b.method(
+      "请求权限",
+      std::vector<Param>{b.param("权限名", b.tref("文本"))},
+      coro_task_tref(b, "权限结果"));
+  perm_task->is_placeholder = true;
+  act->members.push_back(perm_task);
+  cu_lib->classes.push_back(act);
+  ClassDecl* result = b.klass("权限结果");
+  result->members.push_back(b.var_decl("已授予", b.tref("逻辑型")));
+  result->members.push_back(b.var_decl("永久拒绝", b.tref("逻辑型")));
+  cu_lib->classes.push_back(result);
+  cu_lib->classes.push_back(coro_task_class_decl(b));
+
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  std::vector<AstStmt*> fbody;
+  auto* req = b.call(nullptr, "请求权限",
+                     {b.lit_str("android.permission.CAMERA")});
+  auto* await_expr = coro_await(b, req);
+  fbody.push_back(b.var_decl("许可", b.tref("权限结果"), await_expr));
+  fbody.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "流程", b.tref("空"), b.block(std::move(fbody))));
+  auto* eb_create = b.mk<EventBlockDecl>();
+  eb_create->target = b.this_expr();
+  eb_create->event_name = "创建完毕";
+  std::vector<AstStmt*> cbody;
+  cbody.push_back(b.var_decl(
+      "已发", b.tref("逻辑型"),
+      b.call(nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  eb_create->body = b.block(std::move(cbody));
+  c->members.push_back(eb_create);
+  cu->classes.push_back(c);
+
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu_lib, "活动.t"}, {cu, "主.t"}},
+                                 bindings);
+  check(r.ok && r.verified, "coro_perm_task_pipeline", r.detail);
+  if (!r.ok) return;
+  // 两形态的 CallBuiltin：操作数均为 [接收者, 权限名, 事件号 2, 请求码]。
+  int seen_task = 0, seen_event = 0;
+  for (const IrFunction& fn : r.module->functions) {
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::CallBuiltin) continue;
+        if (in.symbol == "td_request_permission_task") {
+          ++seen_task;
+          check(in.operands.size() == 4, "coro_perm_task_operands",
+                "got " + std::to_string(in.operands.size()));
+          if (in.operands.size() == 4) {
+            check(in.operands[2].kind == IrValue::Kind::ConstInt &&
+                      in.operands[2].int_value == 2,
+                  "coro_perm_task_event_no");
+            check(in.operands[3].kind == IrValue::Kind::ConstInt &&
+                      in.operands[3].int_value == 1,
+                  "coro_perm_task_code");
+            check(in.signature.params.size() == 4,
+                  "coro_perm_task_signature");
+          }
+          check(in.result.type.kind == IrTypeKind::Task,
+                "coro_perm_task_result_is_task");
+        } else if (in.symbol == "td_request_permission") {
+          ++seen_event;
+          check(in.operands.size() == 4, "coro_perm_event_operands",
+                "got " + std::to_string(in.operands.size()));
+          if (in.operands.size() == 4) {
+            check(in.operands[3].kind == IrValue::Kind::ConstInt &&
+                      in.operands[3].int_value == 2,
+                  "coro_perm_event_code");
+          }
+        }
+      }
+    }
+  }
+  check(seen_task == 1, "coro_perm_task_seen",
+        "got " + std::to_string(seen_task));
+  check(seen_event == 1, "coro_perm_event_seen",
+        "got " + std::to_string(seen_event));
+  // 任务形态同样触发载体（只调任务形态的程序全靠它出 DEX 转发）。
+  bool has_task_ref = false;
+  for (const std::string& ref : r.module->binding_refs)
+    if (ref == "td_request_permission_task") has_task_ref = true;
+  check(has_task_ref, "coro_perm_task_binding_ref");
+  // 异步方法仍为 2 段状态机（单等待），任务形态调用不改变段数。
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.演示.主窗口.流程");
+  check(fn != nullptr, "coro_perm_task_fn_exists", r.dump);
+  if (fn != nullptr) {
+    check(fn->is_state_machine, "coro_perm_task_is_state_machine", r.dump);
+    check(fn->state_machine_segments == 2, "coro_perm_task_two_segments",
+          r.dump);
+    check(coro_count_op(*fn, IrOp::Suspend) == 1,
+          "coro_perm_task_one_suspend", r.dump);
+  }
+}
+
 int main() {
   test_greeting_pipeline();
   test_permission_builtin_lowering();
@@ -3666,6 +3794,8 @@ int main() {
   // 第 4 阶段 C8：任务组 API 接线 + 等待组全部完成。
   test_coro_task_group_lowers_to_runtime();
   test_coro_await_group_all_done();
+  // 第 4 阶段 C9：权限任务形态降法。
+  test_coro_permission_task_lowers_to_runtime();
   std::cout << "ir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

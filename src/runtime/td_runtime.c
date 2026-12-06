@@ -2497,6 +2497,11 @@ void td_on_permission_result(void* env, void* clazz, int64_t handle,
          perm != NULL ? perm : "", granted ? "真" : "假",
          permanent ? "真" : "假");
   td_event_fire(fire_handle, event_no, pack);
+  // 第 4 阶段 C9：同一回调既触发事件块又恢复任务（设计稿 §9.3）——
+  // 事件先行（既有行为不变），再按请求码分发给挂起的权限任务（无
+  // 登记者时丢弃并打日志）。分发内的 UI 排空见
+  // td_task_dispatch_permission_result（D-70）。
+  td_task_dispatch_permission_result(request_code, granted, permanent);
   if (perm != NULL) free(perm);
   if (perm_jstr != NULL) td_jni_delete_local_ref(env, perm_jstr);
 }
@@ -3239,8 +3244,17 @@ void td_activity_field_set_text(int32_t name_id, int32_t sig_id,
   if (jstr != NULL) td_jni_delete_local_ref(env, jstr);
 }
 
-int32_t td_request_permission(void* handle, const TdString* permission,
-                              int32_t event_no, int32_t request_code) {
+// 第 4 阶段 C9：权限申请的内部实现（事件形态 td_request_permission
+// 与任务形态 td_request_permission_task 共用同一请求路径；事件形态
+// 是本函数的薄包装）。granted_sync 出参（可为 NULL）：置 1 表已授予、
+// 事件已同步触发（S2-N15）、无待决请求；置 0 表申请已发出（结果经
+// 回调到达）或失败（返回 0）。调用方据此决定任务形态的完成时机。
+static int32_t td_request_permission_issue(void* handle,
+                                           const TdString* permission,
+                                           int32_t event_no,
+                                           int32_t request_code,
+                                           int* granted_sync) {
+  if (granted_sync != NULL) *granted_sync = 0;
   if (handle == NULL || permission == NULL || permission->data == NULL)
     return 0;
   int64_t perm_len = permission->len < 0 ? 0 : permission->len;
@@ -3294,6 +3308,7 @@ int32_t td_request_permission(void* handle, const TdString* permission,
     td_event_fire(handle, event_no, pack);
     td_jni_delete_local_ref(env, perm_jstr);
     free(perm_bytes);
+    if (granted_sync != NULL) *granted_sync = 1;
     return 1;
   }
   // Register the pending callback first (S2-N16: full -> false, no
@@ -3339,6 +3354,85 @@ int32_t td_request_permission(void* handle, const TdString* permission,
   td_jni_delete_local_ref(env, perm_jstr);
   free(perm_bytes);
   return 1;
+}
+
+int32_t td_request_permission(void* handle, const TdString* permission,
+                              int32_t event_no, int32_t request_code) {
+  return td_request_permission_issue(handle, permission, event_no,
+                                     request_code, NULL);
+}
+
+// ---------------------------------------------------------------------------
+// 第 4 阶段 C9：平台任务形态——权限（设计稿 §8.2、§9.2；契约见
+// DEVIATIONS.md D-69–D-71）。
+// ---------------------------------------------------------------------------
+
+// 按 stdlib/权限.t 的类布局构造一个 权限结果 对象（虚表指针 @0、
+// 已授予 @8、永久拒绝 @9，大小 16；常量见 td_runtime.h）：对象随
+// 任务结果永生、不释放（无 GC，与任务对象同款）。虚表指针留 NULL
+// （见 D-69：权限结果 无方法，字段访问不读虚表）。
+static void* td_permission_result_new(int32_t granted, int32_t permanent) {
+  char* obj = (char*)td_alloc(TD_PERMISSION_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_PERMISSION_RESULT_SIZE);
+  obj[TD_PERMISSION_RESULT_GRANTED_OFF] = granted ? 1 : 0;
+  obj[TD_PERMISSION_RESULT_PERMANENT_OFF] = permanent ? 1 : 0;
+  return obj;
+}
+
+void* td_request_permission_task(void* handle, const TdString* permission,
+                                int32_t event_no, int32_t request_code) {
+  if (handle == NULL || permission == NULL) return NULL;
+  // 先建任务、再登记、最后发申请：登记失败（表满/句柄重复）或申请
+  // 发不出去时，任务立即以通用码 1 失败——等待者经 `等待` 传播失败，
+  // 不静默挂起（与事件形态“发不出去返回假、无事件”对应）。
+  void* task = td_task_new_platform();
+  if (task == NULL) return NULL;
+  if (!td_task_registry_register((int64_t)request_code, task)) {
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  int granted_sync = 0;
+  int32_t rc = td_request_permission_issue(handle, permission, event_no,
+                                           request_code, &granted_sync);
+  if (rc == 0) {
+    // 申请未发出：待决请求表里无条目，回调永不到达；任务失败，
+    // 终态转移自动注销登记。
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  if (granted_sync) {
+    // 已授予：事件已同步触发；任务以 {真, 假} 完成（终态转移注销登记）。
+    void* result = td_permission_result_new(1, 0);
+    td_task_complete_with_result(task, (int64_t)(intptr_t)result);
+  }
+  // 否则申请已发出：任务挂起，结果经
+  // td_task_dispatch_permission_result 到达。
+  return task;
+}
+
+void td_task_dispatch_permission_result(int32_t request_code,
+                                       int32_t granted, int32_t permanent) {
+  void* task = td_task_registry_lookup((int64_t)request_code);
+  if (task == NULL) {
+    // 已终态/已注销（任务被取消、或重复/陈旧回调）：丢弃并打日志，
+    // 不崩溃（与 td_event_fire 无订阅时丢弃一致）。
+    td_log(1, "permission result: no pending task for code %d (dropped)",
+           (int)request_code);
+    return;
+  }
+  // 拒绝/永久拒绝不算任务失败：任务以 权限结果 正常完成（已授予假），
+  // 调用方按字段分支（与事件形态语义一致）。
+  void* result = td_permission_result_new(granted, permanent);
+  td_task_complete_with_result(task, (int64_t)(intptr_t)result);
+  // D-70（UI looper 方案 (ii)）：恢复已投递到等待者的归属调度器；
+  // UI 归属的恢复只入队不唤醒（Activity 载体无 ALooper）。权限回调
+  // 由 Android 在 UI 线程投递，故本函数在 UI 线程上被调时可同步排空
+  // ——排空即在 UI 线程上执行恢复段（R-C7：不在回调线程直接跑状态机
+  // 段，回调线程 = UI 线程时排空仍是 UI 线程执行）。非 UI 线程到达
+  // 时不排空（队列留待 looper；Binder 线程回调的跨线程投递由 C13 的
+  // post 机制接）。
+  if (td_task_on_ui_thread()) td_task_drain_ui_resumes();
 }
 
 int32_t td_check_permission(const TdString* permission) {
@@ -4443,6 +4537,11 @@ struct TdTask {
   TdDedicatedChan* ded;     // 独立线程通道（仅 dedicated 任务有）
   struct TdTaskGroup* group;  // 所属任务组（第 4 阶段 C8：经 组.启动 登记；
                               // 无组时 NULL；任务只归属一个组，不改组）
+  // 第 4 阶段 C9：挂起任务登记表（td_task_registry）的反向登记：任务
+  // 终态时据此注销（见 td_task_terminal_locked / td_task_cancel）。
+  // registry_handle 为登记句柄（权限取请求码），registered 为是否在表。
+  int64_t registry_handle;
+  int registry_registered;
   // 挂起标志（D-62）：入口函数已 Suspend 返回、当前未在执行。由
   // td_task_run_entry 跑后清理 / td_task_finish 在入口返回后（任务
   // 仍 pending 时）置 1，由 run_entry 在调用入口前清 0；只在持
@@ -4487,6 +4586,9 @@ static int64_t td_frame_i64(const void* frame, int32_t off) {
 static void td_task_ui_enqueue(TdTask* t);
 static void td_task_pool_enqueue(TdTask* t, int32_t home);
 static void td_task_dedicated_enqueue(TdTask* t);
+// 前向声明（挂起任务登记表定义在本节后半；td_task_terminal_locked /
+// td_task_cancel 在终态时注销，见第 4 阶段 C9）。
+static void td_task_registry_remove_locked(int64_t handle);
 // 前向声明（任务组通知函数定义在本节后半；三处终态转移点用）。
 static void td_task_group_on_member_terminal_locked(
     TdTask* member, TdWaiterNode** wake);
@@ -4665,6 +4767,12 @@ static void td_task_terminal_locked(TdTask* t, int32_t state, int32_t err_code,
   t->state = state;
   t->err_code = err_code;
   t->err_msg = err_msg;
+  // 第 4 阶段 C9：终态时注销挂起任务登记（调用方持 g_td_task_lock；
+  // 登记表与任务状态同一把锁，见 td_task_registry_*_locked）。
+  if (t->registry_registered) {
+    td_task_registry_remove_locked(t->registry_handle);
+    t->registry_registered = 0;
+  }
   if (t->frame != NULL) {
     if (state == TD_TASK_STATE_OK) {
       // __result 在帧 +48（D-58：void T 也有 8 字节槽位，故总可读 8 字节）。
@@ -4740,6 +4848,12 @@ int32_t td_task_cancel(void* task) {
   t->err_code = TD_TASK_CANCELLED;
   t->err_msg = NULL;
   t->result_bits = 0;
+  // 第 4 阶段 C9：取消即终态，注销挂起任务登记（同
+  // td_task_terminal_locked；已注销的任务其回调到达时按查不到丢弃）。
+  if (t->registry_registered) {
+    td_task_registry_remove_locked(t->registry_handle);
+    t->registry_registered = 0;
+  }
   if (t->frame != NULL) {
     td_frame_set_u8(t->frame, TD_TASK_FRAME_CANCELLED, 1);
     td_frame_set_i32(t->frame, TD_TASK_FRAME_ERR_CODE, TD_TASK_CANCELLED);
@@ -4950,6 +5064,118 @@ const TdString* td_task_error_message(void* task) {
   const TdString* msg = t->err_msg;
   pthread_mutex_unlock(&g_td_task_lock);
   return msg;
+}
+
+// ---------------------------------------------------------------------------
+// 第 4 阶段 C9：挂起任务登记表 td_task_registry（设计稿 §9.2；决策
+// S4-C6 (a) native 侧登记表；契约见 DEVIATIONS.md D-70/D-71）。
+//
+// 固定 32 槽数组（随进程永生、不释放，与任务对象本身不回收同款，
+// 见 D-60/D-66）；只由 g_td_task_lock 保护（与任务状态同一把锁，
+// 故终态转移点可直接调 _locked 形态，无锁序问题）。句柄的含义由
+// 平台操作定（权限取请求码）；表内只比较句柄，不解引用任务指针。
+// ---------------------------------------------------------------------------
+
+#define TD_TASK_REGISTRY_MAX 32
+
+typedef struct {
+  int64_t handle;
+  TdTask* task;
+  int in_use;
+} TdTaskRegistryEntry;
+
+static TdTaskRegistryEntry g_td_task_registry[TD_TASK_REGISTRY_MAX];
+
+static void td_task_registry_remove_locked(int64_t handle) {
+  for (int i = 0; i < TD_TASK_REGISTRY_MAX; ++i) {
+    if (g_td_task_registry[i].in_use &&
+        g_td_task_registry[i].handle == handle) {
+      g_td_task_registry[i].in_use = 0;
+      g_td_task_registry[i].task = NULL;
+      return;
+    }
+  }
+}
+
+static TdTask* td_task_registry_lookup_locked(int64_t handle) {
+  for (int i = 0; i < TD_TASK_REGISTRY_MAX; ++i) {
+    if (g_td_task_registry[i].in_use &&
+        g_td_task_registry[i].handle == handle)
+      return g_td_task_registry[i].task;
+  }
+  return NULL;
+}
+
+int td_task_registry_register(int64_t handle, void* task) {
+  if (task == NULL) return 0;
+  TdTask* t = (TdTask*)task;
+  pthread_mutex_lock(&g_td_task_lock);
+  // 句柄重复时拒绝（不覆盖）：覆盖会使先登记的任务永挂起（其回调
+  // 到达时查到的是后登记的任务）；调用方须使本次任务失败（见
+  // td_request_permission_task），不静默挂死。同一调用点的请求码
+  // 在并发执行时重复是事件形态既有的局限（待决请求表同款），见 D-71。
+  if (td_task_registry_lookup_locked(handle) != NULL) {
+    td_log(1, "task registry: duplicate handle %lld, rejected",
+           (long long)handle);
+    pthread_mutex_unlock(&g_td_task_lock);
+    return 0;
+  }
+  for (int i = 0; i < TD_TASK_REGISTRY_MAX; ++i) {
+    if (!g_td_task_registry[i].in_use) {
+      g_td_task_registry[i].in_use = 1;
+      g_td_task_registry[i].handle = handle;
+      g_td_task_registry[i].task = t;
+      t->registry_handle = handle;
+      t->registry_registered = 1;
+      pthread_mutex_unlock(&g_td_task_lock);
+      return 1;
+    }
+  }
+  td_log(1, "task registry full (%d entries)", TD_TASK_REGISTRY_MAX);
+  pthread_mutex_unlock(&g_td_task_lock);
+  return 0;
+}
+
+void* td_task_registry_lookup(int64_t handle) {
+  pthread_mutex_lock(&g_td_task_lock);
+  void* out = td_task_registry_lookup_locked(handle);
+  pthread_mutex_unlock(&g_td_task_lock);
+  return out;
+}
+
+void td_task_registry_remove(int64_t handle) {
+  pthread_mutex_lock(&g_td_task_lock);
+  td_task_registry_remove_locked(handle);
+  pthread_mutex_unlock(&g_td_task_lock);
+}
+
+// 平台任务占位构造（与组 全部完成 任务同款形态：无帧、无入口，只承
+// 载终态，供 `等待` 登记；td_task_run_entry 见 entry NULL 即返回）。
+// 归属按调用点当前线程（S4-C3 (a1)，与 td_task_new 同款——
+// td_task_new_impl(frame NULL, entry NULL) 即此形态，帧初值一段跳过）。
+void* td_task_new_platform(void) {
+  return td_task_new(NULL, NULL);
+}
+
+void td_task_complete_with_result(void* task, int64_t result_bits) {
+  TdTask* t = (TdTask*)task;
+  if (t == NULL) return;
+  pthread_mutex_lock(&g_td_task_lock);
+  // 占位任务（无帧）才由调用方给值：有帧任务的结果在
+  // td_task_complete 里从帧 __result 抄入，此处设定值会被覆盖，
+  // 故只在无帧时写。终态任务上设定值无意义（随后 complete 为无操作）。
+  if (t->state == TD_TASK_STATE_PENDING && t->frame == NULL)
+    t->result_bits = result_bits;
+  pthread_mutex_unlock(&g_td_task_lock);
+  td_task_complete(task);
+}
+
+int32_t td_task_on_ui_thread(void) {
+  pthread_mutex_lock(&g_td_sched_lock);
+  int on_ui = g_td_ui_thread_set &&
+              pthread_equal(pthread_self(), g_td_ui_thread);
+  pthread_mutex_unlock(&g_td_sched_lock);
+  return on_ui ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -5639,4 +5865,14 @@ void td_test_reset_tasks(void) {
   // eventfd/looper 保持（进程级资源；looper 仍是同一线程的 looper，
   // 复用无妨）。UI 队列已排空。
   pthread_mutex_unlock(&g_td_sched_lock);
+  // 第 4 阶段 C9：清挂起任务登记表（测试隔离；登记的任务对象本身不
+  // 释放，见本节首注释——只摘条目并清反向登记标志，不碰任务状态）。
+  pthread_mutex_lock(&g_td_task_lock);
+  for (int i = 0; i < TD_TASK_REGISTRY_MAX; ++i) {
+    if (g_td_task_registry[i].in_use && g_td_task_registry[i].task != NULL)
+      g_td_task_registry[i].task->registry_registered = 0;
+    g_td_task_registry[i].in_use = 0;
+    g_td_task_registry[i].task = NULL;
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
 }

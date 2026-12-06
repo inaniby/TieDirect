@@ -703,6 +703,68 @@ int32_t td_task_state(void* task);
 int32_t td_task_error_code(void* task);
 const TdString* td_task_error_message(void* task);
 
+// 第 4 阶段 C9：平台任务形态——权限（设计稿 §8.2、§9.2；决策
+// S4-C5 (a)、S4-C6 (a)；运行时契约见 DEVIATIONS.md D-69–D-71）。
+//
+// 挂起任务登记表（td_task_registry，句柄 → 任务指针；native 侧）：
+// 运行时创建平台任务时登记，任务终态时注销（终态转移点与取消处）；
+// 分发器按句柄查任务，查到按事件恢复状态机（恢复投递到归属调度器），
+// 查不到（已终态/已注销）丢弃并打日志，不崩溃（与 td_event_fire
+// 无订阅时丢弃一致）。句柄的含义由平台操作定：权限取请求码（sema
+// 按调用点确定性分配的 int32，见 td_request_permission_task）。
+// 表为固定 32 槽（权限的待决请求表同为 16 槽，先满的是请求表）；满
+// 或句柄重复时登记失败并打日志（不覆盖已有条目——覆盖会使先登记的
+// 任务永挂起；调用方须使任务失败，不静默挂死）。
+//   td_task_registry_register(handle, task)：1 成功 / 0 满或重复。
+//   td_task_registry_lookup(handle)：任务指针，未登记时 NULL。
+//   td_task_registry_remove(handle)：摘掉条目（未登记时无操作）。
+//   td_task_new_platform()：新建无帧无入口的状态占位任务（与组
+//     全部完成 任务同款形态，见 td_task_group_all_done_task_new；
+//     只承载终态，供 `等待` 登记，本身永不执行入口）。归属按调用点
+//     当前线程（S4-C3 (a1)，与 td_task_new 同款）。
+//   td_task_complete_with_result(task, result_bits)：占位任务以值
+//     完成（结果由调用方先行构造，见下）；有帧任务上与
+//     td_task_complete 等价（帧 __result 覆盖设定值）。终态上无操作。
+//   td_task_on_ui_thread()：调用线程是否为已记录的 UI 线程（主线程）。
+int td_task_registry_register(int64_t handle, void* task);
+void* td_task_registry_lookup(int64_t handle);
+void td_task_registry_remove(int64_t handle);
+void* td_task_new_platform(void);
+void td_task_complete_with_result(void* task, int64_t result_bits);
+int32_t td_task_on_ui_thread(void);
+
+// 权限结果 对象布局（stdlib/权限.t 的类 权限结果；§4.4 对象布局：
+// 虚表指针 @0、字段按声明顺序顺排、大小补齐到 8）：
+//   已授予 @8 (1 字节逻辑型)、永久拒绝 @9 (1 字节逻辑型)、对象大小 16。
+// 运行时在分发时按此布局构造结果对象（td_alloc + 填两字段）；虚表
+// 指针留 NULL（权限结果 无方法，字段访问不读虚表；`属于`/虚调用会
+// 因虚表为空而失败/陷阱，见 D-69——属已知局限，不静默错读）。
+#define TD_PERMISSION_RESULT_SIZE 16
+#define TD_PERMISSION_RESULT_GRANTED_OFF 8
+#define TD_PERMISSION_RESULT_PERMANENT_OFF 9
+
+//   td_request_permission_task(handle, permission, event_no,
+//     request_code) -> 任务<权限结果>：任务形态的权限申请（与事件形态
+//     td_request_permission 同一请求路径，见 td_runtime.c 内联注释）：
+//     建占位任务 + 登记（句柄 = 请求码）+ 发起申请。已授予时任务立即
+//     以 {已授予: 真, 永久拒绝: 假} 完成（事件同步触发，不变）；申请已
+//     发出时任务挂起，结果经 td_task_dispatch_permission_result 到达；
+//     申请发不出去（无 JNIEnv/activity、请求表满、JNI 失败）时任务立即
+//     以通用码 1 失败（不静默挂起）。handle/permission 为 NULL 时返回
+//     NULL（不建任务）。
+//   td_task_dispatch_permission_result(request_code, granted,
+//     permanent)：权限回调的分发器（td_on_permission_result 在触发事件
+//     后调）：按请求码查登记表，查到 → 构造 权限结果 并以值完成任务
+//     （拒绝/永久拒绝不算失败，见上）；查不到 → 打日志丢弃。分发后若
+//     调用线程是 UI 线程，同步排空 UI 恢复队列（D-70：Activity 载体
+//     无 ALooper，恢复只入队不唤醒；权限回调由 Android 在 UI 线程投递，
+//     故回调线程上排空即在 UI 线程上执行；非 UI 线程到达时不排空，
+//     队列留待 looper/C13 的 post 机制）。
+void* td_request_permission_task(void* handle, const TdString* permission,
+                                int32_t event_no, int32_t request_code);
+void td_task_dispatch_permission_result(int32_t request_code,
+                                       int32_t granted, int32_t permanent);
+
 // 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；决策 S4-C4 (a)、
 // S4-C12 (a1)+(b1)；运行时契约见 DEVIATIONS.md D-66）。
 // 组对象本身是普通的 Tie 任务组 实例（运行时只取其指针作注册表键，

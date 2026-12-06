@@ -1832,6 +1832,206 @@ void test_task_member_without_decl_reports_301() {
         "task_member_without_decl_reports_301", dump_diags(r.diags));
 }
 
+// --- 第 4 阶段 C9：权限任务形态 + 普通方法重载（S4-N10 / S4-C5 (a)）---
+//
+// permission_lib_unit 的活动类只含事件形态 请求权限(权限名): 逻辑型；
+// 本夹具补任务形态重载 请求权限(权限名): 任务<权限结果>、结果类
+// 权限结果（两逻辑型字段，声明顺序即布局顺序，见 D-69）与泛型类
+// 任务<T>（task_class_decl），供重载决议测试用。
+AstCompilationUnit* permission_task_lib_unit(Builder& b) {
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  ClassDecl* result = b.klass("权限结果");
+  result->members.push_back(b.var_decl("已授予", b.tref("逻辑型")));
+  result->members.push_back(b.var_decl("永久拒绝", b.tref("逻辑型")));
+  cu_lib->classes.push_back(result);
+  cu_lib->classes.push_back(task_class_decl(b));
+  for (ClassDecl* cls : cu_lib->classes) {
+    if (cls->name != "活动") continue;
+    MethodDecl* m = b.method("请求权限",
+                             params_of(b.param("权限名", b.tref("文本"))),
+                             task_tref(b, "权限结果"));
+    m->is_placeholder = true;
+    cls->members.push_back(m);
+  }
+  return cu_lib;
+}
+
+// 权限任务夹具的演示类（主窗口 : 活动，导入 结绳.安卓）。
+ClassDecl* permission_task_demo_class(Builder& b) {
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  return c;
+}
+
+AstCompilationUnit* permission_task_demo_unit(Builder& b, ClassDecl* c) {
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  cu->classes.push_back(c);
+  return cu;
+}
+
+void test_permission_task_await_ok() {
+  // C9 正向：`等待 请求权限(...)` 取任务形态（td_request_permission_task，
+  // 事件号 2、请求码 1），产出 权限结果，两字段读为逻辑型。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* req = b.call(nullptr, "请求权限",
+                     {b.lit_str("android.permission.CAMERA")});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = req;
+  body.push_back(b.var_decl("许可", b.tref("权限结果"), await_expr));
+  auto* granted_read = b.field(b.ident("许可"), "已授予");
+  body.push_back(b.var_decl("g", b.tref("逻辑型"), granted_read));
+  auto* permanent_read = b.field(b.ident("许可"), "永久拒绝");
+  body.push_back(b.var_decl("p", b.tref("逻辑型"), permanent_read));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "permission_task_await_ok", r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(req->is_builtin_call &&
+            req->builtin_name == "td_request_permission_task" &&
+            req->builtin_event_no == 2 && req->builtin_request_code == 1,
+        "permission_task_await_builtin", "not task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "结绳.安卓.权限结果",
+        "permission_task_await_type", "await did not produce 权限结果");
+  check(expr_type(granted_read) != nullptr &&
+            expr_type(granted_read)->to_string() == "逻辑型",
+        "permission_task_granted_type", "已授予 not 逻辑型");
+  check(expr_type(permanent_read) != nullptr &&
+            expr_type(permanent_read)->to_string() == "逻辑型",
+        "permission_task_permanent_type", "永久拒绝 not 逻辑型");
+  // 布局钉：权限结果 的字段须恰为 [已授予, 永久拒绝]（声明顺序即
+  // 运行时布局顺序，见 D-69；改顺序须同步改运行时常量）。
+  std::vector<const Symbol*> found =
+      r.sema->symbol_table().lookup_class_by_short_name("权限结果");
+  bool shape = found.size() == 1 && found[0]->members.size() == 2 &&
+               found[0]->members[0]->name == "已授予" &&
+               found[0]->members[1]->name == "永久拒绝";
+  check(shape, "permission_result_field_shape", "field order changed");
+}
+
+void test_permission_task_bool_var_ok() {
+  // C9 正向：逻辑型变量初值取事件形态（td_request_permission）。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* req = b.call(nullptr, "请求权限",
+                     {b.lit_str("android.permission.CAMERA")});
+  body.push_back(b.var_decl("已发", b.tref("逻辑型"), req));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "permission_task_bool_var_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(req->is_builtin_call &&
+            req->builtin_name == "td_request_permission" &&
+            req->builtin_event_no == 2 && req->builtin_request_code == 1,
+        "permission_task_bool_var_builtin", "not event builtin");
+}
+
+void test_permission_task_typed_var_ok() {
+  // C9 正向：任务<权限结果> 变量初值取任务形态；存下任务再 `等待` 它
+  // 产出 权限结果（先存后等形态）。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* req = b.call(nullptr, "请求权限",
+                     {b.lit_str("android.permission.CAMERA")});
+  body.push_back(
+      b.var_decl("任务", task_tref(b, "权限结果"), req));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.ident("任务");
+  body.push_back(b.var_decl("许可", b.tref("权限结果"), await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "permission_task_typed_var_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(req->is_builtin_call &&
+            req->builtin_name == "td_request_permission_task",
+        "permission_task_typed_var_builtin", "not task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "结绳.安卓.权限结果",
+        "permission_task_typed_var_await_type",
+        "await did not produce 权限结果");
+}
+
+void test_permission_task_if_condition_ok() {
+  // C9 正向：如果条件期望 逻辑型，取事件形态。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* req = b.call(nullptr, "请求权限",
+                     {b.lit_str("android.permission.CAMERA")});
+  auto* if_stmt = b.mk<IfStmt>();
+  if_stmt->cond = req;
+  if_stmt->then_block = b.block({});
+  body.push_back(if_stmt);
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "permission_task_if_condition_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(req->is_builtin_call &&
+            req->builtin_name == "td_request_permission",
+        "permission_task_if_condition_builtin", "not event builtin");
+}
+
+void test_permission_task_bare_statement_ambiguous_301() {
+  // C9 负向：裸语句调用无期望类型，同名同参不同返回无法决议，报
+  // TD-F-301（不静默选错；见 D-68）。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(b.call(
+      nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "permission_task_bare_statement_ambiguous_301",
+        dump_diags(r.diags));
+}
+
+void test_permission_task_wrong_expected_301() {
+  // C9 负向：整数变量初值期望 整数，两形态返回均不匹配，报 TD-F-301
+  //（无匹配重载），不是静默取其一再报 TD-F-302。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl(
+      "n", b.tref("整数"),
+      b.call(nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "permission_task_wrong_expected_301", dump_diags(r.diags));
+}
+
 // 在 Sema 结果里找类成员符号（无则返回 nullptr；供注解置位断言用）。
 const Symbol* find_method_symbol(SemaResult& r, const std::string& cls_name,
                                  const std::string& method_name) {
@@ -4491,6 +4691,12 @@ int main() {
   test_task_group_start_sync_call_reports_521();
   test_task_group_start_no_arg_reports_301();
   test_task_group_await_all_ok();
+  test_permission_task_await_ok();
+  test_permission_task_bool_var_ok();
+  test_permission_task_typed_var_ok();
+  test_permission_task_if_condition_ok();
+  test_permission_task_bare_statement_ambiguous_301();
+  test_permission_task_wrong_expected_301();
   test_task_member_without_decl_reports_301();
   test_async_dedicated_thread_true();
   test_async_dedicated_thread_false();

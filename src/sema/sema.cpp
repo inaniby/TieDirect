@@ -1518,7 +1518,15 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
     // 的 返回 值 使任务以值完成（设计稿 §4.4 / S4-N4），沿用
     // 普通方法同路检查（值类型不符报 TD-F-302，见
     // test_async_return_wrong_type_302 的偏离说明）。
+    // 第 4 阶段 C9 (D-68)：方法返回类型即返回表达式的期望类型
+    // （如 返回 请求权限(...) 按返回类型决议重载）。
+    const Type* saved_expected = ctx.expected_type;
+    bool saved_expected_task = ctx.expected_task;
+    ctx.expected_type = ctx.return_type;
+    ctx.expected_task = false;
     const Type* t = check_expr(rs->expr, ctx);
+    ctx.expected_type = saved_expected;
+    ctx.expected_task = saved_expected_task;
     if (t == nullptr) return;
     if (ctx.return_type == nullptr ||
         ctx.return_type == interner_.void_type()) {
@@ -1570,7 +1578,15 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
   if (auto* is = dynamic_cast<IfStmt*>(&s)) {
     auto check_bool = [&](AstExpr* cond, const char* what) {
       if (cond == nullptr) return;
+      // 第 4 阶段 C9 (D-68)：条件期望 逻辑型（如 如果 请求权限(...) 则
+      // 取事件形态）。
+      const Type* saved_expected = ctx.expected_type;
+      bool saved_expected_task = ctx.expected_task;
+      ctx.expected_type = interner_.bool_type();
+      ctx.expected_task = false;
       const Type* t = check_expr(cond, ctx);
+      ctx.expected_type = saved_expected;
+      ctx.expected_task = saved_expected_task;
       if (t != nullptr) {
         const Type* base = t->nullable ? t->non_nullable(interner_) : t;
         if (base->kind != TypeKind::Bool) {
@@ -1688,7 +1704,14 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
       }
       case LoopKind::Cond: {
         if (ls->cond != nullptr) {
+          // 第 4 阶段 C9 (D-68)：循环条件期望 逻辑型（同 如果条件）。
+          const Type* saved_expected = ctx.expected_type;
+          bool saved_expected_task = ctx.expected_task;
+          ctx.expected_type = interner_.bool_type();
+          ctx.expected_task = false;
           const Type* t = check_expr(ls->cond, ctx);
+          ctx.expected_type = saved_expected;
+          ctx.expected_task = saved_expected_task;
           if (t != nullptr) {
             const Type* base =
                 t->nullable ? t->non_nullable(interner_) : t;
@@ -1929,7 +1952,18 @@ void Sema::check_var_decl(AstStmt& s, Ctx& ctx, bool is_const) {
     if (declared == nullptr) return;
   }
   const Type* init_type = nullptr;
-  if (init != nullptr) init_type = check_expr(init, ctx);
+  if (init != nullptr) {
+    // 第 4 阶段 C9 (D-68)：声明类型即初值表达式的期望类型（同名同参
+    // 不同返回的重载据此决议，如 变量 b: 逻辑型 = 请求权限(...) 取
+    // 事件形态）；无声明类型时不置位（由初值类型推断）。
+    const Type* saved_expected = ctx.expected_type;
+    bool saved_expected_task = ctx.expected_task;
+    ctx.expected_type = declared;
+    ctx.expected_task = false;
+    init_type = check_expr(init, ctx);
+    ctx.expected_type = saved_expected;
+    ctx.expected_task = saved_expected_task;
+  }
   const Type* var_type = declared;
   if (var_type == nullptr) {
     if (init_type == nullptr) {
@@ -4085,8 +4119,17 @@ const Type* Sema::check_expr(AstExpr* e, Ctx& ctx) {
     // 第 4 阶段 C2（S4-N2）：操作数是任意表达式，只限定类型为
     // 任务<T>；不是任务类型报 TD-F-518（取代 TD-F-304 的
     // “后必须是方法调用”分支，parser.cpp 同改）。
+    // 第 4 阶段 C9 (D-68)：操作数检查时置位 expected_task——操作数
+    // 是同名同参不同返回的重载调用时，取返回 任务<T> 的形态
+    // （如 等待 请求权限(...) 取任务形态）。
     if (aw->operand == nullptr) return nullptr;
+    const Type* saved_expected = ctx.expected_type;
+    bool saved_expected_task = ctx.expected_task;
+    ctx.expected_type = nullptr;
+    ctx.expected_task = true;
     const Type* operand_type = check_expr(aw->operand, ctx);
+    ctx.expected_type = saved_expected;
+    ctx.expected_task = saved_expected_task;
     if (operand_type == nullptr) return nullptr;
     const Type* base = operand_type->nullable
                            ? operand_type->non_nullable(interner_)
@@ -4166,8 +4209,16 @@ const Type* Sema::check_expr(AstExpr* e, Ctx& ctx) {
 
 const Type* Sema::check_binary(BinaryExpr& e, Ctx& ctx) {
   if (e.lhs == nullptr || e.rhs == nullptr) return nullptr;
+  // 第 4 阶段 C9 (D-68)：二元运算的操作数不继承外层期望类型（操作数
+  // 之间的类型约束由运算符定，外层期望只属于整个二元表达式）。
+  const Type* saved_expected = ctx.expected_type;
+  bool saved_expected_task = ctx.expected_task;
+  ctx.expected_type = nullptr;
+  ctx.expected_task = false;
   const Type* lhs = check_expr(e.lhs, ctx);
   const Type* rhs = check_expr(e.rhs, ctx);
+  ctx.expected_type = saved_expected;
+  ctx.expected_task = saved_expected_task;
   if (lhs == nullptr || rhs == nullptr) return nullptr;
   std::string op_name = binary_op_name(e.op);
   // `空` only takes part in == / !=.
@@ -4339,7 +4390,16 @@ const Type* Sema::check_field_access(FieldAccessExpr& e, Ctx& ctx) {
     return nullptr;
   }
   if (e.object == nullptr) return nullptr;
+  // 第 4 阶段 C9 (D-68)：字段访问的对象不继承外层期望类型（期望类型
+  // 只属于整个字段访问表达式的值，如 许可.已授予 的 逻辑型不约束 许可
+  // 本身的求值——许可若是重载调用结果，由其自身位置决议）。
+  const Type* saved_expected = ctx.expected_type;
+  bool saved_expected_task = ctx.expected_task;
+  ctx.expected_type = nullptr;
+  ctx.expected_task = false;
   const Type* obj = check_expr(e.object, ctx);
+  ctx.expected_type = saved_expected;
+  ctx.expected_task = saved_expected_task;
   if (obj == nullptr) return nullptr;
   // Static access through a class name: `类名.字段`. 本对象 is an
   // instance receiver, not a class name (it resolves to the class
@@ -4379,6 +4439,13 @@ const Type* Sema::check_field_access(FieldAccessExpr& e, Ctx& ctx) {
 
 const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
   if (e.callee == nullptr) return nullptr;
+  // 第 4 阶段 C9 (D-68)：取走外层期望类型（供本次重载决议用）并清掉——
+  // 接收者与实参不继承外层期望类型（它们的期望类型由各自位置定，
+  // 解析前未知）；决议完成前外层期望类型不复位（中途返回即丢弃）。
+  const Type* outer_expected = ctx.expected_type;
+  bool outer_expected_task = ctx.expected_task;
+  ctx.expected_type = nullptr;
+  ctx.expected_task = false;
   // Callee shapes: bare Ident (method of the current class) or
   // FieldAccess (receiver.method).
   std::string method_name;
@@ -4537,7 +4604,9 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
     }
   }
   const Symbol* callee = checker_.resolve_overload(method_cands, arg_types,
-                                                    e.range, method_name);
+                                                    e.range, method_name,
+                                                    outer_expected,
+                                                    outer_expected_task);
   if (callee == nullptr) return nullptr;
   if (receiver_is_class && !callee->is_static) {
     diags_.error("TD-F-301",
@@ -4612,6 +4681,13 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
     e.is_builtin_call = true;
     e.builtin_name = "td_print";
   }
+  // 第 4 阶段 C9：返回类型须在内置映射前算出——请求权限 的内置名按
+  // 决议到的重载返回类型选（逻辑型 → td_request_permission 事件形态；
+  // 任务<权限结果> → td_request_permission_task 任务形态）。异步包装
+  // （is_async → 任务<T>）仍在块后做（请求权限不是异步方法，不影响）。
+  FunctionSignature sig = table_.substituted_signature(callee, recv_base);
+  const Type* ret = sig.return_type != nullptr ? sig.return_type
+                                               : interner_.void_type();
   // Built-in: 活动权限/广播方法 -> CallBuiltin td_request_permission 等
   // （设计 §3.1/§1.2.8，W5/W6）。接收者须派生自 活动；不是活动时按
   // 普通方法调用走（前面已按 TD-F-301 报错或决议到声明方法）。
@@ -4619,7 +4695,6 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
   // 推不出事件号），请求码按调用点确定性分配（S2-N22）。
   if (!e.is_builtin_call) {
     static const std::pair<const char*, const char*> kPermissionBuiltins[] = {
-        {"请求权限", "td_request_permission"},
         {"权限已授予", "td_check_permission"},
         {"应显示权限说明", "td_should_show_rationale"},
         {"注册广播接收器", "td_register_receiver"},
@@ -4630,6 +4705,14 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
     const char* builtin = nullptr;
     for (const auto& kv : kPermissionBuiltins)
       if (method_name == kv.first) builtin = kv.second;
+    // 第 4 阶段 C9：请求权限 不进上表——两形态同名，内置名按返回类型选。
+    if (builtin == nullptr && method_name == "请求权限") {
+      const Type* ret_base =
+          ret->nullable ? ret->non_nullable(interner_) : ret;
+      builtin = (ret_base->kind == TypeKind::Task)
+                    ? "td_request_permission_task"
+                    : "td_request_permission";
+    }
     if (builtin != nullptr) {
       const Symbol* activity_sym =
           table_.lookup_class("结绳.安卓.活动");
@@ -4691,14 +4774,11 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
       }
     }
   }
-  FunctionSignature sig = table_.substituted_signature(callee, recv_base);
-  const Type* ret = sig.return_type != nullptr ? sig.return_type
-                                               : interner_.void_type();
   // 第 4 阶段 C4（设计稿 §4.2）：调用异步方法得 `任务<T>`（热启动；
   // 任务对象在调用点创建，IR 段降法见 IrBuilder）。C2 之前此处返回
   // 结果类型 T，`等待 异步调用()` 因操作数非任务而报 TD-F-518；
   // C4 起调用点类型即任务，等待编过（test_await_async_call_reports_518
-  // 改向，见 tests/sema/test_sema.cpp）。
+  // 改向，见 tests/sema/test_sema.cpp）。（sig/ret 已在内置映射前算出，见上。）
   if (callee->is_async) ret = interner_.task_of(ret);
   set_expr_type(&e, ret);
   (void)receiver_is_this;

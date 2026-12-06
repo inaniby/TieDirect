@@ -95,6 +95,10 @@ IrType text_type() {
 // 通道触发，否则不出 DEX。其余内置（如 td_print）不记。
 bool is_carrier_trigger_builtin(const std::string& name) {
   return name == "td_request_permission" ||
+         // 第 4 阶段 C9：任务形态同样触发 Activity 载体（只调任务形态、
+         // 不订阅事件的程序，事件表里没有 申请权限完毕，全靠这条通道
+         // 出 onRequestPermissionsResult 转发）。
+         name == "td_request_permission_task" ||
          name == "td_check_permission" ||
          name == "td_should_show_rationale" ||
          name == "td_register_receiver" ||
@@ -3748,6 +3752,11 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
   // 实参已在 sema 去掉，这里只剩意图一个显式实参。
   if (e.is_builtin &&
       (e.builtin_name == "td_request_permission" ||
+       // 第 4 阶段 C9：任务形态同款操作数 [接收者, 权限名, 事件号,
+       // 请求码]，返回 任务<权限结果>（CallBuiltin 形态与事件形态一致，
+       // 只换运行时符号；DEX 上下文内与其它 CallBuiltin 同款 fail-closed，
+       // 见 ir_to_dalvik.cpp 的 CallBuiltin 分支）。
+       e.builtin_name == "td_request_permission_task" ||
        e.builtin_name == "td_register_receiver" ||
        e.builtin_name == "td_start_activity_for_result")) {
     if (e.object == nullptr) {
@@ -3775,6 +3784,7 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     call.operands.push_back(
         const_int(e.builtin_event_no, i32_type(), e.range));
     if (e.builtin_name == "td_request_permission" ||
+        e.builtin_name == "td_request_permission_task" ||
         e.builtin_name == "td_start_activity_for_result")
       call.operands.push_back(
           const_int(e.builtin_request_code, i32_type(), e.range));

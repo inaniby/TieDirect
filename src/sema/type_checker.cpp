@@ -224,7 +224,8 @@ const Type* TypeChecker::resolve_type_ref(const TypeRef& ref,
 const Symbol* TypeChecker::resolve_overload(
     const std::vector<const Symbol*>& candidates,
     const std::vector<const Type*>& arg_types, SourceRange range,
-    const std::string& name) {
+    const std::string& name, const Type* expected_return,
+    bool expected_task) {
   struct Scored {
     const Symbol* sym;
     int cost;
@@ -293,6 +294,58 @@ const Symbol* TypeChecker::resolve_overload(
   std::sort(viable.begin(), viable.end(),
             [](const Scored& a, const Scored& b) { return a.cost < b.cost; });
   if (viable.size() > 1 && viable[0].cost == viable[1].cost) {
+    // 第 4 阶段 C9 (S4-C5 (a))：最低代价平局时，期望返回类型决胜
+    // （同名同参不同返回类型的重载，如 请求权限 的 逻辑型 / 任务<
+    // 权限结果> 两形态）。只看平局在最低代价上的候选：返回类型与
+    // 期望类型相容、或为任务<T>（expected_task）的胜出；恰一个胜出
+    // 即取之；无一胜出报“无匹配重载（期望返回类型…）”，多于一个胜
+    // 出仍报歧义——两种都不静默选错（见 DEVIATIONS.md D-68）。
+    if (expected_return != nullptr || expected_task) {
+      std::vector<Scored> matching;
+      for (const Scored& s : viable) {
+        if (s.cost != viable[0].cost) break;
+        const Type* ret = s.sym->signature.return_type;
+        if (ret == nullptr) continue;
+        const Type* base =
+            ret->nullable ? ret->non_nullable(interner_) : ret;
+        bool match = false;
+        if (expected_task && base->kind == TypeKind::Task) match = true;
+        if (!match && expected_return != nullptr) {
+          const Type* exp_base =
+              expected_return->nullable
+                  ? expected_return->non_nullable(interner_)
+                  : expected_return;
+          if (base == exp_base) match = true;
+          else if (std::optional<Conversion> conv =
+                       conversions_.try_convert(ret, expected_return);
+                   conv.has_value() &&
+                   (conv->step == ConversionStep::Exact ||
+                    conv->step == ConversionStep::Inherit))
+            match = true;
+        }
+        if (match) matching.push_back(s);
+      }
+      if (matching.size() == 1) return matching[0].sym;
+      if (matching.empty()) {
+        diags_.error("TD-F-301",
+                     "未找到方法“" + name + "”的匹配重载（期望返回类型" +
+                         (expected_task
+                              ? std::string("任务<T>")
+                              : expected_return->to_string()) +
+                         "，候选均不匹配）",
+                     range, "");
+        return nullptr;
+      }
+      diags_.error("TD-F-301",
+                   "方法“" + name + "”调用歧义（期望返回类型" +
+                       (expected_task
+                            ? std::string("任务<T>")
+                            : expected_return->to_string()) +
+                       "，候选：" + matching[0].sym->signature.to_string() +
+                       "、" + matching[1].sym->signature.to_string() + "）",
+                   range, "");
+      return nullptr;
+    }
     diags_.error("TD-F-301",
                  "方法“" + name + "”调用歧义（候选：" +
                      viable[0].sym->signature.to_string() + "、" +
