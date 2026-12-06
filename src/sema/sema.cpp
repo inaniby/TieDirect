@@ -9,6 +9,7 @@
 
 #include "ast_util.h"
 #include "binding/resource_pool.h"
+#include "common/coro_diag_codes.h"
 #include "common/lifecycle_table.h"
 
 namespace tiedirect {
@@ -425,17 +426,9 @@ void Sema::enter_method(Symbol* owner, MethodDecl& m, SymbolKind kind,
   }
   // W8：R 是资源命名空间，不可作方法名。
   if (check_resource_namespace_name(m.name, m.range, file_path)) return;
-  // @异步方法 with a declared return type -> TD-F-305 (§2.4 #4a).
-  bool is_async = false;
-  for (const Annotation* ann : m.annotations)
-    if (ann != nullptr && ann->name == "异步方法") is_async = true;
-  if (is_async && m.return_type != nullptr) {
-    diags_.error("TD-F-305",
-                 "异步方法不能声明返回类型（第 1 阶段只接受标注；完整协"
-                 "程在第 4 阶段以后）",
-                 m.range, file_path);
-    return;
-  }
+  // 第 4 阶段 C1：TD-F-305 退役——异步方法可声明返回类型（声明的是
+  // 结果类型 T；省略即 T = `空`，见设计稿 §4.1 / S4-N3）。返回类型
+  // 按普通方法决议（下文 signature.return_type）。
   Symbol* sym =
       table_.add_member(owner, m.name, kind, m.range, diags_, file_path);
   if (sym == nullptr) return;
@@ -711,7 +704,45 @@ bool Sema::dispatch_annotations(const std::vector<Annotation*>& anns,
     if (ann.name == "属性读") sym->is_property_read = true;
     if (ann.name == "属性写") sym->is_property_write = true;
     if (ann.name == "运算符重载") sym->is_operator = true;
-    if (ann.name == "异步方法") sym->is_async = true;
+    if (ann.name == "异步方法") {
+      sym->is_async = true;
+      // 第 4 阶段 C1：解析 `@异步方法(独立线程=真/假)`（设计稿 §4.1）：
+      // 默认 `假`；`真`/`假` 以外的值、未知参数名、位置参数、重复参数
+      // 均报 TD-F-522。置位记在符号上，供 C6 独立线程调度用。
+      bool seen_dedicated = false;
+      for (const AnnotationArg& arg : ann.args) {
+        if (arg.name != "独立线程") {
+          std::string what = arg.name.empty()
+                                 ? "位置参数"
+                                 : "参数“" + arg.name + "”";
+          diags_.error(kCoroDiagAsyncAnnotationArg,
+                       "@异步方法 不支持" + what + "（只支持 独立线程）",
+                       arg.range, file_path);
+          ok = false;
+          continue;
+        }
+        if (seen_dedicated) {
+          diags_.error(kCoroDiagAsyncAnnotationArg,
+                       "@异步方法 的 独立线程 参数重复", arg.range,
+                       file_path);
+          ok = false;
+          continue;
+        }
+        seen_dedicated = true;
+        // 值须是逻辑字面量本身（`真`/`假`），不是拼写相同的字符串：
+        // annotation_arg_text 会把字符串 "真" 也展成 "真"，须按节点
+        // 类型判别，否则 "真" 会被误接受。
+        const auto* bool_lit = dynamic_cast<const BoolLiteral*>(arg.value);
+        if (bool_lit == nullptr) {
+          diags_.error(kCoroDiagAsyncAnnotationArg,
+                       "@异步方法 的 独立线程 参数须为 真 或 假",
+                       arg.range, file_path);
+          ok = false;
+        } else {
+          sym->is_async_dedicated_thread = bool_lit->value;
+        }
+      }
+    }
     if (ann.name == "隐式操作") {
       sym->annotations.push_back("隐式操作(\"cast\")");
     }

@@ -1284,6 +1284,22 @@ void test_async_return_value() {
 }
 
 void test_async_return_type_declared() {
+  // C1：TD-F-305 退役——异步方法可声明返回类型；`: 空` 即 T = `空`。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取标题", {}, b.tref("空"), b.block({}));
+  m->annotations.push_back(b.annotation("异步方法"));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "async_return_type_declared",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_async_return_type_int_no_td_f_305() {
+  // C1：声明非空返回类型也不再报 TD-F-305；`返回 值` 仍报 TD-F-306
+  //（该用点留给 C2 放行）。
   Builder b;
   AstCompilationUnit* cu = b.unit("示例");
   ClassDecl* c = b.klass("主窗口");
@@ -1293,8 +1309,140 @@ void test_async_return_type_declared() {
   c->members.push_back(m);
   cu->classes.push_back(c);
   SemaResult r = run_sema1(b, cu);
-  check(!r.ok && has_code(r.diags, "TD-F-305"), "async_return_type_declared",
-        r.ok ? "no error" : dump_diags(r.diags));
+  check(!r.ok && has_code(r.diags, "TD-F-306") &&
+            !has_code(r.diags, "TD-F-305"),
+        "async_return_type_int_no_td_f_305", dump_diags(r.diags));
+}
+
+// 在 Sema 结果里找类成员符号（无则返回 nullptr；供注解置位断言用）。
+const Symbol* find_method_symbol(SemaResult& r, const std::string& cls_name,
+                                 const std::string& method_name) {
+  std::vector<const Symbol*> found =
+      r.sema->symbol_table().lookup_class_by_short_name(cls_name);
+  if (found.size() != 1) return nullptr;
+  std::vector<const Symbol*> members =
+      r.sema->symbol_table().lookup_member_local(found[0], method_name);
+  return members.empty() ? nullptr : members[0];
+}
+
+// `@异步方法(独立线程=真/假)` 的 Builder 形态。
+Annotation* async_annotation_with_arg(Builder& b, const std::string& arg_name,
+                                      AstExpr* value) {
+  AnnotationArg arg;
+  arg.name = arg_name;
+  arg.value = value;
+  return b.annotation("异步方法", {arg});
+}
+
+BoolLiteral* bool_lit(Builder& b, bool v) {
+  auto* lit = b.mk<BoolLiteral>();
+  lit->value = v;
+  return lit;
+}
+
+void test_async_dedicated_thread_true() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(
+      async_annotation_with_arg(b, "独立线程", bool_lit(b, true)));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "async_dedicated_thread_true_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  const Symbol* sym = find_method_symbol(r, "主窗口", "取数");
+  check(sym != nullptr && sym->is_async &&
+            sym->is_async_dedicated_thread,
+        "async_dedicated_thread_true_flag",
+        sym == nullptr ? "no symbol" : "flag not set");
+}
+
+void test_async_dedicated_thread_false() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(
+      async_annotation_with_arg(b, "独立线程", bool_lit(b, false)));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "async_dedicated_thread_false_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  const Symbol* sym = find_method_symbol(r, "主窗口", "取数");
+  check(sym != nullptr && sym->is_async &&
+            !sym->is_async_dedicated_thread,
+        "async_dedicated_thread_false_flag",
+        sym == nullptr ? "no symbol" : "flag wrongly set");
+}
+
+void test_async_dedicated_thread_default() {
+  // 无参数即默认 `假`。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(b.annotation("异步方法"));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "async_dedicated_thread_default_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  const Symbol* sym = find_method_symbol(r, "主窗口", "取数");
+  check(sym != nullptr && sym->is_async &&
+            !sym->is_async_dedicated_thread,
+        "async_dedicated_thread_default_flag",
+        sym == nullptr ? "no symbol" : "flag wrongly set");
+}
+
+void test_async_dedicated_thread_invalid_int() {
+  // `独立线程` 的值不是逻辑值（整数）→ TD-F-522。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(
+      async_annotation_with_arg(b, "独立线程", b.lit(1)));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-522"),
+        "async_dedicated_thread_invalid_int", dump_diags(r.diags));
+}
+
+void test_async_dedicated_thread_invalid_string() {
+  // `独立线程` 的值不是逻辑值（字符串 "真" 也不算）→ TD-F-522。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(
+      async_annotation_with_arg(b, "独立线程", b.lit_str("真")));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-522"),
+        "async_dedicated_thread_invalid_string", dump_diags(r.diags));
+}
+
+void test_async_dedicated_thread_unknown_arg() {
+  // 未知参数名 → TD-F-522（不静默忽略，避免拼写错误被当成默认 `假`）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(
+      async_annotation_with_arg(b, "未知参数", bool_lit(b, true)));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-522"),
+        "async_dedicated_thread_unknown_arg", dump_diags(r.diags));
 }
 
 }  // namespace
@@ -3801,6 +3949,13 @@ int main() {
   test_await_outside_async();
   test_async_return_value();
   test_async_return_type_declared();
+  test_async_return_type_int_no_td_f_305();
+  test_async_dedicated_thread_true();
+  test_async_dedicated_thread_false();
+  test_async_dedicated_thread_default();
+  test_async_dedicated_thread_invalid_int();
+  test_async_dedicated_thread_invalid_string();
+  test_async_dedicated_thread_unknown_arg();
   test_java_try_single_catch_ok();
   test_java_try_multi_catch_ok();
   test_java_try_finally_ok();

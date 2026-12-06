@@ -11,6 +11,10 @@
 // TD-I-1xx 已用到 103；TD-F-518/519/520/521、TD-I-104 在 stage4
 // 设计稿之外全仓无命中，无冲突。TD-F-305/306 的退役留给 C1/C2，
 // 不在本项动。
+//
+// C1（2026-12-06）：TD-F-305 的异步方法声明返回类型用点已退役
+//（sema.cpp 删）；TD-F-306 的异步用点退役留给 C2。新增 TD-F-522
+//（`@异步方法` 参数非法），全仓核对空闲，见上。
 
 namespace tiedirect {
 
@@ -26,5 +30,9 @@ inline constexpr const char* kCoroDiagTaskMisuse = "TD-F-521";
 // TD-I-104：状态机降法失败（`Suspend` 位置/操作数非法、帧字段缺失）
 //（ir_verify / ir_builder；C4 接线）。
 inline constexpr const char* kCoroDiagLoweringFailed = "TD-I-104";
+// TD-F-522：`@异步方法(...)` 的参数非法——未知参数名、位置参数、重复
+// 参数、或 `独立线程` 的值不是 `真`/`假`（sema；C1 接线）。
+// 全仓核对（C1，2026-12-06）：TD-F-522 在设计稿与全仓无命中，空闲。
+inline constexpr const char* kCoroDiagAsyncAnnotationArg = "TD-F-522";
 
 }  // namespace tiedirect

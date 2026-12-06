@@ -55,6 +55,7 @@ struct Symbol {
   bool is_property_write = false;
   bool is_virtual_event = false;  // @虚拟事件
   bool is_async = false;          // @异步方法 (annotation only)
+  bool is_async_dedicated_thread = false;  // @异步方法(独立线程=真)，第 4 阶段 C1；供 C6 独立线程调度用
   bool is_operator = false;       // @运算符重载
   bool is_js_interface = false;   // @JavascriptInterface（第 3 段 W5）
   bool no_create = false;         // @禁止创建对象
