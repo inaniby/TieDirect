@@ -141,6 +141,7 @@ static char g_fake_tts_init_class_obj;
 static char g_fake_tts_progress_class_obj;
 static char g_fake_overlay_class_obj;
 static char g_fake_js_class_obj;
+static char g_fake_java_lang_class_obj;  // C7：java/lang/Class 的 fake 类对象
 
 #define FAKE_CLASS_OBJ ((void*)&g_fake_class_obj)
 #define FAKE_PERM_JSTR ((void*)&g_fake_perm_jstr)
@@ -165,6 +166,20 @@ static char g_fake_js_class_obj;
 #define FAKE_TTS_PROGRESS_CLASS ((void*)&g_fake_tts_progress_class_obj)
 #define FAKE_OVERLAY_CLASS ((void*)&g_fake_overlay_class_obj)
 #define FAKE_JS_CLASS ((void*)&g_fake_js_class_obj)
+#define FAKE_JAVA_LANG_CLASS ((void*)&g_fake_java_lang_class_obj)
+
+// C7：ART 语义——java/lang/Class 的方法 getName 只在 Class 类对象上可
+// 决议；在其它类对象上查即 NoSuchMethodError，在非 Class 对象上调即错。
+// 旧 fake 对任意名字、任意类都返回 id（且 CallObjectMethod 不分对象一
+// 律返回类名），掩盖了 td_jni_exception_code 在异常类自身上查 getName、
+// 又在异常对象自身上调用的 bug（D-INT-91 附带发现）。
+static int fake_is_class_object(void* obj) {
+  return obj == FAKE_ACTIVITY_CLASS || obj == FAKE_RECEIVER_CLASS ||
+         obj == FAKE_WEBVIEW_CLIENT_CLASS ||
+         obj == FAKE_WEBCHROME_CLIENT_CLASS || obj == FAKE_TTS_INIT_CLASS ||
+         obj == FAKE_TTS_PROGRESS_CLASS || obj == FAKE_OVERLAY_CLASS ||
+         obj == FAKE_JS_CLASS;
+}
 
 static const char* g_find_class_names[16];
 static char g_find_class_name_bufs[16][128];
@@ -173,6 +188,7 @@ static int g_find_class_count;
 static const char* g_get_method_names[16];
 static const char* g_get_method_sigs[16];
 static void* g_get_method_rets[16];
+static void* g_get_method_clazzes[16];  // C7：GetMethodID 的 clazz 参数记录
 static int g_get_method_count;
 static void* g_getname_mid;  // method id of Class.getName, if resolved
 // D-INT-66: module string table for the carrier-field helpers
@@ -517,6 +533,14 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
       }
     }
   }
+  // C7: getName 是 java/lang/Class 的方法，只在 Class 类对象上可决议；
+  // 其它类上查即 NoSuchMethodError（ART 语义）。getClassLoader 不收紧：
+  // 它也是 Context 的方法，Activity 类经继承可决议（加载 DEX 类的
+  // 路径就靠它），fake 没有继承表，沿用旧的宽松模型。
+  if (!blocked && strcmp(name, "getName") == 0 &&
+      clazz != FAKE_JAVA_LANG_CLASS) {
+    blocked = 1;
+  }
   void* r;
   if (blocked) {
     r = NULL;
@@ -528,6 +552,7 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
     g_get_method_names[g_get_method_count] = name;
     g_get_method_sigs[g_get_method_count] = sig;
     g_get_method_rets[g_get_method_count] = r;
+    g_get_method_clazzes[g_get_method_count] = clazz;
   }
   if (!blocked) {
     if (strcmp(name, "getName") == 0) g_getname_mid = r;
@@ -610,6 +635,8 @@ static void* fake_get_static_method_id(void* env, void* clazz,
 static void* fake_get_object_class(void* env, void* obj) {
   (void)env;
   g_get_object_class_arg = obj;
+  // C7：类对象的类是 java/lang/Class；普通对象沿用旧行为（以活动类代指）。
+  if (fake_is_class_object(obj)) return FAKE_JAVA_LANG_CLASS;
   return FAKE_ACTIVITY_CLASS;
 }
 
@@ -889,8 +916,15 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
     return FAKE_URI_STR;  // Uri.toString
   // 第 3 段 W6：WebView.getUrl（进度事件的懒解析）返回同一假网址。
   if (method != NULL && method == g_geturl_mid) return FAKE_URI_STR;
-  if (method != NULL && method == g_getname_mid)
+  if (method != NULL && method == g_getname_mid) {
+    // C7：Class.getName 只能在 Class 对象上调用；在异常对象等非 Class
+    // 对象上调用是错的（ART 语义；旧 fake 不分对象一律返回类名）。
+    if (!fake_is_class_object(obj)) {
+      g_exception_pending = 1;
+      return NULL;
+    }
     return FAKE_CLASS_NAME_JSTR;  // Class.getName
+  }
   return NULL;
 }
 
@@ -4178,6 +4212,10 @@ static void test_exception_code(void) {
         0);
   CHECK(strcmp(g_get_method_sigs[g_get_method_count - 1],
                "()Ljava/lang/String;") == 0);
+  // C7：getName 须在 GetObjectClass(异常类) 得到的 Class 类对象上查
+  // （ART 语义；旧查法在异常类自身上查，恒失败、恒回通用码 1）。
+  CHECK(g_get_method_clazzes[g_get_method_count - 1] ==
+        FAKE_JAVA_LANG_CLASS);
 
   // Unmapped exception -> generic code 1.
   g_fake_class_name_override = "java.lang.IllegalStateException";
@@ -5152,6 +5190,158 @@ static void test_task_scheduler_c6(void) {
   td_test_reset_tasks();
 }
 
+// C7：长段探针（运行中取消，场景 N）：睡 200ms 模拟长段，睡醒后见
+// 取消标志即返回（不完成任务）。g_c7_long_reached 置位表示段跑到了
+// 检查点（未被中途打断）；取消只置标志，不中断段的执行。
+static int g_c7_long_reached;
+static void c7_entry_long_segment(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  usleep(200000);
+  g_c7_long_reached = 1;
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  td_task_complete(self);
+}
+
+static void* c7_helper_run_entry(void* arg) {
+  c7_entry_long_segment((void*)arg);
+  return NULL;
+}
+
+// 第 4 阶段 C7：取消与错误传播（设计稿 §5；S4-C1 (a1)+(b1)+(c1)、
+// S4-C2 (a1)+(b1)）。场景 J–M 只用 UI 归属任务（主线程创建、显式
+// 排空恢复队列），不依赖工作池；场景 N 用裸线程跑长段入口。C6 已
+// 覆盖快路径（登记时直接传播：场景 C/D）与挂起中取消（F）、运行中
+// 取消的帧安全（I）；此处覆盖慢速路径（挂起后才失败/取消）与取消
+// 优先、陈旧恢复、运行中段跑完才停。
+static void test_coro_cancel_error_c7(void) {
+  static TdString c7_err_msg = {NULL, 12, "演示错误"};
+
+  // J. 慢速路径错误传播：等待者挂起后，被等任务才失败 42 → 等待者
+  //    以同一错误码/信息失败，`等待` 后代码不执行（g_c6_wait_result
+  //    仍为 0——入口在登记后查帧标志即返回）。
+  void* jaframe = c6_make_frame();
+  void* ja = td_task_new(jaframe, c6_entry_noop);
+  g_c6_awaited = ja;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* jwframe = c6_make_frame();
+  void* jw = td_task_new(jwframe, c6_entry_wait_int);
+  c6_entry_wait_int(jwframe);  // 登记，挂起
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(td_task_is_done(jw) == 0);
+  td_task_finish(jw);  // 挂起，置 suspended（D-62）
+  td_task_fail(ja, 42, &c7_err_msg);
+  CHECK(td_task_state(ja) == TD_TASK_STATE_FAILED);
+  // 恢复只入队、未内联执行。
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(g_c6_wait_result == 0);  // `等待` 后代码未执行
+  CHECK(td_task_is_done(jw) == 1);
+  CHECK(td_task_state(jw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(jw) == 42);
+  CHECK(td_task_error_message(jw) == &c7_err_msg);
+  // 已失败任务上取消返假（S4-C1 (b1)），终态不变。
+  CHECK(td_task_cancel(jw) == 0);
+  CHECK(td_task_state(jw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(jw) == 42);
+  td_task_finish(jw);
+
+  // K. 慢速路径取消传播：等待者挂起后，被等任务才被取消 → 等待者
+  //    以已取消完成（取消码 -1），`等待` 后代码不执行。
+  void* kaframe = c6_make_frame();
+  void* ka = td_task_new(kaframe, c6_entry_noop);
+  g_c6_awaited = ka;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* kwframe = c6_make_frame();
+  void* kw = td_task_new(kwframe, c6_entry_wait_int);
+  c6_entry_wait_int(kwframe);  // 登记，挂起
+  td_task_finish(kw);
+  CHECK(td_task_cancel(ka) == 1);
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(g_c6_wait_result == 0);
+  CHECK(td_task_state(kw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(kw) == TD_TASK_CANCELLED);
+  CHECK(td_task_cancel(kw) == 0);  // 重复取消返假（S4-C1 (c1)）
+  td_task_finish(kw);
+
+  // L. 取消优先于失败（S4-C2 (a1)）：等待者先被取消（已取消完成），
+  //    再失败被等任务 → 等待者仍为已取消（取消码 -1），不转为失败；
+  //    且不再有恢复投递。
+  void* laframe = c6_make_frame();
+  void* la = td_task_new(laframe, c6_entry_noop);
+  g_c6_awaited = la;
+  g_c6_wait_runs = 0;
+  void* lwframe = c6_make_frame();
+  void* lw = td_task_new(lwframe, c6_entry_wait_int);
+  c6_entry_wait_int(lwframe);  // 登记，挂起
+  td_task_finish(lw);
+  CHECK(td_task_cancel(lw) == 1);
+  CHECK(td_task_state(lw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(lw) == TD_TASK_CANCELLED);
+  td_task_fail(la, 42, &c7_err_msg);  // 被等任务随后失败
+  CHECK(td_task_state(la) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_ui_queue_depth() == 0);  // 已摘掉，无恢复投递
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 1);  // 入口不重跑
+  CHECK(td_task_state(lw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(lw) == TD_TASK_CANCELLED);
+  td_task_finish(lw);
+
+  // M. 陈旧恢复：被等任务完成、恢复已入队后才取消等待者 → 取消
+  //    成功，排空时入口不重跑（不崩、不取已释放的帧）。
+  void* maframe = c6_make_frame();
+  void* ma = td_task_new(maframe, c6_entry_noop);
+  int64_t m7 = 7;
+  memcpy((char*)maframe + TD_TASK_FRAME_RESULT, &m7, 8);
+  g_c6_awaited = ma;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* mwframe = c6_make_frame();
+  void* mw = td_task_new(mwframe, c6_entry_wait_int);
+  c6_entry_wait_int(mwframe);  // 登记，挂起
+  td_task_finish(mw);
+  td_task_complete(ma);
+  CHECK(td_task_ui_queue_depth() == 1);  // 恢复已入队
+  CHECK(td_task_cancel(mw) == 1);        // 入队后取消
+  CHECK(td_task_state(mw) == TD_TASK_STATE_CANCELLED);
+  td_task_drain_ui_resumes();  // 陈旧投递：run_entry 见终态即返回
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(g_c6_wait_result == 0);
+  CHECK(td_task_state(mw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(mw);
+
+  // N. 运行中段不受取消影响（跑完当前段才停）：长段入口在另一线程
+  //    上睡 200ms，主线在段执行中取消（返 1）；段睡满后见标志返回，
+  //    不完成任务（仍为已取消），且段确实跑到了检查点。
+  void* nframe = c6_make_frame();
+  void* nt = td_task_new(nframe, c7_entry_long_segment);
+  g_c7_long_reached = 0;
+  struct timespec n_start, n_end;
+  clock_gettime(CLOCK_MONOTONIC, &n_start);
+  pthread_t nth;
+  CHECK(pthread_create(&nth, NULL, c7_helper_run_entry, nframe) == 0);
+  usleep(50000);  // 段睡眠中（运行中）取消
+  CHECK(td_task_cancel(nt) == 1);
+  CHECK(td_task_state(nt) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(nt) == TD_TASK_CANCELLED);
+  pthread_join(nth, NULL);
+  clock_gettime(CLOCK_MONOTONIC, &n_end);
+  int64_t n_elapsed_ms = (n_end.tv_sec - n_start.tv_sec) * 1000 +
+                         (n_end.tv_nsec - n_start.tv_nsec) / 1000000;
+  CHECK(n_elapsed_ms >= 150);  // 段睡满 200ms，未被中途打断
+  CHECK(g_c7_long_reached == 1);  // 段跑到了检查点
+  CHECK(td_task_state(nt) == TD_TASK_STATE_CANCELLED);  // 未完成
+  td_task_finish(nt);  // 终态：释放帧
+
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -5193,6 +5383,7 @@ int main(void) {
   test_activity_carrier_destroy();  // D-INT-80: nativeOnDestroy
   test_activity_carrier_js_w83();  // D-INT-83: Activity 载体 JS 桥 + $code 类加载
   test_task_scheduler_c6();  // 第 4 阶段 C6：运行时调度器
+  test_coro_cancel_error_c7();  // 第 4 阶段 C7：取消与错误传播
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);

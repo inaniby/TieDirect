@@ -3349,6 +3349,114 @@ void test_coro_hot_start_dedicated_and_finish() {
   }
 }
 
+// 第 4 阶段 C7：任务<T> API 接线 + 恢复块重登记后检查。
+// stdlib/任务.t 的测试版声明（IR 单元测试不加载 stdlib；与
+// tests/sema/test_sema.cpp 的 task_class_decl 同款，方法均为占位形态）。
+ClassDecl* coro_task_class_decl(Builder& b) {
+  ClassDecl* t = b.klass("任务");
+  GenericParam gp;
+  gp.name = "T";
+  t->generic_params.push_back(gp);
+  auto add = [&](const std::string& name, std::vector<Param> params,
+                 TypeRef* ret) {
+    MethodDecl* m = b.method(name, std::move(params), ret, nullptr);
+    m->is_placeholder = true;
+    t->members.push_back(m);
+  };
+  add("取消", {}, b.tref("逻辑型"));
+  add("是否完成", {}, b.tref("逻辑型"));
+  add("是否成功", {}, b.tref("逻辑型"));
+  add("是否取消", {}, b.tref("逻辑型"));
+  add("错误码", {}, b.tref("整数"));
+  add("错误信息", {}, b.tref("文本"));
+  return t;
+}
+
+size_t coro_count_native_symbol(const IrFunction& fn,
+                                const std::string& symbol) {
+  size_t n = 0;
+  for (const IrBasicBlock& bb : fn.blocks)
+    for (const IrInstruction& in : bb.instructions)
+      if (in.op == IrOp::CallNative && in.symbol == symbol) ++n;
+  return n;
+}
+
+size_t coro_count_frame_field_load(const IrFunction& fn,
+                                   const std::string& field) {
+  size_t n = 0;
+  for (const IrBasicBlock& bb : fn.blocks)
+    for (const IrInstruction& in : bb.instructions)
+      if (in.op == IrOp::LoadField && in.field_name == field) ++n;
+  return n;
+}
+
+void test_coro_task_api_lowers_to_runtime() {
+  // C7：六个任务 API 成员（取消/是否完成/是否成功/是否取消/错误码/
+  // 错误信息）降为运行时观测接口调用，不再走通用虚调用（C7 前实测
+  // 报 TD-I-102“方法 '是否完成' 不在类 '' 的虚表中”）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(coro_task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", coro_task_tref(b, "文本")));
+  body.push_back(b.var_decl("ok", b.tref("逻辑型"),
+                            b.call(b.ident("t"), "取消")));
+  body.push_back(b.var_decl("d", b.tref("逻辑型"),
+                            b.field(b.ident("t"), "是否完成")));
+  body.push_back(b.var_decl("s", b.tref("逻辑型"),
+                            b.field(b.ident("t"), "是否成功")));
+  body.push_back(b.var_decl("x", b.tref("逻辑型"),
+                            b.field(b.ident("t"), "是否取消")));
+  body.push_back(b.var_decl("e", b.tref("整数"),
+                            b.field(b.ident("t"), "错误码")));
+  body.push_back(b.var_decl("m", b.tref("文本"),
+                            b.field(b.ident("t"), "错误信息")));
+  body.push_back(b.ret());
+  c->members.push_back(
+      b.method("查任务", {}, b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_task_api_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.查任务");
+  check(fn != nullptr, "coro_task_api_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(coro_count_native_symbol(*fn, "td_task_cancel") == 1,
+        "coro_task_api_cancel_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_is_done") == 1,
+        "coro_task_api_is_done_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_state") == 2,
+        "coro_task_api_state_emits_native_twice", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_error_code") == 1,
+        "coro_task_api_error_code_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_error_message") == 1,
+        "coro_task_api_error_message_emits_native", r.dump);
+  check(coro_count_op(*fn, IrOp::CallVirtual) == 0,
+        "coro_task_api_no_virtual_call", r.dump);
+}
+
+void test_coro_resume_block_checks_after_reregister() {
+  // C7：恢复块在重登记之后再查取消/失败。慢速路径下，被等任务在
+  // 等待者挂起后才失败/取消，恢复入口进恢复块时帧标志尚未写（写
+  // 标志的是重登记本身）；只查登记前，等待者会在已失败/已取消态
+  // 下继续跑 `等待` 后的代码。单等待程序的帧标志读数：段尾 1 次
+  // + 恢复块登记前 1 次 + 恢复块登记后 1 次 = 各 3 次（C7 前为 2 次）。
+  Builder b;
+  IrPipeline r = coro_single_await_program(b);
+  check(r.ok && r.verified, "coro_resume_post_register_pipeline",
+        r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取标题");
+  check(fn != nullptr, "coro_resume_post_register_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(coro_count_frame_field_load(*fn, "__cancelled") == 3,
+        "coro_resume_post_register_cancelled_reads_3", r.dump);
+  check(coro_count_frame_field_load(*fn, "__err_code") == 3,
+        "coro_resume_post_register_err_code_reads_3", r.dump);
+}
+
 int main() {
   test_greeting_pipeline();
   test_permission_builtin_lowering();
@@ -3439,6 +3547,9 @@ int main() {
   // 第 4 阶段 C6：D-58/D-59/D-61/D-62。
   test_coro_await_save_before_register();
   test_coro_hot_start_dedicated_and_finish();
+  // 第 4 阶段 C7：任务 API 接线 + 恢复块重登记后检查。
+  test_coro_task_api_lowers_to_runtime();
+  test_coro_resume_block_checks_after_reregister();
   std::cout << "ir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

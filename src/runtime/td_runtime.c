@@ -1084,47 +1084,60 @@ int32_t td_jni_exception_code(void* env, const TdExceptionMapping* mappings,
   ClearFn clear = TD_JNI_FN(env, TD_JNI_IDX_EXCEPTION_CLEAR, ClearFn);
   if (clear != NULL) clear(env);
   int32_t code = TD_GENERIC_EXCEPTION_ERROR_CODE;
-  // Resolve the class name: exc.getClass().getName().
-  typedef void* (*GetClassFn)(void*, void*);
-  typedef void* (*GetMethodFn)(void*, void*, const char*, const char*);
-  GetClassFn get_class =
-      TD_JNI_FN(env, TD_JNI_IDX_GET_OBJECT_CLASS, GetClassFn);
-  void* clazz = get_class != NULL ? get_class(env, exc) : NULL;
+  // Resolve the class name: exc.getClass().getName(). getName is a
+  // method of java/lang/Class, so it must be looked up on the Class
+  // object for java/lang/Class — GetObjectClass(clazz) where clazz =
+  // GetObjectClass(exc) — and called on clazz. The old code looked it
+  // up on clazz itself (the exception's class) and called it on exc:
+  // neither the exception class nor its superclasses (Throwable,
+  // Object) declare getName, so the lookup always failed on ART and
+  // the code was always the generic 1 (D-INT-91附带发现；第 4 阶段
+  // C7 前置修；同 td_log_code_call_exception 的已核实查法）。getMessage
+  // 不在此取（只须类名作映射；信息由调用方另行描述）。
+  // Every step is NULL-checked: a failed lookup/call leaves a fresh
+  // exception pending, cleared silently (the original was already
+  // described above); a failed GetObjectClass likewise.
+  void* clazz = td_jni_get_object_class(env, exc);
   if (clazz != NULL) {
-    GetMethodFn get_mid =
-        TD_JNI_FN(env, TD_JNI_IDX_GET_METHOD_ID, GetMethodFn);
-    void* mid = get_mid != NULL
-                    ? get_mid(env, clazz, "getName",
-                              "()Ljava/lang/String;")
-                    : NULL;
-    if (mid != NULL) {
-      void* name_str = td_jni_call_object_method(env, exc, mid);
-      if (name_str != NULL) {
-        typedef const char* (*CharsFn)(void*, void*, unsigned char*);
-        typedef void (*RelFn)(void*, void*, const char*);
-        CharsFn get_chars =
-            TD_JNI_FN(env, TD_JNI_IDX_GET_STRING_UTF_CHARS, CharsFn);
-        if (get_chars != NULL) {
-          const char* chars = get_chars(env, name_str, NULL);
-          if (chars != NULL) {
-            for (int32_t i = 0; i < count; ++i) {
-              if (mappings[i].binary_name != NULL &&
-                  td_dotted_equals_slashes(chars,
-                                           mappings[i].binary_name)) {
-                code = mappings[i].code;
-                break;
+    void* class_class = td_jni_get_object_class(env, clazz);
+    if (class_class != NULL) {
+      void* mid = td_jni_get_method_id(env, class_class, "getName",
+                                       "()Ljava/lang/String;");
+      if (mid != NULL) {
+        void* name_str = td_jni_call_object_method(env, clazz, mid);
+        if (name_str == NULL) {
+          // Call failed: a fresh exception may be pending; clear it
+          // silently (no-op when none is pending).
+          td_jni_clear_exception(env);
+        } else {
+          typedef const char* (*CharsFn)(void*, void*, unsigned char*);
+          typedef void (*RelFn)(void*, void*, const char*);
+          CharsFn get_chars =
+              TD_JNI_FN(env, TD_JNI_IDX_GET_STRING_UTF_CHARS, CharsFn);
+          if (get_chars != NULL) {
+            const char* chars = get_chars(env, name_str, NULL);
+            if (chars != NULL) {
+              for (int32_t i = 0; i < count; ++i) {
+                if (mappings[i].binary_name != NULL &&
+                    td_dotted_equals_slashes(chars,
+                                             mappings[i].binary_name)) {
+                  code = mappings[i].code;
+                  break;
+                }
               }
+              RelFn rel = TD_JNI_FN(
+                  env, TD_JNI_IDX_RELEASE_STRING_UTF_CHARS, RelFn);
+              if (rel != NULL) rel(env, name_str, chars);
             }
-            RelFn rel = TD_JNI_FN(
-                env, TD_JNI_IDX_RELEASE_STRING_UTF_CHARS, RelFn);
-            if (rel != NULL) rel(env, name_str, chars);
           }
+          td_jni_delete_local_ref(env, name_str);
         }
-        td_jni_delete_local_ref(env, name_str);
+      } else {
+        // getName lookup failed: a fresh exception is pending; clear
+        // it silently (the original was already described above).
+        td_jni_clear_exception(env);
       }
     } else {
-      // getName lookup failed: a fresh exception is pending; clear
-      // it silently (the original was already described above).
       td_jni_clear_exception(env);
     }
   }

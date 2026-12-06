@@ -1889,7 +1889,8 @@ void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
 //   已完成（快速路径，S4-C10 (a1)，同一段内取值继续，不挂起）->
 //   未决：保存已提升局部进帧、置段号、Suspend（被等任务、下一段号）
 //   恢复：先查取消、再查失败（设计稿 §6.5 顺序）-> 还原已提升局部
-//   -> 重登记取被等任务值 -> 续行。
+//   -> 重登记取被等任务值 -> 再查取消/失败（C7：慢速路径的传播写
+//   在重登记里，登记前查不到）-> 续行。
 void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
   FuncState::StateMachine& sm = *st.sm;
   const HirExpr& aw = *stmt.init;
@@ -1961,7 +1962,14 @@ void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
   susp.range = stmt.range;
   emit(st, susp);
   // 恢复块：先查取消、再查失败 -> 还原已提升局部 -> 重登记取被等
-  // 任务值 -> 续行。
+  // 任务值 -> 再查取消/失败 -> 续行。
+  // 重登记后的再查是 C7 的关键：慢速路径下，被等任务在等待者挂起后
+  // 才失败/取消，恢复入口进恢复块时帧标志尚未写（写标志的是重登记
+  // 本身——td_await_register_impl 把同一错误/取消写进等待者帧并转
+  // 其为同一终态）；只查登记前，等待者会在已失败/已取消态下继续跑
+  // `等待` 后的代码（违设计稿 §5.2“`等待` 后代码不执行”）。登记前
+  // 的两查保留：恢复块执行中并发取消的等待者亦由此退出（段内不查，
+  // 恢复点唯一，S4-C1 (a1)）。
   st.current_block = resume_bb;
   emit_return_if_frame_cancelled(st, stmt.range);
   emit_return_if_frame_failed(st, stmt.range);
@@ -1973,6 +1981,8 @@ void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
       load_frame_field(st, frame3, "__task", ptr_type(), stmt.range);
   IrValue v2 = emit_task_call(st, await_register_symbol(await_type),
                               await_type, {task2, self2}, stmt.range);
+  emit_return_if_frame_cancelled(st, stmt.range);
+  emit_return_if_frame_failed(st, stmt.range);
   if (!await_is_void) store_local(st, await_slot, v2, stmt.range);
   jump_to(st, cont_bb, stmt.range);
   // 续行块：段 k+1 的体从这里继续。
@@ -3566,6 +3576,75 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
   return IrValue{};
 }
 
+// 第 4 阶段 C7：任务<T> API 接线（设计稿 §3.2；决策 S4-C1/S4-C2）。
+// 接收者为 Task 类型且方法名在六名之内时，降为运行时观测接口调用
+// （CallNative；helper 本体见 C6）：
+//   取消()     -> td_task_cancel(task) -> 逻辑型（S4-C1：真表本次调用
+//                 成功置为取消，假表已终态/已取消；重复取消返假）
+//   是否完成   -> td_task_is_done(task) -> 逻辑型
+//   是否成功   -> td_task_state(task) == 1（TD_TASK_STATE_OK）
+//   是否取消   -> td_task_state(task) == 3（TD_TASK_STATE_CANCELLED）
+//   错误码     -> td_task_error_code(task) -> 整数（成功 0；取消 -1）
+//   错误信息   -> td_task_error_message(task)，NULL 时给空串（设计稿
+//                 §3.2：成功时为空串；运行时 helper 本身在无错误时
+//                 回 NULL，见 D-60/C6 契约，此处在调用点转空串）。
+// 其它调用返回空 IrValue（无 result），由 lower_call_expr 走通用路径。
+// 空任务接收者按普通实例调用语义 CheckNull（td_task_is_done(NULL)
+// 报 1 是 `等待` 的内部约定，见 D-60，不适用于显式 API 调用）。
+IrValue IrBuilder::lower_task_api_call(const HirExpr& e, FuncState& st) {
+  static const char* kTaskApiNames[] = {"取消",     "是否完成", "是否成功",
+                                        "是否取消", "错误码",   "错误信息"};
+  if (e.object == nullptr || e.object->type == nullptr ||
+      e.callee == nullptr)
+    return IrValue{};
+  if (ir_type_from(e.object->type).kind != IrTypeKind::Task)
+    return IrValue{};
+  bool is_api = false;
+  for (const char* n : kTaskApiNames)
+    if (e.name == n) is_api = true;
+  if (!is_api) return IrValue{};
+  IrValue task = lower_expr(*e.object, st);
+  if (failed_) return IrValue{};
+  check_null(st, task, e.range);
+  const SourceRange& range = e.range;
+  if (e.name == "取消")
+    return emit_task_call(st, "td_task_cancel", bool_type(), {task}, range);
+  if (e.name == "是否完成")
+    return emit_task_call(st, "td_task_is_done", bool_type(), {task}, range);
+  if (e.name == "是否成功" || e.name == "是否取消") {
+    IrValue state =
+        emit_task_call(st, "td_task_state", i32_type(), {task}, range);
+    // 状态值见 src/runtime/td_runtime.h：OK = 1、CANCELLED = 3
+    //（IR 层不引运行时头文件，沿用 -1 表完成态的既有字面量做法）。
+    int64_t want = (e.name == "是否成功") ? 1 : 3;
+    return emit_binary(st, IrOp::Eq, state,
+                       const_int(want, i32_type(), range), range);
+  }
+  if (e.name == "错误码")
+    return emit_task_call(st, "td_task_error_code", i32_type(), {task},
+                          range);
+  // 错误信息：NULL -> 空串（分支合并进合成槽位；本表达式内无挂起，
+  // 槽位不进帧，见 lower_await_stmt 的槽位提升规则）。
+  IrValue msg = emit_task_call(st, "td_task_error_message", text_type(),
+                               {task}, range);
+  IrValue is_null = emit_binary(st, IrOp::Eq, msg,
+                                zero_value(text_type(), range), range);
+  uint32_t null_bb = new_block(st, range);
+  uint32_t some_bb = new_block(st, range);
+  uint32_t join_bb = new_block(st, range);
+  uint32_t slot = alloc_slot(
+      st, "__task_err_msg#" + std::to_string(st.next_slot), text_type());
+  emit_branch_to(st, is_null, null_bb, some_bb, range);
+  st.current_block = null_bb;
+  store_local(st, slot, string_value(st, intern_string(""), range), range);
+  jump_to(st, join_bb, range);
+  st.current_block = some_bb;
+  store_local(st, slot, msg, range);
+  jump_to(st, join_bb, range);
+  st.current_block = join_bb;
+  return load_local(st, slot, text_type(), range);
+}
+
 IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
   // 第 4 阶段 C4：异步方法调用 = 热启动（设计稿 §6.6，见
   // lower_async_call）：创建任务对象 + 帧，同步执行第 0 段直到第一
@@ -3574,6 +3653,13 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
   if (e.callee != nullptr && e.callee->is_async) {
     return lower_async_call(e, st);
   }
+  // 第 4 阶段 C7：任务<T> API 接线（取消/是否完成/是否成功/是否取消/
+  // 错误码/错误信息）。命中时降为运行时观测接口调用，不命中时返回
+  // 空值、走通用调用路径（见 lower_task_api_call）。
+  if (IrValue api = lower_task_api_call(e, st); api.kind != IrValue::Kind::None) {
+    return api;
+  }
+  if (failed_) return IrValue{};
   IrInstruction call;
   IrType return_type = ir_type_from(e.type);
   bool is_void_ret = is_void(return_type);

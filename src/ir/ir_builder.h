@@ -190,6 +190,13 @@ class IrBuilder {
   void lower_state_machine(const HirFunction& fn, IrFunction* out);
   void lower_await_stmt(const HirStmt& stmt, FuncState& st);
   IrValue lower_async_call(const HirExpr& e, FuncState& st);
+  // 第 4 阶段 C7：任务<T> API（取消/是否完成/是否成功/是否取消/
+  // 错误码/错误信息）接到运行时观测接口。接收者为 Task 类型且方法名
+  // 在六名之内时返回降法结果（其它调用返回空值、走通用路径）。
+  // 方法调用（t.取消()）与属性读（t.是否完成）到 HIR 均为 callee 为
+  // 占位方法的 Call（见 D-44），故一处拦截兼顾两种形态；占位方法不
+  // 进 IR，通用虚调用路径会在此报“不在虚表中”（C7 前实测 TD-I-102）。
+  IrValue lower_task_api_call(const HirExpr& e, FuncState& st);
   // 状态机帧访问（frame_value 为帧对象值；字段名须在帧类中存在）。
   // load/store_frame_field 用当前函数的帧类（st.sm）；_as 变体用
   // 显式帧类名——热启动写被调方法的帧时须用被调方法的帧类名
