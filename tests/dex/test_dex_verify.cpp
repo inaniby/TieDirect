@@ -2238,12 +2238,14 @@ static void test_dint98_reg_width_assertions() {
   // 负向 1：把 addDebugBadge 字段初始化段的重载 const/4 v2, 0 改
   // 成 nop（D-INT-98 旧包的原样形态：wide 加载后未重载），其后
   // 的 int 字段 iput 读到 wide 低半部，须由 143 抓住。
-  CHECK_MSG(badge->code.size() == 929, "修后 addDebugBadge 须为 929 码元");
-  if (badge->code.size() == 929) {
-    CHECK_MSG(badge->code[904] == 0x0212,
-              "addDebugBadge[904] 须为 const/4 v2, 0（D-INT-98 重载）");
+  // D-INT-99：缎带/面板改走 Dialog 窗，badge 为 1056 码元，重载
+  // 移到 [1031]。
+  CHECK_MSG(badge->code.size() == 1056, "修后 addDebugBadge 须为 1056 码元");
+  if (badge->code.size() == 1056) {
+    CHECK_MSG(badge->code[1031] == 0x0212,
+              "addDebugBadge[1031] 须为 const/4 v2, 0（D-INT-98 重载）");
     std::vector<uint8_t> bad = good;
-    put16(bad, badge->code_off + 16 + 904 * 2, 0x0000);
+    put16(bad, badge->code_off + 16 + 1031 * 2, 0x0000);
     refix(bad);
     CHECK_MSG(verify_fails_item(bad, 143),
               "wide 加载后未重载、int iput 读 wide 低半部须被校验项 143 抓住");

@@ -1167,24 +1167,43 @@ struct DbgEmitter {
   }
 };
 
-// ---- D-INT-97：debug 标识重做为斜向红缎带 + 点按展开指标面板 ----
+// ---- D-INT-99：debug 缎带/面板改走 Dialog 窗口（盖在标题栏之上） ----
+// D-INT-97 的窗口内形态（addContentView + insets 下移）缎带坐在标题栏
+// 下方，与 HuxerUI/AsterUI（缎带在屏幕最顶端）不一样；D-INT-99 改走
+// 两个透明 Dialog（缎带窗 + 面板窗）：Dialog 是独立 Window
+// （TYPE_APPLICATION，带 Activity token），z-order 在 Activity 窗口
+// 之上；标题栏是 Activity 窗口自身的装饰（dumpsys 里无独立标题栏窗
+// 口），Dialog 应盖在它上面。且 Dialog 不需要 SYSTEM_ALERT_WINDOW
+// 权限（TYPE_APPLICATION_OVERLAY 的权限检查只看窗口类型，哪怕只盖
+// 自家应用、没授权也会抛 SecurityException，躲不掉；用户 2026-12-06
+// 07:56 问后改走 Dialog）。若真机上 Dialog 仍盖不住标题栏，再回退
+// 悬浮窗 + 权限降级（不在本轮做）。
 // 对照 AsterUI/HuxerUI 的 DebugRibbon + DebugPanel（见
 // ~/workspace/projects/AsterUI/tests/debug_overlay_test.ast）：
 // 缎带 104×16 dp、色 0xFF9B2634（RGB 155,38,52）、+45° 顺时针、白字
 // DEBUG 11sp、中心 (W-30dp, 30dp)；面板 288×208 dp、右下 16dp 边距、
 // 暗底 #11161F、头（绿点 + TieDirect Performance + LIVE）+ 2×2 指
 // 标卡（FPS/FRAME/BLIT/CMDS）+ 脚注。点缎带切换面板展开/收起（
-// onClick），缎带/面板外点按穿透到底层（面板为 GONE 时不占位）。
+// onClick：面板窗 show/dismiss），缎带/面板窗外点按穿透到底层
+// （FLAG_NOT_TOUCH_MODAL）。缎带不要 insets 下移——Dialog 本就在标
+// 题栏之上，中心直接按 (W-30dp, 30dp) 放。
 // 密度换算：dp 值 × DisplayMetrics.density（160dpi 基准，不写死像素）。
-// 标题栏遮挡（D-INT-96 真机：徽章在窗口最顶端被系统 caption bar 盖
-// 住看不见）：缎带初始 translationY 只含 22dp，insets 到达后
-// onApplyWindowInsets 再加 statusBars + captionBar 的 top（与
-// D-INT-94 的 WebView 同款做法）；面板同理按 navigationBars 的
-// bottom 上抬。监听器在缎带与面板字段都已存好之后才挂，避免回调时
-// 字段仍为 null。
-// 寄存器布局：v15=this；v0=当前 View；v1=当前 LayoutParams；
-// v2/v3=临时；v4=DisplayMetrics；v5=density（float）；v6=面板；
-// v7=行；v8=卡；v9=缎带；v10=宽 px；v11=高 px；v12=临时 float；
+// Dialog 窗口参数（两窗相同）：FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_
+// MODAL（0x28，不抢焦点、窗外点按穿透）、FLAG_DIM_BEHIND 关掉 +
+// dimAmount 0（不压暗底层）、背景透明 ColorDrawable(0)、
+// requestWindowFeature(FEATURE_NO_TITLE)（去标题，须在 setContentView
+// 之前）。缎带窗 WRAP_CONTENT、gravity TOP|RIGHT；面板窗 WRAP_CONTENT、
+// gravity BOTTOM|RIGHT、x/y 各 16dp（右下边距），只在展开时 show。
+// 缎带旋转后外接正方形约 85×85dp（(104+16)/√2），容器取 86×86dp；
+// 缎带在容器内仍按 TOP|RIGHT + translation (22dp, 22dp) 放，中心落
+// 在 (W-30dp, 30dp)，超出容器的部分由容器/窗口在屏幕顶端与右端裁掉
+// （与 AsterUI 被屏幕边缘裁掉的形态一致）。
+// 生命周期：onDestroy 时调 dismissDebugDialogs()（dismiss 两窗，
+// 空值跳过），Dialog 持 Activity 引用，销毁前必须 dismiss，否则
+// android.view.WindowLeaked。
+// 寄存器布局：v15=this；v0=当前 View/Dialog；v1=当前 LayoutParams/
+// Window；v2/v3=临时；v4=DisplayMetrics；v5=density（float）；v6=面板；
+// v7=行；v8=卡；v9=缎带；v10=宽 px；v11=高 px；v12=临时 float/int；
 // v13/v14=临时 int。outs_size=5（setPadding 为 5 参）。
 CarrierMethod build_debug_badge_method(const std::string& activity_desc,
                                        uint32_t debug_line) {
@@ -1259,6 +1278,40 @@ CarrierMethod build_debug_badge_method(const std::string& activity_desc,
     e.field_put(kOpIput, 13, 1,
                 "Landroid/view/ViewGroup$MarginLayoutParams;", name, "I");
   };
+  // ---- D-INT-99：配 Dialog 窗口（Dialog 在 v0，配完 Window 在 v1）----
+  // flags NOT_FOCUSABLE(0x08)|NOT_TOUCH_MODAL(0x20)=0x28（不抢焦点、
+  // 窗外点按穿透）；clearFlags DIM_BEHIND(0x02) + dimAmount 0（不压
+  // 暗底层）；背景透明 ColorDrawable(0)（去默认 Dialog 框）；gravity
+  // 由调用方传；宽高 WRAP_CONTENT(-2)。setContentView 之后、show()
+  // 之前调。
+  auto config_dlg_window = [&](int gravity) {
+    e.invoke(kOpInvokeVirtual, "Landroid/app/Dialog;", "getWindow",
+             "()Landroid/view/Window;", {0});
+    e.move_result(kOpMoveResultObject, 1);
+    e.const_int(2, 0x28);
+    e.invoke(kOpInvokeVirtual, "Landroid/view/Window;", "setFlags",
+             "(II)V", {1, 2, 2});
+    e.const_int(2, 0x02);
+    e.invoke(kOpInvokeVirtual, "Landroid/view/Window;", "clearFlags",
+             "(I)V", {1, 2});
+    e.const_float(2, 0.0f);
+    e.invoke(kOpInvokeVirtual, "Landroid/view/Window;", "setDimAmount",
+             "(F)V", {1, 2});
+    e.new_instance(2, "Landroid/graphics/drawable/ColorDrawable;");
+    e.const_int(12, 0);
+    e.invoke(kOpInvokeDirect, "Landroid/graphics/drawable/ColorDrawable;",
+             "<init>", "(I)V", {2, 12});
+    e.invoke(kOpInvokeVirtual, "Landroid/view/Window;",
+             "setBackgroundDrawable",
+             "(Landroid/graphics/drawable/Drawable;)V", {1, 2});
+    e.const_int(2, gravity);
+    e.invoke(kOpInvokeVirtual, "Landroid/view/Window;", "setGravity",
+             "(I)V", {1, 2});
+    e.const_int(2, -2);
+    e.const_int(12, -2);
+    e.invoke(kOpInvokeVirtual, "Landroid/view/Window;", "setLayout",
+             "(II)V", {1, 2, 12});
+  };
   // 指标卡（v8）：label/value/detail 三行；value_field/detail_field
   // 非空时把对应 TextView 存进载体字段（供 doFrame 更新）。
   auto build_card = [&](const char* label, int32_t label_color,
@@ -1315,6 +1368,16 @@ CarrierMethod build_debug_badge_method(const std::string& activity_desc,
               "I");
   e.field_put(kOpIput, 5, 15, ad, "__td_dbg_density", "F");
   // ---- 缎带 (v9)：104×16 dp，+45°，白字 DEBUG ----
+  // D-INT-99：缎带不再 addContentView，改放进一个 86×86 dp 的容器
+  // (v3)，再由缎带 Dialog 挂在屏幕最顶端（盖在标题栏之上）。容器
+  // 86×86dp 是旋转后缎带的外接正方形（(104+16)/√2 ≈ 84.9dp，取
+  // 86 留 1dp 余量）；缎带在容器内仍按 TOP|RIGHT + translation
+  // (22dp, 22dp) 放，中心落在 (W-30dp, 30dp)，不要 insets 下移
+  // （Dialog 本就在标题栏之上）。超出容器的部分由容器/窗口在屏幕
+  // 顶端与右端裁掉，与 AsterUI 被屏幕边缘裁掉的形态一致。
+  e.new_instance(3, "Landroid/widget/FrameLayout;");
+  e.invoke(kOpInvokeDirect, "Landroid/widget/FrameLayout;", "<init>",
+           "(Landroid/content/Context;)V", {3, 15});
   e.new_instance(9, "Landroid/widget/TextView;");
   e.invoke(kOpInvokeDirect, "Landroid/widget/TextView;", "<init>",
            "(Landroid/content/Context;)V", {9, 15});
@@ -1336,8 +1399,8 @@ CarrierMethod build_debug_badge_method(const std::string& activity_desc,
   e.const_float(2, 45.0f);
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setRotation",
            "(F)V", {9, 2});
-  // translationX = 22dp（中心 x = W-30dp）；translationY 初值 22dp
-  // （中心 y = 30dp；insets 到达后 onApplyWindowInsets 再加 top）。
+  // translation (22dp, 22dp)：容器右上角即屏幕右上角，缎带中心落
+  // 在 (W-30dp, 30dp)，与 D-INT-97 同值，但不再加 insets top。
   e.const_float(12, 22.0f);
   e.binop(kOpMulFloat, 12, 12, 5);
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationX",
@@ -1347,12 +1410,34 @@ CarrierMethod build_debug_badge_method(const std::string& activity_desc,
   dp_px(13, 104.0f);
   dp_px(14, 16.0f);
   new_fl_lp(13, 14, 0x35);  // TOP|RIGHT
-  e.invoke(kOpInvokeVirtual, ad, "addContentView",
+  add_view(3, 9);
+  // 缎带 Dialog：requestWindowFeature 须在 setContentView 之前；
+  // 内容为容器（86×86dp）；窗 gravity TOP|RIGHT；建完即 show。
+  e.new_instance(0, "Landroid/app/Dialog;");
+  e.invoke(kOpInvokeDirect, "Landroid/app/Dialog;", "<init>",
+           "(Landroid/content/Context;)V", {0, 15});
+  e.const_int(2, 1);  // FEATURE_NO_TITLE
+  e.invoke(kOpInvokeVirtual, "Landroid/app/Dialog;",
+           "requestWindowFeature", "(I)Z", {0, 2});
+  e.move_result(kOpMoveResult, 2);
+  e.new_instance(1, "Landroid/view/ViewGroup$LayoutParams;");
+  dp_px(13, 86.0f);
+  dp_px(14, 86.0f);
+  e.invoke(kOpInvokeDirect, "Landroid/view/ViewGroup$LayoutParams;",
+           "<init>", "(II)V", {1, 13, 14});
+  e.invoke(kOpInvokeVirtual, "Landroid/app/Dialog;", "setContentView",
            "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
-           {15, 9, 1});
+           {0, 3, 1});
+  config_dlg_window(0x35);  // TOP|RIGHT
+  e.invoke(kOpInvokeVirtual, "Landroid/app/Dialog;", "show", "()V", {0});
+  e.field_put(kOpIputObject, 0, 15, ad, "__td_dbg_ribbon_dlg",
+              "Landroid/app/Dialog;");
   e.field_put(kOpIputObject, 9, 15, ad, "__td_dbg_ribbon",
               "Landroid/view/View;");
-  // ---- 面板 (v6)：288×208 dp，右下 16dp 边距，初始 GONE ----
+  // ---- 面板 (v6)：288×208 dp，右下 16dp 边距 ----
+  // D-INT-99：面板不再 addContentView（初始 GONE），改放进面板
+  // Dialog；Dialog 建完不 show，点缎带展开时 onClick 再 show，收起
+  // 时 dismiss。窗位置 BOTTOM|RIGHT、x/y 各 16dp（右下边距）。
   e.new_instance(6, "Landroid/widget/LinearLayout;");
   e.invoke(kOpInvokeDirect, "Landroid/widget/LinearLayout;", "<init>",
            "(Landroid/content/Context;)V", {6, 15});
@@ -1365,15 +1450,37 @@ CarrierMethod build_debug_badge_method(const std::string& activity_desc,
   dp_px(13, 12.0f);
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setPadding",
            "(IIII)V", {6, 13, 13, 13, 13});
-  e.const_int(2, 8);  // GONE
-  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setVisibility",
-           "(I)V", {6, 2});
+  // 面板 Dialog：内容为面板（288×208dp）；窗 gravity BOTTOM|RIGHT；
+  // 建完不 show（收起态），只存字段。
+  e.new_instance(0, "Landroid/app/Dialog;");
+  e.invoke(kOpInvokeDirect, "Landroid/app/Dialog;", "<init>",
+           "(Landroid/content/Context;)V", {0, 15});
+  e.const_int(2, 1);  // FEATURE_NO_TITLE
+  e.invoke(kOpInvokeVirtual, "Landroid/app/Dialog;",
+           "requestWindowFeature", "(I)Z", {0, 2});
+  e.move_result(kOpMoveResult, 2);
+  e.new_instance(1, "Landroid/view/ViewGroup$LayoutParams;");
   dp_px(13, 288.0f);
   dp_px(14, 208.0f);
-  new_fl_lp(13, 14, 0x55);  // BOTTOM|RIGHT
-  e.invoke(kOpInvokeVirtual, ad, "addContentView",
+  e.invoke(kOpInvokeDirect, "Landroid/view/ViewGroup$LayoutParams;",
+           "<init>", "(II)V", {1, 13, 14});
+  e.invoke(kOpInvokeVirtual, "Landroid/app/Dialog;", "setContentView",
            "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
-           {15, 6, 1});
+           {0, 6, 1});
+  config_dlg_window(0x55);  // BOTTOM|RIGHT
+  // 面板窗位置：x/y 各 16dp（右下边距）。
+  e.invoke(kOpInvokeVirtual, "Landroid/view/Window;", "getAttributes",
+           "()Landroid/view/WindowManager$LayoutParams;", {1});
+  e.move_result(kOpMoveResultObject, 2);
+  dp_px(13, 16.0f);
+  e.field_put(kOpIput, 13, 2, "Landroid/view/WindowManager$LayoutParams;",
+              "x", "I");
+  e.field_put(kOpIput, 13, 2, "Landroid/view/WindowManager$LayoutParams;",
+              "y", "I");
+  e.invoke(kOpInvokeVirtual, "Landroid/view/Window;", "setAttributes",
+           "(Landroid/view/WindowManager$LayoutParams;)V", {1, 2});
+  e.field_put(kOpIputObject, 0, 15, ad, "__td_dbg_panel_dlg",
+              "Landroid/app/Dialog;");
   e.field_put(kOpIputObject, 6, 15, ad, "__td_dbg_panel",
               "Landroid/view/View;");
   // ---- 头 (v7)：绿点 + 标题 + LIVE ----
@@ -1505,15 +1612,11 @@ CarrierMethod build_debug_badge_method(const std::string& activity_desc,
   set_margin("topMargin");
   add_view(6, 0);
   // ---- 监听器 + 状态初值 + 采样启动 ----
-  // 监听器在缎带与面板字段都已存好之后才挂（onApplyWindowInsets 回调
-  // 读这两个字段；先挂后存会在 insets 到达时读到 null）。
+  // D-INT-99：只挂点按监听器。insets 监听器已删——Dialog 本就在标题
+  // 栏之上，缎带不再按 insets 下移（onApplyWindowInsets 方法与接口
+  // 一并去掉）。
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setOnClickListener",
            "(Landroid/view/View$OnClickListener;)V", {9, 15});
-  e.invoke(kOpInvokeVirtual, "Landroid/view/View;",
-           "setOnApplyWindowInsetsListener",
-           "(Landroid/view/View$OnApplyWindowInsetsListener;)V", {9, 15});
-  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "requestApplyInsets",
-           "()V", {9});
   // 状态初值。D-INT-98：const-wide/16 置 v2-v3 为长整对之后，int
   // 字段不得直接复用 v2——ART 把 v2 认作 wide 常量的低半部
   // （Low-half Constant），不是 Integer，拒载整个类（真机
@@ -1542,9 +1645,11 @@ CarrierMethod build_debug_badge_method(const std::string& activity_desc,
   return m;
 }
 
-// ---- D-INT-97：点缎带切换面板展开/收起（View.OnClickListener） ----
+// ---- D-INT-99：点缎带切换面板展开/收起（View.OnClickListener） ----
+// D-INT-97 是改面板 visibility（GONE/VISIBLE）；D-INT-99 面板在独立
+// Dialog 里，展开 = 面板窗 show()、收起 = 面板窗 dismiss()。
 // 寄存器：v2=this，v3=被点 View（未用）；v0/v1 临时。
-// expanded==0 → 置 1、面板 VISIBLE；否则置 0、面板 GONE。
+// expanded==0 → 置 1、面板窗 show；否则置 0、面板窗 dismiss。
 // 单出口（校验项 63）：hide 路 goto 到共享 return，show 路落入同一 return。
 CarrierMethod build_debug_on_click(const std::string& activity_desc,
                                    uint32_t debug_line) {
@@ -1560,29 +1665,65 @@ CarrierMethod build_debug_on_click(const std::string& activity_desc,
   const std::string& ad = activity_desc;
   e.field_get(kOpIget, 0, 2, ad, "__td_dbg_expanded", "I");
   uint32_t show_off = e.branch21t(kOpIfEqz, 0);  // expanded==0 → 展开
-  // 收起（expanded!=0）：expanded=0，面板 GONE
+  // 收起（expanded!=0）：expanded=0，面板窗 dismiss()
   e.const_int(0, 0);
   e.field_put(kOpIput, 0, 2, ad, "__td_dbg_expanded", "I");
-  e.field_get(kOpIgetObject, 0, 2, ad, "__td_dbg_panel",
-              "Landroid/view/View;");
-  e.const_int(1, 8);  // GONE
-  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setVisibility", "(I)V",
-           {0, 1});
+  e.field_get(kOpIgetObject, 0, 2, ad, "__td_dbg_panel_dlg",
+              "Landroid/app/Dialog;");
+  e.invoke(kOpInvokeVirtual, "Landroid/app/Dialog;", "dismiss", "()V",
+           {0});
   uint32_t end_off = e.goto16();  // 跳过展开路，到共享 return
-  // 展开（expanded==0）：expanded=1，面板 VISIBLE
+  // 展开（expanded==0）：expanded=1，面板窗 show()
   uint32_t show_pc = static_cast<uint32_t>(e.code.size());
   e.const_int(0, 1);
   e.field_put(kOpIput, 0, 2, ad, "__td_dbg_expanded", "I");
-  e.field_get(kOpIgetObject, 0, 2, ad, "__td_dbg_panel",
-              "Landroid/view/View;");
-  e.const_int(1, 0);  // VISIBLE
-  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setVisibility", "(I)V",
-           {0, 1});
+  e.field_get(kOpIgetObject, 0, 2, ad, "__td_dbg_panel_dlg",
+              "Landroid/app/Dialog;");
+  e.invoke(kOpInvokeVirtual, "Landroid/app/Dialog;", "show", "()V", {0});
   // 共享出口
   uint32_t end_pc = static_cast<uint32_t>(e.code.size());
   e.code.push_back(kOpReturnVoid);
   e.patch_branch(show_off, show_pc);
   e.patch_branch(end_off, end_pc);
+  return m;
+}
+
+// ---- D-INT-99：onDestroy 时 dismiss 两 Dialog 窗（防漏窗） ----
+// Dialog 持 Activity 引用，Activity 销毁前必须 dismiss，否则
+// android.view.WindowLeaked。private，()V，由 onDestroy 包装体以
+// invoke-direct 调（D-INT-96：私有方法须用 invoke-direct）。
+// 寄存器：v1=this，v0=临时。两窗各 null 检查后 dismiss（字段在
+// addDebugBadge 里建，正常非 null；空值跳过，绝不抛 NPE）。
+// 单出口（校验项 63）：return 为末指令。
+CarrierMethod build_debug_dismiss_dialogs(const std::string& activity_desc,
+                                          uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = "dismissDebugDialogs";
+  m.descriptor = "()V";
+  m.access_flags = kAccPrivate;
+  m.registers_size = 2;
+  m.ins_size = 1;
+  m.outs_size = 1;
+  m.debug_line = debug_line;
+  DbgEmitter e(m);
+  const std::string& ad = activity_desc;
+  // 缎带窗：null 则跳过 dismiss
+  e.field_get(kOpIgetObject, 0, 1, ad, "__td_dbg_ribbon_dlg",
+              "Landroid/app/Dialog;");
+  uint32_t skip_ribbon_off = e.branch21t(kOpIfEqz, 0);
+  e.invoke(kOpInvokeVirtual, "Landroid/app/Dialog;", "dismiss", "()V",
+           {0});
+  uint32_t skip_ribbon_pc = static_cast<uint32_t>(e.code.size());
+  e.patch_branch(skip_ribbon_off, skip_ribbon_pc);
+  // 面板窗：null 则跳过 dismiss
+  e.field_get(kOpIgetObject, 0, 1, ad, "__td_dbg_panel_dlg",
+              "Landroid/app/Dialog;");
+  uint32_t skip_panel_off = e.branch21t(kOpIfEqz, 0);
+  e.invoke(kOpInvokeVirtual, "Landroid/app/Dialog;", "dismiss", "()V",
+           {0});
+  uint32_t skip_panel_pc = static_cast<uint32_t>(e.code.size());
+  e.patch_branch(skip_panel_off, skip_panel_pc);
+  e.code.push_back(kOpReturnVoid);
   return m;
 }
 
@@ -1727,72 +1868,6 @@ CarrierMethod build_debug_do_frame(const std::string& activity_desc,
   return m;
 }
 
-// ---- D-INT-97：insets 到达时把缎带/面板移出系统栏遮挡 ----
-// （View.OnApplyWindowInsetsListener；D-INT-96 真机教训：缎带只按
-// 窗口顶端 30px 放会被系统 caption bar 盖住看不见，须按 insets 下移，
-// 与 D-INT-94 的 WebView 同款做法。）
-// 寄存器：v3=this，v4=被调 View（缎带），v5=insets；v0/v1/v2 临时。
-// 缎带 translationY = 22dp*density + (statusBars|captionBar).top；
-// 面板 translationY = -navigationBars.bottom；返回原 insets。
-// outs_size=2（最大 2 参：getInsets/setTranslationY）。
-CarrierMethod build_debug_on_apply_insets(const std::string& activity_desc,
-                                          uint32_t debug_line) {
-  CarrierMethod m;
-  m.name = "onApplyWindowInsets";
-  m.descriptor =
-      "(Landroid/view/View;Landroid/view/WindowInsets;)Landroid/view/"
-      "WindowInsets;";
-  m.access_flags = kAccPublic;
-  m.registers_size = 6;
-  m.ins_size = 3;
-  m.outs_size = 2;
-  m.debug_line = debug_line;
-  DbgEmitter e(m);
-  const std::string& ad = activity_desc;
-  // type = statusBars() | captionBar()
-  e.invoke(kOpInvokeStatic, "Landroid/view/WindowInsets$Type;", "statusBars",
-           "()I", {});
-  e.move_result(kOpMoveResult, 0);
-  e.invoke(kOpInvokeStatic, "Landroid/view/WindowInsets$Type;", "captionBar",
-           "()I", {});
-  e.move_result(kOpMoveResult, 1);
-  e.binop(kOpOrInt, 0, 0, 1);
-  // insets = insets.getInsets(type)；top = insets.top
-  e.invoke(kOpInvokeVirtual, "Landroid/view/WindowInsets;", "getInsets",
-           "(I)Landroid/graphics/Insets;", {5, 0});
-  e.move_result(kOpMoveResultObject, 0);
-  e.field_get(kOpIget, 1, 0, "Landroid/graphics/Insets;", "top", "I");
-  // ty = 22dp*density + top
-  e.const_float(2, 22.0f);
-  e.field_get(kOpIget, 0, 3, ad, "__td_dbg_density", "F");
-  e.binop(kOpMulFloat, 2, 2, 0);
-  e.convert(kOpIntToFloat, 1, 1);
-  e.binop(kOpAddFloat, 2, 2, 1);
-  // ribbon.setTranslationY(ty)
-  e.field_get(kOpIgetObject, 0, 3, ad, "__td_dbg_ribbon",
-              "Landroid/view/View;");
-  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationY",
-           "(F)V", {0, 2});
-  // type = navigationBars()；bottom = insets.bottom
-  e.invoke(kOpInvokeStatic, "Landroid/view/WindowInsets$Type;",
-           "navigationBars", "()I", {});
-  e.move_result(kOpMoveResult, 0);
-  e.invoke(kOpInvokeVirtual, "Landroid/view/WindowInsets;", "getInsets",
-           "(I)Landroid/graphics/Insets;", {5, 0});
-  e.move_result(kOpMoveResultObject, 0);
-  e.field_get(kOpIget, 1, 0, "Landroid/graphics/Insets;", "bottom", "I");
-  // panel.setTranslationY(-(float)bottom)
-  e.convert(kOpIntToFloat, 1, 1);
-  e.convert(kOpNegFloat, 1, 1);
-  e.field_get(kOpIgetObject, 0, 3, ad, "__td_dbg_panel",
-              "Landroid/view/View;");
-  e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationY",
-           "(F)V", {0, 1});
-  // return insets
-  e.code.push_back(reg11x(kOpReturnObject, 5));
-  return m;
-}
-
 // ---- D-INT-80：android.app.Activity 载体包装方法体 ----
 // Activity 模式下用户定义的生命周期覆写在 attach_synthetic_classes
 // 里改名（onCreate → onCreate$td 等），此处生成真正覆写同名方法的
@@ -1924,14 +1999,20 @@ CarrierMethod build_activity_on_start(const std::string& activity_desc,
   return m;
 }
 
-// onDestroy 包装：super.onDestroy → 用户体 onDestroy$td（有）→
-// nativeOnDestroy(this)。D-INT-82：与 onCreate 同款（旧版“用户体
-// 或 super 二选一”漏调 super.onDestroy）。只用 this（v0）；
-// registers_size=1、ins_size=1、outs_size=1。
+// onDestroy 包装：[debug 构建时先 dismissDebugDialogs] → super.onDestroy
+// → 用户体 onDestroy$td（有）→ nativeOnDestroy(this)。D-INT-82：与
+// onCreate 同款（旧版“用户体或 super 二选一”漏调 super.onDestroy）。
+// D-INT-99：debug 构建时先 dismiss 两 Dialog 窗（防 WindowLeaked），
+// 再调 super.onDestroy——标准做法是 onDestroy 里先 dismiss 对话框、
+// 再调 super。dismissDebugDialogs 是 private 方法，须用 invoke-direct
+// （D-INT-96）。只用 this（v0）；registers_size=1、ins_size=1、
+// outs_size=1。fixup 下标按推入顺序现算（与 DbgEmitter 的约定一致：
+// 先推指令首码元，再以当前 code.size() 为占位下标）。
 CarrierMethod build_activity_on_destroy(const std::string& activity_desc,
                                         const std::string& super_desc,
                                         bool has_user_body,
-                                        uint32_t debug_line) {
+                                        uint32_t debug_line,
+                                        bool debug_build = false) {
   CarrierMethod m;
   m.name = "onDestroy";
   m.descriptor = "()V";
@@ -1940,29 +2021,38 @@ CarrierMethod build_activity_on_destroy(const std::string& activity_desc,
   m.ins_size = 1;
   m.outs_size = 1;
   m.debug_line = debug_line;
-  m.code = {invoke_unit0(kOpInvokeSuper, 1, 0),
-            0x0000, invoke_unit2(0, 0, 0, 0)};
+  if (debug_build) {
+    m.code.push_back(invoke_unit0(kOpInvokeDirect, 1, 0));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                       static_cast<uint32_t>(m.code.size()),
+                                       activity_desc, "dismissDebugDialogs",
+                                       "()V", ""});
+    m.code.push_back(0x0000);
+    m.code.push_back(invoke_unit2(0, 0, 0, 0));
+  }
+  m.code.push_back(invoke_unit0(kOpInvokeSuper, 1, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     super_desc, "onDestroy", "()V", ""});
+  m.code.push_back(0x0000);
+  m.code.push_back(invoke_unit2(0, 0, 0, 0));
   if (has_user_body) {
     m.code.push_back(invoke_unit0(kOpInvokeVirtual, 1, 0));
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                       static_cast<uint32_t>(m.code.size()),
+                                       activity_desc, "onDestroy$td", "()V",
+                                       ""});
     m.code.push_back(0x0000);
     m.code.push_back(invoke_unit2(0, 0, 0, 0));
   }
   m.code.push_back(invoke_unit0(kOpInvokeStatic, 1, 0));
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
+                                     static_cast<uint32_t>(m.code.size()),
+                                     activity_desc, "nativeOnDestroy",
+                                     "(Landroid/app/Activity;)V", ""});
   m.code.push_back(0x0000);
   m.code.push_back(invoke_unit2(0, 0, 0, 0));
   m.code.push_back(kOpReturnVoid);
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
-                                     super_desc, "onDestroy", "()V", ""});
-  if (has_user_body) {
-    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 4,
-                                       activity_desc, "onDestroy$td", "()V",
-                                       ""});
-  }
-  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method,
-                                     static_cast<uint32_t>(has_user_body ? 7
-                                                                         : 4),
-                                     activity_desc, "nativeOnDestroy",
-                                     "(Landroid/app/Activity;)V", ""});
   return m;
 }
 
@@ -2360,7 +2450,10 @@ bool verify_carrier_platform(CarrierSet& skeleton, const IrModule& ir,
         // D-INT-95：addDebugBadge 是编译器合成的 debug 标识方法
         // （private，只在 debug 构建的 Activity 载体上生成），不是
         // 平台覆写——平台里本就没有该名方法，不核对；否则整类被擦除。
-        if (m.name == "addDebugBadge") continue;
+        // D-INT-99：dismissDebugDialogs 同款（private 合成方法，
+        // onDestroy 调它 dismiss 两 Dialog 窗），同样豁免。
+        if (m.name == "addDebugBadge" || m.name == "dismissDebugDialogs")
+          continue;
         bool ok = false;
         bool name_found_any = false;
         for (const std::string& iface : cls.interfaces) {
@@ -2699,16 +2792,18 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       // 循环生成；正式版构建不生成，DEX 里不含 "debug" 字符串；
       // 原生窗口载体不加——其 ViewRootImpl 不产帧，View 形态的标识
       // 出不来，见报告）。
-      // D-INT-97：缎带 + 面板须载体实现三接口（点按/帧回调/insets），
-      // 并加 15 个实例字段（缎带/面板/三处可更新 TextView/密度/
-      // 展开标志/采样状态）。接口方法由 verify_carrier_platform 按
-      // 接口查到，不须豁免（与 TTS 监听器嵌套接口同款）。
+      // D-INT-97：缎带 + 面板须载体实现两接口（点按/帧回调），并加
+      // 15 个实例字段（缎带/面板/三处可更新 TextView/密度/展开标志/
+      // 采样状态）。接口方法由 verify_carrier_platform 按接口查到，
+      // 不须豁免（与 TTS 监听器嵌套接口同款）。
+      // D-INT-99：缎带/面板改走 Dialog 窗（盖在标题栏之上），insets
+      // 接口与 onApplyWindowInsets 方法一并去掉（缎带不再按 insets
+      // 下移）；再加 2 个 Dialog 字段（缎带窗/面板窗），onDestroy 时
+      // dismiss 用。
       if (debug_build) {
         cls.interfaces.push_back("android/view/View$OnClickListener");
         cls.interfaces.push_back(
             "android/view/Choreographer$FrameCallback");
-        cls.interfaces.push_back(
-            "android/view/View$OnApplyWindowInsetsListener");
         auto dbg_field = [&](const std::string& name,
                              const std::string& type) {
           CarrierField cf;
@@ -2719,6 +2814,8 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
         };
         dbg_field("__td_dbg_panel", "Landroid/view/View;");
         dbg_field("__td_dbg_ribbon", "Landroid/view/View;");
+        dbg_field("__td_dbg_ribbon_dlg", "Landroid/app/Dialog;");
+        dbg_field("__td_dbg_panel_dlg", "Landroid/app/Dialog;");
         dbg_field("__td_dbg_tv_fps", "Landroid/widget/TextView;");
         dbg_field("__td_dbg_tv_frame", "Landroid/widget/TextView;");
         dbg_field("__td_dbg_tv_framed", "Landroid/widget/TextView;");
@@ -2759,17 +2856,15 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
         debug_frame.outs_size = 2;
         debug_frame.debug_line = 1;
         cls.methods.push_back(debug_frame);
-        CarrierMethod debug_insets;
-        debug_insets.name = "onApplyWindowInsets";
-        debug_insets.descriptor =
-            "(Landroid/view/View;Landroid/view/WindowInsets;)Landroid/view/"
-            "WindowInsets;";
-        debug_insets.access_flags = kAccPublic;
-        debug_insets.registers_size = 6;
-        debug_insets.ins_size = 3;
-        debug_insets.outs_size = 2;
-        debug_insets.debug_line = 1;
-        cls.methods.push_back(debug_insets);
+        CarrierMethod debug_dismiss;
+        debug_dismiss.name = "dismissDebugDialogs";
+        debug_dismiss.descriptor = "()V";
+        debug_dismiss.access_flags = kAccPrivate;
+        debug_dismiss.registers_size = 2;
+        debug_dismiss.ins_size = 1;
+        debug_dismiss.outs_size = 1;
+        debug_dismiss.debug_line = 1;
+        cls.methods.push_back(debug_dismiss);
       }
     }
     cls.methods[1].name = "onRequestPermissionsResult";
@@ -2907,11 +3002,10 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                  cls.super_name == kActivityCarrierSuper) {
         // D-INT-97：帧采样（Choreographer.FrameCallback）。
         m = build_debug_do_frame(desc, m.debug_line);
-      } else if (m.name == "onApplyWindowInsets" &&
+      } else if (m.name == "dismissDebugDialogs" &&
                  cls.super_name == kActivityCarrierSuper) {
-        // D-INT-97：insets 到达时把缎带/面板移出系统栏遮挡
-        // （View.OnApplyWindowInsetsListener）。
-        m = build_debug_on_apply_insets(desc, m.debug_line);
+        // D-INT-99：onDestroy 时 dismiss 两 Dialog 窗（防漏窗）。
+        m = build_debug_dismiss_dialogs(desc, m.debug_line);
       } else if (m.name == "onStart" &&
                  cls.super_name == kActivityCarrierSuper) {
         m = build_activity_on_start(desc, super_desc,
@@ -2919,7 +3013,8 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       } else if (m.name == "onDestroy" &&
                  cls.super_name == kActivityCarrierSuper) {
         m = build_activity_on_destroy(desc, super_desc,
-                                      has_renamed("onDestroy"), m.debug_line);
+                                      has_renamed("onDestroy"), m.debug_line,
+                                      debug_build);
       } else if (m.name == "dispatchTouchEvent" &&
                  cls.super_name == kActivityCarrierSuper) {
         m = build_dispatch_method(desc, super_desc, "dispatchTouchEvent",

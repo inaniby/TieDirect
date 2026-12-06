@@ -268,11 +268,21 @@ def check_webview_demo(work):
                  # onClick（点缎带切换面板）与 doFrame（Choreographer
                  # 帧采样）是三回调的另两项，setRotation 画 +45° 缎带，
                  # "TieDirect Performance" 是面板标题。
+                 # D-INT-99：缎带/面板改走两个透明 Dialog 窗（盖在
+                 # 标题栏之上）：requestWindowFeature（去标题）、
+                 # setDimAmount（不压暗底层）、setBackgroundDrawable
+                 # （透明背景）、dismiss（点缎带收起面板窗、
+                 # onDestroy dismiss 两窗）、dismissDebugDialogs
+                 # （onDestroy 调的防漏窗 helper）。onApplyWindowInsets
+                 # 等 insets 串仍由 D-INT-94 的 WebView 自身监听器
+                 # （网页演示$3）提供，debug 缎带已不再用 insets。
                  "onApplyWindowInsets", "getInsets", "setTranslationY",
                  "requestApplyInsets", "setOnApplyWindowInsetsListener",
                  "statusBars", "captionBar", "addDebugBadge", "DEBUG",
                  "onClick", "doFrame", "setRotation",
-                 "TieDirect Performance"):
+                 "TieDirect Performance", "requestWindowFeature",
+                 "setDimAmount", "setBackgroundDrawable", "dismiss",
+                 "dismissDebugDialogs"):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
     # D-INT-88：清单 theme 必须是 TYPE_REFERENCE 0x01030007
@@ -292,12 +302,20 @@ def check_webview_demo(work):
     if "setLayerType" in strs:
         return fail("webview-demo DEX 仍含 setLayerType：D-INT-84 去掉的"
                     "软件渲染层不得回来")
+    # D-INT-99：debug 缎带/面板改走 Dialog 窗，不再 addContentView。
+    if "addContentView" in strs:
+        return fail("webview-demo DEX 仍含 addContentView：D-INT-99 的"
+                    "debug 缎带/面板已改走 Dialog 窗，不得再用"
+                    "addContentView 挂进 Activity")
     print(f"webview-demo DEX：{len(strs)} 个字符串，含 $code$0、"
           f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告、"
           f"postDelayed、getLocationOnScreen、静态对照、度量体高、"
           f"addDebugBadge、DEBUG、onClick、doFrame、setRotation、"
-          f"TieDirect Performance（D-INT-95/97 debug 标识），"
-          f"无 setLayerType；清单 theme=TYPE_REFERENCE 0x01030007；"
+          f"TieDirect Performance、requestWindowFeature、setDimAmount、"
+          f"setBackgroundDrawable、dismiss、dismissDebugDialogs"
+          f"（D-INT-95/97/99 debug 标识），"
+          f"无 setLayerType、无 addContentView；"
+          f"清单 theme=TYPE_REFERENCE 0x01030007；"
           f".so：{so}")
     return 0
 

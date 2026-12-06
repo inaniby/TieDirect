@@ -1428,8 +1428,9 @@ static BindingTable make_platform_bindings() {
     src.major = 52;
     t.AddParsedClass(pc, src, opts, d);
   }
-  // D-INT-97：debug 标识三接口（点按/帧回调/insets）。载体实现它们，
-  // 平台核对须在表里找得到，否则整类被擦除。
+  // D-INT-99：debug 标识两接口（点按/帧回调）。载体实现它们，
+  // 平台核对须在表里找得到，否则整类被擦除（insets 接口已随
+  // D-INT-99 一并去掉）。
   {
     Diagnostics d;
     BindingOptions opts;
@@ -1447,13 +1448,6 @@ static BindingTable make_platform_bindings() {
     t.AddParsedClass(pc, src, opts, d);
     pc.binary_name = "android/view/Choreographer$FrameCallback";
     pc.methods = {parsed_method("doFrame", "(J)V")};
-    src.entry_path = pc.binary_name + ".class";
-    t.AddParsedClass(pc, src, opts, d);
-    pc.binary_name = "android/view/View$OnApplyWindowInsetsListener";
-    pc.methods = {parsed_method(
-        "onApplyWindowInsets",
-        "(Landroid/view/View;Landroid/view/WindowInsets;)Landroid/view/"
-        "WindowInsets;")};
     src.entry_path = pc.binary_name + ".class";
     t.AddParsedClass(pc, src, opts, d);
   }
@@ -1670,9 +1664,10 @@ static void test_activity_carrier_super_and_wrappers() {
   CHECK(cls.binary_name == "com/example/demo/TieDirectActivity");
   CHECK(cls.super_name == "android/app/Activity");
   // <init> + onRequestPermissionsResult + onActivityResult +
-  // 2 旧 native + 5 新 native + 5 包装 + 1 debug 标识 + 3 debug 回调
-  // （onClick/doFrame/onApplyWindowInsets）= 19
-  // （D-INT-95：debug 构建默认加 addDebugBadge；D-INT-97：再加三回调）。
+  // 2 旧 native + 5 新 native + 5 包装 + 1 debug 标识 + 3 debug 方法
+  // （onClick/doFrame/dismissDebugDialogs）= 19
+  // （D-INT-95：debug 构建默认加 addDebugBadge；D-INT-97：再加三回调；
+  // D-INT-99：insets 回调改 dismissDebugDialogs，方法总数不变）。
   CHECK(cls.methods.size() == 19);
   const CarrierMethod* nat_create = find_method(cls, "nativeOnActivityCreate");
   const CarrierMethod* nat_start = find_method(cls, "nativeOnStart");
@@ -1746,9 +1741,11 @@ static void test_activity_carrier_super_and_wrappers() {
           f_badge->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_badge->name == "addDebugBadge" && f_badge->proto == "()V");
   }
-  // D-INT-97：debug 标识重做为斜向红缎带 + 点按展开指标面板
-  // （addDebugBadge，private，()V）。D-INT-95 的旧体（普通红字
-  // TextView "debug"，39 码元）已废弃。
+  // D-INT-99：debug 缎带/面板改走 Dialog 窗（盖在标题栏之上），
+  // addDebugBadge 1056 码元（D-INT-97 的 929 + 缎带容器 5 +
+  // 缎带 Dialog 70 − insets 监听 6 + 面板 Dialog 82 − 面板旧
+  // 挂接 22 + …，净 +127）。D-INT-95 的旧体（普通红字 TextView
+  // "debug"，39 码元）已废弃。
   const CarrierMethod* badge = find_method(cls, "addDebugBadge");
   CHECK(badge != nullptr);
   if (badge != nullptr) {
@@ -1757,87 +1754,129 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(badge->registers_size == 16);
     CHECK(badge->ins_size == 1);
     CHECK(badge->outs_size == 5);
-    CHECK(badge->code.size() == 929);
-    if (badge->code.size() == 929) {
+    CHECK(badge->code.size() == 1056);
+    if (badge->code.size() == 1056) {
       CHECK(badge->code[0] == 0x106e);   // invoke-virtual {v15} getResources
       CHECK(badge->code[3] == 0x040c);   // move-result-object v4
       CHECK(badge->code[8] == 0x4552);   // iget v5, v4 density
-      CHECK(badge->code[16] == 0x0922);  // new-instance v9, TextView
-      CHECK(badge->code[18] == 0x2070);  // invoke-direct {v9,v15} <init>
-      CHECK(badge->code[21] == 0x021a);  // const-string v2
-      CHECK(badge->code[26] == 0x0215);  // const/high16 v2
-      CHECK(badge->code[27] == 0x4130);  // 11.0f（缎带字号）
-      CHECK(badge->code[31] == 0xf212);  // const/4 v2, -1（白字）
-      CHECK(badge->code[35] == 0x0214);  // const v2（缎带色）
-      CHECK(badge->code[36] == 0x2634);  // 0xFF9B2634 低 16 位
-      CHECK(badge->code[37] == 0xff9b);  // 0xFF9B2634 高 16 位
-      CHECK(badge->code[46] == 0x0215);  // const/high16 v2
-      CHECK(badge->code[47] == 0x4234);  // 45.0f（+45° 顺时针）
-      CHECK(badge->code[48] == 0x206e);  // invoke-virtual setRotation
-      CHECK(badge->code[904] == 0x0212);  // const/4 v2, 0（D-INT-98：
+      CHECK(badge->code[16] == 0x0322);  // new-instance v3, FrameLayout
+      // D-INT-99：缎带容器（86×86dp 外接正方形）
+      CHECK(badge->code[18] == 0x2070);  // invoke-direct {v3,v15} <init>
+      CHECK(badge->code[21] == 0x0922);  // new-instance v9, TextView
+      CHECK(badge->code[23] == 0x2070);  // invoke-direct {v9,v15} <init>
+      CHECK(badge->code[26] == 0x021a);  // const-string v2
+      CHECK(badge->code[31] == 0x0215);  // const/high16 v2
+      CHECK(badge->code[32] == 0x4130);  // 11.0f（缎带字号）
+      CHECK(badge->code[36] == 0xf212);  // const/4 v2, -1（白字）
+      CHECK(badge->code[40] == 0x0214);  // const v2（缎带色）
+      CHECK(badge->code[41] == 0x2634);  // 0xFF9B2634 低 16 位
+      CHECK(badge->code[42] == 0xff9b);  // 0xFF9B2634 高 16 位
+      CHECK(badge->code[51] == 0x0215);  // const/high16 v2
+      CHECK(badge->code[52] == 0x4234);  // 45.0f（+45° 顺时针）
+      CHECK(badge->code[53] == 0x206e);  // invoke-virtual setRotation
+      CHECK(badge->code[1031] == 0x0212);  // const/4 v2, 0（D-INT-98：
       // wide 加载后重载 32 位常量，再写 int 字段）
-      CHECK(badge->code[928] == 0x000e);  // return-void（末尾，单出口）
+      CHECK(badge->code[1055] == 0x000e);  // return-void（末尾，单出口）
     }
-    CHECK(badge->ref_fixups.size() == 253);
-    const DexRefFixup* f_dbg = find_fixup(*badge, 22);
+    CHECK(badge->ref_fixups.size() == 286);
+    const DexRefFixup* f_dbg = find_fixup(*badge, 27);
     CHECK(f_dbg != nullptr && f_dbg->kind == DexRefFixup::Kind::String &&
           f_dbg->value == "DEBUG");
-    const DexRefFixup* f_title = find_fixup(*badge, 182);
+    const DexRefFixup* f_title = find_fixup(*badge, 315);
     CHECK(f_title != nullptr &&
           f_title->kind == DexRefFixup::Kind::String &&
           f_title->value == "TieDirect Performance");
-    const DexRefFixup* f_fps = find_fixup(*badge, 286);
+    const DexRefFixup* f_fps = find_fixup(*badge, 419);
     CHECK(f_fps != nullptr && f_fps->kind == DexRefFixup::Kind::String &&
           f_fps->value == "FPS");
-    const DexRefFixup* f_frame = find_fixup(*badge, 414);
+    const DexRefFixup* f_frame = find_fixup(*badge, 547);
     CHECK(f_frame != nullptr &&
           f_frame->kind == DexRefFixup::Kind::String &&
           f_frame->value == "FRAME");
-    const DexRefFixup* f_blit = find_fixup(*badge, 577);
+    const DexRefFixup* f_blit = find_fixup(*badge, 710);
     CHECK(f_blit != nullptr && f_blit->kind == DexRefFixup::Kind::String &&
           f_blit->value == "BLIT");
-    const DexRefFixup* f_cmds = find_fixup(*badge, 702);
+    const DexRefFixup* f_cmds = find_fixup(*badge, 835);
     CHECK(f_cmds != nullptr && f_cmds->kind == DexRefFixup::Kind::String &&
           f_cmds->value == "CMDS");
-    const DexRefFixup* f_click = find_fixup(*badge, 889);
+    const DexRefFixup* f_click = find_fixup(*badge, 1022);
     CHECK(f_click != nullptr && f_click->kind == DexRefFixup::Kind::Method &&
           f_click->class_desc == "Landroid/view/View;" &&
           f_click->name == "setOnClickListener" &&
           f_click->proto ==
               "(Landroid/view/View$OnClickListener;)V");
-    const DexRefFixup* f_insets = find_fixup(*badge, 892);
-    CHECK(f_insets != nullptr &&
-          f_insets->kind == DexRefFixup::Kind::Method &&
-          f_insets->class_desc == "Landroid/view/View;" &&
-          f_insets->name == "setOnApplyWindowInsetsListener" &&
-          f_insets->proto ==
-              "(Landroid/view/View$OnApplyWindowInsetsListener;)V");
-    const DexRefFixup* f_req = find_fixup(*badge, 895);
-    CHECK(f_req != nullptr && f_req->kind == DexRefFixup::Kind::Method &&
-          f_req->class_desc == "Landroid/view/View;" &&
-          f_req->name == "requestApplyInsets" &&
-          f_req->proto == "()V");
-    const DexRefFixup* f_post = find_fixup(*badge, 926);
+    // D-INT-99：缎带/面板不再 addContentView、不再挂 insets 监听器
+    // （setOnApplyWindowInsetsListener / requestApplyInsets 已删），
+    // 改走两个透明 Dialog。缎带 Dialog：requestWindowFeature、
+    // setContentView、getWindow、setFlags、show；缎带放进容器
+    // （ViewGroup.addView）。
+    const DexRefFixup* f_feat = find_fixup(*badge, 93);
+    CHECK(f_feat != nullptr && f_feat->kind == DexRefFixup::Kind::Method &&
+          f_feat->class_desc == "Landroid/app/Dialog;" &&
+          f_feat->name == "requestWindowFeature" &&
+          f_feat->proto == "(I)Z");
+    const DexRefFixup* f_dlg_content = find_fixup(*badge, 112);
+    CHECK(f_dlg_content != nullptr &&
+          f_dlg_content->kind == DexRefFixup::Kind::Method &&
+          f_dlg_content->class_desc == "Landroid/app/Dialog;" &&
+          f_dlg_content->name == "setContentView" &&
+          f_dlg_content->proto ==
+              "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
+    const DexRefFixup* f_flags = find_fixup(*badge, 121);
+    CHECK(f_flags != nullptr &&
+          f_flags->kind == DexRefFixup::Kind::Method &&
+          f_flags->class_desc == "Landroid/view/Window;" &&
+          f_flags->name == "setFlags" && f_flags->proto == "(II)V");
+    const DexRefFixup* f_dim = find_fixup(*badge, 130);
+    CHECK(f_dim != nullptr && f_dim->kind == DexRefFixup::Kind::Method &&
+          f_dim->class_desc == "Landroid/view/Window;" &&
+          f_dim->name == "setDimAmount" && f_dim->proto == "(F)V");
+    const DexRefFixup* f_bg = find_fixup(*badge, 139);
+    CHECK(f_bg != nullptr && f_bg->kind == DexRefFixup::Kind::Method &&
+          f_bg->class_desc == "Landroid/view/Window;" &&
+          f_bg->name == "setBackgroundDrawable" &&
+          f_bg->proto == "(Landroid/graphics/drawable/Drawable;)V");
+    const DexRefFixup* f_show = find_fixup(*badge, 152);
+    CHECK(f_show != nullptr && f_show->kind == DexRefFixup::Kind::Method &&
+          f_show->class_desc == "Landroid/app/Dialog;" &&
+          f_show->name == "show" && f_show->proto == "()V");
+    const DexRefFixup* f_ribbon_dlg = find_fixup(*badge, 155);
+    CHECK(f_ribbon_dlg != nullptr &&
+          f_ribbon_dlg->kind == DexRefFixup::Kind::Field &&
+          f_ribbon_dlg->class_desc ==
+              "Lcom/example/demo/TieDirectActivity;" &&
+          f_ribbon_dlg->name == "__td_dbg_ribbon_dlg" &&
+          f_ribbon_dlg->proto == "Landroid/app/Dialog;");
+    const DexRefFixup* f_panel_dlg = find_fixup(*badge, 263);
+    CHECK(f_panel_dlg != nullptr &&
+          f_panel_dlg->kind == DexRefFixup::Kind::Field &&
+          f_panel_dlg->class_desc ==
+              "Lcom/example/demo/TieDirectActivity;" &&
+          f_panel_dlg->name == "__td_dbg_panel_dlg" &&
+          f_panel_dlg->proto == "Landroid/app/Dialog;");
+    const DexRefFixup* f_add = find_fixup(*badge, 84);
+    CHECK(f_add != nullptr && f_add->kind == DexRefFixup::Kind::Method &&
+          f_add->class_desc == "Landroid/view/ViewGroup;" &&
+          f_add->name == "addView" &&
+          f_add->proto == "(Landroid/view/View;"
+                           "Landroid/view/ViewGroup$LayoutParams;)V");
+    const DexRefFixup* f_post = find_fixup(*badge, 1053);
     CHECK(f_post != nullptr && f_post->kind == DexRefFixup::Kind::Method &&
           f_post->class_desc == "Landroid/view/Choreographer;" &&
           f_post->name == "postFrameCallback" &&
           f_post->proto ==
               "(Landroid/view/Choreographer$FrameCallback;)V");
-    const DexRefFixup* f_add = find_fixup(*badge, 79);
-    CHECK(f_add != nullptr && f_add->kind == DexRefFixup::Kind::Method &&
-          f_add->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
-          f_add->name == "addContentView" &&
-          f_add->proto == "(Landroid/view/View;"
-                           "Landroid/view/ViewGroup$LayoutParams;)V");
     const DexRefFixup* f_ribbon = find_fixup(*badge, 15);
     CHECK(f_ribbon != nullptr &&
           f_ribbon->kind == DexRefFixup::Kind::Field &&
           f_ribbon->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_ribbon->name == "__td_dbg_density" && f_ribbon->proto == "F");
   }
-  // D-INT-97：载体实现三接口（点按/帧回调/insets），加 15 个 debug
-  // 实例字段；三回调方法存在且形态正确。
-  CHECK(cls.interfaces.size() == 3);
+  // D-INT-99：载体实现两接口（点按/帧回调），加 17 个 debug 实例
+  // 字段（D-INT-97 的 15 个 + 缎带窗/面板窗 2 个 Dialog 字段）；
+  // insets 接口已删（缎带不再按 insets 下移）。三 debug 方法
+  // （onClick/doFrame/dismissDebugDialogs）存在且形态正确。
+  CHECK(cls.interfaces.size() == 2);
   CHECK(std::find(cls.interfaces.begin(), cls.interfaces.end(),
                   "android/view/View$OnClickListener") !=
         cls.interfaces.end());
@@ -1845,9 +1884,9 @@ static void test_activity_carrier_super_and_wrappers() {
                   "android/view/Choreographer$FrameCallback") !=
         cls.interfaces.end());
   CHECK(std::find(cls.interfaces.begin(), cls.interfaces.end(),
-                  "android/view/View$OnApplyWindowInsetsListener") !=
+                  "android/view/View$OnApplyWindowInsetsListener") ==
         cls.interfaces.end());
-  CHECK(cls.fields.size() == 16);  // mNativeHandle + 15 debug 字段
+  CHECK(cls.fields.size() == 18);  // mNativeHandle + 17 debug 字段
   auto has_dbg_field = [&](const char* name, const char* type) {
     for (const CarrierField& f : cls.fields)
       if (f.name == name && f.type == type && f.access_flags == 0x2)
@@ -1856,6 +1895,8 @@ static void test_activity_carrier_super_and_wrappers() {
   };
   CHECK(has_dbg_field("__td_dbg_panel", "Landroid/view/View;"));
   CHECK(has_dbg_field("__td_dbg_ribbon", "Landroid/view/View;"));
+  CHECK(has_dbg_field("__td_dbg_ribbon_dlg", "Landroid/app/Dialog;"));
+  CHECK(has_dbg_field("__td_dbg_panel_dlg", "Landroid/app/Dialog;"));
   CHECK(has_dbg_field("__td_dbg_tv_fps", "Landroid/widget/TextView;"));
   CHECK(has_dbg_field("__td_dbg_tv_frame", "Landroid/widget/TextView;"));
   CHECK(has_dbg_field("__td_dbg_tv_framed", "Landroid/widget/TextView;"));
@@ -1871,9 +1912,72 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(click->access_flags == 0x1);  // PUBLIC（接口实现）
     CHECK(click->registers_size == 4);
     CHECK(click->ins_size == 2);
-    CHECK(click->code.size() == 26);
-    CHECK(click->code[25] == 0x000e);  // return-void（末尾，单出口）
+    CHECK(click->code.size() == 23);
+    if (click->code.size() == 23) {
+      CHECK(click->code[0] == 0x2052);   // iget v0, v2, __td_dbg_expanded
+      CHECK(click->code[2] == 0x0038);   // if-eqz v0
+      CHECK(click->code[3] == 0x000c);   // 偏移：code[2] → code[14]
+      CHECK(click->code[4] == 0x0012);   // const/4 v0, 0（收起路）
+      CHECK(click->code[9] == 0x106e);   // invoke-virtual {v0} dismiss
+      CHECK(click->code[12] == 0x0029);  // goto/16
+      CHECK(click->code[13] == 0x000a);  // 偏移：code[12] → code[22]
+      CHECK(click->code[14] == 0x1012);  // const/4 v0, 1（展开路）
+      CHECK(click->code[19] == 0x106e);  // invoke-virtual {v0} show
+      CHECK(click->code[22] == 0x000e);  // return-void（末尾，单出口）
+    }
+    // D-INT-99：收起 = 面板窗 dismiss、展开 = 面板窗 show（不再
+    // 改面板 visibility）。
+    const DexRefFixup* f_hide = find_fixup(*click, 10);
+    CHECK(f_hide != nullptr && f_hide->kind == DexRefFixup::Kind::Method &&
+          f_hide->class_desc == "Landroid/app/Dialog;" &&
+          f_hide->name == "dismiss" && f_hide->proto == "()V");
+    const DexRefFixup* f_show = find_fixup(*click, 20);
+    CHECK(f_show != nullptr && f_show->kind == DexRefFixup::Kind::Method &&
+          f_show->class_desc == "Landroid/app/Dialog;" &&
+          f_show->name == "show" && f_show->proto == "()V");
+    const DexRefFixup* f_dlg = find_fixup(*click, 8);
+    CHECK(f_dlg != nullptr && f_dlg->kind == DexRefFixup::Kind::Field &&
+          f_dlg->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_dlg->name == "__td_dbg_panel_dlg" &&
+          f_dlg->proto == "Landroid/app/Dialog;");
   }
+  // D-INT-99：dismissDebugDialogs（private，()V）——onDestroy 调它
+  // dismiss 两 Dialog 窗（防 WindowLeaked）。两窗各 null 检查后
+  // dismiss。
+  const CarrierMethod* dismiss = find_method(cls, "dismissDebugDialogs");
+  CHECK(dismiss != nullptr);
+  if (dismiss != nullptr) {
+    CHECK(dismiss->descriptor == "()V");
+    CHECK(dismiss->access_flags == 0x2);  // PRIVATE
+    CHECK(dismiss->registers_size == 2);
+    CHECK(dismiss->ins_size == 1);
+    CHECK(dismiss->outs_size == 1);
+    CHECK(dismiss->code.size() == 15);
+    if (dismiss->code.size() == 15) {
+      CHECK(dismiss->code[0] == 0x1054);   // iget-object v0, v1, 缎带窗
+      CHECK(dismiss->code[2] == 0x0038);   // if-eqz v0
+      CHECK(dismiss->code[3] == 0x0005);   // 偏移：code[2] → code[7]
+      CHECK(dismiss->code[4] == 0x106e);   // invoke-virtual {v0} dismiss
+      CHECK(dismiss->code[7] == 0x1054);   // iget-object v0, v1, 面板窗
+      CHECK(dismiss->code[9] == 0x0038);   // if-eqz v0
+      CHECK(dismiss->code[10] == 0x0005);  // 偏移：code[9] → code[14]
+      CHECK(dismiss->code[11] == 0x106e);  // invoke-virtual {v0} dismiss
+      CHECK(dismiss->code[14] == 0x000e);  // return-void（末尾，单出口）
+    }
+    const DexRefFixup* f_rib = find_fixup(*dismiss, 1);
+    CHECK(f_rib != nullptr && f_rib->kind == DexRefFixup::Kind::Field &&
+          f_rib->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_rib->name == "__td_dbg_ribbon_dlg" &&
+          f_rib->proto == "Landroid/app/Dialog;");
+    const DexRefFixup* f_pan = find_fixup(*dismiss, 8);
+    CHECK(f_pan != nullptr && f_pan->kind == DexRefFixup::Kind::Field &&
+          f_pan->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_pan->name == "__td_dbg_panel_dlg" &&
+          f_pan->proto == "Landroid/app/Dialog;");
+  }
+  // D-INT-99：onApplyWindowInsets 已删（缎带不再按 insets 下移），
+  // 载体上须无此方法。
+  CHECK(find_method(cls, "onApplyWindowInsets") == nullptr);
   const CarrierMethod* frame = find_method(cls, "doFrame");
   CHECK(frame != nullptr);
   if (frame != nullptr) {
@@ -1883,18 +1987,6 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(frame->ins_size == 3);
     CHECK(frame->code.size() == 147);
     CHECK(frame->code[146] == 0x000e);  // return-void（末尾，单出口）
-  }
-  const CarrierMethod* insets = find_method(cls, "onApplyWindowInsets");
-  CHECK(insets != nullptr);
-  if (insets != nullptr) {
-    CHECK(insets->descriptor ==
-          "(Landroid/view/View;Landroid/view/WindowInsets;)Landroid/view/"
-          "WindowInsets;");
-    CHECK(insets->access_flags == 0x1);
-    CHECK(insets->registers_size == 6);
-    CHECK(insets->ins_size == 3);
-    CHECK(insets->code.size() == 48);
-    CHECK(insets->code[47] == 0x0511);  // return-object v5（末尾，单出口）
   }
   // onStart 包装（无用户体 → 调 super 后调 nativeOnStart）。
   const CarrierMethod* on_start = find_method(cls, "onStart");
@@ -1915,7 +2007,8 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(f_nat != nullptr && f_nat->name == "nativeOnStart" &&
           f_nat->proto == "(J)V");
   }
-  // onDestroy 包装（无用户体 → 调 super 后调 nativeOnDestroy）。
+  // onDestroy 包装（无用户体 → D-INT-99 先 dismiss 两 Dialog 窗，
+  // 再调 super、调 nativeOnDestroy）。
   const CarrierMethod* on_destroy = find_method(cls, "onDestroy");
   CHECK(on_destroy != nullptr);
   if (on_destroy != nullptr) {
@@ -1923,13 +2016,22 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(on_destroy->registers_size == 1);
     CHECK(on_destroy->ins_size == 1);
     CHECK(on_destroy->outs_size == 1);
-    CHECK(on_destroy->code.size() == 7);
-    if (on_destroy->code.size() == 7) {
-      CHECK(on_destroy->code[0] == 0x106f);  // invoke-super {v0}
-      CHECK(on_destroy->code[3] == 0x1071);  // invoke-static {v0}
-      CHECK(on_destroy->code[6] == 0x000e);  // return-void
+    CHECK(on_destroy->code.size() == 10);
+    if (on_destroy->code.size() == 10) {
+      CHECK(on_destroy->code[0] == 0x1070);  // invoke-direct {v0}
+      // dismissDebugDialogs（private，须用 invoke-direct，D-INT-96）
+      CHECK(on_destroy->code[3] == 0x106f);  // invoke-super {v0}
+      CHECK(on_destroy->code[6] == 0x1071);  // invoke-static {v0}
+      CHECK(on_destroy->code[9] == 0x000e);  // return-void
     }
-    const DexRefFixup* f_nat = find_fixup(*on_destroy, 4);
+    const DexRefFixup* f_dis = find_fixup(*on_destroy, 1);
+    CHECK(f_dis != nullptr && f_dis->name == "dismissDebugDialogs" &&
+          f_dis->proto == "()V");
+    const DexRefFixup* f_sup = find_fixup(*on_destroy, 4);
+    CHECK(f_sup != nullptr && f_sup->kind == DexRefFixup::Kind::Method &&
+          f_sup->class_desc == "Landroid/app/Activity;" &&
+          f_sup->name == "onDestroy" && f_sup->proto == "()V");
+    const DexRefFixup* f_nat = find_fixup(*on_destroy, 7);
     CHECK(f_nat != nullptr && f_nat->name == "nativeOnDestroy" &&
           f_nat->proto == "(Landroid/app/Activity;)V");
   }
@@ -2133,26 +2235,32 @@ static void test_activity_carrier_wrappers_call_super_with_user_body() {
     CHECK(f_nat != nullptr && f_nat->name == "nativeOnStart" &&
           f_nat->proto == "(J)V");
   }
-  // onDestroy 包装（有用户体）：10 码元，super 在 [0]、用户体在 [3]。
+  // onDestroy 包装（有用户体）：13 码元，D-INT-99 先 dismiss 两
+  // Dialog 窗在 [0]、super 在 [3]、用户体在 [6]、native 在 [9]。
   const CarrierMethod* on_destroy = find_method(*cls, "onDestroy");
   CHECK(on_destroy != nullptr);
   if (on_destroy != nullptr) {
-    CHECK(on_destroy->code.size() == 10);
-    if (on_destroy->code.size() == 10) {
-      CHECK(on_destroy->code[0] == 0x106f);  // invoke-super {v0}
-      CHECK(on_destroy->code[3] == 0x106e);  // invoke-virtual {v0}
-      CHECK(on_destroy->code[6] == 0x1071);  // invoke-static {v0}
-      CHECK(on_destroy->code[9] == 0x000e);  // return-void
+    CHECK(on_destroy->code.size() == 13);
+    if (on_destroy->code.size() == 13) {
+      CHECK(on_destroy->code[0] == 0x1070);  // invoke-direct {v0}
+      // dismissDebugDialogs（private，须用 invoke-direct，D-INT-96）
+      CHECK(on_destroy->code[3] == 0x106f);  // invoke-super {v0}
+      CHECK(on_destroy->code[6] == 0x106e);  // invoke-virtual {v0}
+      CHECK(on_destroy->code[9] == 0x1071);  // invoke-static {v0}
+      CHECK(on_destroy->code[12] == 0x000e);  // return-void
     }
-    const DexRefFixup* f_sup = find_fixup(*on_destroy, 1);
+    const DexRefFixup* f_dis = find_fixup(*on_destroy, 1);
+    CHECK(f_dis != nullptr && f_dis->name == "dismissDebugDialogs" &&
+          f_dis->proto == "()V");
+    const DexRefFixup* f_sup = find_fixup(*on_destroy, 4);
     CHECK(f_sup != nullptr && f_sup->kind == DexRefFixup::Kind::Method &&
           f_sup->class_desc == "Landroid/app/Activity;" &&
           f_sup->name == "onDestroy" && f_sup->proto == "()V");
-    const DexRefFixup* f_user = find_fixup(*on_destroy, 4);
+    const DexRefFixup* f_user = find_fixup(*on_destroy, 7);
     CHECK(f_user != nullptr && f_user->kind == DexRefFixup::Kind::Method &&
           f_user->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_user->name == "onDestroy$td" && f_user->proto == "()V");
-    const DexRefFixup* f_nat = find_fixup(*on_destroy, 7);
+    const DexRefFixup* f_nat = find_fixup(*on_destroy, 10);
     CHECK(f_nat != nullptr && f_nat->name == "nativeOnDestroy" &&
           f_nat->proto == "(Landroid/app/Activity;)V");
   }
@@ -2209,8 +2317,9 @@ static void test_platform_verification_skips_td_renamed() {
   add_platform_class(bindings, "android/app/NativeActivity",
                      "android/app/Activity", {},
                      {parsed_method("<init>", "()V")});
-  // D-INT-97：debug 构建的载体实现三接口（点按/帧回调/insets），
-  // 平台核对须在表里找得到它们，否则整类被擦除。
+  // D-INT-99：debug 构建的载体实现两接口（点按/帧回调），平台
+  // 核对须在表里找得到它们，否则整类被擦除（insets 接口已随
+  // D-INT-99 一并去掉）。
   {
     Diagnostics d;
     BindingOptions opts;
@@ -2228,13 +2337,6 @@ static void test_platform_verification_skips_td_renamed() {
     bindings.AddParsedClass(pc, src, opts, d);
     pc.binary_name = "android/view/Choreographer$FrameCallback";
     pc.methods = {parsed_method("doFrame", "(J)V")};
-    src.entry_path = pc.binary_name + ".class";
-    bindings.AddParsedClass(pc, src, opts, d);
-    pc.binary_name = "android/view/View$OnApplyWindowInsetsListener";
-    pc.methods = {parsed_method(
-        "onApplyWindowInsets",
-        "(Landroid/view/View;Landroid/view/WindowInsets;)Landroid/view/"
-        "WindowInsets;")};
     src.entry_path = pc.binary_name + ".class";
     bindings.AddParsedClass(pc, src, opts, d);
   }
@@ -2376,10 +2478,13 @@ static void test_debug_badge_release_and_native() {
     CHECK(cls != nullptr);
     if (cls != nullptr) {
       CHECK(find_method(*cls, "addDebugBadge") == nullptr);
-      // D-INT-97：正式版亦不生成三回调方法与 debug 接口/字段。
+      // D-INT-99：正式版亦不生成回调方法、dismiss 方法与 debug
+      // 接口/字段（onApplyWindowInsets 在 D-INT-99 已删，正式版
+      // 与 debug 版均无）。
       CHECK(find_method(*cls, "onClick") == nullptr);
       CHECK(find_method(*cls, "doFrame") == nullptr);
       CHECK(find_method(*cls, "onApplyWindowInsets") == nullptr);
+      CHECK(find_method(*cls, "dismissDebugDialogs") == nullptr);
       CHECK(cls->interfaces.empty());
       for (const CarrierField& f : cls->fields)
         CHECK(f.name.rfind("__td_dbg_", 0) != 0);
