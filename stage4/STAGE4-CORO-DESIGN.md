@@ -55,7 +55,7 @@
 | 9 | 运行时无线程池、无调度器：JNIEnv 缓存是线程局部的（`td_runtime.c:236`），`td_jni_detach_current_thread` 注明“for runtime-owned threads added later”；事件分发是单线程的 `td_event_fire(handle, event_no, args)`（注册表上限 256，`td_runtime.c:373,437`）；输入泵是 ALooper 回调（`td_on_input`） | `src/runtime/td_runtime.c`、`src/runtime/td_runtime.h:99–116` | §7：新增运行时调度器（工作池 + 归属规则 + UI 恢复投递） |
 | 10 | 权限事件形态已通：`请求权限(权限名): 逻辑型`（`活动.t:98`，CallBuiltin `td_request_permission` 占位声明）+ 事件 `申请权限完毕(权限名, 已授予, 永久拒绝)`（事件 2 号，`TD_EVENT_PERMISSION_RESULT`）；permission-demo 真机 V1–V7/V19 已过 | `stdlib/活动.t:27,98`、`examples/permission-demo/src/main.t`、`src/runtime/td_runtime.h:100` | §8：权限任务形态以此为底，同一载体、同一分发表 |
 | 11 | TTS 事件形态已通：事件 14–17 号（`语音合成就绪/朗读开始/朗读完成/朗读失败`，`TD_EVENT_TTS_READY/START/DONE/ERROR`）；但 `stdlib/TextToSpeech.t` 无方法声明（方法走 @code/绑定）；tts-demo 真机 V10 已过 | `stdlib/TextToSpeech.t:4–16`、`stdlib/活动.t:75`、`examples/tts-demo/src/main.t` | §8：TTS 任务形态须先补最小方法声明（`朗读`），再接待体回调 |
-| 12 | 通知无任何实现：`stdlib/` 无通知声明，`TD_EVENT_*` 无通知事件 | 全仓 grep“通知”仅 webview-demo 注释一处 | §8、S4-C13：通知任务形态延后 |
+| 12 | 通知无任何实现：`stdlib/` 无通知声明，`TD_EVENT_*` 无通知事件 | 全仓 grep“通知”：manifest 能力键 `通知 → notify`（`src/manifest/capabilities.cpp:161`，D-INT-72，只映射 `POST_NOTIFICATIONS` 权限声明）+ webview-demo 注释一处（`main.t:281`“失效通知”），均非通知能力实现 | §8、S4-C13：通知任务形态延后 |
 | 13 | IR 无协程相关 op：`IrOp` 现有 `Call/CallVirtual/CallBuiltin/CallNative/Jump/Branch/Return/Throw` 等，无 Suspend/Await；`ir_type_descriptor` 注明 Task 无 DEX 形态 | `src/ir/ir.h:113–185` | §6、§10：新增 `IrOp::Suspend`（显式挂起点终结符）+ 运行时 helper 调用；DEX 后端不发射状态机 |
 | 14 | 既有测试含异步负向用例：sema/parser/hir/ir 套件有 `异步`/`has_await` 相关测试（TD-F-304/305/306 的负向断言） | `tests/sema/test_sema.cpp`、`tests/parser/test_parser.cpp` 等 | §12：C1/C2 须同步改写这些负向断言（改向不断言，不是删测试） |
 
@@ -358,6 +358,7 @@
 
 - 同一平台操作两种形态并存（§8.1）；同一载体、同一分发表；事件走订阅（`td_event_fire`），任务走恢复（`td_task_resume`）。
 - **事件 → 任务的桥**（等下一次事件的任务）：同一挂起任务登记机制的自然延伸，列为可选交付（C12），不阻塞协程本体（总纲 §7.5）。
+- **验收（C12，2026-12-06）**：本项已按 S4-C5 (a) 延后——只留文档，不实现、无 API 占位声明（公开 API 形态未定：桥任务返回什么类型、API 名与形态挂在哪、哪些事件可桥接均未批，本项不擅自发明）；前置条件：桥的 API 设计——结果类型、API 名、事件范围——须另立设计批了再做；机制基础已就绪：C9/C10 的 native 侧登记表 `td_task_registry`（§9.2）与恢复投递（`td_task_resume`，恢复到归属调度器）可直接复用；C9/C10 已覆盖权限、TTS 两个主要平台异步操作的任务形态，桥的紧迫用例尚未出现。
 - 任务形态不改变事件形态的行为：已订阅的事件块仍按原样触发；任务与事件可同时存在（同一回调既触发事件块又恢复任务）。
 
 ---
@@ -427,7 +428,7 @@
 | C9 | 平台任务形态：权限 | `请求权限(权限名): 任务<权限结果>` + `权限结果` 类型 + 载体回调接恢复（§8.2、§9.2）；事件形态保留 | 真机 V-C1：权限申请全流程任务形态通过（允许/拒绝/永久拒绝） |
 | C10 | 平台任务形态：TTS | `TextToSpeech.朗读(文本): 任务<空>` + 最小方法声明 + 载体回调接恢复（§8.3） | 真机 V-C6：TTS 朗读完成任务形态通过 |
 | C11 | 通知任务形态 | 按 S4-C13 (a) 延后：只留文档，不实现、无 API 占位声明（选项 (c) 已否决）；接入前提见 §8.4 | 已验收（2026-12-06）：无实现、无占位声明、无“暂不支持”分支；`examples/coro-demo/` 不加通知页 |
-| C12 | 事件 → 任务桥（可选） | 等下一次事件的任务（同一挂起登记机制的延伸）；有则做、无则延后，不阻塞 C4–C10 | 桥接任务在事件到达时恢复；无则本项记延后 |
+| C12 | 事件 → 任务桥（可选） | 等下一次事件的任务（同一挂起登记机制的延伸）；有则做、无则延后，不阻塞 C4–C10 | 已验收（2026-12-06）：按 S4-C5 (a) 延后——只留文档，不实现、无 API 占位声明；公开 API 形态（结果类型、API 名、事件范围）未定，须另立设计批了再做；机制基础（`td_task_registry` + 恢复投递）已就绪；`examples/coro-demo/` 不加桥接页 |
 | C13 | DEX 侧 | 载体 `nativeOnTaskEvent` 声明 + 回调转发 + `verify_carrier_platform` 豁免（D-INT-99 同款）；`Suspend` 到 DEX 即 TD-I-102 | DEX 含转发调用、不含状态机；`Suspend` 到 DEX 报 TD-I-102 |
 | C14 | 调试与行号映射 | 段首指令→源码行映射 + 标号→行映射文件 + 帧字段名带原变量名 | 跨 `等待` 单步落在恢复点（下一段首行） |
 | C15 | 测试与真机验证 | 状态机单测、跨 `等待` 循环、取消、错误传播、UI 恢复的套件；真机 V-C1–V-C6（§13）；全量套件只涨不掉 | 全量套件（基线 5555 + 本设计新增）；真机 V-C1–V-C6 全部通过 |
