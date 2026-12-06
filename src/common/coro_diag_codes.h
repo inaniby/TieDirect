@@ -1,0 +1,30 @@
+#pragma once
+
+// 第 4 阶段协程诊断码占位（C0）：只登记、不接线。
+//
+// 登记方式沿用仓库既有做法：码的含义与来源见设计稿
+// stage4/STAGE4-CORO-DESIGN.md §11（诊断码总表）；此处以具名常量
+// 占位，供后续 C 项在各自用点引用（sema 用 TD-F-518/519/520/521，
+// IR 用 TD-I-104）。C0 不在任何发射点引用这些常量，不产生诊断。
+//
+// 全仓核对（C0，2026-12-06）：TD-F-5xx 在 src/ 已用到 517，
+// TD-I-1xx 已用到 103；TD-F-518/519/520/521、TD-I-104 在 stage4
+// 设计稿之外全仓无命中，无冲突。TD-F-305/306 的退役留给 C1/C2，
+// 不在本项动。
+
+namespace tiedirect {
+
+// TD-F-518：`等待` 的操作数不是 `任务<T>`（sema + parser；C2 接线）。
+inline constexpr const char* kCoroDiagAwaitNotTask = "TD-F-518";
+// TD-F-519：异步方法（T≠`空`）可能走完而无 `返回`（sema；C2 接线）。
+inline constexpr const char* kCoroDiagAsyncMissingReturn = "TD-F-519";
+// TD-F-520：`失败` 在非异步方法内，或错误码 < 0（sema；C2 接线）。
+inline constexpr const char* kCoroDiagFailMisuse = "TD-F-520";
+// TD-F-521：用户直接创建 `任务<T>`、或 `任务组.启动` 的操作数不是
+// 异步方法调用（sema；C3 接线）。
+inline constexpr const char* kCoroDiagTaskMisuse = "TD-F-521";
+// TD-I-104：状态机降法失败（`Suspend` 位置/操作数非法、帧字段缺失）
+//（ir_verify / ir_builder；C4 接线）。
+inline constexpr const char* kCoroDiagLoweringFailed = "TD-I-104";
+
+}  // namespace tiedirect
