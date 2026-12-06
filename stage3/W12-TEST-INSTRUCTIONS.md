@@ -26,6 +26,9 @@
 > z-order 在 Activity 窗口之上，盖在标题栏之上），不再按 WindowInsets 下移；Dialog 不需要悬浮窗权限
 > （`SYSTEM_ALERT_WINDOW` 不用授权、清单不加）；Activity onDestroy 时 dismiss 两窗（防漏窗）。新 debug 包
 > SHA `cb499bcd…`，见下表与 D-INT-99 节；D-INT-98 包 `2a479e2d…` 已作废，勿再测。
+> D-INT-100 `@指代类` 分隔符改 `.`（2026-12-06，第 4 阶段第一件）：`@指代类("android/webkit/WebView")`
+> 改为 `@指代类("android.webkit.WebView")`；`/` 形态不再接受（源码报 TD-F-313、`.d.t` 报 DT-233）。
+> webview-demo 正式版重打与 D-INT-94 包逐字节同（SHA `292bbb28…`），**无真机可见变化、不用重测**。
 
 ## 通用做法（每次测试都一样）
 
