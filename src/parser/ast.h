@@ -316,6 +316,14 @@ struct ReturnStmt : AstStmt {
   AstExpr* expr = nullptr;  // 可空：无值返回
 };
 
+// 失败 内置语句（第 4 阶段 C2，设计稿 §4.5 / S4-N5）：
+// 失败(错误码: 整数, 信息: 文本)，使当前任务以失败完成；
+// 只许在异步方法内，终结形态同 返回。
+struct FailStmt : AstStmt {
+  AstExpr* code = nullptr;     // 错误码（须 ≥ 0，否则 TD-F-520）
+  AstExpr* message = nullptr;  // 错误信息
+};
+
 struct BreakStmt : AstStmt {};
 struct ContinueStmt : AstStmt {};
 
@@ -477,7 +485,9 @@ struct ArrayLiteralExpr : AstExpr {
 };
 
 struct AwaitExpr : AstExpr {
-  AstExpr* call = nullptr;  // 第 1 阶段只接受方法调用
+  // 第 4 阶段 C2：操作数是任意表达式，只限定类型为 任务<T>
+  //（设计稿 §4.3 / S4-N2；第 1 阶段只接受方法调用）。
+  AstExpr* operand = nullptr;
 };
 
 // 结绳代码侧触发事件：#事件名(参数)。

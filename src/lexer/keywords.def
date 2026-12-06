@@ -7,6 +7,8 @@
 // 是普通标识符，语义分析期由内置类型表解析；只有“逻辑型”例外）。
 // “导入”不在设计 §2.2 的 34 行表内，但 §2.3 #2 与 DECISIONS.md
 // 第 3 条定稿了导入语句形态，故补第 35 行（见 A1 偏差登记）。
+// “失败”不在设计 §2.2 的表内：第 4 阶段协程设计稿 §4.5 新增
+// `失败(错误码, 信息)` 内置语句，故补第 36 行（C2）。
 // “接口”不进表：接口是第 1 阶段不做项，见 TD-F-501。
 
 TIE_KEYWORD("包名", KwPackage, Zh)
@@ -44,3 +46,4 @@ TIE_KEYWORD("假", KwFalse, Zh)
 TIE_KEYWORD("空", KwEmpty, Zh)
 TIE_KEYWORD("逻辑型", KwBoolType, Zh)
 TIE_KEYWORD("导入", KwImport, Zh)
+TIE_KEYWORD("失败", KwFail, Zh)

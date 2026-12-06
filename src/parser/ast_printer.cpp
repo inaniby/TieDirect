@@ -440,6 +440,15 @@ class Printer {
       }
       return;
     }
+    if (auto* fail = dynamic_cast<const FailStmt*>(stmt)) {
+      // 第 4 阶段 C2：失败(错误码, 信息)。
+      line("Fail");
+      ++indent_;
+      print_expr(fail->code);
+      print_expr(fail->message);
+      --indent_;
+      return;
+    }
     if (dynamic_cast<const BreakStmt*>(stmt) != nullptr) {
       line("Break");
       return;
@@ -742,7 +751,7 @@ class Printer {
     if (auto* await = dynamic_cast<const AwaitExpr*>(expr)) {
       line("Await");
       ++indent_;
-      print_expr(await->call);
+      print_expr(await->operand);
       --indent_;
       return;
     }

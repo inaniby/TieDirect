@@ -1261,7 +1261,7 @@ void test_await_outside_async() {
                                 b.block1(b.ret(b.lit(1)))));
   std::vector<AstStmt*> body;
   auto* await_expr = b.mk<AwaitExpr>();
-  await_expr->call = b.call(b.this_expr(), "取数");
+  await_expr->operand = b.call(b.this_expr(), "取数");
   body.push_back(b.var_decl("x", b.tref("整数"), await_expr));
   c->members.push_back(
       b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
@@ -1271,16 +1271,18 @@ void test_await_outside_async() {
 }
 
 void test_async_return_value() {
+  // C2：TD-F-306“异步方法返回值”用点退役——`返回 值` 放行（值须为 T）。
   Builder b;
   AstCompilationUnit* cu = b.unit("示例");
   ClassDecl* c = b.klass("主窗口");
-  MethodDecl* m = b.method("取数", {}, nullptr, b.block1(b.ret(b.lit(1))));
+  MethodDecl* m = b.method("取数", {}, b.tref("整数"),
+                           b.block1(b.ret(b.lit(1))));
   m->annotations.push_back(b.annotation("异步方法"));
   c->members.push_back(m);
   cu->classes.push_back(c);
   SemaResult r = run_sema1(b, cu);
-  check(!r.ok && has_code(r.diags, "TD-F-306"), "async_return_value",
-        r.ok ? "no error" : dump_diags(r.diags));
+  check(r.ok && !has_code(r.diags, "TD-F-306"), "async_return_value",
+        r.ok ? "" : dump_diags(r.diags));
 }
 
 void test_async_return_type_declared() {
@@ -1298,20 +1300,248 @@ void test_async_return_type_declared() {
 }
 
 void test_async_return_type_int_no_td_f_305() {
-  // C1：声明非空返回类型也不再报 TD-F-305；`返回 值` 仍报 TD-F-306
-  //（该用点留给 C2 放行）。
+  // C1：声明非空返回类型也不再报 TD-F-305；C2：`返回 值` 放行，
+  // 也不再报 TD-F-306。
   Builder b;
   AstCompilationUnit* cu = b.unit("示例");
   ClassDecl* c = b.klass("主窗口");
-  MethodDecl* m = b.method("取数", {}, b.tref("整数"),
-                           b.block1(b.ret(b.lit(1))));
+  MethodDecl* m = b.method("取标题", {}, b.tref("文本"),
+                           b.block1(b.ret(b.lit_str("标题"))));
   m->annotations.push_back(b.annotation("异步方法"));
   c->members.push_back(m);
   cu->classes.push_back(c);
   SemaResult r = run_sema1(b, cu);
-  check(!r.ok && has_code(r.diags, "TD-F-306") &&
-            !has_code(r.diags, "TD-F-305"),
+  check(r.ok && !has_code(r.diags, "TD-F-305") &&
+            !has_code(r.diags, "TD-F-306"),
         "async_return_type_int_no_td_f_305", dump_diags(r.diags));
+}
+
+// --- 第 4 阶段 C2：等待 / 返回 / 失败 ------------------------------------
+
+// `任务<T>` 的 TypeRef 形态（Builder 用）。
+TypeRef* task_tref(Builder& b, const std::string& elem) {
+  TypeRef* t = b.tref("任务");
+  t->generic_args.push_back(b.tref(elem));
+  return t;
+}
+
+FailStmt* fail_stmt(Builder& b, AstExpr* code, AstExpr* message) {
+  auto* s = b.mk<FailStmt>();
+  s->code = code;
+  s->message = message;
+  return s;
+}
+
+// `-N` 一元表达式（`失败(-1, ...)` 的错误码形态）。
+UnaryExpr* neg_lit(Builder& b, int64_t v) {
+  auto* u = b.mk<UnaryExpr>();
+  u->op = "-";
+  u->operand = b.lit(v);
+  return u;
+}
+
+MethodDecl* async_method(Builder& b, const std::string& name,
+                         TypeRef* ret_type, AstStmt* body) {
+  MethodDecl* m = b.method(name, {}, ret_type, body);
+  m->annotations.push_back(b.annotation("异步方法"));
+  return m;
+}
+
+void test_await_task_variable_ok() {
+  // C2 正向：`等待 任务变量` 编过；`等待` 产出 T（赋给 文本 变量）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "文本")));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.ident("t");
+  body.push_back(b.var_decl("x", b.tref("文本"), await_expr));
+  c->members.push_back(
+      async_method(b, "取标题", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "await_task_variable_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_await_task_field_ok() {
+  // C2 正向：`等待 字段任务` 编过。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("远程任务", task_tref(b, "文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.field(b.this_expr(), "远程任务");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("文本"), await_expr));
+  c->members.push_back(
+      async_method(b, "取标题", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "await_task_field_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_await_int_reports_518() {
+  // C2 负向：`等待 整数` 报 TD-F-518。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.lit(1);
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("整数"), await_expr));
+  c->members.push_back(
+      async_method(b, "取数", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-518"), "await_int_reports_518",
+        dump_diags(r.diags));
+}
+
+void test_await_async_call_reports_518() {
+  // C2 边界：异步方法调用尚未返回 `任务<T>`（设计稿 §4.2 的调用
+  // 规则须待 C4 降法接热启动——任务对象在调用点创建，C2 不接线），
+  // 现阶段 `等待 异步调用()` 的操作数类型是 T 而非 `任务<T>`，
+  // 报 TD-F-518。C4 接线时本测试改向。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "取数", b.tref("整数"),
+                                    b.block1(b.ret(b.lit(1)))));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.call(b.this_expr(), "取数");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("整数"), await_expr));
+  c->members.push_back(
+      async_method(b, "用数", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-518"),
+        "await_async_call_reports_518", dump_diags(r.diags));
+}
+
+void test_async_missing_return_519() {
+  // C2 负向：T≠`空` 且可能走完无 `返回` 报 TD-F-519（不是 TD-F-308）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(
+      async_method(b, "取数", b.tref("整数"), b.block({})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-519") &&
+            !has_code(r.diags, "TD-F-308"),
+        "async_missing_return_519", dump_diags(r.diags));
+}
+
+void test_async_void_no_return_ok() {
+  // C2 正向：T = `空` 时无 `返回` 不报错。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "流程", b.tref("空"), b.block({})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "async_void_no_return_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_async_return_wrong_type_302() {
+  // C2 偏离（见回报）：设计稿 §4.4/§11 写“值类型不符复用 TD-F-308”，
+  // 但普通方法的同路检查（check_assignable）对值类型不符报的是
+  // TD-F-302，TD-F-308 在本仓只覆盖无值/无类型/缺返回三类结构
+  // 错误；异步 `返回` 沿用普通方法同路，故此处为 TD-F-302。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "取数", b.tref("整数"),
+                                    b.block1(b.ret(b.lit_str("x")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-302"),
+        "async_return_wrong_type_302", dump_diags(r.diags));
+}
+
+void test_async_return_no_value_308() {
+  // C2：无值 `返回` 只许 T = `空`；T≠`空` 时报 TD-F-308。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "取数", b.tref("整数"),
+                                    b.block1(b.ret())));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-308"),
+        "async_return_no_value_308", dump_diags(r.diags));
+}
+
+void test_fail_outside_async_520() {
+  // C2 负向：非异步方法内 `失败` 报 TD-F-520。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(b.method(
+      "流程", {}, nullptr,
+      b.block1(fail_stmt(b, b.lit(1), b.lit_str("x")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-520"), "fail_outside_async_520",
+        dump_diags(r.diags));
+}
+
+void test_fail_negative_code_520() {
+  // C2 负向：错误码 < 0 报 TD-F-520（-1 为一元负号形态）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(
+      b, "流程", b.tref("空"),
+      b.block1(fail_stmt(b, neg_lit(b, 1), b.lit_str("x")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-520"), "fail_negative_code_520",
+        dump_diags(r.diags));
+}
+
+void test_fail_in_async_ok() {
+  // C2 正向：异步方法内 `失败(42, "演示错误")` 编过。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(
+      b, "流程", b.tref("空"),
+      b.block1(fail_stmt(b, b.lit(42), b.lit_str("演示错误")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "fail_in_async_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_fail_wrong_code_type_302() {
+  // C2：`失败` 的错误码类型不符复用 TD-F-302。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(
+      b, "流程", b.tref("空"),
+      b.block1(fail_stmt(b, b.lit_str("x"), b.lit_str("y")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-302"),
+        "fail_wrong_code_type_302", dump_diags(r.diags));
+}
+
+void test_fail_only_body_no_519() {
+  // C2：`失败` 与 `返回` 同为终结形态——体只有 `失败` 时不报 TD-F-519。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(
+      b, "取数", b.tref("整数"),
+      b.block1(fail_stmt(b, b.lit(1), b.lit_str("x")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "fail_only_body_no_519", r.ok ? "" : dump_diags(r.diags));
 }
 
 // 在 Sema 结果里找类成员符号（无则返回 nullptr；供注解置位断言用）。
@@ -3950,6 +4180,19 @@ int main() {
   test_async_return_value();
   test_async_return_type_declared();
   test_async_return_type_int_no_td_f_305();
+  test_await_task_variable_ok();
+  test_await_task_field_ok();
+  test_await_int_reports_518();
+  test_await_async_call_reports_518();
+  test_async_missing_return_519();
+  test_async_void_no_return_ok();
+  test_async_return_wrong_type_302();
+  test_async_return_no_value_308();
+  test_fail_outside_async_520();
+  test_fail_negative_code_520();
+  test_fail_in_async_ok();
+  test_fail_wrong_code_type_302();
+  test_fail_only_body_no_519();
   test_async_dedicated_thread_true();
   test_async_dedicated_thread_false();
   test_async_dedicated_thread_default();

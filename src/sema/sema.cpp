@@ -49,6 +49,56 @@ std::string trim(const std::string& s) {
 }
 // Does a statement tree contain a `返回` anywhere (weak check: any
 // branch counts; design §2.7.2 missing-return check)?
+// 第 4 阶段 C2：失败 与 返回 同为终结形态（设计稿 §4.5）——
+// 异步方法的缺返回检查（TD-F-519）把二者都算作终结。
+bool stmt_has_return_or_fail(const AstStmt& s) {
+  if (dynamic_cast<const ReturnStmt*>(&s) != nullptr) return true;
+  if (dynamic_cast<const FailStmt*>(&s) != nullptr) return true;
+  if (const auto* b = dynamic_cast<const BlockStmt*>(&s)) {
+    for (const AstStmt* sub : b->stmts)
+      if (sub != nullptr && stmt_has_return_or_fail(*sub)) return true;
+    return false;
+  }
+  if (const auto* i = dynamic_cast<const IfStmt*>(&s)) {
+    if (i->then_block != nullptr && stmt_has_return_or_fail(*i->then_block))
+      return true;
+    for (const auto& ei : i->else_ifs)
+      if (ei.block != nullptr && stmt_has_return_or_fail(*ei.block))
+        return true;
+    if (i->else_block != nullptr && stmt_has_return_or_fail(*i->else_block))
+      return true;
+    return false;
+  }
+  if (const auto* l = dynamic_cast<const LoopStmt*>(&s)) {
+    return l->body != nullptr && stmt_has_return_or_fail(*l->body);
+  }
+  if (const auto* m = dynamic_cast<const MatchStmt*>(&s)) {
+    for (const auto& arm : m->arms)
+      if (arm.block != nullptr && stmt_has_return_or_fail(*arm.block))
+        return true;
+    return m->else_block != nullptr && stmt_has_return_or_fail(*m->else_block);
+  }
+  return false;
+}
+
+// 常量整数表达式求值（只覆盖字面量形态：`42`、`-42`、`+42`；
+// 变量/二元表达式等非常量形态返回 false，调用方不按常量处理）。
+// 供 失败 的错误码 < 0 检查（TD-F-520）用。
+bool const_int_value(const AstExpr* e, int64_t& out) {
+  if (const auto* lit = dynamic_cast<const IntLiteral*>(e)) {
+    out = lit->value;
+    return true;
+  }
+  if (const auto* un = dynamic_cast<const UnaryExpr*>(e)) {
+    if ((un->op == "-" || un->op == "+") && un->operand != nullptr) {
+      int64_t v = 0;
+      if (!const_int_value(un->operand, v)) return false;
+      out = un->op == "-" ? -v : v;
+      return true;
+    }
+  }
+  return false;
+}
 bool stmt_has_return(const AstStmt& s) {
   if (dynamic_cast<const ReturnStmt*>(&s) != nullptr) return true;
   if (const auto* b = dynamic_cast<const BlockStmt*>(&s)) {
@@ -1126,9 +1176,19 @@ void Sema::attribute_callable_body(SemaFile& file, const Symbol* sym,
   ctx.java_captures = saved_captures;
   // Missing-return check (design §2.7.2): a method with a return type
   // whose body contains no `返回` at all may fall off the end.
+  // 第 4 阶段 C2 / S4-C11 (a)：异步方法 T≠`空` 且可能走完无 `返回`
+  // 报 TD-F-519（与普通方法 TD-F-308 同位置；`失败` 与 `返回`
+  // 同为终结形态，体含任一即不算缺返回）。
   if (ctx.return_type != nullptr &&
       ctx.return_type != interner_.void_type()) {
-    if (!stmt_has_return(*body)) {
+    if (ctx.in_async) {
+      if (!stmt_has_return_or_fail(*body)) {
+        diags_.error(kCoroDiagAsyncMissingReturn,
+                     "异步方法“" + name + "”可能无返回值（返回类型 " +
+                         ctx.return_type->to_string() + "）",
+                     range, file.file_path);
+      }
+    } else if (!stmt_has_return(*body)) {
       diags_.error("TD-F-308",
                    "方法“" + name + "”可能无返回值", range, file.file_path);
     }
@@ -1444,6 +1504,7 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
   }
   if (auto* rs = dynamic_cast<ReturnStmt*>(&s)) {
     if (rs->expr == nullptr) {
+      // 无值 返回 只许在 T = `空` 时（设计稿 §4.4；否则 TD-F-308）。
       if (ctx.return_type != nullptr &&
           ctx.return_type != interner_.void_type()) {
         diags_.error("TD-F-308",
@@ -1453,13 +1514,10 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
       }
       return;
     }
-    if (ctx.in_async) {
-      diags_.error("TD-F-306",
-                   "暂不支持：异步方法返回值（完整协程在第 4 阶段以后；"
-                   "第 1 阶段“返回”只能提前结束流程）",
-                   s.range, ctx.file_path);
-      return;
-    }
+    // 第 4 阶段 C2：TD-F-306“异步方法返回值”用点退役——异步方法
+    // 的 返回 值 使任务以值完成（设计稿 §4.4 / S4-N4），沿用
+    // 普通方法同路检查（值类型不符报 TD-F-302，见
+    // test_async_return_wrong_type_302 的偏离说明）。
     const Type* t = check_expr(rs->expr, ctx);
     if (t == nullptr) return;
     if (ctx.return_type == nullptr ||
@@ -1474,6 +1532,38 @@ void Sema::check_stmt(AstStmt& s, Ctx& ctx) {
     if (conv.has_value()) {
       rs->expr->conversion_step = static_cast<int>(conv->step);
       set_expr_converter(rs->expr, conv->converter);
+    }
+    return;
+  }
+  if (auto* fs = dynamic_cast<FailStmt*>(&s)) {
+    // 第 4 阶段 C2：失败(错误码, 信息)（设计稿 §4.5 / S4-N5）。
+    // 只许在异步方法内，否则 TD-F-520；错误码 < 0 同样 TD-F-520；
+    // 实参类型不符复用 TD-F-302（与调用实参同口径）。
+    if (!ctx.in_async) {
+      diags_.error(kCoroDiagFailMisuse, "“失败”只能出现在异步方法内",
+                   s.range, ctx.file_path);
+      return;
+    }
+    if (fs->code != nullptr) {
+      const Type* ct = check_expr(fs->code, ctx);
+      if (ct != nullptr) {
+        checker_.check_assignable(ct, interner_.int32_type(),
+                                  fs->code->range, ctx.file_path);
+        int64_t code_value = 0;
+        if (const_int_value(fs->code, code_value) && code_value < 0) {
+          diags_.error(kCoroDiagFailMisuse,
+                       "“失败”的错误码须为非负整数（实际 " +
+                           std::to_string(code_value) + "）",
+                       fs->code->range, ctx.file_path);
+        }
+      }
+    }
+    if (fs->message != nullptr) {
+      const Type* mt = check_expr(fs->message, ctx);
+      if (mt != nullptr) {
+        checker_.check_assignable(mt, interner_.text_type(),
+                                  fs->message->range, ctx.file_path);
+      }
     }
     return;
   }
@@ -3983,13 +4073,22 @@ const Type* Sema::check_expr(AstExpr* e, Ctx& ctx) {
                    ctx.file_path);
       return nullptr;
     }
-    if (aw->call == nullptr ||
-        dynamic_cast<CallExpr*>(aw->call) == nullptr) {
-      diags_.error("TD-F-304", "“等待”后必须是方法调用", e->range,
-                   ctx.file_path);
+    // 第 4 阶段 C2（S4-N2）：操作数是任意表达式，只限定类型为
+    // 任务<T>；不是任务类型报 TD-F-518（取代 TD-F-304 的
+    // “后必须是方法调用”分支，parser.cpp 同改）。
+    if (aw->operand == nullptr) return nullptr;
+    const Type* operand_type = check_expr(aw->operand, ctx);
+    if (operand_type == nullptr) return nullptr;
+    const Type* base = operand_type->nullable
+                           ? operand_type->non_nullable(interner_)
+                           : operand_type;
+    if (base->kind != TypeKind::Task) {
+      diags_.error(kCoroDiagAwaitNotTask,
+                   "“等待”的操作数须为 任务<T>（实际 " +
+                       operand_type->to_string() + "）",
+                   e->range, ctx.file_path);
       return nullptr;
     }
-    if (check_expr(aw->call, ctx) == nullptr) return nullptr;
     if (ctx.method_decl != nullptr) {
       if (auto* md = dynamic_cast<MethodDecl*>(ctx.method_decl))
         md->has_await = true;
@@ -4000,7 +4099,10 @@ const Type* Sema::check_expr(AstExpr* e, Ctx& ctx) {
                    dynamic_cast<PropertyWriteDecl*>(ctx.method_decl))
         pw->has_await = true;
     }
-    set_expr_type(e, interner_.void_type());
+    // 等待 产出被等任务的元素类型 T（可参与表达式求值；T = `空`
+    // 时为 void，即纯语句形态）。
+    const Type* elem = base->element;
+    set_expr_type(e, elem != nullptr ? elem : interner_.void_type());
     return expr_type(e);
   }
   if (auto* et = dynamic_cast<EventTriggerExpr*>(e)) {
@@ -4817,7 +4919,7 @@ AstExpr* Sema::clone_expr(const AstExpr* e) {
   }
   if (const auto* n = dynamic_cast<const AwaitExpr*>(e)) {
     auto* out = arena_.make<AwaitExpr>();
-    out->call = clone_expr(n->call);
+    out->operand = clone_expr(n->operand);
     return copy_range(out, e);
   }
   if (const auto* n = dynamic_cast<const EventTriggerExpr*>(e)) {

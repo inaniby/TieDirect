@@ -473,7 +473,7 @@ void test_expressions() {
     check(trigger != nullptr && trigger->name == "点击", "expr misc: #点击 trigger");
     const ExprStmt* await_stmt = dynamic_cast<const ExprStmt*>(stmt_at(body, 2));
     const AwaitExpr* await = dynamic_cast<const AwaitExpr*>(await_stmt->expr);
-    check(await != nullptr && dynamic_cast<const CallExpr*>(await->call) != nullptr,
+    check(await != nullptr && dynamic_cast<const CallExpr*>(await->operand) != nullptr,
           "expr misc: 等待 调用()");
     const VarDecl* s = dynamic_cast<const VarDecl*>(stmt_at(body, 3));
     const StringLiteral* str = dynamic_cast<const StringLiteral*>(s->init);
@@ -1521,7 +1521,9 @@ void test_errors() {
         "结束 类\n");
     expect_error(r, "TD-F-401", "err TD-F-401 param default code");
   }
-  // TD-F-304：等待后不是调用
+  // C2：`等待` 后不再限定方法调用（TD-F-304 该分支退役，改报
+  // TD-F-518 的是 sema，见 tests/sema 的 await_not_task）——
+  // 解析器接受任意操作数：`等待 x` 解析通过。
   {
     ParseResult r = parse_source(
         "类 T\n"
@@ -1529,7 +1531,29 @@ void test_errors() {
         "        等待 x\n"
         "    结束 方法\n"
         "结束 类\n");
-    expect_error(r, "TD-F-304", "err TD-F-304 await non-call");
+    check(r.unit != nullptr && !r.diags.has_errors(),
+          "ok: C2 await non-call parses (sema reports TD-F-518)");
+  }
+  // C2：`失败(错误码, 信息)` 解析为 FailStmt。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        失败(42, \"演示错误\")\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "fail stmt parses");
+    const ClassDecl* cls = first_class(unit);
+    const MethodDecl* m = dynamic_cast<const MethodDecl*>(find_member(cls, "M"));
+    const BlockStmt* body = method_body(m);
+    check(stmt_count(body) == 1, "fail stmt: one stmt");
+    const FailStmt* fail = dynamic_cast<const FailStmt*>(stmt_at(body, 0));
+    check(fail != nullptr && fail->code != nullptr &&
+              fail->message != nullptr,
+          "fail stmt: FailStmt with code + message");
+    const IntLiteral* code =
+        fail != nullptr ? dynamic_cast<const IntLiteral*>(fail->code) : nullptr;
+    check(code != nullptr && code->value == 42, "fail stmt: code 42");
   }
   // 首错模式：两处错误只报首错
   {

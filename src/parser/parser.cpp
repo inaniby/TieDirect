@@ -935,6 +935,7 @@ AstStmt* Parser::parse_statement() {
   if (check_kw(TokenKind::KwLoop)) return parse_loop_stmt();
   if (check_kw(TokenKind::KwMatch)) return parse_match_stmt();
   if (check_kw(TokenKind::KwReturn)) return parse_return_stmt();
+  if (check_kw(TokenKind::KwFail)) return parse_fail_stmt();
   if (check_kw(TokenKind::KwBreak)) {
     advance();
     BreakStmt* stmt = arena_.make<BreakStmt>();
@@ -1207,6 +1208,21 @@ ReturnStmt* Parser::parse_return_stmt() {
   return stmt;
 }
 
+// 第 4 阶段 C2：失败(错误码, 信息)（设计稿 §4.5）。
+// 两实参必填（缺一即 TD-F-201）；语义检查（异步方法内、
+// 错误码 ≥ 0、实参类型）由 sema 做（TD-F-520 / TD-F-302）。
+FailStmt* Parser::parse_fail_stmt() {
+  Token begin = expect_kw(TokenKind::KwFail, "“失败”");
+  FailStmt* stmt = arena_.make<FailStmt>();
+  expect(TokenKind::LParen, "(");
+  stmt->code = parse_expression();
+  expect(TokenKind::Comma, ",");
+  stmt->message = parse_expression();
+  expect(TokenKind::RParen, ")");
+  stmt->range = range_from(begin, prev());
+  return stmt;
+}
+
 // ---------------- 表达式 ----------------
 
 AstExpr* Parser::parse_expression() { return parse_binary(10); }
@@ -1438,13 +1454,12 @@ AstExpr* Parser::parse_primary() {
         }
         case TokenKind::KwAwait: {
           advance();
-          AstExpr* call = parse_postfix();
-          if (dynamic_cast<CallExpr*>(call) == nullptr) {
-            fail("TD-F-304", "“等待”后必须是方法调用（第 1 阶段）",
-                 call->range, "把等待的操作数改写为一次方法调用");
-          }
+          // 第 4 阶段 C2：操作数是任意表达式（S4-N2）；类型须为
+          // 任务<T> 由 sema 检查（非任务报 TD-F-518），解析器
+          // 不再限定方法调用形态。
+          AstExpr* operand = parse_postfix();
           AwaitExpr* expr = arena_.make<AwaitExpr>();
-          expr->call = call;
+          expr->operand = operand;
           expr->range = range_from(token, prev());
           return expr;
         }

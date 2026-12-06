@@ -848,6 +848,15 @@ std::unique_ptr<HirStmt> HirBuilder::lower_stmt(const AstStmt* s,
     if (lowered == nullptr) failed_ = true;
     return lowered;
   }
+  // 第 4 阶段 C2：`失败` 的 HIR 形态（FailTask 节点 + 状态机降法）
+  // 由 C4 接管；未展开即进入 HIR 时报 TD-I-102（与 lower_expr 的
+  // AwaitExpr 同款处理），不静默丢弃。
+  if (dynamic_cast<const FailStmt*>(s) != nullptr) {
+    diags_.error("TD-I-102", "失败 未展开即进入 HIR（降法待第 4 阶段 C4）",
+                 s->range, ctx.file_path);
+    failed_ = true;
+    return nullptr;
+  }
   // EventBlockDecl inside a method body never reaches HIR: sema
   // reports TD-F-312 (stage-2 §4 item 2, S2-N25). The old silent-drop
   // branch is deleted; an EventBlockDecl here is a lowering failure.
@@ -1560,7 +1569,7 @@ struct CodeParamCollector {
       return;
     }
     if (auto* aw = dynamic_cast<const AwaitExpr*>(e)) {
-      walk_expr(aw->call);
+      walk_expr(aw->operand);
       return;
     }
     if (auto* et = dynamic_cast<const EventTriggerExpr*>(e)) {
