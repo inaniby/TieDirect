@@ -6525,8 +6525,12 @@ static void test_bridge_waiter_table_e3(void) {
 // 覆盖设计稿 §10 E5 行的四种结果：按键（int64 位模式）/ 触摸 / 广播 /
 // 网页（文本指针位模式）；单字段结果走任务完成 + 等待者读取，对象结果
 // 另直接读字段核对布局常量。
-static int64_t e5_result_i64(void* result, int off) {
-  int64_t v = 0;
+// D-INT-105：触摸结果的 x/y 是 整数（I32、4 字节），须按 int32 读；
+// 旧 helper e5_result_i64（8 字节）读 @8 会把 x 与 y 拼成一个 int64，
+// 断言值永远不对——已随本轮删掉。仍走 TD_TOUCH_RESULT_* 常量读回，
+// 只改读宽。
+static int32_t e5_result_i32(void* result, int off) {
+  int32_t v = 0;
   memcpy(&v, (char*)result + off, sizeof(v));
   return v;
 }
@@ -6558,8 +6562,8 @@ static void test_bridge_result_constructors_e5(void) {
   void* tobj = td_bridge_result_touch(120, 340);
   CHECK(tobj != NULL);
   CHECK(*(void**)tobj == NULL);  // 虚表 NULL（D-78）
-  CHECK(e5_result_i64(tobj, TD_TOUCH_RESULT_X_OFF) == 120);
-  CHECK(e5_result_i64(tobj, TD_TOUCH_RESULT_Y_OFF) == 340);
+  CHECK(e5_result_i32(tobj, TD_TOUCH_RESULT_X_OFF) == 120);
+  CHECK(e5_result_i32(tobj, TD_TOUCH_RESULT_Y_OFF) == 340);
   // 经任务完成 + 等待者读取：等待者拿到同一份对象，字段仍正确。
   void* tt = td_task_new_platform();
   void* tw = c9_suspend_ptr_waiter(tt);
@@ -6568,13 +6572,13 @@ static void test_bridge_result_constructors_e5(void) {
   td_task_drain_ui_resumes();
   CHECK(g_c9_wait_runs == 2);
   CHECK(g_c9_wait_result == tobj);
-  CHECK(e5_result_i64(g_c9_wait_result, TD_TOUCH_RESULT_X_OFF) == 120);
-  CHECK(e5_result_i64(g_c9_wait_result, TD_TOUCH_RESULT_Y_OFF) == 340);
+  CHECK(e5_result_i32(g_c9_wait_result, TD_TOUCH_RESULT_X_OFF) == 120);
+  CHECK(e5_result_i32(g_c9_wait_result, TD_TOUCH_RESULT_Y_OFF) == 340);
   CHECK(td_task_state(tw) == TD_TASK_STATE_OK);
   td_task_finish(tw);
   void* tobj_swapped = td_bridge_result_touch(340, 120);
-  CHECK(e5_result_i64(tobj_swapped, TD_TOUCH_RESULT_X_OFF) == 340);
-  CHECK(e5_result_i64(tobj_swapped, TD_TOUCH_RESULT_Y_OFF) == 120);
+  CHECK(e5_result_i32(tobj_swapped, TD_TOUCH_RESULT_X_OFF) == 340);
+  CHECK(e5_result_i32(tobj_swapped, TD_TOUCH_RESULT_Y_OFF) == 120);
 
   // C. 广播：动作正确（指针与传入同一份 + 内容比对）、.意图 指针与
   //    事件载荷同一份（指针相等断言）。
@@ -6616,6 +6620,35 @@ static void test_bridge_result_constructors_e5(void) {
   CHECK(td_string_eq((const TdString*)g_c9_wait_result, &url_copy) == 1);
   CHECK(td_task_state(pw) == TD_TASK_STATE_OK);
   td_task_finish(pw);
+
+  td_test_reset_tasks();
+}
+
+// D-INT-105：触摸结果须按编译器可见布局构造——整数 是 I32（4 字节），
+// 编译器布局为 x @8、y @12、对象大小 16（layout_for：偏移从 8 起、逐字
+// 段 align_up + type_size_bytes）。旧实现按 int64 写 @8/@16（y @16、
+// 大小 24），编译器在 #12 读到 x 的高 32 位、恒为 0，真机 V-E2 三次点
+// 按全判“上区”（log ___133_7iuj.log：(187,1646) 与 (1069,2551) 均
+// 应为下区）。本测试按字面偏移读 int32，不走 TD_TOUCH_RESULT_* 常量
+// ——旧 E5 的常量读回断言是自证自销、盖不住此错，保留在上。
+// 负面对照：Y_OFF 改回 16（或把写回 int64 @16），本测试恰好失败；
+// 恢复后全过（2026-12-07 实测，见提交说明）。
+static void test_bridge_touch_result_compiler_layout_dint105(void) {
+  td_test_reset_tasks();
+
+  void* tobj = td_bridge_result_touch(120, 340);
+  CHECK(tobj != NULL);
+  // 按编译器可见布局直接读（字面偏移，不走常量）：x @8、y @12。
+  CHECK(*(int32_t*)((char*)tobj + 8) == 120);
+  CHECK(*(int32_t*)((char*)tobj + 12) == 340);
+  // 常量本身须与编译器布局一致（旧值 Y_OFF=16、SIZE=24 即错）。
+  CHECK(TD_TOUCH_RESULT_X_OFF == 8);
+  CHECK(TD_TOUCH_RESULT_Y_OFF == 12);
+  CHECK(TD_TOUCH_RESULT_SIZE == 16);
+  // x/y 互换传入时字段跟着互换（与 E5 的 B 节同款区分力）。
+  void* tobj_swapped = td_bridge_result_touch(340, 120);
+  CHECK(*(int32_t*)((char*)tobj_swapped + 8) == 340);
+  CHECK(*(int32_t*)((char*)tobj_swapped + 12) == 120);
 
   td_test_reset_tasks();
 }
@@ -6891,8 +6924,8 @@ static void test_bridge_event_fire_hookup_e4(void) {
   CHECK(td_event_fire(h7, TD_EVENT_TOUCH_DOWN, make_pack(2, tvals)) == 0);
   CHECK(td_task_state(tt) == TD_TASK_STATE_OK);
   CHECK(g_e4_wait_runs == 2);
-  CHECK(e5_result_i64(g_e4_wait_result, TD_TOUCH_RESULT_X_OFF) == 120);
-  CHECK(e5_result_i64(g_e4_wait_result, TD_TOUCH_RESULT_Y_OFF) == 340);
+  CHECK(e5_result_i32(g_e4_wait_result, TD_TOUCH_RESULT_X_OFF) == 120);
+  CHECK(e5_result_i32(g_e4_wait_result, TD_TOUCH_RESULT_Y_OFF) == 340);
   CHECK(td_task_state(tw) == TD_TASK_STATE_OK);
   td_task_finish(tw);
   static char h8_obj;
@@ -7271,6 +7304,7 @@ int main(void) {
   test_bridge_waiter_table_e3();  // 第 4 阶段 E3：桥等待者表
   test_bridge_event_fire_hookup_e4();  // 第 4 阶段 E4：td_event_fire 挂接桥完成
   test_bridge_result_constructors_e5();  // 第 4 阶段 E5：桥结果构造器
+  test_bridge_touch_result_compiler_layout_dint105();  // D-INT-105：触摸结果按编译器布局（x @8、y @12、大小 16）
   test_bridge_cancel_destroy_e6();  // 第 4 阶段 E6：桥取消摘除与销毁失败
   test_bridge_paired_events_e7();  // 第 4 阶段 E7：桥成对事件（网页加载失败 → 任务失败）
   fflush(stderr);

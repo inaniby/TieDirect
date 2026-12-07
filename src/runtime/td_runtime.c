@@ -5945,11 +5945,21 @@ void* td_bridge_next_page_finished(void* handle) {
 int64_t td_bridge_result_key(int64_t code) { return code; }
 
 void* td_bridge_result_touch(int64_t x, int64_t y) {
+  // D-INT-105：整数 是 I32（4 字节），编译器布局为 x @8、y @12、对象
+  // 大小 16；按 int32 写。入参仍为 int64_t（事件 pack 槽的位宽），截断
+  // 须显式（坐标来自 Android 触摸事件，int32 足够；超范围值截断，见
+  // D-78 布局冻结契约）。旧实现按 int64 写 @8/@16，y 落到编译器不读
+  // 的 @16，#12 读到 x 的高 32 位、恒为 0。
+  int32_t xi = (int32_t)x;
+  int32_t yi = (int32_t)y;
   char* obj = (char*)td_alloc(TD_TOUCH_RESULT_SIZE);
   if (obj == NULL) td_panic_alloc(0, 0);
   memset(obj, 0, TD_TOUCH_RESULT_SIZE);
-  memcpy(obj + TD_TOUCH_RESULT_X_OFF, &x, sizeof(x));
-  memcpy(obj + TD_TOUCH_RESULT_Y_OFF, &y, sizeof(y));
+  memcpy(obj + TD_TOUCH_RESULT_X_OFF, &xi, sizeof(xi));
+  memcpy(obj + TD_TOUCH_RESULT_Y_OFF, &yi, sizeof(yi));
+  // V-E2 精确坐标的判定依据：等待者将收到的坐标（与 dispatch touch 行
+  // 交叉核对，±20px 内算一致）。
+  td_log(0, "bridge touch result x=%d y=%d", (int)xi, (int)yi);
   return obj;
 }
 

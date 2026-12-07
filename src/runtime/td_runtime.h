@@ -858,17 +858,22 @@ void td_test_reset_bridge(void);
 //
 // 布局已冻结（与 stdlib/桥接.t 的头注释一致；字段顺序与类型一经定稿
 // 不得改，否则运行时构造与编译器布局错位）：
-//   触摸结果：虚表 @0、x @8（整数）、y @16（整数）、对象大小 24；
+//   触摸结果：虚表 @0、x @8（整数）、y @12（整数）、对象大小 16；
 //   广播结果：虚表 @0、动作 @8（文本）、意图 @16（Intent）、对象大小 24。
+// D-INT-105 订正：触摸结果 的 y 是 @12 不是 @16、大小是 16 不是 24——
+// 整数 是 I32（4 字节），编译器布局为 x @8、y @12（layout_for：偏移从 8
+// 起、逐字段 align_up + type_size_bytes；I32 对齐/大小均为 4）。旧常量
+// 按 int64 排布（y @16、大小 24），运行时把 y 写到 @16，编译器在 #12
+// 读到的是 x 那个 int64 的高 32 位、小正数恒为 0，致 结果.y 恒为 0。
 // 构造器照 td_permission_result_new 先例（D-69）：td_alloc + 按已知
 // 布局常量填字段，对象永生、虚表 NULL（结果类无方法，字段访问不读虚表）。
 // 单字段事件不构造对象：td_bridge_result_key / td_bridge_result_page
 // 只返回 int64 位模式本身（按键码 / 网址指针），由 E4 的完成点经
 // td_task_complete_with_result 完成（与 td_task_dispatch_permission_result
 // 同款）。广播结果.意图 是分发时 JNI 局部引用原样进槽（帧内有效，见 D-78）。
-#define TD_TOUCH_RESULT_SIZE 24
+#define TD_TOUCH_RESULT_SIZE 16
 #define TD_TOUCH_RESULT_X_OFF 8
-#define TD_TOUCH_RESULT_Y_OFF 16
+#define TD_TOUCH_RESULT_Y_OFF 12
 #define TD_BROADCAST_RESULT_SIZE 24
 #define TD_BROADCAST_RESULT_ACTION_OFF 8
 #define TD_BROADCAST_RESULT_INTENT_OFF 16
