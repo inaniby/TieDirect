@@ -28,6 +28,14 @@ REPO = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(
 TIECC = sys.argv[1] if len(sys.argv) > 1 else "tiecc"
 GREETING = os.path.join(REPO, "examples", "greeting")
 CODE_A_DEMO = os.path.join(REPO, "examples", "code-a-demo")
+BRIDGE_DEMO = os.path.join(REPO, "examples", "bridge-demo")
+# E8：事件桥设计基线（设计稿提交）；载体模板相对它零改动。
+BRIDGE_BASELINE_REF = "a8203f8"
+# E8：桥相关 DEX 名——CallBuiltin 名（td_bridge_next_*，设计 §3.3）
+# 是原生侧符号，绝不得出现在 DEX 方法表/字符串表里；nativeOnBridge*
+# 是假想的 DEX 侧桥入口形态，同样不得出现。
+BRIDGE_FORBIDDEN = ("td_bridge", "nativeOnBridge")
+ACC_NATIVE = 0x0100
 
 
 def fail(msg):
@@ -52,6 +60,118 @@ def find_android_jar():
     if os.path.isfile(fallback):
         return fallback
     return ""
+
+
+def find_apksigner():
+    # 与 find_android_jar 同序：TIECC_APKSIGNER → 内置回退
+    # $HOME/workspace/aster-tiecode-plugin/tools/android-14/apksigner
+    # → PATH。缺失时调用方按 BLOCKED 处理（不判 FAIL）。
+    env = os.environ.get("TIECC_APKSIGNER", "")
+    if env and os.path.isfile(env):
+        return env
+    fallback = os.path.join(os.environ.get("HOME", ""),
+                            "workspace", "aster-tiecode-plugin", "tools",
+                            "android-14", "apksigner")
+    if os.path.isfile(fallback):
+        return fallback
+    import shutil
+    return shutil.which("apksigner") or ""
+
+
+def read_uleb128(data, pos):
+    # DEX uleb128：返回 (值, 下一位置)。
+    result = 0
+    shift = 0
+    while True:
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+
+
+def dex_method_table(dex_bytes):
+    # 最小 DEX 方法表读取（E8 用）：method_ids 全表 + 各 class_def 的
+    # class_data，返回 [(类描述符, 方法名, 原型描述符, access_flags)]。
+    # method_ids 只有引用（无 access_flags）；native 判定（0x0100）
+    # 须走 class_data 的 encoded_method（native 方法 code_off 为 0，
+    # 但仍有 class_data 条目）。未在任何 class_data 里出现的方法
+    # （如父类引用）access_flags 留 0。
+    import struct
+    if len(dex_bytes) < 0x70 or dex_bytes[:4] != b"dex\n":
+        return []
+    strs = dex_strings(dex_bytes)
+    type_n, type_off = struct.unpack_from("<II", dex_bytes, 0x40)
+    types = []
+    for i in range(type_n):
+        sidx = struct.unpack_from("<I", dex_bytes, type_off + i * 4)[0]
+        types.append(strs[sidx] if sidx < len(strs) else "?")
+    proto_n, proto_off = struct.unpack_from("<II", dex_bytes, 0x48)
+
+    def proto_desc(pidx):
+        if pidx >= proto_n:
+            return "?"
+        _, ridx, params_off = struct.unpack_from(
+            "<III", dex_bytes, proto_off + pidx * 12)
+        params = ""
+        if params_off:
+            cnt = struct.unpack_from("<I", dex_bytes, params_off)[0]
+            params = "".join(
+                types[struct.unpack_from(
+                    "<H", dex_bytes, params_off + 4 + j * 2)[0]]
+                if struct.unpack_from(
+                    "<H", dex_bytes, params_off + 4 + j * 2)[0] < len(types)
+                else "?"
+                for j in range(cnt))
+        ret = types[ridx] if ridx < len(types) else "?"
+        return "(" + params + ")" + ret
+
+    method_n, method_off = struct.unpack_from("<II", dex_bytes, 0x58)
+    methods = []
+    for i in range(method_n):
+        cidx, pidx, nidx = struct.unpack_from(
+            "<HHI", dex_bytes, method_off + i * 8)
+        name = strs[nidx] if nidx < len(strs) else "?"
+        cls = types[cidx] if cidx < len(types) else "?"
+        methods.append([cls, name, proto_desc(pidx), 0])
+    class_n, class_off = struct.unpack_from("<II", dex_bytes, 0x60)
+    for i in range(class_n):
+        cdef = struct.unpack_from("<8I", dex_bytes, class_off + i * 32)
+        data_off = cdef[6]
+        if not data_off:
+            continue
+        p = data_off
+        n_static, p = read_uleb128(dex_bytes, p)
+        n_instance, p = read_uleb128(dex_bytes, p)
+        n_direct, p = read_uleb128(dex_bytes, p)
+        n_virtual, p = read_uleb128(dex_bytes, p)
+        for _ in range(n_static + n_instance):
+            _, p = read_uleb128(dex_bytes, p)
+            _, p = read_uleb128(dex_bytes, p)
+        midx = 0
+        for _ in range(n_direct):
+            diff, p = read_uleb128(dex_bytes, p)
+            flags, p = read_uleb128(dex_bytes, p)
+            _, p = read_uleb128(dex_bytes, p)
+            midx += diff
+            if midx < len(methods):
+                methods[midx][3] = flags
+        midx = 0
+        for _ in range(n_virtual):
+            diff, p = read_uleb128(dex_bytes, p)
+            flags, p = read_uleb128(dex_bytes, p)
+            _, p = read_uleb128(dex_bytes, p)
+            midx += diff
+            if midx < len(methods):
+                methods[midx][3] = flags
+    return [(c, n, pr, f) for (c, n, pr, f) in methods]
+
+
+def find_forbidden_methods(method_names, forbidden):
+    # 方法名里含任一 forbidden 子串的，返回去重排序后的命中表。
+    return sorted({m for m in method_names
+                   if any(f in m for f in forbidden)})
 
 
 def dex_strings(dex_bytes):
@@ -320,6 +440,162 @@ def check_webview_demo(work):
     return 0
 
 
+def check_carrier_templates_unchanged():
+    # E8：载体模板相对设计基线零改动（只读 git diff，不改工作树）。
+    p = subprocess.run(
+        ["git", "-C", REPO, "diff", BRIDGE_BASELINE_REF + "..HEAD",
+         "--", "src/backend-dex/"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=60)
+    if p.returncode != 0:
+        return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
+    if p.stdout.strip():
+        return fail("载体模板相对设计基线 "
+                    f"{BRIDGE_BASELINE_REF} 有改动：\n{p.stdout}")
+    print(f"载体模板：git diff {BRIDGE_BASELINE_REF}..HEAD "
+          f"-- src/backend-dex/ 为空")
+    return 0
+
+
+def check_bridge_demo(work):
+    # E8（设计 §5.7 / §10 E8 行）：DEX 侧零改动验证。桥是纯原生侧机制
+    # （桥表 + td_event_fire 挂接），不新增 DEX 方法、不改载体模板、
+    # 不加 verify_carrier_platform 豁免。
+    # 断言：build-apk --carrier activity 退出 0；APK 存在且 verify-apk
+    # 通过；apksigner v2/v3 均为 true；DEX 字符串表与方法表不含任何桥
+    # 相关名（td_bridge_* / nativeOnBridge* 的反向断言，仿
+    # check_webview_demo 的 setLayerType 形态）；DEX 的 native 方法集
+    # 相对不含桥的 webview-demo 基线（同树、同载体）无新增；
+    # nativeOnTaskEvent（C13 既有入口）须在场——证明 native 方法解析
+    # 本身有效，非空集假过；载体模板相对设计基线 a8203f8 零改动。
+    print("=== 桥演示工程（DEX 零改动验证，E8）===")
+    rc = check_carrier_templates_unchanged()
+    if rc != 0:
+        return rc
+    jar = find_android_jar()
+    if not jar:
+        print("E2E BLOCKED：找不到平台 android.jar（TIECC_ANDROID_JAR / "
+              "ANDROID_HOME / 内置回退均无），bridge-demo 未执行。")
+        return 2
+    signer = find_apksigner()
+    if not signer:
+        print("E2E BLOCKED：找不到 apksigner（TIECC_APKSIGNER / 内置回退"
+              "均无），bridge-demo 的签名验证未执行。")
+        return 2
+    out_dir = os.path.join(work, "bridge-out")
+    env = dict(os.environ)
+    # E0 构建命令同款：stdlib 与运行时 C 显式指到仓库内（tiecc 也会按
+    # 可执行文件/当前目录探测；setdefault 只在调用方未设时补）。
+    env.setdefault("TIECC_STDLIB", os.path.join(REPO, "stdlib"))
+    env.setdefault("TIEDIRECT_RUNTIME_C",
+                  os.path.join(REPO, "src", "runtime", "td_runtime.c"))
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", BRIDGE_DEMO, "--out", out_dir,
+         "--android-jar", jar, "--carrier", "activity"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300, env=env)
+    print("--- bridge-demo build-apk stdout ---")
+    print(p.stdout, end="")
+    print("--- bridge-demo build-apk stderr ---")
+    print(p.stderr, end="")
+    if p.returncode != 0:
+        return fail(f"bridge-demo build-apk 退出码 {p.returncode}")
+    apk = os.path.join(out_dir, "桥接演示.apk")
+    if not os.path.isfile(apk):
+        return fail(f"bridge-demo APK 不存在：{apk}")
+    size = os.path.getsize(apk)
+    sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+    print(f"bridge-demo APK：{apk}（{size} 字节，SHA-256 {sha}）")
+    p = subprocess.run([TIECC, "verify-apk", apk],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    print("--- bridge-demo verify-apk ---")
+    print(p.stdout, end="")
+    if p.returncode != 0:
+        return fail(f"bridge-demo verify-apk 退出码 {p.returncode}")
+    p = subprocess.run([signer, "verify", "--verbose",
+                        "--min-sdk-version", "26", apk],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    print("--- bridge-demo apksigner verify ---")
+    print(p.stdout, end="")
+    print(p.stderr, end="")
+    if p.returncode != 0:
+        return fail(f"bridge-demo apksigner 退出码 {p.returncode}")
+    if "Verifies" not in p.stdout:
+        return fail("bridge-demo apksigner 未报 Verifies：\n" + p.stdout)
+    for scheme in ("Verified using v2 scheme (APK Signature Scheme v2): "
+                   "true",
+                   "Verified using v3 scheme (APK Signature Scheme v3): "
+                   "true"):
+        if scheme not in p.stdout:
+            return fail(f"bridge-demo apksigner {scheme} 未满足：\n"
+                        f"{p.stdout}")
+    try:
+        z = zipfile.ZipFile(apk)
+        names = z.namelist()
+        dex_bytes = z.read("classes.dex")
+    except Exception as e:
+        return fail(f"bridge-demo APK 读失败：{e}")
+    if "classes.dex" not in names:
+        return fail(f"bridge-demo APK 缺 classes.dex：{names}")
+    so = [n for n in names if n.startswith("lib/arm64-v8a/") and
+          n.endswith(".so")]
+    if not so:
+        return fail(f"bridge-demo APK 缺 .so：{names}")
+    if "AndroidManifest.xml" not in names:
+        return fail(f"bridge-demo APK 缺 AndroidManifest.xml：{names}")
+    strs = dex_strings(dex_bytes)
+    for bad in BRIDGE_FORBIDDEN:
+        if any(bad in s for s in strs):
+            return fail(f"bridge-demo DEX 字符串表含 {bad}：桥不得新增 "
+                        f"DEX 标识")
+    table = dex_method_table(dex_bytes)
+    if not table:
+        return fail("bridge-demo DEX 方法表为空：方法表解析异常")
+    method_names = [n for (_c, n, _p, _f) in table]
+    # 负面对照：在临时副本（名单副本，非 DEX 副本）里加一个真实存在的
+    # 方法名 onCreate，扫描须命中——证明该检查真实敏感；随后恢复原
+    # 名单做正式断言。
+    neg = find_forbidden_methods(method_names,
+                                 BRIDGE_FORBIDDEN + ("onCreate",))
+    if "onCreate" not in neg:
+        return fail("负面对照未触发：方法表扫描未发现 onCreate，E8 检查"
+                    "不敏感")
+    print(f"负面对照：forbidden+onCreate 命中 {neg}（预期命中，检查敏感）")
+    hits = find_forbidden_methods(method_names, BRIDGE_FORBIDDEN)
+    if hits:
+        return fail(f"bridge-demo DEX 方法表含桥相关方法：{hits}")
+    native = {(n, pr) for (_c, n, pr, fl) in table if fl & ACC_NATIVE}
+    if "nativeOnTaskEvent" not in {n for (n, _p) in native}:
+        return fail("bridge-demo DEX 未找到 nativeOnTaskEvent：native 方法"
+                    "解析异常或载体缺 C13 入口")
+    # 基线对照：不含桥的 webview-demo DEX（同树、同 activity 载体，
+    # check_webview_demo 已在同一轮构建）。bridge-demo 的 native 方法
+    # 须全是基线已有的——任一新增即桥在 DEX 侧加了入口。比较键取
+    # (方法名, 原型)，不取声明类：两演示包名不同（bridgedemo /
+    # webviewdemo），类描述符必然不同；载体 native 方法名与原型在
+    # 两演示间应完全一致。
+    webview_apk = os.path.join(work, "webview-out", "网页演示.apk")
+    if not os.path.isfile(webview_apk):
+        return fail(f"基线 webview-demo APK 不存在：{webview_apk}")
+    try:
+        wdex = zipfile.ZipFile(webview_apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"基线 webview-demo APK 读失败：{e}")
+    wnative = {(n, pr) for (_c, n, pr, fl) in dex_method_table(wdex)
+               if fl & ACC_NATIVE}
+    extra = sorted(native - wnative)
+    if extra:
+        return fail("bridge-demo DEX 相对 webview-demo 基线新增 native "
+                    f"方法：{extra}")
+    print(f"bridge-demo DEX：{len(table)} 个方法，native {len(native)} 个"
+          f"（含 nativeOnTaskEvent，无 td_bridge/nativeOnBridge，相对 "
+          f"webview-demo 基线无新增 native 方法）；apksigner v2/v3 true；"
+          f".so：{so}")
+    return 0
+
+
 def main():
     work = tempfile.mkdtemp(prefix="tiecc-e2e-")
     out_dir = os.path.join(work, "out")
@@ -381,7 +657,10 @@ def main():
     rc = check_webview_demo(work)
     if rc != 0:
         return rc
-    print("E2E PASS：问候 + @code A 演示 + WebView 演示均构建并自验通过")
+    rc = check_bridge_demo(work)
+    if rc != 0:
+        return rc
+    print("E2E PASS：问候 + @code A 演示 + WebView 演示 + 桥演示均构建并自验通过")
     return 0
 
 
