@@ -1,0 +1,19 @@
+[project]
+name = D75演示
+language = zh
+version = 1.0
+version_code = 1
+
+[android]
+package = com.example.d75demo
+package_prefix = com.example
+min_sdk = 26
+target_sdk = 35
+label = D75演示
+abi = arm64-v8a
+
+[files]
+src/main.t = zh
+
+[language]
+default = zh
