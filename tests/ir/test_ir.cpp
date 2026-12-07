@@ -4333,6 +4333,173 @@ void test_coro_tts_speak_task_lowers_to_runtime() {
   }
 }
 
+// 第 4 阶段 E2-FIX：桥方法 CallBuiltin 须传接收者句柄（设计稿 §3.3；
+// 与 td_request_permission_task 同款特殊分支形态，见
+// ir_builder.cpp；E2 只做了 sema 决议、未进特殊分支时桥调用走通用
+// 路径、只传显式实参，运行时入口拿不到 handle）。
+// stdlib 活动.t 形态：活动类含 6 个桥占位方法（= ...）；结果类
+// 触摸结果（x, y）/ 广播结果（动作, 意图）与泛型类 任务<T>
+// （coro_task_class_decl）。演示类：异步方法 流程 内 6 个桥调用各
+// 存为任务变量，再 `等待` 按键按下任务——降为 6 个 CallBuiltin
+// td_bridge_next_*，操作数首个即接收者句柄。
+void test_bridge_next_lowering_passes_receiver() {
+  Builder b;
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  cu_lib->classes.push_back(b.klass("Intent"));
+  ClassDecl* act = b.klass("活动");
+  auto virt = [&](const std::string& name, std::vector<Param> params) {
+    MethodDecl* m = b.method(name, std::move(params));
+    m->annotations.push_back(b.annotation("虚拟事件"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  virt("创建完毕", {});
+  virt("按键按下", std::vector<Param>{b.param("按键码", b.tref("整数"))});
+  virt("按键抬起", std::vector<Param>{b.param("按键码", b.tref("整数"))});
+  virt("触摸按下",
+       std::vector<Param>{b.param("x", b.tref("整数")),
+                          b.param("y", b.tref("整数"))});
+  virt("触摸抬起",
+       std::vector<Param>{b.param("x", b.tref("整数")),
+                          b.param("y", b.tref("整数"))});
+  virt("获得广播",
+       std::vector<Param>{b.param("动作", b.tref("文本")),
+                          b.param("意图", b.tref("Intent"))});
+  virt("网页加载完毕", std::vector<Param>{b.param("网址", b.tref("文本"))});
+  auto add_bridge = [&](const std::string& name, std::vector<Param> params,
+                        TypeRef* ret) {
+    MethodDecl* m = b.method(name, std::move(params), ret);
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  add_bridge("下一次按键按下", {}, coro_task_tref(b, "整数"));
+  add_bridge("下一次按键抬起", {}, coro_task_tref(b, "整数"));
+  add_bridge("下一次触摸按下", {}, coro_task_tref(b, "触摸结果"));
+  add_bridge("下一次触摸抬起", {}, coro_task_tref(b, "触摸结果"));
+  add_bridge("下一次广播",
+             std::vector<Param>{b.param("动作", b.tref("文本"))},
+             coro_task_tref(b, "广播结果"));
+  add_bridge("下一次网页加载完毕", {}, coro_task_tref(b, "文本"));
+  cu_lib->classes.push_back(act);
+  ClassDecl* touch = b.klass("触摸结果");
+  touch->members.push_back(b.var_decl("x", b.tref("整数")));
+  touch->members.push_back(b.var_decl("y", b.tref("整数")));
+  cu_lib->classes.push_back(touch);
+  ClassDecl* bc = b.klass("广播结果");
+  bc->members.push_back(b.var_decl("动作", b.tref("文本")));
+  bc->members.push_back(b.var_decl("意图", b.tref("Intent")));
+  cu_lib->classes.push_back(bc);
+  cu_lib->classes.push_back(coro_task_class_decl(b));
+
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  std::vector<AstStmt*> fbody;
+  fbody.push_back(b.var_decl("t1", coro_task_tref(b, "整数"),
+                             b.call(nullptr, "下一次按键按下", {})));
+  fbody.push_back(b.var_decl("t2", coro_task_tref(b, "整数"),
+                             b.call(nullptr, "下一次按键抬起", {})));
+  fbody.push_back(b.var_decl("t3", coro_task_tref(b, "触摸结果"),
+                             b.call(nullptr, "下一次触摸按下", {})));
+  fbody.push_back(b.var_decl("t4", coro_task_tref(b, "触摸结果"),
+                             b.call(nullptr, "下一次触摸抬起", {})));
+  fbody.push_back(b.var_decl(
+      "t5", coro_task_tref(b, "广播结果"),
+      b.call(nullptr, "下一次广播",
+             {b.lit_str("com.example.bridge.PING")})));
+  fbody.push_back(b.var_decl("t6", coro_task_tref(b, "文本"),
+                             b.call(nullptr, "下一次网页加载完毕", {})));
+  fbody.push_back(b.var_decl("码", b.tref("整数"),
+                             coro_await(b, b.ident("t1"))));
+  fbody.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "流程", b.tref("空"), b.block(std::move(fbody))));
+  cu->classes.push_back(c);
+
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu_lib, "活动.t"}, {cu, "主.t"}},
+                                 bindings);
+  check(r.ok && r.verified, "bridge_next_receiver_pipeline", r.detail);
+  if (!r.ok) return;
+  // 6 个 CallBuiltin td_bridge_next_*：无参桥操作数恰为 [接收者]，
+  // 广播为 [接收者, 动作]（动作仍按文本传，sema 已做类型检查）；
+  // 首个实参须为接收者句柄（类类型值，非整型常量/空/字面量），且
+  // 不带事件号/请求码隐藏实参（入口即知事件号，设计稿 §3.3）。
+  static const std::pair<const char*, size_t> kExpected[] = {
+      {"td_bridge_next_key_down", 1},
+      {"td_bridge_next_key_up", 1},
+      {"td_bridge_next_touch_down", 1},
+      {"td_bridge_next_touch_up", 1},
+      {"td_bridge_next_broadcast", 2},
+      {"td_bridge_next_page_finished", 1},
+  };
+  int seen[6] = {0, 0, 0, 0, 0, 0};
+  for (const IrFunction& fn : r.module->functions) {
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::CallBuiltin) continue;
+        for (size_t i = 0; i < 6; ++i) {
+          if (in.symbol != kExpected[i].first) continue;
+          ++seen[i];
+          check(in.operands.size() == kExpected[i].second,
+                std::string("bridge_next_") + kExpected[i].first +
+                    "_operands",
+                "got " + std::to_string(in.operands.size()));
+          if (!in.operands.empty()) {
+            const IrValue& recv = in.operands[0];
+            check(recv.type.kind == IrTypeKind::Class &&
+                      recv.kind != IrValue::Kind::ConstInt &&
+                      recv.kind != IrValue::Kind::ConstNull &&
+                      recv.kind != IrValue::Kind::StringLit,
+                  std::string("bridge_next_") + kExpected[i].first +
+                      "_receiver_first",
+                  "first operand is not a receiver handle");
+          }
+          check(in.signature.params.size() == kExpected[i].second,
+                std::string("bridge_next_") + kExpected[i].first +
+                    "_signature",
+                "got " +
+                    std::to_string(in.signature.params.size()));
+          check(in.result.type.kind == IrTypeKind::Task,
+                std::string("bridge_next_") + kExpected[i].first +
+                    "_result_is_task");
+          if (in.symbol == "td_bridge_next_broadcast" &&
+              in.operands.size() == 2) {
+            // 动作参数仍按文本透传（td_string_from_utf8 产出的文本值）。
+            check(in.operands[1].type.kind == IrTypeKind::Text,
+                  "bridge_next_broadcast_action_is_text");
+          }
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < 6; ++i) {
+    check(seen[i] == 1,
+          std::string("bridge_next_") + kExpected[i].first + "_seen",
+          "got " + std::to_string(seen[i]));
+  }
+  // 动作字符串确已进字符串表（透传的文本值有据可查）。
+  bool has_action = false;
+  for (const std::string& s : r.module->string_table)
+    if (s == "com.example.bridge.PING") has_action = true;
+  check(has_action, "bridge_next_broadcast_action_in_strings");
+  // 异步方法仍为 2 段状态机（单等待），桥调用不改变段数。
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.演示.主窗口.流程");
+  check(fn != nullptr, "bridge_next_receiver_fn_exists", r.dump);
+  if (fn != nullptr) {
+    check(fn->is_state_machine, "bridge_next_receiver_is_state_machine",
+          r.dump);
+    check(fn->state_machine_segments == 2,
+          "bridge_next_receiver_two_segments", r.dump);
+    check(coro_count_op(*fn, IrOp::Suspend) == 1,
+          "bridge_next_receiver_one_suspend", r.dump);
+  }
+}
+
 int main() {
   test_greeting_pipeline();
   test_permission_builtin_lowering();
@@ -4441,6 +4608,8 @@ int main() {
   test_coro_permission_task_lowers_to_runtime();
   // 第 4 阶段 C10：TTS 任务形态降法。
   test_coro_tts_speak_task_lowers_to_runtime();
+  // 第 4 阶段 E2-FIX：桥 CallBuiltin 补接收者句柄。
+  test_bridge_next_lowering_passes_receiver();
   std::cout << "ir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }
