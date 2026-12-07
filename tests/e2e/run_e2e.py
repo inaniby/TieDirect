@@ -640,6 +640,66 @@ def check_bridge_demo(work):
     return 0
 
 
+def steps_page_url_issues(literals):
+    # 返回问题表（空表 = 通过）。每份步骤页 data: URL 只允许一个裸 #，
+    # 即末尾的 :target 锚点 #sN；文档部分的 #（CSS 选择器/颜色）必须
+    # 写 %23，否则第一个裸 # 即 fragment 起点，文档在该处截断、页面
+    # 白屏（D-INT-107）。
+    issues = []
+    if len(literals) != 7:
+        issues.append(f"步骤页 data: URL 应为 7 份，实得 {len(literals)} 份")
+        return issues
+    for i, lit in enumerate(literals, 1):
+        head, sep, frag = lit.rpartition("#")
+        if not sep:
+            issues.append(f"第 {i} 份无锚点 #s{i}")
+            continue
+        if "#" in head:
+            issues.append(f"第 {i} 份文档部分含裸 #（应在首个 # 前截断）："
+                          f"{head[-40:]}")
+        if frag != f"s{i}":
+            issues.append(f"第 {i} 份锚点应为 #s{i}，实为 #{frag}")
+        if lit.count("%23") != 7:
+            issues.append(f"第 {i} 份 %23 应为 7 个，实为 "
+                          f"{lit.count('%23')} 个")
+        if "<div id=bar>" not in head:
+            issues.append(f"第 {i} 份文档部分缺 <div id=bar>")
+        if head.count("<div class=s id=s") != 7:
+            issues.append(f"第 {i} 份文档部分步骤 div 应为 7 个，实为 "
+                          f"{head.count('<div class=s id=s')} 个")
+    return issues
+
+
+def check_steps_page_data_urls():
+    # D-INT-107：桥演示步骤页 data: URL 转义检查（纯源码检查，不构建）。
+    # 断言：main.t 里 7 份步骤页 data: URL 每份只含一个裸 #（末尾锚点
+    # #sN），文档部分的 7 个 # 全写 %23，且文档含顶栏 div 与 7 个步骤
+    # div；修前形态（裸 #）须被同一检查报出（负面对照）。
+    print("=== 桥演示步骤页 data: URL 转义检查（D-INT-107）===")
+    main_t = os.path.join(BRIDGE_DEMO, "src", "main.t")
+    try:
+        src = open(main_t, encoding="utf-8").read()
+    except Exception as e:
+        return fail(f"桥演示 main.t 读失败：{e}")
+    lits = re.findall(
+        r'wv\.loadUrl\("(data:text/html,<meta name=viewport.*?)"\);', src)
+    issues = steps_page_url_issues(lits)
+    if issues:
+        return fail("步骤页 data: URL 检查未通过：\n" + "\n".join(issues))
+    # 负面对照：把第 1 份的 %23 还原成裸 #（即修前形态），同一检查
+    # 必须报出文档部分裸 #——证明该检查真实敏感；随后丢弃副本。
+    bad = list(lits)
+    bad[0] = bad[0].replace("%23", "#")
+    neg = steps_page_url_issues(bad)
+    if not any("裸 #" in s for s in neg):
+        return fail("负面对照未触发：修前形态（裸 #）未被步骤页检查报出，"
+                    "D-INT-107 检查不敏感")
+    print(f"负面对照：修前形态命中 {neg}（预期命中，检查敏感）")
+    print("步骤页 data: URL：7 份，每份 1 个裸 #（末尾 #sN 锚点）+ "
+          "7 个 %23，含顶栏 div 与 7 个步骤 div")
+    return 0
+
+
 def main():
     work = tempfile.mkdtemp(prefix="tiecc-e2e-")
     out_dir = os.path.join(work, "out")
@@ -699,6 +759,9 @@ def main():
     if rc != 0:
         return rc
     rc = check_webview_demo(work)
+    if rc != 0:
+        return rc
+    rc = check_steps_page_data_urls()
     if rc != 0:
         return rc
     rc = check_bridge_demo(work)
