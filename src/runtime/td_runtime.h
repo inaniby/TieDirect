@@ -1025,14 +1025,23 @@ int32_t td_task_pool_live_workers(void);
 int32_t td_task_dedicated_live_count(void);
 
 // UI 恢复投递（S4-C15 (a)：复用 ALooper + 新增恢复队列 + eventfd 唤醒；
-// D-75 H2 起 Activity 载体优先走 Handler.post，见 td_task_ui_wake）。
+// D-75 H2 起 Activity 载体优先走 Handler.post，见 td_task_ui_wake；
+// D-75 H3 起入队/排空遵守设计 §6.3 合并协议：g_td_ui_wake_pending
+// 标志由队列锁保护，空→非空才 post，排空收尾持锁确认队空才清标志）。
 //   td_task_drain_ui_resumes()：同步排空 UI 恢复队列（在调用线程上执行
-//     各任务的入口函数）。Android 上由挂在 UI looper 的 eventfd 回调自动
-//     调（NativeActivity），或由 Handler.post 到的 Activity.run() 调
-//     （Activity 载体，D-75 H2）；宿主/无 looper 时由测试或宿主泵显式调。
+//     各任务的入口函数），返回本次取走的节点数。Android 上由挂在 UI
+//     looper 的 eventfd 回调自动调（NativeActivity），或由 Handler.post
+//     到的 Activity.run() 经 td_on_ui_resume 调（Activity 载体，D-75
+//     H2/H3）；宿主/无 looper 时由测试或宿主泵显式调。
 //     td_task_ui_queue_depth() 为观测用：队列当前深度。
-void td_task_drain_ui_resumes(void);
+//   td_on_ui_resume()：D-75 H3 的 tick 入口（native 回调入口）——排空
+//     队列，n>0 时打一条 info 日志 `task ui resume tick: drained <n>`
+//     （n==0 不打；旧的 5 处同步排空点不打此行）。DEX 侧 run()/
+//     nativeOnUiResume 与 .so 的 Java_* 转发桩是 H4 的事，见
+//     td_runtime.c 里 td_on_ui_resume 的注释。
+int32_t td_task_drain_ui_resumes(void);
 int32_t td_task_ui_queue_depth(void);
+void td_on_ui_resume(void);
 
 // Test-only state reset: stop + join the pool (when started), drop the
 // queued UI resumes, and forget the recorded UI thread + dedicated

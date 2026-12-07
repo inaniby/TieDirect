@@ -6907,15 +6907,28 @@ static void td_task_dedicated_enqueue(TdTask* t) {
 // Handler 未建（无 JVM 或创建失败降级）时仍是旧行为：恢复只入队不
 // 唤醒，须由宿主显式调 td_task_drain_ui_resumes() 排空。宿主
 // （无 libandroid）同款：无 Handler、无 looper，测试显式排空。
+// D-75 H3 起入队/排空遵守设计 §6.3 合并协议（g_td_ui_wake_pending
+// 标志，见下）；tick 入口见 td_on_ui_resume（设计 §6.5/§6.6）。
 // ---------------------------------------------------------------------------
 
 static pthread_mutex_t g_td_ui_queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static TdResumeNode* g_td_ui_queue_head = NULL;
 static TdResumeNode* g_td_ui_queue_tail = NULL;
+// D-75 H3: 合并协议标志（设计 §6.3）——有待唤醒在途时为 1。由
+// g_td_ui_queue_lock 保护（与队列同一把锁）。入队时 0→1 才 post；
+// 排空收尾持锁确认队空才清 0。旧 eventfd 路径不参与本协议（见
+// td_task_ui_enqueue 末尾的回退调用：Handler 未建时每次入队都写
+// eventfd）。td_test_reset_tasks 复位时清 0（测试隔离）。
+static int g_td_ui_wake_pending = 0;
 static int g_td_ui_eventfd = -1;
 static void* g_td_ui_looper = NULL;  // ALooper*（eventfd 已挂到的 looper）
 
-void td_task_drain_ui_resumes(void) {
+// D-75 H3: 返回本次取走并执行的恢复节点数（陈旧投递也计——节点已
+// 从队列取走，run_entry 见终态即返回；tick 日志计的是 drained 节
+// 点数，不是完成数）。旧的 5 处同步排空点与 eventfd 回调调它时不
+// 打 tick 日志（设计 §6.5）；只有 td_on_ui_resume 打。
+int32_t td_task_drain_ui_resumes(void) {
+  int32_t drained = 0;
   for (;;) {
     pthread_mutex_lock(&g_td_ui_queue_lock);
     TdResumeNode* node = g_td_ui_queue_head;
@@ -6924,12 +6937,27 @@ void td_task_drain_ui_resumes(void) {
       if (g_td_ui_queue_head == NULL) g_td_ui_queue_tail = NULL;
     }
     pthread_mutex_unlock(&g_td_ui_queue_lock);
-    if (node == NULL) break;
+    if (node == NULL) {
+      // 收尾复查（设计 §6.3）：持锁确认队空才清标志。复查与清标志
+      // 在同一临界区内——入队的链入 + 标志读也在同一把锁下，故要么
+      // 入队发生在复查前（复查见非空、不清标志、继续循环取走它），
+      // 要么发生在复查后（入队见标志 0 而 post），不丢唤醒。
+      pthread_mutex_lock(&g_td_ui_queue_lock);
+      if (g_td_ui_queue_head == NULL) {
+        g_td_ui_wake_pending = 0;
+        pthread_mutex_unlock(&g_td_ui_queue_lock);
+        break;
+      }
+      pthread_mutex_unlock(&g_td_ui_queue_lock);
+      continue;  // 排空期间又有入队：不清标志，继续循环排空
+    }
     TdTask* task = node->task;
     free(node);
     // 在调用线程（looper 回调时即 UI 线程）上执行入口函数。
     td_task_run_entry(task);
+    ++drained;
   }
+  return drained;
 }
 
 int32_t td_task_ui_queue_depth(void) {
@@ -6938,6 +6966,35 @@ int32_t td_task_ui_queue_depth(void) {
   for (TdResumeNode* p = g_td_ui_queue_head; p != NULL; p = p->next) ++n;
   pthread_mutex_unlock(&g_td_ui_queue_lock);
   return n;
+}
+
+// D-75 H3: tick 入口（设计 §6.5/§6.6，native 回调入口，见
+// td_runtime.h）。Activity.run() 经 nativeOnUiResume 调到这里，排空
+// UI 恢复队列；排空且 n>0 时打一条 info 日志
+// `task ui resume tick: drained <n>`（站点标记：V-D75-1 的时延 Δ
+// 从 test-log.txt 的该行时间戳读；n==0 不打，免得空转刷屏）。旧的
+// 5 处同步排空点（D-70 (ii) 的 4 处分发器 + 桥的 1 处）与 eventfd
+// 回调不打此行——它们调 td_task_drain_ui_resumes()，不经过这里。
+//
+// H4 要接的桩（本项只做运行时入口与日志，不改 DEX 后端与 .so 桩）：
+//   DEX：载体 Activity 类实现 Runnable + run()V（体为调
+//     nativeOnUiResume() 后 return）+ native 方法 nativeOnUiResume()V
+//     + __td_ui_handler 字段（设计 §6.2 清单）；
+//   .so：aarch64_backend.cpp 的 kForwarders 加一项
+//     {"TieDirectActivity", "nativeOnUiResume", "td_on_ui_resume"}
+//     （activity_only；D-73 的 nativeOnTaskEvent 同款），即发
+//     Java_<pkg>_TieDirectActivity_nativeOnUiResume 静态导出，单指令
+//     分支到本函数；
+//   注册：td_register_carrier_natives 加一项
+//     {"nativeOnUiResume", "()V", (void*)td_on_ui_resume}（注释里的
+//     20 项枚举同步改为 21，D-73 同款核对：DEX 引用的 native 在 .so
+//     的 Java_* 导出里存在）。
+// 签名 void() 是有意的：恢复队列是进程级的，与活动实例无关（设计
+// §6.3），入口不需要 env/activity；转发桩传来的 JNI 入参（x0/x1）
+// 忽略即可，不另设适配层。
+void td_on_ui_resume(void) {
+  int32_t n = td_task_drain_ui_resumes();
+  if (n > 0) td_log(0, "task ui resume tick: drained %d", (int)n);
 }
 
 // eventfd 回调（ALooper 回调签名）：先排空 eventfd 计数器（水平触发下
@@ -7028,6 +7085,46 @@ void td_test_set_ui_post_fn(TdUiPostFn fn) {
   g_td_ui_post_fn = (fn != NULL) ? fn : td_ui_post_real;
 }
 
+// D-75 H3: Handler 是否已建（只读快照，不 post）。合并协议的入队
+// 侧用它区分两条路：Handler 已建时不 post 即不唤醒（待唤醒在途）；
+// Handler 未建时旧 eventfd 路不参与协议，每次入队都写 eventfd。
+static int td_task_ui_handler_built(void) {
+  pthread_mutex_lock(&g_td_sched_lock);
+  int built = (g_td_ui_handler != NULL);
+  pthread_mutex_unlock(&g_td_sched_lock);
+  return built;
+}
+
+// D-75 H2 的 eventfd 档（H3 从 td_task_ui_wake 抽出，行为不变）：
+// 有 eventfd 即写；无 eventfd 时试着挂当前线程的 looper（UI 线程
+// 首次恢复时挂接；工作池线程上 ALooper_forThread 一般为 NULL，
+// 不挂接）。NativeActivity 与宿主走此档。
+static void td_task_ui_wake_eventfd(void) {
+  int fd;
+  pthread_mutex_lock(&g_td_sched_lock);
+  fd = g_td_ui_eventfd;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  if (fd >= 0) {
+    td_eventfd_wake(fd);
+    return;
+  }
+  // 无 eventfd：试着挂当前线程的 looper（UI 线程首次恢复时挂接；
+  // 工作池线程上 ALooper_forThread 一般为 NULL，不挂接）。
+  void* looper = NULL;
+#ifndef __ANDROID__
+  if (ALooper_forThread != NULL) looper = ALooper_forThread();
+#else
+  looper = ALooper_forThread();
+#endif
+  if (looper != NULL) {
+    td_task_ui_attach_looper(looper);
+    pthread_mutex_lock(&g_td_sched_lock);
+    fd = g_td_ui_eventfd;
+    pthread_mutex_unlock(&g_td_sched_lock);
+    if (fd >= 0) td_eventfd_wake(fd);
+  }
+}
+
 // D-75 H2: 两档唤醒（设计 §6.1/§6.4/§6.5）。Handler 已建时优先
 // Handler.post（载体 Activity 实例自身作 Runnable；post 用调用线
 // 程自己的 env，每次 td_jni_env() 现取，不缓存 env；JNIEnv 不得跨
@@ -7057,29 +7154,7 @@ static void td_task_ui_wake(void) {
     }
     // Handler 已建但本次 post 无法尝试：降级走 eventfd 路径。
   }
-  int fd;
-  pthread_mutex_lock(&g_td_sched_lock);
-  fd = g_td_ui_eventfd;
-  pthread_mutex_unlock(&g_td_sched_lock);
-  if (fd >= 0) {
-    td_eventfd_wake(fd);
-    return;
-  }
-  // 无 eventfd：试着挂当前线程的 looper（UI 线程首次恢复时挂接；
-  // 工作池线程上 ALooper_forThread 一般为 NULL，不挂接）。
-  void* looper = NULL;
-#ifndef __ANDROID__
-  if (ALooper_forThread != NULL) looper = ALooper_forThread();
-#else
-  looper = ALooper_forThread();
-#endif
-  if (looper != NULL) {
-    td_task_ui_attach_looper(looper);
-    pthread_mutex_lock(&g_td_sched_lock);
-    fd = g_td_ui_eventfd;
-    pthread_mutex_unlock(&g_td_sched_lock);
-    if (fd >= 0) td_eventfd_wake(fd);
-  }
+  td_task_ui_wake_eventfd();
 }
 
 static void td_task_ui_enqueue(TdTask* t) {
@@ -7087,12 +7162,24 @@ static void td_task_ui_enqueue(TdTask* t) {
   if (node == NULL) td_panic_alloc(0, 0);
   node->task = t;
   node->next = NULL;
+  // D-75 H3: 合并协议（设计 §6.3）——持锁链入节点；标志 0→1 才记
+  // “须 post”，否则不 post（已有待唤醒在途）。post 不在锁内做
+  // （JNI 调用不持运行时锁）。
+  int need_post;
   pthread_mutex_lock(&g_td_ui_queue_lock);
   if (g_td_ui_queue_tail != NULL) g_td_ui_queue_tail->next = node;
   else g_td_ui_queue_head = node;
   g_td_ui_queue_tail = node;
+  need_post = !g_td_ui_wake_pending;
+  g_td_ui_wake_pending = 1;
   pthread_mutex_unlock(&g_td_ui_queue_lock);
-  td_task_ui_wake();
+  if (need_post) {
+    td_task_ui_wake();
+    return;
+  }
+  // 已有待唤醒在途：Handler 路不再 post；旧 eventfd 路不参与本协
+  // 议——Handler 未建时每次入队都写 eventfd，沿用 H2 前行为。
+  if (!td_task_ui_handler_built()) td_task_ui_wake_eventfd();
 }
 
 void td_test_reset_tasks(void) {
@@ -7104,6 +7191,8 @@ void td_test_reset_tasks(void) {
   TdResumeNode* q = g_td_ui_queue_head;
   g_td_ui_queue_head = NULL;
   g_td_ui_queue_tail = NULL;
+  g_td_ui_wake_pending = 0;  // D-75 H3：复位即忘待唤醒（否则下一节
+  // 首个入队见旧标志 1 而不 post）。
   pthread_mutex_unlock(&g_td_ui_queue_lock);
   while (q != NULL) {
     TdResumeNode* n = q;

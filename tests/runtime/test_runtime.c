@@ -5770,12 +5770,15 @@ static void test_task_scheduler_c6(void) {
 
 // D-75 H2: td_task_ui_wake 两档分发（Handler.post / eventfd 回退）。
 // §B 用真 JNI post 路径（fake CallBooleanMethod 计数）断言 UI/池/
-// Binder 三线程调 wake 各 post 一次；§E 断言 post 失败（返假/抛异
+// Binder 三线程调 wake 各 post 一次（每次完成前队已排空——H3 的合
+// 并协议下连续入队只 post 一次，见 H3 §1；此处每次完成前先排空，
+// 故三线程的 post 各计一次）；§E 断言 post 失败（返假/抛异
 // 常）时本次唤醒丢失、不 panic、队列留待显式排空。负面对照：修前
 // 形态下 wake 从不调 post，§B 的计数断言（==1/2/3）与 §E 的计数
 // 断言（==1）全部失败（已在修前跑过：11 项失败）；§C 断言 Handler
 // 未建时走旧路（不 post、只入队、显式排空取走）；§D 用 post 测试
-// 替身逐次核对入参（env/Handler/方法 id/Runnable/调用线程）。
+// 替身逐次核对入参（env/Handler/方法 id/Runnable/调用线程；与 §B
+// 同款，每次完成前先排空）。
 //
 // 每等待者独立的 awaited 槽（帧偏移 56：__result 占 48+8，c6 帧
 // 64 字节，56 起 8 字节空闲）：c6_entry_wait_int 读全局 g_c6_awaited，
@@ -5930,6 +5933,11 @@ static void test_ui_wake_d75_h2(void) {
   CHECK(g_call_boolean_arg == td_activity_jobject());
   CHECK(td_task_ui_queue_depth() == 1);
   CHECK(g_d75_wait_runs == 1);  // 只入队唤醒，未执行恢复段
+  // H3：合并协议下连续入队只 post 一次——§B 每次完成前先排空，
+  // 故三线程的 post 各计一次（连续入队不重复 post 见 H3 §1）。
+  td_task_drain_ui_resumes();
+  CHECK(g_d75_wait_runs == 2);
+  CHECK(td_task_ui_queue_depth() == 0);
 
   // §B-2：池线程完成 → post 一次；池线程首次调 JNI 即 attach。
   void* b2 = d75_make_awaited();
@@ -5957,8 +5965,11 @@ static void test_ui_wake_d75_h2(void) {
   CHECK(g_attach_count - attach_before == 1);
   CHECK(g_call_boolean_count == 2);
   CHECK(g_call_boolean_arg == td_activity_jobject());
-  CHECK(td_task_ui_queue_depth() == 2);
-  CHECK(g_d75_wait_runs == 2);
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(g_d75_wait_runs == 3);  // w2 登记；§B-1 的等待者已排空
+  td_task_drain_ui_resumes();   // H3：下次完成前先排空（见 §B-1）
+  CHECK(g_d75_wait_runs == 4);
+  CHECK(td_task_ui_queue_depth() == 0);
 
   // §B-3：Binder 线程完成 → post 一次；同样首次调 JNI 即 attach。
   void* b3 = d75_make_awaited();
@@ -5975,9 +5986,9 @@ static void test_ui_wake_d75_h2(void) {
   CHECK(g_attach_count - attach_before3 == 1);
   CHECK(g_call_boolean_count == 3);
   CHECK(g_call_boolean_arg == td_activity_jobject());
-  CHECK(td_task_ui_queue_depth() == 3);
-  CHECK(g_d75_wait_runs == 3);  // 三个等待者都只入队、未执行
-  // post 只唤醒、不执行恢复段：显式排空后三个等待者各跑一次。
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(g_d75_wait_runs == 5);  // w3 登记；w1/w2 已在上两步排空
+  // post 只唤醒、不执行恢复段：显式排空后 w3 跑一次（w1/w2 已跑过）。
   td_task_drain_ui_resumes();
   CHECK(g_d75_wait_runs == 6);
   CHECK(g_d75_wait_result == 7);
@@ -6011,7 +6022,8 @@ static void test_ui_wake_d75_h2(void) {
 
   // §D：post 测试替身——三线程各 post 一次，逐次核对入参；替身只
   // 计数、不真 post，drain 仍由测试显式调。先重建 §A 的 fake JVM
-  // + Handler（§C 的复位已清掉它们）。
+  // + Handler（§C 的复位已清掉它们）。与 §B 同款：每次完成前先
+  // 排空（H3 合并协议下连续入队只 post 一次，见 H3 §1）。
   setup_fake_jni();
   td_test_reset_jni();
   td_test_reset_receiver();
@@ -6042,6 +6054,9 @@ static void test_ui_wake_d75_h2(void) {
   CHECK(g_d75_stub_runnable[0] == td_activity_jobject());
   CHECK(td_task_ui_queue_depth() == 1);
   CHECK(g_d75_wait_runs == 9);
+  td_task_drain_ui_resumes();  // H3：下次完成前先排空（见 §B-1）
+  CHECK(g_d75_wait_runs == 10);
+  CHECK(td_task_ui_queue_depth() == 0);
   // §D-2：池线程。
   void* d2 = d75_make_awaited();
   void* dw2 = d75_make_ui_waiter(d2);
@@ -6067,8 +6082,11 @@ static void test_ui_wake_d75_h2(void) {
         td_jni_cached_method(TD_JNI_CACHE_HANDLER_POST));
   CHECK(g_d75_stub_runnable[1] == td_activity_jobject());
   CHECK(!pthread_equal(g_d75_stub_thread[0], g_d75_stub_thread[1]));
-  CHECK(td_task_ui_queue_depth() == 2);
-  CHECK(g_d75_wait_runs == 10);
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(g_d75_wait_runs == 11);  // dw2 登记；dw1 已排空
+  td_task_drain_ui_resumes();    // H3：下次完成前先排空（见 §B-1）
+  CHECK(g_d75_wait_runs == 12);
+  CHECK(td_task_ui_queue_depth() == 0);
   // §D-3：Binder 线程；三线程各不相同。
   void* d3 = d75_make_awaited();
   void* dw3 = d75_make_ui_waiter(d3);
@@ -6088,9 +6106,9 @@ static void test_ui_wake_d75_h2(void) {
   CHECK(g_d75_stub_runnable[2] == td_activity_jobject());
   CHECK(!pthread_equal(g_d75_stub_thread[0], g_d75_stub_thread[2]));
   CHECK(!pthread_equal(g_d75_stub_thread[1], g_d75_stub_thread[2]));
-  CHECK(td_task_ui_queue_depth() == 3);
-  CHECK(g_d75_wait_runs == 11);
-  // 替身不真 post：三等待者仍在队里，显式排空才跑。
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(g_d75_wait_runs == 13);  // dw3 登记；dw2 已排空
+  // 替身不真 post：dw3 仍在队里（dw1/dw2 已在上两步排空），显式排空才跑。
   td_task_drain_ui_resumes();
   CHECK(g_d75_wait_runs == 14);
   CHECK(g_d75_wait_result == 7);
@@ -6132,6 +6150,359 @@ static void test_ui_wake_d75_h2(void) {
   td_set_last_jni_error(0);
 
   // §F：复位（替身/失败注入/attach 模式/异常标志全清，池停掉）。
+  td_test_set_ui_post_fn(NULL);
+  g_call_boolean_ret = 1;
+  g_get_env_detach_nonmain = 0;
+  g_exception_pending = 0;
+  td_set_last_jni_error(0);
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_tasks();
+  td_test_reset_jni();
+  td_test_reset_activity();
+}
+
+// D-75 H3: UI 恢复合并协议（设计 §6.3）+ td_on_ui_resume tick 日志
+// （§6.5/§6.6）。§9 的 1–4 项 + R-D75-4：
+//   §1 合并协议：空→非空 post 一次、连续入队不重复 post、排空后清
+//     标志、下一次入队再 post（post 计数走 H2 的测试替身）。
+//   §2 多线程丢唤醒（R-D75-2）：8 线程并发完成 200 个被等任务的同
+//     时，主线程只在替身 post 后才排空一次；最终队列空且 200 个等
+//     待者各恰好恢复一次（不多不少）。主线程不轮询排空——若协议丢
+//     唤醒，post 停增而仍有等待者未恢复，10 秒限期到即失败。
+//   §3 降级：Handler 未建时 wake 不 post、队列照常入队、显式排空取
+//     走全部任务（旧行为复现）。
+//   §4 tick 执行线程与站点日志：td_on_ui_resume 在主线程（= UI 线
+//     程）上排空，恢复段内 td_task_on_ui_thread() 为真；排空 n>0 打
+//     `task ui resume tick: drained <n>`，n==0 不打，普通 drain 不打。
+//   §5 R-D75-4：恢复段内取消另一等待者——先排空的等待者取消后排的
+//     等待者，drain 循环须正确处理（被取消者入口不重跑、终态为已取
+//     消、队列排空）。
+// 负面对照：§1 在修前形态（每入队都 post）下 stub 计数为 3 而非 1，
+// §4 的 tick 行在修前形态（无 td_on_ui_resume 日志）下计数为 0——
+// 均已在修前运行时上跑过（见 H3 回报的负面对照）。§2 是合并协议引
+// 入的回归 guard：修前形态下每次入队都 post，它同样通过；它防的
+// 是“标志修错丢唤醒”，不是“修前无 post”。
+// 复用 H2 的 d75_* 助手（d75_make_awaited/d75_make_ui_waiter/
+// d75_post_stub）与 fake JNI 建 Handler 的 §A 形态。
+static int g_h3_stub_calls;
+
+// §2 用 post 计数替身：多线程并发调，只计调用次数（原子自增），
+// 不真 post；drain 的执行仍由主线程在 post 到达后调。
+static int h3_post_stub(void* env, void* handler, void* post_mid,
+                        void* runnable) {
+  (void)env;
+  (void)handler;
+  (void)post_mid;
+  (void)runnable;
+  __atomic_add_fetch(&g_h3_stub_calls, 1, __ATOMIC_SEQ_CST);
+  return 1;
+}
+
+#define H3_MT_THREADS 8
+#define H3_MT_PER_THREAD 25
+#define H3_MT_TOTAL (H3_MT_THREADS * H3_MT_PER_THREAD)  // 200
+
+static void* g_h3_mt_awaited[H3_MT_TOTAL];
+
+static void* h3_mt_producer(void* arg) {
+  intptr_t base = (intptr_t)arg;
+  for (int i = 0; i < H3_MT_PER_THREAD; ++i)
+    td_task_complete(g_h3_mt_awaited[base + i]);
+  return NULL;
+}
+
+// §4 用等待者入口：d75_entry_wait_int 同款，恢复段里多记一次
+// td_task_on_ui_thread()（-1 = 恢复段未跑）。
+static int g_h3_resume_on_ui = -1;
+
+static void h3_entry_wait_int(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  void* awaited;
+  memcpy(&awaited, (char*)frame + D75_FRAME_AWAITED, sizeof(awaited));
+  ++g_d75_wait_runs;
+  int64_t v = td_task_await_register(awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_h3_resume_on_ui = td_task_on_ui_thread();
+  g_d75_wait_result = v;
+  td_task_complete(self);
+}
+
+static void* h3_make_ui_waiter(void* awaited) {
+  void* frame = c6_make_frame();
+  memcpy((char*)frame + D75_FRAME_AWAITED, &awaited, sizeof(awaited));
+  void* waiter = td_task_new(frame, h3_entry_wait_int);
+  h3_entry_wait_int(frame);
+  td_task_finish(waiter);
+  return waiter;
+}
+
+// §5 R-D75-4 用取消者入口：恢复段里取消另一等待者
+// （g_h3_cancel_target），再完成自己。
+static void* g_h3_cancel_target;
+static int g_h3_canceller_runs;
+
+static void h3_entry_cancel_other(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  void* awaited;
+  memcpy(&awaited, (char*)frame + D75_FRAME_AWAITED, sizeof(awaited));
+  ++g_h3_canceller_runs;
+  int64_t v = td_task_await_register(awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  // 恢复段内取消另一等待者：目标已入队在后、尚未取走；取消使其立
+  // 即终态，drain 取到它时 run_entry 见终态即返回（C7-M 同款）。
+  if (g_h3_cancel_target != NULL) td_task_cancel(g_h3_cancel_target);
+  g_d75_wait_result = v;
+  td_task_complete(self);
+}
+
+static void* h3_make_canceller(void* awaited) {
+  void* frame = c6_make_frame();
+  memcpy((char*)frame + D75_FRAME_AWAITED, &awaited, sizeof(awaited));
+  void* waiter = td_task_new(frame, h3_entry_cancel_other);
+  h3_entry_cancel_other(frame);
+  td_task_finish(waiter);
+  return waiter;
+}
+
+static void test_ui_wake_merge_d75_h3(void) {
+  // §0：fake JVM + td_activity_init 建 Handler（H2 §A 形态）；主线程即 UI 线程。
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  td_test_reset_activity();
+  td_test_reset_tasks();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  void* env = g_fake_jni_env_obj;
+  g_get_env_detach_nonmain = 1;  // 非主线程 GetEnv 报 -2 → attach（R-D75-1）
+  g_call_boolean_ret = 1;
+  g_call_boolean_count = 0;
+  g_d75_wait_runs = 0;
+  g_d75_wait_result = 0;
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(td_ui_handler() != NULL);
+
+  // §1：合并协议——空→非空 post 一次，连续入队不重复 post，排空
+  // 后清标志、下一次入队再 post。
+  g_d75_stub_calls = 0;
+  td_test_set_ui_post_fn(d75_post_stub);
+  void* m1 = d75_make_awaited();
+  void* mw1 = d75_make_ui_waiter(m1);
+  CHECK(td_task_home_sched(mw1) == 0);
+  int runs_base = g_d75_wait_runs;  // == 1（mw1 登记）
+  td_task_complete(m1);
+  CHECK(g_d75_stub_calls == 1);  // 空→非空：post 一次
+  CHECK(g_d75_stub_handler[0] == td_ui_handler());
+  CHECK(g_d75_stub_mid[0] ==
+        td_jni_cached_method(TD_JNI_CACHE_HANDLER_POST));
+  CHECK(g_d75_stub_runnable[0] == td_activity_jobject());
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(g_d75_wait_runs == runs_base);  // 只入队唤醒，未执行恢复段
+  // 连续入队两批：不再 post（已有待唤醒在途）。
+  void* m2 = d75_make_awaited();
+  void* mw2 = d75_make_ui_waiter(m2);
+  CHECK(td_task_home_sched(mw2) == 0);
+  void* m3 = d75_make_awaited();
+  void* mw3 = d75_make_ui_waiter(m3);
+  CHECK(td_task_home_sched(mw3) == 0);
+  td_task_complete(m2);
+  td_task_complete(m3);
+  CHECK(g_d75_stub_calls == 1);
+  CHECK(td_task_ui_queue_depth() == 3);
+  CHECK(g_d75_wait_runs == runs_base + 2);  // 两次登记
+  // 排空：三等待者各跑一次，标志清 0（drain 返回取走节点数）。
+  CHECK(td_task_drain_ui_resumes() == 3);
+  CHECK(g_d75_wait_runs == runs_base + 5);  // 3 登记 + 3 恢复
+  CHECK(g_d75_wait_result == 7);
+  CHECK(td_task_ui_queue_depth() == 0);
+  CHECK(g_d75_stub_calls == 1);  // 排空本身不 post
+  // 排空后清标志：下一次入队再 post。
+  void* m4 = d75_make_awaited();
+  void* mw4 = d75_make_ui_waiter(m4);
+  CHECK(td_task_home_sched(mw4) == 0);
+  td_task_complete(m4);
+  CHECK(g_d75_stub_calls == 2);
+  CHECK(g_d75_stub_handler[1] == td_ui_handler());
+  CHECK(g_d75_stub_mid[1] ==
+        td_jni_cached_method(TD_JNI_CACHE_HANDLER_POST));
+  CHECK(g_d75_stub_runnable[1] == td_activity_jobject());
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(td_task_drain_ui_resumes() == 1);
+  CHECK(g_d75_wait_runs == runs_base + 7);  // 4 登记 + 4 恢复
+  CHECK(g_d75_wait_result == 7);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // §2：多线程丢唤醒（R-D75-2）——8 线程并发完成 200 个被等任务，
+  // 主线程只在替身 post 后才排空一次；最终队列空且 200 个等待者各
+  // 恰好恢复一次（不多不少）。
+  td_test_reset_tasks();
+  g_h3_stub_calls = 0;
+  td_test_set_ui_post_fn(h3_post_stub);
+  for (int i = 0; i < H3_MT_TOTAL; ++i) {
+    g_h3_mt_awaited[i] = d75_make_awaited();
+    (void)d75_make_ui_waiter(g_h3_mt_awaited[i]);
+  }
+  int mt_base = g_d75_wait_runs;  // 含 200 次登记
+  pthread_t producers[H3_MT_THREADS];
+  for (int k = 0; k < H3_MT_THREADS; ++k)
+    CHECK(pthread_create(&producers[k], NULL, h3_mt_producer,
+                         (void*)(intptr_t)(k * H3_MT_PER_THREAD)) == 0);
+  int posts_consumed = 0;
+  int waited_ms = 0;
+  while (g_d75_wait_runs < mt_base + H3_MT_TOTAL) {
+    int calls = __atomic_load_n(&g_h3_stub_calls, __ATOMIC_SEQ_CST);
+    if (calls > posts_consumed) {
+      posts_consumed = calls;
+      td_task_drain_ui_resumes();
+    } else {
+      if (waited_ms >= 10000) break;  // 丢唤醒：post 停增，限期到即失败
+      usleep(1000);
+      ++waited_ms;
+    }
+  }
+  for (int k = 0; k < H3_MT_THREADS; ++k) pthread_join(producers[k], NULL);
+  CHECK(g_d75_wait_runs == mt_base + H3_MT_TOTAL);  // 200 个各恰好恢复一次
+  CHECK(g_d75_wait_result == 7);
+  CHECK(td_task_ui_queue_depth() == 0);
+  CHECK(g_h3_stub_calls >= 1);            // 至少 post 过一次
+  CHECK(g_h3_stub_calls <= H3_MT_TOTAL);  // 合并：post 数不超过入队数
+  td_task_drain_ui_resumes();  // 清理（失败时也不留残队给下节）
+  td_test_reset_tasks();
+
+  // §3：降级——Handler 未建时 wake 不 post、队列照常入队、显式排空
+  // 取走全部任务（旧行为复现；H2 §C 的三等待者版，H3 补“连续入队
+  // 仍不 post + 排空后下一次入队仍不 post”）。
+  td_test_reset_jni();  // 忘 VM/缓存/Handler；替身复位回真 post
+  td_test_reset_activity();
+  g_d75_stub_calls = 0;
+  td_test_set_ui_post_fn(d75_post_stub);
+  int dg_base = g_d75_wait_runs;
+  void* g1 = d75_make_awaited();
+  void* gw1 = d75_make_ui_waiter(g1);
+  void* g2 = d75_make_awaited();
+  void* gw2 = d75_make_ui_waiter(g2);
+  CHECK(td_task_home_sched(gw2) == 0);
+  void* g3 = d75_make_awaited();
+  void* gw3 = d75_make_ui_waiter(g3);
+  CHECK(td_task_home_sched(gw3) == 0);
+  CHECK(td_task_home_sched(gw1) == 0);
+  td_task_complete(g1);
+  td_task_complete(g2);
+  td_task_complete(g3);
+  CHECK(g_d75_stub_calls == 0);  // 无 Handler：一次 post 也没有
+  CHECK(td_task_ui_queue_depth() == 3);
+  CHECK(g_d75_wait_runs == dg_base + 3);  // 三次登记
+  CHECK(td_task_drain_ui_resumes() == 3);
+  CHECK(g_d75_wait_runs == dg_base + 6);
+  CHECK(g_d75_wait_result == 7);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // 排空后下一次入队仍不 post（旧路每次入队都走 wake，但无 Handler
+  // 也无 eventfd，宿主上仍是无操作）。
+  void* g4 = d75_make_awaited();
+  void* gw4 = d75_make_ui_waiter(g4);
+  CHECK(td_task_home_sched(gw4) == 0);
+  td_task_complete(g4);
+  CHECK(g_d75_stub_calls == 0);
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(td_task_drain_ui_resumes() == 1);
+  CHECK(g_d75_wait_runs == dg_base + 8);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // §4：tick 执行线程与站点日志——td_on_ui_resume 在主线程（= UI
+  // 线程）上排空，恢复段内 td_task_on_ui_thread() 为真；排空 n>0
+  // 打 `task ui resume tick: drained <n>`，n==0 不打，普通 drain 不打。
+  // 先重建 §0 的 fake JVM + Handler（§3 的复位已清掉它们）；替身
+  // 已卸（复位回真 post），本节走真 JNI post 路径。
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  td_test_reset_activity();
+  td_test_reset_tasks();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(td_ui_handler() != NULL);
+  int tick_before = count_log_occurrences("task ui resume tick: drained ");
+  CHECK(tick_before == 0);  // 本测试前无人调过 tick 入口
+  // 空队 tick：n==0 不打行。
+  td_on_ui_resume();
+  CHECK(count_log_occurrences("task ui resume tick: drained ") ==
+        tick_before);
+  // 一等待者入队后 tick：排空 1 个，打一行，恢复段在 UI 线程上。
+  void* t1 = d75_make_awaited();
+  void* tw1 = h3_make_ui_waiter(t1);
+  CHECK(td_task_home_sched(tw1) == 0);
+  g_h3_resume_on_ui = -1;
+  td_task_complete(t1);
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_on_ui_resume();  // 主线程模拟 Handler tick（run() 调 native 的宿主版）
+  CHECK(g_h3_resume_on_ui == 1);  // 恢复段在 UI 线程上执行
+  CHECK(td_task_ui_queue_depth() == 0);
+  CHECK(count_log_occurrences("task ui resume tick: drained 1") ==
+        tick_before + 1);
+  // 普通 drain 不打 tick 行（旧的 5 处同步排空点同款）。
+  void* t2 = d75_make_awaited();
+  void* tw2 = h3_make_ui_waiter(t2);
+  CHECK(td_task_home_sched(tw2) == 0);
+  td_task_complete(t2);
+  CHECK(td_task_drain_ui_resumes() == 1);
+  CHECK(count_log_occurrences("task ui resume tick: drained ") ==
+        tick_before + 1);
+
+  // §5 R-D75-4：恢复段内取消另一等待者——先排空的等待者取消后排的
+  // 等待者，drain 循环须正确处理（被取消者入口不重跑、终态为已取
+  // 消、队列排空、tick 行计 drained 2）。
+  int tick_before5 =
+      count_log_occurrences("task ui resume tick: drained ");
+  int drained2_before =
+      count_log_occurrences("task ui resume tick: drained 2");
+  g_h3_canceller_runs = 0;
+  g_h3_cancel_target = NULL;
+  void* c1 = d75_make_awaited();
+  void* cw1 = h3_make_canceller(c1);  // 先入队：恢复段里取消 cw2
+  CHECK(g_h3_canceller_runs == 1);    // 取消者登记段跑过一次
+  void* c2 = d75_make_awaited();
+  void* cw2 = d75_make_ui_waiter(c2);  // 后入队：被取消者
+  g_h3_cancel_target = cw2;
+  int vic_base = g_d75_wait_runs;  // cw2 登记已计 1 次
+  td_task_complete(c1);  // cw1 恢复入队（post 一次）
+  td_task_complete(c2);  // cw2 恢复入队（合并，不再 post）
+  CHECK(td_task_ui_queue_depth() == 2);
+  td_on_ui_resume();  // tick 排空：cw1 先跑、取消 cw2，再取 cw2 见终态
+  CHECK(g_h3_canceller_runs == 2);     // 取消者登记 + 恢复各一次
+  CHECK(g_d75_wait_runs == vic_base);  // 被取消者入口不重跑
+  CHECK(td_task_state(cw1) == TD_TASK_STATE_OK);
+  CHECK(td_task_state(cw2) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(cw2) == TD_TASK_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 0);
+  CHECK(count_log_occurrences("task ui resume tick: drained 2") ==
+        drained2_before + 1);
+  CHECK(count_log_occurrences("task ui resume tick: drained ") ==
+        tick_before5 + 1);
+
+  // §6：复位（替身/失败注入/attach 模式/异常标志全清，池停掉）。
   td_test_set_ui_post_fn(NULL);
   g_call_boolean_ret = 1;
   g_get_env_detach_nonmain = 0;
@@ -8154,6 +8525,7 @@ int main(void) {
   test_activity_carrier_init();  // D-INT-80: Activity 载体入口
   test_ui_handler_create_d75_h1();  // D-75 H1: Handler 创建与缓存
   test_ui_wake_d75_h2();  // D-75 H2: 唤醒分发（Handler.post / eventfd 回退）
+  test_ui_wake_merge_d75_h3();  // D-75 H3: 合并协议 + tick 日志
   test_activity_carrier_dispatch();  // D-INT-80: dispatch 触摸/按键
   test_activity_carrier_destroy();  // D-INT-80: nativeOnDestroy
   test_activity_carrier_js_w83();  // D-INT-83: Activity 载体 JS 桥 + $code 类加载
@@ -8203,6 +8575,10 @@ int main(void) {
                "jni cache slot 12 android/os/Looper.getMainLooper "
                "ok") != NULL);
   CHECK(strstr(logbuf, "ui handler created") != NULL);
+  // D-75 H3：tick 站点日志行（§4 排空 1 个、§5 排空 2 个；精确计数
+  // 见测试内 count_log_occurrences 断言，此处只作存在性兜底）。
+  CHECK(strstr(logbuf, "task ui resume tick: drained 1") != NULL);
+  CHECK(strstr(logbuf, "task ui resume tick: drained 2") != NULL);
   CHECK(strstr(logbuf,
                "registered native nativeJs_greet "
                "(JLjava/lang/String;)Ljava/lang/String;") != NULL);
