@@ -53,10 +53,21 @@
     // V-E2 分区用的屏幕尺寸（@code 实测，不写死像素）。
     变量 屏宽: 整数
     变量 屏高: 整数
+    // D-INT-108：insets 监听（创建完毕里挂）把 WebView 下移的像素数
+    // （statusBars + captionBar 高）。触摸按下算顶栏命中区用：
+    // MotionEvent y 是窗口坐标，不随 setTranslationY 变，蓝条在窗
+    // 口里占 [顶移, 顶移 + 屏高 15%]。
+    变量 顶移: 整数
 
     // WebView 创建沿用 webview-demo 的 准备界面 形态：onCreate 覆写
     // 里建实例并 setContentView（创建完毕里的 #this.setContentView
     // 不走——#this 的 Java 调用只在生命周期覆写里决议）。
+    // D-INT-108：此前漏了 webview-demo 的 D-INT-94 insets 监听，
+    // WebView 顶端被系统标题栏盖住约 289 像素（实测，见 D-INT-108
+    // 修复说明），蓝条只露底部、白字落在标题栏后看不见。监听原样
+    // 搬进 创建完毕（不在本方法里：TD-F-511 规定生命周期体内不得
+    // 带值返回，监听的 return insets; 放在 onCreate 的 @code 里
+    // 会报 TD-F-511；webview-demo 的监听本来就在 创建完毕）。
     方法 准备界面()
         @code
             protected void onCreate(android.os.Bundle savedInstanceState) {
@@ -124,10 +135,34 @@
         本对象.取消演示运行中 = 假
         本对象.屏宽 = 0
         本对象.屏高 = 0
+        本对象.顶移 = 0
         注册广播接收器("com.example.bridge.PING")
         @code
             android.webkit.WebView wv = #网页;
             wv.setWebViewClient(new com.example.bridgedemo.TieDirectWebViewClient());
+            // D-INT-108：标题栏是系统画的 caption bar（D-INT-93），
+            // 应用侧去不掉；WebView 按 WindowInsets 下移
+            // （statusBars + captionBar），让步骤页蓝条与白字完整
+            // 可见。抄 webview-demo 的 D-INT-94 监听原样搬进本块
+            // （不在 准备界面 的 onCreate 里：TD-F-511 规定生命
+            // 周期体内不得带值返回，监听的 return insets; 放在
+            // onCreate 的 @code 里会报 TD-F-511）。监听器每次
+            // insets 变化都重算为当前 top（绝对值、幂等），标题栏
+            // 消失即回 0，不留空隙。顶移同步存 #顶移 字段（先拷
+            // Java 局部再写字段，D-INT-68 形态），供触摸按下算顶
+            // 栏命中区（见触摸按下注释）。
+            android.view.View wvView = (android.view.View) wv;
+            android.view.View.OnApplyWindowInsetsListener insetsListener = new android.view.View.OnApplyWindowInsetsListener() {
+                public android.view.WindowInsets onApplyWindowInsets(android.view.View v, android.view.WindowInsets insets) {
+                    android.graphics.Insets top = insets.getInsets(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.captionBar());
+                    int t = top.top;
+                    v.setTranslationY((float) t);
+                    #顶移 = t;
+                    return insets;
+                }
+            };
+            wvView.setOnApplyWindowInsetsListener(insetsListener);
+            wvView.requestApplyInsets();
         @end
         加载步骤页(1)
         文本.输出("桥接演示：点按屏幕轮换演示，7 次一轮：1 等按键、2 等触摸、3 等广播、4 等加载、5 取消、6 等两次按键、7 共存")
@@ -245,14 +280,22 @@
 
     事件 桥接演示:触摸按下(x: 整数, y: 整数)
         测量屏幕()
-        // 第 3 件：步骤页顶栏是发送广播按钮——点按落进顶栏（y < 屏高
-        // 16%，视觉栏 15vh、命中区放 1% 余量）即发广播，不推进轮
-        // 换、不跑 V-E4 复查与取消分支。坐标分发，不走 JS 桥：
+        // 第 3 件：步骤页顶栏是发送广播按钮——点按落进顶栏即发广播，
+        // 不推进轮换、不跑 V-E4 复查与取消分支。坐标分发，不走 JS 桥：
         // WebView 收不到触摸 DOWN（void 处理函数返回值未指定，载体
         // 跳过 super.dispatchTouchEvent），HTML 按钮的点按永远触发
-        // 不了。屏高是本事件刚量的（与触摸坐标同系）；屏高为 0 时
-        // 阈值为 0、y < 0 不成立，自动落回正常轮换。
-        如果 y < 本对象.屏高 * 16 / 100 则
+        // 不了。坐标系（D-INT-108）：载体 dispatchTouchEvent 里
+        // MotionEvent 的 getX/getY 是窗口坐标（相对 DecorView 左
+        // 上），不随 WebView 的 setTranslationY 变；屏高是 WebView
+        // 布局高（也不随下移变），本事件刚量的屏高与触摸坐标同系。
+        // 创建完毕 的 insets 监听把 WebView 下移 顶移 后，蓝条在窗
+        // 口里占 [顶移, 顶移 + 屏高 15%]，故命中区是
+        // 顶移 <= y < 顶移 + 屏高 16%（视觉栏 15vh、命中区放 1%
+        // 余量）。顶移为 0（监听未触发时）退化为旧式 y < 屏高
+        // 16%；屏高为 0 时上界为 顶移、y < 顶移 不成立，自动落回
+        // 正常轮换。监听挂在 创建完毕（见该处注释：TD-F-511 不许
+        // 生命周期体内带值返回，监听不能放进 onCreate）。
+        如果 y >= 本对象.顶移 且 y < (本对象.顶移 + 本对象.屏高 * 16 / 100) 则
             发送广播("com.example.bridge.PING")
             返回
         结束 如果

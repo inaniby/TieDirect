@@ -700,6 +700,73 @@ def check_steps_page_data_urls():
     return 0
 
 
+def bridge_top_bar_issues(src):
+    # 返回问题表（空表 = 通过）。D-INT-108：桥演示步骤页蓝条被系统
+    # 标题栏盖住致无字——创建完毕 须有 webview-demo D-INT-94 同款
+    # insets 监听（statusBars + captionBar → setTranslationY →
+    # requestApplyInsets），顶移须存 #顶移 字段；触摸按下 的顶栏命
+    # 中区须含顶移下界（MotionEvent y 是窗口坐标，不随下移变，旧式
+    # y < 屏高 16% 在修后会错位）。监听挂在 创建完毕 而不在 准备界面
+    # 的 onCreate 里（TD-F-511 不许生命周期体内带值返回）。
+    issues = []
+    for needle in ("statusBars()", "captionBar()",
+                   "setTranslationY", "requestApplyInsets",
+                   "setOnApplyWindowInsetsListener",
+                   "OnApplyWindowInsetsListener"):
+        if needle not in src:
+            issues.append(f"创建完毕 缺 insets 监听要素：{needle}")
+    if "#顶移 = " not in src and "#顶移=" not in src:
+        issues.append("监听 未把 insets top 存入 #顶移 字段")
+    # 位置断言：监听不得在 准备界面 的 onCreate 里（TD-F-511 不许
+    # 生命周期体内带值返回，监听的 return insets; 放那里会报
+    # TD-F-511）；应在 创建完毕。
+    prep_start = src.find("方法 准备界面()")
+    if prep_start != -1:
+        prep_end = src.find("结束 方法", prep_start)
+        prep_block = src[prep_start:prep_end] if prep_end != -1 else ""
+        if "OnApplyWindowInsetsListener" in prep_block:
+            issues.append("监听不得放在 准备界面 的 onCreate 里（TD-F-511）")
+    if "变量 顶移" not in src:
+        issues.append("桥演示缺 顶移 字段声明")
+    if "y >= 本对象.顶移" not in src:
+        issues.append("触摸按下 顶栏命中区缺下界 y >= 顶移")
+    if "本对象.顶移 + 本对象.屏高 * 16 / 100" not in src:
+        issues.append("触摸按下 顶栏命中区上界未加顶移")
+    return issues
+
+
+def check_bridge_top_bar_insets():
+    # D-INT-108：桥演示步骤页蓝条 insets 下移 + 顶栏命中区检查
+    # （纯源码检查，不构建）。修前形态（无监听、旧式命中区）须被
+    # 同一检查报出（负面对照）。
+    print("=== 桥演示步骤页蓝条 insets 下移检查（D-INT-108）===")
+    main_t = os.path.join(BRIDGE_DEMO, "src", "main.t")
+    try:
+        src = open(main_t, encoding="utf-8").read()
+    except Exception as e:
+        return fail(f"桥演示 main.t 读失败：{e}")
+    issues = bridge_top_bar_issues(src)
+    if issues:
+        return fail("桥演示蓝条 insets 检查未通过：\n" + "\n".join(issues))
+    # 负面对照：修前形态——删监听要素与顶移存取、命中区退回旧式
+    # y < 屏高 16%——同一检查必须报出（证明该检查真实敏感）。
+    bad = src
+    for needle in ("statusBars()", "captionBar()", "setTranslationY",
+                   "requestApplyInsets", "setOnApplyWindowInsetsListener",
+                   "OnApplyWindowInsetsListener", "#顶移 = t;",
+                   "变量 顶移", "y >= 本对象.顶移",
+                   "本对象.顶移 + 本对象.屏高 * 16 / 100"):
+        bad = bad.replace(needle, "REMOVED-D-INT-108")
+    neg = bridge_top_bar_issues(bad)
+    if len(neg) < 5:
+        return fail("负面对照未触发：修前形态（无监听、旧式命中区）未被"
+                    f"蓝条检查报出，仅 {len(neg)} 项：{neg}")
+    print(f"负面对照：修前形态命中 {len(neg)} 项（预期命中，检查敏感）")
+    print("桥演示蓝条：创建完毕 含 insets 监听 + #顶移，触摸按下 "
+          "命中区为 顶移 <= y < 顶移 + 屏高 16%")
+    return 0
+
+
 def main():
     work = tempfile.mkdtemp(prefix="tiecc-e2e-")
     out_dir = os.path.join(work, "out")
@@ -762,6 +829,9 @@ def main():
     if rc != 0:
         return rc
     rc = check_steps_page_data_urls()
+    if rc != 0:
+        return rc
+    rc = check_bridge_top_bar_insets()
     if rc != 0:
         return rc
     rc = check_bridge_demo(work)
