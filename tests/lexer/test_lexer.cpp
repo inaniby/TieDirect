@@ -197,7 +197,7 @@ void test_common() {
 
 void test_keywords() {
   using namespace tiedirect;
-  check(keyword_table_size() == 35, "keywords: 35 rows");
+  check(keyword_table_size() == 36, "keywords: 36 rows");
   // 拼写列唯一
   bool unique = true;
   for (size_t i = 0; i < keyword_table_size(); ++i) {
@@ -218,6 +218,10 @@ void test_keywords() {
         "keywords: 跳过循环");
   check(lookup_keyword("逻辑型") == TokenKind::KwBoolType, "keywords: 逻辑型");
   check(lookup_keyword("导入") == TokenKind::KwImport, "keywords: 导入");
+  // C2：`失败` 为 失败 内置语句的关键字。
+  check(lookup_keyword("失败") == TokenKind::KwFail, "keywords: 失败");
+  check(keyword_spelling(TokenKind::KwFail) == "失败",
+        "keywords: reverse 失败");
   check(lookup_keyword("包名") == TokenKind::KwPackage, "keywords: 包名");
   check(lookup_keyword("属性读") == TokenKind::KwPropRead, "keywords: 属性读");
   check(lookup_keyword("订阅事件") == TokenKind::KwSubscribeEvent,

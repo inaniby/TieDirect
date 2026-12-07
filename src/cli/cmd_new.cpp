@@ -194,7 +194,7 @@ std::string permissionDemoMainT(const std::string& package_segment,
          "        注册广播接收器(\"" +
          package +
          ".PING\")\n"
-         "        请求权限(\"android.permission.CAMERA\")\n"
+         "        变量 已发起: 逻辑型 = 请求权限(\"android.permission.CAMERA\")\n"
          "    结束 事件\n"
          "\n"
          "    事件 权限演示:申请权限完毕(权限名: 文本, 已授予: 逻辑型, "

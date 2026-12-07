@@ -170,6 +170,13 @@ class Sema {
     AstNode* method_decl = nullptr;
     const Type* return_type = nullptr;  // null = void method
     bool in_async = false;
+    // 第 4 阶段 C9：重载决议的期望类型（决策 S4-C5 (a)；规则见
+    // DEVIATIONS.md D-68）。由值位置（变量声明初值 / 返回表达式 /
+    // 如果-循环条件 / 等待操作数）在检查子表达式前置位、检查后恢复；
+    // check_call 在入口处取走（供决议）并清掉，使实参/接收者不继承
+    // 外层期望类型。expected_task 为真表期望某种 任务<T>（等待操作数）。
+    const Type* expected_type = nullptr;
+    bool expected_task = false;
     int loop_depth = 0;
     Scope* scope = nullptr;  // innermost lexical scope (owned by caller)
     std::string file_path;

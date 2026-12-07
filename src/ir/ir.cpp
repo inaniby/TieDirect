@@ -104,7 +104,7 @@ std::string IrValue::to_string() const {
 
 bool ir_op_is_terminator(IrOp op) {
   return op == IrOp::Jump || op == IrOp::Branch || op == IrOp::Return ||
-         op == IrOp::Unreachable || op == IrOp::Throw;
+         op == IrOp::Unreachable || op == IrOp::Throw || op == IrOp::Suspend;
 }
 
 const char* ir_op_name(IrOp op) {
@@ -166,6 +166,7 @@ const char* ir_op_name(IrOp op) {
     case IrOp::SynthNew: return "synth_new";
     case IrOp::CallCode: return "call_code";
     case IrOp::LoadClass: return "load_class";
+    case IrOp::Suspend: return "suspend";
   }
   return "nop";
 }
@@ -256,6 +257,15 @@ std::string ir_type_descriptor(const IrType& t) {
     case IrTypeKind::Ptr: return "";
   }
   return "";
+}
+
+// D-INT-102: carrier-field descriptor (see ir.h). A 任务<…> value is a
+// native handle, so its carrier field is a J; ir_type_descriptor(Task)
+// stays "" (Task has no general DEX form: synthetic-class capture still
+// errors TD-D-107, $code Task-field access still errors).
+std::string ir_carrier_field_descriptor(const IrType& t) {
+  if (t.kind == IrTypeKind::Task) return "J";
+  return ir_type_descriptor(t);
 }
 
 std::string ir_signature_descriptor(const IrSignature& sig) {

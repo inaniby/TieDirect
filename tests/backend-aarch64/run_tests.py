@@ -41,6 +41,11 @@ ALLOWED_UNDEFINED = {
     "fputs", "fputc", "fflush", "fprintf", "fwrite", "stderr", "stdout",
     "__stack_chk_fail", "__stack_chk_guard", "__fprintf_chk",
     "__vsnprintf_chk",
+    # 第 4 阶段 C10：td_tts_speak_task 用 snprintf 组话语编号
+    # "td-tts-<序号>"，fortify 版即 __snprintf_chk（与已列的
+    # __vsnprintf_chk 同类，皆为 libc 的 fortify 包装；NDK 链接时
+    # bionic 同样提供）。
+    "__snprintf_chk",
     "_ITM_deregisterTMCloneTable", "_ITM_registerTMCloneTable",
     "__gmon_start__", "__cxa_finalize",
     "ALooper_forThread", "ALooper_prepare",
@@ -72,6 +77,18 @@ ALLOWED_UNDEFINED = {
     "ANativeWindow_getFormat",
     "ANativeWindow_setBuffersGeometry",
     "ANativeWindow_lock", "ANativeWindow_unlockAndPost",
+    # 第 4 阶段 C6：调度器（pthread 在 glibc >= 2.34 与 bionic 里均在
+    # libc 内，无须 -lpthread；eventfd/sysconf/read/write/errno 亦属
+    # libc；ALooper_addFd/removeFd 是弱 libandroid 符号，NDK 链接时
+    # 由 -landroid 解析，与上列 ALooper_* 同款）。
+    "calloc", "eventfd", "sysconf", "read", "write",
+    "__errno_location", "__getauxval",
+    "pthread_cond_broadcast", "pthread_cond_destroy",
+    "pthread_cond_init", "pthread_cond_signal", "pthread_cond_wait",
+    "pthread_create", "pthread_detach", "pthread_join",
+    "pthread_mutex_destroy", "pthread_mutex_init", "pthread_mutex_lock",
+    "pthread_mutex_unlock", "pthread_self",
+    "ALooper_addFd", "ALooper_removeFd",
 }
 
 PASS = 0

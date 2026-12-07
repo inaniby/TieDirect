@@ -55,6 +55,7 @@ struct Symbol {
   bool is_property_write = false;
   bool is_virtual_event = false;  // @虚拟事件
   bool is_async = false;          // @异步方法 (annotation only)
+  bool is_async_dedicated_thread = false;  // @异步方法(独立线程=真)，第 4 阶段 C1；供 C6 独立线程调度用
   bool is_operator = false;       // @运算符重载
   bool is_js_interface = false;   // @JavascriptInterface（第 3 段 W5）
   bool no_create = false;         // @禁止创建对象
@@ -153,6 +154,12 @@ class SymbolTable {
 
   // -- lookup ---------------------------------------------------------------
   const Symbol* lookup_class(const std::string& qualified_name) const;
+  // The 任务<T> generic class declaration (stdlib/任务.t, package
+  // 结绳.安卓; 第 4 阶段 C3): prefers the stdlib declaration, falls back
+  // to a unique short-name match (sema unit tests declare 任务 in their
+  // own package). nullptr when absent (no stdlib / no declaration) --
+  // callers fall back to the bare Task type without member resolution.
+  const Symbol* lookup_task_class() const;
   // All classes whose short name matches (for same-file / same-package
   // resolution steps).
   std::vector<const Symbol*> lookup_class_by_short_name(

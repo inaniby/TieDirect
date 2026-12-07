@@ -1365,6 +1365,30 @@ void test_java_chained_call_mangled_local_hir() {
 
 }  // namespace
 
+// --- 第 4 阶段 C2：`失败` 的 HIR 占位 -------------------------------------
+// `失败` 的 HIR 形态（FailTask 节点 + 状态机降法）由 C4 接管；
+// 未展开即进入 HIR 时报 TD-I-102（与 AwaitExpr 同款），不静默丢弃。
+void test_fail_stmt_hir_td_i_102() {
+  // 第 4 阶段 C4：C2 锁定的“`失败` 未展开即报 TD-I-102”占位已退役——
+  // `失败` 由本项接管为真降法（HirStmt::FailTask，IR 段发
+  // td_task_fail）。函数名保留作锁定痕迹，断言改向为正向：管线编过，
+  // HIR 含 FailTask 节点。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("演示");
+  auto* fail = b.mk<FailStmt>();
+  fail->code = b.lit(42);
+  fail->message = b.lit_str("演示错误");
+  MethodDecl* m = b.method("流程", {}, b.tref("空"), b.block1(fail));
+  m->annotations.push_back(b.annotation("异步方法"));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  Pipeline r = run_pipeline(b, cu);
+  check(r.ok && contains(r.dump, "失败(42, \"演示错误\"#0)"),
+        "fail_stmt_hir_td_i_102",
+        r.ok ? r.dump : dump_diags(r.diags));
+}
+
 int main() {
   test_property_rewrite();
   test_loop_count();
@@ -1408,6 +1432,7 @@ int main() {
   test_java_string_plus_string_hir_ok();  // 第 3 段 W11：P2 正向
   test_java_char_literal_hir_ok();  // 第 3 段 W11：P6b 正向
   test_java_chained_call_mangled_local_hir();
+  test_fail_stmt_hir_td_i_102();  // 第 4 阶段 C2 锁定、C4 改向：失败真降法
   std::cout << "hir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

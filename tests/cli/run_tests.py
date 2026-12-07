@@ -649,6 +649,330 @@ def main():
         ok_json = False
     check("diagnose-json-first-error",
           rc == 1 and ok_json, f"rc={rc} out={out!r}")
+    # ---- diagnose：C3 任务<T> / 任务组（走真实 stdlib/任务.t）----
+    task_ok_t = os.path.join(work, "task_ok.t")
+    with open(task_ok_t, "w", encoding="utf-8") as f:
+        f.write("包名 示例\n\n"
+                "导入 结绳.安卓\n\n"
+                "类 主窗口\n"
+                "    @异步方法\n"
+                "    方法 取数(): 整数\n"
+                "        返回 1\n"
+                "    结束 方法\n\n"
+                "    方法 演示()\n"
+                "        变量 组: 任务组 = 创建 任务组()\n"
+                "        组.启动(取数())\n"
+                "        组.取消全部()\n"
+                "    结束 方法\n\n"
+                "    @异步方法\n"
+                "    方法 流程(): 空\n"
+                "        变量 组: 任务组 = 创建 任务组()\n"
+                "        组.启动(取数())\n"
+                "        等待 组.全部完成()\n"
+                "        变量 t: 任务<文本>\n"
+                "        变量 d: 逻辑型 = t.是否完成\n"
+                "        变量 s: 逻辑型 = t.是否成功\n"
+                "        变量 e: 整数 = t.错误码\n"
+                "        变量 m: 文本 = t.错误信息\n"
+                "        变量 ok: 逻辑型 = t.取消()\n"
+                "    结束 方法\n"
+                "结束 类\n")
+    rc, out, err = run(["diagnose", task_ok_t])
+    check("diagnose-task-api-ok",
+          rc == 0 and out.strip() == "ok", f"rc={rc} out={out!r} err={err!r}")
+    task_bad_t = os.path.join(work, "task_bad.t")
+    with open(task_bad_t, "w", encoding="utf-8") as f:
+        f.write("包名 示例\n\n"
+                "导入 结绳.安卓\n\n"
+                "类 主窗口\n"
+                "    方法 演示()\n"
+                "        变量 t: 任务<文本> = 创建 任务<文本>()\n"
+                "    结束 方法\n"
+                "结束 类\n")
+    rc, out, err = run(["diagnose", task_bad_t, "--json"])
+    ok_json = False
+    try:
+        data = json.loads(out)
+        ok_json = (data.get("first_error", {}).get("code") == "TD-F-521"
+                   and data.get("error_count") == 1)
+    except Exception:
+        ok_json = False
+    check("diagnose-task-create-521",
+          rc == 1 and ok_json, f"rc={rc} out={out!r}")
+    # ---- build：C8 任务组（启动/全部完成/取消全部 + 组作用域）----
+    # 问候模板是 Android 程序（无 main），控制台链接在缺 main 处失败
+    # （PKG-431）；能走到链接即证明词法→解析→语义→HIR→IR→后端全程
+    # 已通（含任务组三成员的 IR 接线，见 tests/ir/test_ir.cpp）。
+    rc, out, err = run(["new", "groupapp", "--no-git"], cwd=work)
+    gproj = os.path.join(work, "groupapp")
+    gmain = os.path.join(gproj, "src", "main.t")
+    check("build-task-group-new",
+          rc == 0 and os.path.isfile(gmain), f"rc={rc} err={err!r}")
+    if os.path.isfile(gmain):
+        with open(gmain, "w", encoding="utf-8") as f:
+            f.write("包名 示例\n\n"
+                    "导入 结绳.安卓\n\n"
+                    "类 主窗口\n"
+                    "    @异步方法\n"
+                    "    方法 取数(): 整数\n"
+                    "        返回 1\n"
+                    "    结束 方法\n\n"
+                    "    @异步方法\n"
+                    "    方法 取数二(): 整数\n"
+                    "        返回 2\n"
+                    "    结束 方法\n\n"
+                    "    方法 演示()\n"
+                    "        变量 组: 任务组 = 创建 任务组()\n"
+                    "        组.启动(取数())\n"
+                    "        组.启动(取数二())\n"
+                    "        组.取消全部()\n"
+                    "    结束 方法\n\n"
+                    "    @异步方法\n"
+                    "    方法 流程(): 空\n"
+                    "        变量 组: 任务组 = 创建 任务组()\n"
+                    "        组.启动(取数())\n"
+                    "        变量 全部: 任务<空> = 组.全部完成()\n"
+                    "        等待 全部\n"
+                    "        变量 完成否: 逻辑型 = 全部.是否完成\n"
+                    "    结束 方法\n\n"
+                    "    方法 作用域演示()\n"
+                    "        如果 真 则\n"
+                    "            变量 组: 任务组 = 创建 任务组()\n"
+                    "            组.启动(取数())\n"
+                    "        结束 如果\n"
+                    "    结束 方法\n\n"
+                    "结束 类\n")
+        rc, out, err = run(["build"], cwd=gproj)
+        check("build-task-group",
+              rc == 1 and "PKG-431" in err and "CLI-090" not in err,
+              f"rc={rc} out={out!r} err={err!r}")
+    # ---- build：C14 状态机行号映射（无 DEX 路径）----
+    # 问候模板是 Android 程序（无 main），控制台链接在缺 main 处失败
+    # （PKG-431）；但行号映射在 IR 校验后、链接前已写出（设计稿 §6.7），
+    # 无 DEX 的构建同样产出 .tie/line-map.txt。探针行号：流程方法 12
+    # 行、等待 13 行、取数返回 8 行。
+    rc, out, err = run(["new", "mapapp", "--no-git"], cwd=work)
+    mproj = os.path.join(work, "mapapp")
+    mmain = os.path.join(mproj, "src", "main.t")
+    check("build-line-map-new",
+          rc == 0 and os.path.isfile(mmain), f"rc={rc} err={err!r}")
+    if os.path.isfile(mmain):
+        with open(mmain, "w", encoding="utf-8") as f:
+            f.write("包名 示例\n\n"
+                    "导入 结绳.安卓\n\n"
+                    "类 主窗口\n"
+                    "    @异步方法\n"
+                    "    方法 取数(): 整数\n"
+                    "        返回 7\n"
+                    "    结束 方法\n\n"
+                    "    @异步方法\n"
+                    "    方法 流程(): 空\n"
+                    "        变量 结果: 整数 = 等待 本对象.取数()\n"
+                    "        文本.输出(\"ok\")\n"
+                    "    结束 方法\n\n"
+                    "结束 类\n")
+        rc, out, err = run(["build"], cwd=mproj)
+        check("build-line-map-no-dex-link-fails",
+              rc == 1 and "PKG-431" in err and "CLI-090" not in err,
+              f"rc={rc} out={out!r} err={err!r}")
+        lm_path = os.path.join(mproj, ".tie", "line-map.txt")
+        lm = ""
+        if os.path.isfile(lm_path):
+            lm = open(lm_path, encoding="utf-8").read()
+        check("build-line-map-no-dex",
+              re.search(r"取数\$StateMachine 0 -> \S+src/main\.t:8",
+                        lm) is not None
+              and re.search(r"流程\$StateMachine 0 -> \S+src/main\.t:13",
+                            lm) is not None
+              and re.search(r"流程\$StateMachine 1 -> \S+src/main\.t:13",
+                            lm) is not None
+              # 结果 由等待本身定义、之后未用，不进帧；帧共 9 字段。
+              and re.search(r"流程\$Frame\.__await_task_0 8 -> "
+                            r"\S+src/main\.t:13", lm) is not None
+              and re.search(r"流程\$Frame\.__live_本对象 7 -> "
+                            r"\S+src/main\.t:12", lm) is not None
+              and "__live_结果__0" not in lm,
+              f"line-map={lm!r}")
+        rc, out, err = run(["diagnose", "--map", lm_path,
+                            "--method", "示例.主窗口.流程",
+                            "--segment", "1"])
+        check("diagnose-map-no-dex",
+              rc == 0 and "src/main.t:13" in out,
+              f"rc={rc} out={out!r} err={err!r}")
+    # ---- build-apk：C9/C10 coro-demo（V-C1 权限任务形态 + V-C6 TTS
+    # 任务形态）----
+    # 仓库示例拷到临时工作目录再构建，不写仓库；任务形态的
+    # `等待 请求权限(...)` / `等待 语音.朗读(...)` 须干净出包，且 DEX
+    # 载体含权限回调转发与 TTS 监听器。C10 起演示页含 @code 平台调用
+    #（new TextToSpeech / setOnUtteranceProgressListener），须
+    # --android-jar（无 jar 时跳过构建断言，同 W10 的 new-*-builds）。
+    coro_src = os.path.join(REPO, "examples", "coro-demo")
+    coro_proj = os.path.join(work, "coro-demo")
+    shutil.copytree(coro_src, coro_proj, ignore=shutil.ignore_patterns("out"))
+    real_jar = os.path.expanduser(
+        "~/workspace/aster-tiecode-plugin/tools/android.jar")
+    if os.path.isfile(real_jar):
+        rc, out, err = run(["build-apk", "--android-jar", real_jar],
+                           cwd=coro_proj)
+        coro_apk = os.path.join(coro_proj, "out", "协程演示.apk")
+        check("build-apk-coro-demo",
+              rc == 0 and os.path.isfile(coro_apk)
+              and os.path.getsize(coro_apk) > 0,
+              f"rc={rc} err={err!r}")
+        if os.path.isfile(coro_apk):
+            rc, out, err = run(["verify-apk", coro_apk])
+            check("build-apk-coro-demo-verify",
+                  rc == 0 and "PASS" in out, f"rc={rc} out={out!r} err={err!r}")
+            try:
+                zf = zipfile.ZipFile(coro_apk)
+                dex = zf.read("classes.dex")
+                # C10：DEX 含 TTS 双监听器载体（V-C6 页的 @code 安装
+                # 触发）；清单含 TTS <queries>（@附加能力("语音合成")，
+                # 同 D-INT-72 的 new-tts-demo-manifest-queries）。
+                has_tts = (b"TieDirectTtsProgressListener" in dex and
+                           b"TieDirectTtsInitListener" in dex)
+                # C13：DEX 含任务事件通用转发 nativeOnTaskEvent
+                # （权限回调与 TTS 双监听器的通用转发调用）。
+                has_task_event = b"nativeOnTaskEvent" in dex
+                mdata = zf.read("AndroidManifest.xml")
+                has_q = ("android.intent.action.TTS_SERVICE"
+                         .encode("utf-16-le") in mdata)
+            except Exception as e:
+                has_tts = False
+                has_task_event = False
+                has_q = False
+                err = repr(e)
+            check("build-apk-coro-demo-tts-carriers",
+                  has_tts, f"err={err!r}")
+            check("build-apk-coro-demo-task-event",
+                  has_task_event, f"err={err!r}")
+            check("build-apk-coro-demo-manifest-queries",
+                  has_q, f"err={err!r}")
+            # ---- C14：状态机行号映射（设计稿 §6.7 / §12 C14 行）----
+            # .tie/line-map.txt 须含两异步方法的段首行与帧字段条目；
+            # 段 1 首指令是等待结果赋值，属等待语句本身，故段 1 ->
+            # 等待行（申请权限流程 89、朗读流程 127），与 DWARF 行程序
+            # 一致。文件路径为绝对路径（sources 为绝对路径），按后缀匹配。
+            lm_path = os.path.join(coro_proj, ".tie", "line-map.txt")
+            lm = ""
+            if os.path.isfile(lm_path):
+                lm = open(lm_path, encoding="utf-8").read()
+            check("build-apk-coro-demo-line-map-segments",
+                  re.search(r"申请权限流程\$StateMachine 0 -> "
+                            r"\S+src/main\.t:89", lm) is not None
+                  and re.search(r"申请权限流程\$StateMachine 1 -> "
+                                r"\S+src/main\.t:89", lm) is not None
+                  and re.search(r"朗读流程\$StateMachine 0 -> "
+                                r"\S+src/main\.t:115", lm) is not None
+                  and re.search(r"朗读流程\$StateMachine 1 -> "
+                                r"\S+src/main\.t:127", lm) is not None,
+                  f"line-map={lm!r}")
+            check("build-apk-coro-demo-line-map-frame-fields",
+                  # 帧共 9 字段：7 个固定 + 本对象 + __await_task_0。许可/任务
+                  # 不进帧——许可由等待本身定义（恢复时由任务结果赋值）、
+                  # 任务被等待消耗、之后未用；跨等待存活的局部才进帧。
+                  re.search(r"协程演示\.申请权限流程\$Frame\.__live_本对象 7 -> "
+                            r"\S+src/main\.t:88", lm) is not None
+                  and re.search(r"协程演示\.申请权限流程\$Frame\.__await_task_0 8 -> "
+                                r"\S+src/main\.t:89", lm) is not None
+                  and re.search(r"协程演示\.申请权限流程\$Frame\.__state 0 -> "
+                                r"\S+src/main\.t:88", lm) is not None
+                  and re.search(r"协程演示\.朗读流程\$Frame\.__await_task_0 8 -> "
+                                r"\S+src/main\.t:127", lm) is not None
+                  and re.search(r"协程演示\.朗读流程\$Frame\.__live_本对象 7 -> "
+                                r"\S+src/main\.t:112", lm) is not None
+                  and "__live_许可__0" not in lm
+                  and "__live_任务__0" not in lm,
+                  f"line-map={lm!r}")
+            # ---- C15：新增演示页（V-C2 循环、V-C3 长任务、V-C4 失败、
+            # V-C5 UI 恢复）的段首行与帧字段条目 ----
+            # 循环演示：段 0 -> 体首行 142（计数声明），段 1 -> 等待行
+            # 144；计数跨等待进帧（__live_计数__0），循环内部槽位
+            # （__loop#2_var/end/step）与许可（__live_许可__1）亦进帧。
+            # 会失败的方法无等待，只一段；失败等待者/UI恢复流程各两段。
+            check("build-apk-coro-demo-line-map-c15",
+                  re.search(r"循环演示\$StateMachine 0 -> "
+                            r"\S+src/main\.t:142", lm) is not None
+                  and re.search(r"循环演示\$StateMachine 1 -> "
+                                r"\S+src/main\.t:144", lm) is not None
+                  and re.search(r"循环演示\$Frame\.__live_计数__0 8 -> "
+                                r"\S+src/main\.t:142", lm) is not None
+                  and re.search(r"循环演示\$Frame\.__live_许可__1 9 -> "
+                                r"\S+src/main\.t:144", lm) is not None
+                  and re.search(r"循环演示\$Frame\.__live___loop#2_var 10 -> "
+                                r"\S+src/main\.t:143", lm) is not None
+                  and re.search(r"循环演示\$Frame\.__await_task_0 13 -> "
+                                r"\S+src/main\.t:144", lm) is not None
+                  and re.search(r"长任务流程\$StateMachine 0 -> "
+                                r"\S+src/main\.t:169", lm) is not None
+                  and re.search(r"长任务流程\$StateMachine 1 -> "
+                                r"\S+src/main\.t:169", lm) is not None
+                  and re.search(r"长任务等待者\$StateMachine 0 -> "
+                                r"\S+src/main\.t:175", lm) is not None
+                  and re.search(r"长任务等待者\$StateMachine 1 -> "
+                                r"\S+src/main\.t:176", lm) is not None
+                  and re.search(r"失败等待者\$StateMachine 0 -> "
+                                r"\S+src/main\.t:220", lm) is not None
+                  and re.search(r"失败等待者\$StateMachine 1 -> "
+                                r"\S+src/main\.t:220", lm) is not None
+                  and re.search(r"会失败的方法\$StateMachine 0 -> "
+                                r"\S+src/main\.t:215", lm) is not None
+                  and "会失败的方法$StateMachine 1" not in lm
+                  and re.search(r"UI恢复流程\$StateMachine 0 -> "
+                                r"\S+src/main\.t:256", lm) is not None
+                  and re.search(r"UI恢复流程\$StateMachine 1 -> "
+                                r"\S+src/main\.t:256", lm) is not None,
+                  f"line-map={lm!r}")
+            # diagnose --map：据映射文件把段号反查到源码行。方法限定名
+            # 为 包.类.方法（示例.协程演示.协程演示.申请权限流程）。
+            rc, out, err = run(["diagnose", "--map", lm_path,
+                                "--method",
+                                "示例.协程演示.协程演示.申请权限流程",
+                                "--segment", "1"])
+            check("diagnose-map-segment",
+                  rc == 0 and "src/main.t:89" in out,
+                  f"rc={rc} out={out!r} err={err!r}")
+            rc, out, err = run(["diagnose", "--map", lm_path,
+                                "--method",
+                                "示例.协程演示.协程演示.朗读流程",
+                                "--segment", "0"])
+            check("diagnose-map-segment-0",
+                  rc == 0 and "src/main.t:115" in out,
+                  f"rc={rc} out={out!r} err={err!r}")
+            rc, out, err = run(["diagnose", "--map", lm_path,
+                                "--method",
+                                "示例.协程演示.协程演示.循环演示",
+                                "--segment", "1"])
+            check("diagnose-map-segment-c15-loop",
+                  rc == 0 and "src/main.t:144" in out,
+                  f"rc={rc} out={out!r} err={err!r}")
+            rc, out, err = run(["diagnose", "--map", lm_path,
+                                "--method",
+                                "示例.协程演示.协程演示.申请权限流程",
+                                "--segment", "99"])
+            check("diagnose-map-segment-missing",
+                  rc == 1 and "CLI-001" in err,
+                  f"rc={rc} out={out!r} err={err!r}")
+            rc, out, err = run(["diagnose", "--map",
+                                os.path.join(coro_proj, ".tie",
+                                             "no-such-map.txt"),
+                                "--method",
+                                "示例.协程演示.协程演示.申请权限流程",
+                                "--segment", "0"])
+            check("diagnose-map-file-missing",
+                  rc == 1 and "CLI-001" in err,
+                  f"rc={rc} out={out!r} err={err!r}")
+            # --verbose 构建输出即查表（coro: 段首行）。
+            rc, out, err = run(["build-apk", "--verbose", "--android-jar",
+                                real_jar], cwd=coro_proj)
+            check("build-apk-coro-demo-line-map-verbose",
+                  rc == 0 and "dex: line map " in out
+                  and "coro: 示例.协程演示.协程演示.申请权限流程"
+                      "$StateMachine 1 -> " in out
+                  and "src/main.t:89" in out,
+                  f"rc={rc} out={out!r} err={err!r}")
+    else:
+        skip("build-apk-coro-demo", "no android.jar on this machine")
     rc, out, err = run(["diagnose", os.path.join(work, "nope.t")])
     check("diagnose-missing-file",
           rc == 2 and "CLI-001" in err, f"rc={rc} err={err!r}")

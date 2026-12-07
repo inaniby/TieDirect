@@ -22,10 +22,13 @@
 // last because it fills the 16-slot table.
 //
 // Usage: test_runtime   (prints "runtime: N passed, M failed")
+#define _DEFAULT_SOURCE  // usleep (第 4 阶段 C6 的轮询等待用）
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "runtime/td_jni_cache.h"
@@ -122,6 +125,7 @@ static char g_fake_uri_str;
 static char g_fake_action_jstr;
 static char g_fake_ping_jstr;  // 第 3 段 W6：多动作分发测试用
 static char g_fake_pong_jstr;
+static char g_fake_tts_id_jstr;  // 第 4 阶段 C10：话语编号测试用
 static char g_fake_activity_obj;
 static char g_fake_activity_obj2;  // D-INT-80: second instance's clazz
 static char g_fake_activity_class;
@@ -138,6 +142,7 @@ static char g_fake_tts_init_class_obj;
 static char g_fake_tts_progress_class_obj;
 static char g_fake_overlay_class_obj;
 static char g_fake_js_class_obj;
+static char g_fake_java_lang_class_obj;  // C7：java/lang/Class 的 fake 类对象
 
 #define FAKE_CLASS_OBJ ((void*)&g_fake_class_obj)
 #define FAKE_PERM_JSTR ((void*)&g_fake_perm_jstr)
@@ -147,6 +152,7 @@ static char g_fake_js_class_obj;
 #define FAKE_ACTION_JSTR ((void*)&g_fake_action_jstr)
 #define FAKE_PING_JSTR ((void*)&g_fake_ping_jstr)  // 第 3 段 W6
 #define FAKE_PONG_JSTR ((void*)&g_fake_pong_jstr)
+#define FAKE_TTS_ID_JSTR ((void*)&g_fake_tts_id_jstr)  // 第 4 阶段 C10
 #define FAKE_ACTIVITY_OBJ ((void*)&g_fake_activity_obj)
 #define FAKE_ACTIVITY_OBJ2 ((void*)&g_fake_activity_obj2)
 #define FAKE_ACTIVITY_CLASS ((void*)&g_fake_activity_class)
@@ -162,6 +168,20 @@ static char g_fake_js_class_obj;
 #define FAKE_TTS_PROGRESS_CLASS ((void*)&g_fake_tts_progress_class_obj)
 #define FAKE_OVERLAY_CLASS ((void*)&g_fake_overlay_class_obj)
 #define FAKE_JS_CLASS ((void*)&g_fake_js_class_obj)
+#define FAKE_JAVA_LANG_CLASS ((void*)&g_fake_java_lang_class_obj)
+
+// C7：ART 语义——java/lang/Class 的方法 getName 只在 Class 类对象上可
+// 决议；在其它类对象上查即 NoSuchMethodError，在非 Class 对象上调即错。
+// 旧 fake 对任意名字、任意类都返回 id（且 CallObjectMethod 不分对象一
+// 律返回类名），掩盖了 td_jni_exception_code 在异常类自身上查 getName、
+// 又在异常对象自身上调用的 bug（D-INT-91 附带发现）。
+static int fake_is_class_object(void* obj) {
+  return obj == FAKE_ACTIVITY_CLASS || obj == FAKE_RECEIVER_CLASS ||
+         obj == FAKE_WEBVIEW_CLIENT_CLASS ||
+         obj == FAKE_WEBCHROME_CLIENT_CLASS || obj == FAKE_TTS_INIT_CLASS ||
+         obj == FAKE_TTS_PROGRESS_CLASS || obj == FAKE_OVERLAY_CLASS ||
+         obj == FAKE_JS_CLASS;
+}
 
 static const char* g_find_class_names[16];
 static char g_find_class_name_bufs[16][128];
@@ -170,6 +190,7 @@ static int g_find_class_count;
 static const char* g_get_method_names[16];
 static const char* g_get_method_sigs[16];
 static void* g_get_method_rets[16];
+static void* g_get_method_clazzes[16];  // C7：GetMethodID 的 clazz 参数记录
 static int g_get_method_count;
 static void* g_getname_mid;  // method id of Class.getName, if resolved
 // D-INT-66: module string table for the carrier-field helpers
@@ -218,6 +239,7 @@ static float g_float_y;
 // Class.getName (NULL = default "com.example.demo.TieDirectActivity").
 // Lets td_jni_exception_code tests drive mapped/unmapped lookups.
 static const char* g_fake_class_name_override;
+static const char* g_fake_tts_id_override;  // 第 4 阶段 C10：话语编号
 // D-INT-47: unregisterReceiver probe recording (same pattern as
 // g_getname_mid): the destroy hook resolves it lazily, and the test
 // asserts the exact method id + signature the hook called with.
@@ -290,6 +312,9 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
      "(JI[Ljava/lang/String;[I)V"},
     {FAKE_ACTIVITY_CLASS, "nativeOnActivityResult",
      "(JIILandroid/content/Intent;)V"},
+    // 第 4 阶段 C13：任务事件通用转发（Activity 份；TTS 双监听器份
+    // 见下，与各自的 nativeOnTts* 条目相邻）。
+    {FAKE_ACTIVITY_CLASS, "nativeOnTaskEvent", "(JIJ)V"},
     {FAKE_RECEIVER_CLASS, "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V"},
     // 第 3 段 W5：模板 5 类的 11 个 native 方法（设计 §4.2，签名与
     // carrier_templates.cpp 的 kTemplateClasses 逐行一致）。
@@ -308,11 +333,16 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
      "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;"
      "Landroid/webkit/JsResult;)Z"},
     {FAKE_TTS_INIT_CLASS, "nativeOnTtsInit", "(JI)V"},
+    {FAKE_TTS_INIT_CLASS, "nativeOnTaskEvent", "(JIJ)V"},
     {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsStart",
      "(JLjava/lang/String;)V"},
     {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsDone", "(JLjava/lang/String;)V"},
     {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsError",
      "(JLjava/lang/String;)V"},
+    // D-INT-104：话语被停止（onStop；与 kTtsProgressListenerMethods 同表）。
+    {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsStop",
+     "(JLjava/lang/String;Z)V"},
+    {FAKE_TTS_PROGRESS_CLASS, "nativeOnTaskEvent", "(JIJ)V"},
     {FAKE_OVERLAY_CLASS, "nativeOnOverlayTouch",
      "(JLandroid/view/View;Landroid/view/MotionEvent;)Z"},
     // D-INT-80: the Activity-carrier destroy + input natives
@@ -367,6 +397,11 @@ static int g_attach_count;
 // DetachCurrentThread call count.
 static int32_t g_get_env_ret = 0;
 static int32_t g_attach_ret = 0;
+// 第 4 阶段 C6：非主线程的 GetEnv 也报 JNI_EDETACHED（工作池/独立
+// 线程首次调 JNI 时走 attach）。置 1 时才生效；主线程的 GetEnv 恒
+// 成功（g_main_tid 在 setup_fake_jni 里记录，即调用它的主线程）。
+static int g_get_env_detach_nonmain = 0;
+static pthread_t g_main_tid;
 static void* g_attach_args = NULL;
 static int32_t g_attach_args_version = 0;
 static const char* g_attach_args_name = NULL;
@@ -390,6 +425,8 @@ static void* g_call_void_method;
 static void* g_call_void_arg0;
 static int32_t g_call_void_arg1;
 static int g_raise_exception_in_call_void;
+static int g_raise_exception_in_call_int;  // 第 4 阶段 C10：同款，
+// 供 td_tts_speak_task 的 speak 抛异常场景（speak 是 CallIntMethod）。
 static int g_new_string_utf_count;
 static char g_new_string_utf_arg[256];
 static int g_new_object_count;
@@ -413,6 +450,11 @@ static const char* fake_string_for(void* jstr) {
   // 第 3 段 W6：多动作分发的两个测试动作。
   if (jstr == FAKE_PING_JSTR) return "com.example.demo.PING";
   if (jstr == FAKE_PONG_JSTR) return "com.example.demo.PONG";
+  // 第 4 阶段 C10：话语编号由测试设定（默认 ""，即非任务编号）。
+  if (jstr == FAKE_TTS_ID_JSTR) {
+    if (g_fake_tts_id_override != NULL) return g_fake_tts_id_override;
+    return "";
+  }
   if (jstr == FAKE_CLASS_NAME_JSTR) {
     if (g_fake_class_name_override != NULL)
       return g_fake_class_name_override;
@@ -509,6 +551,14 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
       }
     }
   }
+  // C7: getName 是 java/lang/Class 的方法，只在 Class 类对象上可决议；
+  // 其它类上查即 NoSuchMethodError（ART 语义）。getClassLoader 不收紧：
+  // 它也是 Context 的方法，Activity 类经继承可决议（加载 DEX 类的
+  // 路径就靠它），fake 没有继承表，沿用旧的宽松模型。
+  if (!blocked && strcmp(name, "getName") == 0 &&
+      clazz != FAKE_JAVA_LANG_CLASS) {
+    blocked = 1;
+  }
   void* r;
   if (blocked) {
     r = NULL;
@@ -520,6 +570,7 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
     g_get_method_names[g_get_method_count] = name;
     g_get_method_sigs[g_get_method_count] = sig;
     g_get_method_rets[g_get_method_count] = r;
+    g_get_method_clazzes[g_get_method_count] = clazz;
   }
   if (!blocked) {
     if (strcmp(name, "getName") == 0) g_getname_mid = r;
@@ -602,6 +653,8 @@ static void* fake_get_static_method_id(void* env, void* clazz,
 static void* fake_get_object_class(void* env, void* obj) {
   (void)env;
   g_get_object_class_arg = obj;
+  // C7：类对象的类是 java/lang/Class；普通对象沿用旧行为（以活动类代指）。
+  if (fake_is_class_object(obj)) return FAKE_JAVA_LANG_CLASS;
   return FAKE_ACTIVITY_CLASS;
 }
 
@@ -881,8 +934,15 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
     return FAKE_URI_STR;  // Uri.toString
   // 第 3 段 W6：WebView.getUrl（进度事件的懒解析）返回同一假网址。
   if (method != NULL && method == g_geturl_mid) return FAKE_URI_STR;
-  if (method != NULL && method == g_getname_mid)
+  if (method != NULL && method == g_getname_mid) {
+    // C7：Class.getName 只能在 Class 对象上调用；在异常对象等非 Class
+    // 对象上调用是错的（ART 语义；旧 fake 不分对象一律返回类名）。
+    if (!fake_is_class_object(obj)) {
+      g_exception_pending = 1;
+      return NULL;
+    }
     return FAKE_CLASS_NAME_JSTR;  // Class.getName
+  }
   return NULL;
 }
 
@@ -909,6 +969,8 @@ static int32_t fake_call_int_method(void* env, void* obj, void* method,
   // key test can set action and code independently (getAction still
   // returns g_call_int_ret).
   if (method != NULL && method == g_getkeycode_mid) return g_key_code_ret;
+  // 第 4 阶段 C10：speak 抛异常场景（同 g_raise_exception_in_call_void）。
+  if (g_raise_exception_in_call_int) g_exception_pending = 1;
   return g_call_int_ret;
 }
 
@@ -1003,6 +1065,10 @@ static int32_t fake_get_env(void* vm, void** env, int32_t version) {
   (void)version;
   ++g_get_env_count;
   if (g_get_env_ret != 0) return g_get_env_ret;
+  // 第 4 阶段 C6：工作池/独立线程模式下，非主线程视为未 attach。
+  if (g_get_env_detach_nonmain &&
+      !pthread_equal(pthread_self(), g_main_tid))
+    return -2;  // JNI_EDETACHED
   *env = g_fake_jni_env_obj;
   return 0;  // JNI_OK
 }
@@ -1036,6 +1102,8 @@ static int32_t fake_detach(void* vm) {
 }
 
 static void setup_fake_jni(void) {
+  // 第 4 阶段 C6：主线程身份（fake_get_env 的非主线程模式用）。
+  g_main_tid = pthread_self();
   memset(g_env_table, 0, sizeof(g_env_table));
   g_env_table[6] = fake_find_class;
   g_env_table[15] = fake_exception_occurred;
@@ -2445,12 +2513,14 @@ static void test_input_init_vm(void) {
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 19 static probes are
-  // the 17 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // static), so they no longer count here; the 23 static probes are
+  // the 21 carrier probes plus the 2 JS-method probes (第 3 段 W6).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
-  // 11 template).
+  // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
+  // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
+  // nativeOnTtsStop).
   CHECK(g_get_method_count == method_before + 32);
-  CHECK(g_get_static_method_count == static_before + 19);
+  CHECK(g_get_static_method_count == static_before + 23);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -2602,12 +2672,14 @@ static void test_jni_env_deref(void) {
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 19 static probes are
-  // the 17 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // static), so they no longer count here; the 23 static probes are
+  // the 21 carrier probes plus the 2 JS-method probes (第 3 段 W6).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
-  // 11 template).
+  // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
+  // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
+  // nativeOnTtsStop).
   CHECK(g_get_method_count == method_before + 32);
-  CHECK(g_get_static_method_count == static_before + 19);
+  CHECK(g_get_static_method_count == static_before + 23);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -2785,10 +2857,10 @@ static void test_register_carrier_natives(void) {
   CHECK(fake_art_resolve(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
                          "(JLjava/lang/String;Landroid/content/Intent;)V") == NULL);
 
-  // (2) The device sequence: td_input_init registers all seventeen
+  // (2) The device sequence: td_input_init registers all twenty
   // carrier natives, with the exact DEX names/signatures and the C
   // function pointers, plus the two JS methods from the
-  // __td_js_methods table (第 3 段 W6) -- nineteen in all -- and
+  // __td_js_methods table (第 3 段 W6) -- twenty-two in all -- and
   // nothing else (no FindClass beyond the 10 cache slots: the
   // registration path uses GetObjectClass only).
   int reg_before = g_register_natives_count;
@@ -2796,7 +2868,7 @@ static void test_register_carrier_natives(void) {
   int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_register_natives_count == reg_before + 19);
+  CHECK(g_register_natives_count == reg_before + 23);
   CHECK(g_find_class_count == find_before + 10);
   // Activity natives, in table order.
   CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_ACTIVITY_CLASS);
@@ -2829,13 +2901,19 @@ static void test_register_carrier_natives(void) {
   CHECK(strcmp(g_reg_native_sigs[reg_before + 4],
                "(JLandroid/view/KeyEvent;)Z") == 0);
   CHECK(g_reg_native_fns[reg_before + 4] == (void*)td_on_key_event);
-  // Receiver native, resolved through the activity's class loader.
-  CHECK(g_reg_native_clazz[reg_before + 5] == FAKE_RECEIVER_CLASS);
-  CHECK(strcmp(g_reg_native_names[reg_before + 5], "nativeOnBroadcast") ==
+  // 第 4 阶段 C13：Activity 份的任务事件通用转发（表末）。
+  CHECK(g_reg_native_clazz[reg_before + 5] == FAKE_ACTIVITY_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 5], "nativeOnTaskEvent") ==
         0);
-  CHECK(strcmp(g_reg_native_sigs[reg_before + 5],
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 5], "(JIJ)V") == 0);
+  CHECK(g_reg_native_fns[reg_before + 5] == (void*)td_on_task_event);
+  // Receiver native, resolved through the activity's class loader.
+  CHECK(g_reg_native_clazz[reg_before + 6] == FAKE_RECEIVER_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 6], "nativeOnBroadcast") ==
+        0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 6],
                "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
-  CHECK(g_reg_native_fns[reg_before + 5] == (void*)td_on_broadcast);
+  CHECK(g_reg_native_fns[reg_before + 6] == (void*)td_on_broadcast);
   // Stage-3 W5: the five template carrier classes, in registration
   // order (WebViewClient, WebChromeClient, TTS init, TTS progress,
   // overlay). This table is the sync check of design §4.4: it must
@@ -2868,19 +2946,29 @@ static void test_register_carrier_natives(void) {
        (void*)td_on_js_confirm},
       {FAKE_TTS_INIT_CLASS, "nativeOnTtsInit", "(JI)V",
        (void*)td_on_tts_init},
+      // 第 4 阶段 C13：TTS-init 份的任务事件通用转发（表内相邻）。
+      {FAKE_TTS_INIT_CLASS, "nativeOnTaskEvent", "(JIJ)V",
+       (void*)td_on_task_event},
       {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsStart",
        "(JLjava/lang/String;)V", (void*)td_on_tts_start},
       {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsDone",
        "(JLjava/lang/String;)V", (void*)td_on_tts_done},
       {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsError",
        "(JLjava/lang/String;)V", (void*)td_on_tts_error},
+      // D-INT-104：话语被停止（onStop；表内相邻，同 td_runtime.c）。
+      {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsStop",
+       "(JLjava/lang/String;Z)V", (void*)td_on_tts_stop},
+      // 第 4 阶段 C13：TTS-progress 份的任务事件通用转发（表内相邻）。
+      {FAKE_TTS_PROGRESS_CLASS, "nativeOnTaskEvent", "(JIJ)V",
+       (void*)td_on_task_event},
       {FAKE_OVERLAY_CLASS, "nativeOnOverlayTouch",
        "(JLandroid/view/View;Landroid/view/MotionEvent;)Z",
        (void*)td_on_overlay_touch},
   };
   for (size_t i = 0;
        i < sizeof(kTemplateNatives) / sizeof(kTemplateNatives[0]); ++i) {
-    int k = reg_before + 6 + (int)i;  // D-INT-80: 5 activity + 1 receiver
+    int k = reg_before + 7 + (int)i;  // D-INT-80: 5 activity + 1 receiver
+                                      // （第 4 阶段 C13：activity 6 个）
     CHECK(g_reg_native_clazz[k] == kTemplateNatives[i].clazz);
     CHECK(strcmp(g_reg_native_names[k], kTemplateNatives[i].name) == 0);
     CHECK(strcmp(g_reg_native_sigs[k], kTemplateNatives[i].sig) == 0);
@@ -2898,13 +2986,20 @@ static void test_register_carrier_natives(void) {
   // overlay listener.
   CHECK(strcmp(g_loadclass_name, "com.example.demo.JsBridge") == 0);
 
-  // (3) After registration, ART resolves all seventeen to the C functions.
+  // (3) After registration, ART resolves all twenty to the C functions.
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                          "(JI[Ljava/lang/String;[I)V") ==
         (void*)td_on_permission_result);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnActivityResult",
                          "(JIILandroid/content/Intent;)V") ==
         (void*)td_on_activity_result);
+  // 第 4 阶段 C13：三份 nativeOnTaskEvent 各自解析到同一 C 实现。
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnTaskEvent",
+                         "(JIJ)V") == (void*)td_on_task_event);
+  CHECK(fake_art_resolve(FAKE_TTS_INIT_CLASS, "nativeOnTaskEvent",
+                         "(JIJ)V") == (void*)td_on_task_event);
+  CHECK(fake_art_resolve(FAKE_TTS_PROGRESS_CLASS, "nativeOnTaskEvent",
+                         "(JIJ)V") == (void*)td_on_task_event);
   // D-INT-80: the three new carrier natives resolve too.
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDestroy",
                          "(Landroid/app/Activity;)V") ==
@@ -2997,7 +3092,7 @@ static void test_register_carrier_natives(void) {
   // (5) A second init is idempotent: no further registrations
   // (the carrier once-guard and the JS once-guard, 第 3 段 W6).
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_before + 19);
+  CHECK(g_register_natives_count == reg_before + 23);
 
   // (6) Registration failure is loud: RegisterNatives returns -1, the
   // warn line is logged (asserted in main), and the failed pass binds
@@ -3013,7 +3108,7 @@ static void test_register_carrier_natives(void) {
   g_register_natives_ret = 0;
 
   // (7) Greeting-like app: the carrier declares none of the native
-  // methods, so all seventeen are skipped and nothing is registered;
+  // methods, so all twenty are skipped and nothing is registered;
   // the probe misses are expected, not JNI errors. The two JS
   // methods are in the null list too (第 3 段 W6): the app declares
   // no JS interface either, so the __td_js_methods walk binds nothing.
@@ -3022,14 +3117,16 @@ static void test_register_carrier_natives(void) {
   static const char* kAllNatives[] = {
       "nativeOnPermissionResult", "nativeOnActivityResult",
       "nativeOnDestroy", "nativeOnTouchEvent", "nativeOnKeyEvent",
-      "nativeOnBroadcast", "nativeOnPageFinished", "nativeOnReceivedError",
-      "nativeShouldOverrideUrlLoading", "nativeOnProgressChanged",
-      "nativeOnJsAlert", "nativeOnJsConfirm", "nativeOnTtsInit",
-      "nativeOnTtsStart", "nativeOnTtsDone", "nativeOnTtsError",
-      "nativeOnOverlayTouch", "nativeJs_greet", "nativeJs_add"};
+      "nativeOnTaskEvent", "nativeOnBroadcast", "nativeOnPageFinished",
+      "nativeOnReceivedError", "nativeShouldOverrideUrlLoading",
+      "nativeOnProgressChanged", "nativeOnJsAlert", "nativeOnJsConfirm",
+      "nativeOnTtsInit", "nativeOnTtsStart", "nativeOnTtsDone",
+      "nativeOnTtsError", "nativeOnTtsStop", "nativeOnOverlayTouch",
+      "nativeJs_greet",
+      "nativeJs_add"};
   for (size_t i = 0; i < sizeof(kAllNatives) / sizeof(kAllNatives[0]); ++i)
     g_get_method_id_null_names[i] = kAllNatives[i];
-  g_get_method_id_null_count = 19;
+  g_get_method_id_null_count = 21;
   int reg_skip_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
   CHECK(g_register_natives_count == reg_skip_before);
@@ -3037,7 +3134,7 @@ static void test_register_carrier_natives(void) {
   g_get_method_id_null_count = 0;
 
   // (8) No receiver class in the DEX: loadClass fails, the broadcast
-  // native is skipped, but the five activity natives still register.
+  // native is skipped, but the six activity natives still register.
   // Scoped to this pass: the broadcast entry from (2) stays in the
   // table, so only the absence of a NEW broadcast entry proves the
   // skip. The receiver miss itself is quiet (D-INT-45); the JS
@@ -3049,7 +3146,7 @@ static void test_register_carrier_natives(void) {
   g_loadclass_fail = 1;
   int reg_norecv_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_norecv_before + 5);
+  CHECK(g_register_natives_count == reg_norecv_before + 6);
   CHECK(find_reg_entry(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                        "(JI[Ljava/lang/String;[I)V", reg_norecv_before) >=
         0);
@@ -3086,7 +3183,7 @@ static void test_register_carrier_natives(void) {
                                   "(JLjava/lang/String;Landroid/content/Intent;)V") != NULL);
   // (9d) The (2) pass's probes went through GetStaticMethodID, on
   // the right classes, with the exact DEX names/signatures.
-  CHECK(g_get_static_method_count >= static_before + 17);
+  CHECK(g_get_static_method_count >= static_before + 20);
   CHECK(g_get_static_method_clazzes[static_before + 0] ==
         FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 0] != NULL &&
@@ -3134,15 +3231,25 @@ static void test_register_carrier_natives(void) {
         strcmp(g_get_static_method_sigs[static_before + 4],
                "(JLandroid/view/KeyEvent;)Z") == 0);
   CHECK(g_get_static_method_rets[static_before + 4] != NULL);
+  // 第 4 阶段 C13：Activity 份的 nativeOnTaskEvent 探针（表末）。
   CHECK(g_get_static_method_clazzes[static_before + 5] ==
-        FAKE_RECEIVER_CLASS);
+        FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 5] != NULL &&
         strcmp(g_get_static_method_names[static_before + 5],
-               "nativeOnBroadcast") == 0);
+               "nativeOnTaskEvent") == 0);
   CHECK(g_get_static_method_sigs[static_before + 5] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 5],
-               "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
+               "(JIJ)V") == 0);
   CHECK(g_get_static_method_rets[static_before + 5] != NULL);
+  CHECK(g_get_static_method_clazzes[static_before + 6] ==
+        FAKE_RECEIVER_CLASS);
+  CHECK(g_get_static_method_names[static_before + 6] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 6],
+               "nativeOnBroadcast") == 0);
+  CHECK(g_get_static_method_sigs[static_before + 6] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 6],
+               "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
+  CHECK(g_get_static_method_rets[static_before + 6] != NULL);
 }
 
 // 第 3 段 W5：模板 5 类的 11 个转发桩。W5 的桩体只记日志（事件
@@ -4164,6 +4271,10 @@ static void test_exception_code(void) {
         0);
   CHECK(strcmp(g_get_method_sigs[g_get_method_count - 1],
                "()Ljava/lang/String;") == 0);
+  // C7：getName 须在 GetObjectClass(异常类) 得到的 Class 类对象上查
+  // （ART 语义；旧查法在异常类自身上查，恒失败、恒回通用码 1）。
+  CHECK(g_get_method_clazzes[g_get_method_count - 1] ==
+        FAKE_JAVA_LANG_CLASS);
 
   // Unmapped exception -> generic code 1.
   g_fake_class_name_override = "java.lang.IllegalStateException";
@@ -4540,6 +4651,1731 @@ static void test_activity_carrier_js_w83(void) {
   td_test_reset_activity();
 }
 
+// ---------------------------------------------------------------------------
+// 第 4 阶段 C6：运行时调度器（td_task_* helper + 工作池 + 独立线程 +
+// UI 恢复投递）。入口函数按生成代码的形态写：读帧 __state 分发，段 0
+// 调 td_task_await_register 登记/取快值，未决则置下一段号后 return
+// （Suspend），恢复段再登记取终值后完成自己。测试在主线程上热启动
+// （直接调入口函数），再由主线程/另一线程完成被等任务、显式排空 UI
+// 队列，断言恢复的线程。帧由测试 calloc 64 字节，运行时在终态时释放
+// （complete/fail 转移时、恢复跑后清理、td_task_finish），故测试在
+// 终态后不再读帧（只读任务对象与共享状态）。
+// ---------------------------------------------------------------------------
+
+// 64 字节测试帧（固定前缀 48 + __result 8 + 8 余量），按 TD_TASK_FRAME_*
+// 偏移读写。
+static void* c6_make_frame(void) { return calloc(1, 64); }
+
+static int32_t c6_frame_i32(void* frame, int off) {
+  int32_t v;
+  memcpy(&v, (char*)frame + off, 4);
+  return v;
+}
+
+static void c6_frame_set_i32(void* frame, int off, int32_t v) {
+  memcpy((char*)frame + off, &v, 4);
+}
+
+static void* c6_frame_ptr(void* frame, int off) {
+  void* v;
+  memcpy(&v, (char*)frame + off, sizeof(void*));
+  return v;
+}
+
+static void c6_entry_noop(void* frame) { (void)frame; }
+
+// C6 共享状态（入口函数与测试主线之间；入口在任意线程上跑，只写
+// 自己的槽位，测试主线轮询读——单字对齐访问，见 D-60）。
+static void* g_c6_awaited;
+static void* g_c6_awaited2;
+static int64_t g_c6_wait_result;
+static float g_c6_wait_f32;
+static double g_c6_wait_f64;
+static int g_c6_wait_runs;
+static pthread_t g_c6_wait_thread;
+static void* g_c6_pool_outer;
+static pthread_t g_c6_helper_thread;
+static int g_c6_helper_created;
+static int g_c6_b_done;
+static int g_c6_pool_started;
+static pthread_t g_c6_pool_thread1;
+static pthread_t g_c6_pool_thread2;
+static int g_c6_pool_thread2_set;
+static int g_c6_nested_home;
+static void* g_c6_ded_awaited_a;
+static void* g_c6_ded_awaited_b;
+static void* g_c6_ded_awaited_c;  // 场景 I：运行中取消的被等任务
+static int g_c6_ded_started_a;
+static int g_c6_ded_started_b;
+static int g_c6_ded_started_c;    // 场景 I：恢复段已开始（在睡）
+static int g_c6_ded_done_a;
+static int g_c6_ded_done_b;
+static int g_c6_ded_done_c;       // 场景 I：恢复段已返回
+static int32_t g_c6_ded_c_state_read;      // 场景 I：睡醒后读到的帧 __state
+static int g_c6_ded_c_cancelled_read;      // 场景 I：睡醒后读到的帧 __cancelled
+static pthread_t g_c6_ded_thread_a;
+static pthread_t g_c6_ded_thread_b;
+static struct timespec g_c6_ded_start_a;
+static struct timespec g_c6_ded_end_a;
+static struct timespec g_c6_ded_start_b;
+static struct timespec g_c6_ded_end_b;
+
+// 轮询一个 int 标志到置位（timeout_ms 上限，超时即返回，由调用方
+// CHECK 断言——测试永不挂死）。
+static void c6_wait_flag(volatile int* flag, int timeout_ms) {
+  int waited = 0;
+  while (*flag == 0 && waited < timeout_ms) {
+    usleep(1000);
+    waited += 1;
+  }
+}
+
+static int c6_timespec_before(const struct timespec* a,
+                              const struct timespec* b) {
+  if (a->tv_sec != b->tv_sec) return a->tv_sec < b->tv_sec;
+  return a->tv_nsec < b->tv_nsec;
+}
+
+// 等待一个整数任务（int64 变体）：快值直接取，未决登记后挂起，失败/
+// 取消已在帧前缀传播时直接返回（任务已终态，见 D-48/D-60）。
+static void c6_entry_wait_int(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  ++g_c6_wait_runs;
+  g_c6_wait_thread = pthread_self();
+  int64_t v = td_task_await_register(g_c6_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_c6_wait_result = v;
+  td_task_complete(self);
+}
+
+static void c6_entry_wait_f32(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  float v = td_task_await_register_f32(g_c6_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_c6_wait_f32 = v;
+  td_task_complete(self);
+}
+
+static void c6_entry_wait_f64(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  double v = td_task_await_register_f64(g_c6_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_c6_wait_f64 = v;
+  td_task_complete(self);
+}
+
+// 池探针嵌套任务：在池线程上恢复，JNIEnv 应已缓存（不再 attach）。
+static void c6_entry_pool_nested(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  (void)td_jni_env();
+  int64_t v = td_task_await_register(g_c6_awaited2, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_awaited2)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  (void)v;
+  g_c6_pool_thread2 = pthread_self();
+  g_c6_pool_thread2_set = 1;
+  td_task_complete(self);
+}
+
+// 池探针外层任务：恢复段跑在归属池线程上，首次调 JNI 应 attach，
+// 并在池线程上再创建一个任务（归属应是同一池线程编号）。
+static void c6_entry_pool_outer(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  int64_t v = td_task_await_register(g_c6_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  (void)v;
+  (void)td_jni_env();
+  g_c6_pool_thread1 = pthread_self();
+  g_c6_pool_started = 1;
+  void* nframe = c6_make_frame();
+  void* nested = td_task_new(nframe, c6_entry_pool_nested);
+  g_c6_nested_home = td_task_home_sched(nested);
+  c6_entry_pool_nested(nframe);  // 热启动第 0 段（登记后挂起）
+  td_task_finish(nested);
+  td_task_complete(self);
+}
+
+// 在 helper 线程（未知线程 → 归属工作池，轮询）上创建外层任务并
+// 热启动第 0 段。
+static void* c6_helper_create_outer(void* arg) {
+  (void)arg;
+  g_c6_helper_thread = pthread_self();
+  void* frame = c6_make_frame();
+  void* outer = td_task_new(frame, c6_entry_pool_outer);
+  g_c6_pool_outer = outer;
+  c6_entry_pool_outer(frame);
+  td_task_finish(outer);  // 挂起：无操作（D-61）
+  g_c6_helper_created = 1;
+  return NULL;
+}
+
+// 在另一线程上完成被等任务（跨线程投递）。
+static void* c6_helper_complete(void* arg) {
+  (void)arg;
+  td_task_complete(g_c6_awaited);
+  g_c6_b_done = 1;
+  return NULL;
+}
+
+// 独立线程探针：恢复段睡 500ms，与另一独立任务重叠执行。
+static void c6_entry_ded_a(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  int64_t v = td_task_await_register(g_c6_ded_awaited_a, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_ded_awaited_a)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  (void)v;
+  (void)td_jni_env();
+  g_c6_ded_thread_a = pthread_self();
+  clock_gettime(CLOCK_MONOTONIC, &g_c6_ded_start_a);
+  g_c6_ded_started_a = 1;
+  usleep(500000);
+  clock_gettime(CLOCK_MONOTONIC, &g_c6_ded_end_a);
+  g_c6_ded_done_a = 1;
+  td_task_complete(self);
+}
+
+static void c6_entry_ded_b(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  int64_t v = td_task_await_register(g_c6_ded_awaited_b, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_ded_awaited_b)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  (void)v;
+  (void)td_jni_env();
+  g_c6_ded_thread_b = pthread_self();
+  clock_gettime(CLOCK_MONOTONIC, &g_c6_ded_start_b);
+  g_c6_ded_started_b = 1;
+  usleep(500000);
+  clock_gettime(CLOCK_MONOTONIC, &g_c6_ded_end_b);
+  g_c6_ded_done_b = 1;
+  td_task_complete(self);
+}
+
+// 场景 I：运行中取消探针。恢复段睡 300ms（模拟长段）；主线在其
+// 睡眠中取消本任务。睡醒后读帧字段（帧必须仍有效——运行中取消不
+// 得释放帧，D-62），见取消标志后直接返回（不完成自己；任务已由
+// 取消置为终态，帧由 run_entry 跑后清理释放）。
+static void c6_entry_ded_c(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  int64_t v = td_task_await_register(g_c6_ded_awaited_c, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c6_ded_awaited_c)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  (void)v;
+  (void)td_jni_env();
+  g_c6_ded_started_c = 1;
+  usleep(300000);
+  // 帧必须仍有效：取消写进帧的标志（__state=-1、__cancelled=1）应
+  // 可读；旧实现会在此读到已释放的帧（use-after-free）。
+  g_c6_ded_c_state_read = c6_frame_i32(frame, TD_TASK_FRAME_STATE);
+  g_c6_ded_c_cancelled_read = ((char*)frame)[TD_TASK_FRAME_CANCELLED];
+  if (g_c6_ded_c_cancelled_read != 0) {
+    g_c6_ded_done_c = 1;
+    return;
+  }
+  g_c6_ded_done_c = 1;
+  td_task_complete(self);
+}
+
+static void test_task_scheduler_c6(void) {
+  // 取消码取值（S4-C9 (c)：负值，与用户码 >= 0、通用码 1 均不重叠）。
+  CHECK(TD_TASK_CANCELLED == -1);
+  CHECK(TD_TASK_CANCELLED < 0);
+  CHECK(TD_TASK_CANCELLED != 1);
+  // 空任务语义（D-60）：无任务可等，视同已决，不挂起。
+  CHECK(td_task_is_done(NULL) == 1);
+  CHECK(td_task_state(NULL) == -1);
+  CHECK(td_task_error_code(NULL) == 0);
+  CHECK(td_task_error_message(NULL) == NULL);
+  CHECK(td_task_home_sched(NULL) == -1);
+
+  // 池大小 = 在线 CPU 数（夹取 [1, 64]）。
+  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  if (cpus < 1) cpus = 4;
+  if (cpus > 64) cpus = 64;
+  CHECK(td_task_pool_size() == (int32_t)cpus);
+
+  // A. 前缀初值与归属（主线程创建 → UI 线程 0）；快值直接回值。
+  void* bframe = c6_make_frame();
+  void* b = td_task_new(bframe, c6_entry_noop);
+  CHECK(td_task_home_sched(b) == TD_TASK_HOME_UI);
+  CHECK(c6_frame_i32(bframe, TD_TASK_FRAME_STATE) == 0);
+  CHECK(c6_frame_ptr(bframe, TD_TASK_FRAME_TASK) == b);
+  CHECK(c6_frame_i32(bframe, TD_TASK_FRAME_ERR_CODE) == 0);
+  CHECK(c6_frame_ptr(bframe, TD_TASK_FRAME_ERR_MSG) == NULL);
+  CHECK(((char*)bframe)[TD_TASK_FRAME_CANCELLED] == 0);
+  CHECK(c6_frame_i32(bframe, TD_TASK_FRAME_HOME_SCHED) ==
+        TD_TASK_HOME_UI);
+  CHECK(td_task_is_done(b) == 0);
+  CHECK(td_task_state(b) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_error_code(b) == 0);
+  int64_t r42 = 42;
+  memcpy((char*)bframe + TD_TASK_FRAME_RESULT, &r42, 8);
+  td_task_complete(b);  // 结果已在帧 __result，不带结果参数（D-48）
+  CHECK(td_task_is_done(b) == 1);
+  CHECK(td_task_state(b) == TD_TASK_STATE_OK);
+  // 帧已由 complete 释放（此后不读 bframe）。
+  g_c6_awaited = b;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* wframe = c6_make_frame();
+  void* w = td_task_new(wframe, c6_entry_wait_int);
+  c6_entry_wait_int(wframe);  // 热启动第 0 段：已成功任务直接回值
+  CHECK(g_c6_wait_result == 42);
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(td_task_is_done(w) == 1);
+  CHECK(td_task_state(w) == TD_TASK_STATE_OK);
+  td_task_finish(w);  // 终态：释放帧（热启动调用点的责任，D-61）
+  CHECK(td_task_cancel(w) == 0);  // 已终态：取消是 no-op
+
+  // B. f32/f64 变体（D-53）：位模式断言（数值转换会算错）。
+  void* b32frame = c6_make_frame();
+  void* b32 = td_task_new(b32frame, c6_entry_noop);
+  float f32v = 1.5f;
+  memcpy((char*)b32frame + TD_TASK_FRAME_RESULT, &f32v, 4);
+  td_task_complete(b32);
+  g_c6_awaited = b32;
+  g_c6_wait_f32 = 0.0f;
+  void* w32frame = c6_make_frame();
+  void* w32 = td_task_new(w32frame, c6_entry_wait_f32);
+  c6_entry_wait_f32(w32frame);
+  CHECK(g_c6_wait_f32 == 1.5f);
+  CHECK(td_task_is_done(w32) == 1);
+  td_task_finish(w32);
+  void* b64frame = c6_make_frame();
+  void* b64 = td_task_new(b64frame, c6_entry_noop);
+  double f64v = 2.5;
+  memcpy((char*)b64frame + TD_TASK_FRAME_RESULT, &f64v, 8);
+  td_task_complete(b64);
+  g_c6_awaited = b64;
+  g_c6_wait_f64 = 0.0;
+  void* w64frame = c6_make_frame();
+  void* w64 = td_task_new(w64frame, c6_entry_wait_f64);
+  c6_entry_wait_f64(w64frame);
+  CHECK(g_c6_wait_f64 == 2.5);
+  CHECK(td_task_is_done(w64) == 1);
+  td_task_finish(w64);
+
+  // C. 失败传播：等待者得同一错误码/信息，并转失败态。
+  static TdString c6_err_msg = {NULL, 12, "演示错误"};
+  void* fbframe = c6_make_frame();
+  void* fb = td_task_new(fbframe, c6_entry_noop);
+  td_task_fail(fb, 42, &c6_err_msg);
+  CHECK(td_task_state(fb) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(fb) == 42);
+  CHECK(td_task_error_message(fb) == &c6_err_msg);
+  g_c6_awaited = fb;
+  void* fwframe = c6_make_frame();
+  void* fw = td_task_new(fwframe, c6_entry_wait_int);
+  c6_entry_wait_int(fwframe);  // 登记时直接传播，不挂起
+  CHECK(c6_frame_i32(fwframe, TD_TASK_FRAME_ERR_CODE) == 42);
+  CHECK(c6_frame_ptr(fwframe, TD_TASK_FRAME_ERR_MSG) == &c6_err_msg);
+  CHECK(td_task_is_done(fw) == 1);
+  CHECK(td_task_state(fw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(fw) == 42);
+  CHECK(td_task_error_message(fw) == &c6_err_msg);
+  td_task_finish(fw);
+
+  // D. 取消传播：等待者得取消（帧 __cancelled=1、err_code=-1）。
+  void* cbframe = c6_make_frame();
+  void* cb = td_task_new(cbframe, c6_entry_noop);
+  CHECK(td_task_cancel(cb) == 1);  // 首次取消成功
+  CHECK(td_task_cancel(cb) == 0);  // 重复取消是 no-op
+  CHECK(td_task_state(cb) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(cb) == TD_TASK_CANCELLED);
+  g_c6_awaited = cb;
+  void* cwframe = c6_make_frame();
+  void* cw = td_task_new(cwframe, c6_entry_wait_int);
+  c6_entry_wait_int(cwframe);
+  CHECK(((char*)cwframe)[TD_TASK_FRAME_CANCELLED] != 0);
+  CHECK(c6_frame_i32(cwframe, TD_TASK_FRAME_ERR_CODE) ==
+        TD_TASK_CANCELLED);
+  CHECK(td_task_state(cw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(cw) == TD_TASK_CANCELLED);
+  td_task_finish(cw);
+
+  // E. 归属投递：UI 线程创建的任务恢复在 UI 线程（本线程排空）。
+  void* ebframe = c6_make_frame();
+  void* eb = td_task_new(ebframe, c6_entry_noop);
+  int64_t e7 = 7;
+  memcpy((char*)ebframe + TD_TASK_FRAME_RESULT, &e7, 8);
+  g_c6_awaited = eb;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* ewframe = c6_make_frame();
+  void* ew = td_task_new(ewframe, c6_entry_wait_int);
+  c6_entry_wait_int(ewframe);  // 第 0 段：登记，未决，挂起
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(td_task_is_done(ew) == 0);
+  td_task_finish(ew);  // 挂起：无操作（D-61）
+  CHECK(td_task_is_done(ew) == 0);
+  g_c6_b_done = 0;
+  pthread_t completer;
+  CHECK(pthread_create(&completer, NULL, c6_helper_complete, NULL) == 0);
+  c6_wait_flag(&g_c6_b_done, 5000);
+  CHECK(g_c6_b_done == 1);
+  pthread_join(completer, NULL);
+  CHECK(td_task_is_done(eb) == 1);
+  // 恢复只入队、未内联执行：等待者尚未再跑，UI 队列深 1。
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(td_task_ui_queue_depth() == 1);
+  // 显式排空（宿主/无 looper 路径）：恢复在排空线程（= UI 线程）上跑。
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(g_c6_wait_result == 7);
+  CHECK(td_task_is_done(ew) == 1);
+  CHECK(pthread_equal(g_c6_wait_thread, pthread_self()));
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // F. 挂起中取消：取消返回 1，等待者以已取消完成；帧由取消直接
+  //    释放（挂起中，入口未在执行，D-62），不投递恢复；此后完成被
+  //    等任务不再唤醒等待者。
+  void* fb2frame = c6_make_frame();
+  void* fb2 = td_task_new(fb2frame, c6_entry_noop);
+  g_c6_awaited = fb2;
+  g_c6_wait_runs = 0;
+  void* fw2frame = c6_make_frame();
+  void* fw2 = td_task_new(fw2frame, c6_entry_wait_int);
+  c6_entry_wait_int(fw2frame);  // 登记，挂起
+  CHECK(g_c6_wait_runs == 1);
+  td_task_finish(fw2);  // 热启动调用点：挂起，置 suspended（D-62）
+  CHECK(td_task_cancel(fw2) == 1);
+  CHECK(td_task_state(fw2) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(fw2) == TD_TASK_CANCELLED);
+  CHECK(td_task_cancel(fw2) == 0);
+  // 无恢复投递（帧已由取消释放，入口不再运行）；排空后入口不重跑。
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(td_task_is_done(fw2) == 1);
+  // 被等任务完成：已摘掉的等待者不再被唤醒。
+  td_task_complete(fb2);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 1);
+
+  // G. 工作池：后台线程创建的任务归属池；恢复在同一池线程上；
+  //    池线程首次调 JNI 时 attach，停池退出时 detach。
+  g_get_env_ret = 0;
+  g_get_env_detach_nonmain = 1;  // 非主线程 GetEnv 报 -2 → attach
+  int attach_before = g_attach_count;
+  int detach_before = g_jni_detach_count;
+  void* gbframe = c6_make_frame();
+  void* gb = td_task_new(gbframe, c6_entry_noop);
+  g_c6_awaited = gb;
+  void* gb2frame = c6_make_frame();
+  void* gb2 = td_task_new(gb2frame, c6_entry_noop);
+  g_c6_awaited2 = gb2;
+  g_c6_helper_created = 0;
+  g_c6_pool_started = 0;
+  g_c6_pool_thread2_set = 0;
+  pthread_t helper;
+  CHECK(pthread_create(&helper, NULL, c6_helper_create_outer, NULL) == 0);
+  c6_wait_flag(&g_c6_helper_created, 5000);
+  CHECK(g_c6_helper_created == 1);
+  // 注意：此时不 join helper——它已退出但未 join（僵尸态），其
+  // pthread_t 在 join 前不会被复用；下面的比较（恢复线程不是
+  // helper 线程）依赖这一点。若先 join，池工作线程可能复用同一
+  // pthread_t 值，使比较误报。
+  // 外层任务已挂起（登记在 awaited 上），归属为某一池线程。
+  void* outer = g_c6_pool_outer;
+  int32_t outer_home = td_task_home_sched(outer);
+  CHECK(outer_home >= 1 && outer_home <= td_task_pool_size());
+  // 完成被等任务 → 恢复投递到归属池线程。
+  td_task_complete(gb);
+  c6_wait_flag(&g_c6_pool_started, 5000);
+  CHECK(g_c6_pool_started == 1);
+  // 恢复跑在池线程上（非主线程、非 helper 线程）。
+  CHECK(!pthread_equal(g_c6_pool_thread1, pthread_self()));
+  CHECK(!pthread_equal(g_c6_pool_thread1, g_c6_helper_thread));
+  // 嵌套任务归属同一池线程（在池线程上创建）。
+  CHECK(g_c6_nested_home == outer_home);
+  // 池线程已 attach（外层恢复段调了 td_jni_env）。
+  CHECK(g_attach_count - attach_before == 1);
+  // 嵌套任务的恢复也在同一池线程上（亲和）。
+  td_task_complete(gb2);
+  c6_wait_flag(&g_c6_pool_thread2_set, 5000);
+  CHECK(g_c6_pool_thread2_set == 1);
+  CHECK(pthread_equal(g_c6_pool_thread2, g_c6_pool_thread1));
+  CHECK(g_attach_count - attach_before == 1);  // 嵌套段用缓存 env
+  pthread_join(helper, NULL);  // 池线程身份已断言完，此刻才 join
+  // 停池：存量跑完（已跑完），线程退出并 detach；live 归 0。
+  td_task_pool_stop();
+  td_task_pool_wait_stopped();
+  CHECK(td_task_pool_live_workers() == 0);
+  CHECK(g_jni_detach_count - detach_before ==
+        g_attach_count - attach_before);
+  // 停池后可重复停/等（幂等）。
+  td_task_pool_stop();
+  td_task_pool_wait_stopped();
+  CHECK(td_task_pool_live_workers() == 0);
+
+  // H. 独立线程：两任务并行执行，各自独占线程；终态后线程回收。
+  void* dfa_frame = c6_make_frame();
+  void* dfa = td_task_new(dfa_frame, c6_entry_noop);
+  g_c6_ded_awaited_a = dfa;
+  void* dfb_frame = c6_make_frame();
+  void* dfb = td_task_new(dfb_frame, c6_entry_noop);
+  g_c6_ded_awaited_b = dfb;
+  void* da_frame = c6_make_frame();
+  void* da = td_task_new_dedicated(da_frame, c6_entry_ded_a);
+  void* db_frame = c6_make_frame();
+  void* db = td_task_new_dedicated(db_frame, c6_entry_ded_b);
+  int32_t home_a = td_task_home_sched(da);
+  int32_t home_b = td_task_home_sched(db);
+  CHECK(home_a > td_task_pool_size());
+  CHECK(home_b > td_task_pool_size());
+  CHECK(home_a != home_b);
+  // 热启动第 0 段（主线程上登记后挂起）。
+  g_c6_ded_started_a = 0;
+  g_c6_ded_started_b = 0;
+  g_c6_ded_done_a = 0;
+  g_c6_ded_done_b = 0;
+  c6_entry_ded_a(da_frame);
+  c6_entry_ded_b(db_frame);
+  td_task_finish(da);
+  td_task_finish(db);
+  int d_attach_before = g_attach_count;
+  int d_detach_before = g_jni_detach_count;
+  // 两被等任务都完成 → 两独立线程同时恢复。
+  td_task_complete(dfa);
+  td_task_complete(dfb);
+  c6_wait_flag(&g_c6_ded_started_a, 5000);
+  c6_wait_flag(&g_c6_ded_started_b, 5000);
+  CHECK(g_c6_ded_started_a == 1);
+  CHECK(g_c6_ded_started_b == 1);
+  // 并行进行中：两线程都存活（各睡 500ms，主线在 200ms 内轮询到）。
+  int live_waited = 0;
+  while (td_task_dedicated_live_count() != 2 && live_waited < 200) {
+    usleep(2000);
+    live_waited += 2;
+  }
+  CHECK(td_task_dedicated_live_count() == 2);
+  CHECK(!pthread_equal(g_c6_ded_thread_a, g_c6_ded_thread_b));
+  CHECK(!pthread_equal(g_c6_ded_thread_a, pthread_self()));
+  CHECK(!pthread_equal(g_c6_ded_thread_b, pthread_self()));
+  // 执行区间重叠（各睡 500ms，先后启动差远小于 500ms）。
+  c6_wait_flag(&g_c6_ded_done_a, 5000);
+  c6_wait_flag(&g_c6_ded_done_b, 5000);
+  CHECK(g_c6_ded_done_a == 1);
+  CHECK(g_c6_ded_done_b == 1);
+  CHECK(c6_timespec_before(&g_c6_ded_start_a, &g_c6_ded_end_b));
+  CHECK(c6_timespec_before(&g_c6_ded_start_b, &g_c6_ded_end_a));
+  // 终态后线程回收（轮询 live 归 0）。
+  int dead_waited = 0;
+  while (td_task_dedicated_live_count() != 0 && dead_waited < 5000) {
+    usleep(2000);
+    dead_waited += 2;
+  }
+  CHECK(td_task_dedicated_live_count() == 0);
+  CHECK(g_attach_count - d_attach_before == 2);
+  CHECK(g_jni_detach_count - d_detach_before == 2);
+
+  // I. 运行中取消（D-62）：段执行中取消不释放帧、不投递恢复；
+  //    段睡醒后读帧仍有效、见取消标志后返回，帧由跑后清理释放。
+  void* dfc_frame = c6_make_frame();
+  void* dfc = td_task_new(dfc_frame, c6_entry_noop);
+  g_c6_ded_awaited_c = dfc;
+  void* dc_frame = c6_make_frame();
+  void* dc = td_task_new_dedicated(dc_frame, c6_entry_ded_c);
+  CHECK(td_task_home_sched(dc) > td_task_pool_size());
+  g_c6_ded_started_c = 0;
+  g_c6_ded_done_c = 0;
+  c6_entry_ded_c(dc_frame);  // 热启动第 0 段（登记后挂起）
+  td_task_finish(dc);
+  int i_attach_before = g_attach_count;
+  int i_detach_before = g_jni_detach_count;
+  td_task_complete(dfc);  // 恢复投递到独立线程
+  c6_wait_flag(&g_c6_ded_started_c, 5000);
+  CHECK(g_c6_ded_started_c == 1);
+  usleep(100000);  // 段睡眠中（运行中）取消
+  CHECK(td_task_cancel(dc) == 1);
+  CHECK(td_task_state(dc) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(dc) == TD_TASK_CANCELLED);
+  // 运行中取消不投递恢复（入口自己在恢复点退出，不需要再跑一次）。
+  CHECK(td_task_ui_queue_depth() == 0);
+  c6_wait_flag(&g_c6_ded_done_c, 5000);
+  CHECK(g_c6_ded_done_c == 1);
+  // 睡醒后读到的帧字段是取消写的值（帧未被提前释放）。
+  CHECK(g_c6_ded_c_state_read == -1);
+  CHECK(g_c6_ded_c_cancelled_read != 0);
+  CHECK(td_task_is_done(dc) == 1);
+  int i_dead_waited = 0;
+  while (td_task_dedicated_live_count() != 0 && i_dead_waited < 5000) {
+    usleep(2000);
+    i_dead_waited += 2;
+  }
+  CHECK(td_task_dedicated_live_count() == 0);
+  CHECK(g_attach_count - i_attach_before == 1);
+  CHECK(g_jni_detach_count - i_detach_before == 1);
+
+  // 收尾：恢复 fake JNI 缺省，重置调度器状态（池已停，幂等）。
+  g_get_env_detach_nonmain = 0;
+  g_get_env_ret = 0;
+  td_test_reset_tasks();
+}
+
+// C7：长段探针（运行中取消，场景 N）：睡 200ms 模拟长段，睡醒后见
+// 取消标志即返回（不完成任务）。g_c7_long_reached 置位表示段跑到了
+// 检查点（未被中途打断）；取消只置标志，不中断段的执行。
+static int g_c7_long_reached;
+static void c7_entry_long_segment(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  usleep(200000);
+  g_c7_long_reached = 1;
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  td_task_complete(self);
+}
+
+static void* c7_helper_run_entry(void* arg) {
+  c7_entry_long_segment((void*)arg);
+  return NULL;
+}
+
+// 第 4 阶段 C7：取消与错误传播（设计稿 §5；S4-C1 (a1)+(b1)+(c1)、
+// S4-C2 (a1)+(b1)）。场景 J–M 只用 UI 归属任务（主线程创建、显式
+// 排空恢复队列），不依赖工作池；场景 N 用裸线程跑长段入口。C6 已
+// 覆盖快路径（登记时直接传播：场景 C/D）与挂起中取消（F）、运行中
+// 取消的帧安全（I）；此处覆盖慢速路径（挂起后才失败/取消）与取消
+// 优先、陈旧恢复、运行中段跑完才停。
+static void test_coro_cancel_error_c7(void) {
+  static TdString c7_err_msg = {NULL, 12, "演示错误"};
+
+  // J. 慢速路径错误传播：等待者挂起后，被等任务才失败 42 → 等待者
+  //    以同一错误码/信息失败，`等待` 后代码不执行（g_c6_wait_result
+  //    仍为 0——入口在登记后查帧标志即返回）。
+  void* jaframe = c6_make_frame();
+  void* ja = td_task_new(jaframe, c6_entry_noop);
+  g_c6_awaited = ja;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* jwframe = c6_make_frame();
+  void* jw = td_task_new(jwframe, c6_entry_wait_int);
+  c6_entry_wait_int(jwframe);  // 登记，挂起
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(td_task_is_done(jw) == 0);
+  td_task_finish(jw);  // 挂起，置 suspended（D-62）
+  td_task_fail(ja, 42, &c7_err_msg);
+  CHECK(td_task_state(ja) == TD_TASK_STATE_FAILED);
+  // 恢复只入队、未内联执行。
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(g_c6_wait_result == 0);  // `等待` 后代码未执行
+  CHECK(td_task_is_done(jw) == 1);
+  CHECK(td_task_state(jw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(jw) == 42);
+  CHECK(td_task_error_message(jw) == &c7_err_msg);
+  // 已失败任务上取消返假（S4-C1 (b1)），终态不变。
+  CHECK(td_task_cancel(jw) == 0);
+  CHECK(td_task_state(jw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(jw) == 42);
+  td_task_finish(jw);
+
+  // K. 慢速路径取消传播：等待者挂起后，被等任务才被取消 → 等待者
+  //    以已取消完成（取消码 -1），`等待` 后代码不执行。
+  void* kaframe = c6_make_frame();
+  void* ka = td_task_new(kaframe, c6_entry_noop);
+  g_c6_awaited = ka;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* kwframe = c6_make_frame();
+  void* kw = td_task_new(kwframe, c6_entry_wait_int);
+  c6_entry_wait_int(kwframe);  // 登记，挂起
+  td_task_finish(kw);
+  CHECK(td_task_cancel(ka) == 1);
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(g_c6_wait_result == 0);
+  CHECK(td_task_state(kw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(kw) == TD_TASK_CANCELLED);
+  CHECK(td_task_cancel(kw) == 0);  // 重复取消返假（S4-C1 (c1)）
+  td_task_finish(kw);
+
+  // L. 取消优先于失败（S4-C2 (a1)）：等待者先被取消（已取消完成），
+  //    再失败被等任务 → 等待者仍为已取消（取消码 -1），不转为失败；
+  //    且不再有恢复投递。
+  void* laframe = c6_make_frame();
+  void* la = td_task_new(laframe, c6_entry_noop);
+  g_c6_awaited = la;
+  g_c6_wait_runs = 0;
+  void* lwframe = c6_make_frame();
+  void* lw = td_task_new(lwframe, c6_entry_wait_int);
+  c6_entry_wait_int(lwframe);  // 登记，挂起
+  td_task_finish(lw);
+  CHECK(td_task_cancel(lw) == 1);
+  CHECK(td_task_state(lw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(lw) == TD_TASK_CANCELLED);
+  td_task_fail(la, 42, &c7_err_msg);  // 被等任务随后失败
+  CHECK(td_task_state(la) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_ui_queue_depth() == 0);  // 已摘掉，无恢复投递
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 1);  // 入口不重跑
+  CHECK(td_task_state(lw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(lw) == TD_TASK_CANCELLED);
+  td_task_finish(lw);
+
+  // M. 陈旧恢复：被等任务完成、恢复已入队后才取消等待者 → 取消
+  //    成功，排空时入口不重跑（不崩、不取已释放的帧）。
+  void* maframe = c6_make_frame();
+  void* ma = td_task_new(maframe, c6_entry_noop);
+  int64_t m7 = 7;
+  memcpy((char*)maframe + TD_TASK_FRAME_RESULT, &m7, 8);
+  g_c6_awaited = ma;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* mwframe = c6_make_frame();
+  void* mw = td_task_new(mwframe, c6_entry_wait_int);
+  c6_entry_wait_int(mwframe);  // 登记，挂起
+  td_task_finish(mw);
+  td_task_complete(ma);
+  CHECK(td_task_ui_queue_depth() == 1);  // 恢复已入队
+  CHECK(td_task_cancel(mw) == 1);        // 入队后取消
+  CHECK(td_task_state(mw) == TD_TASK_STATE_CANCELLED);
+  td_task_drain_ui_resumes();  // 陈旧投递：run_entry 见终态即返回
+  CHECK(g_c6_wait_runs == 1);
+  CHECK(g_c6_wait_result == 0);
+  CHECK(td_task_state(mw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(mw);
+
+  // N. 运行中段不受取消影响（跑完当前段才停）：长段入口在另一线程
+  //    上睡 200ms，主线在段执行中取消（返 1）；段睡满后见标志返回，
+  //    不完成任务（仍为已取消），且段确实跑到了检查点。
+  void* nframe = c6_make_frame();
+  void* nt = td_task_new(nframe, c7_entry_long_segment);
+  g_c7_long_reached = 0;
+  struct timespec n_start, n_end;
+  clock_gettime(CLOCK_MONOTONIC, &n_start);
+  pthread_t nth;
+  CHECK(pthread_create(&nth, NULL, c7_helper_run_entry, nframe) == 0);
+  usleep(50000);  // 段睡眠中（运行中）取消
+  CHECK(td_task_cancel(nt) == 1);
+  CHECK(td_task_state(nt) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(nt) == TD_TASK_CANCELLED);
+  pthread_join(nth, NULL);
+  clock_gettime(CLOCK_MONOTONIC, &n_end);
+  int64_t n_elapsed_ms = (n_end.tv_sec - n_start.tv_sec) * 1000 +
+                         (n_end.tv_nsec - n_start.tv_nsec) / 1000000;
+  CHECK(n_elapsed_ms >= 150);  // 段睡满 200ms，未被中途打断
+  CHECK(g_c7_long_reached == 1);  // 段跑到了检查点
+  CHECK(td_task_state(nt) == TD_TASK_STATE_CANCELLED);  // 未完成
+  td_task_finish(nt);  // 终态：释放帧
+
+  td_test_reset_tasks();
+}
+
+// D-INT-103：== on 文本 is content equality (td_string_eq), not a
+// pointer compare. Two TdString objects with identical contents but
+// different allocations must compare equal; the old generic IrOp::Eq
+// pointer compare returned false for them (V-C4's
+// `任务.错误信息 == "演示错误"` could never pass).
+static void test_string_eq_dint103(void) {
+  static TdString a = {NULL, 12, "演示错误"};
+  static TdString b = {NULL, 12, "演示错误"};
+  static TdString c = {NULL, 15, "演示错误！"};
+  static TdString d = {NULL, 6, "演示"};
+  static TdString e = {NULL, 0, ""};
+  CHECK(td_string_eq(&a, &b) == 1);  // same content, different objects
+  CHECK(td_string_eq(&a, &a) == 1);  // same object
+  CHECK(td_string_eq(&a, &c) == 0);  // different content, same prefix
+  CHECK(td_string_eq(&a, &d) == 0);  // different length
+  CHECK(td_string_eq(&a, NULL) == 0);  // NULL is empty, a is not
+  CHECK(td_string_eq(NULL, NULL) == 1);  // both empty
+  CHECK(td_string_eq(NULL, &e) == 1);  // NULL vs empty string
+  CHECK(td_string_eq(&a, &e) == 0);
+}
+// (a1)+(b1)；契约见 DEVIATIONS.md D-66）。组键用静态地址充当 Tie
+// 任务组 对象指针（运行时只比较、不解引用）。场景只用 UI 归属任务
+// （主线程创建、显式排空恢复队列），不依赖工作池；D2 用裸线程跑
+// 长段入口（复用 C7 探针）。
+static char c8_group_a, c8_group_b, c8_group_b2, c8_group_c, c8_group_d,
+    c8_group_d2, c8_group_e, c8_group_e2, c8_group_e3, c8_group_e4,
+    c8_group_f, c8_group_f2, c8_group_g, c8_group_h, c8_group_never;
+
+static void test_coro_task_group_c8(void) {
+  static TdString c8_err_42 = {NULL, 12, "演示错误"};
+  static TdString c8_err_77 = {NULL, 12, "第二错误"};
+
+  // A. 组等待全部成功：两成员都完成才恢复等待者。
+  void* am1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* am2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_a, am1);
+  td_task_group_start(&c8_group_a, am2);
+  void* aall = td_task_group_all_done(&c8_group_a);
+  CHECK(td_task_is_done(aall) == 0);
+  g_c6_awaited = aall;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* awframe = c6_make_frame();
+  void* aw = td_task_new(awframe, c6_entry_wait_int);
+  c6_entry_wait_int(awframe);  // 登记，挂起
+  td_task_finish(aw);
+  CHECK(td_task_is_done(aw) == 0);
+  td_task_complete(am1);
+  CHECK(td_task_is_done(aall) == 0);  // 还有 am2 未完成
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_complete(am2);
+  CHECK(td_task_state(aall) == TD_TASK_STATE_OK);
+  CHECK(td_task_is_done(aall) == 1);
+  CHECK(td_task_ui_queue_depth() == 1);  // 等待者恢复已入队
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(td_task_state(aw) == TD_TASK_STATE_OK);
+  td_task_finish(aw);
+
+  // G. 两次 全部完成 各得一个任务，都按同一结果完成。
+  void* gm1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* gm2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_g, gm1);
+  td_task_group_start(&c8_group_g, gm2);
+  void* gall1 = td_task_group_all_done(&c8_group_g);
+  void* gall2 = td_task_group_all_done(&c8_group_g);
+  CHECK(gall1 != NULL && gall2 != NULL && gall1 != gall2);
+  CHECK(td_task_is_done(gall1) == 0 && td_task_is_done(gall2) == 0);
+  td_task_complete(gm1);
+  CHECK(td_task_is_done(gall1) == 0 && td_task_is_done(gall2) == 0);
+  td_task_complete(gm2);
+  CHECK(td_task_state(gall1) == TD_TASK_STATE_OK);
+  CHECK(td_task_state(gall2) == TD_TASK_STATE_OK);
+
+  // B1. 首个失败（按完成顺序第一个）：m1 先失败 42，m2 后失败 77
+  //     → 等待者以 42/“演示错误”失败。
+  void* b1m1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* b1m2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_b, b1m1);
+  td_task_group_start(&c8_group_b, b1m2);
+  void* b1all = td_task_group_all_done(&c8_group_b);
+  g_c6_awaited = b1all;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* b1wframe = c6_make_frame();
+  void* b1w = td_task_new(b1wframe, c6_entry_wait_int);
+  c6_entry_wait_int(b1wframe);  // 登记，挂起
+  td_task_finish(b1w);
+  td_task_fail(b1m1, 42, &c8_err_42);
+  CHECK(td_task_is_done(b1all) == 0);  // b1m2 未完成
+  td_task_fail(b1m2, 77, &c8_err_77);
+  CHECK(td_task_state(b1all) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(b1all) == 42);
+  CHECK(td_task_error_message(b1all) == &c8_err_42);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(g_c6_wait_result == 0);  // `等待` 后代码未执行
+  CHECK(td_task_state(b1w) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(b1w) == 42);
+  CHECK(td_task_error_message(b1w) == &c8_err_42);
+  td_task_finish(b1w);
+
+  // B2. 完成顺序反过来：m2 先失败 77，m1 后失败 42 → 以 77 失败。
+  void* b2m1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* b2m2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_b2, b2m1);
+  td_task_group_start(&c8_group_b2, b2m2);
+  void* b2all = td_task_group_all_done(&c8_group_b2);
+  td_task_fail(b2m2, 77, &c8_err_77);
+  CHECK(td_task_is_done(b2all) == 0);
+  td_task_fail(b2m1, 42, &c8_err_42);
+  CHECK(td_task_state(b2all) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(b2all) == 77);
+  CHECK(td_task_error_message(b2all) == &c8_err_77);
+
+  // C. 成员取消 → 等待者以已取消完成（取消码 -1）。
+  void* cm1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* cm2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_c, cm1);
+  td_task_group_start(&c8_group_c, cm2);
+  void* call = td_task_group_all_done(&c8_group_c);
+  g_c6_awaited = call;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* cwframe = c6_make_frame();
+  void* cw = td_task_new(cwframe, c6_entry_wait_int);
+  c6_entry_wait_int(cwframe);  // 登记，挂起
+  td_task_finish(cw);
+  CHECK(td_task_cancel(cm1) == 1);
+  CHECK(td_task_is_done(call) == 0);  // cm2 未完成
+  td_task_complete(cm2);
+  CHECK(td_task_state(call) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(call) == TD_TASK_CANCELLED);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(g_c6_wait_result == 0);
+  CHECK(td_task_state(cw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(cw) == TD_TASK_CANCELLED);
+  td_task_finish(cw);
+
+  // D1. 取消全部只置标志即返回（S4-C12 (a1)）：挂起中的成员与
+  //     全部完成任务在返回时已是已取消态，但等待者只入队、须排空
+  //     （恢复点）才感知——排空前等待者未重跑。
+  void* dm1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* dm2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_d, dm1);
+  td_task_group_start(&c8_group_d, dm2);
+  void* dall = td_task_group_all_done(&c8_group_d);
+  g_c6_awaited = dall;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* dwframe = c6_make_frame();
+  void* dw = td_task_new(dwframe, c6_entry_wait_int);
+  c6_entry_wait_int(dwframe);  // 登记，挂起
+  td_task_finish(dw);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_group_cancel_all(&c8_group_d);
+  CHECK(td_task_state(dm1) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_state(dm2) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_state(dall) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(dall) == TD_TASK_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 1);  // 等待者只入队，未重跑
+  CHECK(g_c6_wait_runs == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(td_task_state(dw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(dw) == TD_TASK_CANCELLED);
+  td_task_finish(dw);
+
+  // D2. 取消全部不等运行中段：长段入口在另一线程睡 200ms，
+  //     取消全部立即返回（< 150ms），段睡满后才到检查点停。
+  void* dnframe = c6_make_frame();
+  void* dn = td_task_new(dnframe, c7_entry_long_segment);
+  td_task_group_start(&c8_group_d2, dn);
+  g_c7_long_reached = 0;
+  pthread_t dnth;
+  CHECK(pthread_create(&dnth, NULL, c7_helper_run_entry, dnframe) == 0);
+  usleep(50000);  // 段睡眠中（运行中）取消
+  struct timespec d_start, d_end;
+  clock_gettime(CLOCK_MONOTONIC, &d_start);
+  td_task_group_cancel_all(&c8_group_d2);
+  clock_gettime(CLOCK_MONOTONIC, &d_end);
+  int64_t d_cancel_ms = (d_end.tv_sec - d_start.tv_sec) * 1000 +
+                        (d_end.tv_nsec - d_start.tv_nsec) / 1000000;
+  CHECK(d_cancel_ms < 150);  // 取消全部不等长段跑完
+  CHECK(td_task_state(dn) == TD_TASK_STATE_CANCELLED);
+  CHECK(g_c7_long_reached == 0);  // 段尚未跑到检查点
+  pthread_join(dnth, NULL);
+  CHECK(g_c7_long_reached == 1);  // 段睡满后跑到检查点才停
+  CHECK(td_task_state(dn) == TD_TASK_STATE_CANCELLED);
+  td_task_finish(dn);
+
+  // E1. 空组：全部完成 立即完成（等待它不挂起）。
+  void* eall = td_task_group_all_done(&c8_group_e);
+  CHECK(td_task_state(eall) == TD_TASK_STATE_OK);
+  CHECK(td_task_is_done(eall) == 1);
+
+  // E2. 组离开作用域任务继续运行：登记成员后丢掉组指针（局部变量
+  //     置空，模拟 Tie 作用域退出——注册表不随作用域释放），成员
+  //     仍能完成；事后用原指针取 全部完成，仍按成员结果完成。
+  void* e2g = &c8_group_e2;
+  void* e2m1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* e2m2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(e2g, e2m1);
+  td_task_group_start(e2g, e2m2);
+  void* e2holder = e2g;
+  e2g = NULL;  // 离开作用域：组指针丢掉（注册表仍在）
+  td_task_complete(e2m1);
+  td_task_complete(e2m2);
+  void* e2all = td_task_group_all_done(e2holder);
+  CHECK(td_task_state(e2all) == TD_TASK_STATE_OK);
+
+  // E3. 登记时已终态的成员：按登记顺序记首个结果。h1 先登记（42），
+  //     h2 后登记（77，失败在先）→ 以登记顺序第一个 42 失败。
+  void* e3m = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_complete(e3m);  // 注册前已完成
+  td_task_group_start(&c8_group_e3, e3m);
+  void* e3all = td_task_group_all_done(&c8_group_e3);
+  CHECK(td_task_state(e3all) == TD_TASK_STATE_OK);
+  void* e4m1 = td_task_new(c6_make_frame(), c6_entry_noop);
+  void* e4m2 = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_fail(e4m2, 77, &c8_err_77);  // h2 先失败（但后登记）
+  td_task_fail(e4m1, 42, &c8_err_42);
+  td_task_group_start(&c8_group_e4, e4m1);
+  td_task_group_start(&c8_group_e4, e4m2);
+  void* e4all = td_task_group_all_done(&c8_group_e4);
+  CHECK(td_task_state(e4all) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(e4all) == 42);
+  CHECK(td_task_error_message(e4all) == &c8_err_42);
+
+  // F. 重复/跨组登记与 NULL 防御：同组重复是无操作，跨组忽略；
+  //    全部完成(NULL) 回 NULL，取消全部(NULL/空组) 是无操作。
+  void* fm = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_f, fm);
+  td_task_group_start(&c8_group_f, fm);   // 同组重复：无操作
+  td_task_group_start(&c8_group_f2, fm);  // 跨组：忽略
+  td_task_complete(fm);
+  void* fall = td_task_group_all_done(&c8_group_f);
+  CHECK(td_task_state(fall) == TD_TASK_STATE_OK);
+  void* fall2 = td_task_group_all_done(&c8_group_f2);
+  CHECK(td_task_state(fall2) == TD_TASK_STATE_OK);  // 空组（fm 未登记进来）
+  td_task_group_start(NULL, fm);
+  td_task_group_start(&c8_group_f, NULL);
+  CHECK(td_task_group_all_done(NULL) == NULL);
+  td_task_group_cancel_all(NULL);
+  td_task_group_cancel_all(&c8_group_never);
+
+  // H. 直接取消 全部完成 任务：等待者按取消传播；组随后完成时
+  //    跳过已终态的待决任务，不崩。
+  void* hm = td_task_new(c6_make_frame(), c6_entry_noop);
+  td_task_group_start(&c8_group_h, hm);
+  void* hall = td_task_group_all_done(&c8_group_h);
+  g_c6_awaited = hall;
+  g_c6_wait_result = 0;
+  g_c6_wait_runs = 0;
+  void* hwframe = c6_make_frame();
+  void* hw = td_task_new(hwframe, c6_entry_wait_int);
+  c6_entry_wait_int(hwframe);  // 登记，挂起
+  td_task_finish(hw);
+  CHECK(td_task_cancel(hall) == 1);
+  CHECK(td_task_state(hall) == TD_TASK_STATE_CANCELLED);
+  td_task_drain_ui_resumes();
+  CHECK(g_c6_wait_runs == 2);
+  CHECK(td_task_state(hw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(hw) == TD_TASK_CANCELLED);
+  td_task_finish(hw);
+  td_task_complete(hm);  // 组完成时跳过已终态的 hall，不崩
+  CHECK(td_task_state(hall) == TD_TASK_STATE_CANCELLED);
+
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 C9：平台任务形态——权限（设计稿 §8.2、§9.2；决策
+// S4-C5 (a)、S4-C6 (a)；契约见 DEVIATIONS.md D-69–D-71）。场景只用
+// UI 归属任务（主线程创建、显式排空恢复队列），不依赖工作池；回调
+// 线程 ≠ 执行线程场景用裸 pthread 调分发器。
+static void* g_c9_awaited;
+static void* g_c9_wait_result;
+static int g_c9_wait_runs;
+static pthread_t g_c9_wait_thread;
+static int g_c9_dispatch_done;
+static int32_t g_c9_dispatch_on_ui;
+
+// 指针值等待者（与 c6_entry_wait_int 同款，只把结果位当指针存下）。
+static void c9_entry_wait_ptr(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  ++g_c9_wait_runs;
+  g_c9_wait_thread = pthread_self();
+  int64_t v = td_task_await_register(g_c9_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_c9_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_c9_wait_result = (void*)(intptr_t)v;
+  td_task_complete(self);
+}
+
+// 挂起一个指针值等待者（主线程创建、UI 归属），返回等待者任务。
+static void* c9_suspend_ptr_waiter(void* awaited) {
+  g_c9_awaited = awaited;
+  g_c9_wait_result = NULL;
+  g_c9_wait_runs = 0;
+  void* frame = c6_make_frame();
+  void* w = td_task_new(frame, c9_entry_wait_ptr);
+  c9_entry_wait_ptr(frame);  // 登记，挂起
+  td_task_finish(w);
+  return w;
+}
+
+static int c9_result_byte(void* result, int off) {
+  return result != NULL ? (int)((char*)result)[off] : -1;
+}
+
+static void* c9_helper_dispatch(void* arg) {
+  (void)arg;
+  g_c9_dispatch_on_ui = td_task_on_ui_thread();
+  td_task_dispatch_permission_result(9001, 1, 0);
+  g_c9_dispatch_done = 1;
+  return NULL;
+}
+
+static void test_coro_permission_task_c9(void) {
+  td_test_reset_tasks();
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  void* env = g_fake_jni_env_obj;
+  TdString perm = make_td_string("android.permission.CAMERA");
+  TdString cls = make_class_name("示例.应用.主窗口");
+
+  // A. 登记表：注册/查/摘、重复拒绝（不覆盖）、查不到返 NULL、满拒。
+  void* ra = td_task_new_platform();
+  void* rb = td_task_new_platform();
+  CHECK(td_task_registry_register(100, ra) == 1);
+  CHECK(td_task_registry_lookup(100) == ra);
+  CHECK(td_task_registry_register(100, rb) == 0);  // 重复，不覆盖
+  CHECK(td_task_registry_lookup(100) == ra);
+  CHECK(td_task_registry_lookup(999) == NULL);
+  td_task_registry_remove(100);
+  CHECK(td_task_registry_lookup(100) == NULL);
+  td_task_registry_remove(100);  // 未登记时无操作，不崩
+  void* fill[32];
+  for (int i = 0; i < 32; ++i) {
+    fill[i] = td_task_new_platform();
+    CHECK(td_task_registry_register(1000 + i, fill[i]) == 1);
+  }
+  void* extra = td_task_new_platform();
+  CHECK(td_task_registry_register(2000, extra) == 0);  // 满
+  for (int i = 0; i < 32; ++i) td_task_registry_remove(1000 + i);
+
+  // B. 占位任务 + 以值完成：等待者经 `等待` 取到结果指针。
+  void* bt = td_task_new_platform();
+  CHECK(td_task_registry_register(3001, bt) == 1);
+  void* bw = c9_suspend_ptr_waiter(bt);
+  CHECK(g_c9_wait_runs == 1);
+  CHECK(td_task_is_done(bw) == 0);
+  char* bresult = (char*)td_alloc(TD_PERMISSION_RESULT_SIZE);
+  memset(bresult, 0, TD_PERMISSION_RESULT_SIZE);
+  bresult[TD_PERMISSION_RESULT_GRANTED_OFF] = 1;
+  td_task_complete_with_result(bt, (int64_t)(intptr_t)bresult);
+  CHECK(td_task_state(bt) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(3001) == NULL);  // 终态注销
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == bresult);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_OK);
+  td_task_finish(bw);
+
+  // C. 分发构造的结果对象布局：四组合的 @8/@9 字段（D-69）。
+  //    分发在 UI 线程（主线程）上，D-70 条件排空使等待者在分发内
+  //    同步恢复——分发返回时等待者已跑完。
+  static const int c9_combos[4][2] = {{1, 0}, {0, 0}, {0, 1}, {1, 1}};
+  for (int i = 0; i < 4; ++i) {
+    void* ct = td_task_new_platform();
+    CHECK(td_task_registry_register(3100 + i, ct) == 1);
+    void* cw = c9_suspend_ptr_waiter(ct);
+    td_task_dispatch_permission_result(3100 + i, c9_combos[i][0],
+                                      c9_combos[i][1]);
+    CHECK(g_c9_wait_runs == 2);  // 已在分发内排空恢复
+    CHECK(td_task_state(cw) == TD_TASK_STATE_OK);
+    CHECK(c9_result_byte(g_c9_wait_result,
+                         TD_PERMISSION_RESULT_GRANTED_OFF) ==
+          c9_combos[i][0]);
+    CHECK(c9_result_byte(g_c9_wait_result,
+                         TD_PERMISSION_RESULT_PERMANENT_OFF) ==
+          c9_combos[i][1]);
+    CHECK(td_task_registry_lookup(3100 + i) == NULL);
+    td_task_finish(cw);
+  }
+
+  // D. 回调线程 ≠ 执行线程：等待者 UI 归属（主线程创建），另一线程
+  //    调分发器；恢复只入队不内联执行，主线程排空后等待者在主线程
+  //    上跑（D-70 方案 (ii)，R-C7）。
+  void* dt = td_task_new_platform();
+  CHECK(td_task_registry_register(9001, dt) == 1);
+  void* dw = c9_suspend_ptr_waiter(dt);
+  CHECK(td_task_ui_queue_depth() == 0);
+  g_c9_dispatch_done = 0;
+  g_c9_dispatch_on_ui = -1;
+  pthread_t dispatcher;
+  CHECK(pthread_create(&dispatcher, NULL, c9_helper_dispatch, NULL) == 0);
+  c6_wait_flag(&g_c9_dispatch_done, 5000);
+  CHECK(g_c9_dispatch_done == 1);
+  pthread_join(dispatcher, NULL);
+  CHECK(g_c9_dispatch_on_ui == 0);  // 分发线程不是 UI 线程，不排空
+  CHECK(td_task_state(dt) == TD_TASK_STATE_OK);
+  CHECK(g_c9_wait_runs == 1);  // 恢复只入队、未内联执行
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();  // 主线程（= UI 线程）排空
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(pthread_equal(g_c9_wait_thread, pthread_self()));
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_GRANTED_OFF) == 1);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_PERMANENT_OFF) == 0);
+  CHECK(td_task_state(dw) == TD_TASK_STATE_OK);
+  td_task_finish(dw);
+
+  // E. 未知请求码分发：丢弃并打日志，不崩溃、不入队。
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_dispatch_permission_result(4242, 1, 0);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // F. 取消后分发丢弃：取消注销登记；取消被等任务会投递一次恢复
+  //    （与直接取消等待者不同，见 C6 场景 F 的注释），排空后等待者
+  //    以已取消完成；随后到达的回调查不到任务，不崩溃、不再唤醒。
+  void* ft = td_task_new_platform();
+  CHECK(td_task_registry_register(3201, ft) == 1);
+  void* fw = c9_suspend_ptr_waiter(ft);
+  CHECK(td_task_cancel(ft) == 1);
+  CHECK(td_task_registry_lookup(3201) == NULL);
+  CHECK(td_task_ui_queue_depth() == 1);  // 等待者的恢复已入队
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(fw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(fw) == TD_TASK_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_dispatch_permission_result(3201, 1, 0);  // 陈旧回调，丢弃
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(fw);
+
+  // G. td_request_permission_task 的 fake-JNI 路径（与
+  //    test_permission_builtins 同款 fake 夹具）：已授予 → 任务立即
+  //    以 {真, 假} 完成，事件同步触发；未授予 → 任务挂起 + 请求发出
+  //    + 登记表有条目，随后 td_on_permission_result 回调以值完成；
+  //    请求表满 → 任务立即以通用码 1 失败。
+  //    fake 活动（td_activity_jobject 经 td_input_init 的 fallback
+  //    见 FAKE_ACTIVITY_OBJ，供永久拒绝的 rationale 判定用）。
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  td_event_register(h1, &cls, 5, (void*)handler_record);
+  // test_request_table 的满表子测留了 16 条待决请求（码 200..215，
+  // 从不摘除）；任务形态的申请须先占表位，故先腾空，G 末尾再原样
+  // 补回（不改套件既有的全局状态）。
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    td_request_remove(TD_REQUEST_PERMISSION, 200 + i);
+
+  // G1. 已授予：无请求发出、无登记残留，事件同步触发一次。
+  g_call_int_ret = 0;  // PERMISSION_GRANTED
+  g_call_void_count = 0;
+  g_h_calls = 0;
+  void* g1 = td_request_permission_task(h1, &perm, 5, 7001);
+  CHECK(g1 != NULL);
+  CHECK(td_task_state(g1) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(7001) == NULL);
+  CHECK(g_call_void_count == 0);
+  CHECK(g_h_calls == 1);  // 事件同步触发
+  CHECK(g_h_args[1] == 1 && g_h_args[2] == 0);
+  void* g1w = c9_suspend_ptr_waiter(g1);  // 已终态：直接取到值
+  CHECK(g_c9_wait_runs == 1);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_GRANTED_OFF) == 1);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_PERMANENT_OFF) == 0);
+  td_task_finish(g1w);
+
+  // G2. 未授予 → 挂起；回调拒绝 + 永久拒绝 → 任务以 (0, 1) 完成，
+  //     事件与任务同一回调到达（事件先行）。
+  g_call_int_ret = -1;  // PERMISSION_DENIED
+  g_call_void_count = 0;
+  g_new_object_array_count = 0;
+  g_h_calls = 0;
+  void* g2 = td_request_permission_task(h1, &perm, 5, 7002);
+  CHECK(g2 != NULL);
+  CHECK(td_task_is_done(g2) == 0);
+  CHECK(td_task_registry_lookup(7002) == g2);
+  CHECK(g_call_void_count == 1);  // requestPermissions 已发出
+  CHECK(g_call_void_arg1 == 7002);
+  void* g2w = c9_suspend_ptr_waiter(g2);
+  g_grant_elems[0] = -1;  // PERMISSION_DENIED
+  g_call_boolean_ret = 0;  // shouldShow... == false → 永久拒绝
+  g_h_calls = 0;
+  td_on_permission_result(env, NULL, 0, 7002, FAKE_CLASS_OBJ,
+                          FAKE_CLASS_OBJ);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_args[1] == 0 && g_h_args[2] == 1);  // 事件侧 (拒绝, 永久)
+  CHECK(td_task_state(g2) == TD_TASK_STATE_OK);  // 拒绝不算任务失败
+  CHECK(td_task_registry_lookup(7002) == NULL);
+  CHECK(g_c9_wait_runs == 2);  // 回调在 UI 线程，分发内已排空
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_GRANTED_OFF) == 0);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_PERMANENT_OFF) == 1);
+  td_task_finish(g2w);
+
+  // G3. 未授予 → 挂起；回调授予 → 任务以 (1, 0) 完成。
+  g_call_int_ret = -1;
+  g_call_void_count = 0;
+  void* g3 = td_request_permission_task(h1, &perm, 5, 7003);
+  CHECK(g3 != NULL);
+  CHECK(td_task_is_done(g3) == 0);
+  void* g3w = c9_suspend_ptr_waiter(g3);
+  g_grant_elems[0] = 0;  // PERMISSION_GRANTED
+  g_h_calls = 0;
+  td_on_permission_result(env, NULL, 0, 7003, FAKE_CLASS_OBJ,
+                          FAKE_CLASS_OBJ);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_args[1] == 1 && g_h_args[2] == 0);
+  CHECK(td_task_state(g3) == TD_TASK_STATE_OK);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_GRANTED_OFF) == 1);
+  CHECK(c9_result_byte(g_c9_wait_result,
+                       TD_PERMISSION_RESULT_PERMANENT_OFF) == 0);
+  td_task_finish(g3w);
+
+  // G4. 请求表满 → 申请发不出去，任务立即以通用码 1 失败，不挂起。
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    CHECK(td_request_register(TD_REQUEST_PERMISSION, 8000 + i, h1, 5) == 1);
+  g_call_void_count = 0;
+  void* g4 = td_request_permission_task(h1, &perm, 5, 7004);
+  CHECK(g4 != NULL);
+  CHECK(td_task_state(g4) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(g4) == 1);
+  CHECK(td_task_registry_lookup(7004) == NULL);
+  CHECK(g_call_void_count == 0);
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    td_request_remove(TD_REQUEST_PERMISSION, 8000 + i);
+
+  // G5. NULL 入参：不建任务。
+  CHECK(td_request_permission_task(NULL, &perm, 5, 7005) == NULL);
+  CHECK(td_request_permission_task(h1, NULL, 5, 7005) == NULL);
+  // 补回 test_request_table 的满表残留（见 G 开头），恢复进入本
+  // 测试前的全局状态。
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    CHECK(td_request_register(TD_REQUEST_PERMISSION, 200 + i, h1, 1) == 1);
+
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 C10：平台任务形态——TTS（设计稿 §8.3、§9.2；契约见
+// DEVIATIONS.md D-72）。场景只用 UI 归属任务（主线程创建、显式排空
+// 恢复队列），不依赖工作池；回调线程 ≠ 执行线程场景用裸 pthread
+// 调分发器（同 C9 场景 D）。等待者夹具复用 C9 的
+// c9_suspend_ptr_waiter（任务<空> 的等待者：结果位无意义，只看
+// 终态与恢复次数）。
+static int g_c10_dispatch_done;
+static int32_t g_c10_dispatch_on_ui;
+
+static void* c10_helper_dispatch_done(void* arg) {
+  (void)arg;
+  g_c10_dispatch_on_ui = td_task_on_ui_thread();
+  td_task_dispatch_tts_done(4006);
+  g_c10_dispatch_done = 1;
+  return NULL;
+}
+
+// 从 NewStringUTF 的最后一次实参里取朗读序号（td_tts_speak_task
+// 先建文本串、后建话语编号串，故最后一次即 "td-tts-<序号>"）。
+static int64_t c10_seq_from_last_new_string(void) {
+  int64_t seq = 0;
+  if (sscanf(g_new_string_utf_arg, "td-tts-%lld", (long long*)&seq) != 1)
+    return 0;
+  return seq;
+}
+
+static void test_coro_tts_task_c10(void) {
+  td_test_reset_tasks();
+  td_test_reset_tts();
+  setup_fake_jni();
+  void* env = g_fake_jni_env_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  static char h_tts_obj;
+  void* h_tts = &h_tts_obj;
+  TdString text = make_td_string("你好");
+  TdString cls = make_class_name("示例.演示");
+
+  // A. 分发器：done 以空完成、error 以通用码 1 失败、未知序号丢弃、
+  //    序号 0 不分发、取消后分发丢弃。
+  // A1. done：等待者在分发内同步恢复（主线程 = UI 线程，D-70 排空）。
+  void* at = td_task_new_platform();
+  CHECK(td_task_registry_register(4001, at) == 1);
+  void* aw = c9_suspend_ptr_waiter(at);
+  CHECK(g_c9_wait_runs == 1);
+  CHECK(td_task_is_done(aw) == 0);
+  td_task_dispatch_tts_done(4001);
+  CHECK(g_c9_wait_runs == 2);  // 已在分发内排空恢复
+  CHECK(td_task_state(at) == TD_TASK_STATE_OK);
+  CHECK(td_task_state(aw) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(4001) == NULL);  // 终态注销
+  td_task_finish(aw);
+  // A2. error：等待者经 `等待` 传播同一失败（码 1，见 S4-C2 (b1)）。
+  void* bt = td_task_new_platform();
+  CHECK(td_task_registry_register(4002, bt) == 1);
+  void* bw = c9_suspend_ptr_waiter(bt);
+  td_task_dispatch_tts_error(4002);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(bt) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(bt) == 1);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(bw) == 1);
+  CHECK(td_task_registry_lookup(4002) == NULL);
+  td_task_finish(bw);
+  // A3. 未知序号：丢弃并打日志，不崩溃、不入队。
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_dispatch_tts_done(4242);
+  td_task_dispatch_tts_error(4243);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // A4. 序号 0（非任务话语编号）：不分发、不打“查不到”日志——
+  //    直接调分发器亦无操作（td_on_tts_* 的解析回 0 时同款跳过）。
+  td_task_dispatch_tts_done(0);
+  td_task_dispatch_tts_error(0);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // A5. 取消后分发丢弃：取消注销登记；随后到达的回调查不到任务，
+  //    不崩溃、不再唤醒。
+  void* ft = td_task_new_platform();
+  CHECK(td_task_registry_register(4005, ft) == 1);
+  void* fw = c9_suspend_ptr_waiter(ft);
+  CHECK(td_task_cancel(ft) == 1);
+  CHECK(td_task_registry_lookup(4005) == NULL);
+  CHECK(td_task_ui_queue_depth() == 1);  // 等待者的恢复已入队
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(fw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_dispatch_tts_done(4005);  // 陈旧回调，丢弃
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(fw);
+
+  // B. 回调线程 ≠ 执行线程：等待者 UI 归属（主线程创建），另一线程
+  //    调分发器；恢复只入队不内联执行，主线程排空后等待者在主线程
+  //    上跑（D-70 方案 (ii)，R-C7；同 C9 场景 D）。
+  void* dt = td_task_new_platform();
+  CHECK(td_task_registry_register(4006, dt) == 1);
+  void* dw = c9_suspend_ptr_waiter(dt);
+  CHECK(td_task_ui_queue_depth() == 0);
+  g_c10_dispatch_done = 0;
+  g_c10_dispatch_on_ui = -1;
+  pthread_t dispatcher;
+  CHECK(pthread_create(&dispatcher, NULL, c10_helper_dispatch_done,
+                       NULL) == 0);
+  c6_wait_flag(&g_c10_dispatch_done, 5000);
+  CHECK(g_c10_dispatch_done == 1);
+  pthread_join(dispatcher, NULL);
+  CHECK(g_c10_dispatch_on_ui == 0);  // 分发线程不是 UI 线程，不排空
+  CHECK(td_task_state(dt) == TD_TASK_STATE_OK);
+  CHECK(g_c9_wait_runs == 1);  // 恢复只入队、未内联执行
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();  // 主线程（= UI 线程）排空
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(pthread_equal(g_c9_wait_thread, pthread_self()));
+  CHECK(td_task_state(dw) == TD_TASK_STATE_OK);
+  td_task_finish(dw);
+
+  // C. td_on_tts_* 的事件 + 任务共存（fake 话语编号 jstring 路径）：
+  //    事件先行（handler 被调），再按编号分发任务；非任务编号只走
+  //    事件。句柄 0 回退到活动句柄（见 td_forwarder_handle）。
+  td_set_activity_handle(h1);
+  td_event_register(h1, &cls, 14, (void*)handler_record);
+  td_event_register(h1, &cls, 16, (void*)handler_record);
+  td_event_register(h1, &cls, 17, (void*)handler_record);
+  // C1. 就绪事件：状态 0 → 事件触发一次，就绪状态置位。
+  g_h_calls = 0;
+  td_on_tts_init(env, NULL, 0, 0);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_args[0] == 0);  // 事件参数：状态 0
+  // C2. done：事件一次 + 任务以空完成 + 等待者恢复。
+  void* ct = td_task_new_platform();
+  CHECK(td_task_registry_register(5001, ct) == 1);
+  void* cw = c9_suspend_ptr_waiter(ct);
+  g_fake_tts_id_override = "td-tts-5001";
+  g_h_calls = 0;
+  td_on_tts_done(env, NULL, 0, FAKE_TTS_ID_JSTR);
+  CHECK(g_h_calls == 1);  // 事件侧
+  CHECK(g_h_args[0] != 0);  // 事件参数：话语编号文本指针
+  CHECK(td_task_state(ct) == TD_TASK_STATE_OK);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(cw) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(5001) == NULL);
+  td_task_finish(cw);
+  // C3. error：事件一次 + 任务以通用码 1 失败 + 等待者传播失败。
+  void* et = td_task_new_platform();
+  CHECK(td_task_registry_register(5002, et) == 1);
+  void* ew = c9_suspend_ptr_waiter(et);
+  g_fake_tts_id_override = "td-tts-5002";
+  g_h_calls = 0;
+  td_on_tts_error(env, NULL, 0, FAKE_TTS_ID_JSTR);
+  CHECK(g_h_calls == 1);
+  CHECK(td_task_state(et) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(et) == 1);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(ew) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(ew) == 1);
+  td_task_finish(ew);
+  // C4. 非任务编号（事件形态 "u1"）：事件一次，无分发、不入队。
+  CHECK(td_task_ui_queue_depth() == 0);
+  g_fake_tts_id_override = "u1";
+  g_h_calls = 0;
+  td_on_tts_done(env, NULL, 0, FAKE_TTS_ID_JSTR);
+  CHECK(g_h_calls == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // C5. NULL 编号：事件一次，无分发。
+  g_h_calls = 0;
+  td_on_tts_done(env, NULL, 0, NULL);
+  CHECK(g_h_calls == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  g_fake_tts_id_override = NULL;
+
+  // D. td_tts_speak_task 的 fake-JNI 路径（fake 活动 + VM，供
+  //    td_jni_env；与 test_permission_builtins 同款夹具）。
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  // D1. 未就绪（onInit -1）：任务立即以就绪失败码 -1 失败，不调
+  //    speak，不挂起。注意码 -1 与取消码数值相同，以状态区分。
+  g_h_calls = 0;
+  td_on_tts_init(env, NULL, 0, -1);
+  CHECK(g_h_calls == 1);
+  g_call_int_count = 0;
+  void* d1 = td_tts_speak_task(h_tts, &text);
+  CHECK(d1 != NULL);
+  CHECK(td_task_state(d1) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d1) == -1);
+  CHECK(g_call_int_count == 0);  // speak 未调
+  // D2. onInit 从未到达：任务立即以通用码 1 失败。
+  td_test_reset_tts();
+  void* d2 = td_tts_speak_task(h_tts, &text);
+  CHECK(d2 != NULL);
+  CHECK(td_task_state(d2) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d2) == 1);
+  CHECK(g_call_int_count == 0);
+  // D3. 就绪 + speak 成功（返回 0）：任务挂起，speak 已调一次，
+  //    话语编号为 "td-tts-<序号>"，登记表有条目；随后 done 回调以
+  //    空完成任务，等待者恢复，事件也触发一次。
+  td_on_tts_init(env, NULL, 0, 0);
+  g_call_int_ret = 0;  // TextToSpeech.SUCCESS
+  g_call_int_count = 0;
+  g_new_string_utf_count = 0;
+  void* d3 = td_tts_speak_task(h_tts, &text);
+  CHECK(d3 != NULL);
+  CHECK(td_task_is_done(d3) == 0);
+  CHECK(g_call_int_count == 1);  // speak 已调
+  CHECK(g_call_int_obj == h_tts);  // 接收者即传入的 TTS 对象
+  int64_t d3_seq = c10_seq_from_last_new_string();
+  CHECK(d3_seq > 0);
+  CHECK(td_task_registry_lookup(d3_seq) == d3);
+  void* d3w = c9_suspend_ptr_waiter(d3);
+  char d3_id[32];
+  snprintf(d3_id, sizeof(d3_id), "td-tts-%lld", (long long)d3_seq);
+  g_fake_tts_id_override = d3_id;
+  g_h_calls = 0;
+  td_on_tts_done(env, NULL, 0, FAKE_TTS_ID_JSTR);
+  CHECK(g_h_calls == 1);  // done 事件
+  CHECK(td_task_state(d3) == TD_TASK_STATE_OK);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(d3w) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(d3_seq) == NULL);
+  td_task_finish(d3w);
+  g_fake_tts_id_override = NULL;
+  // D4. 就绪 + speak 返回 ERROR（-1）：任务立即以 speak 返回值
+  //    失败，登记注销。
+  g_call_int_ret = -1;  // TextToSpeech.ERROR
+  g_call_int_count = 0;
+  void* d4 = td_tts_speak_task(h_tts, &text);
+  CHECK(d4 != NULL);
+  CHECK(td_task_state(d4) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d4) == -1);
+  CHECK(g_call_int_count == 1);  // speak 已调
+  CHECK(td_task_registry_lookup(c10_seq_from_last_new_string()) == NULL);
+  // D5. 就绪 + speak 抛 JNI 异常：任务立即以通用码 1 失败。
+  g_call_int_ret = 0;
+  g_raise_exception_in_call_int = 1;
+  void* d5 = td_tts_speak_task(h_tts, &text);
+  g_raise_exception_in_call_int = 0;
+  CHECK(d5 != NULL);
+  CHECK(td_task_state(d5) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d5) == 1);
+  // D6. NULL 入参：不建任务。
+  CHECK(td_tts_speak_task(NULL, &text) == NULL);
+  CHECK(td_tts_speak_task(h_tts, NULL) == NULL);
+  // D7. 就绪状态翻转：init(-1) → 未就绪，init(0) → 就绪。
+  td_on_tts_init(env, NULL, 0, -1);
+  void* d7a = td_tts_speak_task(h_tts, &text);
+  CHECK(td_task_state(d7a) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d7a) == -1);
+  td_on_tts_init(env, NULL, 0, 0);
+  g_call_int_ret = 0;
+  void* d7b = td_tts_speak_task(h_tts, &text);
+  CHECK(td_task_is_done(d7b) == 0);
+  CHECK(td_task_registry_lookup(c10_seq_from_last_new_string()) == d7b);
+  // 清掉 D7 挂起的任务（取消即终态注销，不留登记残留给后续测试）。
+  CHECK(td_task_cancel(d7b) == 1);
+  CHECK(td_task_registry_lookup(c10_seq_from_last_new_string()) == NULL);
+
+  td_set_activity_handle(NULL);
+  td_test_reset_tts();
+  td_test_reset_tasks();
+}
+
+// D-INT-104：挂起任务登记表句柄命名空间与 TTS 话语被停止
+// （V-C2 第 2、3 轮回归：`task registry: duplicate handle 2,
+// rejected`）。两处根因见 DEVIATIONS.md D-77：(a) 权限请求码与
+// TTS 朗读序号共用裸 int64 句柄空间（序号 2 撞请求码 2）；(b)
+// 被 QUEUE_FLUSH 冲掉的话语只发 onStop、不发 onDone，无 onStop
+// 分发时任务永挂起、登记条目永泄漏。
+static void test_coro_task_registry_dint104(void) {
+  td_test_reset_tasks();
+  td_test_reset_tts();
+  setup_fake_jni();
+  void* env = g_fake_jni_env_obj;
+  static char h_tts_obj;
+  void* h_tts = &h_tts_obj;
+  TdString text = make_td_string("你好");
+
+  // A. 同一登记表多轮创建/完成/再创建不撞句柄（权限码 2 三轮）。
+  for (int round = 0; round < 3; ++round) {
+    void* pt = td_task_new_platform();
+    CHECK(td_task_registry_register(2, pt) == 1);
+    td_task_complete(pt);
+    CHECK(td_task_registry_lookup(2) == NULL);
+  }
+
+  // B. 命名空间分段：两次 speak 的任务均挂起中，权限码 2 仍可登记。
+  //    负面对照：旧代码下朗读序号从 1 起，第二次 speak 占句柄 2，
+  //    此处登记即被拒（CHECK 失败）。
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  td_on_tts_init(env, NULL, 0, 0);  // 就绪（事件 14 无订阅，丢弃）
+  g_call_int_ret = 0;                // speak 返回 SUCCESS
+  g_call_int_count = 0;
+  void* s1 = td_tts_speak_task(h_tts, &text);
+  void* s2 = td_tts_speak_task(h_tts, &text);
+  CHECK(s1 != NULL && s2 != NULL);
+  CHECK(td_task_is_done(s1) == 0 && td_task_is_done(s2) == 0);
+  int64_t s2_seq = c10_seq_from_last_new_string();
+  CHECK(s2_seq == TD_TASK_HANDLE_TTS_BASE + 2);
+  CHECK(td_task_registry_lookup(s2_seq) == s2);
+  void* pt = td_task_new_platform();
+  CHECK(td_task_registry_register(2, pt) == 1);  // 权限码 2，不撞
+  CHECK(td_task_registry_lookup(2) == pt);
+  // C. onStop 分发：被冲掉的话语以通用码 1 失败、注销登记；
+  //    权限任务不受影响；句柄可重新登记。
+  td_task_dispatch_tts_stop(s2_seq);
+  CHECK(td_task_state(s2) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(s2) == 1);
+  CHECK(td_task_registry_lookup(s2_seq) == NULL);
+  CHECK(td_task_registry_lookup(2) == pt);
+  td_task_complete(pt);
+  CHECK(td_task_registry_lookup(2) == NULL);
+  void* pt2 = td_task_new_platform();
+  CHECK(td_task_registry_register(2, pt2) == 1);
+  td_task_complete(pt2);
+  // 第一句话语仍挂起：done 到达即完成、注销（s1 不受 onStop 影响）。
+  int64_t s1_seq = s2_seq - 1;
+  td_task_dispatch_tts_done(s1_seq);
+  CHECK(td_task_state(s1) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(s1_seq) == NULL);
+
+  // D. td_on_tts_stop 的 fake 话语编号路径：事件不触发（无
+  //    语音朗读停止 事件），任务以通用码 1 失败、等待者传播失败。
+  void* st = td_task_new_platform();
+  CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 5003, st) == 1);
+  void* sw = c9_suspend_ptr_waiter(st);
+  char stop_id[32];
+  snprintf(stop_id, sizeof(stop_id), "td-tts-%lld",
+           (long long)(TD_TASK_HANDLE_TTS_BASE + 5003));
+  g_fake_tts_id_override = stop_id;
+  g_h_calls = 0;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_h_calls == 0);  // 无事件
+  CHECK(td_task_state(st) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(st) == 1);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(sw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(sw) == 1);
+  CHECK(td_task_registry_lookup(TD_TASK_HANDLE_TTS_BASE + 5003) == NULL);
+  td_task_finish(sw);
+  g_fake_tts_id_override = NULL;
+  // E. 未知序号 / 序号 0：丢弃，不入队、不崩溃。
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_dispatch_tts_stop(TD_TASK_HANDLE_TTS_BASE + 4242);
+  td_task_dispatch_tts_stop(0);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  td_set_activity_handle(NULL);
+  td_test_reset_tts();
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 C13：任务事件通用转发 td_on_task_event（设计稿 §9.1；
+// D-73）。只测运行时 handler 本体（载体 Dalvik 体由 dex 套件逐码元
+// 断言；注册由 test_register_carrier_natives 断言）。
+static int g_c13_runs = 0;
+static void c13_entry_run_once(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  ++g_c13_runs;
+  td_task_complete(self);
+}
+
+static void test_coro_task_event_c13(void) {
+  td_test_reset_tasks();
+  void* env = g_fake_jni_env_obj;
+
+  // A. env 为 NULL：无操作，不崩溃。
+  td_on_task_event(NULL, NULL, 0, 2, 7101);
+
+  // B. 未知 event_no：只打日志，不查表、不恢复。
+  void* bt = td_task_new_platform();
+  CHECK(td_task_registry_register(7101, bt) == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_on_task_event(env, NULL, 0, 99, 7101);
+  CHECK(td_task_state(bt) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // C. arg == 0（TTS 侧）：无句柄可查，不恢复。
+  td_on_task_event(env, NULL, 0, 16, 0);
+  CHECK(td_task_state(bt) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // D. 数字句柄查到 pending 任务：恢复投递（UI 归属入队），排空后
+  //    入口执行。注意：本方法不完成任务——只恢复；任务本身仍
+  //    pending 直到入口跑完（入口内 td_task_complete）。
+  g_c13_runs = 0;
+  void* frame = c6_make_frame();
+  void* ft = td_task_new(frame, c13_entry_run_once);
+  CHECK(td_task_registry_register(7102, ft) == 1);
+  CHECK(td_task_is_done(ft) == 0);
+  td_on_task_event(env, NULL, 0, 2, 7102);
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(g_c13_runs == 0);  // 只入队，未内联执行
+  td_task_drain_ui_resumes();
+  CHECK(g_c13_runs == 1);
+  CHECK(td_task_state(ft) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(7102) == NULL);  // 终态注销
+
+  // E. 查不到（已完成并注销 / 从未登记）：静默丢弃，不崩溃、不入队。
+  //    这是载体“既有转发先、通用转发后”顺序下的常态：既有分发器
+  //    已完成任务，通用转发到达时查不到。
+  td_on_task_event(env, NULL, 0, 2, 7102);  // 刚注销
+  td_on_task_event(env, NULL, 0, 17, 9999);  // 从未登记
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  // F. 终态任务：td_task_resume 是无操作，不入队。bt 仍 pending，
+  //    先取消它（取消即终态注销），再调通用转发。
+  CHECK(td_task_cancel(bt) == 1);
+  CHECK(td_task_registry_lookup(7101) == NULL);
+  td_on_task_event(env, NULL, 0, 2, 7101);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -4580,6 +6416,14 @@ int main(void) {
   test_activity_carrier_dispatch();  // D-INT-80: dispatch 触摸/按键
   test_activity_carrier_destroy();  // D-INT-80: nativeOnDestroy
   test_activity_carrier_js_w83();  // D-INT-83: Activity 载体 JS 桥 + $code 类加载
+  test_task_scheduler_c6();  // 第 4 阶段 C6：运行时调度器
+  test_coro_cancel_error_c7();  // 第 4 阶段 C7：取消与错误传播
+  test_string_eq_dint103();  // D-INT-103：文本 ==/!= 按内容比较
+  test_coro_task_group_c8();  // 第 4 阶段 C8：任务组
+  test_coro_permission_task_c9();  // 第 4 阶段 C9：权限任务形态
+  test_coro_tts_task_c10();  // 第 4 阶段 C10：TTS 任务形态
+  test_coro_task_registry_dint104();  // D-INT-104：登记表句柄命名空间 + TTS onStop
+  test_coro_task_event_c13();  // 第 4 阶段 C13：任务事件通用转发
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);

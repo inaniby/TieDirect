@@ -7,12 +7,23 @@
 #include <map>
 #include <set>
 
+#include "common/coro_diag_codes.h"
+
 namespace tiedirect {
 
 namespace {
 
 constexpr const char* kVerifyCode = "TD-I-101";
 constexpr const char* kTypeCode = "TD-I-103";
+// 第 4 阶段 C4：状态机降法失败（TD-I-104）——Suspend 位置/操作数非法、
+// 帧类字段缺失（设计稿 §11）。
+constexpr const char* kCoroCode = kCoroDiagLoweringFailed;
+// D-INT-102：载体字段重定向签名非法（TD-I-105）——td_activity_field_
+// get/set[_text] 的 (name_id, sig_id) 须指向字符串表里的非空串；
+// 空签名（任务<…> 字段曾因描述符返 "" 而 intern 空串）使运行时报
+// "activity field: bad name/sig id"、get 返 0 / set 空操作，调用点
+// 随后空引用 panic（V-C3）。
+constexpr const char* kFieldSigCode = "TD-I-105";
 
 bool is_numeric(const IrType& t) {
   switch (t.kind) {
@@ -319,6 +330,99 @@ struct Checker {
     if (fn.blocks[0].id != 0) {
       error(fn.range, kVerifyCode,
             "函数 '" + fn.qualified_name + "' 入口块不是 bb0");
+    }
+    // 第 4 阶段 C4/C6：状态机入口函数的形态核对（设计稿 §6.3–§6.4）：
+    // 签名 (帧) -> 空（单参数为帧类），帧类 `<方法限定名>$Frame` 在
+    // 类表中且含固定前缀字段（D-58：__result 恒有——void T 时为指针
+    // 哑槽位，类型不核对，只核对存在；其余字段由 LoadField/StoreField
+    // 的既有核对覆盖）。
+    if (fn.is_state_machine) {
+      std::string frame_name = fn.qualified_name + "$Frame";
+      if (fn.signature.params.size() != 1 ||
+          fn.signature.params[0].kind != IrTypeKind::Class ||
+          fn.signature.params[0].qualified_name != frame_name) {
+        error(fn.range, kCoroCode,
+              "状态机入口函数 '" + fn.qualified_name +
+                  "' 签名须为 (帧) -> 空（单参数为帧类 " + frame_name + ")");
+      } else if (fn.state_machine_segments == 0) {
+        error(fn.range, kCoroCode,
+              "状态机入口函数 '" + fn.qualified_name + "' 段数为 0");
+      }
+      const IrClass* frame_cls = find_class(frame_name);
+      if (frame_cls == nullptr) {
+        error(fn.range, kCoroCode,
+              "状态机帧类不在类表中: " + frame_name);
+      } else {
+        static const std::pair<const char*, IrTypeKind> kFixedFields[] = {
+            {"__state", IrTypeKind::I32},
+            {"__task", IrTypeKind::Ptr},
+            {"__err_code", IrTypeKind::I32},
+            {"__err_msg", IrTypeKind::Text},
+            {"__cancelled", IrTypeKind::Bool},
+            {"__home_sched", IrTypeKind::I32},
+        };
+        for (const auto& fixed : kFixedFields) {
+          const IrField* f = find_field(frame_name, fixed.first);
+          if (f == nullptr) {
+            error(fn.range, kCoroCode,
+                  "状态机帧类 '" + frame_name + "' 缺字段 '" +
+                      fixed.first + "'");
+          } else if (f->type.kind != fixed.second) {
+            error(fn.range, kCoroCode,
+                  "状态机帧类 '" + frame_name + "' 字段 '" + fixed.first +
+                      "' 类型错误");
+          }
+        }
+        // D-58：__result 恒有（void T 时为指针哑槽位），只核对存在。
+        if (find_field(frame_name, "__result") == nullptr) {
+          error(fn.range, kCoroCode,
+                "状态机帧类 '" + frame_name + "' 缺字段 '__result'");
+        }
+        // 第 4 阶段 C14：段首行与帧字段溯源须覆盖全部段与全部帧字段
+        // （设计稿 §6.7；行号映射文件据此出条目，缺失即 TD-I-104）。
+        // 段首行：条数 == 段数，段号 0..段数-1 各恰一条，行号有效。
+        {
+          bool bad = fn.state_machine_segment_lines.size() !=
+                     fn.state_machine_segments;
+          std::vector<bool> seen(fn.state_machine_segments, false);
+          for (const auto& sl : fn.state_machine_segment_lines) {
+            if (sl.segment >= fn.state_machine_segments ||
+                seen[sl.segment] || sl.range.begin.line == 0 ||
+                sl.range.begin.file >= module.files.size()) {
+              bad = true;
+            } else {
+              seen[sl.segment] = true;
+            }
+          }
+          if (bad) {
+            error(fn.range, kCoroCode,
+                  "状态机 '" + fn.qualified_name +
+                      "' 段首行须覆盖 0..段数-1 各一段且行号有效");
+          }
+        }
+        // 帧字段溯源：条数 == 帧字段数，帧类每字段各恰一条，溯源名与
+        // 行号有效。
+        {
+          bool bad = fn.state_machine_frame_fields.size() !=
+                     frame_cls->fields.size();
+          for (const IrField& f : frame_cls->fields) {
+            size_t n = 0;
+            for (const auto& ff : fn.state_machine_frame_fields) {
+              if (ff.field != f.name) continue;
+              ++n;
+              if (ff.source.empty() || ff.range.begin.line == 0 ||
+                  ff.range.begin.file >= module.files.size())
+                bad = true;
+            }
+            if (n != 1) bad = true;
+          }
+          if (bad) {
+            error(fn.range, kCoroCode,
+                  "状态机 '" + fn.qualified_name +
+                      "' 帧字段溯源须覆盖帧类全部字段且各恰一条");
+          }
+        }
+      }
     }
     std::map<uint32_t, size_t> block_index;
     for (size_t i = 0; i < fn.blocks.size(); ++i) {
@@ -937,6 +1041,36 @@ struct Checker {
       case IrOp::Box:
       case IrOp::Unbox:
         break;
+      case IrOp::Suspend: {
+        // 第 4 阶段 C4：Suspend 只许在状态机入口函数内（设计稿 §6.5）；
+        // 操作数 [0] = 被等任务（Task 类型），[1] = 下一段标号
+        // （ConstInt，取值 1..段数）；无 result。否则 TD-I-104。
+        if (!fn.is_state_machine) {
+          error(instr.range, kCoroCode,
+                "suspend 只许在异步方法的状态机入口函数内");
+          break;
+        }
+        if (instr.result.has_value()) {
+          error(instr.range, kCoroCode, "suspend 不得有结果值");
+        }
+        if (instr.operands.size() != 2) {
+          error(instr.range, kCoroCode,
+                "suspend 须带两个操作数（被等任务、下一段标号）");
+          break;
+        }
+        if (instr.operands[0].type.kind != IrTypeKind::Task) {
+          error(instr.range, kCoroCode, "suspend 的被等任务须为任务类型");
+        }
+        if (instr.operands[1].kind != IrValue::Kind::ConstInt) {
+          error(instr.range, kCoroCode, "suspend 的下一段标号须为常量");
+        } else if (instr.operands[1].int_value < 1 ||
+                   static_cast<uint32_t>(instr.operands[1].int_value) >
+                       fn.state_machine_segments) {
+          error(instr.range, kCoroCode,
+                "suspend 的下一段标号超出段数范围");
+        }
+        break;
+      }
     }
   }
 
@@ -1028,6 +1162,33 @@ struct Checker {
       error(instr.range, kTypeCode, "非空调用缺少结果值");
     } else if (!(instr.result.type == instr.signature.return_type)) {
       error(instr.range, kTypeCode, "调用结果类型与签名返回类型不一致");
+    }
+    // D-INT-102 (TD-I-105): 载体字段重定向的 (name_id, sig_id) 须指向
+    // 字符串表里的非空串。空签名在运行时只报 warning、get 返 0 /
+    // set 空操作，调用点随后空引用 panic；此处在编译期拦截。
+    if (instr.op == IrOp::CallNative &&
+        (instr.symbol == "td_activity_field_get" ||
+         instr.symbol == "td_activity_field_set" ||
+         instr.symbol == "td_activity_field_get_text" ||
+         instr.symbol == "td_activity_field_set_text")) {
+      for (size_t i = 0; i < 2; ++i) {
+        if (i >= instr.operands.size() ||
+            instr.operands[i].kind != IrValue::Kind::ConstInt) {
+          error(instr.range, kFieldSigCode,
+                "载体字段重定向第 " + std::to_string(i + 1) +
+                    " 个实参须为字符串表 id 常量");
+          continue;
+        }
+        int64_t id = instr.operands[i].int_value;
+        if (id < 0 ||
+            id >= static_cast<int64_t>(module.string_table.size()) ||
+            module.string_table[static_cast<size_t>(id)].empty()) {
+          error(instr.range, kFieldSigCode,
+                std::string("载体字段重定向") +
+                    (i == 0 ? "字段名" : "签名") +
+                    "为空或越界（D-INT-102：空签名致运行时 bad name/sig id）");
+        }
+      }
     }
   }
 };

@@ -172,6 +172,12 @@ enum class IrOp : uint16_t {
   LoadClass,     // result = 类对象（java.lang.Class）；class_name =
                  // 目标类二进制名（斜杠）。原生侧经 Activity 类加载
                  // 器取（td_jni_load_app_class）；DEX 侧发 const-class。
+  Suspend,       // 第 4 阶段 C4：显式挂起点终结符（设计稿 §6.5）。
+                 // 操作数 [0] = 被等任务（Task 类型），[1] = 下一段
+                 // 标号（ConstInt）；无 result。只许出现在异步方法
+                 // 的状态机入口函数内（ir_verify 核对，否则 TD-I-104）；
+                 // 原生 isel 把它展开为帧保存 + 返回序列（C5），DEX
+                 // 侧遇它即 TD-I-102（C13 已落地，fail-closed）。
 };
 
 bool ir_op_is_terminator(IrOp op);
@@ -182,6 +188,14 @@ const char* ir_op_name(IrOp op);
 // method descriptor) and the native isel (rebuilding it for the JNI
 // call); mirrors backend-dex/synth_classes.cpp's file-local copy.
 std::string ir_type_descriptor(const IrType& t);
+// DEX/JNI descriptor of an Activity carrier field (D-INT-102): a
+// 任务<…> value is a native handle (pointer, 8 bytes), so its carrier
+// field holds the handle as J (long); every other type is the same as
+// ir_type_descriptor. Ptr still has no descriptor (""). Callers are
+// the IR builder's carrier-field redirect (emit_carrier_field_get/set)
+// and the DEX backend's carrier field materialization; both must agree
+// or GetFieldID misses the field (the crash in D-INT-102).
+std::string ir_carrier_field_descriptor(const IrType& t);
 // JVM method descriptor for a signature ("(params)ret", "" when any
 // type has no DEX form).
 std::string ir_signature_descriptor(const IrSignature& sig);
@@ -276,6 +290,21 @@ struct IrTryHandler {
   uint32_t handler_bb = 0;
 };
 
+// 第 4 阶段 C14：状态机一段的段首行（设计稿 §6.7）。
+struct StateMachineSegmentLine {
+  uint32_t segment = 0;  // 段号（0 = 方法入口段；k+1 = 第 k 个等待点的恢复段）
+  SourceRange range;     // 段首指令的源码位置
+};
+
+// 第 4 阶段 C14：状态机帧字段的一条溯源记录（设计稿 §6.7）。
+struct StateMachineFrameField {
+  std::string field;   // 帧字段名（如 __live_问候__0、__await_task_0）
+  std::string source;  // 溯源：源码变量名（参数/提升局部/循环条目）或
+                       // 固定前缀字段名本身（__state 等固定字段、
+                       // __await_task_<k> 等内部槽位）
+  SourceRange range;   // 声明位置（变量声明行；固定前缀字段用方法声明行）
+};
+
 struct IrTryRegion {
   uint32_t start_bb = 0;
   uint32_t end_bb = 0;  // exclusive
@@ -319,6 +348,25 @@ struct IrFunction {
   bool is_js_trampoline = false;
   std::string js_method_name;
   std::string js_jni_signature;
+  // 第 4 阶段 C4：状态机入口函数（异步方法降法产物，设计稿 §6）。
+  // is_state_machine 为真时：签名为 (帧: <方法限定名>$Frame) -> 空
+  // （单参数为帧对象，调用方热启动/调度器恢复均只传帧）；blocks[0]
+  // 为状态分发块（按帧 __state 分发到各段入口）；state_machine_segments
+  // 为段数（= 等待点数 + 1）。ir_verify 核对 Suspend 只出现于此类
+  // 函数内、操作数类型正确、帧类字段完备，否则 TD-I-104。
+  bool is_state_machine = false;
+  uint32_t state_machine_segments = 0;
+  // 第 4 阶段 C14：状态机段首行映射（设计稿 §6.7 / §12 C14 行）。
+  // 每段一条：段号 -> 段首指令的源码位置（段首用户语句行；跨 `等待`
+  // 单步时调试器按此落在恢复点——下一段首行）。段 0 为方法入口段，
+  // 段 k+1 为第 k 个等待点的恢复段。ir_verify 核对条数 == 段数且
+  // 段号 0..段数-1 各恰一条，否则 TD-I-104。
+  std::vector<StateMachineSegmentLine> state_machine_segment_lines;
+  // 第 4 阶段 C14：帧字段溯源（设计稿 §6.7）。每个帧字段一条：字段名
+  // -> 溯源（源码变量名，或固定前缀字段名本身）与声明位置（变量声明
+  // 行；固定前缀字段用方法声明行）。ir_verify 核对覆盖帧类全部字段，
+  // 否则 TD-I-104。行号映射文件据此逐字段出条目（见 dex_debug.h）。
+  std::vector<StateMachineFrameField> state_machine_frame_fields;
 };
 
 // Synthetic inner class (stage-3 W3): the lowering product of an

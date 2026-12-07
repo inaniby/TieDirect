@@ -20,7 +20,7 @@ const KeywordEntry* keyword_table_data() { return kKeywordTable; }
 size_t keyword_table_size() { return kKeywordTableSize; }
 
 std::optional<TokenKind> lookup_keyword(std::string_view spelling, LanguageTag lang) {
-  // 表只有 35 行，线性查表即可；不依赖排序。
+  // 表只有 36 行，线性查表即可；不依赖排序。
   for (size_t i = 0; i < kKeywordTableSize; ++i) {
     if (kKeywordTable[i].language == lang && kKeywordTable[i].spelling == spelling) {
       return kKeywordTable[i].kind;
@@ -85,6 +85,7 @@ const char* token_kind_name(TokenKind kind) {
     case TokenKind::KwEmpty: return "KwEmpty";
     case TokenKind::KwBoolType: return "KwBoolType";
     case TokenKind::KwImport: return "KwImport";
+    case TokenKind::KwFail: return "KwFail";
     case TokenKind::At: return "At";
     case TokenKind::Hash: return "Hash";
     case TokenKind::Dollar: return "Dollar";

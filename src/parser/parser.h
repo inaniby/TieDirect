@@ -101,6 +101,7 @@ class Parser {
   MatchStmt* parse_match_stmt();
   LoopStmt* parse_loop_stmt();
   ReturnStmt* parse_return_stmt();
+  FailStmt* parse_fail_stmt();  // 第 4 阶段 C2：失败(错误码, 信息)
 
   // ---- 表达式 ----
   AstExpr* parse_binary(int min_prec);

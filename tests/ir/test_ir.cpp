@@ -84,6 +84,11 @@ IrType i32_type() {
   t.kind = IrTypeKind::I32;
   return t;
 }
+IrType i64_type() {
+  IrType t;
+  t.kind = IrTypeKind::I64;
+  return t;
+}
 IrType text_type() {
   IrType t;
   t.kind = IrTypeKind::Text;
@@ -2216,6 +2221,59 @@ void test_activity_this_field_carrier_ir() {
   }
 }
 
+// D-INT-102（TD-I-105）：载体字段重定向的 (name_id, sig_id) 为空串
+// 时 IR 校验器须拒收。手写模块：td_activity_field_get 的签名操作数
+// 指向字符串表里的空串（旧行为下任务<…> 字段即 intern 此形态）。
+void test_activity_field_empty_sig_td_i_105() {
+  IrModule m;
+  m.module_name = "test";
+  m.files = {"主.t"};
+  m.string_table.push_back("长任务外");
+  m.string_table.push_back("");  // 空签名：旧行为的任务字段形态
+  IrFunction fn;
+  fn.qualified_name = "示例.主窗口.开始长任务";
+  fn.signature.return_type = void_type();
+  fn.signature.name = "开始长任务";
+  fn.signature.qualified_name = fn.qualified_name;
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction call;
+  call.op = IrOp::CallNative;
+  call.symbol = "td_activity_field_get";
+  IrValue name_v = const_int(0);
+  IrValue sig_v = const_int(1);
+  call.operands.push_back(name_v);
+  call.operands.push_back(sig_v);
+  IrSignature csig;
+  csig.name = "td_activity_field_get";
+  csig.return_type.kind = IrTypeKind::I64;
+  csig.params.push_back(i32_type());
+  csig.params.push_back(i32_type());
+  call.signature = csig;
+  call.has_signature = true;
+  call.result = temp(0, i64_type());
+  call.range = make_range(0, 1, 1);
+  bb.instructions.push_back(call);
+  IrInstruction ret;
+  ret.op = IrOp::Return;
+  ret.range = make_range(0, 2, 1);
+  bb.instructions.push_back(ret);
+  fn.blocks.push_back(bb);
+  m.functions.push_back(fn);
+  Diagnostics diags;
+  bool ok = verify_ir(m, diags, nullptr);
+  check(!ok, "activity_field_empty_sig_td_i_105_rejected", "");
+  check(diags.first_error().code == "TD-I-105",
+        "activity_field_empty_sig_td_i_105_code",
+        diags.has_errors() ? diags.first_error().code : "(no error)");
+  // 正面对照：签名改为 "J" 后须通过。
+  m.string_table[1] = "J";
+  Diagnostics diags2;
+  check(verify_ir(m, diags2, nullptr),
+        "activity_field_valid_sig_td_i_105_passes",
+        diags2.has_errors() ? diags2.first_error().message : "");
+}
+
 void test_java_js_wrap_nested_td_i_102() {
   Builder b;
   BindingTable bindings = make_java_bindings();
@@ -2821,6 +2879,1460 @@ void test_start_activity_builtin_lowering() {
   check(has_ref, "start_activity_binding_ref");
 }
 
+// ---- 第 4 阶段 C4：协程状态机降法（设计稿 §6 / §12 C4 行）----
+//
+// 断言以 IR 形态为准：段数（is_state_machine + state_machine_segments）、
+// Suspend 个数、帧类字段、热启动调用点形态、快速路径分支结构、
+// TD-I-104 非法位置。helper 本体（td_task_*）由 C6 实现，故不断言
+// 链接，只断言 IR 形态与 verify_ir 通过。
+
+MethodDecl* coro_async_method(Builder& b, const std::string& name,
+                              TypeRef* ret_type, AstStmt* body) {
+  MethodDecl* m = b.method(name, {}, ret_type, body);
+  m->annotations.push_back(b.annotation("异步方法"));
+  return m;
+}
+
+TypeRef* coro_task_tref(Builder& b, const std::string& elem) {
+  TypeRef* t = b.tref("任务");
+  t->generic_args.push_back(b.tref(elem));
+  return t;
+}
+
+AwaitExpr* coro_await(Builder& b, AstExpr* operand) {
+  auto* e = b.mk<AwaitExpr>();
+  e->operand = operand;
+  return e;
+}
+
+const IrFunction* coro_find_fn(const IrModule& m, const std::string& name) {
+  for (const IrFunction& fn : m.functions)
+    if (fn.qualified_name == name) return &fn;
+  return nullptr;
+}
+
+const IrClass* coro_find_class(const IrModule& m, const std::string& name) {
+  for (const IrClass& c : m.classes)
+    if (c.qualified_name == name) return &c;
+  return nullptr;
+}
+
+size_t coro_count_op_in_block(const IrBasicBlock& bb, IrOp op) {
+  size_t n = 0;
+  for (const IrInstruction& in : bb.instructions)
+    if (in.op == op) ++n;
+  return n;
+}
+
+size_t coro_count_op(const IrFunction& fn, IrOp op) {
+  size_t n = 0;
+  for (const IrBasicBlock& bb : fn.blocks) n += coro_count_op_in_block(bb, op);
+  return n;
+}
+
+bool coro_has_native(const IrFunction& fn, const std::string& symbol) {
+  for (const IrBasicBlock& bb : fn.blocks)
+    for (const IrInstruction& in : bb.instructions)
+      if (in.op == IrOp::CallNative && in.symbol == symbol) return true;
+  return false;
+}
+
+bool coro_has_call(const IrFunction& fn, const std::string& symbol) {
+  for (const IrBasicBlock& bb : fn.blocks)
+    for (const IrInstruction& in : bb.instructions)
+      if (in.op == IrOp::Call && in.symbol == symbol) return true;
+  return false;
+}
+
+bool coro_frame_has_field(const IrClass& cls, const std::string& prefix) {
+  for (const IrField& f : cls.fields)
+    if (f.name.rfind(prefix, 0) == 0) return true;
+  return false;
+}
+
+// 单 `等待` 的异步方法：取标题（返回 空）。
+//   变量 问候: 文本 = "你好"（跨段使用 -> 进帧）
+//   变量 t: 任务<文本>
+//   变量 x: 文本 = 等待 t
+//   文本.输出(问候)
+//   返回
+IrPipeline coro_single_await_program(Builder& b) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("问候", b.tref("文本"), b.lit_str("你好")));
+  body.push_back(b.var_decl("t", coro_task_tref(b, "文本")));
+  body.push_back(
+      b.var_decl("x", b.tref("文本"), coro_await(b, b.ident("t"))));
+  body.push_back(
+      b.expr_stmt(b.call(b.ident("文本"), "输出", {b.ident("问候")})));
+  body.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "取标题", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  return run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+}
+
+void test_coro_single_await_two_segments() {
+  Builder b;
+  IrPipeline r = coro_single_await_program(b);
+  check(r.ok && r.verified, "coro_single_await_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取标题");
+  check(fn != nullptr, "coro_single_await_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(fn->is_state_machine, "coro_single_await_is_state_machine", r.dump);
+  check(fn->state_machine_segments == 2, "coro_single_await_two_segments",
+        "segments=" + std::to_string(fn->state_machine_segments));
+  check(coro_count_op(*fn, IrOp::Suspend) == 1,
+        "coro_single_await_one_suspend", r.dump);
+  const IrClass* frame =
+      coro_find_class(*r.module, "示例.主窗口.取标题$Frame");
+  check(frame != nullptr, "coro_single_await_frame_exists", r.dump);
+  if (frame == nullptr) return;
+  check(coro_frame_has_field(*frame, "__live_问候"),
+        "coro_single_await_frame_has_cross_segment_var", r.dump);
+  check(coro_frame_has_field(*frame, "__await_task_0"),
+        "coro_single_await_frame_has_await_task", r.dump);
+  check(coro_frame_has_field(*frame, "__state") &&
+            coro_frame_has_field(*frame, "__task") &&
+            coro_frame_has_field(*frame, "__err_code") &&
+            coro_frame_has_field(*frame, "__err_msg") &&
+            coro_frame_has_field(*frame, "__cancelled") &&
+            coro_frame_has_field(*frame, "__home_sched"),
+        "coro_single_await_frame_has_fixed_prefix", r.dump);
+}
+
+void test_coro_double_await_three_segments() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t1", coro_task_tref(b, "文本")));
+  body.push_back(b.var_decl("t2", coro_task_tref(b, "文本")));
+  body.push_back(b.var_decl("x", b.tref("文本"),
+                            coro_await(b, b.ident("t1"))));
+  body.push_back(b.var_decl("y", b.tref("文本"),
+                            coro_await(b, b.ident("t2"))));
+  body.push_back(b.ret());
+  c->members.push_back(coro_async_method(b, "取两标题", b.tref("空"),
+                                         b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_double_await_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取两标题");
+  check(fn != nullptr, "coro_double_await_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(fn->state_machine_segments == 3, "coro_double_await_three_segments",
+        "segments=" + std::to_string(fn->state_machine_segments));
+  check(coro_count_op(*fn, IrOp::Suspend) == 2,
+        "coro_double_await_two_suspends", r.dump);
+  const IrClass* frame =
+      coro_find_class(*r.module, "示例.主窗口.取两标题$Frame");
+  check(frame != nullptr, "coro_double_await_frame_exists", r.dump);
+  if (frame == nullptr) return;
+  check(coro_frame_has_field(*frame, "__await_task_0") &&
+            coro_frame_has_field(*frame, "__await_task_1"),
+        "coro_double_await_frame_has_await_tasks", r.dump);
+}
+
+void test_coro_await_in_count_loop() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> loop_body;
+  loop_body.push_back(b.var_decl("x", b.tref("文本"),
+                                 coro_await(b, b.ident("t"))));
+  loop_body.push_back(
+      b.expr_stmt(b.call(b.ident("文本"), "输出", {b.ident("x")})));
+  auto* loop = b.mk<LoopStmt>();
+  loop->kind = LoopKind::Count;
+  loop->var_name = "i";
+  loop->start = b.lit(0);
+  loop->end = b.lit(3);
+  loop->step = b.lit(1);
+  loop->body = b.block(std::move(loop_body));
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", coro_task_tref(b, "文本")));
+  body.push_back(loop);
+  body.push_back(b.ret());
+  c->members.push_back(coro_async_method(b, "循环取标题", b.tref("空"),
+                                         b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_await_in_loop_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.循环取标题");
+  check(fn != nullptr, "coro_await_in_loop_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(fn->state_machine_segments == 2, "coro_await_in_loop_two_segments",
+        "segments=" + std::to_string(fn->state_machine_segments));
+  check(coro_count_op(*fn, IrOp::Suspend) == 1,
+        "coro_await_in_loop_one_suspend", r.dump);
+  const IrClass* frame =
+      coro_find_class(*r.module, "示例.主窗口.循环取标题$Frame");
+  check(frame != nullptr, "coro_await_in_loop_frame_exists", r.dump);
+  if (frame == nullptr) return;
+  // 循环内部槽位（循环变量/终值/步长）进帧：字段名 `__live___loop#<n>_var` 等。
+  check(coro_frame_has_field(*frame, "__live___loop#"),
+        "coro_await_in_loop_frame_has_loop_slots", r.dump);
+}
+
+void test_coro_suspend_illegal_position() {
+  // (a) 非状态机函数内的 Suspend -> TD-I-104。
+  IrModule m = make_valid_module();
+  IrInstruction susp;
+  susp.op = IrOp::Suspend;
+  IrValue task;
+  task.kind = IrValue::Kind::ConstNull;
+  task.type.kind = IrTypeKind::Task;
+  task.type.element = std::make_shared<IrType>(text_type());
+  susp.operands.push_back(task);
+  susp.operands.push_back(const_int(1));
+  m.functions[0].blocks[0].instructions.back() = susp;
+  std::string code;
+  check(!verifies(m, &code) && code == "TD-I-104",
+        "coro_suspend_outside_state_machine_reports_104", code);
+}
+
+void test_coro_suspend_wrong_operand_type_reports_104() {
+  // (b) 状态机函数内 Suspend 的被等任务非任务类型 -> TD-I-104
+  //（对已降法的单等待程序做变异：只改操作数类型）。
+  Builder b;
+  IrPipeline r = coro_single_await_program(b);
+  check(r.ok, "coro_suspend_operand_mutation_pipeline", r.detail);
+  if (!r.ok || r.module == nullptr) return;
+  bool mutated = false;
+  for (IrFunction& fn : r.module->functions) {
+    if (fn.qualified_name != "示例.主窗口.取标题") continue;
+    for (IrBasicBlock& bb : fn.blocks)
+      for (IrInstruction& in : bb.instructions)
+        if (in.op == IrOp::Suspend && in.operands.size() == 2) {
+          in.operands[0] = const_int(0);
+          mutated = true;
+        }
+  }
+  check(mutated, "coro_suspend_operand_mutation_found", r.dump);
+  if (!mutated) return;
+  std::string code;
+  check(!verifies(*r.module, &code) && code == "TD-I-104",
+        "coro_suspend_wrong_operand_type_reports_104", code);
+}
+
+void test_coro_suspend_bad_segment_reports_104() {
+  // (c) 状态机函数内 Suspend 的下一段标号超出段数 -> TD-I-104。
+  Builder b;
+  IrPipeline r = coro_single_await_program(b);
+  check(r.ok, "coro_suspend_segment_mutation_pipeline", r.detail);
+  if (!r.ok || r.module == nullptr) return;
+  bool mutated = false;
+  for (IrFunction& fn : r.module->functions) {
+    if (fn.qualified_name != "示例.主窗口.取标题") continue;
+    for (IrBasicBlock& bb : fn.blocks)
+      for (IrInstruction& in : bb.instructions)
+        if (in.op == IrOp::Suspend && in.operands.size() == 2) {
+          in.operands[1] = const_int(99);
+          mutated = true;
+        }
+  }
+  check(mutated, "coro_suspend_segment_mutation_found", r.dump);
+  if (!mutated) return;
+  std::string code;
+  check(!verifies(*r.module, &code) && code == "TD-I-104",
+        "coro_suspend_bad_segment_reports_104", code);
+}
+
+void test_coro_fast_path_branch_structure() {
+  // 快速路径（S4-C10 (a1)）：段尾 td_task_is_done 检查；已完成分支
+  // （Branch then 后继）内无 Suspend、直接续行，未决分支（else 后继）
+  // 以 Suspend 结尾。
+  Builder b;
+  IrPipeline r = coro_single_await_program(b);
+  check(r.ok && r.verified, "coro_fast_path_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取标题");
+  check(fn != nullptr, "coro_fast_path_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  bool found = false;
+  bool fast_ok = false;
+  bool slow_ok = false;
+  for (const IrBasicBlock& bb : fn->blocks) {
+    bool has_done = false;
+    for (const IrInstruction& in : bb.instructions)
+      if (in.op == IrOp::CallNative && in.symbol == "td_task_is_done")
+        has_done = true;
+    if (!has_done || bb.instructions.empty()) continue;
+    const IrInstruction& term = bb.instructions.back();
+    if (term.op != IrOp::Branch || term.operands.size() != 3) continue;
+    found = true;
+    uint32_t fast_bb = static_cast<uint32_t>(term.operands[1].int_value);
+    uint32_t slow_bb = static_cast<uint32_t>(term.operands[2].int_value);
+    for (const IrBasicBlock& b2 : fn->blocks) {
+      if (b2.id == fast_bb)
+        fast_ok = coro_count_op_in_block(b2, IrOp::Suspend) == 0;
+      if (b2.id == slow_bb) {
+        slow_ok = !b2.instructions.empty() &&
+                  b2.instructions.back().op == IrOp::Suspend;
+      }
+    }
+  }
+  check(found, "coro_fast_path_branch_found", r.dump);
+  check(fast_ok, "coro_fast_path_done_branch_has_no_suspend", r.dump);
+  check(slow_ok, "coro_fast_path_pending_branch_ends_with_suspend", r.dump);
+}
+
+// ---- 第 4 阶段 C15：标号分发（设计稿 §6.3 / §6.5）----
+//
+// 入口函数按帧 __state 分发到各段：每段 k+1 一个 Eq(__state, k+1) +
+// Branch（真 -> 第 k 个等待点的恢复块），最后 Eq(__state, 0) +
+// Branch（真 -> 段 0，假 -> 返回，-1 完成态落此）。段数已由
+// test_coro_single/double_await_* 断言；此处断言分发链形态：
+// __state 的读恰为段数次（每分发一次读一次），含 __state 读的块恰
+// 为段数个、每块以 Branch 结尾，Eq 的立即数集合恰为 {0..段数-1}。
+// Eq 的收集只限含 __state 读的分发块（恢复块的失败检查用 Ne，
+// 不进此集合；见 emit_return_if_frame_failed）。
+void test_coro_state_dispatch_for(const IrFunction& fn, uint32_t segments,
+                                  const std::string& tag) {
+  size_t state_loads = 0;
+  size_t dispatch_blocks = 0;
+  std::vector<int64_t> eq_consts;
+  for (const IrBasicBlock& bb : fn.blocks) {
+    bool has_state_load = false;
+    for (const IrInstruction& in : bb.instructions) {
+      if (in.op == IrOp::LoadField && in.field_name == "__state") {
+        ++state_loads;
+        has_state_load = true;
+      }
+    }
+    if (!has_state_load) continue;
+    ++dispatch_blocks;
+    check(!bb.instructions.empty() &&
+              bb.instructions.back().op == IrOp::Branch,
+          tag + "_dispatch_block_ends_with_branch", "");
+    for (const IrInstruction& in : bb.instructions) {
+      if (in.op != IrOp::Eq || in.operands.size() != 2) continue;
+      for (const IrValue& op : in.operands)
+        if (op.kind == IrValue::Kind::ConstInt)
+          eq_consts.push_back(op.int_value);
+    }
+  }
+  check(state_loads == segments, tag + "_state_loads_eq_segments", "");
+  check(dispatch_blocks == segments, tag + "_dispatch_blocks_eq_segments",
+        "");
+  bool present[4] = {false, false, false, false};
+  for (int64_t c : eq_consts)
+    if (c >= 0 && c < 4) present[c] = true;
+  bool consts_ok = eq_consts.size() == segments;
+  for (uint32_t i = 0; i < segments && consts_ok; ++i)
+    consts_ok = present[i];
+  check(consts_ok, tag + "_dispatch_eq_consts_0_to_segments", "");
+}
+
+void test_coro_state_dispatch() {
+  {
+    Builder b;
+    IrPipeline r = coro_single_await_program(b);
+    check(r.ok && r.verified, "coro_dispatch_single_pipeline", r.detail);
+    if (!r.ok) return;
+    const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取标题");
+    check(fn != nullptr, "coro_dispatch_single_fn_exists", r.dump);
+    if (fn == nullptr) return;
+    test_coro_state_dispatch_for(*fn, 2, "coro_dispatch_single");
+  }
+  {
+    Builder b;
+    // 双等待探针：取两标题（3 段），复用 double_await 的体结构——
+    // 此处直接复用 coro_double_await 的程序构造（见
+    // test_coro_double_await_three_segments 的体）。
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("t1", coro_task_tref(b, "文本")));
+    body.push_back(b.var_decl("t2", coro_task_tref(b, "文本")));
+    body.push_back(b.var_decl(
+        "x", b.tref("文本"), coro_await(b, b.ident("t1"))));
+    body.push_back(b.var_decl(
+        "y", b.tref("文本"), coro_await(b, b.ident("t2"))));
+    body.push_back(b.ret());
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    c->members.push_back(
+        coro_async_method(b, "取两标题", b.tref("空"), b.block(std::move(body))));
+    cu->classes.push_back(c);
+    BindingTable bindings;
+    IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+    check(r.ok && r.verified, "coro_dispatch_double_pipeline", r.detail);
+    if (!r.ok) return;
+    const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取两标题");
+    check(fn != nullptr, "coro_dispatch_double_fn_exists", r.dump);
+    if (fn == nullptr) return;
+    test_coro_state_dispatch_for(*fn, 3, "coro_dispatch_double");
+  }
+}
+
+// ---- 第 4 阶段 C14：调试与行号映射（设计稿 §6.7 / §12 C14 行）----
+//
+// 段首行：段 0 -> 方法体首语句行，段 k+1 -> 第 k 个等待点的恢复段首
+// 指令行。注意段 1 的首指令是等待结果的赋值（`x = __await#0`，HIR
+// 提升的改写），属等待语句本身，故段 1 -> 等待行（12），而非下一语
+// 句行（13）；这与 DWARF 行程序一致——恢复块指令同样带等待语句的
+// range，调试器在恢复点先落在等待行，再单步到下一语句。
+// 帧字段溯源：每字段记源码变量名（或固定前缀）与声明行。以下探针
+// 程序行号显式设定（文件 "主.t"）：
+//   行 9：方法 取标题 声明（fn.range，固定前缀字段与 本对象 的行）
+//   行 10：变量 问候: 文本 = "你好"（跨段使用 -> 进帧）
+//   行 11：变量 t: 任务<文本>
+//   行 12：变量 x: 文本 = 等待 t
+//   行 13：文本.输出(问候)
+//   行 14：返回
+// 段首行期望：段 0 -> 10，段 1 -> 12。
+void set_range(AstNode* n, uint32_t line) {
+  n->range = make_range(0, line, 1);
+}
+
+IrPipeline coro_ranged_single_await_program(Builder& b) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  AstExpr* greet_lit = b.lit_str("你好");
+  set_range(greet_lit, 10);
+  AstStmt* greet = b.var_decl("问候", b.tref("文本"), greet_lit);
+  set_range(greet, 10);
+  body.push_back(greet);
+  AstStmt* t = b.var_decl("t", coro_task_tref(b, "文本"));
+  set_range(t, 11);
+  body.push_back(t);
+  AstExpr* t_use = b.ident("t");
+  set_range(t_use, 12);
+  AstExpr* await_expr = coro_await(b, t_use);
+  set_range(await_expr, 12);
+  AstStmt* x = b.var_decl("x", b.tref("文本"), await_expr);
+  set_range(x, 12);
+  body.push_back(x);
+  AstExpr* recv = b.ident("文本");
+  set_range(recv, 13);
+  AstExpr* greet_use = b.ident("问候");
+  set_range(greet_use, 13);
+  AstExpr* out_call = b.call(recv, "输出", {greet_use});
+  set_range(out_call, 13);
+  AstStmt* out = b.expr_stmt(out_call);
+  set_range(out, 13);
+  body.push_back(out);
+  AstStmt* ret = b.ret();
+  set_range(ret, 14);
+  body.push_back(ret);
+  MethodDecl* m =
+      coro_async_method(b, "取标题", b.tref("空"), b.block(std::move(body)));
+  SourceRange method_range;
+  method_range.begin = SourceLoc{0, 9, 1, 0};
+  method_range.end = SourceLoc{0, 15, 1, 0};
+  m->range = method_range;
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  return run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+}
+
+const StateMachineSegmentLine* coro_segment_line(const IrFunction& fn,
+                                                 uint32_t segment) {
+  for (const auto& sl : fn.state_machine_segment_lines)
+    if (sl.segment == segment) return &sl;
+  return nullptr;
+}
+
+const StateMachineFrameField* coro_frame_field_debug(const IrFunction& fn,
+                                                     const std::string& field) {
+  for (const auto& ff : fn.state_machine_frame_fields)
+    if (ff.field == field) return &ff;
+  return nullptr;
+}
+
+void test_coro_segment_lines() {
+  Builder b;
+  IrPipeline r = coro_ranged_single_await_program(b);
+  check(r.ok && r.verified, "coro_segment_lines_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取标题");
+  check(fn != nullptr, "coro_segment_lines_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(fn->state_machine_segments == 2, "coro_segment_lines_two_segments",
+        "segments=" + std::to_string(fn->state_machine_segments));
+  check(fn->state_machine_segment_lines.size() == 2,
+        "coro_segment_lines_count",
+        "lines=" +
+            std::to_string(fn->state_machine_segment_lines.size()));
+  const StateMachineSegmentLine* seg0 = coro_segment_line(*fn, 0);
+  const StateMachineSegmentLine* seg1 = coro_segment_line(*fn, 1);
+  check(seg0 != nullptr, "coro_segment_lines_seg0_present", r.dump);
+  check(seg1 != nullptr, "coro_segment_lines_seg1_present", r.dump);
+  if (seg0 != nullptr)
+    check(seg0->range.begin.line == 10, "coro_segment_lines_seg0_is_first_stmt",
+          "line=" + std::to_string(seg0->range.begin.line));
+  if (seg1 != nullptr)
+    check(seg1->range.begin.line == 12,
+          "coro_segment_lines_seg1_is_resume_point",
+          "line=" + std::to_string(seg1->range.begin.line));
+  // 帧字段溯源覆盖全部帧字段（与帧类字段一一对应）。
+  const IrClass* frame =
+      coro_find_class(*r.module, "示例.主窗口.取标题$Frame");
+  check(frame != nullptr, "coro_segment_lines_frame_exists", r.dump);
+  if (frame == nullptr) return;
+  check(fn->state_machine_frame_fields.size() == frame->fields.size(),
+        "coro_segment_lines_frame_fields_cover_all",
+        "debug=" +
+            std::to_string(fn->state_machine_frame_fields.size()) +
+            " fields=" + std::to_string(frame->fields.size()));
+  for (const IrField& f : frame->fields)
+    check(coro_frame_field_debug(*fn, f.name) != nullptr,
+          "coro_segment_lines_frame_field_covered_" + f.name, r.dump);
+  // 逐字段溯源：固定前缀字段与 本对象 取方法声明行（9）；提升局部
+  // 问候 取声明行（10）；被等任务槽取等待语句行（12）与被等变量名。
+  const StateMachineFrameField* state =
+      coro_frame_field_debug(*fn, "__state");
+  check(state != nullptr && state->source == "__state" &&
+            state->range.begin.line == 9,
+        "coro_segment_lines_fixed_field_source", r.dump);
+  const StateMachineFrameField* self =
+      coro_frame_field_debug(*fn, "__live_本对象");
+  check(self != nullptr && self->source == "本对象" &&
+            self->range.begin.line == 9,
+        "coro_segment_lines_param_source", r.dump);
+  const StateMachineFrameField* greet =
+      coro_frame_field_debug(*fn, "__live_问候__0");
+  check(greet != nullptr && greet->source == "问候" &&
+            greet->range.begin.line == 10,
+        "coro_segment_lines_promoted_source", r.dump);
+  const StateMachineFrameField* task =
+      coro_frame_field_debug(*fn, "__await_task_0");
+  check(task != nullptr && task->source == "t" &&
+            task->range.begin.line == 12,
+        "coro_segment_lines_await_task_source", r.dump);
+}
+
+// 帧字段名溯源判定（设计稿 §6.7：字段名须带原变量名后缀，禁止随机
+// 名）。合法形态：固定前缀字段、__live_<源码名>（提升局部带 __<n>
+// 去重后缀、参数、循环条目）、__live___loop#<n>_<角色> /
+// __live___match#<n>（循环/匹配内部槽位，确定性内部名）、
+// __await_task_<k>（被等任务槽）。其余形态（含随机后缀）即不可溯源。
+bool coro_frame_field_traceable(const std::string& name) {
+  static const char* kFixed[] = {"__state", "__task", "__err_code",
+                                 "__err_msg", "__cancelled", "__home_sched",
+                                 "__result"};
+  for (const char* f : kFixed)
+    if (name == f) return true;
+  if (name.rfind("__await_task_", 0) == 0) {
+    if (name.size() == 13) return false;
+    for (size_t i = 13; i < name.size(); ++i)
+      if (name[i] < '0' || name[i] > '9') return false;
+    return true;
+  }
+  if (name.rfind("__live_", 0) != 0) return false;
+  std::string rest = name.substr(7);
+  if (rest.empty()) return false;
+  // 内部槽位：__loop#<n>_<角色> / __match#<n>。
+  if (rest.rfind("__loop#", 0) == 0 || rest.rfind("__match#", 0) == 0) {
+    size_t hash = rest.find('#');
+    size_t i = hash + 1;
+    if (i >= rest.size()) return false;
+    size_t digits = 0;
+    while (i < rest.size() && rest[i] >= '0' && rest[i] <= '9') {
+      ++i;
+      ++digits;
+    }
+    if (digits == 0) return false;
+    for (; i < rest.size(); ++i) {
+      unsigned char c = static_cast<unsigned char>(rest[i]);
+      if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c >= 0x80))
+        return false;
+    }
+    return true;
+  }
+  // 源码变量名：可选末尾 __<n> 去重后缀；余下每字节须为字母/数字/_
+  // 或非 ASCII（中文名按 UTF-8 字节计）。
+  size_t end = rest.size();
+  size_t us = rest.rfind("__");
+  if (us != std::string::npos && us + 2 < rest.size()) {
+    bool all_digits = true;
+    for (size_t i = us + 2; i < rest.size(); ++i)
+      if (rest[i] < '0' || rest[i] > '9') all_digits = false;
+    if (all_digits) end = us;
+  }
+  if (end == 0) return false;
+  for (size_t i = 0; i < end; ++i) {
+    unsigned char c = static_cast<unsigned char>(rest[i]);
+    if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c >= 0x80))
+      return false;
+  }
+  return true;
+}
+
+void test_coro_frame_field_names_traceable() {
+  // 正向：单等待、双等待、循环内等待三程序的全部帧字段均可溯源。
+  {
+    Builder b;
+    IrPipeline r = coro_single_await_program(b);
+    check(r.ok && r.verified, "coro_traceable_single_pipeline", r.detail);
+    if (r.ok) {
+      const IrClass* frame =
+          coro_find_class(*r.module, "示例.主窗口.取标题$Frame");
+      check(frame != nullptr, "coro_traceable_single_frame_exists", r.dump);
+      if (frame != nullptr)
+        for (const IrField& f : frame->fields)
+          check(coro_frame_field_traceable(f.name),
+                "coro_traceable_single_field_" + f.name, r.dump);
+    }
+  }
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("t1", coro_task_tref(b, "文本")));
+    body.push_back(b.var_decl("t2", coro_task_tref(b, "文本")));
+    body.push_back(b.var_decl("x", b.tref("文本"),
+                              coro_await(b, b.ident("t1"))));
+    body.push_back(b.var_decl("y", b.tref("文本"),
+                              coro_await(b, b.ident("t2"))));
+    body.push_back(b.ret());
+    c->members.push_back(coro_async_method(b, "取两标题", b.tref("空"),
+                                           b.block(std::move(body))));
+    cu->classes.push_back(c);
+    BindingTable bindings;
+    IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+    check(r.ok && r.verified, "coro_traceable_double_pipeline", r.detail);
+    if (r.ok) {
+      const IrClass* frame =
+          coro_find_class(*r.module, "示例.主窗口.取两标题$Frame");
+      check(frame != nullptr, "coro_traceable_double_frame_exists", r.dump);
+      if (frame != nullptr)
+        for (const IrField& f : frame->fields)
+          check(coro_frame_field_traceable(f.name),
+                "coro_traceable_double_field_" + f.name, r.dump);
+    }
+  }
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> loop_body;
+    loop_body.push_back(b.var_decl("x", b.tref("文本"),
+                                   coro_await(b, b.ident("t"))));
+    loop_body.push_back(
+        b.expr_stmt(b.call(b.ident("文本"), "输出", {b.ident("x")})));
+    auto* loop = b.mk<LoopStmt>();
+    loop->kind = LoopKind::Count;
+    loop->var_name = "i";
+    loop->start = b.lit(0);
+    loop->end = b.lit(3);
+    loop->step = b.lit(1);
+    loop->body = b.block(std::move(loop_body));
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("t", coro_task_tref(b, "文本")));
+    body.push_back(loop);
+    body.push_back(b.ret());
+    c->members.push_back(coro_async_method(b, "循环取标题", b.tref("空"),
+                                           b.block(std::move(body))));
+    cu->classes.push_back(c);
+    BindingTable bindings;
+    IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+    check(r.ok && r.verified, "coro_traceable_loop_pipeline", r.detail);
+    if (r.ok) {
+      const IrClass* frame =
+          coro_find_class(*r.module, "示例.主窗口.循环取标题$Frame");
+      check(frame != nullptr, "coro_traceable_loop_frame_exists", r.dump);
+      if (frame != nullptr)
+        for (const IrField& f : frame->fields)
+          check(coro_frame_field_traceable(f.name),
+                "coro_traceable_loop_field_" + f.name, r.dump);
+    }
+  }
+  // 负向：含源码标识符不可能含的字符（#、$、- 等）或未知前缀、空名
+  // 的形态均不可溯源。注意 `__live_问候__a1b2c3` 与
+  // `__live_问候_1700000000` 不在此列——它们可解析为源码变量名
+  // `问候__a1b2c3` / `问候_1700000000`（合法标识符），故可溯源。
+  check(!coro_frame_field_traceable("__live_问候#1"),
+        "coro_traceable_rejects_hash");
+  check(!coro_frame_field_traceable("__live_问候$0"),
+        "coro_traceable_rejects_dollar");
+  check(!coro_frame_field_traceable("__live_foo-bar"),
+        "coro_traceable_rejects_dash");
+  check(!coro_frame_field_traceable("__tmp_0"),
+        "coro_traceable_rejects_unknown_prefix");
+  check(!coro_frame_field_traceable("__await_task_x"),
+        "coro_traceable_rejects_nonnumeric_await");
+  check(!coro_frame_field_traceable("__live_"),
+        "coro_traceable_rejects_empty_live");
+}
+
+void test_coro_hot_start_emits_task_new() {
+  // 热启动（设计稿 §6.6）：调用点发 td_task_new + 同步 Call 入口函数；
+  // 被调的异步方法本身也是状态机（单段，无等待）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(
+      coro_async_method(b, "取数", b.tref("整数"),
+                        b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("整数"),
+                            coro_await(b, b.call(b.this_expr(), "取数"))));
+  body.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "用数", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_hot_start_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.用数");
+  check(fn != nullptr, "coro_hot_start_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(coro_has_native(*fn, "td_task_new"), "coro_hot_start_emits_task_new",
+        r.dump);
+  check(coro_has_call(*fn, "示例.主窗口.取数"),
+        "coro_hot_start_calls_entry_sync", r.dump);
+  // 参数进帧的 StoreField 须标被调方法的帧类（调用方帧类布局不同，
+  // class_name 错即后端按错偏移读写）。
+  bool frame_class_ok = false;
+  for (const IrBasicBlock& bb : fn->blocks)
+    for (const IrInstruction& in : bb.instructions)
+      if (in.op == IrOp::StoreField &&
+          in.field_name == "__live_本对象" &&
+          in.class_name == "示例.主窗口.取数$Frame")
+        frame_class_ok = true;
+  check(frame_class_ok, "coro_hot_start_param_store_frame_class", r.dump);
+  const IrFunction* callee = coro_find_fn(*r.module, "示例.主窗口.取数");
+  check(callee != nullptr && callee->is_state_machine &&
+            callee->state_machine_segments == 1,
+        "coro_hot_start_callee_is_single_segment_state_machine", r.dump);
+}
+
+// D-53 定案（第 4 阶段 C5）：`td_task_await_register` 返回 T 的调用
+// 约定——非浮点 T 用 `td_task_await_register`（x0）；f32 用
+// `td_task_await_register_f32`（s0）；f64 用
+// `td_task_await_register_f64`（d0）。每种 T 一个程序：单 `等待` 的
+// 异步方法，断言两处登记点（段尾 + 恢复块）的符号一致，且无其它
+// await_register 符号。
+IrPipeline coro_await_typed_program(Builder& b, const std::string& elem) {
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", coro_task_tref(b, elem)));
+  body.push_back(
+      b.var_decl("x", b.tref(elem.c_str()), coro_await(b, b.ident("t"))));
+  body.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "取数", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  return run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+}
+
+void test_coro_await_register_symbol_by_result_type() {
+  struct Case {
+    const char* elem;
+    const char* symbol;
+  };
+  const Case cases[] = {
+      {"文本", "td_task_await_register"},
+      {"整数", "td_task_await_register"},
+      {"单精度", "td_task_await_register_f32"},
+      {"双精度", "td_task_await_register_f64"},
+  };
+  for (const Case& c : cases) {
+    Builder b;
+    IrPipeline r = coro_await_typed_program(b, c.elem);
+    check(r.ok && r.verified, "coro_await_register_symbol_pipeline",
+          r.detail);
+    if (!r.ok) continue;
+    const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取数");
+    check(fn != nullptr, "coro_await_register_symbol_fn_exists", r.dump);
+    if (fn == nullptr) continue;
+    size_t n = 0;
+    bool other = false;
+    for (const IrBasicBlock& bb : fn->blocks)
+      for (const IrInstruction& in : bb.instructions)
+        if (in.op == IrOp::CallNative &&
+            in.symbol.rfind("td_task_await_register", 0) == 0) {
+          if (in.symbol == c.symbol) {
+            ++n;
+          } else {
+            other = true;
+          }
+        }
+    check(n == 2, "coro_await_register_symbol_two_sites", r.dump);
+    check(!other, "coro_await_register_symbol_no_other", r.dump);
+  }
+}
+
+// D-58/D-62（第 4 阶段 C6）：帧 `__result` 在固定前缀之后；
+// `等待` 的保存（被等任务 + 已提升局部）与置段号在登记之前；
+// 慢速路径只剩 Suspend，不再写帧。
+void test_coro_await_save_before_register() {
+  Builder b;
+  IrPipeline r = coro_single_await_program(b);
+  check(r.ok && r.verified, "coro_await_save_before_register_pipeline",
+        r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取标题");
+  check(fn != nullptr, "coro_await_save_before_register_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  // 按块顺序线性扫描：第一个 td_task_await_register 之前须已出现
+  // __state 与 __await_task_0 的 StoreField。
+  bool saw_state = false, saw_await_task = false, saw_register = false;
+  bool order_ok = false;
+  for (const IrBasicBlock& bb : fn->blocks) {
+    for (const IrInstruction& in : bb.instructions) {
+      if (in.op == IrOp::StoreField && in.field_name == "__state")
+        saw_state = true;
+      if (in.op == IrOp::StoreField && in.field_name == "__await_task_0")
+        saw_await_task = true;
+      if (in.op == IrOp::CallNative &&
+          in.symbol.rfind("td_task_await_register", 0) == 0) {
+        saw_register = true;
+        order_ok = saw_state && saw_await_task;
+        break;
+      }
+    }
+    if (saw_register) break;
+  }
+  check(saw_register, "coro_await_save_before_register_found", r.dump);
+  check(order_ok, "coro_await_save_before_register_order", r.dump);
+  // 慢速路径（以 Suspend 结尾的块）不再写帧：只有 Suspend。
+  bool slow_ok = false;
+  for (const IrBasicBlock& bb : fn->blocks) {
+    if (!bb.instructions.empty() &&
+        bb.instructions.back().op == IrOp::Suspend) {
+      slow_ok = coro_count_op_in_block(bb, IrOp::StoreField) == 0;
+    }
+  }
+  check(slow_ok, "coro_await_slow_path_no_frame_store", r.dump);
+  // D-58：__result 在 __home_sched 之后；void T（取标题返回 空）
+  // 也占一个哑槽位（字段存在）。
+  const IrClass* frame =
+      coro_find_class(*r.module, "示例.主窗口.取标题$Frame");
+  check(frame != nullptr, "coro_await_save_before_register_frame_exists",
+        r.dump);
+  if (frame == nullptr) return;
+  int home_idx = -1, result_idx = -1;
+  for (size_t i = 0; i < frame->fields.size(); ++i) {
+    if (frame->fields[i].name == "__home_sched") home_idx = (int)i;
+    if (frame->fields[i].name == "__result") result_idx = (int)i;
+  }
+  check(result_idx > home_idx && home_idx >= 0,
+        "coro_frame_result_after_prefix", r.dump);
+}
+
+// D-59/D-61（第 4 阶段 C6）：@异步方法(独立线程=真) 的调用点发
+// td_task_new_dedicated（不是 td_task_new）；热启动调用点发
+// td_task_finish（终态则释放帧）。
+void test_coro_hot_start_dedicated_and_finish() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  // 独立线程的异步方法。
+  MethodDecl* ded = b.method("取数", {}, b.tref("整数"),
+                             b.block1(b.ret(b.lit(1))));
+  {
+    AnnotationArg arg;
+    arg.name = "独立线程";
+    auto* lit = b.mk<BoolLiteral>();
+    lit->value = true;
+    arg.value = lit;
+    ded->annotations.push_back(b.annotation("异步方法", {arg}));
+  }
+  c->members.push_back(ded);
+  // 普通异步方法。
+  c->members.push_back(coro_async_method(b, "取常数", b.tref("整数"),
+                                        b.block1(b.ret(b.lit(2)))));
+  std::vector<AstStmt*> body1;
+  body1.push_back(b.var_decl("x", b.tref("整数"),
+                             coro_await(b, b.call(b.this_expr(), "取数"))));
+  body1.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "用数", b.tref("空"), b.block(std::move(body1))));
+  std::vector<AstStmt*> body2;
+  body2.push_back(b.var_decl("y", b.tref("整数"),
+                             coro_await(b, b.call(b.this_expr(), "取常数"))));
+  body2.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "用数二", b.tref("空"), b.block(std::move(body2))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_hot_start_dedicated_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* ded_caller = coro_find_fn(*r.module, "示例.主窗口.用数");
+  check(ded_caller != nullptr, "coro_hot_start_dedicated_fn_exists",
+        r.dump);
+  if (ded_caller != nullptr) {
+    check(coro_has_native(*ded_caller, "td_task_new_dedicated"),
+          "coro_hot_start_dedicated_emits_new_dedicated", r.dump);
+    check(!coro_has_native(*ded_caller, "td_task_new"),
+          "coro_hot_start_dedicated_no_plain_new", r.dump);
+    check(coro_has_native(*ded_caller, "td_task_finish"),
+          "coro_hot_start_dedicated_emits_finish", r.dump);
+  }
+  const IrFunction* plain_caller =
+      coro_find_fn(*r.module, "示例.主窗口.用数二");
+  check(plain_caller != nullptr, "coro_hot_start_plain_fn_exists", r.dump);
+  if (plain_caller != nullptr) {
+    check(coro_has_native(*plain_caller, "td_task_new"),
+          "coro_hot_start_plain_emits_new", r.dump);
+    check(!coro_has_native(*plain_caller, "td_task_new_dedicated"),
+          "coro_hot_start_plain_no_dedicated_new", r.dump);
+    check(coro_has_native(*plain_caller, "td_task_finish"),
+          "coro_hot_start_plain_emits_finish", r.dump);
+  }
+}
+
+// 第 4 阶段 C7：任务<T> API 接线 + 恢复块重登记后检查。
+// stdlib/任务.t 的测试版声明（IR 单元测试不加载 stdlib；与
+// tests/sema/test_sema.cpp 的 task_class_decl 同款，方法均为占位形态）。
+ClassDecl* coro_task_class_decl(Builder& b) {
+  ClassDecl* t = b.klass("任务");
+  GenericParam gp;
+  gp.name = "T";
+  t->generic_params.push_back(gp);
+  auto add = [&](const std::string& name, std::vector<Param> params,
+                 TypeRef* ret) {
+    MethodDecl* m = b.method(name, std::move(params), ret, nullptr);
+    m->is_placeholder = true;
+    t->members.push_back(m);
+  };
+  add("取消", {}, b.tref("逻辑型"));
+  add("是否完成", {}, b.tref("逻辑型"));
+  add("是否成功", {}, b.tref("逻辑型"));
+  add("是否取消", {}, b.tref("逻辑型"));
+  add("错误码", {}, b.tref("整数"));
+  add("错误信息", {}, b.tref("文本"));
+  return t;
+}
+
+// D-INT-102：任务<…> 类型活动字段在 native 方法里读写时，载体字段
+// 重定向的签名须为 "J"（原生句柄），且 IR 校验器（TD-I-105）须放行。
+// 旧行为：ir_type_descriptor(Task) 返 ""，重定向 intern 空签名、
+// 载体跳过该字段，运行时 GetFieldID 查不到（bad name/sig id）、
+// get 返 0，调用点随后空引用 panic（V-C3：开始长任务 main.t:182
+// `如果 本对象.长任务外.是否完成 则`）。
+void test_activity_task_field_carrier_sig_j() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  cu_lib->classes.push_back(act);
+  AstCompilationUnit* cu = b.unit("示例");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  cu->classes.push_back(coro_task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  VarDecl* task_decl = b.var_decl("长任务外", coro_task_tref(b, "空"));
+  task_decl->is_field = true;
+  c->members.push_back(task_decl);
+  // 异步方法：长任务等待者(): 空（体为空返回；调用点返回任务<空>）。
+  c->members.push_back(coro_async_method(
+      b, "长任务等待者", b.tref("空"), b.block1(b.ret())));
+  // 同步方法：本对象.长任务外 = 长任务等待者();
+  //           变量 完成 = 本对象.长任务外.是否完成;
+  auto* call_task = b.call(b.this_expr(), "长任务等待者");
+  auto* assign = b.mk<BinaryExpr>();
+  assign->op = BinaryOp::Assign;
+  assign->lhs = b.field(b.this_expr(), "长任务外");
+  assign->rhs = call_task;
+  auto* read_done = b.var_decl(
+      "完成", b.tref("逻辑型"),
+      b.field(b.field(b.this_expr(), "长任务外"), "是否完成"));
+  c->members.push_back(b.method(
+      "开始长任务", {}, nullptr,
+      b.block({b.expr_stmt(assign), read_done})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(
+      b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(r.ok, "activity_task_field_carrier_sig_j", r.detail);
+  if (!r.ok) return;
+  check(r.verified, "activity_task_field_carrier_sig_j_verify", r.detail);
+  check(r.dump.find("td_activity_field_get") != std::string::npos,
+        "activity_task_field_carrier_sig_j_get", r.detail);
+  check(r.dump.find("td_activity_field_set") != std::string::npos,
+        "activity_task_field_carrier_sig_j_set", r.detail);
+  // 两处重定向的签名操作数（字符串表 id）须解析为 "J"。
+  bool saw_get = false, saw_set = false;
+  for (const IrFunction& fn : r.module->functions) {
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::CallNative) continue;
+        if (in.symbol != "td_activity_field_get" &&
+            in.symbol != "td_activity_field_set")
+          continue;
+        if (in.operands.size() < 2 ||
+            in.operands[1].kind != IrValue::Kind::ConstInt)
+          continue;
+        int64_t id = in.operands[1].int_value;
+        if (id < 0 ||
+            id >= static_cast<int64_t>(r.module->string_table.size()))
+          continue;
+        if (r.module->string_table[static_cast<size_t>(id)] == "J") {
+          if (in.symbol == "td_activity_field_get") saw_get = true;
+          if (in.symbol == "td_activity_field_set") saw_set = true;
+        }
+      }
+    }
+  }
+  check(saw_get, "activity_task_field_carrier_sig_j_get_sig", r.detail);
+  check(saw_set, "activity_task_field_carrier_sig_j_set_sig", r.detail);
+}
+
+size_t coro_count_native_symbol(const IrFunction& fn,
+                                const std::string& symbol) {
+  size_t n = 0;
+  for (const IrBasicBlock& bb : fn.blocks)
+    for (const IrInstruction& in : bb.instructions)
+      if (in.op == IrOp::CallNative && in.symbol == symbol) ++n;
+  return n;
+}
+
+size_t coro_count_frame_field_load(const IrFunction& fn,
+                                   const std::string& field) {
+  size_t n = 0;
+  for (const IrBasicBlock& bb : fn.blocks)
+    for (const IrInstruction& in : bb.instructions)
+      if (in.op == IrOp::LoadField && in.field_name == field) ++n;
+  return n;
+}
+
+void test_coro_task_api_lowers_to_runtime() {
+  // C7：六个任务 API 成员（取消/是否完成/是否成功/是否取消/错误码/
+  // 错误信息）降为运行时观测接口调用，不再走通用虚调用（C7 前实测
+  // 报 TD-I-102“方法 '是否完成' 不在类 '' 的虚表中”）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(coro_task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", coro_task_tref(b, "文本")));
+  body.push_back(b.var_decl("ok", b.tref("逻辑型"),
+                            b.call(b.ident("t"), "取消")));
+  body.push_back(b.var_decl("d", b.tref("逻辑型"),
+                            b.field(b.ident("t"), "是否完成")));
+  body.push_back(b.var_decl("s", b.tref("逻辑型"),
+                            b.field(b.ident("t"), "是否成功")));
+  body.push_back(b.var_decl("x", b.tref("逻辑型"),
+                            b.field(b.ident("t"), "是否取消")));
+  body.push_back(b.var_decl("e", b.tref("整数"),
+                            b.field(b.ident("t"), "错误码")));
+  body.push_back(b.var_decl("m", b.tref("文本"),
+                            b.field(b.ident("t"), "错误信息")));
+  body.push_back(b.ret());
+  c->members.push_back(
+      b.method("查任务", {}, b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_task_api_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.查任务");
+  check(fn != nullptr, "coro_task_api_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(coro_count_native_symbol(*fn, "td_task_cancel") == 1,
+        "coro_task_api_cancel_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_is_done") == 1,
+        "coro_task_api_is_done_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_state") == 2,
+        "coro_task_api_state_emits_native_twice", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_error_code") == 1,
+        "coro_task_api_error_code_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_error_message") == 1,
+        "coro_task_api_error_message_emits_native", r.dump);
+  check(coro_count_op(*fn, IrOp::CallVirtual) == 0,
+        "coro_task_api_no_virtual_call", r.dump);
+}
+
+// D-INT-103：==/!= on 文本 is content equality (td_string_eq), not a
+// pointer compare. td_string_from_utf8 allocates a fresh TdString per
+// call, so two occurrences of the same literal are different pointers
+// and the generic IrOp::Eq pointer compare is always false — V-C4's
+// `任务.错误信息 == "演示错误"` can never pass under the old lowering
+// (error code 42 propagated fine; only the message comparison failed).
+void test_text_eq_string_eq() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("甲", b.tref("文本"), b.lit_str("演示错误")));
+  body.push_back(b.var_decl("乙", b.tref("文本"), b.lit_str("演示错误")));
+  body.push_back(b.var_decl(
+      "同", b.tref("逻辑型"),
+      java_binary(b, BinaryOp::Eq, b.ident("甲"), b.ident("乙"))));
+  body.push_back(b.var_decl(
+      "异", b.tref("逻辑型"),
+      java_binary(b, BinaryOp::Ne, b.ident("甲"), b.ident("乙"))));
+  body.push_back(b.ret());
+  c->members.push_back(
+      b.method("比较文本", {}, b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "text_eq_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.比较文本");
+  check(fn != nullptr, "text_eq_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  // Both == and != lower to td_string_eq (== direct, != negated).
+  check(coro_count_native_symbol(*fn, "td_string_eq") == 2,
+        "text_eq_two_string_eq_calls", r.dump);
+  // No generic pointer compare remains for the Text comparisons
+  // (old lowering would leave one IrOp::Eq and one IrOp::Ne here).
+  check(coro_count_op(*fn, IrOp::Eq) == 0, "text_eq_no_pointer_eq",
+        r.dump);
+  check(coro_count_op(*fn, IrOp::Ne) == 0, "text_eq_no_pointer_ne",
+        r.dump);
+}
+
+// 第 4 阶段 C8：任务组 API 接线（启动/全部完成/取消全部）+ 等待
+// 组.全部完成 的降法形态。stdlib/任务.t 的测试版声明（IR 单元测试
+// 不加载 stdlib；与 tests/sema/test_sema.cpp 的 task_class_decl 同款，
+// 方法均为占位形态）。
+ClassDecl* coro_task_group_class_decl(Builder& b) {
+  ClassDecl* g = b.klass("任务组");
+  auto add = [&](const std::string& name, std::vector<Param> params,
+                 TypeRef* ret) {
+    MethodDecl* m = b.method(name, std::move(params), ret, nullptr);
+    m->is_placeholder = true;
+    g->members.push_back(m);
+  };
+  add("启动", std::vector<Param>{b.param("调用", b.tref("对象"))},
+      b.tref("空"));
+  add("全部完成", {}, coro_task_tref(b, "空"));
+  add("取消全部", {}, b.tref("空"));
+  return g;
+}
+
+CreateExpr* coro_create(Builder& b, const std::string& name) {
+  auto* e = b.mk<CreateExpr>();
+  e->type = b.tref(name);
+  return e;
+}
+
+void test_coro_task_group_lowers_to_runtime() {
+  // C8：任务组的三个 API 成员（启动/全部完成/取消全部）降为运行时
+  // 组接口调用，不再走通用虚调用（C8 前实测：占位方法不在虚表中，
+  // 与 C7 的任务 API 同款 TD-I-102）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(coro_task_class_decl(b));
+  cu->classes.push_back(coro_task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(coro_async_method(b, "取数", b.tref("整数"),
+                                         b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  body.push_back(
+      b.var_decl("组", b.tref("任务组"), coro_create(b, "任务组")));
+  body.push_back(b.expr_stmt(b.call(
+      b.ident("组"), "启动", {b.call(b.this_expr(), "取数")})));
+  body.push_back(
+      b.expr_stmt(b.call(b.ident("组"), "取消全部")));
+  body.push_back(b.var_decl("全部", coro_task_tref(b, "空"),
+                            b.call(b.ident("组"), "全部完成")));
+  body.push_back(b.var_decl("d", b.tref("逻辑型"),
+                            b.field(b.ident("全部"), "是否完成")));
+  body.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_task_group_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.流程");
+  check(fn != nullptr, "coro_task_group_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(coro_count_native_symbol(*fn, "td_task_group_start") == 1,
+        "coro_task_group_start_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_group_all_done") == 1,
+        "coro_task_group_all_done_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_group_cancel_all") == 1,
+        "coro_task_group_cancel_all_emits_native", r.dump);
+  check(coro_count_native_symbol(*fn, "td_task_is_done") == 1,
+        "coro_task_group_all_done_result_is_task", r.dump);
+  check(coro_count_op(*fn, IrOp::CallVirtual) == 0,
+        "coro_task_group_no_virtual_call", r.dump);
+}
+
+void test_coro_await_group_all_done() {
+  // C8：`等待 组.全部完成()` 走同一挂起登记机制——段尾登记依赖 +
+  // Suspend，2 段；全部完成 的调用本身降为 td_task_group_all_done。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(coro_task_class_decl(b));
+  cu->classes.push_back(coro_task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(coro_async_method(b, "取数", b.tref("整数"),
+                                         b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  body.push_back(
+      b.var_decl("组", b.tref("任务组"), coro_create(b, "任务组")));
+  body.push_back(b.expr_stmt(b.call(
+      b.ident("组"), "启动", {b.call(b.this_expr(), "取数")})));
+  body.push_back(b.expr_stmt(
+      coro_await(b, b.call(b.ident("组"), "全部完成"))));
+  body.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "等组", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "coro_await_group_all_done_pipeline",
+        r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.等组");
+  check(fn != nullptr, "coro_await_group_all_done_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(fn->is_state_machine, "coro_await_group_all_done_is_state_machine",
+        r.dump);
+  check(fn->state_machine_segments == 2,
+        "coro_await_group_all_done_two_segments", r.dump);
+  check(coro_count_op(*fn, IrOp::Suspend) == 1,
+        "coro_await_group_all_done_one_suspend", r.dump);
+  check(coro_has_native(*fn, "td_task_group_all_done"),
+        "coro_await_group_all_done_emits_native", r.dump);
+  check(coro_has_native(*fn, "td_task_group_start"),
+        "coro_await_group_all_done_start_emits_native", r.dump);
+  check(coro_has_native(*fn, "td_task_await_register"),
+        "coro_await_group_all_done_registers_waiter", r.dump);
+}
+
+void test_coro_resume_block_checks_after_reregister() {
+  // C7：恢复块在重登记之后再查取消/失败。慢速路径下，被等任务在
+  // 等待者挂起后才失败/取消，恢复入口进恢复块时帧标志尚未写（写
+  // 标志的是重登记本身）；只查登记前，等待者会在已失败/已取消态
+  // 下继续跑 `等待` 后的代码。单等待程序的帧标志读数：段尾 1 次
+  // + 恢复块登记前 1 次 + 恢复块登记后 1 次 = 各 3 次（C7 前为 2 次）。
+  Builder b;
+  IrPipeline r = coro_single_await_program(b);
+  check(r.ok && r.verified, "coro_resume_post_register_pipeline",
+        r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.取标题");
+  check(fn != nullptr, "coro_resume_post_register_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  check(coro_count_frame_field_load(*fn, "__cancelled") == 3,
+        "coro_resume_post_register_cancelled_reads_3", r.dump);
+  check(coro_count_frame_field_load(*fn, "__err_code") == 3,
+        "coro_resume_post_register_err_code_reads_3", r.dump);
+}
+
+// 第 4 阶段 C9：权限任务形态降法（请求权限 的任务形态重载）。
+// stdlib 活动.t 形态：申请权限完毕为 2 号事件；活动类含两形态
+// 请求权限（逻辑型事件形态 + 任务<权限结果>任务形态）；结果类
+// 权限结果（两逻辑型字段）与泛型类 任务<T>（coro_task_class_decl）。
+// 演示类：异步方法 流程 内 `等待 请求权限(...)`（任务形态，请求码 1），
+// 创建完毕事件块内 `变量 已发: 逻辑型 = 请求权限(...)`（事件形态，
+// 请求码 2）——两形态同一模块共存。
+void test_coro_permission_task_lowers_to_runtime() {
+  Builder b;
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  auto virt = [&](const std::string& name, std::vector<Param> params) {
+    MethodDecl* m = b.method(name, std::move(params));
+    m->annotations.push_back(b.annotation("虚拟事件"));
+    m->is_placeholder = true;
+    act->members.push_back(m);
+  };
+  virt("创建完毕", {});
+  virt("申请权限完毕",
+       std::vector<Param>{b.param("权限名", b.tref("文本")),
+                          b.param("已授予", b.tref("逻辑型")),
+                          b.param("永久拒绝", b.tref("逻辑型"))});
+  auto perm_bool = b.method(
+      "请求权限",
+      std::vector<Param>{b.param("权限名", b.tref("文本"))},
+      b.tref("逻辑型"));
+  perm_bool->is_placeholder = true;
+  act->members.push_back(perm_bool);
+  auto perm_task = b.method(
+      "请求权限",
+      std::vector<Param>{b.param("权限名", b.tref("文本"))},
+      coro_task_tref(b, "权限结果"));
+  perm_task->is_placeholder = true;
+  act->members.push_back(perm_task);
+  cu_lib->classes.push_back(act);
+  ClassDecl* result = b.klass("权限结果");
+  result->members.push_back(b.var_decl("已授予", b.tref("逻辑型")));
+  result->members.push_back(b.var_decl("永久拒绝", b.tref("逻辑型")));
+  cu_lib->classes.push_back(result);
+  cu_lib->classes.push_back(coro_task_class_decl(b));
+
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  std::vector<AstStmt*> fbody;
+  auto* req = b.call(nullptr, "请求权限",
+                     {b.lit_str("android.permission.CAMERA")});
+  auto* await_expr = coro_await(b, req);
+  fbody.push_back(b.var_decl("许可", b.tref("权限结果"), await_expr));
+  fbody.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "流程", b.tref("空"), b.block(std::move(fbody))));
+  auto* eb_create = b.mk<EventBlockDecl>();
+  eb_create->target = b.this_expr();
+  eb_create->event_name = "创建完毕";
+  std::vector<AstStmt*> cbody;
+  cbody.push_back(b.var_decl(
+      "已发", b.tref("逻辑型"),
+      b.call(nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  eb_create->body = b.block(std::move(cbody));
+  c->members.push_back(eb_create);
+  cu->classes.push_back(c);
+
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu_lib, "活动.t"}, {cu, "主.t"}},
+                                 bindings);
+  check(r.ok && r.verified, "coro_perm_task_pipeline", r.detail);
+  if (!r.ok) return;
+  // 两形态的 CallBuiltin：操作数均为 [接收者, 权限名, 事件号 2, 请求码]。
+  int seen_task = 0, seen_event = 0;
+  for (const IrFunction& fn : r.module->functions) {
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::CallBuiltin) continue;
+        if (in.symbol == "td_request_permission_task") {
+          ++seen_task;
+          check(in.operands.size() == 4, "coro_perm_task_operands",
+                "got " + std::to_string(in.operands.size()));
+          if (in.operands.size() == 4) {
+            check(in.operands[2].kind == IrValue::Kind::ConstInt &&
+                      in.operands[2].int_value == 2,
+                  "coro_perm_task_event_no");
+            check(in.operands[3].kind == IrValue::Kind::ConstInt &&
+                      in.operands[3].int_value == 1,
+                  "coro_perm_task_code");
+            check(in.signature.params.size() == 4,
+                  "coro_perm_task_signature");
+          }
+          check(in.result.type.kind == IrTypeKind::Task,
+                "coro_perm_task_result_is_task");
+        } else if (in.symbol == "td_request_permission") {
+          ++seen_event;
+          check(in.operands.size() == 4, "coro_perm_event_operands",
+                "got " + std::to_string(in.operands.size()));
+          if (in.operands.size() == 4) {
+            check(in.operands[3].kind == IrValue::Kind::ConstInt &&
+                      in.operands[3].int_value == 2,
+                  "coro_perm_event_code");
+          }
+        }
+      }
+    }
+  }
+  check(seen_task == 1, "coro_perm_task_seen",
+        "got " + std::to_string(seen_task));
+  check(seen_event == 1, "coro_perm_event_seen",
+        "got " + std::to_string(seen_event));
+  // 任务形态同样触发载体（只调任务形态的程序全靠它出 DEX 转发）。
+  bool has_task_ref = false;
+  for (const std::string& ref : r.module->binding_refs)
+    if (ref == "td_request_permission_task") has_task_ref = true;
+  check(has_task_ref, "coro_perm_task_binding_ref");
+  // 异步方法仍为 2 段状态机（单等待），任务形态调用不改变段数。
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.演示.主窗口.流程");
+  check(fn != nullptr, "coro_perm_task_fn_exists", r.dump);
+  if (fn != nullptr) {
+    check(fn->is_state_machine, "coro_perm_task_is_state_machine", r.dump);
+    check(fn->state_machine_segments == 2, "coro_perm_task_two_segments",
+          r.dump);
+    check(coro_count_op(*fn, IrOp::Suspend) == 1,
+          "coro_perm_task_one_suspend", r.dump);
+  }
+}
+
+// 第 4 阶段 C10：TTS 任务形态降法（TextToSpeech.朗读 的任务形态）。
+// stdlib TextToSpeech.t 形态：TextToSpeech 类含占位方法
+// 朗读(话语: 文本): 任务<空>；泛型类 任务<T>（coro_task_class_decl）。
+// 演示类：字段 语音: TextToSpeech，异步方法 流程 内
+// `等待 语音.朗读("你好")`——降为 CallBuiltin td_tts_speak_task，
+// 操作数 [接收者, 话语]（无事件号/请求码，见 D-72）。
+void test_coro_tts_speak_task_lowers_to_runtime() {
+  Builder b;
+  AstCompilationUnit* cu_lib = b.unit("android.speech.tts");
+  ClassDecl* tts = b.klass("TextToSpeech");
+  auto speak_task = b.method(
+      "朗读",
+      std::vector<Param>{b.param("话语", b.tref("文本"))},
+      coro_task_tref(b, "空"));
+  speak_task->is_placeholder = true;
+  tts->members.push_back(speak_task);
+  cu_lib->classes.push_back(tts);
+  cu_lib->classes.push_back(coro_task_class_decl(b));
+
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "android.speech.tts";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("演示");
+  c->members.push_back(b.var_decl("语音", b.tref("TextToSpeech")));
+  std::vector<AstStmt*> fbody;
+  auto* speak = b.call(b.field(b.this_expr(), "语音"), "朗读", {b.lit_str("你好")});
+  fbody.push_back(b.expr_stmt(coro_await(b, speak)));
+  fbody.push_back(b.ret());
+  c->members.push_back(
+      coro_async_method(b, "流程", b.tref("空"), b.block(std::move(fbody))));
+  cu->classes.push_back(c);
+
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu_lib, "TextToSpeech.t"}, {cu, "主.t"}},
+                                 bindings);
+  check(r.ok && r.verified, "coro_tts_task_pipeline", r.detail);
+  if (!r.ok) return;
+  // CallBuiltin td_tts_speak_task：操作数恰为 [接收者, 话语]。
+  int seen_task = 0;
+  for (const IrFunction& fn : r.module->functions) {
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::CallBuiltin) continue;
+        if (in.symbol == "td_tts_speak_task") {
+          ++seen_task;
+          check(in.operands.size() == 2, "coro_tts_task_operands",
+                "got " + std::to_string(in.operands.size()));
+          check(in.signature.params.size() == 2,
+                "coro_tts_task_signature");
+          check(in.result.type.kind == IrTypeKind::Task,
+                "coro_tts_task_result_is_task");
+        }
+      }
+    }
+  }
+  check(seen_task == 1, "coro_tts_task_seen",
+        "got " + std::to_string(seen_task));
+  // 任务形态不触发载体（D-72）：binding_refs 里无此名——TTS 载体由
+  // @code 的 new TextToSpeech / setOnUtteranceProgressListener 触发。
+  bool has_task_ref = false;
+  for (const std::string& ref : r.module->binding_refs)
+    if (ref == "td_tts_speak_task") has_task_ref = true;
+  check(!has_task_ref, "coro_tts_task_no_binding_ref");
+  // 异步方法仍为 2 段状态机（单等待），任务形态调用不改变段数。
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.演示.演示.流程");
+  check(fn != nullptr, "coro_tts_task_fn_exists", r.dump);
+  if (fn != nullptr) {
+    check(fn->is_state_machine, "coro_tts_task_is_state_machine", r.dump);
+    check(fn->state_machine_segments == 2, "coro_tts_task_two_segments",
+          r.dump);
+    check(coro_count_op(*fn, IrOp::Suspend) == 1,
+          "coro_tts_task_one_suspend", r.dump);
+  }
+}
+
 int main() {
   test_greeting_pipeline();
   test_permission_builtin_lowering();
@@ -2851,6 +4363,8 @@ int main() {
   test_java_bare_field_td_i_102();
   // D-INT-66：Activity 本对象字段读写走载体。
   test_activity_this_field_carrier_ir();
+  test_activity_task_field_carrier_sig_j();  // D-INT-102：任务字段以 J
+  test_activity_field_empty_sig_td_i_105();  // D-INT-102：TD-I-105
   test_java_js_wrap_nested_td_i_102();
   test_java_chained_call_td_i_102();
   test_java_char_to_string_td_i_103();  // 第 3 段 W11：P6
@@ -2897,6 +4411,36 @@ int main() {
   test_verify_branch_nonbool();
   test_verify_return_type_mismatch();
   test_verify_bad_file_id();
+  // 第 4 阶段 C4：协程状态机降法。
+  test_coro_single_await_two_segments();
+  test_coro_double_await_three_segments();
+  test_coro_await_in_count_loop();
+  test_coro_suspend_illegal_position();
+  test_coro_suspend_wrong_operand_type_reports_104();
+  test_coro_suspend_bad_segment_reports_104();
+  test_coro_fast_path_branch_structure();
+  // 第 4 阶段 C15：标号分发（补齐 §13.1 的分发断言）。
+  test_coro_state_dispatch();
+  // 第 4 阶段 C14：调试与行号映射。
+  test_coro_segment_lines();
+  test_coro_frame_field_names_traceable();
+  test_coro_hot_start_emits_task_new();
+  // 第 4 阶段 C5：D-53 调用约定（浮点 T 按宽度分符号）。
+  test_coro_await_register_symbol_by_result_type();
+  // 第 4 阶段 C6：D-58/D-59/D-61/D-62。
+  test_coro_await_save_before_register();
+  test_coro_hot_start_dedicated_and_finish();
+  // 第 4 阶段 C7：任务 API 接线 + 恢复块重登记后检查。
+  test_coro_task_api_lowers_to_runtime();
+  test_text_eq_string_eq();  // D-INT-103：文本 ==/!= 走 td_string_eq
+  test_coro_resume_block_checks_after_reregister();
+  // 第 4 阶段 C8：任务组 API 接线 + 等待组全部完成。
+  test_coro_task_group_lowers_to_runtime();
+  test_coro_await_group_all_done();
+  // 第 4 阶段 C9：权限任务形态降法。
+  test_coro_permission_task_lowers_to_runtime();
+  // 第 4 阶段 C10：TTS 任务形态降法。
+  test_coro_tts_speak_task_lowers_to_runtime();
   std::cout << "ir: " << g_pass << "/" << (g_pass + g_fail) << " passed\n";
   return g_fail == 0 ? 0 : 1;
 }

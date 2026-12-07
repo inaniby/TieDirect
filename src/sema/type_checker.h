@@ -77,10 +77,17 @@ class TypeChecker {
   // `arg_types` are the explicit argument types; candidates whose tail
   // parameters lack defaults and exceed the argument count are not viable.
   // Returns nullptr + TD-F-301 on no-viable / ambiguous.
+  // 第 4 阶段 C9 (S4-C5 (a)): `expected_return` / `expected_task`
+  // 只在最低代价出现平局时作决胜——返回类型与期望类型相容（或为
+  // 任务<T>，当 expected_task 为真）的候选胜出；恰一个胜出即取之，
+  // 无一胜出或多于一个胜出仍报 TD-F-301（不静默选错；见 DEVIATIONS.md
+  // D-68）。无平局时期望类型不起作用（类型不符由用点的 TD-F-302 报）。
   const Symbol* resolve_overload(const std::vector<const Symbol*>& candidates,
                                  const std::vector<const Type*>& arg_types,
                                  SourceRange range,
-                                 const std::string& name);
+                                 const std::string& name,
+                                 const Type* expected_return = nullptr,
+                                 bool expected_task = false);
   // Fill default parameters for a chosen overload: returns false +
   // TD-F-303 when a hole sits on a parameter without a default, or when
   // there are too many arguments. On success `filled` has one entry per

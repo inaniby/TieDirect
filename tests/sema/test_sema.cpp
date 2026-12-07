@@ -1261,7 +1261,7 @@ void test_await_outside_async() {
                                 b.block1(b.ret(b.lit(1)))));
   std::vector<AstStmt*> body;
   auto* await_expr = b.mk<AwaitExpr>();
-  await_expr->call = b.call(b.this_expr(), "取数");
+  await_expr->operand = b.call(b.this_expr(), "取数");
   body.push_back(b.var_decl("x", b.tref("整数"), await_expr));
   c->members.push_back(
       b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
@@ -1271,19 +1271,7 @@ void test_await_outside_async() {
 }
 
 void test_async_return_value() {
-  Builder b;
-  AstCompilationUnit* cu = b.unit("示例");
-  ClassDecl* c = b.klass("主窗口");
-  MethodDecl* m = b.method("取数", {}, nullptr, b.block1(b.ret(b.lit(1))));
-  m->annotations.push_back(b.annotation("异步方法"));
-  c->members.push_back(m);
-  cu->classes.push_back(c);
-  SemaResult r = run_sema1(b, cu);
-  check(!r.ok && has_code(r.diags, "TD-F-306"), "async_return_value",
-        r.ok ? "no error" : dump_diags(r.diags));
-}
-
-void test_async_return_type_declared() {
+  // C2：TD-F-306“异步方法返回值”用点退役——`返回 值` 放行（值须为 T）。
   Builder b;
   AstCompilationUnit* cu = b.unit("示例");
   ClassDecl* c = b.klass("主窗口");
@@ -1293,8 +1281,996 @@ void test_async_return_type_declared() {
   c->members.push_back(m);
   cu->classes.push_back(c);
   SemaResult r = run_sema1(b, cu);
-  check(!r.ok && has_code(r.diags, "TD-F-305"), "async_return_type_declared",
-        r.ok ? "no error" : dump_diags(r.diags));
+  check(r.ok && !has_code(r.diags, "TD-F-306"), "async_return_value",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_async_return_type_declared() {
+  // C1：TD-F-305 退役——异步方法可声明返回类型；`: 空` 即 T = `空`。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取标题", {}, b.tref("空"), b.block({}));
+  m->annotations.push_back(b.annotation("异步方法"));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "async_return_type_declared",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_async_return_type_int_no_td_f_305() {
+  // C1：声明非空返回类型也不再报 TD-F-305；C2：`返回 值` 放行，
+  // 也不再报 TD-F-306。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取标题", {}, b.tref("文本"),
+                           b.block1(b.ret(b.lit_str("标题"))));
+  m->annotations.push_back(b.annotation("异步方法"));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok && !has_code(r.diags, "TD-F-305") &&
+            !has_code(r.diags, "TD-F-306"),
+        "async_return_type_int_no_td_f_305", dump_diags(r.diags));
+}
+
+// --- 第 4 阶段 C2：等待 / 返回 / 失败 ------------------------------------
+
+// `任务<T>` 的 TypeRef 形态（Builder 用）。
+TypeRef* task_tref(Builder& b, const std::string& elem) {
+  TypeRef* t = b.tref("任务");
+  t->generic_args.push_back(b.tref(elem));
+  return t;
+}
+
+FailStmt* fail_stmt(Builder& b, AstExpr* code, AstExpr* message) {
+  auto* s = b.mk<FailStmt>();
+  s->code = code;
+  s->message = message;
+  return s;
+}
+
+// `-N` 一元表达式（`失败(-1, ...)` 的错误码形态）。
+UnaryExpr* neg_lit(Builder& b, int64_t v) {
+  auto* u = b.mk<UnaryExpr>();
+  u->op = "-";
+  u->operand = b.lit(v);
+  return u;
+}
+
+MethodDecl* async_method(Builder& b, const std::string& name,
+                         TypeRef* ret_type, AstStmt* body) {
+  MethodDecl* m = b.method(name, {}, ret_type, body);
+  m->annotations.push_back(b.annotation("异步方法"));
+  return m;
+}
+
+void test_await_task_variable_ok() {
+  // C2 正向：`等待 任务变量` 编过；`等待` 产出 T（赋给 文本 变量）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "文本")));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.ident("t");
+  body.push_back(b.var_decl("x", b.tref("文本"), await_expr));
+  c->members.push_back(
+      async_method(b, "取标题", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "await_task_variable_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_await_task_field_ok() {
+  // C2 正向：`等待 字段任务` 编过。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  VarDecl* field_decl = b.var_decl("远程任务", task_tref(b, "文本"));
+  field_decl->is_field = true;
+  c->members.push_back(field_decl);
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.field(b.this_expr(), "远程任务");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("文本"), await_expr));
+  c->members.push_back(
+      async_method(b, "取标题", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "await_task_field_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_await_int_reports_518() {
+  // C2 负向：`等待 整数` 报 TD-F-518。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.lit(1);
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("整数"), await_expr));
+  c->members.push_back(
+      async_method(b, "取数", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-518"), "await_int_reports_518",
+        dump_diags(r.diags));
+}
+
+void test_await_async_call_reports_518() {
+  // C4 改向（原 C2 边界）：异步方法调用在调用点返回 `任务<T>`（设计
+  // 稿 §4.2，热启动——任务对象在调用点创建），`等待 异步调用()` 的
+  // 操作数类型即 `任务<T>`，不再报 TD-F-518，编过。测试名保留 C2
+  // 锁定名（改向不断链），含义已反转：现为正向断言。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "取数", b.tref("整数"),
+                                    b.block1(b.ret(b.lit(1)))));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.call(b.this_expr(), "取数");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("x", b.tref("整数"), await_expr));
+  c->members.push_back(
+      async_method(b, "用数", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "await_async_call_reports_518", dump_diags(r.diags));
+}
+
+void test_async_missing_return_519() {
+  // C2 负向：T≠`空` 且可能走完无 `返回` 报 TD-F-519（不是 TD-F-308）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(
+      async_method(b, "取数", b.tref("整数"), b.block({})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-519") &&
+            !has_code(r.diags, "TD-F-308"),
+        "async_missing_return_519", dump_diags(r.diags));
+}
+
+void test_async_void_no_return_ok() {
+  // C2 正向：T = `空` 时无 `返回` 不报错。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "流程", b.tref("空"), b.block({})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "async_void_no_return_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_async_return_wrong_type_302() {
+  // C2 偏离（见回报）：设计稿 §4.4/§11 写“值类型不符复用 TD-F-308”，
+  // 但普通方法的同路检查（check_assignable）对值类型不符报的是
+  // TD-F-302，TD-F-308 在本仓只覆盖无值/无类型/缺返回三类结构
+  // 错误；异步 `返回` 沿用普通方法同路，故此处为 TD-F-302。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "取数", b.tref("整数"),
+                                    b.block1(b.ret(b.lit_str("x")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-302"),
+        "async_return_wrong_type_302", dump_diags(r.diags));
+}
+
+void test_async_return_no_value_308() {
+  // C2：无值 `返回` 只许 T = `空`；T≠`空` 时报 TD-F-308。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "取数", b.tref("整数"),
+                                    b.block1(b.ret())));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-308"),
+        "async_return_no_value_308", dump_diags(r.diags));
+}
+
+void test_fail_outside_async_520() {
+  // C2 负向：非异步方法内 `失败` 报 TD-F-520。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(b.method(
+      "流程", {}, nullptr,
+      b.block1(fail_stmt(b, b.lit(1), b.lit_str("x")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-520"), "fail_outside_async_520",
+        dump_diags(r.diags));
+}
+
+void test_fail_negative_code_520() {
+  // C2 负向：错误码 < 0 报 TD-F-520（-1 为一元负号形态）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(
+      b, "流程", b.tref("空"),
+      b.block1(fail_stmt(b, neg_lit(b, 1), b.lit_str("x")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-520"), "fail_negative_code_520",
+        dump_diags(r.diags));
+}
+
+void test_fail_in_async_ok() {
+  // C2 正向：异步方法内 `失败(42, "演示错误")` 编过。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(
+      b, "流程", b.tref("空"),
+      b.block1(fail_stmt(b, b.lit(42), b.lit_str("演示错误")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "fail_in_async_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_fail_wrong_code_type_302() {
+  // C2：`失败` 的错误码类型不符复用 TD-F-302。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(
+      b, "流程", b.tref("空"),
+      b.block1(fail_stmt(b, b.lit_str("x"), b.lit_str("y")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-302"),
+        "fail_wrong_code_type_302", dump_diags(r.diags));
+}
+
+void test_fail_only_body_no_519() {
+  // C2：`失败` 与 `返回` 同为终结形态——体只有 `失败` 时不报 TD-F-519。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(
+      b, "取数", b.tref("整数"),
+      b.block1(fail_stmt(b, b.lit(1), b.lit_str("x")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "fail_only_body_no_519", r.ok ? "" : dump_diags(r.diags));
+}
+
+// --- 第 4 阶段 C3：任务<T> / 任务组 标准库 -------------------------------
+
+// stdlib/任务.t 的测试版声明（sema 单元测试不加载 stdlib，故在测试 CU
+// 内复述一份：泛型类 任务<T> + 任务组，方法均为占位形态）。
+ClassDecl* task_class_decl(Builder& b) {
+  ClassDecl* t = b.klass("任务");
+  GenericParam gp;
+  gp.name = "T";
+  t->generic_params.push_back(gp);
+  auto add = [&](const std::string& name, std::vector<Param> params,
+                 TypeRef* ret) {
+    MethodDecl* m = b.method(name, std::move(params), ret, nullptr);
+    m->is_placeholder = true;
+    t->members.push_back(m);
+  };
+  add("取消", {}, b.tref("逻辑型"));
+  add("是否完成", {}, b.tref("逻辑型"));
+  add("是否成功", {}, b.tref("逻辑型"));
+  add("是否取消", {}, b.tref("逻辑型"));
+  add("错误码", {}, b.tref("整数"));
+  add("错误信息", {}, b.tref("文本"));
+  return t;
+}
+
+ClassDecl* task_group_class_decl(Builder& b) {
+  ClassDecl* g = b.klass("任务组");
+  auto add = [&](const std::string& name, std::vector<Param> params,
+                 TypeRef* ret) {
+    MethodDecl* m = b.method(name, std::move(params), ret, nullptr);
+    m->is_placeholder = true;
+    g->members.push_back(m);
+  };
+  add("启动", params_of(b.param("调用", b.tref("对象"))), b.tref("空"));
+  add("全部完成", {}, task_tref(b, "空"));
+  add("取消全部", {}, b.tref("空"));
+  return g;
+}
+
+CreateExpr* create_expr(Builder& b, TypeRef* type) {
+  auto* e = b.mk<CreateExpr>();
+  e->type = type;
+  return e;
+}
+
+void test_task_monomorphize_request() {
+  // C3 正向：任务<文本> 与 任务<整数> 各单态化一个具体类（名确定性、
+  // 无随机名）；同一 T 去重（两个 任务<文本> 只记一次）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("a", task_tref(b, "文本")));
+  body.push_back(b.var_decl("a2", task_tref(b, "文本")));
+  body.push_back(b.var_decl("n", task_tref(b, "整数")));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  std::string names;
+  if (r.sema != nullptr)
+    for (const auto& req : r.sema->generic_instantiations())
+      names += (names.empty() ? "" : ",") + req.concrete_name;
+  check(r.ok && r.sema->generic_instantiations().size() == 2 &&
+            names == "示例.任务__文本,示例.任务__整数",
+        "task_monomorphize_request",
+        r.ok ? ("requests=" + names) : dump_diags(r.diags));
+}
+
+void test_task_void_and_nullable() {
+  // C3 正向：T 省略返回类型即 空（写作 任务<空>）；可空形态 任务<T>?
+  // 沿用既有可空包装。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("a", task_tref(b, "空")));
+  TypeRef* nullable_task = task_tref(b, "文本");
+  nullable_task->nullable = true;
+  body.push_back(b.var_decl("n", nullable_task));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  std::string names;
+  if (r.sema != nullptr)
+    for (const auto& req : r.sema->generic_instantiations())
+      names += (names.empty() ? "" : ",") + req.concrete_name;
+  check(r.ok && r.sema->generic_instantiations().size() == 2 &&
+            names == "示例.任务__空,示例.任务__文本",
+        "task_void_and_nullable",
+        r.ok ? ("requests=" + names) : dump_diags(r.diags));
+}
+
+void test_task_api_members_ok() {
+  // C3 正向：任务<T> 的 API 成员决议正确（取消/是否完成/是否成功/
+  // 是否取消/错误码/错误信息）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "文本")));
+  auto* cancel_call = b.call(b.ident("t"), "取消");
+  body.push_back(b.var_decl("ok", b.tref("逻辑型"), cancel_call));
+  auto* done_read = b.field(b.ident("t"), "是否完成");
+  body.push_back(b.var_decl("d", b.tref("逻辑型"), done_read));
+  auto* success_read = b.field(b.ident("t"), "是否成功");
+  body.push_back(b.var_decl("s", b.tref("逻辑型"), success_read));
+  auto* cancelled_read = b.field(b.ident("t"), "是否取消");
+  body.push_back(b.var_decl("x", b.tref("逻辑型"), cancelled_read));
+  auto* code_read = b.field(b.ident("t"), "错误码");
+  body.push_back(b.var_decl("e", b.tref("整数"), code_read));
+  auto* msg_read = b.field(b.ident("t"), "错误信息");
+  body.push_back(b.var_decl("m", b.tref("文本"), msg_read));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "task_api_members_ok", r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(cancel_call) != nullptr &&
+            expr_type(cancel_call)->to_string() == "逻辑型",
+        "task_api_cancel_type", "not 逻辑型");
+  check(is_property_access_expr(done_read), "task_api_done_is_property",
+        "是否完成 not resolved as property");
+  check(expr_type(code_read) != nullptr &&
+            expr_type(code_read)->to_string() == "整数",
+        "task_api_code_type", "not 整数");
+  check(expr_type(msg_read) != nullptr &&
+            expr_type(msg_read)->to_string() == "文本",
+        "task_api_msg_type", "not 文本");
+}
+
+void test_task_create_reports_521() {
+  // C3 负向：用户直接 创建 任务<文本>() 报 TD-F-521。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "文本"),
+                            create_expr(b, task_tref(b, "文本"))));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-521"), "task_create_reports_521",
+        dump_diags(r.diags));
+}
+
+void test_task_group_create_and_cancel_all_ok() {
+  // C3 正向：创建 任务组() 与 组.取消全部() 编过。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  body.push_back(b.expr_stmt(b.call(b.ident("tg"), "取消全部")));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "task_group_create_and_cancel_all_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_task_group_start_async_ok() {
+  // C3 正向：组.启动(异步方法调用) 编过。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "取数", b.tref("整数"),
+                                    b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  body.push_back(b.expr_stmt(
+      b.call(b.ident("tg"), "启动", {b.call(nullptr, "取数")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "task_group_start_async_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_task_group_start_task_variable_reports_521() {
+  // C3 负向：组.启动(任务变量) 报 TD-F-521（不许事后加入已存在的任务）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "文本")));
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  body.push_back(
+      b.expr_stmt(b.call(b.ident("tg"), "启动", {b.ident("t")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-521"),
+        "task_group_start_task_variable_reports_521", dump_diags(r.diags));
+}
+
+void test_task_group_start_sync_call_reports_521() {
+  // C3 负向：组.启动(普通方法调用) 报 TD-F-521。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(
+      b.method("取数", {}, b.tref("整数"), b.block1(b.ret(b.lit(1)))));
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  body.push_back(b.expr_stmt(
+      b.call(b.ident("tg"), "启动", {b.call(nullptr, "取数")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-521"),
+        "task_group_start_sync_call_reports_521", dump_diags(r.diags));
+}
+
+void test_task_group_start_no_arg_reports_301() {
+  // C3 边界：组.启动() 无实参时落回普通流程，报 TD-F-301（无匹配重载）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  body.push_back(b.expr_stmt(b.call(b.ident("tg"), "启动")));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "task_group_start_no_arg_reports_301", dump_diags(r.diags));
+}
+
+void test_task_group_await_all_ok() {
+  // C3 正向：等待 组.全部完成() 编过（全部完成() 返回 任务<空>）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_group_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("tg", b.tref("任务组"),
+                            create_expr(b, b.tref("任务组"))));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.call(b.ident("tg"), "全部完成");
+  body.push_back(b.expr_stmt(await_expr));
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "task_group_await_all_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_task_member_without_decl_reports_301() {
+  // C3 边界：未声明 任务 类时（无 stdlib 的旧用例，如 C2 的测试），
+  // 任务<文本> 类型仍可解析，但成员决议无处可查，报 TD-F-301
+  // （不崩溃、不误报 TD-F-521）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "文本")));
+  body.push_back(b.var_decl("ok", b.tref("逻辑型"),
+                            b.call(b.ident("t"), "取消")));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301") &&
+            !has_code(r.diags, "TD-F-521"),
+        "task_member_without_decl_reports_301", dump_diags(r.diags));
+}
+
+// --- 第 4 阶段 C9：权限任务形态 + 普通方法重载（S4-N10 / S4-C5 (a)）---
+//
+// permission_lib_unit 的活动类只含事件形态 请求权限(权限名): 逻辑型；
+// 本夹具补任务形态重载 请求权限(权限名): 任务<权限结果>、结果类
+// 权限结果（两逻辑型字段，声明顺序即布局顺序，见 D-69）与泛型类
+// 任务<T>（task_class_decl），供重载决议测试用。
+AstCompilationUnit* permission_task_lib_unit(Builder& b) {
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  ClassDecl* result = b.klass("权限结果");
+  result->members.push_back(b.var_decl("已授予", b.tref("逻辑型")));
+  result->members.push_back(b.var_decl("永久拒绝", b.tref("逻辑型")));
+  cu_lib->classes.push_back(result);
+  cu_lib->classes.push_back(task_class_decl(b));
+  for (ClassDecl* cls : cu_lib->classes) {
+    if (cls->name != "活动") continue;
+    MethodDecl* m = b.method("请求权限",
+                             params_of(b.param("权限名", b.tref("文本"))),
+                             task_tref(b, "权限结果"));
+    m->is_placeholder = true;
+    cls->members.push_back(m);
+  }
+  return cu_lib;
+}
+
+// 权限任务夹具的演示类（主窗口 : 活动，导入 结绳.安卓）。
+ClassDecl* permission_task_demo_class(Builder& b) {
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  return c;
+}
+
+AstCompilationUnit* permission_task_demo_unit(Builder& b, ClassDecl* c) {
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  cu->classes.push_back(c);
+  return cu;
+}
+
+void test_permission_task_await_ok() {
+  // C9 正向：`等待 请求权限(...)` 取任务形态（td_request_permission_task，
+  // 事件号 2、请求码 1），产出 权限结果，两字段读为逻辑型。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* req = b.call(nullptr, "请求权限",
+                     {b.lit_str("android.permission.CAMERA")});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = req;
+  body.push_back(b.var_decl("许可", b.tref("权限结果"), await_expr));
+  auto* granted_read = b.field(b.ident("许可"), "已授予");
+  body.push_back(b.var_decl("g", b.tref("逻辑型"), granted_read));
+  auto* permanent_read = b.field(b.ident("许可"), "永久拒绝");
+  body.push_back(b.var_decl("p", b.tref("逻辑型"), permanent_read));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "permission_task_await_ok", r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(req->is_builtin_call &&
+            req->builtin_name == "td_request_permission_task" &&
+            req->builtin_event_no == 2 && req->builtin_request_code == 1,
+        "permission_task_await_builtin", "not task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "结绳.安卓.权限结果",
+        "permission_task_await_type", "await did not produce 权限结果");
+  check(expr_type(granted_read) != nullptr &&
+            expr_type(granted_read)->to_string() == "逻辑型",
+        "permission_task_granted_type", "已授予 not 逻辑型");
+  check(expr_type(permanent_read) != nullptr &&
+            expr_type(permanent_read)->to_string() == "逻辑型",
+        "permission_task_permanent_type", "永久拒绝 not 逻辑型");
+  // 布局钉：权限结果 的字段须恰为 [已授予, 永久拒绝]（声明顺序即
+  // 运行时布局顺序，见 D-69；改顺序须同步改运行时常量）。
+  std::vector<const Symbol*> found =
+      r.sema->symbol_table().lookup_class_by_short_name("权限结果");
+  bool shape = found.size() == 1 && found[0]->members.size() == 2 &&
+               found[0]->members[0]->name == "已授予" &&
+               found[0]->members[1]->name == "永久拒绝";
+  check(shape, "permission_result_field_shape", "field order changed");
+}
+
+void test_permission_task_bool_var_ok() {
+  // C9 正向：逻辑型变量初值取事件形态（td_request_permission）。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* req = b.call(nullptr, "请求权限",
+                     {b.lit_str("android.permission.CAMERA")});
+  body.push_back(b.var_decl("已发", b.tref("逻辑型"), req));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "permission_task_bool_var_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(req->is_builtin_call &&
+            req->builtin_name == "td_request_permission" &&
+            req->builtin_event_no == 2 && req->builtin_request_code == 1,
+        "permission_task_bool_var_builtin", "not event builtin");
+}
+
+void test_permission_task_typed_var_ok() {
+  // C9 正向：任务<权限结果> 变量初值取任务形态；存下任务再 `等待` 它
+  // 产出 权限结果（先存后等形态）。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* req = b.call(nullptr, "请求权限",
+                     {b.lit_str("android.permission.CAMERA")});
+  body.push_back(
+      b.var_decl("任务", task_tref(b, "权限结果"), req));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.ident("任务");
+  body.push_back(b.var_decl("许可", b.tref("权限结果"), await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "permission_task_typed_var_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(req->is_builtin_call &&
+            req->builtin_name == "td_request_permission_task",
+        "permission_task_typed_var_builtin", "not task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "结绳.安卓.权限结果",
+        "permission_task_typed_var_await_type",
+        "await did not produce 权限结果");
+}
+
+void test_permission_task_if_condition_ok() {
+  // C9 正向：如果条件期望 逻辑型，取事件形态。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* req = b.call(nullptr, "请求权限",
+                     {b.lit_str("android.permission.CAMERA")});
+  auto* if_stmt = b.mk<IfStmt>();
+  if_stmt->cond = req;
+  if_stmt->then_block = b.block({});
+  body.push_back(if_stmt);
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "permission_task_if_condition_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(req->is_builtin_call &&
+            req->builtin_name == "td_request_permission",
+        "permission_task_if_condition_builtin", "not event builtin");
+}
+
+void test_permission_task_bare_statement_ambiguous_301() {
+  // C9 负向：裸语句调用无期望类型，同名同参不同返回无法决议，报
+  // TD-F-301（不静默选错；见 D-68）。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(b.call(
+      nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "permission_task_bare_statement_ambiguous_301",
+        dump_diags(r.diags));
+}
+
+void test_permission_task_wrong_expected_301() {
+  // C9 负向：整数变量初值期望 整数，两形态返回均不匹配，报 TD-F-301
+  //（无匹配重载），不是静默取其一再报 TD-F-302。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl(
+      "n", b.tref("整数"),
+      b.call(nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "permission_task_wrong_expected_301", dump_diags(r.diags));
+}
+
+// --- 第 4 阶段 C10：TTS 任务形态（S4-N10 / §8.3；D-72）---
+//
+// tts_lib_unit：包 android.speech.tts 的 TextToSpeech 类，只含占位
+// 方法 朗读(话语: 文本): 任务<空> + 泛型类 任务<T>（与
+// stdlib/TextToSpeech.t 的声明同形）。演示类含字段 语音:
+// TextToSpeech，在异步方法里 `等待 语音.朗读("你好")`。
+AstCompilationUnit* tts_lib_unit(Builder& b) {
+  AstCompilationUnit* cu_lib = b.unit("android.speech.tts");
+  ClassDecl* tts = b.klass("TextToSpeech");
+  MethodDecl* m = b.method("朗读",
+                           params_of(b.param("话语", b.tref("文本"))),
+                           task_tref(b, "空"));
+  m->is_placeholder = true;
+  tts->members.push_back(m);
+  cu_lib->classes.push_back(tts);
+  cu_lib->classes.push_back(task_class_decl(b));
+  return cu_lib;
+}
+
+ClassDecl* tts_demo_class(Builder& b) {
+  ClassDecl* c = b.klass("演示");
+  c->members.push_back(b.var_decl("语音", b.tref("TextToSpeech")));
+  return c;
+}
+
+AstCompilationUnit* tts_demo_unit(Builder& b, ClassDecl* c) {
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "android.speech.tts";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  cu->classes.push_back(c);
+  return cu;
+}
+
+void test_tts_speak_task_await_ok() {
+  // C10 正向：`等待 语音.朗读("你好")` 取任务形态
+  //（td_tts_speak_task），`等待` 产出 空。
+  Builder b;
+  AstCompilationUnit* cu_lib = tts_lib_unit(b);
+  ClassDecl* c = tts_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* speak = b.call(b.field(b.this_expr(), "语音"), "朗读", {b.lit_str("你好")});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = speak;
+  body.push_back(b.expr_stmt(await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = tts_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "TextToSpeech.t"}, {cu, "主.t"}});
+  check(r.ok, "tts_speak_task_await_ok", r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(speak->is_builtin_call &&
+            speak->builtin_name == "td_tts_speak_task",
+        "tts_speak_task_await_builtin", "not tts task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "空",
+        "tts_speak_task_await_type", "await did not produce 空");
+  check(expr_type(speak) != nullptr &&
+            expr_type(speak)->to_string() == "任务<空>",
+        "tts_speak_task_call_type", "call did not produce 任务<空>");
+}
+
+void test_tts_speak_task_typed_var_ok() {
+  // C10 正向：任务<空> 变量初值取任务形态；存下任务再 `等待` 它
+  //（先存后等形态，演示页的写法）。
+  Builder b;
+  AstCompilationUnit* cu_lib = tts_lib_unit(b);
+  ClassDecl* c = tts_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* speak = b.call(b.field(b.this_expr(), "语音"), "朗读", {b.lit_str("你好")});
+  body.push_back(b.var_decl("任务", task_tref(b, "空"), speak));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.ident("任务");
+  body.push_back(b.expr_stmt(await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = tts_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "TextToSpeech.t"}, {cu, "主.t"}});
+  check(r.ok, "tts_speak_task_typed_var_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(speak->is_builtin_call &&
+            speak->builtin_name == "td_tts_speak_task",
+        "tts_speak_task_typed_var_builtin", "not tts task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "空",
+        "tts_speak_task_typed_var_await_type",
+        "await did not produce 空");
+}
+
+void test_tts_speak_task_wrong_receiver_301() {
+  // C10 负向：朗读 只在 TextToSpeech 接收者上映射为内置；别的类上
+  // 无此方法，报 TD-F-301（不静默按普通方法走——占位方法不存在）。
+  Builder b;
+  AstCompilationUnit* cu_lib = tts_lib_unit(b);
+  ClassDecl* c = tts_demo_class(b);
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(
+      b.call(nullptr, "朗读", {b.lit_str("你好")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = tts_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "TextToSpeech.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "tts_speak_task_wrong_receiver_301", dump_diags(r.diags));
+}
+
+// 在 Sema 结果里找类成员符号（无则返回 nullptr；供注解置位断言用）。
+const Symbol* find_method_symbol(SemaResult& r, const std::string& cls_name,
+                                 const std::string& method_name) {
+  std::vector<const Symbol*> found =
+      r.sema->symbol_table().lookup_class_by_short_name(cls_name);
+  if (found.size() != 1) return nullptr;
+  std::vector<const Symbol*> members =
+      r.sema->symbol_table().lookup_member_local(found[0], method_name);
+  return members.empty() ? nullptr : members[0];
+}
+
+// `@异步方法(独立线程=真/假)` 的 Builder 形态。
+Annotation* async_annotation_with_arg(Builder& b, const std::string& arg_name,
+                                      AstExpr* value) {
+  AnnotationArg arg;
+  arg.name = arg_name;
+  arg.value = value;
+  return b.annotation("异步方法", {arg});
+}
+
+BoolLiteral* bool_lit(Builder& b, bool v) {
+  auto* lit = b.mk<BoolLiteral>();
+  lit->value = v;
+  return lit;
+}
+
+void test_async_dedicated_thread_true() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(
+      async_annotation_with_arg(b, "独立线程", bool_lit(b, true)));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "async_dedicated_thread_true_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  const Symbol* sym = find_method_symbol(r, "主窗口", "取数");
+  check(sym != nullptr && sym->is_async &&
+            sym->is_async_dedicated_thread,
+        "async_dedicated_thread_true_flag",
+        sym == nullptr ? "no symbol" : "flag not set");
+}
+
+void test_async_dedicated_thread_false() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(
+      async_annotation_with_arg(b, "独立线程", bool_lit(b, false)));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "async_dedicated_thread_false_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  const Symbol* sym = find_method_symbol(r, "主窗口", "取数");
+  check(sym != nullptr && sym->is_async &&
+            !sym->is_async_dedicated_thread,
+        "async_dedicated_thread_false_flag",
+        sym == nullptr ? "no symbol" : "flag wrongly set");
+}
+
+void test_async_dedicated_thread_default() {
+  // 无参数即默认 `假`。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(b.annotation("异步方法"));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "async_dedicated_thread_default_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  const Symbol* sym = find_method_symbol(r, "主窗口", "取数");
+  check(sym != nullptr && sym->is_async &&
+            !sym->is_async_dedicated_thread,
+        "async_dedicated_thread_default_flag",
+        sym == nullptr ? "no symbol" : "flag wrongly set");
+}
+
+void test_async_dedicated_thread_invalid_int() {
+  // `独立线程` 的值不是逻辑值（整数）→ TD-F-522。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(
+      async_annotation_with_arg(b, "独立线程", b.lit(1)));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-522"),
+        "async_dedicated_thread_invalid_int", dump_diags(r.diags));
+}
+
+void test_async_dedicated_thread_invalid_string() {
+  // `独立线程` 的值不是逻辑值（字符串 "真" 也不算）→ TD-F-522。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(
+      async_annotation_with_arg(b, "独立线程", b.lit_str("真")));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-522"),
+        "async_dedicated_thread_invalid_string", dump_diags(r.diags));
+}
+
+void test_async_dedicated_thread_unknown_arg() {
+  // 未知参数名 → TD-F-522（不静默忽略，避免拼写错误被当成默认 `假`）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.block({}));
+  m->annotations.push_back(
+      async_annotation_with_arg(b, "未知参数", bool_lit(b, true)));
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-522"),
+        "async_dedicated_thread_unknown_arg", dump_diags(r.diags));
 }
 
 }  // namespace
@@ -3801,6 +4777,46 @@ int main() {
   test_await_outside_async();
   test_async_return_value();
   test_async_return_type_declared();
+  test_async_return_type_int_no_td_f_305();
+  test_await_task_variable_ok();
+  test_await_task_field_ok();
+  test_await_int_reports_518();
+  test_await_async_call_reports_518();
+  test_async_missing_return_519();
+  test_async_void_no_return_ok();
+  test_async_return_wrong_type_302();
+  test_async_return_no_value_308();
+  test_fail_outside_async_520();
+  test_fail_negative_code_520();
+  test_fail_in_async_ok();
+  test_fail_wrong_code_type_302();
+  test_fail_only_body_no_519();
+  test_task_monomorphize_request();
+  test_task_void_and_nullable();
+  test_task_api_members_ok();
+  test_task_create_reports_521();
+  test_task_group_create_and_cancel_all_ok();
+  test_task_group_start_async_ok();
+  test_task_group_start_task_variable_reports_521();
+  test_task_group_start_sync_call_reports_521();
+  test_task_group_start_no_arg_reports_301();
+  test_task_group_await_all_ok();
+  test_permission_task_await_ok();
+  test_permission_task_bool_var_ok();
+  test_permission_task_typed_var_ok();
+  test_permission_task_if_condition_ok();
+  test_permission_task_bare_statement_ambiguous_301();
+  test_permission_task_wrong_expected_301();
+  test_tts_speak_task_await_ok();  // 第 4 阶段 C10：TTS 任务形态
+  test_tts_speak_task_typed_var_ok();
+  test_tts_speak_task_wrong_receiver_301();
+  test_task_member_without_decl_reports_301();
+  test_async_dedicated_thread_true();
+  test_async_dedicated_thread_false();
+  test_async_dedicated_thread_default();
+  test_async_dedicated_thread_invalid_int();
+  test_async_dedicated_thread_invalid_string();
+  test_async_dedicated_thread_unknown_arg();
   test_java_try_single_catch_ok();
   test_java_try_multi_catch_ok();
   test_java_try_finally_ok();

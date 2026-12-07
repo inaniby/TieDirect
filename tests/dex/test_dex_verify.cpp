@@ -2304,6 +2304,53 @@ static void test_dint98_reg_width_assertions() {
   }
 }
 
+static void test_dint101_undefined_object_register() {
+  // D-INT-101，校验项 144——对象寄存器须已定义。C13 的 TTS 转发方法
+  // 把 this 写死在 v2，而 registers 涨到 7 后 this 实际在 v5，v2
+  // 未定义，ART 在首条 iget-wide 即拒载整类（真机 VerifyError [0x0]）。
+  // 正向：修后 TTS 监听器 DEX 通过；负向：把 onInit 首条 iget-wide
+  // 的对象寄存器由 v5 改回 v2（旧包形态），须由 144 抓住。
+  Diagnostics diags;
+  IrModule ir;
+  ir.module_name = "com.example.demo";
+  ir.files = {"活动.t"};
+  ir.binding_refs = {"TextToSpeech"};
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  std::vector<uint8_t> good = emit_dex_bytes(set, nullptr, diags, nullptr);
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  // 正向：修后 DEX 通过。
+  {
+    Diagnostics d2;
+    CHECK_MSG(verify_dex_bytes(good, d2), "修后 TTS 监听器 DEX 须通过");
+  }
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(good);
+  const dextest::TestMethod* on_init = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "onInit") on_init = &m;
+  }
+  CHECK_MSG(on_init != nullptr, "须定位到 TieDirectTtsInitListener.onInit");
+  if (on_init == nullptr) return;
+  // 修后 onInit：registers 7（ins 2，this=v5），首条 iget-wide v0, v5。
+  CHECK_MSG(on_init->registers == 7, "修后 onInit 须为 registers 7");
+  CHECK_MSG(!on_init->code.empty() && on_init->code[0] == 0x5053,
+            "修后 onInit[0] 须为 iget-wide v0, v5（0x5053）");
+  // 负向：把首条 iget-wide 的对象寄存器由 v5 改回 v2（D-INT-101 旧包
+  // 形态：this 写死在 v2，v2 未定义），须由校验项 144 抓住。
+  if (!on_init->code.empty() && on_init->code[0] == 0x5053) {
+    std::vector<uint8_t> bad = good;
+    auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+      b[off] = static_cast<uint8_t>(v & 0xFF);
+      b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    };
+    put16(bad, on_init->code_off + 16, 0x2053);  // iget-wide v0, v2
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 144),
+              "iget-wide 的对象寄存器改回未定义的 v2 须被校验项 144 抓住");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_move_from16_round_trip();  // 第 3 段 W11：0x02/0x05/0x08
@@ -2337,6 +2384,7 @@ int main() {
   test_dint95_direct_virtual_classification();  // D-INT-95：校验项 141。
   test_dint96_invoke_call_site_assertions();  // D-INT-96：校验项 142。
   test_dint98_reg_width_assertions();  // D-INT-98：校验项 143。
+  test_dint101_undefined_object_register();  // D-INT-101：校验项 144。
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

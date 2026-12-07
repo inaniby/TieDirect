@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -118,8 +119,9 @@ static void test_emit_both_carriers() {
   CHECK(!diags.has_errors());
   CHECK(!bytes.empty());
   CHECK(std::memcmp(bytes.data(), "dex\n038\0", 8) == 0);
-  // 引用计数：方法 13、字段 2（见 NOTES.md 的推导）。
-  CHECK(stats.method_ref_count == 13);
+  // 引用计数：方法 14、字段 2（第 4 阶段 C13：Activity 载体多一个
+  // nativeOnTaskEvent 方法引用；见 NOTES.md 的推导）。
+  CHECK(stats.method_ref_count == 14);
   CHECK(stats.field_ref_count == 2);
   CHECK(stats.dex_bytes == bytes.size());
   CHECK(stats.dex_version == 38);
@@ -646,7 +648,8 @@ static void test_dex_backend_driver() {
     DexFile dex = backend.emit_dex();
     CHECK(!diags.has_errors());
     CHECK(!dex.bytes.empty());
-    CHECK(dex.method_ref_count == 8);  // Activity 类：5 + 超类 3
+    CHECK(dex.method_ref_count == 9);  // Activity 类：6 + 超类 3
+    // （第 4 阶段 C13：+ nativeOnTaskEvent）
     CHECK(dex.field_ref_count == 1);
     Diagnostics vdiags;
     CHECK(verify_dex_bytes(dex.bytes, vdiags));
@@ -687,6 +690,150 @@ static void test_write_line_map() {
   CHECK(!write_line_map("/nonexistent-dir-xyz/line-map.txt", entries, bdiags));
   CHECK(bdiags.has_errors());
   CHECK(bdiags.first_error().code == "TD-D-113");
+}
+
+// 第 4 阶段 C14：状态机行号映射（设计稿 §6.7 / §12 C14 行）。
+// 手工 IR（与 tests/ir 的带行号探针程序同款形态）：
+//   示例.主窗口.取标题，2 段（段 0 -> 主.t:10，段 1 -> 主.t:13），
+//   帧 10 字段（7 固定前缀 + __live_本对象 + __live_问候__0 +
+//   __await_task_0）。
+static IrModule make_coro_ir() {
+  IrModule ir;
+  ir.module_name = "示例";
+  ir.files = {"主.t"};
+  auto i32 = [] {
+    IrType t;
+    t.kind = IrTypeKind::I32;
+    return t;
+  };
+  auto text = [] {
+    IrType t;
+    t.kind = IrTypeKind::Text;
+    return t;
+  };
+  IrClass frame;
+  frame.qualified_name = "示例.主窗口.取标题$Frame";
+  auto add_field = [&](const std::string& name, const IrType& type) {
+    IrField f;
+    f.name = name;
+    f.type = type;
+    frame.fields.push_back(f);
+  };
+  add_field("__state", i32());
+  IrType ptr;
+  ptr.kind = IrTypeKind::Ptr;
+  add_field("__task", ptr);
+  add_field("__err_code", i32());
+  add_field("__err_msg", text());
+  IrType boolean;
+  boolean.kind = IrTypeKind::Bool;
+  add_field("__cancelled", boolean);
+  add_field("__home_sched", i32());
+  add_field("__result", ptr);
+  add_field("__live_本对象", text());
+  add_field("__live_问候__0", text());
+  IrType task;
+  task.kind = IrTypeKind::Task;
+  task.element = std::make_shared<IrType>(text());
+  add_field("__await_task_0", task);
+  ir.classes.push_back(frame);
+  IrFunction fn;
+  fn.qualified_name = "示例.主窗口.取标题";
+  fn.is_state_machine = true;
+  fn.state_machine_segments = 2;
+  fn.state_machine_segment_lines = {
+      StateMachineSegmentLine{0, make_range(0, 10, 1)},
+      StateMachineSegmentLine{1, make_range(0, 13, 1)},
+  };
+  auto add_debug = [&](const std::string& field, const std::string& source,
+                       uint32_t line) {
+    StateMachineFrameField ff;
+    ff.field = field;
+    ff.source = source;
+    ff.range = make_range(0, line, 1);
+    fn.state_machine_frame_fields.push_back(ff);
+  };
+  add_debug("__state", "__state", 9);
+  add_debug("__task", "__task", 9);
+  add_debug("__err_code", "__err_code", 9);
+  add_debug("__err_msg", "__err_msg", 9);
+  add_debug("__cancelled", "__cancelled", 9);
+  add_debug("__home_sched", "__home_sched", 9);
+  add_debug("__result", "__result", 9);
+  add_debug("__live_本对象", "本对象", 9);
+  add_debug("__live_问候__0", "问候", 10);
+  add_debug("__await_task_0", "t", 12);
+  ir.functions.push_back(fn);
+  return ir;
+}
+
+static bool line_map_has(const std::vector<LineMapEntry>& entries,
+                         const std::string& formatted) {
+  for (const LineMapEntry& e : entries)
+    if (format_line_map_entry(e) == formatted) return true;
+  return false;
+}
+
+static void test_state_machine_line_map() {
+  IrModule ir = make_coro_ir();
+  std::vector<LineMapEntry> entries = state_machine_line_map(ir);
+  // 2 段 + 10 帧字段 = 12 条，覆盖全部段与全部帧字段。
+  CHECK(entries.size() == 12);
+  CHECK(line_map_has(entries,
+                     "示例.主窗口.取标题$StateMachine 0 -> 主.t:10"));
+  CHECK(line_map_has(entries,
+                     "示例.主窗口.取标题$StateMachine 1 -> 主.t:13"));
+  CHECK(line_map_has(entries,
+                     "示例.主窗口.取标题$Frame.__state 0 -> 主.t:9"));
+  CHECK(line_map_has(entries,
+                     "示例.主窗口.取标题$Frame.__live_本对象 7 -> 主.t:9"));
+  CHECK(line_map_has(entries,
+                     "示例.主窗口.取标题$Frame.__live_问候__0 8 -> 主.t:10"));
+  CHECK(line_map_has(entries,
+                     "示例.主窗口.取标题$Frame.__await_task_0 9 -> 主.t:12"));
+  for (const LineMapEntry& e : entries) {
+    if (e.dex_name.find("$StateMachine") != std::string::npos)
+      CHECK(e.source == "state_machine");
+    if (e.dex_name.find("$Frame.") != std::string::npos)
+      CHECK(e.source == "frame_field");
+  }
+  // 写盘 → 读回 → 查表（段号 -> 行正确；帧字段按名+序号可查）。
+  std::string path = "/tmp/tiedirect-c14-line-map.txt";
+  Diagnostics wdiags;
+  CHECK(write_line_map(path, entries, wdiags));
+  std::vector<LineMapEntry> back;
+  std::string error;
+  CHECK(parse_line_map(path, &back, &error));
+  CHECK(back.size() == entries.size());
+  std::string file;
+  uint32_t line = 0;
+  CHECK(lookup_line_map(back, "示例.主窗口.取标题$StateMachine", 1, &file,
+                        &line));
+  CHECK(file == "主.t");
+  CHECK(line == 13);
+  CHECK(lookup_line_map(back, "示例.主窗口.取标题$StateMachine", 0, &file,
+                        &line));
+  CHECK(line == 10);
+  CHECK(lookup_line_map(back, "示例.主窗口.取标题$Frame.__live_问候__0",
+                        8, &file, &line));
+  CHECK(file == "主.t");
+  CHECK(line == 10);
+  CHECK(!lookup_line_map(back, "示例.主窗口.取标题$StateMachine", 2, &file,
+                         &line));
+  CHECK(!lookup_line_map(back, "示例.主窗口.不存在$StateMachine", 0, &file,
+                         &line));
+  // 读不到 / 格式错误 → false。
+  CHECK(!parse_line_map("/nonexistent-dir-xyz/line-map.txt", &back, &error));
+  CHECK(!error.empty());
+  {
+    std::string bad_path = "/tmp/tiedirect-c14-line-map-bad.txt";
+    std::ofstream bad(bad_path, std::ios::binary | std::ios::trunc);
+    bad << "示例.主窗口.取标题$StateMachine 0 -> 主.t:10\n";
+    bad << "这一行没有箭头\n";
+    bad.close();
+    CHECK(!parse_line_map(bad_path, &back, &error));
+    CHECK(!error.empty());
+  }
 }
 
 // --- try-catch-finally (stage-3 W2) -----------------------------------------
@@ -1790,6 +1937,7 @@ int main() {
   test_debug_info_encoder();
   test_dex_backend_driver();
   test_write_line_map();
+  test_state_machine_line_map();  // 第 4 阶段 C14：状态机行号映射
   test_emit_try();
   test_emit_try_self_check();
   test_emit_synthetic_classes();

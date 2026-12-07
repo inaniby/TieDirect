@@ -93,15 +93,18 @@ static void test_permission_event_builds_activity() {
   CHECK(cls.fields[0].name == "mNativeHandle");
   CHECK(cls.fields[0].type == "J");
   CHECK(cls.fields[0].access_flags == 0x2);  // ACC_PRIVATE
-  CHECK(cls.methods.size() == 5);
+  CHECK(cls.methods.size() == 6);  // 第 4 阶段 C13：+ nativeOnTaskEvent
   const CarrierMethod* init = find_method(cls, "<init>");
   const CarrierMethod* perm = find_method(cls, "onRequestPermissionsResult");
   const CarrierMethod* result = find_method(cls, "onActivityResult");
   const CarrierMethod* nat_perm = find_method(cls, "nativeOnPermissionResult");
   const CarrierMethod* nat_result = find_method(cls, "nativeOnActivityResult");
+  const CarrierMethod* nat_task = find_method(cls, "nativeOnTaskEvent");
   CHECK(init != nullptr && perm != nullptr && result != nullptr &&
-        nat_perm != nullptr && nat_result != nullptr);
-  if (!init || !perm || !result || !nat_perm || !nat_result) return;
+        nat_perm != nullptr && nat_result != nullptr &&
+        nat_task != nullptr);
+  if (!init || !perm || !result || !nat_perm || !nat_result || !nat_task)
+    return;
   CHECK(init->descriptor == "()V");
   CHECK(init->access_flags == 0x10001);  // PUBLIC|CONSTRUCTOR
   CHECK(init->debug_line == 1);          // 模板自带行（设计 §2.7）
@@ -119,6 +122,11 @@ static void test_permission_event_builds_activity() {
   CHECK(nat_result->descriptor == "(JIILandroid/content/Intent;)V");
   CHECK(nat_result->access_flags == 0x109);
   CHECK(nat_result->code.empty());
+  // 第 4 阶段 C13：任务事件通用转发声明（每类一份；native 方法，
+  // verify_carrier_platform 的 native 跳过规则已覆盖——见 D-73）。
+  CHECK(nat_task->descriptor == "(JIJ)V");
+  CHECK(nat_task->access_flags == 0x109);  // PUBLIC|STATIC|NATIVE
+  CHECK(nat_task->code.empty());
 }
 
 static void test_broadcast_event_builds_receiver() {
@@ -218,6 +226,27 @@ static void test_binding_ref_triggers() {
     CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectActivity");
   }
   {
+    // 第 4 阶段 C9：只调任务形态 请求权限（无事件块、无事件形态调用）
+    // 同样触发 Activity 载体，且含 onRequestPermissionsResult 转发
+    // （回调经 JNI 回原生分发给挂起任务；见 D-70）。
+    Diagnostics diags;
+    IrModule ir =
+        make_ir({}, "com.example.demo", {"td_request_permission_task"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    CHECK(set.classes.size() == 1);
+    CHECK(set.classes[0].binary_name == "com/example/demo/TieDirectActivity");
+    const CarrierMethod* perm =
+        find_method(set.classes[0], "onRequestPermissionsResult");
+    const CarrierMethod* nat_perm =
+        find_method(set.classes[0], "nativeOnPermissionResult");
+    CHECK(perm != nullptr && nat_perm != nullptr);
+    if (perm != nullptr)
+      CHECK(perm->descriptor == "(I[Ljava/lang/String;[I)V");
+    if (nat_perm != nullptr)
+      CHECK(nat_perm->descriptor == "(JI[Ljava/lang/String;[I)V");
+  }
+  {
     // 第 3 段 W6：只写 #获得返回数据 事件块（无内置调用）同样触发
     // Activity 载体（needs_activity 的事件名分支）。
     Diagnostics diags;
@@ -271,11 +300,20 @@ static void test_template_code_units() {
     int field_idx = t.field_index(act_desc, "mNativeHandle", "J");
     int nat_idx = t.method_index(act_desc, "nativeOnPermissionResult",
                                  "(JI[Ljava/lang/String;[I)V");
-    CHECK(super_idx >= 0 && field_idx >= 0 && nat_idx >= 0);
+    int task_idx =
+        t.method_index(act_desc, "nativeOnTaskEvent", "(JIJ)V");
+    CHECK(super_idx >= 0 && field_idx >= 0 && nat_idx >= 0 &&
+          task_idx >= 0);
     std::vector<uint16_t> want = {
         0x406f, static_cast<uint16_t>(super_idx), 0x5432,  // invoke-super
         0x2053, static_cast<uint16_t>(field_idx),          // iget-wide v0, v2
         0x5571, static_cast<uint16_t>(nat_idx), 0x4310,    // invoke-static
+        // 第 4 阶段 C13：通用任务事件转发（既有转发之后）：
+        // int-to-long v4, v3（requestCode 作登记句柄）；
+        // const/4 v2, 2（事件号 TD_EVENT_PERMISSION_RESULT）；
+        // invoke-static {v0,v1,v2,v4,v5} nativeOnTaskEvent。
+        0x3481, 0x2212,
+        0x5571, static_cast<uint16_t>(task_idx), 0x4210,
         0x000e};                                            // return-void
     CHECK(perm->code == want);
     CHECK_MSG(perm->code.back() == 0x000e, "perm 末尾须为 return-void 0x000e");
@@ -605,6 +643,13 @@ static void test_activity_fields_materialized_on_carrier() {
   f_title.name = "标题";
   f_title.type = text_type();
   cls.fields.push_back(f_title);
+  // D-INT-102：任务<…> 类型活动字段以 J（原生句柄）物化在载体上；
+  // 旧行为（ir_type_descriptor 返 ""）跳过它，运行时 GetFieldID
+  // 查不到、td_activity_field_get/set 报 bad name/sig id。
+  IrField f_task;
+  f_task.name = "长任务外";
+  f_task.type.kind = IrTypeKind::Task;
+  cls.fields.push_back(f_task);
   IrField f_handle;
   f_handle.name = "句柄";
   f_handle.type.kind = IrTypeKind::Ptr;
@@ -640,15 +685,18 @@ static void test_activity_fields_materialized_on_carrier() {
       find_class(set, "com/example/ttsdemo/TieDirectActivity");
   CHECK(activity != nullptr);
   if (activity == nullptr) return;
-  // mNativeHandle + 语音 + 标题；句柄（Ptr）与计数（static）不物化。
-  CHECK(activity->fields.size() == 3);
+  // mNativeHandle + 语音 + 标题 + 长任务外（J）；句柄（Ptr）与计数
+  // （static）不物化。
+  CHECK(activity->fields.size() == 4);
   const CarrierField* voice = nullptr;
   const CarrierField* title = nullptr;
+  const CarrierField* task = nullptr;
   for (const CarrierField& f : activity->fields) {
     if (f.name == "语音") voice = &f;
     if (f.name == "标题") title = &f;
+    if (f.name == "长任务外") task = &f;
   }
-  CHECK(voice != nullptr && title != nullptr);
+  CHECK(voice != nullptr && title != nullptr && task != nullptr);
   if (voice != nullptr) {
     CHECK(voice->type == "Landroid/speech/tts/TextToSpeech;");
     CHECK(voice->access_flags == 0x1);  // ACC_PUBLIC
@@ -656,6 +704,10 @@ static void test_activity_fields_materialized_on_carrier() {
   if (title != nullptr) {
     CHECK(title->type == "Ljava/lang/String;");
     CHECK(title->access_flags == 0x1);
+  }
+  if (task != nullptr) {
+    CHECK(task->type == "J");
+    CHECK(task->access_flags == 0x1);
   }
 }
 
@@ -864,12 +916,22 @@ static void test_tts_listeners_trigger_and_shape() {
   CHECK(init->interfaces.size() == 1);
   CHECK(init->interfaces[0] ==
         "android/speech/tts/TextToSpeech$OnInitListener");
+  CHECK(init->methods.size() == 4);  // 第 4 阶段 C13：<init> + onInit +
+                                     // nativeOnTtsInit + nativeOnTaskEvent
   const CarrierMethod* on_init = find_method(*init, "onInit");
   CHECK(on_init != nullptr);
   if (on_init == nullptr) return;
   CHECK(on_init->descriptor == "(I)V");
   CHECK(!on_init->calls_super);  // 接口方法无 super 实现
   CHECK(find_method(*init, "nativeOnTtsInit") != nullptr);
+  // 第 4 阶段 C13：任务事件通用转发声明（TTS 双监听器各一份）。
+  const CarrierMethod* init_task = find_method(*init, "nativeOnTaskEvent");
+  CHECK(init_task != nullptr);
+  if (init_task != nullptr) {
+    CHECK(init_task->descriptor == "(JIJ)V");
+    CHECK(init_task->access_flags == 0x109);
+    CHECK(init_task->code.empty());
+  }
   {
     Diagnostics d2;
     IrModule ir2 = make_ir({"语音朗读开始", "语音朗读完成", "语音朗读失败"});
@@ -883,13 +945,24 @@ static void test_tts_listeners_trigger_and_shape() {
     CHECK(prog->super_name ==
           "android/speech/tts/UtteranceProgressListener");
     CHECK(prog->interfaces.empty());
-    CHECK(prog->methods.size() == 7);  // <init> + 3 覆写 + 3 native
+    CHECK(prog->methods.size() == 10);  // 第 4 阶段 C13：<init> + 4 覆写 +
+                                        // 4 native + nativeOnTaskEvent
+                                        // （D-INT-104：+ onStop 覆写与
+                                        // nativeOnTtsStop）
     const CarrierMethod* start = find_method(*prog, "onStart");
     const CarrierMethod* done = find_method(*prog, "onDone");
     const CarrierMethod* error = find_method(*prog, "onError");
-    CHECK(start != nullptr && done != nullptr && error != nullptr);
-    if (!start || !done || !error) return;
+    const CarrierMethod* stop = find_method(*prog, "onStop");
+    CHECK(start != nullptr && done != nullptr && error != nullptr &&
+          stop != nullptr);
+    if (!start || !done || !error || !stop) return;
     CHECK(start->descriptor == "(Ljava/lang/String;)V");
+    // D-INT-104：onStop 是 API 26+ 的具体方法（非抽象），覆写只转
+    // 发 native，不调 super、不做任务事件通用转发。
+    CHECK(stop->descriptor == "(Ljava/lang/String;Z)V");
+    CHECK(!stop->calls_super);
+    CHECK(stop->task_event_no == 0);
+    CHECK(find_method(*prog, "nativeOnTtsStop") != nullptr);
     // 抽象父类方法：无 super 实现可调（调了即 AbstractMethodError）。
     CHECK(!start->calls_super);
     CHECK(!done->calls_super);
@@ -897,6 +970,14 @@ static void test_tts_listeners_trigger_and_shape() {
     CHECK(find_method(*prog, "nativeOnTtsStart") != nullptr);
     CHECK(find_method(*prog, "nativeOnTtsDone") != nullptr);
     CHECK(find_method(*prog, "nativeOnTtsError") != nullptr);
+    // 第 4 阶段 C13：任务事件通用转发声明。
+    const CarrierMethod* prog_task = find_method(*prog, "nativeOnTaskEvent");
+    CHECK(prog_task != nullptr);
+    if (prog_task != nullptr) {
+      CHECK(prog_task->descriptor == "(JIJ)V");
+      CHECK(prog_task->access_flags == 0x109);
+      CHECK(prog_task->code.empty());
+    }
   }
 }
 
@@ -1086,22 +1167,36 @@ static void test_template_forward_code_units() {
       CHECK(m->code == want);
     }
   }
-  // onInit：invoke-static（3 参）+ return-void。
+  // onInit：invoke-static（3 参）+ 通用任务事件转发 + return-void。
+  // 第 4 阶段 C13：const/16 v2, 14；const-wide/16 v3, 0；
+  // invoke-static {v0,v1,v2,v3,v4} nativeOnTaskEvent。
+  // D-INT-101：ins 顶到末尾——this=v5、入参=v6（registers 7、ins 2），
+  // iget-wide 与既有转发须用 v5/v6，不得用 v2/v3（v2-v4 是任务转发
+  // 寄存器）；旧码把 this 写死在 v2，ART 在首条指令即拒载整类。
   {
     const CarrierMethod* m = find_method(*tts, "onInit");
     CHECK(m != nullptr);
     if (m) {
       int field_idx = t.field_index(tts_desc, "mNativeHandle", "J");
       int nat_idx = t.method_index(tts_desc, "nativeOnTtsInit", "(JI)V");
-      CHECK(field_idx >= 0 && nat_idx >= 0);
+      int task_idx =
+          t.method_index(tts_desc, "nativeOnTaskEvent", "(JIJ)V");
+      CHECK(field_idx >= 0 && nat_idx >= 0 && task_idx >= 0);
+      CHECK(m->registers_size == 7);  // 2 + 任务转发 3 + ins(2)
+      CHECK(m->ins_size == 2);
+      CHECK(m->outs_size == 5);  // 通用转发 5 个参数寄存器
       std::vector<uint16_t> want = {
-          0x2053, static_cast<uint16_t>(field_idx),
-          0x3071, static_cast<uint16_t>(nat_idx), 0x0310,
+          0x5053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v5
+          0x3071, static_cast<uint16_t>(nat_idx), 0x0610,  // {v0,v1,v6}
+          0x0213, 0x000e,  // const/16 v2, 14
+          0x0316, 0x0000,  // const-wide/16 v3, 0
+          0x5471, static_cast<uint16_t>(task_idx), 0x3210,  // {v0,v1,v2,v3,v4}
           0x000e};
       CHECK(m->code == want);
     }
   }
-  // onTtsStart：抽象父类，无 super；invoke-static（3 参）+ return-void。
+  // onTtsStart：抽象父类，无 super；invoke-static（3 参）+ 通用任务
+  // 事件转发 + return-void（事件号 15）。D-INT-101：this=v5、入参=v6。
   {
     const CarrierMethod* m = find_method(*prog, "onStart");
     CHECK(m != nullptr);
@@ -1109,18 +1204,90 @@ static void test_template_forward_code_units() {
       int field_idx = t.field_index(prog_desc, "mNativeHandle", "J");
       int nat_idx = t.method_index(prog_desc, "nativeOnTtsStart",
                                    "(JLjava/lang/String;)V");
+      int task_idx =
+          t.method_index(prog_desc, "nativeOnTaskEvent", "(JIJ)V");
       int super_idx = t.method_index(prog_super, "onStart",
                                      "(Ljava/lang/String;)V");
-      CHECK(field_idx >= 0 && nat_idx >= 0);
+      CHECK(field_idx >= 0 && nat_idx >= 0 && task_idx >= 0);
       // 父类方法是抽象方法：体里不调 super，排表也不收集 super 引用
       // （calls_super=false 时 build_ref_tables 不加隐含 super 引用），
       // 故 super_idx 应为 -1。
       CHECK(super_idx < 0);
+      CHECK(m->registers_size == 7);
+      CHECK(m->ins_size == 2);
+      CHECK(m->outs_size == 5);
       std::vector<uint16_t> want = {
-          0x2053, static_cast<uint16_t>(field_idx),
-          0x3071, static_cast<uint16_t>(nat_idx), 0x0310,
+          0x5053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v5
+          0x3071, static_cast<uint16_t>(nat_idx), 0x0610,  // {v0,v1,v6}
+          0x0213, 0x000f,  // const/16 v2, 15
+          0x0316, 0x0000,  // const-wide/16 v3, 0
+          0x5471, static_cast<uint16_t>(task_idx), 0x3210,  // {v0,v1,v2,v3,v4}
           0x000e};
       CHECK(m->code == want);
+    }
+  }
+  // onTtsDone / onTtsError：与 onStart 同形，事件号分别为 16 / 17。
+  {
+    const CarrierMethod* done = find_method(*prog, "onDone");
+    const CarrierMethod* error = find_method(*prog, "onError");
+    CHECK(done != nullptr && error != nullptr);
+    if (done && error) {
+      int field_idx = t.field_index(prog_desc, "mNativeHandle", "J");
+      int done_idx = t.method_index(prog_desc, "nativeOnTtsDone",
+                                    "(JLjava/lang/String;)V");
+      int error_idx = t.method_index(prog_desc, "nativeOnTtsError",
+                                     "(JLjava/lang/String;)V");
+      int task_idx =
+          t.method_index(prog_desc, "nativeOnTaskEvent", "(JIJ)V");
+      CHECK(field_idx >= 0 && done_idx >= 0 && error_idx >= 0 &&
+            task_idx >= 0);
+      CHECK(done->registers_size == 7 && error->registers_size == 7);
+      CHECK(done->outs_size == 5 && error->outs_size == 5);
+      std::vector<uint16_t> want_done = {
+          0x5053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v5
+          0x3071, static_cast<uint16_t>(done_idx), 0x0610,  // {v0,v1,v6}
+          0x0213, 0x0010,  // const/16 v2, 16
+          0x0316, 0x0000,  // const-wide/16 v3, 0
+          0x5471, static_cast<uint16_t>(task_idx), 0x3210,  // {v0,v1,v2,v3,v4}
+          0x000e};
+      CHECK(done->code == want_done);
+      std::vector<uint16_t> want_error = {
+          0x5053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v5
+          0x3071, static_cast<uint16_t>(error_idx), 0x0610,  // {v0,v1,v6}
+          0x0213, 0x0011,  // const/16 v2, 17
+          0x0316, 0x0000,  // const-wide/16 v3, 0
+          0x5471, static_cast<uint16_t>(task_idx), 0x3210,  // {v0,v1,v2,v3,v4}
+          0x000e};
+      CHECK(error->code == want_error);
+    }
+  }
+  // D-INT-104：onStop：无任务事件通用转发（task_event_no 0）——
+  // 只有 iget-wide + invoke-static（4 参）+ return-void；this=v2、
+  // 话语编号=v3、interrupted=v4（registers 5、ins 3、outs 4）。
+  {
+    const CarrierMethod* stop = find_method(*prog, "onStop");
+    CHECK(stop != nullptr);
+    if (stop) {
+      int field_idx = t.field_index(prog_desc, "mNativeHandle", "J");
+      int stop_idx = t.method_index(prog_desc, "nativeOnTtsStop",
+                                    "(JLjava/lang/String;Z)V");
+      int task_idx =
+          t.method_index(prog_desc, "nativeOnTaskEvent", "(JIJ)V");
+      int super_idx = t.method_index(prog_super, "onStop",
+                                     "(Ljava/lang/String;Z)V");
+      CHECK(field_idx >= 0 && stop_idx >= 0 && task_idx >= 0);
+      // 父类方法是具体方法（非抽象），但 calls_super=false，故体里
+      // 不调 super、排表也不收集 super 引用，super_idx 应为 -1。
+      CHECK(super_idx < 0);
+      CHECK(stop->registers_size == 5);
+      CHECK(stop->ins_size == 3);
+      CHECK(stop->outs_size == 4);
+      CHECK(stop->task_event_no == 0);
+      std::vector<uint16_t> want_stop = {
+          0x2053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v2
+          0x4071, static_cast<uint16_t>(stop_idx), 0x4310,  // {v0,v1,v3,v4}
+          0x000e};
+      CHECK(stop->code == want_stop);
     }
   }
 }
@@ -1410,7 +1577,11 @@ static BindingTable make_platform_bindings() {
                      {parsed_method("<init>", "()V"),
                       parsed_method("onStart", "(Ljava/lang/String;)V"),
                       parsed_method("onDone", "(Ljava/lang/String;)V"),
-                      parsed_method("onError", "(Ljava/lang/String;)V")});
+                      parsed_method("onError", "(Ljava/lang/String;)V"),
+                      // D-INT-104：onStop 是 API 26+ 的具体方法
+                      // （(Ljava/lang/String;Z)V，与 android.jar 一致）。
+                      parsed_method("onStop",
+                                    "(Ljava/lang/String;Z)V")});
   {
     Diagnostics d;
     BindingOptions opts;
@@ -1664,11 +1835,12 @@ static void test_activity_carrier_super_and_wrappers() {
   CHECK(cls.binary_name == "com/example/demo/TieDirectActivity");
   CHECK(cls.super_name == "android/app/Activity");
   // <init> + onRequestPermissionsResult + onActivityResult +
-  // 2 旧 native + 5 新 native + 5 包装 + 1 debug 标识 + 3 debug 方法
-  // （onClick/doFrame/dismissDebugDialogs）= 19
+  // 2 旧 native + 5 新 native + 1 任务事件 native（第 4 阶段 C13）+
+  // 5 包装 + 1 debug 标识 + 3 debug 方法
+  // （onClick/doFrame/dismissDebugDialogs）= 20
   // （D-INT-95：debug 构建默认加 addDebugBadge；D-INT-97：再加三回调；
   // D-INT-99：insets 回调改 dismissDebugDialogs，方法总数不变）。
-  CHECK(cls.methods.size() == 19);
+  CHECK(cls.methods.size() == 20);
   const CarrierMethod* nat_create = find_method(cls, "nativeOnActivityCreate");
   const CarrierMethod* nat_start = find_method(cls, "nativeOnStart");
   const CarrierMethod* nat_destroy = find_method(cls, "nativeOnDestroy");
@@ -2072,7 +2244,7 @@ static void test_activity_carrier_super_and_wrappers() {
   CHECK(!diags2.has_errors());
   CHECK(set2.classes.size() == 1);
   CHECK(set2.classes[0].super_name == "android/app/NativeActivity");
-  CHECK(set2.classes[0].methods.size() == 5);
+  CHECK(set2.classes[0].methods.size() == 6);  // 第 4 阶段 C13：+ nativeOnTaskEvent
   CHECK(find_method(set2.classes[0], "nativeOnActivityCreate") == nullptr);
   CHECK(find_method(set2.classes[0], "onCreate") == nullptr);
   CHECK(find_method(set2.classes[0], "dispatchTouchEvent") == nullptr);
@@ -2488,7 +2660,7 @@ static void test_debug_badge_release_and_native() {
       CHECK(cls->interfaces.empty());
       for (const CarrierField& f : cls->fields)
         CHECK(f.name.rfind("__td_dbg_", 0) != 0);
-      CHECK(cls->methods.size() == 15);
+      CHECK(cls->methods.size() == 16);  // 第 4 阶段 C13：+ nativeOnTaskEvent
       const CarrierMethod* on_create = find_method(*cls, "onCreate");
       CHECK(on_create != nullptr);
       if (on_create != nullptr) {

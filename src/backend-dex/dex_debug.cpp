@@ -99,4 +99,147 @@ bool write_line_map(const std::string& path,
   return true;
 }
 
+std::vector<LineMapEntry> state_machine_line_map(const IrModule& ir) {
+  std::vector<LineMapEntry> entries;
+  for (const IrFunction& fn : ir.functions) {
+    if (!fn.is_state_machine) continue;
+    // 段首行：段号 -> 段首源码行（跨 `等待` 单步的恢复点）。
+    for (const StateMachineSegmentLine& sl :
+         fn.state_machine_segment_lines) {
+      if (sl.range.begin.file >= ir.files.size()) continue;
+      LineMapEntry e;
+      e.dex_name = fn.qualified_name + "$StateMachine";
+      e.dex_line = sl.segment;
+      e.file = ir.files[sl.range.begin.file];
+      e.line = sl.range.begin.line;
+      e.source = "state_machine";
+      entries.push_back(e);
+    }
+    // 帧字段：字段序号（帧类字段顺序）-> 溯源声明行。字段顺序即帧
+    // 布局顺序；溯源记录按字段名匹配，缺失即跳过（ir_verify 已核对
+    // 覆盖，正常管线到不了此处）。
+    const IrClass* frame_cls = nullptr;
+    for (const IrClass& c : ir.classes)
+      if (c.qualified_name == fn.qualified_name + "$Frame")
+        frame_cls = &c;
+    if (frame_cls == nullptr) continue;
+    for (size_t i = 0; i < frame_cls->fields.size(); ++i) {
+      const StateMachineFrameField* ff = nullptr;
+      for (const auto& f : fn.state_machine_frame_fields)
+        if (f.field == frame_cls->fields[i].name) ff = &f;
+      if (ff == nullptr || ff->range.begin.file >= ir.files.size())
+        continue;
+      LineMapEntry e;
+      e.dex_name = fn.qualified_name + "$Frame." + frame_cls->fields[i].name;
+      e.dex_line = static_cast<uint32_t>(i);
+      e.file = ir.files[ff->range.begin.file];
+      e.line = ff->range.begin.line;
+      e.source = "frame_field";
+      entries.push_back(e);
+    }
+  }
+  return entries;
+}
+
+namespace {
+
+// 行号映射文件一行的解析：`<名> <号> -> <文件>:<行>` 或
+// `<名> <号> -> template`（见 format_line_map_entry）。名中无空格，
+// 文件路径可含空格（按 " -> " 与最后一个 ':' 切分）。
+bool parse_line_map_line(const std::string& line, LineMapEntry* e) {
+  size_t arrow = line.find(" -> ");
+  if (arrow == std::string::npos) return false;
+  std::string lhs = line.substr(0, arrow);
+  std::string rhs = line.substr(arrow + 4);
+  size_t sp = lhs.rfind(' ');
+  if (sp == std::string::npos) return false;
+  e->dex_name = lhs.substr(0, sp);
+  if (e->dex_name.empty()) return false;
+  try {
+    size_t used = 0;
+    unsigned long n = std::stoul(lhs.substr(sp + 1), &used);
+    if (used != lhs.size() - sp - 1) return false;
+    e->dex_line = static_cast<uint32_t>(n);
+  } catch (...) {
+    return false;
+  }
+  if (rhs == "template") {
+    e->source = "template";
+    e->file = "";
+    e->line = 0;
+    return true;
+  }
+  size_t colon = rhs.rfind(':');
+  if (colon == std::string::npos) return false;
+  e->file = rhs.substr(0, colon);
+  if (e->file.empty()) return false;
+  try {
+    size_t used = 0;
+    unsigned long n = std::stoul(rhs.substr(colon + 1), &used);
+    if (used != rhs.size() - colon - 1) return false;
+    e->line = static_cast<uint32_t>(n);
+  } catch (...) {
+    return false;
+  }
+  if (e->line == 0) return false;
+  // source 按名恢复（文件本身不存 kind）：状态机段与帧字段名带
+  // $StateMachine / $Frame. 标记，其余为事件条目。
+  if (e->dex_name.size() >= 13 &&
+      e->dex_name.compare(e->dex_name.size() - 13, 13,
+                          "$StateMachine") == 0) {
+    e->source = "state_machine";
+  } else if (e->dex_name.find("$Frame.") != std::string::npos) {
+    e->source = "frame_field";
+  } else {
+    e->source = "event";
+  }
+  return true;
+}
+
+}  // namespace
+
+bool parse_line_map(const std::string& path,
+                    std::vector<LineMapEntry>* entries, std::string* error) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    if (error) *error = "无法读取行号映射文件：" + path;
+    return false;
+  }
+  std::vector<LineMapEntry> parsed;
+  std::string line;
+  size_t lineno = 0;
+  while (std::getline(in, line)) {
+    ++lineno;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    LineMapEntry e;
+    if (!parse_line_map_line(line, &e)) {
+      if (error)
+        *error = "行号映射文件格式错误：" + path + " 第 " +
+                 std::to_string(lineno) + " 行";
+      return false;
+    }
+    parsed.push_back(e);
+  }
+  if (in.bad()) {
+    if (error) *error = "读取行号映射文件失败：" + path;
+    return false;
+  }
+  *entries = std::move(parsed);
+  return true;
+}
+
+bool lookup_line_map(const std::vector<LineMapEntry>& entries,
+                     const std::string& name, uint32_t number,
+                     std::string* file, uint32_t* line) {
+  for (const LineMapEntry& e : entries) {
+    if (e.dex_name == name && e.dex_line == number && e.line > 0) {
+      if (file != nullptr) *file = e.file;
+      if (line != nullptr) *line = e.line;
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace tiedirect

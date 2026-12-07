@@ -85,6 +85,13 @@ TdString* td_string_from_utf8(int32_t table_id);
 // Either argument may be NULL (treated as empty).
 TdString* td_string_concat(const TdString* a, const TdString* b);
 
+// Compare two strings by content (D-INT-103: == on 文本 is content
+// equality, not pointer equality — td_string_from_utf8 allocates a
+// fresh object per call, so two occurrences of the same literal are
+// different pointers). Either argument may be NULL (treated as empty).
+// Returns 1 when the contents are equal, 0 otherwise.
+int32_t td_string_eq(const TdString* a, const TdString* b);
+
 // Allocate an array object (§4.7: td_array_new(elem_size: i64, len:
 // i64): ptr). Elements are zero-initialized. Returns NULL on a bad
 // size/length or allocation failure.
@@ -394,6 +401,8 @@ unsigned char td_on_key_event(void* env, void* clazz, int64_t handle,
 //   td_on_js_confirm(env, clazz, handle, webview, url, message, result)
 //   td_on_tts_init(env, clazz, handle, status)
 //   td_on_tts_start/done/error(env, clazz, handle, utterance_id)
+//   td_on_tts_stop(env, clazz, handle, utterance_id, interrupted)
+//     （D-INT-104：话语被停止，无用户事件，只做任务分发）
 //   td_on_overlay_touch(env, clazz, handle, view, event)
 // JS-interface forwarders run on the WebView JS thread, not the main
 // thread: their bodies must never touch UI directly (design §4.3).
@@ -420,8 +429,32 @@ void td_on_tts_done(void* env, void* clazz, int64_t handle,
                     void* utterance_id);
 void td_on_tts_error(void* env, void* clazz, int64_t handle,
                      void* utterance_id);
+void td_on_tts_stop(void* env, void* clazz, int64_t handle,
+                    void* utterance_id, int32_t interrupted);
 unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
                                   void* view, void* event);
+// 第 4 阶段 C13：任务事件通用转发（设计稿 §9.1；决策 S4-C6 (a)；
+// 运行时契约见 DEVIATIONS.md D-73）。载体回调方法在既有 native 转发
+// 之外另调的通用 native 方法（`nativeOnTaskEvent(JIJ)V`，每类各声明
+// 一份：TieDirectActivity、TieDirectTtsInitListener、
+// TieDirectTtsProgressListener），载体只转发句柄+事件+参数，不理解
+// 任务语义。
+//   td_on_task_event(env, clazz, handle, event_no, arg)：
+//     handle = mNativeHandle（应用转发句柄，与其它载体 native 同款；
+//       只作日志，不查表）；event_no = TD_EVENT_*（2 权限结果、
+//       14 语音合成就绪、15 语音朗读开始、16 语音朗读完成、17 语音
+//       朗读失败）；arg = 任务登记句柄（int64）：权限取请求码（载体
+//       以 int-to-long 转发），TTS 取 0（话语序号是 "td-tts-<n>"
+//       字符串后缀，只由既有 nativeOnTts* 分发器解析，载体不解析）。
+//     行为：arg != 0 时按句柄查 td_task_registry，查到且任务仍 pending
+//       即 td_task_resume（恢复投递回顾属调度器）；查不到时静默丢弃
+//       （预期状态：既有分发器刚完成并注销了该任务）；arg == 0 时无
+//       句柄可查（TTS 侧由既有分发器完成任务，本调用只是通知）。
+//     未知的 event_no 只打日志、不崩溃。结果数据（权限的已授予/永久
+//     拒绝、TTS 的话语序号）不走本通道，仍由既有 native 分发器携带
+//       ——任务完成只在一处发生，不重复。env 为 NULL 时无操作。
+void td_on_task_event(void* env, void* clazz, int64_t handle,
+                      int32_t event_no, int64_t arg);
 
 // Pending-callback tables (stage-2 §3.2/§3.5). Kinds share one 16-slot
 // FIFO; a full table makes the registering call fail (the W5/W6
@@ -598,6 +631,291 @@ int32_t td_unregister_receiver_action(void* handle,
 int32_t td_start_activity_for_result(void* handle, void* intent,
                                      int32_t event_no,
                                      int32_t request_code);
+
+// ---------------------------------------------------------------------------
+// 第 4 阶段 C6：协程运行时调度器（设计稿 stage4/STAGE4-CORO-DESIGN.md
+// §7、§10.1；决策 S4-C3/S4-C9/S4-C14/S4-C15；D-48/D-53/D-58–D-61）。
+//
+// 任务对象（TdTask，见 td_runtime.c）与状态机帧分离（S4-C7 (b1)）：
+// 任务对象是堆上句柄（状态/结果/错误/取消/等待者链表），帧由任务对象
+// 持有；任务终态时帧连带释放（结果已先抄进任务对象的 result_bits，
+// 等待者读任务对象、不读已释放的帧）。任务对象本身不回收（无 GC，
+// 与 TdString/TdArray 同款；指针归 Tie 代码持有，终态后仍可查
+// 是否完成/错误码）。
+//
+// 帧固定前缀（D-58：__result 移到固定前缀之后、且 void T 也占一个
+// 8 字节槽位，故以下偏移与 T 无关；运行时按常量偏移读写）：
+//   __state@8 (i32) / __task@16 (ptr) / __err_code@24 (i32) /
+//   __err_msg@32 (ptr) / __cancelled@40 (u8) / __home_sched@44 (i32) /
+//   __result@48 (T 大小；void T 为 8 字节哑槽位)。
+// ---------------------------------------------------------------------------
+
+// 取消码（S4-C9 (c) + D-46）：专用负值，与用户码（>= 0）与 @异常映射
+// 通用码 1 均不重叠。C7 单测断言其值满足约束。
+#define TD_TASK_CANCELLED (-1)
+
+// 归属调度器编号（S4-C3 (a1)+(b1)；帧 __home_sched 字段）：0 = UI 线程
+// （主线程）；1..N = 工作池线程编号（1 起，N = 在线 CPU 数）；
+// > N = 独立线程编号（每 独立线程=真 的任务一个，单调分配）。
+#define TD_TASK_HOME_UI 0
+
+// 状态机帧固定前缀字段偏移（D-58；与 T 无关，见本节首注释）。
+enum TdTaskFrameOffsets {
+  TD_TASK_FRAME_STATE = 8,       // __state i32（-1 = 已完成）
+  TD_TASK_FRAME_TASK = 16,       // __task ptr（所属任务对象）
+  TD_TASK_FRAME_ERR_CODE = 24,   // __err_code i32
+  TD_TASK_FRAME_ERR_MSG = 32,    // __err_msg ptr (TdString*)
+  TD_TASK_FRAME_CANCELLED = 40,  // __cancelled u8（逻辑型）
+  TD_TASK_FRAME_HOME_SCHED = 44, // __home_sched i32
+  TD_TASK_FRAME_RESULT = 48      // __result（T 大小；void T 占 8 字节）
+};
+
+// 任务终态（观测用；td_task_is_done 只报是否终态，不分终态种类）。
+enum TdTaskState {
+  TD_TASK_STATE_PENDING = 0,
+  TD_TASK_STATE_OK = 1,
+  TD_TASK_STATE_FAILED = 2,
+  TD_TASK_STATE_CANCELLED = 3
+};
+
+// 任务 helper（设计稿 §10.1 清单；调用约定见 DEVIATIONS.md D-48/D-53）。
+//   td_task_new(frame, entry) -> 任务对象：建任务、绑帧、置帧 __task 与
+//     固定前缀初值（__state=0、__err_code=0、__cancelled=假、
+//     __err_msg=空、__home_sched=当前调度器）；归属按调用点当前线程
+//     （S4-C3 (a1)）。帧/entry 为 NULL 时返回 NULL（平台任务占位除外，
+//     见 C9）。分配失败即 td_panic_alloc（fail-closed，与字符串构造同款）。
+//   td_task_new_dedicated(frame, entry)：同 td_task_new，但任务归属一条
+//     独立线程（S4-C14 (a)：每任务一线程；线程在首次恢复时起，用完即回收）。
+//     由编译器在 @异步方法(独立线程=真) 的调用点发出（见 D-59）。
+//   td_task_complete(task)：任务以值完成（结果已由状态机先写进帧
+//     __result，本函数把它抄进任务对象后释放帧）；唤醒等待者（恢复投递
+//     到各自的归属调度器）。终态任务上调用是无操作。
+//   td_task_fail(task, code, msg)：任务以失败完成（code >= 0 为用户码；
+//     msg 为借用的 TdString*，可为 NULL）；同样唤醒等待者。终态上无操作。
+//   td_task_cancel(task)：协作式取消（S4-C1 (a1)+(b1)+(c1)、D-60）：
+//     只置标志并立即把挂起中的任务转为已取消态（取消码
+//     TD_TASK_CANCELLED），唤醒其等待者；挂起中的任务另投递一次恢复，
+//     使其在恢复点感知取消后退出（运行中的段不受影响，跑完当前段才停）。
+//     返回 1 表本次调用成功把任务置为取消，0 表任务已终态/已取消。
+//   td_task_await_register(awaited, waiter) -> T：登记 waiter 为 awaited
+//     的等待者（D-53：非浮点 T 走 x0）；awaited 已成功时直接回值且不登记；
+//     已失败/已取消时把同一错误/取消写进 waiter 帧前缀并把 waiter 转为
+//     同一终态（唤醒 waiter 的等待者），回占位值 0；未决时登记并回占位值 0。
+//     waiter 已取消时取消优先（S4-C2 (a1)），不登记。awaited/waiter 任一
+//     为 NULL 时回 0 且不登记。
+//   td_task_await_register_f32/_f64：T = f32/f64 的同款入口（D-53；
+//     返回值走 s0/d0；本体与非浮点入口共享，见 td_runtime.c）。
+//   td_task_resume(task)：把任务的入口函数投递到其归属调度器执行
+//     （UI 线程 / 工作池 / 独立线程）；终态任务上是无操作（只做帧清理）。
+//     平台回调（C9/C13 的 nativeOnTaskEvent）经此恢复挂起任务。
+//   td_task_finish(task)：热启动调用点在同步执行第 0 段之后调（D-61）：
+//     任务若已终态则释放其帧（恢复路径的帧释放在 td_task_resume 的
+//     跑后清理；热启动路径无恢复包装，须由此补）；未终态时无操作。
+//   td_task_is_done(task)：任务是否已终态（成功/失败/取消任一）；
+//     NULL 任务报 1（无任务可等，视同已决——调用方不得对空任务等待）。
+//   td_task_home_sched(task)：观测用：任务的归属调度器编号；NULL 报 -1。
+void* td_task_new(void* frame, void* entry);
+void* td_task_new_dedicated(void* frame, void* entry);
+void td_task_complete(void* task);
+void td_task_fail(void* task, int32_t code, const TdString* msg);
+int32_t td_task_cancel(void* task);
+int64_t td_task_await_register(void* awaited, void* waiter);
+float td_task_await_register_f32(void* awaited, void* waiter);
+double td_task_await_register_f64(void* awaited, void* waiter);
+void td_task_resume(void* task);
+void td_task_finish(void* task);
+int32_t td_task_is_done(void* task);
+int32_t td_task_home_sched(void* task);
+// 观测用（任务<T> API 的运行时侧：是否成功/是否取消/错误码/错误信息
+// 由 C7 经此接线；C6 单测亦用此断言传播结果）：
+//   td_task_state(task)：TdTaskState（NULL 报 PENDING 之外的 -1）；
+//   td_task_error_code(task)：失败码（成功时 0；取消时
+//     TD_TASK_CANCELLED；NULL 报 0）；
+//   td_task_error_message(task)：失败信息（借用指针；无错误时 NULL）。
+int32_t td_task_state(void* task);
+int32_t td_task_error_code(void* task);
+const TdString* td_task_error_message(void* task);
+
+// 第 4 阶段 C9：平台任务形态——权限（设计稿 §8.2、§9.2；决策
+// S4-C5 (a)、S4-C6 (a)；运行时契约见 DEVIATIONS.md D-69–D-71）。
+//
+// 挂起任务登记表（td_task_registry，句柄 → 任务指针；native 侧）：
+// 运行时创建平台任务时登记，任务终态时注销（终态转移点与取消处）；
+// 分发器按句柄查任务，查到按事件恢复状态机（恢复投递到归属调度器），
+// 查不到（已终态/已注销）丢弃并打日志，不崩溃（与 td_event_fire
+// 无订阅时丢弃一致）。句柄的含义由平台操作定：权限取请求码（sema
+// 按调用点确定性分配的 int32，见 td_request_permission_task）。
+// 句柄命名空间按操作分段（D-INT-104，见 DEVIATIONS.md D-77）：
+// 权限用小整数请求码（int32 范围），TTS 用
+// TD_TASK_HANDLE_TTS_BASE + 朗读序号（见下 C10 块）——两段永不
+// 相交，同一登记表里不同操作的任务永不撞句柄（D-INT-104 前两段
+// 共用裸序号：TTS 序号 2 与权限码 2 相撞，循环演示第 2 轮被
+// duplicate handle 拒掉）。
+// 表为固定 32 槽（权限的待决请求表同为 16 槽，先满的是请求表）；满
+// 或句柄重复时登记失败并打日志（不覆盖已有条目——覆盖会使先登记的
+// 任务永挂起；调用方须使任务失败，不静默挂死）。
+//   td_task_registry_register(handle, task)：1 成功 / 0 满或重复。
+//   td_task_registry_lookup(handle)：任务指针，未登记时 NULL。
+//   td_task_registry_remove(handle)：摘掉条目（未登记时无操作）。
+//   td_task_new_platform()：新建无帧无入口的状态占位任务（与组
+//     全部完成 任务同款形态，见 td_task_group_all_done_task_new；
+//     只承载终态，供 `等待` 登记，本身永不执行入口）。归属按调用点
+//     当前线程（S4-C3 (a1)，与 td_task_new 同款）。
+//   td_task_complete_with_result(task, result_bits)：占位任务以值
+//     完成（结果由调用方先行构造，见下）；有帧任务上与
+//     td_task_complete 等价（帧 __result 覆盖设定值）。终态上无操作。
+//   td_task_on_ui_thread()：调用线程是否为已记录的 UI 线程（主线程）。
+int td_task_registry_register(int64_t handle, void* task);
+void* td_task_registry_lookup(int64_t handle);
+void td_task_registry_remove(int64_t handle);
+void* td_task_new_platform(void);
+void td_task_complete_with_result(void* task, int64_t result_bits);
+int32_t td_task_on_ui_thread(void);
+
+// 权限结果 对象布局（stdlib/权限.t 的类 权限结果；§4.4 对象布局：
+// 虚表指针 @0、字段按声明顺序顺排、大小补齐到 8）：
+//   已授予 @8 (1 字节逻辑型)、永久拒绝 @9 (1 字节逻辑型)、对象大小 16。
+// 运行时在分发时按此布局构造结果对象（td_alloc + 填两字段）；虚表
+// 指针留 NULL（权限结果 无方法，字段访问不读虚表；`属于`/虚调用会
+// 因虚表为空而失败/陷阱，见 D-69——属已知局限，不静默错读）。
+#define TD_PERMISSION_RESULT_SIZE 16
+#define TD_PERMISSION_RESULT_GRANTED_OFF 8
+#define TD_PERMISSION_RESULT_PERMANENT_OFF 9
+
+//   td_request_permission_task(handle, permission, event_no,
+//     request_code) -> 任务<权限结果>：任务形态的权限申请（与事件形态
+//     td_request_permission 同一请求路径，见 td_runtime.c 内联注释）：
+//     建占位任务 + 登记（句柄 = 请求码）+ 发起申请。已授予时任务立即
+//     以 {已授予: 真, 永久拒绝: 假} 完成（事件同步触发，不变）；申请已
+//     发出时任务挂起，结果经 td_task_dispatch_permission_result 到达；
+//     申请发不出去（无 JNIEnv/activity、请求表满、JNI 失败）时任务立即
+//     以通用码 1 失败（不静默挂起）。handle/permission 为 NULL 时返回
+//     NULL（不建任务）。
+//   td_task_dispatch_permission_result(request_code, granted,
+//     permanent)：权限回调的分发器（td_on_permission_result 在触发事件
+//     后调）：按请求码查登记表，查到 → 构造 权限结果 并以值完成任务
+//     （拒绝/永久拒绝不算失败，见上）；查不到 → 打日志丢弃。分发后若
+//     调用线程是 UI 线程，同步排空 UI 恢复队列（D-70：Activity 载体
+//     无 ALooper，恢复只入队不唤醒；权限回调由 Android 在 UI 线程投递，
+//     故回调线程上排空即在 UI 线程上执行；非 UI 线程到达时不排空，
+//     队列留待 looper/C13 的 post 机制——第 4 阶段 C13 订正：post 机制
+//     不在 C13 范围，未做，见 DEVIATIONS.md D-73 末段）。
+void* td_request_permission_task(void* handle, const TdString* permission,
+                                int32_t event_no, int32_t request_code);
+void td_task_dispatch_permission_result(int32_t request_code,
+                                       int32_t granted, int32_t permanent);
+
+// 第 4 阶段 C10：平台任务形态——TTS（设计稿 §8.3、§9.2；决策
+// S4-C2 (b1)；运行时契约见 DEVIATIONS.md D-72）。
+//
+//   td_tts_speak_task(tts_obj, text) -> 任务<空>：任务形态的朗读
+//     （TextToSpeech.朗读(话语) 的内置实现；操作数 [接收者, 话语]，
+//     无事件号/请求码）。先建占位任务，再按就绪状态分流：未就绪时
+//     任务立即失败（错误码取就绪失败码——最近一次 onInit 的状态码，
+//     如 -1；onInit 从未到达时取通用码 1），不挂起、不调 speak；已
+//     就绪时分配朗读序号并登记（句柄 = 朗读序号，见下）、以话语编号
+//     "td-tts-<序号>" 调 speak(QUEUE_FLUSH)，任务挂起，结果经
+//     td_task_dispatch_tts_done/error 到达。speak 调不出去（无
+//     JNIEnv、GetMethodID/GetObjectClass 失败、NewStringUTF 失败、
+//     JNI 异常）或 speak 返回非 0（ERROR）时任务立即失败：JNI 失败
+//     取通用码 1，speak 返回值取其本身（TTS 侧状态码）。tts_obj /
+//     text 为 NULL 时返回 NULL（不建任务）。
+//   朗读序号（句柄）：进程内单调递增的 int64，从
+//     TD_TASK_HANDLE_TTS_BASE 起（D-INT-104：此基址与权限请求码
+//     段分开，见上 C9 块；0 保留作“非任务话语编号”）；登记表复用
+//     C9 的 td_task_registry（句柄 → 任务指针），满或重复时登记
+//     失败、任务立即以通用码 1 失败（不静默挂死，同 D-71）。话语
+//     编号前缀 "td-tts-" 是运行时与载体之间的私有约定：事件形态
+//     的用户自定编号（如 "u1"）不带此前缀，只走事件、不分发任务。
+//   td_task_dispatch_tts_done(utterance_seq)：语音朗读完成的分发器
+//     （td_on_tts_done 在触发事件后调）：按朗读序号查登记表，查到
+//     → 任务以空完成；查不到 → 打日志丢弃。分发后若调用线程是 UI
+//     线程，同步排空 UI 恢复队列（D-70 方案 (ii) 同款；TTS 回调由
+//     Android 在 Binder 线程投递——非 UI 线程到达时不排空，队列留
+//     待 looper/C13 的 post 机制——第 4 阶段 C13 订正：post 机制不在
+//     C13 范围，未做，见 DEVIATIONS.md D-73 末段）。
+//   td_task_dispatch_tts_error(utterance_seq)：语音朗读失败的分发器
+//     （td_on_tts_error 在触发事件后调）：查到 → 任务以通用码 1
+//     失败（onError 的一参形态不带状态码，见 S4-C2 (b1)）；查不到
+//     → 打日志丢弃；排空规则同上。
+//   td_task_dispatch_tts_stop(utterance_seq)：语音朗读被停止的分发
+//     器（td_on_tts_stop 调；D-INT-104）：Android 对已开始播放后被
+//     停止/冲掉（QUEUE_FLUSH）的话语只发 onStop、不发 onDone——无
+//     此分发时该话语的任务永挂起、登记条目永泄漏（32 槽满后全部任
+//     务登记失败）。查到 → 任务以通用码 1 失败（未播完不是成功完
+//     成，与 onError 同款）；查不到 → 打日志丢弃；排空规则同上。
+//     无用户事件（stdlib 无 语音朗读停止 事件，见 D-77）。
+//   就绪状态（g_td_tts_ready / g_td_tts_init_status）：由
+//     td_on_tts_init 维护（状态 0 = 就绪，非 0 = 未就绪）；全局量，
+//     与事件形态同款假设（单 TTS 实例；多实例时取最近一次 onInit）。
+//   td_test_reset_tts()：测试专用复位（就绪状态清零、朗读序号复位
+//     到 TD_TASK_HANDLE_TTS_BASE；不碰登记表——登记表由
+//     td_test_reset_tasks 清）。
+// TTS 登记句柄基址（D-INT-104）：朗读序号从此基址起分配，句柄 =
+// 基址 + 序号；权限请求码是小整数，两段永不相交（见上 C9 块）。
+// 2^60 留足序号空间（int64 远未溢出；话语编号 "td-tts-<序号>"
+// 仍可完整解析，见 td_tts_task_seq_from_id 的溢出守卫）。
+#define TD_TASK_HANDLE_TTS_BASE (1LL << 60)
+void* td_tts_speak_task(void* tts_obj, const TdString* text);
+void td_task_dispatch_tts_done(int64_t utterance_seq);
+void td_task_dispatch_tts_error(int64_t utterance_seq);
+void td_task_dispatch_tts_stop(int64_t utterance_seq);
+void td_test_reset_tts(void);
+
+// 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；决策 S4-C4 (a)、
+// S4-C12 (a1)+(b1)；运行时契约见 DEVIATIONS.md D-66）。
+// 组对象本身是普通的 Tie 任务组 实例（运行时只取其指针作注册表键，
+// 不解引用、不持有字段）；组状态（成员链表、首个非成功结果、待决的
+// 全部完成任务）存在运行时侧的组注册表里，随进程永生、不释放
+// （与任务对象本身不回收同款，见本节首注释）。
+//   td_task_group_start(group, task)：把 task 登记进 group 跟踪
+//     （task 须为一次异步调用新产生的任务；已有所属组的任务忽略，
+//     跨组登记忽略并打日志）。task 已终态时按登记顺序记首个结果。
+//   td_task_group_all_done(group) -> 任务<空>：新建一个无帧无入口的
+//     状态占位任务（只承载终态，供 `等待` 登记；本身永不执行入口）。
+//     每次调用新建一个；成员已全部终态（含空组）时立即按首个结果
+//     完成，否则在最后一个成员终态时完成（成功 / 首个失败 / 已取消
+//     三选一，见 D-66）。group 为 NULL 时返回 NULL。
+//   td_task_group_cancel_all(group)：逐个 td_task_cancel 成员，只置
+//     标志即返回、不等待（S4-C12 (a1)）；运行中段不受影响、跑完当前
+//     段才停，等待者只在恢复点感知（见 D-66）。
+void td_task_group_start(void* group, void* task);
+void* td_task_group_all_done(void* group);
+void td_task_group_cancel_all(void* group);
+
+// 工作线程池（语义适配结绳 JVM_多线程.t 的 线程池 类固定池形态，
+// 见 td_runtime.c；只取语义对照，不搬运 JVM 形态源码——D-C1）。
+//   大小 = 在线 CPU 数（固定，不动态缩容）；线程惰性创建（首次投递时起）。
+//   td_task_pool_size()：池大小（在线 CPU 数，[1, 64] 夹取；测不到时 4）。
+//   td_task_pool_stop()：停止（JVM_多线程.t 的 停止固定线程池所有任务：
+//     不再接受新投递，存量恢复跑完后线程退出）。
+//   td_task_pool_wait_stopped()：等待完毕（JVM_多线程.t 的
+//     等待固定线程池执行完毕：等存量跑完、线程退出并 join）。
+//   td_task_pool_live_workers()：观测用：当前存活的工作线程数。
+//   td_task_dedicated_live_count()：观测用：当前存活的独立线程数。
+// 池停后又有投递时，恢复在投递线程内联执行（不复活池；停是关停路径，
+// 正常运行期不停池）。
+int32_t td_task_pool_size(void);
+void td_task_pool_stop(void);
+void td_task_pool_wait_stopped(void);
+int32_t td_task_pool_live_workers(void);
+int32_t td_task_dedicated_live_count(void);
+
+// UI 恢复投递（S4-C15 (a)：复用 ALooper + 新增恢复队列 + eventfd 唤醒）。
+//   td_task_drain_ui_resumes()：同步排空 UI 恢复队列（在调用线程上执行
+//     各任务的入口函数）。Android 上由挂在 UI looper 的 eventfd 回调自动
+//     调；宿主/无 looper 时由测试或宿主泵显式调。td_task_ui_queue_depth()
+//     为观测用：队列当前深度。
+void td_task_drain_ui_resumes(void);
+int32_t td_task_ui_queue_depth(void);
+
+// Test-only state reset: stop + join the pool (when started), drop the
+// queued UI resumes, and forget the recorded UI thread + dedicated
+// counter, so a later test in the same process starts from a clean
+// scheduler. Never called by app code. Does NOT free live task objects
+// (no GC; see the section header) and does NOT detach the calling
+// thread's JNI env.
+void td_test_reset_tasks(void);
 
 // Test-only state reset: drop the single-receiver registration (table
 // entry + held global ref) so a later test in the same process can
