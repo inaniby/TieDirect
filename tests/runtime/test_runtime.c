@@ -2515,6 +2515,9 @@ static void test_input_init_vm(void) {
   setup_fake_jni();
   td_test_reset_jni();
   g_exception_pending = 0;
+  // D-INT-106：末尾的 mNativeHandle 写路径会发布句柄，须恢复现场——
+  // 否则残留句柄会劫持后续测试的广播分发（分发优先取当前活动句柄）。
+  void* saved_handle = td_activity_handle();
   memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
   memset(&g_fake_activity, 0, sizeof(g_fake_activity));
   g_fake_activity.callbacks = &g_fake_callbacks;
@@ -2595,6 +2598,7 @@ static void test_input_init_vm(void) {
 
   // Clean up the pending entry so later tests start fresh.
   td_request_remove(TD_REQUEST_PERMISSION, 43);
+  td_set_activity_handle(saved_handle);  // D-INT-106：恢复现场
 }
 
 // D-INT-42: the full device sequence under the device-loader model.
@@ -3946,6 +3950,104 @@ static void test_receiver_unregister_owner(void) {
   CHECK(g_call_void_obj == FAKE_ACTIVITY_OBJ);
   CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
                            &lookup_event) == 0);
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_receiver();
+}
+
+// D-INT-106：二次进入后广播分发须走到当前实例的等待者表，而非
+// 残留的旧句柄。2026-12-07 16:25:26 真机 log（pid 15006，
+// D-INT-105 包 70a5ce01）：同进程第二次 activity init 打
+// "broadcast receiver already registered"，handle 已换（首轮
+// no handler 事件 9 句柄 0xb4000073b23050a0，次轮
+// 0xb4000073b22f2090），接收器表仍指第一实例——广播若按表句柄
+// 分发，当前实例的 获得广播 事件块与 下一次<获得广播> 等待者
+// 永远收不到（广播按钮在重建后点按失效）。修法：分发时句柄取
+// 当前活动（W10 同款），销毁当前实例时清空当前句柄、回退到表。
+static void test_receiver_second_entry_broadcast(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;  // device-loader model (D-INT-42)
+  static ANativeActivity g_fake_activity2;
+  static ANativeActivityCallbacks g_fake_callbacks2;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  memset(&g_fake_callbacks2, 0, sizeof(g_fake_callbacks2));
+  memset(&g_fake_activity2, 0, sizeof(g_fake_activity2));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  g_fake_activity2.callbacks = &g_fake_callbacks2;
+  // D-INT-80：第二实例的 jobject 须与第一实例不同。
+  g_fake_activity2.clazz = FAKE_ACTIVITY_OBJ2;
+  g_fake_activity2.vm = &g_vm_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  static char h2_obj;
+  void* h2 = &h2_obj;
+  TdString action = make_td_string("com.example.demo.PING");
+  TdString cls = make_class_name("示例.应用.主窗口");
+  void* env = g_fake_jni_env_obj;
+  void* saved_handle = td_activity_handle();
+  td_set_activity_handle(NULL);
+  void* lookup_handle = NULL;
+  int32_t lookup_event = -1;
+
+  // 第一实例：init + 注册（拥有者），事件订阅 h1。
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(g_fake_callbacks.onDestroy != NULL);
+  CHECK(td_register_receiver(h1, &action, TD_EVENT_BROADCAST) == 1);
+  td_event_register(h1, &cls, TD_EVENT_BROADCAST, (void*)handler_record);
+
+  // 第二次进入：新实例 init，入口代码发布当前句柄 h2；重复注册
+  // 被拒，表仍指 h1（D-INT-64 的既有行为）；事件订阅 h2。
+  td_input_init(&g_fake_activity2);
+  CHECK(g_fake_callbacks2.onDestroy != NULL);
+  td_set_activity_handle(h2);
+  CHECK(td_activity_handle() == h2);
+  CHECK(td_register_receiver(h2, &action, TD_EVENT_BROADCAST) == 0);
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 1);
+  CHECK(lookup_handle == h1 && lookup_event == TD_EVENT_BROADCAST);
+  td_event_register(h2, &cls, TD_EVENT_BROADCAST, (void*)handler_record);
+
+  // 桥等待者各挂一个：h1（旧实例，停在后台）与 h2（当前实例）。
+  void* w1 = td_bridge_next_broadcast(h1, &action);
+  void* w2 = td_bridge_next_broadcast(h2, &action);
+  CHECK(w1 != NULL && w2 != NULL);
+  CHECK(td_task_state(w1) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(w2) == TD_TASK_STATE_PENDING);
+
+  // (a) 广播到达：事件块走 h2，h2 的等待者完成，h1 的仍挂起。
+  g_h_calls = 0;
+  td_on_broadcast(env, NULL, 0, FAKE_PING_JSTR, FAKE_INTENT);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_handle == h2);
+  CHECK(td_task_state(w2) == TD_TASK_STATE_OK);
+  CHECK(td_task_state(w1) == TD_TASK_STATE_PENDING);
+
+  // (b) 第二实例销毁：当前句柄清空（回退到表里的 h1），表不动；
+  // 第二实例不得注销第一实例的接收器（D-INT-64）。
+  g_fake_callbacks2.onDestroy(&g_fake_activity2);
+  CHECK(td_activity_handle() == NULL);
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 1);
+  CHECK(lookup_handle == h1);
+
+  // (c) 再来一次广播：回到第一实例（已恢复前台），h1 的等待者完成。
+  g_h_calls = 0;
+  td_on_broadcast(env, NULL, 0, FAKE_PING_JSTR, FAKE_INTENT);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_handle == h1);
+  CHECK(td_task_state(w1) == TD_TASK_STATE_OK);
+
+  // 收尾：销毁第一实例（拥有者注销），恢复现场。
+  g_fake_callbacks.onDestroy(&g_fake_activity);
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 0);
+  td_set_activity_handle(saved_handle);
   g_find_class_fail_app_classes = 0;
   td_test_reset_receiver();
 }
@@ -7282,6 +7384,7 @@ int main(void) {
   test_register_receiver_api34();
   test_receiver_unregister_on_destroy();
   test_receiver_unregister_owner();  // D-INT-64: 二次进入归属
+  test_receiver_second_entry_broadcast();  // D-INT-106: 二次进入后广播走当前实例
   test_activity_field_carrier();  // D-INT-66: 载体字段读写
   test_receiver_multi_action();  // 第 3 段 W6：多动作接收器
   test_receiver_static_and_dynamic_both_fire();  // 第 3 段 W9：静态+动态两路

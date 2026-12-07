@@ -2647,6 +2647,17 @@ void td_on_broadcast(void* env, void* clazz, int64_t handle, void* action,
            action_text != NULL ? action_text->data : "");
     return;
   }
+  // D-INT-106：接收器表是进程级的，二次进入（同进程新 activity
+  // 实例）时旧条目仍指第一实例的句柄——2026-12-07 16:25:26 真机
+  // log：同 pid 第二次 init 打 "broadcast receiver already
+  // registered"，handle 已换。表只提供事件号，句柄取当前活动
+  // （W10 td_forwarder_handle 同款回退），分发才走到当前实例的
+  // 事件块与桥等待者表；无当前活动时（host 测试、init 前广播）
+  // 仍用表里句柄，行为不变。注意表不改指：第一实例回到前台时，
+  // 销毁第二实例会清空当前句柄（见 td_on_destroy），回退正好指
+  // 回第一实例。Java 侧接收器对象的 mNativeHandle 同样是旧的
+  // （创建时写死），但本函数本就忽略传入句柄，无影响。
+  if (g_td_activity_handle != NULL) fire_handle = g_td_activity_handle;
   TdArray* pack = td_make_pack(2);
   int64_t* slots = (int64_t*)pack->elems;
   slots[0] = (int64_t)(intptr_t)action_text;
@@ -4716,6 +4727,13 @@ static void td_on_destroy(void* activity_obj) {
   } else {
     td_log(0, "broadcast unregister skipped: receiver owned by another instance");
   }
+  // D-INT-106：销毁的是当前活动时，清空当前活动句柄——否则二次
+  // 进入后按 BACK 回到第一实例，广播仍会发往已销毁的第二实例
+  // （其事件表与桥等待者未清）。清空后 td_on_broadcast 回退到
+  // 接收器表里的第一实例句柄，正好是回到前台的实例。只清当前的：
+  // 后台实例被系统销毁时（前台是另一实例）不动——比较用的都是
+  // jobject（td_activity_jobject 与销毁参数同域）。
+  if (activity_obj == td_activity_jobject()) g_td_activity_handle = NULL;
   td_js_interface_release_all();
   // 第 4 阶段 E6：销毁时该 handle 的全部桥等待者以通用码 1 失败并
   // 摘除（设计稿 §6.3；C9“永不静默挂起”——销毁也不例外）。只管桥
