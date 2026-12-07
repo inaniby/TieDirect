@@ -1438,6 +1438,17 @@ void test_code_a() {
 
 void test_errors() {
   using namespace tiedirect;
+  // N-5（第 4 阶段 V-C3 (a) 不扩）：属性读省略返回类型仍报 TD-F-201
+  //（parser 强制 `:`，`parser.cpp:748`；方法可省、属性读不可省）。
+  {
+    ParseResult r = parse_source(
+        "类 容器\n"
+        "    属性读 标题()\n"
+        "        返回 \"x\"\n"
+        "    结束 属性\n"
+        "结束 类\n");
+    expect_error(r, "TD-F-201", "err TD-F-201 property read needs type");
+  }
   // TD-F-506：顶级变量
   {
     ParseResult r = parse_source("变量 x = 1\n");

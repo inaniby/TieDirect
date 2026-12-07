@@ -1161,6 +1161,15 @@ void Sema::attribute_callable_body(SemaFile& file, const Symbol* sym,
                                   file.file_path,
                                   dynamic_cast<const NullLiteral*>(e) !=
                                       nullptr);
+      } else if (t != nullptr && t != interner_.void_type() &&
+                 (ctx.return_type == nullptr ||
+                  ctx.return_type == interner_.void_type())) {
+        // 第 4 阶段 V-C2：单行方法在 void 返回类型下写了带值表达式
+        // （`方法 取数() = 42` / `方法 取数(): 空 = 42`），此前静默
+        // 丢值；与块内 `返回 值` 同报 TD-F-308（同码同文案）。
+        // void 表达式（如 `文本.输出(...)`）不丢值，不报错。
+        diags_.error("TD-F-308", "无返回类型的方法内出现带值“返回”",
+                     e->range, file.file_path);
       }
     }
     return;
