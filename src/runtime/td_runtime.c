@@ -4699,6 +4699,9 @@ static void td_unregister_receiver(void* activity_obj) {
 // hook as the receiver unregister, C-8).
 // D-INT-80: `activity_obj` is the activity jobject (the Context),
 // not an ANativeActivity* — see td_unregister_receiver.
+// 前向声明（第 4 阶段 E6：桥等待者表定义在本文件后半；销毁时失败
+// 该 handle 的全部桥等待者，设计稿 §6.3）。
+static void td_bridge_fail_handle(void* handle);
 static void td_on_destroy(void* activity_obj) {
   // D-INT-64: only unregister the receiver when the instance being
   // destroyed owns the registration. A second entry in the same
@@ -4714,6 +4717,10 @@ static void td_on_destroy(void* activity_obj) {
     td_log(0, "broadcast unregister skipped: receiver owned by another instance");
   }
   td_js_interface_release_all();
+  // 第 4 阶段 E6：销毁时该 handle 的全部桥等待者以通用码 1 失败并
+  // 摘除（设计稿 §6.3；C9“永不静默挂起”——销毁也不例外）。只管桥
+  // 表：权限/TTS 任务在销毁时的同样理论挂起不在本项范围。
+  td_bridge_fail_handle(activity_obj);
 }
 
 #ifdef __ANDROID__
@@ -4913,6 +4920,9 @@ static void td_task_dedicated_enqueue(TdTask* t);
 // 前向声明（挂起任务登记表定义在本节后半；td_task_terminal_locked /
 // td_task_cancel 在终态时注销，见第 4 阶段 C9）。
 static void td_task_registry_remove_locked(int64_t handle);
+// 前向声明（桥等待者表定义在本节后半；td_task_terminal_locked /
+// td_task_cancel 在终态时摘除该任务的桥条目，见第 4 阶段 E6）。
+static void td_bridge_remove_task_locked(TdTask* t);
 // 前向声明（任务组通知函数定义在本节后半；三处终态转移点用）。
 static void td_task_group_on_member_terminal_locked(
     TdTask* member, TdWaiterNode** wake);
@@ -5097,6 +5107,13 @@ static void td_task_terminal_locked(TdTask* t, int32_t state, int32_t err_code,
     td_task_registry_remove_locked(t->registry_handle);
     t->registry_registered = 0;
   }
+  // 第 4 阶段 E6：终态时摘除该任务的全部桥等待者条目
+  // （bridge_registered 标志，与 registry_registered 注销同款；
+  // 设计稿 §6.1。调用方持 g_td_task_lock，桥表与任务状态同一把
+  // 锁，故可直接调 _locked 形态）。
+  if (t->bridge_registered) {
+    td_bridge_remove_task_locked(t);
+  }
   if (t->frame != NULL) {
     if (state == TD_TASK_STATE_OK) {
       // __result 在帧 +48（D-58：void T 也有 8 字节槽位，故总可读 8 字节）。
@@ -5177,6 +5194,12 @@ int32_t td_task_cancel(void* task) {
   if (t->registry_registered) {
     td_task_registry_remove_locked(t->registry_handle);
     t->registry_registered = 0;
+  }
+  // 第 4 阶段 E6：取消即终态，摘除该任务的全部桥等待者条目（同款；
+  // 设计稿 §6.1。取消后任务即已取消态，`等待` 它按既有语义传播
+  // 取消，不再挂起）。
+  if (t->bridge_registered) {
+    td_bridge_remove_task_locked(t);
   }
   if (t->frame != NULL) {
     td_frame_set_u8(t->frame, TD_TASK_FRAME_CANCELLED, 1);
@@ -5614,6 +5637,51 @@ void td_bridge_remove_task(void* task) {
   pthread_mutex_lock(&g_td_task_lock);
   td_bridge_remove_task_locked((TdTask*)task);
   pthread_mutex_unlock(&g_td_task_lock);
+}
+
+// 第 4 阶段 E6：销毁时失败该 handle 的全部桥等待者（设计稿 §6.3；
+// 决策 S4-E4 (a)；C9“永不静默挂起”——销毁也不例外）。
+//
+// 先持 g_td_task_lock 快照并摘除全部匹配条目（清各任务的
+// bridge_registered 标志——只当该任务在表中已无其它条目，与
+// td_bridge_remove_index_locked 同款核对），再在锁外逐个以通用码 1
+// 失败：td_task_fail 自取 g_td_task_lock，须在锁外调。失败经终态转
+// 移又会走桥摘除（条目已摘、标志已清，是无操作）。其它 handle 的
+// 条目原样不动。只管桥表：权限/TTS 任务在销毁时的同样理论挂起不
+// 在本项范围。handle 为 NULL 时无操作（td_on_destroy 的空活动同款）。
+static void td_bridge_fail_handle(void* handle) {
+  if (handle == NULL) return;
+  void* tasks[TD_BRIDGE_TABLE_MAX];
+  int n = 0;
+  pthread_mutex_lock(&g_td_task_lock);
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (!g_td_bridge_table[i].in_use) continue;
+    if (g_td_bridge_table[i].handle != handle) continue;
+    TdTask* t = g_td_bridge_table[i].task;
+    g_td_bridge_table[i].in_use = 0;
+    g_td_bridge_table[i].handle = NULL;
+    g_td_bridge_table[i].filter = NULL;
+    g_td_bridge_table[i].task = NULL;
+    if (t == NULL) continue;
+    int seen = 0;
+    for (int j = 0; j < n; ++j) {
+      if (tasks[j] == t) { seen = 1; break; }
+    }
+    if (!seen) tasks[n++] = t;
+  }
+  for (int j = 0; j < n; ++j) {
+    TdTask* t = (TdTask*)tasks[j];
+    int still = 0;
+    for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+      if (g_td_bridge_table[i].in_use && g_td_bridge_table[i].task == t) {
+        still = 1;
+        break;
+      }
+    }
+    if (!still) t->bridge_registered = 0;
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
+  for (int j = 0; j < n; ++j) td_task_fail(tasks[j], 1, NULL);
 }
 
 void td_test_reset_bridge(void) {

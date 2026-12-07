@@ -796,6 +796,12 @@ int32_t td_task_on_ui_thread(void);
 //     条匹配的任务指针，未登记时 NULL（重复登记时返回首条）。
 //   td_bridge_remove_task(task)：摘掉该任务的全部桥条目并清标志
 //     （未登记时无操作；E6 终态摘除与入口的失败路径用）。
+//   第 4 阶段 E6（设计稿 §6.1/§6.3；决策 S4-E4 (a)）：任务终态时
+//     （完成/失败/取消——td_task_terminal_locked 与 td_task_cancel
+//     内）按 bridge_registered 标志摘除该任务的全部桥条目，与
+//     registry_registered 注销同款；活动销毁时（td_on_destroy 路径）
+//     该 handle 的全部桥等待者以通用码 1 失败并摘除，其它 handle
+//     的等待者不受影响；只管桥表，不管权限/TTS 任务。
 //   td_bridge_complete(handle, event_no, pack)：E4 完成点（设计稿
 //     §5.4/§5.5；决策 S4-E3 (a)、S4-E6 (a)）：按 (handle, event_no)
 //     快照全部匹配等待者（广播须 filter 内容比对，空/NULL 动作不

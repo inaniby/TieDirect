@@ -6891,15 +6891,18 @@ static void test_bridge_event_fire_hookup_e4(void) {
   CHECK(td_task_state(pf) == TD_TASK_STATE_OK);
   CHECK(td_bridge_lookup(h8, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
 
-  // I. 已终态任务跳过（§6.1 懒性防线）：先取消桥任务（E6 的终态
-  //    摘除尚未接线，条目仍在表里），再发火——任务不完成、条目被
-  //    摘除、表里无残留；完成数为 0，故不排空（无关恢复仍在队列里）。
+  // I. 已终态任务跳过（§6.1 懒性防线 + E6 终态摘除）：先取消桥任
+  //    务——E6 已接线，取消即终态摘除，条目取消后立即不在表里
+  //    （“取消后立即查表”是 E6 负面对照的靶点）；再发火——任务不
+  //    完成、表里无残留；完成数为 0，故不排空（无关恢复仍在队列
+  //    里）。发火时跳过已终态任务是第二层防线（防取消与发火竞态），
+  //    本节的发火断言仍覆盖它。
   static char h9_obj;
   void* h9 = &h9_obj;
   void* kx = td_bridge_next_key_down(h9);
   CHECK(td_task_cancel(kx) == 1);
   CHECK(td_task_state(kx) == TD_TASK_STATE_CANCELLED);
-  CHECK(td_bridge_lookup(h9, TD_EVENT_KEY_DOWN, NULL) == kx);
+  CHECK(td_bridge_lookup(h9, TD_EVENT_KEY_DOWN, NULL) == NULL);
   void* px = td_task_new_platform();
   void* pxw = c9_suspend_ptr_waiter(px);
   td_task_complete_with_result(px, 55);
@@ -6913,6 +6916,125 @@ static void test_bridge_event_fire_hookup_e4(void) {
   CHECK(g_c9_wait_runs == 2);
   CHECK(g_c9_wait_result == (void*)(intptr_t)55);
   td_task_finish(pxw);
+
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 E6：运行时桥取消摘除与销毁失败（设计稿 §6.1/§6.3；
+// 决策 S4-E4 (a)；取消语义 S4-C1）。
+// 覆盖设计稿 §10 E6 行：终态/取消时摘除桥条目；销毁时挂起的桥等
+// 待者以通用码 1 失败。语义确认（设计稿 §5.4 为准，两段分离）：
+// 快照的全部等待者在任何恢复段运行前已完成——恢复段内取消另一等
+// 待者时，被取消者已是 OK 态、取消返回假（0），见 E4 第 E 节，
+// 本项不推翻、只复用其取消返回值形态。
+static void test_bridge_cancel_destroy_e6(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  int64_t key25[1] = {25};
+
+  // A. 取消后发火：取消即终态摘除——取消后立即查表已无条目；再发
+  //    火，任务不完成（仍为已取消）、表空；随后同一事件重新订阅仍
+  //    能正常完成（表未泄漏、槽位已释放）。
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  void* ka = td_bridge_next_key_down(h1);
+  CHECK(ka != NULL);
+  CHECK(td_task_state(ka) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == ka);
+  CHECK(td_task_cancel(ka) == 1);  // 挂起中取消返真
+  CHECK(td_task_state(ka) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(ka) == TD_TASK_CANCELLED);
+  // 取消后立即查表：条目已摘除（E6 负面对照的靶点——删掉终态摘除
+  // 分支后本断言失败；只断言“发火无完成”不够，发火时懒性防线会
+  // 让它仍过）。
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_event_fire(h1, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(ka) == TD_TASK_STATE_CANCELLED);  // 未被完成
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  void* ka2 = td_bridge_next_key_down(h1);
+  void* ka2w = e4_suspend_ptr_waiter(ka2, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h1, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(ka2) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result == (void*)(intptr_t)25);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  td_task_finish(ka2w);
+
+  // B. 取消返回值：挂起中取消返真（A 节已验）；已终态（已完成/
+  //    已取消）再取消返假（S4-C1 (b1)+(c1)）。完成经终态转移时条
+  //    目亦摘除（不只取消路径）。
+  void* kb = td_bridge_next_key_down(h1);
+  td_task_complete_with_result(kb, 25);
+  CHECK(td_task_state(kb) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_task_cancel(kb) == 0);  // 已完成再取消返假
+  CHECK(td_task_state(kb) == TD_TASK_STATE_OK);
+  void* kc = td_bridge_next_key_down(h1);
+  CHECK(td_task_cancel(kc) == 1);
+  CHECK(td_task_cancel(kc) == 0);  // 已取消再取消返假
+  CHECK(td_task_state(kc) == TD_TASK_STATE_CANCELLED);
+
+  // C. 取消后 `等待` 传播（C7 第 K 节形态）：等待者挂起后，被等
+  //    的桥任务被取消 → 等待者以已取消完成（取消码 -1），`等待`
+  //    后代码不执行。
+  void* kd = td_bridge_next_key_down(h1);
+  void* kw = e4_suspend_ptr_waiter(kd, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  CHECK(td_task_state(kd) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_cancel(kd) == 1);
+  CHECK(td_task_state(kd) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_task_ui_queue_depth() == 1);  // 取消只入队、不内联恢复
+  td_task_drain_ui_resumes();
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result == NULL);  // `等待` 后代码未执行
+  CHECK(td_task_state(kw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(kw) == TD_TASK_CANCELLED);
+  CHECK(td_task_cancel(kw) == 0);  // 重复取消返假
+  td_task_finish(kw);
+
+  // D. 销毁后等待者失败（§6.3）：td_on_destroy 路径（经公开的
+  //    td_activity_destroy，nativeOnDestroy 运行时一半）把该 handle
+  //    的全部等待者以通用码 1 失败并摘除；其它 handle 的等待者不
+  //    受影响（仍挂起、仍在表里）；重复销毁是无操作。
+  static char h2_obj;
+  void* h2 = &h2_obj;
+  static char h3_obj;
+  void* h3 = &h3_obj;
+  void* d1 = td_bridge_next_key_down(h2);
+  void* d2 = td_bridge_next_key_up(h2);
+  void* d3 = td_bridge_next_key_down(h3);
+  CHECK(td_task_state(d1) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(d2) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(d3) == TD_TASK_STATE_PENDING);
+  td_activity_destroy(NULL, NULL, h2);
+  CHECK(td_task_state(d1) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d1) == 1);
+  CHECK(td_task_state(d2) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d2) == 1);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_UP, NULL) == NULL);
+  CHECK(td_task_state(d3) == TD_TASK_STATE_PENDING);  // 其它 handle 不受影响
+  CHECK(td_bridge_lookup(h3, TD_EVENT_KEY_DOWN, NULL) == d3);
+  td_activity_destroy(NULL, NULL, h2);  // 重复销毁无操作
+  CHECK(td_task_state(d3) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h3, TD_EVENT_KEY_DOWN, NULL) == d3);
+  td_bridge_remove_task(d3);  // 清理
+  CHECK(td_bridge_lookup(h3, TD_EVENT_KEY_DOWN, NULL) == NULL);
+
+  // E. 裸调用不报错（§6.3）：桥方法调用后不 `等待`，事件到达时
+  //    任务照常完成并摘除，无泄漏、无报错；再发一次同事件，无等
+  //    待者时静默（返回值 0），表仍空。
+  void* e1 = td_bridge_next_key_down(h1);
+  CHECK(td_task_state(e1) == TD_TASK_STATE_PENDING);
+  CHECK(td_event_fire(h1, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(e1) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_event_fire(h1, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
 
   td_test_reset_bridge();
   td_test_reset_receiver();
@@ -6970,6 +7092,7 @@ int main(void) {
   test_bridge_waiter_table_e3();  // 第 4 阶段 E3：桥等待者表
   test_bridge_result_constructors_e5();  // 第 4 阶段 E5：桥结果构造器
   test_bridge_event_fire_hookup_e4();  // 第 4 阶段 E4：td_event_fire 挂接桥完成
+  test_bridge_cancel_destroy_e6();  // 第 4 阶段 E6：桥取消摘除与销毁失败
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);
