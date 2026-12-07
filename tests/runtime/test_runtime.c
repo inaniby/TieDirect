@@ -22,6 +22,40 @@
 // last because it fills the 16-slot table.
 //
 // Usage: test_runtime   (prints "runtime: N passed, M failed")
+//
+// 第 4 阶段 E9：桥单测汇总（设计稿 §11.1；无新诊断码，见 S4-E7 (a)）。
+// E3–E7 的 5 个桥单测全部注册进 main()（顺序 E3 → E4 → E5 → E6 → E7，
+// 各函数首尾均复位任务/桥表/接收器，互不依赖）；下表是 §11.1 的九节
+// 逐节落点（节后括号为函数内小节）：
+//   登记         E3 §A（6 入口各登记、各查到；广播 filter 按内容比对，
+//                  空/NULL 动作不匹配）+ §B（重复登记得两条独立条目）
+//   表满         E3 §C（填满 32 条后新任务立即以通用码 1 失败、不 panic；
+//                  打日志 "bridge table full"；直接登记返 0）
+//   未注册动作   E3 §D（任务立即以通用码 1 失败、表里不留条目）；
+//                  编译期对照见 tests/sema/test_sema.cpp E9：
+//                  同形态源码在 sema 层编过，失败是运行期的
+//   有无事件块   E4 §A（有事件块：事件块先跑、桥后完成、返回值原样、
+//                  发火返回时等待者已同步恢复）
+//                + §B（无事件块：桥照常完成、返回值 0）
+//                + §C（无等待者分发零变化：不排空、恢复仍在队列里）
+//   四种结果     E5 §A–D（按键 int64 位模式 / 触摸 x,y / 广播动作+意图
+//                  同一份指针 / 网页文本指针位模式）+ E4 §G（触摸与
+//                  网页结果经真实发火路径）
+//   取消摘除     E6 §A（取消即终态摘除、再发火无完成、重订阅正常）
+//                + §B（取消返回值）+ §C（取消后 `等待` 传播）
+//                + E4 §E（恢复段内取消另一等待者，两段分离 R-E2）
+//                + E4 §I（发火时跳过已终态任务，§6.1 懒性防线）
+//   销毁失败     E6 §D（td_on_destroy 后等待者以通用码 1 失败）
+//                + §E（裸调用不报错：订阅后无人等不是错误）
+//   成对事件     E7 §A（加载失败 → 任务失败，错误码 -2 原样透传、
+//                  信息 = 描述、条目摘除、后续成功不再完成）
+//                + §B（成功路径回归锚点）+ §C（失败后重订阅）
+//                + §D（其它事件无失败配对）+ §E（失败事件到达时
+//                  事件块仍先跑）+ E4 §H（失败事件完成）
+//   多等待者广播 E4 §F（同一事件两个等待者都完成，各得一份新结果
+//                  对象）+ E3 §B（重复登记条目独立）
+// E9 本身不在运行期加新测试函数：诊断负向在 sema 层（TD-F-304/518、
+// TD-F-301、编译期对照），见 tests/sema/test_sema.cpp 的 E9 节。
 #define _DEFAULT_SOURCE  // usleep (第 4 阶段 C6 的轮询等待用）
 #include <pthread.h>
 #include <stdint.h>
@@ -7235,8 +7269,8 @@ int main(void) {
   test_coro_task_registry_dint104();  // D-INT-104：登记表句柄命名空间 + TTS onStop
   test_coro_task_event_c13();  // 第 4 阶段 C13：任务事件通用转发
   test_bridge_waiter_table_e3();  // 第 4 阶段 E3：桥等待者表
-  test_bridge_result_constructors_e5();  // 第 4 阶段 E5：桥结果构造器
   test_bridge_event_fire_hookup_e4();  // 第 4 阶段 E4：td_event_fire 挂接桥完成
+  test_bridge_result_constructors_e5();  // 第 4 阶段 E5：桥结果构造器
   test_bridge_cancel_destroy_e6();  // 第 4 阶段 E6：桥取消摘除与销毁失败
   test_bridge_paired_events_e7();  // 第 4 阶段 E7：桥成对事件（网页加载失败 → 任务失败）
   fflush(stderr);

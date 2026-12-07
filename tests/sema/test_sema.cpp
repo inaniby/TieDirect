@@ -2361,6 +2361,107 @@ void test_bridge_next_broadcast_non_text_arg_302() {
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
+// --- 第 4 阶段 E9：诊断负向测试（设计稿 §9；S4-E7 (a)）---
+//
+// 不新增诊断码：桥误用仍被既有码覆盖——`等待` 在非异步方法内报
+// TD-F-304（桥调用形态）、`等待` 非任务操作数报 TD-F-518、桥方法在
+// 非活动对象上调报方法未找到（TD-F-301）、未注册广播动作在编译期
+// 不报错（失败是运行期的，见 E3 §D）。本节只钉这四条；运行期单测
+// 汇总见 tests/runtime/test_runtime.c 头注释。
+
+void test_bridge_await_outside_async_304() {
+  // E9 负向：`等待 下一次按键按下()` 写在非异步方法内报 TD-F-304
+  //（桥调用形态；`等待` 的位置检查不变，设计稿 §9）。
+  // 另断言无 TD-F-301：桥调用本身须先决议成功（活动子类上有此
+  // 方法），否则本断言可能在调用未决议时也过、没走到 `等待` 分支。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* call = b.call(nullptr, "下一次按键按下", {});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = call;
+  body.push_back(b.var_decl("码", b.tref("整数"), await_expr));
+  c->members.push_back(
+      b.method("等按键", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-304") &&
+            !has_code(r.diags, "TD-F-301"),
+        "bridge_await_outside_async_304",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_bridge_await_non_task_518() {
+  // E9 负向：桥方法返回 任务<T>，TD-F-518 的分支走不到；其它非任务
+  // 操作数照旧报 TD-F-518——此处以 文本 字面量为操作数（与 C2 的
+  // `等待 整数` 断言互补），锚定该码未被桥改动。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.lit_str("尚未");
+  body.push_back(b.var_decl("文", b.tref("文本"), await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-518"),
+        "bridge_await_non_task_518",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_bridge_next_on_plain_class_field_301() {
+  // E9 负向：桥方法在普通类实例上调报 TD-F-301（方法未找到）。
+  // 与 E1 的 test_bridge_next_non_activity_301 形态不同：此处是活
+  // 动子类持有的普通类字段（`工具箱.下一次按键按下()`），走显式
+  // 接收者决议，而非隐式接收者。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  VarDecl* tool_field = b.var_decl("工具箱", b.tref("工具"));
+  tool_field->is_field = true;
+  c->members.push_back(tool_field);
+  std::vector<AstStmt*> body;
+  auto* call = b.call(b.field(b.this_expr(), "工具箱"),
+                      "下一次按键按下", {});
+  body.push_back(b.expr_stmt(call));
+  c->members.push_back(
+      b.method("执行", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  ClassDecl* tool = b.klass("工具");
+  cu->classes.push_back(tool);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "bridge_next_on_plain_class_field_301",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+void test_bridge_broadcast_unregistered_action_sema_ok() {
+  // E9 编译期对照：`等待 下一次广播("从未注册的动作")` 在 sema 层
+  // 编过——动作是否注册接收器是运行期事实，编译期验不出（设计稿
+  // §9）。同一形态在运行期失败：E3 §D 断言该任务立即以通用码 1
+  // 失败、表里不留条目。两处对照证明该失败是运行期的、不是编译期码。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* call = b.call(nullptr, "下一次广播",
+                      {b.lit_str("com.example.bridge.NEVER_REGISTERED")});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = call;
+  body.push_back(b.var_decl("结果", b.tref("广播结果"), await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_broadcast_unregistered_action_sema_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
 // --- 第 4 阶段 C10：TTS 任务形态（S4-N10 / §8.3；D-72）---
 //
 // tts_lib_unit：包 android.speech.tts 的 TextToSpeech 类，只含占位
@@ -5406,6 +5507,10 @@ int main() {
   test_bridge_next_non_activity_301();
   test_bridge_next_builtin_names();
   test_bridge_next_broadcast_non_text_arg_302();
+  test_bridge_await_outside_async_304();  // 第 4 阶段 E9：桥误用报 TD-F-304
+  test_bridge_await_non_task_518();  // 第 4 阶段 E9：非任务操作数仍报 TD-F-518
+  test_bridge_next_on_plain_class_field_301();  // 第 4 阶段 E9：普通类实例上调桥方法报 TD-F-301
+  test_bridge_broadcast_unregistered_action_sema_ok();  // 第 4 阶段 E9：未注册动作编译期编过（失败是运行期的）
   test_tts_speak_task_await_ok();  // 第 4 阶段 C10：TTS 任务形态
   test_tts_speak_task_typed_var_ok();
   test_tts_speak_task_wrong_receiver_301();
