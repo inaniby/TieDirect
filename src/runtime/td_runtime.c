@@ -9,7 +9,8 @@
 // build has no Android sysroot). JNIEnv*/JavaVM* are opaque void* and
 // their functions are reached through the function tables at the
 // offsets verified against the JDK's jni.h (FindClass 48,
-// GetMethodID 264, GetStaticMethodID 904, NewGlobalRef 168,
+// GetMethodID 264, GetStaticMethodID 904, CallStaticObjectMethod 912,
+// NewGlobalRef 168,
 // ExceptionOccurred 120, ExceptionClear 136, NewObject 224,
 // NewObjectA 240, CallObjectMethodA 288, CallBooleanMethodA 312,
 // CallIntMethod 392, CallVoidMethod 488, CallVoidMethodA 504,
@@ -170,6 +171,12 @@ enum {
   TD_JNI_IDX_GET_METHOD_ID = 33,
   TD_JNI_IDX_GET_STATIC_METHOD_ID = 113, /* jni.h: GetFieldID 94,
       SetLongField 110, GetStaticMethodID 113 (904/8; see file header) */
+  // D-75 H1: CallStaticObjectMethod 114 (912/8) — Looper.getMainLooper().
+  // Verified against the host JDK jni.h (struct JNINativeInterface_:
+  // GetStaticMethodID 113, then the CallStatic* family in type order,
+  // Object first) and cross-checked by the backend's
+  // CallStaticIntMethodA == 1048 (131*8).
+  TD_JNI_IDX_CALL_STATIC_OBJECT_METHOD = 114,
   TD_JNI_IDX_CALL_OBJECT_METHOD = 34,
   TD_JNI_IDX_CALL_BOOLEAN_METHOD = 37,
   TD_JNI_IDX_CALL_INT_METHOD = 49,
@@ -670,47 +677,64 @@ TD_JNI_SLOT_DECL(6)
 TD_JNI_SLOT_DECL(7)
 TD_JNI_SLOT_DECL(8)
 TD_JNI_SLOT_DECL(9)
+// D-75 H1: Handler / Looper cache slots (td_jni_cache.h 10-12).
+TD_JNI_SLOT_DECL(10)
+TD_JNI_SLOT_DECL(11)
+TD_JNI_SLOT_DECL(12)
 
 static void** kTdJniClassSlots[TD_JNI_CACHE_COUNT] = {
     &__td_jni_class_0, &__td_jni_class_1, &__td_jni_class_2,
     &__td_jni_class_3, &__td_jni_class_4, &__td_jni_class_5,
     &__td_jni_class_6, &__td_jni_class_7, &__td_jni_class_8,
-    &__td_jni_class_9};
+    &__td_jni_class_9, &__td_jni_class_10, &__td_jni_class_11,
+    &__td_jni_class_12};
 static void** kTdJniMethodSlots[TD_JNI_CACHE_COUNT] = {
     &__td_jni_method_0, &__td_jni_method_1, &__td_jni_method_2,
     &__td_jni_method_3, &__td_jni_method_4, &__td_jni_method_5,
     &__td_jni_method_6, &__td_jni_method_7, &__td_jni_method_8,
-    &__td_jni_method_9};
+    &__td_jni_method_9, &__td_jni_method_10, &__td_jni_method_11,
+    &__td_jni_method_12};
 
 // Fixed framework call table, indexed by TdJniCacheSlot (td_jni_cache.h).
 // All entries are instance methods except IntentFilter.<init> (a
-// constructor, resolved with GetMethodID("<init>") like any method).
+// constructor, resolved with GetMethodID("<init>") like any method)
+// and the entries flagged is_static, which are resolved with
+// GetStaticMethodID (D-INT-46: GetMethodID resolves instance methods
+// only — on ART it returns NULL + NoSuchMethodError for a static
+// method, so a static entry must never go through the instance path).
 typedef struct {
   const char* class_name;
   const char* method_name;
   const char* descriptor;
+  int is_static;
 } TdJniCacheItem;
 
 static const TdJniCacheItem kTdJniCacheItems[TD_JNI_CACHE_COUNT] = {
     {"android/app/Activity", "requestPermissions",
-     "([Ljava/lang/String;I)V"},
+     "([Ljava/lang/String;I)V", 0},
     {"android/content/Context", "checkSelfPermission",
-     "(Ljava/lang/String;)I"},
+     "(Ljava/lang/String;)I", 0},
     {"android/app/Activity", "shouldShowRequestPermissionRationale",
-     "(Ljava/lang/String;)Z"},
+     "(Ljava/lang/String;)Z", 0},
     {"android/content/Context", "registerReceiver",
      "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)"
-     "Landroid/content/Intent;"},
-    {"android/content/Intent", "getAction", "()Ljava/lang/String;"},
-    {"android/content/Intent", "getData", "()Landroid/net/Uri;"},
-    {"android/net/Uri", "toString", "()Ljava/lang/String;"},
-    {"android/content/IntentFilter", "<init>", "(Ljava/lang/String;)V"},
+     "Landroid/content/Intent;", 0},
+    {"android/content/Intent", "getAction", "()Ljava/lang/String;", 0},
+    {"android/content/Intent", "getData", "()Landroid/net/Uri;", 0},
+    {"android/net/Uri", "toString", "()Ljava/lang/String;", 0},
+    {"android/content/IntentFilter", "<init>", "(Ljava/lang/String;)V", 0},
     // 第 3 段 W5：MotionEvent.getAction（悬浮窗触摸；填充失败即
     // td_panic，与其余固定槽同口径，S2-N33）。
-    {"android/view/MotionEvent", "getAction", "()I"},
+    {"android/view/MotionEvent", "getAction", "()I", 0},
     // 第 3 段 W6：Activity.startActivityForResult（启动活动并等待返回）。
     {"android/app/Activity", "startActivityForResult",
-     "(Landroid/content/Intent;I)V"},
+     "(Landroid/content/Intent;I)V", 0},
+    // D-75 H1：UI 恢复唤醒的 Handler（主 looper）+ 主 looper 取法。
+    // Handler 出现两次是刻意的：每个槽位是一对（类，方法），
+    // <init> 与 post 各占一个槽位（与 Activity 出现多次同款）。
+    {"android/os/Handler", "<init>", "(Landroid/os/Looper;)V", 0},
+    {"android/os/Handler", "post", "(Ljava/lang/Runnable;)Z", 0},
+    {"android/os/Looper", "getMainLooper", "()Landroid/os/Looper;", 1},
 };
 
 // One JNIEnv* table lookup. A JNIEnv* value is NOT the table: in
@@ -1099,6 +1123,17 @@ static void* td_jni_call_object_method1(void* env, void* obj, void* method,
   typedef void* (*Fn)(void*, void*, void*, void*);
   Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_OBJECT_METHOD, Fn);
   return f == NULL ? NULL : f(env, obj, method, arg0);
+}
+
+// D-75 H1: CallStaticObjectMethod (slot 114) — Looper.getMainLooper().
+// No-argument static call; same fixed-prototype pattern as the
+// helpers above (the varargs JNI entry is called with a fixed
+// argument list; on AArch64 the varargs land in the same registers).
+static void* td_jni_call_static_object_method(void* env, void* clazz,
+                                              void* method) {
+  typedef void* (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_STATIC_OBJECT_METHOD, Fn);
+  return f == NULL ? NULL : f(env, clazz, method);
 }
 
 // Copy a TdString's bytes into a fresh NUL-terminated buffer (for
@@ -1569,8 +1604,14 @@ void td_jni_init_cache(void) {
       td_panic("jni cache init: NewGlobalRef failed", 0, 0);
     }
     *kTdJniClassSlots[n] = global;
-    void* mid = td_jni_get_method_id(env, global, item->method_name,
-                                     item->descriptor);
+    // D-75 H1: static entries resolve with GetStaticMethodID
+    // (D-INT-46); instance entries with GetMethodID as before.
+    void* mid = item->is_static
+                    ? td_jni_get_static_method_id(env, global,
+                                                  item->method_name,
+                                                  item->descriptor)
+                    : td_jni_get_method_id(env, global, item->method_name,
+                                           item->descriptor);
     if (mid == NULL) {
       td_jni_describe_exception(env);
       td_panic("jni cache init: GetMethodID failed", 0, 0);
@@ -1618,6 +1659,11 @@ static AInputQueue* g_td_input_queue = NULL;
 //     looper 上（S4-C15 (a)）；无 looper 或宿主无 ALooper_addFd 时无操作。
 static void td_task_record_ui_thread(void);
 static void td_task_ui_attach_looper(void* looper);
+// D-75 H2: g_td_sched_lock 的前置声明（暂定定义；带初始化器的正式定
+// 义仍在 C6 调度器节）。设计 §6.3：载体 Activity 全局引用与 UI
+// Handler 快照的读写同持该锁——td_activity_init 的更新与
+// td_task_ui_wake 的读取互斥，td_activity_jobject() 的读路径亦然。
+static pthread_mutex_t g_td_sched_lock;
 static volatile int g_td_finished = 0;
 static void* g_td_activity_handle = NULL;
 // D-INT-80: the Activity-carrier instance (android.app.Activity
@@ -1626,6 +1672,26 @@ static void* g_td_activity_handle = NULL;
 // path leaves it NULL and td_activity_jobject() falls back to
 // g_td_activity->clazz.
 static void* g_td_activity_jobject = NULL;
+
+// D-75 H1 (S4-D75-5 (a)): the UI-thread Handler (android.os.Handler
+// bound to Looper.getMainLooper()), built once in td_activity_init
+// and kept as a global ref. The Handler is bound to the main looper
+// (process-wide), not to the Activity instance, so a second activity
+// instance reuses it instead of rebuilding it. NULL means "not
+// built" — no JVM (host), or creation failed and the runtime runs
+// degraded on the pre-existing drain points (design §6.5). H2 reads
+// it in td_task_ui_wake (under g_td_sched_lock, design §6.3);
+// the store below holds the same lock, so the snapshot never races
+// the build.
+static void* g_td_ui_handler = NULL;
+
+// The cached UI Handler (global ref), or NULL when not built.
+void* td_ui_handler(void) {
+  pthread_mutex_lock(&g_td_sched_lock);
+  void* handler = g_td_ui_handler;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  return handler;
+}
 
 #ifdef __ANDROID__
 // On Android the functions come from the NDK headers (strong refs;
@@ -1884,7 +1950,7 @@ void* td_activity_jobject(void);
 static void td_register_js_methods(void);
 
 // Register the carrier classes' native methods with the VM (D-INT-45).
-// The twenty entries below are the complete set of native methods in
+// The twenty-one entries below are the complete set of native methods in
 // the emitted DEX, read from carrier_templates.cpp + the DEX method
 // table and cross-checked against the .so's exported Java_* symbols:
 //   TieDirectActivity.nativeOnPermissionResult(JI[Ljava/lang/String;[I)V
@@ -1893,6 +1959,7 @@ static void td_register_js_methods(void);
 //   TieDirectActivity.nativeOnTouchEvent(JLandroid/view/MotionEvent;)Z
 //   TieDirectActivity.nativeOnKeyEvent(JLandroid/view/KeyEvent;)Z
 //   TieDirectActivity.nativeOnTaskEvent(JIJ)V
+//   TieDirectActivity.nativeOnUiResume()V
 //   TieDirectReceiver.nativeOnBroadcast(JLjava/lang/String;Landroid/content/Intent;)V
 //   TieDirectWebViewClient.nativeOnPageFinished(JLandroid/webkit/WebView;
 //     Ljava/lang/String;)V
@@ -2008,6 +2075,11 @@ void td_register_carrier_natives(void) {
       // 第 4 阶段 C13：任务事件通用转发（TieDirectActivity 份；
       // TTS 双监听器份见下 kTtsInitNatives/kTtsProgressNatives）。
       {"nativeOnTaskEvent", "(JIJ)V", (void*)td_on_task_event},
+      // D-75 H4：UI 恢复唤醒 tick（Activity 载体专属；run() 经
+      // 此入口排空 UI 恢复队列。DEX 侧只在 Activity 载体上声明，
+      // NativeActivity 应用的探针 miss 即跳过——注册表“声明才注册”
+      // 的既有契约）。
+      {"nativeOnUiResume", "()V", (void*)td_on_ui_resume},
   };
   for (size_t i = 0;
        i < sizeof(kActivityNatives) / sizeof(kActivityNatives[0]); ++i) {
@@ -2241,6 +2313,65 @@ void td_input_init(void* activity) {
 #endif
 }
 
+// D-75 H1 (S4-D75-5 (a)): build the UI-thread Handler once, in
+// td_activity_init (UI thread, JNIEnv* in hand):
+//   Looper.getMainLooper() -> new Handler(looper) -> global ref.
+// Class + method ids come from the td_jni_init_cache slots
+// (Handler.<init>/post, Looper.getMainLooper — the looper slot is
+// filled via GetStaticMethodID, D-INT-46). Failure at any step (NULL
+// slot, NULL return, pending exception) degrades, never panics: one
+// error log, handler stays NULL, init still succeeds — the app keeps
+// working on the pre-existing drain points (design §6.5). The cache
+// slots' panic policy covers slot filling only; this is runtime
+// object creation, not slot filling. The Handler is looper-bound,
+// not instance-bound, so an already-built handler is reused across
+// activity instances (a failed build retries on the next init, since
+// the guard only skips when non-NULL).
+static void td_ui_handler_create(void* env) {
+  if (g_td_ui_handler != NULL) return;
+  void* looper_class =
+      td_jni_cached_class(TD_JNI_CACHE_LOOPER_GET_MAIN_LOOPER);
+  void* get_main_looper =
+      td_jni_cached_method(TD_JNI_CACHE_LOOPER_GET_MAIN_LOOPER);
+  void* handler_class = td_jni_cached_class(TD_JNI_CACHE_HANDLER_INIT);
+  void* handler_init = td_jni_cached_method(TD_JNI_CACHE_HANDLER_INIT);
+  if (looper_class == NULL || get_main_looper == NULL ||
+      handler_class == NULL || handler_init == NULL) {
+    td_log(1, "ui handler unavailable: JNI cache slot empty");
+    return;
+  }
+  // td_jni_failed (not a `ret == NULL || check_exception` chain):
+  // the exception is always checked even when the value is NULL —
+  // the short-circuit form would leave a pending exception behind and
+  // poison the NEXT creation attempt (a failed getMainLooper would
+  // make the retry fail too). Design §6.5: degrade, never panic.
+  void* looper = td_jni_call_static_object_method(env, looper_class,
+                                                  get_main_looper);
+  if (td_jni_failed(env, looper, "Looper.getMainLooper")) {
+    td_log(1, "ui handler unavailable: getMainLooper failed");
+    return;
+  }
+  void* handler_local =
+      td_jni_new_object1(env, handler_class, handler_init, looper);
+  td_jni_delete_local_ref(env, looper);
+  if (td_jni_failed(env, handler_local, "new Handler(looper)")) {
+    td_log(1, "ui handler unavailable: new Handler failed");
+    return;
+  }
+  void* handler_global = td_jni_new_global_ref(env, handler_local);
+  td_jni_delete_local_ref(env, handler_local);
+  if (td_jni_failed(env, handler_global, "NewGlobalRef Handler")) {
+    td_log(1, "ui handler unavailable: NewGlobalRef failed");
+    return;
+  }
+  // D-75 H2: the store holds g_td_sched_lock, pairing with
+  // td_task_ui_wake's locked snapshot (design §6.3).
+  pthread_mutex_lock(&g_td_sched_lock);
+  g_td_ui_handler = handler_global;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  td_log(0, "ui handler created");
+}
+
 // D-INT-80: Activity-carrier entry (runtime half of
 // nativeOnActivityCreate). System.loadLibrary runs JNI_OnLoad
 // (saving g_td_java_vm) before any native method can be called,
@@ -2265,13 +2396,21 @@ int32_t td_activity_init(void* env, void* activity) {
     return 0;
   }
   g_td_finished = 0;
-  if (g_td_activity_jobject != NULL)
-    td_jni_delete_global_ref(env, g_td_activity_jobject);
-  g_td_activity_jobject = td_jni_new_global_ref(env, activity);
-  if (g_td_activity_jobject == NULL) {
+  // D-75 H2: build the new global ref first, then swap under
+  // g_td_sched_lock (design §6.3) so td_task_ui_wake's snapshot never
+  // sees a half-swapped ref; the JNI calls stay outside the lock (no
+  // JNI under a runtime lock). On failure the old ref stays put.
+  void* new_activity_ref = td_jni_new_global_ref(env, activity);
+  if (new_activity_ref == NULL) {
     td_log(1, "activity init: NewGlobalRef failed");
     return 0;
   }
+  pthread_mutex_lock(&g_td_sched_lock);
+  void* old_activity_ref = g_td_activity_jobject;
+  g_td_activity_jobject = new_activity_ref;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  if (old_activity_ref != NULL)
+    td_jni_delete_global_ref(env, old_activity_ref);
   // JNI cache (idempotent) + carrier natives (once-guarded) + JS
   // methods (once-guarded). Same three calls td_input_init makes
   // after capturing the VM (D-INT-41/45, W6).
@@ -2281,6 +2420,10 @@ int32_t td_activity_init(void* env, void* activity) {
   // 第 4 阶段 C6：nativeOnActivityCreate 跑在主线程上（S4-C3 (b1)），
   // 记下它作任务归属的 UI 线程身份（与 td_input_init 同款）。
   td_task_record_ui_thread();
+  // D-75 H1: build the UI Handler on the same (UI) thread, right
+  // after the UI-thread identity is recorded. Creation failure only
+  // degrades (handler stays NULL); init still succeeds.
+  td_ui_handler_create(env);
   td_log(0, "activity init ok");
   return 1;
 }
@@ -3332,11 +3475,15 @@ void td_activity_destroy(void* env, void* clazz, void* activity) {
 // pointer (which is not a Java object and segfaults inside framework
 // constructors, e.g. TextToSpeech.<init>).
 void* td_activity_jobject(void) {
-  // D-INT-80: the Activity path stores the carrier jobject
-  // (g_td_activity_jobject); the native path falls back to the
-  // ANativeActivity's clazz. Both are the same Java object
-  // identity — the carrier Activity instance, also a Context.
-  if (g_td_activity_jobject != NULL) return g_td_activity_jobject;
+  // D-75 H2: the Activity ref read holds g_td_sched_lock (design
+  // §6.3) — it pairs with td_activity_init's locked swap, so a wake
+  // never posts a ref that init is mid-replacing. Never call with the
+  // lock already held (no call site does). The native-path fallback
+  // reads g_td_activity, which td_input_init writes once at startup.
+  pthread_mutex_lock(&g_td_sched_lock);
+  void* obj = g_td_activity_jobject;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  if (obj != NULL) return obj;
   return (g_td_activity != NULL) ? g_td_activity->clazz : NULL;
 }
 
@@ -4004,7 +4151,7 @@ int32_t td_start_activity_for_result(void* handle, void* intent,
 // yields java/lang/Class (the class of the Class object), and
 // GetObjectClass of the loader yields its ClassLoader subclass, so both
 // lookups below are correct without any FindClass call -- and
-// td_input_init's FindClass count stays at the 10 cache slots. Returns
+// td_input_init's FindClass count stays at the 13 cache slots. Returns
 // NULL (with a log line) when the activity is not a carrier or the
 // carrier class is absent; the returned class is a local ref owned by
 // the caller. quiet_missing: when non-zero, a missing carrier class is
@@ -5007,7 +5154,9 @@ static void td_on_destroy_host(void* activity) {
 // does NOT clear the receiver table (td_test_reset_receiver owns it).
 void td_test_reset_activity(void) {
   g_td_activity = NULL;
-  g_td_activity_jobject = NULL;
+  pthread_mutex_lock(&g_td_sched_lock);
+  g_td_activity_jobject = NULL;  // D-75 H2: 与 init 的加锁交换同款
+  pthread_mutex_unlock(&g_td_sched_lock);
   g_td_finished = 0;
   g_td_activity_handle = NULL;
 }
@@ -5027,6 +5176,11 @@ void td_test_reset_jni(void) {
   g_td_jni_cache_ready = 0;
   g_td_carrier_natives_registered = 0;
   g_td_js_methods_registered = 0;  // 第 3 段 W6：与载体 guard 同步清
+  pthread_mutex_lock(&g_td_sched_lock);
+  g_td_ui_handler = NULL;  // D-75 H1：与缓存槽同款——fake 环境的
+  // 引用无真机资源，只清指针、不删全局引用。
+  pthread_mutex_unlock(&g_td_sched_lock);
+  td_test_set_ui_post_fn(NULL);  // D-75 H2：替身复位回真 post。
   // 第 3 段 W5：JS 持有表同属“全新进程”语义——测试里只清表（不删
   // 全局引用；fake 环境的引用无真机资源，删与不删不影响断言）。
   for (int32_t i = 0; i < g_td_js_interface_count; ++i)
@@ -5141,7 +5295,9 @@ struct TdTask {
 
 // 任务状态与等待者链表的全局锁（段执行不持锁）。
 static pthread_mutex_t g_td_task_lock = PTHREAD_MUTEX_INITIALIZER;
-// 调度器表锁（UI 线程身份、工作池表、独立编号计数器、eventfd/looper 状态）。
+// 调度器表锁（UI 线程身份、工作池表、独立编号计数器、eventfd/looper 状态，
+// D-75 H2 起还含 Activity 全局引用与 UI Handler 快照）。前置暂定定义在
+// Activity 节，正式定义在此。
 static pthread_mutex_t g_td_sched_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // 当前线程的归属编号（线程局部；工作池/独立线程入口处设置；主线程为 0
@@ -6751,21 +6907,34 @@ static void td_task_dedicated_enqueue(TdTask* t) {
 //
 // 已知局限（Activity 载体路径）：Activity 载体没有 NativeActivity 的
 // 输入队列、主线程也没有预备好的 native looper（Java Looper 不产生
-// ALooper），故该路径上无 looper 可挂、恢复只入队不唤醒，须由宿主
-// 显式调 td_task_drain_ui_resumes() 排空，或由后续项（C9/C13）经 JNI
-// post 到 UI 线程。（第 4 阶段 C13 订正：post 机制不在 C13 范围，未做
-// ——见 DEVIATIONS.md D-73 末段；本缺口仍在。）本项不静默宣称该路径
-// 已通——见 DEVIATIONS.md D-60。宿主（无 libandroid）同款：无 looper，
-// 测试显式排空。
+// ALooper），故该路径上仍无 looper 可挂——eventfd 档只留给
+// NativeActivity。D-75 H2 起 Activity 路径的唤醒改走 Handler.post
+// （td_task_ui_wake 第一档；Handler 在 td_activity_init 内建）。
+// Handler 未建（无 JVM 或创建失败降级）时仍是旧行为：恢复只入队不
+// 唤醒，须由宿主显式调 td_task_drain_ui_resumes() 排空。宿主
+// （无 libandroid）同款：无 Handler、无 looper，测试显式排空。
+// D-75 H3 起入队/排空遵守设计 §6.3 合并协议（g_td_ui_wake_pending
+// 标志，见下）；tick 入口见 td_on_ui_resume（设计 §6.5/§6.6）。
 // ---------------------------------------------------------------------------
 
 static pthread_mutex_t g_td_ui_queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static TdResumeNode* g_td_ui_queue_head = NULL;
 static TdResumeNode* g_td_ui_queue_tail = NULL;
+// D-75 H3: 合并协议标志（设计 §6.3）——有待唤醒在途时为 1。由
+// g_td_ui_queue_lock 保护（与队列同一把锁）。入队时 0→1 才 post；
+// 排空收尾持锁确认队空才清 0。旧 eventfd 路径不参与本协议（见
+// td_task_ui_enqueue 末尾的回退调用：Handler 未建时每次入队都写
+// eventfd）。td_test_reset_tasks 复位时清 0（测试隔离）。
+static int g_td_ui_wake_pending = 0;
 static int g_td_ui_eventfd = -1;
 static void* g_td_ui_looper = NULL;  // ALooper*（eventfd 已挂到的 looper）
 
-void td_task_drain_ui_resumes(void) {
+// D-75 H3: 返回本次取走并执行的恢复节点数（陈旧投递也计——节点已
+// 从队列取走，run_entry 见终态即返回；tick 日志计的是 drained 节
+// 点数，不是完成数）。旧的 5 处同步排空点与 eventfd 回调调它时不
+// 打 tick 日志（设计 §6.5）；只有 td_on_ui_resume 打。
+int32_t td_task_drain_ui_resumes(void) {
+  int32_t drained = 0;
   for (;;) {
     pthread_mutex_lock(&g_td_ui_queue_lock);
     TdResumeNode* node = g_td_ui_queue_head;
@@ -6774,12 +6943,27 @@ void td_task_drain_ui_resumes(void) {
       if (g_td_ui_queue_head == NULL) g_td_ui_queue_tail = NULL;
     }
     pthread_mutex_unlock(&g_td_ui_queue_lock);
-    if (node == NULL) break;
+    if (node == NULL) {
+      // 收尾复查（设计 §6.3）：持锁确认队空才清标志。复查与清标志
+      // 在同一临界区内——入队的链入 + 标志读也在同一把锁下，故要么
+      // 入队发生在复查前（复查见非空、不清标志、继续循环取走它），
+      // 要么发生在复查后（入队见标志 0 而 post），不丢唤醒。
+      pthread_mutex_lock(&g_td_ui_queue_lock);
+      if (g_td_ui_queue_head == NULL) {
+        g_td_ui_wake_pending = 0;
+        pthread_mutex_unlock(&g_td_ui_queue_lock);
+        break;
+      }
+      pthread_mutex_unlock(&g_td_ui_queue_lock);
+      continue;  // 排空期间又有入队：不清标志，继续循环排空
+    }
     TdTask* task = node->task;
     free(node);
     // 在调用线程（looper 回调时即 UI 线程）上执行入口函数。
     td_task_run_entry(task);
+    ++drained;
   }
+  return drained;
 }
 
 int32_t td_task_ui_queue_depth(void) {
@@ -6788,6 +6972,35 @@ int32_t td_task_ui_queue_depth(void) {
   for (TdResumeNode* p = g_td_ui_queue_head; p != NULL; p = p->next) ++n;
   pthread_mutex_unlock(&g_td_ui_queue_lock);
   return n;
+}
+
+// D-75 H3: tick 入口（设计 §6.5/§6.6，native 回调入口，见
+// td_runtime.h）。Activity.run() 经 nativeOnUiResume 调到这里，排空
+// UI 恢复队列；排空且 n>0 时打一条 info 日志
+// `task ui resume tick: drained <n>`（站点标记：V-D75-1 的时延 Δ
+// 从 test-log.txt 的该行时间戳读；n==0 不打，免得空转刷屏）。旧的
+// 5 处同步排空点（D-70 (ii) 的 4 处分发器 + 桥的 1 处）与 eventfd
+// 回调不打此行——它们调 td_task_drain_ui_resumes()，不经过这里。
+//
+// H4 要接的桩（本项只做运行时入口与日志，不改 DEX 后端与 .so 桩）：
+//   DEX：载体 Activity 类实现 Runnable + run()V（体为调
+//     nativeOnUiResume() 后 return）+ native 方法 nativeOnUiResume()V
+//     + __td_ui_handler 字段（设计 §6.2 清单）；
+//   .so：aarch64_backend.cpp 的 kForwarders 加一项
+//     {"TieDirectActivity", "nativeOnUiResume", "td_on_ui_resume"}
+//     （activity_only；D-73 的 nativeOnTaskEvent 同款），即发
+//     Java_<pkg>_TieDirectActivity_nativeOnUiResume 静态导出，单指令
+//     分支到本函数；
+//   注册：td_register_carrier_natives 加一项
+//     {"nativeOnUiResume", "()V", (void*)td_on_ui_resume}（注释里的
+//     20 项枚举同步改为 21，D-73 同款核对：DEX 引用的 native 在 .so
+//     的 Java_* 导出里存在）。
+// 签名 void() 是有意的：恢复队列是进程级的，与活动实例无关（设计
+// §6.3），入口不需要 env/activity；转发桩传来的 JNI 入参（x0/x1）
+// 忽略即可，不另设适配层。
+void td_on_ui_resume(void) {
+  int32_t n = td_task_drain_ui_resumes();
+  if (n > 0) td_log(0, "task ui resume tick: drained %d", (int)n);
 }
 
 // eventfd 回调（ALooper 回调签名）：先排空 eventfd 计数器（水平触发下
@@ -6853,7 +7066,46 @@ static void td_eventfd_wake(int fd) {
   } while (n < 0 && errno == EINTR);
 }
 
-static void td_task_ui_wake(void) {
+// D-75 H2: Handler.post 的注入点（设计 §9）。默认指真 JNI post；
+// 测试经 td_test_set_ui_post_fn 指计数替身（只计调用次数、不真
+// post；drain 的执行仍由测试显式调），与 ALooper 弱符号 stub 同款
+// 思路（宿主无 JVM 时 post 的 JNI 调用须可替换）。替身与真实现同
+// 签名：入参为调用线程自己的 env（每次 td_jni_env() 现取，不缓存）、
+// Handler、已缓存的 post 方法 id、Runnable（载体 Activity 实例）；
+// 返回 1 表已 post、0 表失败（looper 已退出 / 抛异常）。
+static int td_ui_post_real(void* env, void* handler, void* post_mid,
+                           void* runnable) {
+  unsigned char ok =
+      td_jni_call_boolean_method(env, handler, post_mid, runnable);
+  // 异常须清掉（td_jni_check_exception 清并置 sticky 码），否则挂起
+  // 的异常会毒化调用线程下一次 JNI 调用；返回值假同样算失败。
+  if (td_jni_check_exception(env)) return 0;
+  return ok ? 1 : 0;
+}
+
+static TdUiPostFn g_td_ui_post_fn = td_ui_post_real;
+
+// Test-only: replace the Handler.post call behind td_task_ui_wake.
+// NULL restores the real JNI post. Never called by app code.
+void td_test_set_ui_post_fn(TdUiPostFn fn) {
+  g_td_ui_post_fn = (fn != NULL) ? fn : td_ui_post_real;
+}
+
+// D-75 H3: Handler 是否已建（只读快照，不 post）。合并协议的入队
+// 侧用它区分两条路：Handler 已建时不 post 即不唤醒（待唤醒在途）；
+// Handler 未建时旧 eventfd 路不参与协议，每次入队都写 eventfd。
+static int td_task_ui_handler_built(void) {
+  pthread_mutex_lock(&g_td_sched_lock);
+  int built = (g_td_ui_handler != NULL);
+  pthread_mutex_unlock(&g_td_sched_lock);
+  return built;
+}
+
+// D-75 H2 的 eventfd 档（H3 从 td_task_ui_wake 抽出，行为不变）：
+// 有 eventfd 即写；无 eventfd 时试着挂当前线程的 looper（UI 线程
+// 首次恢复时挂接；工作池线程上 ALooper_forThread 一般为 NULL，
+// 不挂接）。NativeActivity 与宿主走此档。
+static void td_task_ui_wake_eventfd(void) {
   int fd;
   pthread_mutex_lock(&g_td_sched_lock);
   fd = g_td_ui_eventfd;
@@ -6879,17 +7131,61 @@ static void td_task_ui_wake(void) {
   }
 }
 
+// D-75 H2: 两档唤醒（设计 §6.1/§6.4/§6.5）。Handler 已建时优先
+// Handler.post（载体 Activity 实例自身作 Runnable；post 用调用线
+// 程自己的 env，每次 td_jni_env() 现取，不缓存 env；JNIEnv 不得跨
+// 线程共用）。post 失败（返假/抛异常）时记一条 error 日志，本次唤
+// 醒丢失（队列留待下一次排空点），不 panic、不重试、不回退 eventfd。
+// Handler 未建、或本次 post 无法尝试（无 env/无方法 id/无 Activity
+// 实例）时走现有 eventfd 路径（NativeActivity 与宿主不变）。
+static void td_task_ui_wake(void) {
+  // 快照须与 td_activity_init 的更新互斥（设计 §6.3）：一次持锁
+  // 同时取 Handler 与 Activity 引用；post 本身在锁外做（JNI 调用
+  // 不持运行时锁）。
+  void* handler;
+  void* activity;
+  pthread_mutex_lock(&g_td_sched_lock);
+  handler = g_td_ui_handler;
+  activity = g_td_activity_jobject;
+  pthread_mutex_unlock(&g_td_sched_lock);
+  if (handler != NULL && activity != NULL) {
+    void* env = td_jni_env();
+    void* post_mid = NULL;
+    if (env != NULL)
+      post_mid = td_jni_cached_method(TD_JNI_CACHE_HANDLER_POST);
+    if (env != NULL && post_mid != NULL) {
+      if (g_td_ui_post_fn(env, handler, post_mid, activity)) return;
+      td_log(1, "task ui: Handler.post failed, wake lost");
+      return;
+    }
+    // Handler 已建但本次 post 无法尝试：降级走 eventfd 路径。
+  }
+  td_task_ui_wake_eventfd();
+}
+
 static void td_task_ui_enqueue(TdTask* t) {
   TdResumeNode* node = (TdResumeNode*)td_alloc(sizeof(TdResumeNode));
   if (node == NULL) td_panic_alloc(0, 0);
   node->task = t;
   node->next = NULL;
+  // D-75 H3: 合并协议（设计 §6.3）——持锁链入节点；标志 0→1 才记
+  // “须 post”，否则不 post（已有待唤醒在途）。post 不在锁内做
+  // （JNI 调用不持运行时锁）。
+  int need_post;
   pthread_mutex_lock(&g_td_ui_queue_lock);
   if (g_td_ui_queue_tail != NULL) g_td_ui_queue_tail->next = node;
   else g_td_ui_queue_head = node;
   g_td_ui_queue_tail = node;
+  need_post = !g_td_ui_wake_pending;
+  g_td_ui_wake_pending = 1;
   pthread_mutex_unlock(&g_td_ui_queue_lock);
-  td_task_ui_wake();
+  if (need_post) {
+    td_task_ui_wake();
+    return;
+  }
+  // 已有待唤醒在途：Handler 路不再 post；旧 eventfd 路不参与本协
+  // 议——Handler 未建时每次入队都写 eventfd，沿用 H2 前行为。
+  if (!td_task_ui_handler_built()) td_task_ui_wake_eventfd();
 }
 
 void td_test_reset_tasks(void) {
@@ -6901,6 +7197,8 @@ void td_test_reset_tasks(void) {
   TdResumeNode* q = g_td_ui_queue_head;
   g_td_ui_queue_head = NULL;
   g_td_ui_queue_tail = NULL;
+  g_td_ui_wake_pending = 0;  // D-75 H3：复位即忘待唤醒（否则下一节
+  // 首个入队见旧标志 1 而不 post）。
   pthread_mutex_unlock(&g_td_ui_queue_lock);
   while (q != NULL) {
     TdResumeNode* n = q;

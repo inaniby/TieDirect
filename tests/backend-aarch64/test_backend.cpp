@@ -2239,16 +2239,18 @@ void test_activity_carrier_entry() {
     }
   }
 
-  // The two Activity-only forwarders, each a one-word B stub to its
+  // The three Activity-only forwarders, each a one-word B stub to its
   // helper (nativeOnStart -> the backend-generated dispatch,
-  // nativeOnDestroy -> the runtime helper), all exported.
+  // nativeOnDestroy -> the runtime helper, nativeOnUiResume -> the
+  // D-75 H4 tick entry), all exported.
   {
-    const char* kJava[2] = {
+    const char* kJava[3] = {
         "Java_com_example_demo_TieDirectActivity_nativeOnStart",
-        "Java_com_example_demo_TieDirectActivity_nativeOnDestroy"};
-    const char* kHelpers[2] = {"td_on_start_dispatch_created",
-                               "td_activity_destroy"};
-    for (int i = 0; i < 2; ++i) {
+        "Java_com_example_demo_TieDirectActivity_nativeOnDestroy",
+        "Java_com_example_demo_TieDirectActivity_nativeOnUiResume"};
+    const char* kHelpers[3] = {"td_on_start_dispatch_created",
+                               "td_activity_destroy", "td_on_ui_resume"};
+    for (int i = 0; i < 3; ++i) {
       CHECK(vec_contains(obj.exported_symbols, kJava[i]));
       const ElfSectionInfo* sec = elf.find(std::string(".text.") + kJava[i]);
       CHECK(sec != nullptr);

@@ -291,7 +291,11 @@ void td_input_init(void* activity);
 // calling thread, activity the carrier Activity jobject. Stores
 // the activity (global ref, updated per instance), fills the JNI
 // cache and registers the carrier natives (D-INT-41/45), and resets
-// the per-instance BACK guard (D-INT-64). Returns 1 on success, 0
+// the per-instance BACK guard (D-INT-64). Also builds the UI-thread
+// Handler once (D-75 H1, S4-D75-5 (a)): Looper.getMainLooper() ->
+// new Handler(looper), kept as a global ref (td_ui_handler()); a
+// creation failure only degrades (one error log, handler stays NULL),
+// init still returns 1. Returns 1 on success, 0
 // when the VM/env/activity is missing (fail-closed). Does NOT
 // install input-queue or native-window callbacks: the Activity
 // path has no AInputQueue and no native window (dispatchTouchEvent
@@ -322,6 +326,11 @@ void* td_activity_handle(void);
 // method receives a legal Java object (the carrier Activity, also a
 // Context) instead of the native Tiecode activity struct pointer.
 void* td_activity_jobject(void);
+// D-75 H1: the cached UI-thread Handler (android.os.Handler bound to
+// the main looper), built once by td_activity_init; NULL when not
+// built (no JVM, or creation failed and the runtime runs degraded).
+// H2 posts the carrier Activity (as Runnable) through it.
+void* td_ui_handler(void);
 // D-INT-66: carrier field access for native code. An Activity `this`
 // field read/write in a native function is lowered to these helpers
 // (by string-table id: field name + JNI descriptor) instead of a
@@ -1015,13 +1024,24 @@ void td_task_pool_wait_stopped(void);
 int32_t td_task_pool_live_workers(void);
 int32_t td_task_dedicated_live_count(void);
 
-// UI 恢复投递（S4-C15 (a)：复用 ALooper + 新增恢复队列 + eventfd 唤醒）。
+// UI 恢复投递（S4-C15 (a)：复用 ALooper + 新增恢复队列 + eventfd 唤醒；
+// D-75 H2 起 Activity 载体优先走 Handler.post，见 td_task_ui_wake；
+// D-75 H3 起入队/排空遵守设计 §6.3 合并协议：g_td_ui_wake_pending
+// 标志由队列锁保护，空→非空才 post，排空收尾持锁确认队空才清标志）。
 //   td_task_drain_ui_resumes()：同步排空 UI 恢复队列（在调用线程上执行
-//     各任务的入口函数）。Android 上由挂在 UI looper 的 eventfd 回调自动
-//     调；宿主/无 looper 时由测试或宿主泵显式调。td_task_ui_queue_depth()
-//     为观测用：队列当前深度。
-void td_task_drain_ui_resumes(void);
+//     各任务的入口函数），返回本次取走的节点数。Android 上由挂在 UI
+//     looper 的 eventfd 回调自动调（NativeActivity），或由 Handler.post
+//     到的 Activity.run() 经 td_on_ui_resume 调（Activity 载体，D-75
+//     H2/H3）；宿主/无 looper 时由测试或宿主泵显式调。
+//     td_task_ui_queue_depth() 为观测用：队列当前深度。
+//   td_on_ui_resume()：D-75 H3 的 tick 入口（native 回调入口）——排空
+//     队列，n>0 时打一条 info 日志 `task ui resume tick: drained <n>`
+//     （n==0 不打；旧的 5 处同步排空点不打此行）。DEX 侧 run()/
+//     nativeOnUiResume 与 .so 的 Java_* 转发桩是 H4 的事，见
+//     td_runtime.c 里 td_on_ui_resume 的注释。
+int32_t td_task_drain_ui_resumes(void);
 int32_t td_task_ui_queue_depth(void);
+void td_on_ui_resume(void);
 
 // Test-only state reset: stop + join the pool (when started), drop the
 // queued UI resumes, and forget the recorded UI thread + dedicated
@@ -1041,6 +1061,16 @@ void td_test_reset_receiver(void);
 // slots (simulates a fresh process in which JNI_OnLoad never ran, i.e.
 // the NativeActivity load path, D-INT-41). Never called by app code.
 void td_test_reset_jni(void);
+
+// D-75 H2: Handler.post 的测试替身注入（设计 §9）。TdUiPostFn 与真
+// 实现同签名：调用线程自己的 env、Handler、已缓存的 post 方法 id、
+// Runnable（载体 Activity 实例）；返回 1 表已 post、0 表失败。
+// 默认指真 JNI post；测试时指计数替身（只计调用次数、不真 post；
+// drain 的执行仍由测试显式调）。NULL 恢复真实现。Never called by
+// app code.
+typedef int (*TdUiPostFn)(void* env, void* handler, void* post_mid,
+                          void* runnable);
+void td_test_set_ui_post_fn(TdUiPostFn fn);
 
 // Test-only state reset: forget the activity-instance state (D-INT-80).
 // Simulates a process in which no activity instance was ever

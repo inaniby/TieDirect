@@ -29,6 +29,7 @@ TIECC = sys.argv[1] if len(sys.argv) > 1 else "tiecc"
 GREETING = os.path.join(REPO, "examples", "greeting")
 CODE_A_DEMO = os.path.join(REPO, "examples", "code-a-demo")
 BRIDGE_DEMO = os.path.join(REPO, "examples", "bridge-demo")
+D75_DEMO = os.path.join(REPO, "examples", "d75-demo")
 PERMISSION_DEMO = os.path.join(REPO, "examples", "permission-demo")
 # E8：事件桥设计基线（设计稿提交）；载体模板相对它零改动。
 BRIDGE_BASELINE_REF = "a8203f8"
@@ -397,13 +398,20 @@ def check_webview_demo(work):
                  # （onDestroy 调的防漏窗 helper）。onApplyWindowInsets
                  # 等 insets 串仍由 D-INT-94 的 WebView 自身监听器
                  # （网页演示$3）提供，debug 缎带已不再用 insets。
+                 # D-75 H4：UI 恢复唤醒接线（Activity 载体）：
+                 # nativeOnUiResume（native 方法）与 __td_ui_handler
+                 # （Handler 字段）；Runnable 接口与 run()V 的形态
+                 # 由 check_d75_ui_resume_wiring 用 dexdump 按类核对
+                 # （字符串表里 Runnable 另有匿名类的同名引用，
+                 # 全表搜会串味）。
                  "onApplyWindowInsets", "getInsets", "setTranslationY",
                  "requestApplyInsets", "setOnApplyWindowInsetsListener",
                  "statusBars", "captionBar", "addDebugBadge", "DEBUG",
                  "onClick", "doFrame", "setRotation",
                  "TieDirect Performance", "requestWindowFeature",
                  "setDimAmount", "setBackgroundDrawable", "dismiss",
-                 "dismissDebugDialogs"):
+                 "dismissDebugDialogs", "nativeOnUiResume",
+                 "__td_ui_handler"):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
     # D-INT-88：清单 theme 必须是 TYPE_REFERENCE 0x01030007
@@ -441,8 +449,27 @@ def check_webview_demo(work):
     return 0
 
 
-def check_carrier_templates_unchanged():
-    # E8：载体模板相对设计基线零改动（只读 git diff，不改工作树）。
+def check_carrier_templates_only_d75_diff():
+    # E8 + D-75 H4：载体模板相对桥设计基线 a8203f8 的改动只允许
+    # H4 的 D-75 唤醒接线——carrier_templates.cpp 净增 53 行、0 行
+    # 删除，且 diff 里须含四处 D-75 标识（Runnable /
+    # nativeOnUiResume / __td_ui_handler / build_d75_run）。桥本身
+    # 仍是 DEX 零改动（其 native 方法集对照见 check_bridge_demo
+    # 的基线比较）；模板再有任何改动都须先有意识地更新本 pin
+    # （只读 git diff，不改工作树）。
+    p = subprocess.run(
+        ["git", "-C", REPO, "diff", "--numstat",
+         BRIDGE_BASELINE_REF + "..HEAD", "--", "src/backend-dex/"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=60)
+    if p.returncode != 0:
+        return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
+    want = "53\t0\tsrc/backend-dex/carrier_templates.cpp"
+    if p.stdout.strip() != want:
+        return fail("载体模板相对桥设计基线 "
+                    f"{BRIDGE_BASELINE_REF} 的改动不是 H4 的 D-75 接线"
+                    f"（应为 53 增 0 删，仅 carrier_templates.cpp）："
+                    f"\n{p.stdout}")
     p = subprocess.run(
         ["git", "-C", REPO, "diff", BRIDGE_BASELINE_REF + "..HEAD",
          "--", "src/backend-dex/"],
@@ -450,11 +477,13 @@ def check_carrier_templates_unchanged():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    if p.stdout.strip():
-        return fail("载体模板相对设计基线 "
-                    f"{BRIDGE_BASELINE_REF} 有改动：\n{p.stdout}")
-    print(f"载体模板：git diff {BRIDGE_BASELINE_REF}..HEAD "
-          f"-- src/backend-dex/ 为空")
+    for marker in ("java/lang/Runnable", "nativeOnUiResume",
+                   "__td_ui_handler", "build_d75_run"):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 D-75 标识 {marker}：不是 D-75 "
+                        f"接线改动")
+    print(f"载体模板：相对桥设计基线 {BRIDGE_BASELINE_REF} 仅 H4 的 "
+          f"D-75 接线（53 增 0 删，carrier_templates.cpp）")
     return 0
 
 
@@ -469,9 +498,10 @@ def check_bridge_demo(work):
     # 相对不含桥的基线（webview-demo 与 permission-demo 两演示 DEX 的
     # native 方法集并集，见下基线对照注释）无新增；
     # nativeOnTaskEvent（C13 既有入口）须在场——证明 native 方法解析
-    # 本身有效，非空集假过；载体模板相对设计基线 a8203f8 零改动。
+    # 本身有效，非空集假过；载体模板相对设计基线 a8203f8 只有 H4 的
+    # D-75 接线（见 check_carrier_templates_only_d75_diff）。
     print("=== 桥演示工程（DEX 零改动验证，E8）===")
-    rc = check_carrier_templates_unchanged()
+    rc = check_carrier_templates_only_d75_diff()
     if rc != 0:
         return rc
     jar = find_android_jar()
@@ -767,6 +797,402 @@ def check_bridge_top_bar_insets():
     return 0
 
 
+def find_dexdump():
+    # 与 find_android_jar 同序：TIECC_DEXDUMP → 内置回退
+    # $HOME/workspace/aster-tiecode-plugin/tools/android-14/dexdump
+    # → PATH。缺失时调用方按 BLOCKED 处理（不判 FAIL）。
+    env = os.environ.get("TIECC_DEXDUMP", "")
+    if env and os.path.isfile(env):
+        return env
+    fallback = os.path.join(os.environ.get("HOME", ""),
+                            "workspace", "aster-tiecode-plugin", "tools",
+                            "android-14", "dexdump")
+    if os.path.isfile(fallback):
+        return fallback
+    import shutil
+    return shutil.which("dexdump") or ""
+
+
+def find_nm():
+    import shutil
+    return (shutil.which("nm") or shutil.which("llvm-nm-18") or
+            shutil.which("llvm-nm") or "")
+
+
+def d75_activity_block(dexdump_text):
+    # 返回 TieDirectActivity 类的 dexdump 文本块（接口/字段/方法均
+    # 在块内）。须按类取块、不可全表搜：演示里另有匿名 Runnable 类
+    # （其接口也是 Ljava/lang/Runnable;）与 View.post(Runnable)
+    # 引用，全表搜 "Runnable" 会串味。
+    m = re.search(r"Class descriptor\s+: '(L[^']*/TieDirectActivity;)'",
+                  dexdump_text)
+    if not m:
+        return None
+    start = m.start()
+    nxt = dexdump_text.find("\nClass #", start + 10)
+    return dexdump_text[start:nxt if nxt != -1 else len(dexdump_text)]
+
+
+def d75_wiring_issues(block, mode):
+    # 返回问题表（空表 = 通过）。mode：debug（Activity 调试版：
+    # 接线 + debug 标识两接口共存）、release（Activity 正式版：
+    # 接线在、debug 标识不在）、native（NativeActivity 载体：
+    # 接线四项全不在）。方法/字段按 (名, 类型, access) 三元组认，
+    # 不只认名字——nativeOnUiResume 须是 0x0109（PUBLIC STATIC
+    # NATIVE），run 须是 0x0001（PUBLIC），字段须是 private
+    # Handler。
+    if block is None:
+        return ["DEX 里找不到 TieDirectActivity 类"]
+    issues = []
+    m = re.search(r"Superclass\s+: '([^']+)'", block)
+    if mode == "native":
+        if m and m.group(1) != "Landroid/app/NativeActivity;":
+            issues.append(f"NativeActivity 载体父类应为 NativeActivity，"
+                          f"实为 {m.group(1)}")
+    else:
+        if m and m.group(1) != "Landroid/app/Activity;":
+            issues.append(f"Activity 载体父类应为 Activity，实为 "
+                          f"{m.group(1)}")
+    ifaces = re.findall(r": '(L[^']+;)'", block[
+        block.find("  Interfaces"):block.find("  Static fields")]
+        if "  Interfaces" in block else "")
+    triples = re.findall(
+        r"name\s+: '([^']+)'\n\s+type\s+: '([^']+)'\n\s+access\s+: "
+        r"(0x[0-9a-f]+)", block)
+    methods = {(n, t, a) for (n, t, a) in triples}
+    names = {n for (n, _t, _a) in triples}
+    if mode == "native":
+        if "Ljava/lang/Runnable;" in ifaces:
+            issues.append("NativeActivity 载体不应实现 Runnable")
+        for triple in (("__td_ui_handler", "Landroid/os/Handler;",
+                        "0x0002"),
+                       ("run", "()V", "0x0001"),
+                       ("nativeOnUiResume", "()V", "0x0109")):
+            if triple in methods:
+                issues.append(f"NativeActivity 载体不应有 {triple[0]}")
+        return issues
+    if "Ljava/lang/Runnable;" not in ifaces:
+        issues.append("Activity 载体未实现 java/lang/Runnable")
+    if ("__td_ui_handler", "Landroid/os/Handler;", "0x0002") not in methods:
+        issues.append("Activity 载体缺 private __td_ui_handler "
+                      "(Landroid/os/Handler;)")
+    if ("run", "()V", "0x0001") not in methods:
+        issues.append("Activity 载体缺 public run()V")
+    if ("nativeOnUiResume", "()V", "0x0109") not in methods:
+        issues.append("Activity 载体缺 nativeOnUiResume()V (0x0109)")
+    if mode == "debug":
+        if "Landroid/view/View$OnClickListener;" not in ifaces:
+            issues.append("debug 版载体缺 OnClickListener 接口")
+        if "Landroid/view/Choreographer$FrameCallback;" not in ifaces:
+            issues.append("debug 版载体缺 FrameCallback 接口")
+        for name in ("onClick", "doFrame", "addDebugBadge"):
+            if name not in names:
+                issues.append(f"debug 版载体缺 {name} 方法")
+    elif mode == "release":
+        if len(ifaces) != 1:
+            issues.append(f"正式版载体接口应只有 Runnable，实为 {ifaces}")
+        for name in ("onClick", "doFrame", "addDebugBadge",
+                     "dismissDebugDialogs"):
+            if name in names:
+                issues.append(f"正式版载体不应有 {name} 方法")
+    return issues
+
+
+def check_d75_ui_resume_wiring(work):
+    # D-75 H4（设计 §9 的 5–7 项）：DEX 接线须用真实 dexdump -d
+    # 核对，不只信主机自验（校验器与 emitter 不共用同一张表）。
+    # 断言：(5) Activity 载体 DEX 含 Runnable/run/nativeOnUiResume/
+    # __td_ui_handler，NativeActivity 载体 DEX 四项全无（反向断言）；
+    # (6) 正式版亦含接线、debug 版帧回调与 run() 共存；
+    # (7) nativeOnUiResume 在 .so 的 Java_* 导出里存在（nm -D），
+    # NativeActivity 的 .so 里不存在（activity_only）。
+    # 另有 verify-apk（check_webview_demo / check_bridge_demo 已跑，
+    # PKG-448 亦核对 DEX native 有 JNI 导出）。负面对照两处：
+    # 同一检查在 NativeActivity 块上须报缺失、在涂改后的 Activity
+    # 块上须报缺失——证明检查真实敏感。
+    print("=== D-75 H4 唤醒接线 DEX 核对（dexdump + nm）===")
+    dexdump = find_dexdump()
+    if not dexdump:
+        print("E2E BLOCKED：找不到 dexdump（TIECC_DEXDUMP / 内置回退 / "
+              "PATH 均无），D-75 接线核对未执行。")
+        return 2
+    nm = find_nm()
+    if not nm:
+        print("E2E BLOCKED：找不到 nm（PATH 无 nm/llvm-nm），D-75 的 "
+              ".so 导出核对未执行。")
+        return 2
+    webview_apk = os.path.join(work, "webview-out", "网页演示.apk")
+    perm_apk = os.path.join(work, "permission-out", "权限演示.apk")
+    for apk in (webview_apk, perm_apk):
+        if not os.path.isfile(apk):
+            return fail(f"D-75 核对缺 APK：{apk}（须先跑 webview-demo / "
+                        f"bridge-demo 构建）")
+    try:
+        wdex = zipfile.ZipFile(webview_apk).read("classes.dex")
+        pdex = zipfile.ZipFile(perm_apk).read("classes.dex")
+        wso_name = [n for n in zipfile.ZipFile(webview_apk).namelist()
+                    if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
+        pso_name = [n for n in zipfile.ZipFile(perm_apk).namelist()
+                    if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
+    except Exception as e:
+        return fail(f"D-75 核对 APK 读失败：{e}")
+    if not wso_name or not pso_name:
+        return fail(f"D-75 核对 APK 缺 .so：{wso_name} / {pso_name}")
+    tmp = os.path.join(work, "d75-dex")
+    os.makedirs(tmp, exist_ok=True)
+    with open(os.path.join(tmp, "webview.dex"), "wb") as f:
+        f.write(wdex)
+    with open(os.path.join(tmp, "perm.dex"), "wb") as f:
+        f.write(pdex)
+    with open(os.path.join(tmp, "webview.so"), "wb") as f:
+        f.write(zipfile.ZipFile(webview_apk).read(wso_name[0]))
+    with open(os.path.join(tmp, "perm.so"), "wb") as f:
+        f.write(zipfile.ZipFile(perm_apk).read(pso_name[0]))
+    p = subprocess.run([dexdump, "-d", os.path.join(tmp, "webview.dex")],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    if p.returncode != 0:
+        return fail(f"D-75 dexdump webview DEX 退出码 {p.returncode}："
+                    f"{p.stderr[:500]}")
+    wdump = p.stdout
+    p = subprocess.run([dexdump, "-d", os.path.join(tmp, "perm.dex")],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    if p.returncode != 0:
+        return fail(f"D-75 dexdump permission DEX 退出码 {p.returncode}："
+                    f"{p.stderr[:500]}")
+    pdump = p.stdout
+    wblock = d75_activity_block(wdump)
+    pblock = d75_activity_block(pdump)
+    issues = d75_wiring_issues(wblock, "debug")
+    if issues:
+        return fail("D-75 Activity 调试版 DEX 接线未通过：\n" +
+                    "\n".join(issues))
+    issues = d75_wiring_issues(pblock, "native")
+    if issues:
+        return fail("D-75 NativeActivity DEX 反向断言未通过：\n" +
+                    "\n".join(issues))
+    # 负面对照 1：同一检查在 NativeActivity 块上须报缺失（四项全无
+    # 时 debug 模式的检查必须报出）——证明该检查对“无接线”敏感。
+    neg = d75_wiring_issues(pblock, "debug")
+    if len(neg) < 4:
+        return fail("负面对照未触发：NativeActivity 块上 debug 模式检查"
+                    f"只报 {len(neg)} 项：{neg}")
+    print(f"负面对照 1：NativeActivity 块上 debug 检查报 {len(neg)} 项"
+          f"（预期命中，检查敏感）")
+    # 负面对照 2：涂改 Activity 块（四标识各改一字）后同一检查须
+    # 报缺失——证明该检查对“标识被改”敏感，不是只认类名。
+    bad = wblock
+    for old, new in (("Ljava/lang/Runnable;", "Ljava/lang/Object;"),
+                     ("__td_ui_handler", "__td_ui_handlerX"),
+                     ("'run'", "'runX'"),
+                     ("nativeOnUiResume", "nativeOnUiResumeX")):
+        bad = bad.replace(old, new)
+    neg = d75_wiring_issues(bad, "debug")
+    if len(neg) < 4:
+        return fail("负面对照未触发：涂改后的 Activity 块上 debug 检查"
+                    f"只报 {len(neg)} 项：{neg}")
+    print(f"负面对照 2：涂改后的 Activity 块上报 {len(neg)} 项（预期命"
+          f"中，检查敏感）")
+    # (7) .so 导出核对（D-73 同款）：Activity 的 .so 须导出
+    # Java_*_TieDirectActivity_nativeOnUiResume；NativeActivity 的
+    # .so 不得导出（activity_only）。
+    for so_path, want, label in (
+            (os.path.join(tmp, "webview.so"), True, "webview"),
+            (os.path.join(tmp, "perm.so"), False, "permission")):
+        p = subprocess.run([nm, "-D", so_path],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=60)
+        if p.returncode != 0:
+            return fail(f"D-75 nm -D {label} .so 退出码 {p.returncode}："
+                        f"{p.stderr[:300]}")
+        found = any("TieDirectActivity_nativeOnUiResume" in line
+                    for line in p.stdout.splitlines())
+        if want and not found:
+            return fail("D-75 .so 缺导出：webview .so 里找不到 "
+                        "Java_*_TieDirectActivity_nativeOnUiResume")
+        if not want and found:
+            return fail("D-75 .so 多导出：permission（NativeActivity）"
+                        ".so 不应导出 nativeOnUiResume（activity_only）")
+    print("D-75 .so 导出：webview .so 含 "
+          "Java_*_TieDirectActivity_nativeOnUiResume，permission .so "
+          "无（activity_only）")
+    # (6) 正式版：webview-demo --release（用仓内 debug keystore 签，
+    # 只作测试）出正式版 DEX：接线在、debug 标识不在。
+    jar = find_android_jar()
+    if not jar:
+        print("E2E BLOCKED：找不到平台 android.jar，D-75 正式版核对"
+              "未执行。")
+        return 2
+    ks = os.path.join(REPO, "examples", "webview-demo", ".tie",
+                      "debug.keystore")
+    if not os.path.isfile(ks):
+        print("E2E BLOCKED：找不到 webview-demo 的 debug keystore，D-75 "
+              "正式版核对未执行。")
+        return 2
+    rel_out = os.path.join(work, "webview-release-out")
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", WEBVIEW_DEMO, "--out", rel_out,
+         "--android-jar", jar, "--carrier", "activity", "--release",
+         "--keystore", ks, "--key-alias", "tiekey1"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300)
+    print("--- D-75 webview-demo --release build-apk stdout ---")
+    print(p.stdout, end="")
+    print("--- D-75 webview-demo --release build-apk stderr ---")
+    print(p.stderr, end="")
+    if p.returncode != 0:
+        return fail(f"D-75 正式版 build-apk 退出码 {p.returncode}")
+    rel_apk = os.path.join(rel_out, "网页演示.apk")
+    if not os.path.isfile(rel_apk):
+        return fail(f"D-75 正式版 APK 不存在：{rel_apk}")
+    p = subprocess.run([TIECC, "verify-apk", rel_apk],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    print("--- D-75 正式版 verify-apk ---")
+    print(p.stdout, end="")
+    if p.returncode != 0:
+        return fail(f"D-75 正式版 verify-apk 退出码 {p.returncode}")
+    try:
+        rdex = zipfile.ZipFile(rel_apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"D-75 正式版 APK 读失败：{e}")
+    with open(os.path.join(tmp, "release.dex"), "wb") as f:
+        f.write(rdex)
+    p = subprocess.run([dexdump, "-d", os.path.join(tmp, "release.dex")],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    if p.returncode != 0:
+        return fail(f"D-75 dexdump 正式版 DEX 退出码 {p.returncode}："
+                    f"{p.stderr[:500]}")
+    rblock = d75_activity_block(p.stdout)
+    issues = d75_wiring_issues(rblock, "release")
+    if issues:
+        return fail("D-75 Activity 正式版 DEX 接线未通过：\n" +
+                    "\n".join(issues))
+    print("D-75 DEX：Activity 调试版含 Runnable/run/nativeOnUiResume/"
+          "__td_ui_handler（与 onClick/doFrame 共存），正式版亦含接线"
+          "且无 debug 标识，NativeActivity 版四项全无；.so 导出核对"
+          "通过；正式版 verify-apk PASS")
+    return 0
+
+
+def d75_webview_client_issues(src):
+    # 返回问题表（空表 = 通过）。D-INT-109：d75-demo 漏了
+    # setWebViewClient，WebView 默认 client 是空操作，onPageFinished
+    # 永不到达 native 侧，桥的 下一次网页加载完毕 永不完成、池任务体
+    # 永挂起、V-D75-2 卡在“池加载”。类本身后端恒发射（修前包的 DEX
+    # 里已有该类、native 也已注册），缺的只是挂接这一行——故断言钉
+    # 的是源码里的挂接调用，不只认 DEX 里有类。位置：照 bridge-demo
+    # 挂在 创建完毕；准备界面 的 onCreate 里亦可（setWebViewClient
+    # 是 void 调用，无带值 return，不触 TD-F-511）。
+    call = ("wv.setWebViewClient(new "
+            "com.example.d75demo.TieDirectWebViewClient());")
+    if call not in src:
+        return ["d75-demo 缺 setWebViewClient 挂接：准备界面 或 创建完毕"
+                " 里须有 wv.setWebViewClient(new "
+                "com.example.d75demo.TieDirectWebViewClient());"]
+    issues = []
+    for label, start_pat, end_pat in (
+            ("创建完毕", "事件 D75演示:创建完毕()", "结束 事件"),
+            ("准备界面", "方法 准备界面()", "结束 方法")):
+        start = src.find(start_pat)
+        if start == -1:
+            continue
+        end = src.find(end_pat, start)
+        block = src[start:end] if end != -1 else src[start:]
+        if call in block:
+            return issues
+    return ["setWebViewClient 调用不在 准备界面 或 创建完毕 里"
+            "（须照 bridge-demo 挂在 创建完毕）"]
+
+
+def check_d75_webview_client(work):
+    # D-INT-109：d75-demo WebViewClient 挂接检查。
+    # 源码半：main.t 里 准备界面 或 创建完毕 须有 setWebViewClient
+    # 挂接调用；修前形态（无调用）须被同一检查报出（负面对照）。
+    # DEX 半：现打 d75-demo 包（--carrier activity），dexdump 实核
+    # classes.dex 含 TieDirectWebViewClient 类定义，且含且仅含 1 处
+    # WebView.setWebViewClient 调用（源码调用 → 后端发射的 invoke；
+    # 修前包 94109fd3 的 DEX 里该调用为 0 处，已实核，是 DEX 半的
+    # 负面对照）。类定义本身不敏感（修前包里也有类），故不单独认类。
+    print("=== d75-demo WebViewClient 挂接检查（D-INT-109）===")
+    main_t = os.path.join(D75_DEMO, "src", "main.t")
+    try:
+        src = open(main_t, encoding="utf-8").read()
+    except Exception as e:
+        return fail(f"d75-demo main.t 读失败：{e}")
+    issues = d75_webview_client_issues(src)
+    if issues:
+        return fail("d75-demo WebViewClient 检查未通过：\n" + "\n".join(issues))
+    # 负面对照：删挂接调用（即修前形态），同一检查必须报出。
+    bad = src.replace(
+        "wv.setWebViewClient(new "
+        "com.example.d75demo.TieDirectWebViewClient());",
+        "REMOVED-D-INT-109")
+    neg = d75_webview_client_issues(bad)
+    if not neg:
+        return fail("负面对照未触发：修前形态（无 setWebViewClient 调用）"
+                    "未被 WebViewClient 检查报出")
+    print(f"负面对照：修前形态命中 {len(neg)} 项（预期命中，检查敏感）")
+    # DEX 半：现打 d75-demo 包，dexdump 实核。
+    jar = find_android_jar()
+    if not jar:
+        print("E2E BLOCKED：找不到平台 android.jar，d75-demo 未执行。")
+        return 2
+    dexdump = find_dexdump()
+    if not dexdump:
+        print("E2E BLOCKED：找不到 dexdump，d75-demo DEX 核对未执行。")
+        return 2
+    out_dir = os.path.join(work, "d75-out")
+    env = dict(os.environ)
+    env.setdefault("TIECC_STDLIB", os.path.join(REPO, "stdlib"))
+    env.setdefault("TIEDIRECT_RUNTIME_C",
+                  os.path.join(REPO, "src", "runtime", "td_runtime.c"))
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", D75_DEMO, "--out", out_dir,
+         "--android-jar", jar, "--carrier", "activity"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300, env=env)
+    print("--- d75-demo build-apk stdout ---")
+    print(p.stdout, end="")
+    print("--- d75-demo build-apk stderr ---")
+    print(p.stderr, end="")
+    if p.returncode != 0:
+        return fail(f"d75-demo build-apk 退出码 {p.returncode}")
+    apk = os.path.join(out_dir, "D75演示.apk")
+    if not os.path.isfile(apk):
+        return fail(f"d75-demo APK 不存在：{apk}")
+    size = os.path.getsize(apk)
+    sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+    print(f"d75-demo APK：{apk}（{size} 字节，SHA-256 {sha}）")
+    try:
+        dex = zipfile.ZipFile(apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"d75-demo APK 读 classes.dex 失败：{e}")
+    tmp = os.path.join(work, "d75-dex")
+    os.makedirs(tmp, exist_ok=True)
+    with open(os.path.join(tmp, "classes.dex"), "wb") as f:
+        f.write(dex)
+    p = subprocess.run([dexdump, "-d", os.path.join(tmp, "classes.dex")],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    if p.returncode != 0:
+        return fail(f"d75-demo dexdump 退出码 {p.returncode}："
+                    f"{p.stderr[:500]}")
+    dump = p.stdout
+    if ("Class descriptor  : "
+            "'Lcom/example/d75demo/TieDirectWebViewClient;'") not in dump:
+        return fail("d75-demo DEX 里找不到 TieDirectWebViewClient 类定义")
+    n_calls = dump.count("WebView;.setWebViewClient")
+    if n_calls != 1:
+        return fail("d75-demo DEX 里 WebView.setWebViewClient 调用应恰为 "
+                    f"1 处，实为 {n_calls} 处")
+    print("d75-demo DEX：含 TieDirectWebViewClient 类定义，"
+          "WebView.setWebViewClient 调用恰 1 处")
+    return 0
+
+
 def main():
     work = tempfile.mkdtemp(prefix="tiecc-e2e-")
     out_dir = os.path.join(work, "out")
@@ -835,6 +1261,12 @@ def main():
     if rc != 0:
         return rc
     rc = check_bridge_demo(work)
+    if rc != 0:
+        return rc
+    rc = check_d75_ui_resume_wiring(work)
+    if rc != 0:
+        return rc
+    rc = check_d75_webview_client(work)
     if rc != 0:
         return rc
     print("E2E PASS：问候 + @code A 演示 + WebView 演示 + 桥演示均构建并自验通过")

@@ -1622,6 +1622,25 @@ static BindingTable make_platform_bindings() {
     src.entry_path = pc.binary_name + ".class";
     t.AddParsedClass(pc, src, opts, d);
   }
+  // D-75 H4：UI 恢复唤醒——Activity 载体实现 java/lang/Runnable，
+  // run() 由 verify_carrier_platform 按接口查到，表里须有
+  // run()V，否则整类被擦除（与上两 debug 接口同款）。
+  {
+    Diagnostics d;
+    BindingOptions opts;
+    ParsedClass pc;
+    pc.super_name = "java/lang/Object";
+    pc.access_flags = 0x0201;  // PUBLIC|INTERFACE
+    pc.major = 52;
+    pc.sha256 = "test-platform-iface-d75";
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.major = 52;
+    pc.binary_name = "java/lang/Runnable";
+    pc.methods = {parsed_method("run", "()V")};
+    src.entry_path = pc.binary_name + ".class";
+    t.AddParsedClass(pc, src, opts, d);
+  }
   add_platform_class(t, "android/webkit/JavascriptInterface",
                      "java/lang/Object", {},
                      {parsed_method("<init>", "()V")});
@@ -1837,10 +1856,11 @@ static void test_activity_carrier_super_and_wrappers() {
   // <init> + onRequestPermissionsResult + onActivityResult +
   // 2 旧 native + 5 新 native + 1 任务事件 native（第 4 阶段 C13）+
   // 5 包装 + 1 debug 标识 + 3 debug 方法
-  // （onClick/doFrame/dismissDebugDialogs）= 20
+  // （onClick/doFrame/dismissDebugDialogs）+ 1 唤醒 native
+  // （nativeOnUiResume）+ 1 run 方法（D-75 H4）= 22
   // （D-INT-95：debug 构建默认加 addDebugBadge；D-INT-97：再加三回调；
   // D-INT-99：insets 回调改 dismissDebugDialogs，方法总数不变）。
-  CHECK(cls.methods.size() == 20);
+  CHECK(cls.methods.size() == 22);
   const CarrierMethod* nat_create = find_method(cls, "nativeOnActivityCreate");
   const CarrierMethod* nat_start = find_method(cls, "nativeOnStart");
   const CarrierMethod* nat_destroy = find_method(cls, "nativeOnDestroy");
@@ -2048,7 +2068,10 @@ static void test_activity_carrier_super_and_wrappers() {
   // 字段（D-INT-97 的 15 个 + 缎带窗/面板窗 2 个 Dialog 字段）；
   // insets 接口已删（缎带不再按 insets 下移）。三 debug 方法
   // （onClick/doFrame/dismissDebugDialogs）存在且形态正确。
-  CHECK(cls.interfaces.size() == 2);
+  // D-75 H4：再加 Runnable 接口（唤醒 tick）与 __td_ui_handler
+  // 字段——接口 3 个、字段 19 个（mNativeHandle + 17 debug +
+  // 1 Handler）。
+  CHECK(cls.interfaces.size() == 3);
   CHECK(std::find(cls.interfaces.begin(), cls.interfaces.end(),
                   "android/view/View$OnClickListener") !=
         cls.interfaces.end());
@@ -2056,9 +2079,11 @@ static void test_activity_carrier_super_and_wrappers() {
                   "android/view/Choreographer$FrameCallback") !=
         cls.interfaces.end());
   CHECK(std::find(cls.interfaces.begin(), cls.interfaces.end(),
+                  "java/lang/Runnable") != cls.interfaces.end());
+  CHECK(std::find(cls.interfaces.begin(), cls.interfaces.end(),
                   "android/view/View$OnApplyWindowInsetsListener") ==
         cls.interfaces.end());
-  CHECK(cls.fields.size() == 18);  // mNativeHandle + 17 debug 字段
+  CHECK(cls.fields.size() == 19);  // mNativeHandle + 17 debug 字段 + 1 Handler
   auto has_dbg_field = [&](const char* name, const char* type) {
     for (const CarrierField& f : cls.fields)
       if (f.name == name && f.type == type && f.access_flags == 0x2)
@@ -2077,6 +2102,36 @@ static void test_activity_carrier_super_and_wrappers() {
   CHECK(has_dbg_field("__td_dbg_win_start", "J"));
   CHECK(has_dbg_field("__td_dbg_fps", "I"));
   CHECK(has_dbg_field("__td_dbg_prev_ms", "J"));
+  // D-75 H4：唤醒接线字段与 native 方法（Handler 字段 private，
+  // native 方法 0x109，与其余载体 native 同款）。
+  CHECK(has_dbg_field("__td_ui_handler", "Landroid/os/Handler;"));
+  const CarrierMethod* nat_ui = find_method(cls, "nativeOnUiResume");
+  CHECK(nat_ui != nullptr);
+  if (nat_ui != nullptr) {
+    CHECK(nat_ui->descriptor == "()V");
+    CHECK(nat_ui->access_flags == 0x109);  // PUBLIC|STATIC|NATIVE
+    CHECK(nat_ui->code.empty());
+  }
+  // D-75 H4：run()V——public，体为 invoke-static nativeOnUiResume
+  // 后 return（4 码元，单出口）。
+  const CarrierMethod* run = find_method(cls, "run");
+  CHECK(run != nullptr);
+  if (run != nullptr) {
+    CHECK(run->descriptor == "()V");
+    CHECK(run->access_flags == 0x1);  // PUBLIC（接口实现）
+    CHECK(run->registers_size == 1);
+    CHECK(run->ins_size == 1);
+    CHECK(run->outs_size == 0);  // invoke-static 0 参
+    CHECK(run->code.size() == 4);
+    if (run->code.size() == 4) {
+      CHECK(run->code[0] == 0x0071);  // invoke-static { } 0 参
+      CHECK(run->code[3] == 0x000e);  // return-void（末尾，单出口）
+    }
+    const DexRefFixup* f_run = find_fixup(*run, 1);
+    CHECK(f_run != nullptr && f_run->kind == DexRefFixup::Kind::Method &&
+          f_run->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_run->name == "nativeOnUiResume" && f_run->proto == "()V");
+  }
   const CarrierMethod* click = find_method(cls, "onClick");
   CHECK(click != nullptr);
   if (click != nullptr) {
@@ -2512,6 +2567,24 @@ static void test_platform_verification_skips_td_renamed() {
     src.entry_path = pc.binary_name + ".class";
     bindings.AddParsedClass(pc, src, opts, d);
   }
+  // D-75 H4：Activity 载体实现 java/lang/Runnable（run()V），
+  // 平台核对按接口查 run()，表里须有，否则整类被擦除。
+  {
+    Diagnostics d;
+    BindingOptions opts;
+    ParsedClass pc;
+    pc.super_name = "java/lang/Object";
+    pc.access_flags = 0x0201;  // PUBLIC|INTERFACE
+    pc.major = 52;
+    pc.sha256 = "test-platform-iface-d75";
+    SourceRef src;
+    src.package_path = "test.jar";
+    src.major = 52;
+    pc.binary_name = "java/lang/Runnable";
+    pc.methods = {parsed_method("run", "()V")};
+    src.entry_path = pc.binary_name + ".class";
+    bindings.AddParsedClass(pc, src, opts, d);
+  }
   CarrierSet set = build_carriers(ir, ir.module_name, &bindings, diags,
                                   false, CarrierKind::kActivity, "demo");
   CHECK(!diags.has_errors());
@@ -2657,10 +2730,23 @@ static void test_debug_badge_release_and_native() {
       CHECK(find_method(*cls, "doFrame") == nullptr);
       CHECK(find_method(*cls, "onApplyWindowInsets") == nullptr);
       CHECK(find_method(*cls, "dismissDebugDialogs") == nullptr);
-      CHECK(cls->interfaces.empty());
+      // D-75 H4：正式版亦含唤醒接线（不依赖 debug 标识的接口与
+      // 方法）：唯一接口即 Runnable，run/nativeOnUiResume/
+      // __td_ui_handler 均在。
+      CHECK(cls->interfaces.size() == 1);
+      CHECK(std::find(cls->interfaces.begin(), cls->interfaces.end(),
+                      "java/lang/Runnable") != cls->interfaces.end());
+      CHECK(find_method(*cls, "run") != nullptr);
+      CHECK(find_method(*cls, "nativeOnUiResume") != nullptr);
+      bool has_ui_handler = false;
+      for (const CarrierField& f : cls->fields)
+        if (f.name == "__td_ui_handler" &&
+            f.type == "Landroid/os/Handler;" && f.access_flags == 0x2)
+          has_ui_handler = true;
+      CHECK(has_ui_handler);
       for (const CarrierField& f : cls->fields)
         CHECK(f.name.rfind("__td_dbg_", 0) != 0);
-      CHECK(cls->methods.size() == 16);  // 第 4 阶段 C13：+ nativeOnTaskEvent
+      CHECK(cls->methods.size() == 18);  // 第 4 阶段 C13：+ nativeOnTaskEvent；D-75 H4：+ nativeOnUiResume + run
       const CarrierMethod* on_create = find_method(*cls, "onCreate");
       CHECK(on_create != nullptr);
       if (on_create != nullptr) {
@@ -2706,6 +2792,120 @@ static void test_debug_badge_release_and_native() {
     if (cls != nullptr) {
       CHECK(find_method(*cls, "addDebugBadge") == nullptr);
       CHECK(find_method(*cls, "onCreate") == nullptr);
+      // D-75 H4：原生窗口载体反向断言——无 Runnable、无 run、无
+      // nativeOnUiResume、无 __td_ui_handler（唤醒接线只在 Activity
+      // 载体上；NativeActivity 路径已有 eventfd 唤醒，不动）。
+      CHECK(cls->interfaces.empty());
+      CHECK(find_method(*cls, "run") == nullptr);
+      CHECK(find_method(*cls, "nativeOnUiResume") == nullptr);
+      for (const CarrierField& f : cls->fields)
+        CHECK(f.name != "__td_ui_handler");
+    }
+  }
+}
+
+// D-75 H4：UI 恢复唤醒接线三态对照（设计 §9 的 5–6 项）。
+// Activity（debug/正式版）含接线且全程出 DEX 并自验通过；
+// NativeActivity 载体不含接线（反向断言，旧行为复现）；
+// debug 版的帧回调（doFrame/onClick）与唤醒 run() 共存。
+static void test_d75_ui_resume_carrier_wiring() {
+  auto has_wiring = [](const CarrierClass& cls) {
+    return std::find(cls.interfaces.begin(), cls.interfaces.end(),
+                     "java/lang/Runnable") != cls.interfaces.end() &&
+           find_method(cls, "run") != nullptr &&
+           find_method(cls, "nativeOnUiResume") != nullptr &&
+           std::any_of(cls.fields.begin(), cls.fields.end(),
+                       [](const CarrierField& f) {
+                         return f.name == "__td_ui_handler";
+                       });
+  };
+  // (a) Activity + debug：接线在，且与 debug 标识两接口共存。
+  {
+    Diagnostics diags;
+    IrModule ir = make_ir({"申请权限完毕"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                    false, CarrierKind::kActivity,
+                                    "webviewdemo", true);
+    CHECK(!diags.has_errors());
+    const CarrierClass* cls =
+        find_class(set, "com/example/demo/TieDirectActivity");
+    CHECK(cls != nullptr);
+    if (cls != nullptr) {
+      CHECK(has_wiring(*cls));
+      CHECK(cls->interfaces.size() == 3);  // Runnable + 两 debug 接口
+      CHECK(find_method(*cls, "onClick") != nullptr);
+      CHECK(find_method(*cls, "doFrame") != nullptr);
+    }
+    DexBackend backend(ir, nullptr, diags);
+    backend.set_package("com.example.demo");
+    backend.set_carrier_kind(CarrierKind::kActivity);
+    backend.set_so_name("demo");
+    DexFile dex = backend.emit_dex();
+    CHECK(!diags.has_errors());
+    CHECK(!dex.bytes.empty());
+    if (!dex.bytes.empty()) {
+      Diagnostics vdiags;
+      CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+                "Activity debug 版 DEX（含 run()）须通过校验");
+    }
+  }
+  // (b) Activity + 正式版：接线在，debug 标识不在。
+  {
+    Diagnostics diags;
+    IrModule ir = make_ir({"申请权限完毕"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                    false, CarrierKind::kActivity,
+                                    "webviewdemo", false);
+    CHECK(!diags.has_errors());
+    const CarrierClass* cls =
+        find_class(set, "com/example/demo/TieDirectActivity");
+    CHECK(cls != nullptr);
+    if (cls != nullptr) {
+      CHECK(has_wiring(*cls));
+      CHECK(cls->interfaces.size() == 1);  // 仅 Runnable
+      CHECK(find_method(*cls, "onClick") == nullptr);
+      CHECK(find_method(*cls, "doFrame") == nullptr);
+    }
+    DexBackend backend(ir, nullptr, diags);
+    backend.set_package("com.example.demo");
+    backend.set_carrier_kind(CarrierKind::kActivity);
+    backend.set_so_name("demo");
+    backend.set_debug_build(false);
+    DexFile dex = backend.emit_dex();
+    CHECK(!diags.has_errors());
+    CHECK(!dex.bytes.empty());
+    if (!dex.bytes.empty()) {
+      Diagnostics vdiags;
+      CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+                "Activity 正式版 DEX（含 run()）须通过校验");
+    }
+  }
+  // (c) NativeActivity 载体：接线全无（负面对照——同一检查在
+  // 无接线的载体上须报缺失，否则检查不敏感）。
+  {
+    Diagnostics diags;
+    IrModule ir = make_ir({"申请权限完毕"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    const CarrierClass* cls =
+        find_class(set, "com/example/demo/TieDirectActivity");
+    CHECK(cls != nullptr);
+    if (cls != nullptr) {
+      CHECK(!has_wiring(*cls));
+      CHECK(cls->interfaces.empty());
+      CHECK(find_method(*cls, "run") == nullptr);
+      CHECK(find_method(*cls, "nativeOnUiResume") == nullptr);
+    }
+    DexBackend backend(ir, nullptr, diags);
+    backend.set_package("com.example.demo");
+    backend.set_so_name("demo");
+    DexFile dex = backend.emit_dex();
+    CHECK(!diags.has_errors());
+    CHECK(!dex.bytes.empty());
+    if (!dex.bytes.empty()) {
+      Diagnostics vdiags;
+      CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+                "NativeActivity 版 DEX（无接线）须通过校验");
     }
   }
 }
@@ -2759,6 +2959,7 @@ int main() {
   test_activity_carrier_td_dex_verifies();  // D-INT-80
   test_activity_carrier_td_super_call_stripped();  // D-INT-80
   test_debug_badge_release_and_native();  // D-INT-95
+  test_d75_ui_resume_carrier_wiring();  // D-75 H4
   std::printf("carrier_templates: %d/%d passed\n", g_checks - g_failures,
               g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
