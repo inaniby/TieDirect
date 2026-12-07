@@ -102,6 +102,14 @@
         @end
         @code
             android.webkit.WebView wv = #网页;
+            // D-INT-109：须给 WebView 挂 TieDirectWebViewClient，否则
+            // onPageFinished 永不到达 native 侧（WebView 默认 client
+            // 是空操作），桥的 下一次网页加载完毕 永不完成、池任务体
+            // 永挂起。类本身后端恒发射（DEX 里有类、native 也已注册），
+            // 缺的只是这一行挂接。照 bridge-demo 的放法挂在 创建完毕
+            // （不在 准备界面 的 onCreate 里，见该处 TD-F-511 注释）。
+            // setWebViewClient 是 void 调用，无带值 return，不触 TD-F-511。
+            wv.setWebViewClient(new com.example.d75demo.TieDirectWebViewClient());
             // D-INT-108 同款：WebView 按 WindowInsets 下移
             // （statusBars + captionBar），让步骤页文字完整可见。
             // 监听不能放进 准备界面 的 onCreate 里：TD-F-511 规定

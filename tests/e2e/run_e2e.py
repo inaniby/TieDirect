@@ -29,6 +29,7 @@ TIECC = sys.argv[1] if len(sys.argv) > 1 else "tiecc"
 GREETING = os.path.join(REPO, "examples", "greeting")
 CODE_A_DEMO = os.path.join(REPO, "examples", "code-a-demo")
 BRIDGE_DEMO = os.path.join(REPO, "examples", "bridge-demo")
+D75_DEMO = os.path.join(REPO, "examples", "d75-demo")
 PERMISSION_DEMO = os.path.join(REPO, "examples", "permission-demo")
 # E8：事件桥设计基线（设计稿提交）；载体模板相对它零改动。
 BRIDGE_BASELINE_REF = "a8203f8"
@@ -1076,6 +1077,122 @@ def check_d75_ui_resume_wiring(work):
     return 0
 
 
+def d75_webview_client_issues(src):
+    # 返回问题表（空表 = 通过）。D-INT-109：d75-demo 漏了
+    # setWebViewClient，WebView 默认 client 是空操作，onPageFinished
+    # 永不到达 native 侧，桥的 下一次网页加载完毕 永不完成、池任务体
+    # 永挂起、V-D75-2 卡在“池加载”。类本身后端恒发射（修前包的 DEX
+    # 里已有该类、native 也已注册），缺的只是挂接这一行——故断言钉
+    # 的是源码里的挂接调用，不只认 DEX 里有类。位置：照 bridge-demo
+    # 挂在 创建完毕；准备界面 的 onCreate 里亦可（setWebViewClient
+    # 是 void 调用，无带值 return，不触 TD-F-511）。
+    call = ("wv.setWebViewClient(new "
+            "com.example.d75demo.TieDirectWebViewClient());")
+    if call not in src:
+        return ["d75-demo 缺 setWebViewClient 挂接：准备界面 或 创建完毕"
+                " 里须有 wv.setWebViewClient(new "
+                "com.example.d75demo.TieDirectWebViewClient());"]
+    issues = []
+    for label, start_pat, end_pat in (
+            ("创建完毕", "事件 D75演示:创建完毕()", "结束 事件"),
+            ("准备界面", "方法 准备界面()", "结束 方法")):
+        start = src.find(start_pat)
+        if start == -1:
+            continue
+        end = src.find(end_pat, start)
+        block = src[start:end] if end != -1 else src[start:]
+        if call in block:
+            return issues
+    return ["setWebViewClient 调用不在 准备界面 或 创建完毕 里"
+            "（须照 bridge-demo 挂在 创建完毕）"]
+
+
+def check_d75_webview_client(work):
+    # D-INT-109：d75-demo WebViewClient 挂接检查。
+    # 源码半：main.t 里 准备界面 或 创建完毕 须有 setWebViewClient
+    # 挂接调用；修前形态（无调用）须被同一检查报出（负面对照）。
+    # DEX 半：现打 d75-demo 包（--carrier activity），dexdump 实核
+    # classes.dex 含 TieDirectWebViewClient 类定义，且含且仅含 1 处
+    # WebView.setWebViewClient 调用（源码调用 → 后端发射的 invoke；
+    # 修前包 94109fd3 的 DEX 里该调用为 0 处，已实核，是 DEX 半的
+    # 负面对照）。类定义本身不敏感（修前包里也有类），故不单独认类。
+    print("=== d75-demo WebViewClient 挂接检查（D-INT-109）===")
+    main_t = os.path.join(D75_DEMO, "src", "main.t")
+    try:
+        src = open(main_t, encoding="utf-8").read()
+    except Exception as e:
+        return fail(f"d75-demo main.t 读失败：{e}")
+    issues = d75_webview_client_issues(src)
+    if issues:
+        return fail("d75-demo WebViewClient 检查未通过：\n" + "\n".join(issues))
+    # 负面对照：删挂接调用（即修前形态），同一检查必须报出。
+    bad = src.replace(
+        "wv.setWebViewClient(new "
+        "com.example.d75demo.TieDirectWebViewClient());",
+        "REMOVED-D-INT-109")
+    neg = d75_webview_client_issues(bad)
+    if not neg:
+        return fail("负面对照未触发：修前形态（无 setWebViewClient 调用）"
+                    "未被 WebViewClient 检查报出")
+    print(f"负面对照：修前形态命中 {len(neg)} 项（预期命中，检查敏感）")
+    # DEX 半：现打 d75-demo 包，dexdump 实核。
+    jar = find_android_jar()
+    if not jar:
+        print("E2E BLOCKED：找不到平台 android.jar，d75-demo 未执行。")
+        return 2
+    dexdump = find_dexdump()
+    if not dexdump:
+        print("E2E BLOCKED：找不到 dexdump，d75-demo DEX 核对未执行。")
+        return 2
+    out_dir = os.path.join(work, "d75-out")
+    env = dict(os.environ)
+    env.setdefault("TIECC_STDLIB", os.path.join(REPO, "stdlib"))
+    env.setdefault("TIEDIRECT_RUNTIME_C",
+                  os.path.join(REPO, "src", "runtime", "td_runtime.c"))
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", D75_DEMO, "--out", out_dir,
+         "--android-jar", jar, "--carrier", "activity"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300, env=env)
+    print("--- d75-demo build-apk stdout ---")
+    print(p.stdout, end="")
+    print("--- d75-demo build-apk stderr ---")
+    print(p.stderr, end="")
+    if p.returncode != 0:
+        return fail(f"d75-demo build-apk 退出码 {p.returncode}")
+    apk = os.path.join(out_dir, "D75演示.apk")
+    if not os.path.isfile(apk):
+        return fail(f"d75-demo APK 不存在：{apk}")
+    size = os.path.getsize(apk)
+    sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+    print(f"d75-demo APK：{apk}（{size} 字节，SHA-256 {sha}）")
+    try:
+        dex = zipfile.ZipFile(apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"d75-demo APK 读 classes.dex 失败：{e}")
+    tmp = os.path.join(work, "d75-dex")
+    os.makedirs(tmp, exist_ok=True)
+    with open(os.path.join(tmp, "classes.dex"), "wb") as f:
+        f.write(dex)
+    p = subprocess.run([dexdump, "-d", os.path.join(tmp, "classes.dex")],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    if p.returncode != 0:
+        return fail(f"d75-demo dexdump 退出码 {p.returncode}："
+                    f"{p.stderr[:500]}")
+    dump = p.stdout
+    if ("Class descriptor  : "
+            "'Lcom/example/d75demo/TieDirectWebViewClient;'") not in dump:
+        return fail("d75-demo DEX 里找不到 TieDirectWebViewClient 类定义")
+    n_calls = dump.count("WebView;.setWebViewClient")
+    if n_calls != 1:
+        return fail("d75-demo DEX 里 WebView.setWebViewClient 调用应恰为 "
+                    f"1 处，实为 {n_calls} 处")
+    print("d75-demo DEX：含 TieDirectWebViewClient 类定义，"
+          "WebView.setWebViewClient 调用恰 1 处")
+    return 0
+
+
 def main():
     work = tempfile.mkdtemp(prefix="tiecc-e2e-")
     out_dir = os.path.join(work, "out")
@@ -1147,6 +1264,9 @@ def main():
     if rc != 0:
         return rc
     rc = check_d75_ui_resume_wiring(work)
+    if rc != 0:
+        return rc
+    rc = check_d75_webview_client(work)
     if rc != 0:
         return rc
     print("E2E PASS：问候 + @code A 演示 + WebView 演示 + 桥演示均构建并自验通过")
