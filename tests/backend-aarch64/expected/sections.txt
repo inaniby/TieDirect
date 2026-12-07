@@ -1,4 +1,4 @@
-There are 47 section headers, starting at offset 0x2bb0:
+There are 47 section headers, starting at offset 0x2cb0:
 
 Section Headers:
   [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
@@ -24,7 +24,7 @@ Section Headers:
   [19] .bss.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E8_AE_A1_E6_95_B0 NOBITS          0000000000000000 000540 000008 00  WA  0   0  8
   [20] .bss.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E7_A9_BA_E4_BD_8D NOBITS          0000000000000000 000540 000008 00  WA  0   0  8
   [21] .bss.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E9_9D_99_E6_80_81_E8_AE_A1_E6_95_B0 NOBITS          0000000000000000 000540 000008 00  WA  0   0  8
-  [22] .bss.__td_jni_cache NOBITS          0000000000000000 000540 0000a0 00  WA  0   0  8
+  [22] .bss.__td_jni_cache NOBITS          0000000000000000 000540 0000d0 00  WA  0   0  8
   [23] .bss.__td_created_dispatched NOBITS          0000000000000000 000540 000008 00  WA  0   0  8
   [24] .debug_line       PROGBITS        0000000000000000 000540 000183 00      0   0  1
   [25] .debug_info       PROGBITS        0000000000000000 0006c3 00027b 00      0   0  1
@@ -46,9 +46,9 @@ Section Headers:
   [41] .rela.debug_line  RELA            0000000000000000 000e70 000150 18     44  24  8
   [42] .rela.debug_info  RELA            0000000000000000 000fc0 000150 18     44  25  8
   [43] .rela.eh_frame    RELA            0000000000000000 001110 000150 18     44  27  8
-  [44] .symtab           SYMTAB          0000000000000000 001260 000780 18     45  29  8
-  [45] .strtab           STRTAB          0000000000000000 0019e0 000785 00      0   0  1
-  [46] .shstrtab         STRTAB          0000000000000000 002165 000a49 00      0   0  1
+  [44] .symtab           SYMTAB          0000000000000000 001260 000810 18     45  29  8
+  [45] .strtab           STRTAB          0000000000000000 001a70 0007f4 00      0   0  1
+  [46] .shstrtab         STRTAB          0000000000000000 002264 000a49 00      0   0  1
 Key to Flags:
   W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
   L (link order), O (extra OS processing required), G (group), T (TLS),

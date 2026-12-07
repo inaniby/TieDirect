@@ -291,7 +291,11 @@ void td_input_init(void* activity);
 // calling thread, activity the carrier Activity jobject. Stores
 // the activity (global ref, updated per instance), fills the JNI
 // cache and registers the carrier natives (D-INT-41/45), and resets
-// the per-instance BACK guard (D-INT-64). Returns 1 on success, 0
+// the per-instance BACK guard (D-INT-64). Also builds the UI-thread
+// Handler once (D-75 H1, S4-D75-5 (a)): Looper.getMainLooper() ->
+// new Handler(looper), kept as a global ref (td_ui_handler()); a
+// creation failure only degrades (one error log, handler stays NULL),
+// init still returns 1. Returns 1 on success, 0
 // when the VM/env/activity is missing (fail-closed). Does NOT
 // install input-queue or native-window callbacks: the Activity
 // path has no AInputQueue and no native window (dispatchTouchEvent
@@ -322,6 +326,11 @@ void* td_activity_handle(void);
 // method receives a legal Java object (the carrier Activity, also a
 // Context) instead of the native Tiecode activity struct pointer.
 void* td_activity_jobject(void);
+// D-75 H1: the cached UI-thread Handler (android.os.Handler bound to
+// the main looper), built once by td_activity_init; NULL when not
+// built (no JVM, or creation failed and the runtime runs degraded).
+// H2 posts the carrier Activity (as Runnable) through it.
+void* td_ui_handler(void);
 // D-INT-66: carrier field access for native code. An Activity `this`
 // field read/write in a native function is lowered to these helpers
 // (by string-table id: field name + JNI descriptor) instead of a

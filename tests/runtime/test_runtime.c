@@ -83,9 +83,11 @@ static int g_fail = 0;
   } while (0)
 
 // ---------------------------------------------------------------------------
-// The 16 backend-emitted JNI cache slots (td_jni_cache.h): .bss pairs
-// the backend emits for every module; the runtime fills them at
-// JNI_OnLoad. Defined here because the test links no backend object.
+// The 26 backend-emitted JNI cache slot symbols (td_jni_cache.h):
+// .bss pairs the backend emits for every module; the runtime fills
+// them at JNI_OnLoad. Defined here because the test links no backend
+// object. (13 fixed framework slots: 0-9 stage 2/3, 10-12 D-75 H1
+// Handler/Looper.)
 // ---------------------------------------------------------------------------
 void* __td_jni_class_0 = NULL;
 void* __td_jni_method_0 = NULL;
@@ -108,6 +110,14 @@ void* __td_jni_method_8 = NULL;
 // 第 3 段 W6：Activity.startActivityForResult（启动活动并等待返回）。
 void* __td_jni_class_9 = NULL;
 void* __td_jni_method_9 = NULL;
+// D-75 H1：Handler / Looper 缓存槽（10 Handler.<init>、11 Handler.post、
+// 12 Looper.getMainLooper）。
+void* __td_jni_class_10 = NULL;
+void* __td_jni_method_10 = NULL;
+void* __td_jni_class_11 = NULL;
+void* __td_jni_method_11 = NULL;
+void* __td_jni_class_12 = NULL;
+void* __td_jni_method_12 = NULL;
 
 // ---------------------------------------------------------------------------
 // Fake JNI. The runtime indexes the JNIEnv* table directly
@@ -124,7 +134,8 @@ void* __td_jni_method_9 = NULL;
 // vararg), CallVoidMethod 61 (varargs form, String[] + int), GetFieldID
 // 94, SetLongField 110, GetStaticMethodID 113 (D-INT-46: resolves
 // static methods only; GetMethodID 33 resolves instance methods
-// only), NewStringUTF 167, GetStringUTFLength 168,
+// only), CallStaticObjectMethod 114 (D-75 H1: Looper.getMainLooper,
+// no-arg static call), NewStringUTF 167, GetStringUTFLength 168,
 // GetStringUTFChars 169, ReleaseStringUTFChars 170, GetArrayLength
 // 171, NewObjectArray 172, GetObjectArrayElement 173,
 // SetObjectArrayElement 174, GetIntArrayElements 187,
@@ -168,6 +179,7 @@ static char g_fake_activity_class;
 static char g_fake_class_name_jstr;
 static char g_fake_new_obj;
 static char g_fake_perm_array;
+static char g_fake_looper_obj;  // D-75 H1：Looper.getMainLooper() 的假返回值
 static void* g_fake_loader_obj;
 static char g_fake_receiver_class_obj;
 // 第 3 段 W5：模板载体类与 JS 接口类的 fake 类对象（loadClass 按
@@ -195,6 +207,7 @@ static char g_fake_java_lang_class_obj;  // C7：java/lang/Class 的 fake 类对
 #define FAKE_ACTIVITY_CLASS ((void*)&g_fake_activity_class)
 #define FAKE_CLASS_NAME_JSTR ((void*)&g_fake_class_name_jstr)
 #define FAKE_NEW_OBJ ((void*)&g_fake_new_obj)
+#define FAKE_LOOPER ((void*)&g_fake_looper_obj)  // D-75 H1：假主 looper
 #define FAKE_PERM_ARRAY ((void*)&g_fake_perm_array)
 #define FAKE_FIELD_ID ((void*)(uintptr_t)0x4001)
 #define FAKE_LOADER ((void*)&g_fake_loader_obj)
@@ -480,6 +493,16 @@ static void* g_new_object_method;
 static void* g_new_object_arg;
 static void* g_new_object_clazzes[4];
 static void* g_new_object_methods[4];
+// D-75 H1：NewObject 失败注入（置 1 时 fake_new_object 返 NULL，
+// 模拟 Handler 构造失败的降级路径；用后须清零）。
+static int g_new_object_fail;
+// D-75 H1：CallStaticObjectMethod（Looper.getMainLooper）的调用记录
+// 与失败注入（置 1 时返 NULL + 挂起异常，模拟取主 looper 失败）。
+static int g_call_static_object_count;
+static void* g_call_static_object_clazz;
+static void* g_call_static_object_method;
+static int g_call_static_object_fail;
+static void* g_getmainlooper_mid;  // Looper.getMainLooper 的方法 id
 static int g_new_object_array_count;
 static int32_t g_new_object_array_len;
 static void* g_new_object_array_elem_class;
@@ -596,6 +619,14 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
       }
     }
   }
+  // D-75 H1: getMainLooper 是静态方法（D-INT-46）——GetMethodID
+  // 在 ART 上决议不了静态方法，须返 NULL + 挂起异常；缓存填充走
+  // GetStaticMethodID（见 fake_get_static_method_id 的同名分支）。
+  // 旧 fake 对任意名字都返 id，会把“误用 GetMethodID 取静态方法”
+  // 的 bug 藏起来（D-INT-46 的教训）。
+  if (!blocked && strcmp(name, "getMainLooper") == 0) {
+    blocked = 1;
+  }
   // C7: getName 是 java/lang/Class 的方法，只在 Class 类对象上可决议；
   // 其它类上查即 NoSuchMethodError（ART 语义）。getClassLoader 不收紧：
   // 它也是 Context 的方法，Activity 类经继承可决议（加载 DEX 类的
@@ -619,6 +650,13 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
   }
   if (!blocked) {
     if (strcmp(name, "getName") == 0) g_getname_mid = r;
+    // D-75 H1：缓存表里有两个 <init>（IntentFilter 槽 7 与 Handler
+    // 槽 10），只按签名记录 IntentFilter 的那一个——否则 Handler
+    // 的 <init> 会把 g_intent_ctor_mid 覆盖掉（test_permission_builtins
+    // 的 NewObject 断言用它认 IntentFilter 构造）。
+    if (strcmp(name, "<init>") == 0 &&
+        strcmp(sig, "(Ljava/lang/String;)V") == 0)
+      g_intent_ctor_mid = r;
     // 第 3 段 W6：记录转发器/接收器断言用的方法 id。
     if (strcmp(name, "getX") == 0) g_getx_mid = r;
     if (strcmp(name, "getY") == 0) g_gety_mid = r;
@@ -631,7 +669,6 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
     if (strcmp(name, "getPackageName") == 0) g_getpackagename_mid = r;
     if (strcmp(name, "setPackage") == 0) g_set_package_mid = r;
     if (strcmp(name, "sendBroadcast") == 0) g_send_broadcast_mid = r;
-    if (strcmp(name, "<init>") == 0) g_intent_ctor_mid = r;
     if (strcmp(name, "unregisterReceiver") == 0) {  // D-INT-47
       g_unregister_mid = r;
       g_unregister_sig = sig;
@@ -687,6 +724,16 @@ static void* fake_get_static_method_id(void* env, void* clazz,
         r = (void*)(uintptr_t)(0x5000 + g_get_static_method_count);
         break;
       }
+    }
+    // D-75 H1: Looper.getMainLooper() 是静态方法，缓存填充经此取
+    // id。按名决议（不限类对象）：fake 的 Looper 类对象是 FindClass
+    // 造的合成指针（0x1000 + 计数），无类层级表可比对——与
+    // getClassLoader 的宽松模型同例（见 fake_get_method_id 的
+    // 注释）。方法 id 另记 g_getmainlooper_mid 供 H1 断言用。
+    if (r == NULL && strcmp(name, "getMainLooper") == 0 &&
+        strcmp(sig, "()Landroid/os/Looper;") == 0) {
+      r = (void*)(uintptr_t)(0x5000 + g_get_static_method_count);
+      g_getmainlooper_mid = r;
     }
   }
   if (r == NULL) g_exception_pending = 1;
@@ -1072,7 +1119,26 @@ static void* fake_new_object(void* env, void* clazz, void* method,
   g_new_object_clazz = clazz;
   g_new_object_method = method;
   g_new_object_arg = arg;
+  // D-75 H1：失败注入——调用仍记一次，返回值改 NULL，模拟 Handler
+  // 构造失败（td_ui_handler_create 须降级、不 panic；见
+  // test_ui_handler_create_d75_h1 的 §D）。
+  if (g_new_object_fail) return NULL;
   return FAKE_NEW_OBJ;
+}
+
+// D-75 H1: CallStaticObjectMethod（jni.h 槽 114）——Looper.getMainLooper()。
+// 返回假主 looper；失败注入时返 NULL + 挂起异常（模拟取主 looper 失败）。
+static void* fake_call_static_object_method(void* env, void* clazz,
+                                            void* method) {
+  (void)env;
+  ++g_call_static_object_count;
+  g_call_static_object_clazz = clazz;
+  g_call_static_object_method = method;
+  if (g_call_static_object_fail) {
+    g_exception_pending = 1;
+    return NULL;
+  }
+  return FAKE_LOOPER;
 }
 
 static void* fake_new_object_array(void* env, int32_t len, void* elem_class,
@@ -1180,6 +1246,7 @@ static void setup_fake_jni(void) {
   g_env_table[109] = fake_set_int_field;     // D-INT-66
   g_env_table[110] = fake_set_long_field;
   g_env_table[113] = fake_get_static_method_id;  // D-INT-46
+  g_env_table[114] = fake_call_static_object_method;  // D-75 H1
   g_env_table[167] = fake_new_string_utf;
   g_env_table[168] = fake_get_string_utf_length;
   g_env_table[169] = fake_get_string_utf_chars;
@@ -1235,13 +1302,21 @@ static void setup_fake_jni(void) {
   g_loadclass_history_count = 0;
   memset(g_loadclass_history, 0, sizeof(g_loadclass_history));
   // 第 3 段 W6：FindClass 记录同样按测试清零——记录数组只存 16
-  // 项，一轮全量跑下来多次缓存填充（每次 10 槽）早把它顶满，
+  // 项，一轮全量跑下来多次缓存填充（每次 13 槽）早把它顶满，
   // find_class_ret("java/lang/String") 之类的本测试内查找会因
   // 旧测试的记录占满而返回 NULL（test_permission_builtins 的
   // 回归）。与静态探查记录同例。
   g_find_class_count = 0;
   memset(g_find_class_names, 0, sizeof(g_find_class_names));
   memset(g_find_class_rets, 0, sizeof(g_find_class_rets));
+  // D-75 H1：静态对象调用记录与失败注入按测试清零（与静态探查记录
+  // 同例；NewObject 计数不清零——旧测试显式清零后按增量断言）。
+  g_call_static_object_count = 0;
+  g_call_static_object_clazz = NULL;
+  g_call_static_object_method = NULL;
+  g_call_static_object_fail = 0;
+  g_getmainlooper_mid = NULL;
+  g_new_object_fail = 0;
 }
 
 // FindClass return value recorded for `name` (NULL when never looked
@@ -1649,27 +1724,32 @@ static void test_jni_cache(void) {
   CHECK(g_get_env_count == 1);
   CHECK(g_attach_count == 0);  // GetEnv succeeded; no attach needed
 
-  static const char* kClasses[10] = {
+  static const char* kClasses[13] = {
       "android/app/Activity", "android/content/Context",
       "android/app/Activity", "android/content/Context",
       "android/content/Intent", "android/content/Intent",
       "android/net/Uri", "android/content/IntentFilter",
-      "android/view/MotionEvent", "android/app/Activity"};
-  static const char* kMethods[10] = {
+      "android/view/MotionEvent", "android/app/Activity",
+      "android/os/Handler", "android/os/Handler", "android/os/Looper"};
+  static const char* kMethods[13] = {
       "requestPermissions", "checkSelfPermission",
       "shouldShowRequestPermissionRationale", "registerReceiver",
       "getAction", "getData", "toString", "<init>", "getAction",
-      "startActivityForResult"};
-  static const char* kSigs[10] = {
+      "startActivityForResult", "<init>", "post", "getMainLooper"};
+  static const char* kSigs[13] = {
       "([Ljava/lang/String;I)V", "(Ljava/lang/String;)I",
       "(Ljava/lang/String;)Z",
       "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)"
       "Landroid/content/Intent;",
       "()Ljava/lang/String;", "()Landroid/net/Uri;",
       "()Ljava/lang/String;", "(Ljava/lang/String;)V", "()I",
-      "(Landroid/content/Intent;I)V"};
-  CHECK(g_find_class_count == 10);
-  CHECK(g_get_method_count == 10);
+      "(Landroid/content/Intent;I)V", "(Landroid/os/Looper;)V",
+      "(Ljava/lang/Runnable;)Z", "()Landroid/os/Looper;"};
+  CHECK(g_find_class_count == 13);
+  // D-75 H1：13 个槽位里 12 个走 GetMethodID（0-11），1 个走
+  // GetStaticMethodID（12 getMainLooper，静态方法）。
+  CHECK(g_get_method_count == 12);
+  CHECK(g_get_static_method_count == 1);
   for (int i = 0; i < 10; ++i) {
     CHECK(g_find_class_names[i] != NULL &&
           strcmp(g_find_class_names[i], kClasses[i]) == 0);
@@ -1680,9 +1760,39 @@ static void test_jni_cache(void) {
     CHECK(td_jni_cached_class(i) == (void*)(uintptr_t)(0x2000 + i));
     CHECK(td_jni_cached_method(i) == (void*)(uintptr_t)(0x3000 + i));
   }
+  // D-75 H1 槽位（FindClass 计数的 10/11/12 号调用，类全局引用
+  // 0x200A/0x200B/0x200C；<init>/post 的方法 id 经 GetMethodID 得
+  // 0x300A/0x300B，getMainLooper 的经 GetStaticMethodID 得 0x5000）。
+  for (int i = 10; i < 13; ++i) {
+    CHECK(g_find_class_names[i] != NULL &&
+          strcmp(g_find_class_names[i], kClasses[i]) == 0);
+    CHECK(td_jni_cached_class(i) == (void*)(uintptr_t)(0x2000 + i));
+  }
+  CHECK(g_get_method_names[10] != NULL &&
+        strcmp(g_get_method_names[10], "<init>") == 0);
+  CHECK(g_get_method_sigs[10] != NULL &&
+        strcmp(g_get_method_sigs[10], "(Landroid/os/Looper;)V") == 0);
+  CHECK(td_jni_cached_method(10) == (void*)(uintptr_t)0x300A);
+  CHECK(g_get_method_names[11] != NULL &&
+        strcmp(g_get_method_names[11], "post") == 0);
+  CHECK(g_get_method_sigs[11] != NULL &&
+        strcmp(g_get_method_sigs[11], "(Ljava/lang/Runnable;)Z") == 0);
+  CHECK(td_jni_cached_method(11) == (void*)(uintptr_t)0x300B);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_HANDLER_INIT) != NULL);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_HANDLER_POST) != NULL);
+  CHECK(g_get_static_method_names[0] != NULL &&
+        strcmp(g_get_static_method_names[0], "getMainLooper") == 0);
+  CHECK(g_get_static_method_sigs[0] != NULL &&
+        strcmp(g_get_static_method_sigs[0], "()Landroid/os/Looper;") == 0);
+  CHECK(g_getmainlooper_mid != NULL);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_LOOPER_GET_MAIN_LOOPER) ==
+        g_getmainlooper_mid);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_LOOPER_GET_MAIN_LOOPER) ==
+        (void*)(uintptr_t)0x5000);
   CHECK(td_jni_cached_class(-1) == NULL);
   // 第 3 段 W5：槽 8（MotionEvent.getAction）已是合法槽；第 3 段
-  // W6：槽 9（Activity.startActivityForResult）亦然，越界自 10 起。
+  // W6：槽 9（Activity.startActivityForResult）亦然；D-75 H1：槽
+  // 10-12（Handler/Looper）亦然，越界自 13 起。
   CHECK(td_jni_cached_class(8) != NULL);
   CHECK(td_jni_cached_method(8) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_MOTION_EVENT_GET_ACTION) != NULL);
@@ -1690,8 +1800,8 @@ static void test_jni_cache(void) {
   CHECK(td_jni_cached_method(9) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_START_ACTIVITY_FOR_RESULT) !=
         NULL);
-  CHECK(td_jni_cached_class(10) == NULL);
-  CHECK(td_jni_cached_method(10) == NULL);
+  CHECK(td_jni_cached_class(13) == NULL);
+  CHECK(td_jni_cached_method(13) == NULL);
   CHECK(td_last_jni_error() == 0);
 }
 
@@ -2599,21 +2709,23 @@ static void test_input_init_vm(void) {
   g_fake_activity.vm = &g_vm_obj;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_find_class_count == find_before + 10);
-  // D-INT-45: 10 cache fills (第 3 段 W5 加 MotionEvent.getAction 槽，W6 加 startActivityForResult 槽)
+  CHECK(g_find_class_count == find_before + 13);
+  // D-INT-45: 13 cache fills (D-75 H1 加 Handler/Looper 3 槽；其中 12 走 GetMethodID，1 走 GetStaticMethodID)
   // + 3 receiver-class resolutions + 5 x 3 template-class resolutions
   // (getName/getClassLoader/loadClass each) + 2 x 2 JS-class loads
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 23 static probes are
-  // the 21 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // static), so they no longer count here; the 24 static probes are
+  // the D-75 H1 getMainLooper cache fill plus the 21 carrier probes
+  // plus the 2 JS-method probes (第 3 段 W6). GetMethodID is 34 =
+  // 12 cache fills + 3 + 15 + 4 (the 13th cache fill is static).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
   // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
   // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
   // nativeOnTtsStop).
-  CHECK(g_get_method_count == method_before + 32);
-  CHECK(g_get_static_method_count == static_before + 23);
+  CHECK(g_get_method_count == method_before + 34);
+  CHECK(g_get_static_method_count == static_before + 24);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -2683,7 +2795,7 @@ static void test_device_loader_receiver_and_request(void) {
   int describe_before = g_exception_describe_count;
 
   // Device sequence: activity init fills the framework-only cache
-  // (all ten FindClass calls are framework classes, so they
+  // (all thirteen FindClass calls are framework classes, so they
   // resolve even under the device loader).
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
@@ -2759,21 +2871,23 @@ static void test_jni_env_deref(void) {
   int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_find_class_count == find_before + 10);
-  // D-INT-45: 10 cache fills (第 3 段 W5 加 MotionEvent.getAction 槽，W6 加 startActivityForResult 槽)
+  CHECK(g_find_class_count == find_before + 13);
+  // D-INT-45: 13 cache fills (D-75 H1 加 Handler/Looper 3 槽；其中 12 走 GetMethodID，1 走 GetStaticMethodID)
   // + 3 receiver-class resolutions + 5 x 3 template-class resolutions
   // (getName/getClassLoader/loadClass each) + 2 x 2 JS-class loads
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 23 static probes are
-  // the 21 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // static), so they no longer count here; the 24 static probes are
+  // the D-75 H1 getMainLooper cache fill plus the 21 carrier probes
+  // plus the 2 JS-method probes (第 3 段 W6). GetMethodID is 34 =
+  // 12 cache fills + 3 + 15 + 4 (the 13th cache fill is static).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
   // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
   // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
   // nativeOnTtsStop).
-  CHECK(g_get_method_count == method_before + 32);
-  CHECK(g_get_static_method_count == static_before + 23);
+  CHECK(g_get_method_count == method_before + 34);
+  CHECK(g_get_static_method_count == static_before + 24);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -2955,7 +3069,7 @@ static void test_register_carrier_natives(void) {
   // carrier natives, with the exact DEX names/signatures and the C
   // function pointers, plus the two JS methods from the
   // __td_js_methods table (第 3 段 W6) -- twenty-two in all -- and
-  // nothing else (no FindClass beyond the 10 cache slots: the
+  // nothing else (no FindClass beyond the 13 cache slots: the
   // registration path uses GetObjectClass only).
   int reg_before = g_register_natives_count;
   int find_before = g_find_class_count;
@@ -2963,7 +3077,7 @@ static void test_register_carrier_natives(void) {
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
   CHECK(g_register_natives_count == reg_before + 23);
-  CHECK(g_find_class_count == find_before + 10);
+  CHECK(g_find_class_count == find_before + 13);
   // Activity natives, in table order.
   CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_ACTIVITY_CLASS);
   CHECK(strcmp(g_reg_native_names[reg_before + 0],
@@ -3277,73 +3391,89 @@ static void test_register_carrier_natives(void) {
                                   "(JLjava/lang/String;Landroid/content/Intent;)V") != NULL);
   // (9d) The (2) pass's probes went through GetStaticMethodID, on
   // the right classes, with the exact DEX names/signatures.
-  CHECK(g_get_static_method_count >= static_before + 20);
+  // D-75 H1: the first static probe of the pass is the cache fill's
+  // Looper.getMainLooper (slot 12) — the carrier probes follow it,
+  // shifted by one (static_before+1..7). Its clazz is the Looper
+  // class resolved in the same pass (FindClass return + NewGlobalRef
+  // 0x1000), not the CURRENT cached class: §3-§8 re-init the cache
+  // in this test and each refill re-mints the fake class pointers.
+  CHECK(g_get_static_method_count >= static_before + 21);
   CHECK(g_get_static_method_clazzes[static_before + 0] ==
-        FAKE_ACTIVITY_CLASS);
+        (void*)((uintptr_t)find_class_ret("android/os/Looper") +
+                0x1000));
   CHECK(g_get_static_method_names[static_before + 0] != NULL &&
         strcmp(g_get_static_method_names[static_before + 0],
-               "nativeOnPermissionResult") == 0);
+               "getMainLooper") == 0);
   CHECK(g_get_static_method_sigs[static_before + 0] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 0],
-               "(JI[Ljava/lang/String;[I)V") == 0);
+               "()Landroid/os/Looper;") == 0);
   CHECK(g_get_static_method_rets[static_before + 0] != NULL);
   CHECK(g_get_static_method_clazzes[static_before + 1] ==
         FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 1] != NULL &&
         strcmp(g_get_static_method_names[static_before + 1],
-               "nativeOnActivityResult") == 0);
+               "nativeOnPermissionResult") == 0);
   CHECK(g_get_static_method_sigs[static_before + 1] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 1],
-               "(JIILandroid/content/Intent;)V") == 0);
+               "(JI[Ljava/lang/String;[I)V") == 0);
   CHECK(g_get_static_method_rets[static_before + 1] != NULL);
-  // D-INT-80: the three new carrier natives are probed next, in
-  // table order, on the activity class.
   CHECK(g_get_static_method_clazzes[static_before + 2] ==
         FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 2] != NULL &&
         strcmp(g_get_static_method_names[static_before + 2],
-               "nativeOnDestroy") == 0);
+               "nativeOnActivityResult") == 0);
   CHECK(g_get_static_method_sigs[static_before + 2] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 2],
-               "(Landroid/app/Activity;)V") == 0);
+               "(JIILandroid/content/Intent;)V") == 0);
   CHECK(g_get_static_method_rets[static_before + 2] != NULL);
+  // D-INT-80: the three new carrier natives are probed next, in
+  // table order, on the activity class.
   CHECK(g_get_static_method_clazzes[static_before + 3] ==
         FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 3] != NULL &&
         strcmp(g_get_static_method_names[static_before + 3],
-               "nativeOnTouchEvent") == 0);
+               "nativeOnDestroy") == 0);
   CHECK(g_get_static_method_sigs[static_before + 3] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 3],
-               "(JLandroid/view/MotionEvent;)Z") == 0);
+               "(Landroid/app/Activity;)V") == 0);
   CHECK(g_get_static_method_rets[static_before + 3] != NULL);
   CHECK(g_get_static_method_clazzes[static_before + 4] ==
         FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 4] != NULL &&
         strcmp(g_get_static_method_names[static_before + 4],
-               "nativeOnKeyEvent") == 0);
+               "nativeOnTouchEvent") == 0);
   CHECK(g_get_static_method_sigs[static_before + 4] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 4],
-               "(JLandroid/view/KeyEvent;)Z") == 0);
+               "(JLandroid/view/MotionEvent;)Z") == 0);
   CHECK(g_get_static_method_rets[static_before + 4] != NULL);
-  // 第 4 阶段 C13：Activity 份的 nativeOnTaskEvent 探针（表末）。
   CHECK(g_get_static_method_clazzes[static_before + 5] ==
         FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 5] != NULL &&
         strcmp(g_get_static_method_names[static_before + 5],
-               "nativeOnTaskEvent") == 0);
+               "nativeOnKeyEvent") == 0);
   CHECK(g_get_static_method_sigs[static_before + 5] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 5],
-               "(JIJ)V") == 0);
+               "(JLandroid/view/KeyEvent;)Z") == 0);
   CHECK(g_get_static_method_rets[static_before + 5] != NULL);
+  // 第 4 阶段 C13：Activity 份的 nativeOnTaskEvent 探针（表末）。
   CHECK(g_get_static_method_clazzes[static_before + 6] ==
-        FAKE_RECEIVER_CLASS);
+        FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 6] != NULL &&
         strcmp(g_get_static_method_names[static_before + 6],
-               "nativeOnBroadcast") == 0);
+               "nativeOnTaskEvent") == 0);
   CHECK(g_get_static_method_sigs[static_before + 6] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 6],
-               "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
+               "(JIJ)V") == 0);
   CHECK(g_get_static_method_rets[static_before + 6] != NULL);
+  CHECK(g_get_static_method_clazzes[static_before + 7] ==
+        FAKE_RECEIVER_CLASS);
+  CHECK(g_get_static_method_names[static_before + 7] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 7],
+               "nativeOnBroadcast") == 0);
+  CHECK(g_get_static_method_sigs[static_before + 7] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 7],
+               "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
+  CHECK(g_get_static_method_rets[static_before + 7] != NULL);
 }
 
 // 第 3 段 W5：模板 5 类的 11 个转发桩。W5 的桩体只记日志（事件
@@ -4631,7 +4761,13 @@ static void test_activity_carrier_init(void) {
   // The activity jobject is the NewGlobalRef result (input + 0x1000
   // in the fake), not the raw jobject.
   void* activity_ref = (void*)((uintptr_t)FAKE_ACTIVITY_OBJ + 0x1000);
-  CHECK(g_last_global_ref_input == FAKE_ACTIVITY_OBJ);
+  // D-75 H1: td_activity_init takes the activity ref first and then
+  // builds the Handler, so the LAST NewGlobalRef input is now the
+  // Handler local (FAKE_NEW_OBJ), not the activity — the activity
+  // ref itself is still proven by the td_activity_jobject() CHECK
+  // below.
+  CHECK(g_last_global_ref_input == FAKE_NEW_OBJ);
+  CHECK(td_ui_handler() == (void*)((uintptr_t)FAKE_NEW_OBJ + 0x1000));
   CHECK(td_activity_jobject() == activity_ref);
 
   // The three new carrier natives are registered (the fake declares
@@ -4676,6 +4812,110 @@ static void test_activity_carrier_init(void) {
   CHECK(td_activity_jobject() == activity_ref2);
   CHECK(g_delete_global_ref_count == del_before + 1);
   CHECK(g_delete_global_ref_obj == activity_ref);
+
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_activity();  // leave a clean slate for later tests
+}
+
+// D-75 H1 (S4-D75-5 (a)): td_activity_init builds the UI Handler once
+// (Looper.getMainLooper() -> new Handler(looper) -> global ref) and
+// degrades without panicking when creation fails. Each failure
+// injection is the negative control for the success assertions on the
+// same setup: with creation disabled (the pre-fix shape: no Handler
+// built at all) td_ui_handler() stays NULL and the §B assertions fail.
+static void test_ui_handler_create_d75_h1(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  td_test_reset_activity();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;  // device-loader model (D-INT-42)
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  void* env = g_fake_jni_env_obj;
+  // The fake NewGlobalRef result for the Handler (input + 0x1000),
+  // mirroring the activity-ref arithmetic in test_activity_carrier_init.
+  void* handler_ref = (void*)((uintptr_t)FAKE_NEW_OBJ + 0x1000);
+
+  // §A: no JVM — td_activity_init fails closed, no Handler exists.
+  CHECK(td_ui_handler() == NULL);
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(td_ui_handler() == NULL);
+
+  // §B: fake JVM — init succeeds and the Handler is built exactly once.
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  g_new_object_count = 0;
+  int cso0 = g_call_static_object_count;
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_call_static_object_count == cso0 + 1);
+  CHECK(g_call_static_object_clazz ==
+        td_jni_cached_class(TD_JNI_CACHE_LOOPER_GET_MAIN_LOOPER));
+  CHECK(g_call_static_object_method ==
+        td_jni_cached_method(TD_JNI_CACHE_LOOPER_GET_MAIN_LOOPER));
+  CHECK(g_call_static_object_method == g_getmainlooper_mid);
+  CHECK(g_new_object_count == 1);
+  CHECK(g_new_object_clazz ==
+        td_jni_cached_class(TD_JNI_CACHE_HANDLER_INIT));
+  CHECK(g_new_object_method ==
+        td_jni_cached_method(TD_JNI_CACHE_HANDLER_INIT));
+  CHECK(g_new_object_arg == FAKE_LOOPER);
+  CHECK(td_ui_handler() == handler_ref);
+  // §B2: a second activity instance reuses the same Handler
+  // (looper-bound, not instance-bound): no second getMainLooper,
+  // no second NewObject, and only the old activity ref is released.
+  g_new_object_count = 0;
+  cso0 = g_call_static_object_count;
+  int del_before = g_delete_global_ref_count;
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ2) == 1);
+  CHECK(td_ui_handler() == handler_ref);
+  CHECK(g_new_object_count == 0);
+  CHECK(g_call_static_object_count == cso0);
+  CHECK(g_delete_global_ref_count == del_before + 1);
+
+  // §C: getMainLooper fails — init still succeeds (degrade, no
+  // panic), handler stays NULL; clearing the failure retries on the
+  // next init.
+  td_test_reset_jni();
+  td_test_reset_activity();
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  g_call_static_object_fail = 1;
+  g_exception_pending = 0;
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(td_ui_handler() == NULL);
+  g_call_static_object_fail = 0;
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(td_ui_handler() == handler_ref);
+
+  // §D: new Handler fails — the same degrade shape; retry succeeds.
+  td_test_reset_jni();
+  td_test_reset_activity();
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  g_new_object_count = 0;
+  g_new_object_fail = 1;
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(td_ui_handler() == NULL);
+  CHECK(g_new_object_count == 1);  // the attempt happened
+  g_new_object_fail = 0;
+  g_new_object_count = 0;
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(td_ui_handler() == handler_ref);
+  CHECK(g_new_object_count == 1);
+
+  // §E: td_input_init (NativeActivity path) builds no Handler —
+  // the cache slots still fill, the pump installs, handler stays NULL.
+  td_test_reset_jni();
+  td_test_reset_activity();
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  CHECK(td_ui_handler() == NULL);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_HANDLER_POST) != NULL);
 
   g_find_class_fail_app_classes = 0;
   td_test_reset_activity();  // leave a clean slate for later tests
@@ -7537,6 +7777,7 @@ int main(void) {
   test_request_table();
   test_exception_code();
   test_activity_carrier_init();  // D-INT-80: Activity 载体入口
+  test_ui_handler_create_d75_h1();  // D-75 H1: Handler 创建与缓存
   test_activity_carrier_dispatch();  // D-INT-80: dispatch 触摸/按键
   test_activity_carrier_destroy();  // D-INT-80: nativeOnDestroy
   test_activity_carrier_js_w83();  // D-INT-83: Activity 载体 JS 桥 + $code 类加载
@@ -7580,6 +7821,12 @@ int main(void) {
   CHECK(strstr(logbuf,
                "jni cache slot 9 android/app/Activity."
                "startActivityForResult ok") != NULL);
+  // D-75 H1：Looper 槽位填充行与 Handler 建成功行（失败注入的
+  // "ui handler unavailable" 行也在同一日志里，不另断言）。
+  CHECK(strstr(logbuf,
+               "jni cache slot 12 android/os/Looper.getMainLooper "
+               "ok") != NULL);
+  CHECK(strstr(logbuf, "ui handler created") != NULL);
   CHECK(strstr(logbuf,
                "registered native nativeJs_greet "
                "(JLjava/lang/String;)Ljava/lang/String;") != NULL);

@@ -1,5 +1,5 @@
 
-Symbol table '.symtab' contains 80 entries:
+Symbol table '.symtab' contains 86 entries:
    Num:    Value          Size Type    Bind   Vis      Ndx Name
      0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND 
      1: 0000000000000000     0 SECTION LOCAL  DEFAULT    1 .text.td__E7_A4_BA_E4_BE_8B___E5_BA_94_E7_94_A8___E4_B8_BB_E7_AA_97_E5_8F_A3___E5_88_9B_E5_BB_BA_E5_AE_8C_E6_AF_95
@@ -69,15 +69,21 @@ Symbol table '.symtab' contains 80 entries:
     65: 0000000000000088     8 OBJECT  GLOBAL DEFAULT   22 __td_jni_method_8
     66: 0000000000000090     8 OBJECT  GLOBAL DEFAULT   22 __td_jni_class_9
     67: 0000000000000098     8 OBJECT  GLOBAL DEFAULT   22 __td_jni_method_9
-    68: 0000000000000000     8 OBJECT  GLOBAL DEFAULT   23 __td_created_dispatched
-    69: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_on_input_queue_destroyed
-    70: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_on_input_queue_created
-    71: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_alloc
-    72: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_set_activity_handle
-    73: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_input_init
-    74: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_array_new
-    75: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_activity_handle
-    76: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_panic_bounds
-    77: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_panic_div_zero
-    78: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_print
-    79: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_string_from_utf8
+    68: 00000000000000a0     8 OBJECT  GLOBAL DEFAULT   22 __td_jni_class_10
+    69: 00000000000000a8     8 OBJECT  GLOBAL DEFAULT   22 __td_jni_method_10
+    70: 00000000000000b0     8 OBJECT  GLOBAL DEFAULT   22 __td_jni_class_11
+    71: 00000000000000b8     8 OBJECT  GLOBAL DEFAULT   22 __td_jni_method_11
+    72: 00000000000000c0     8 OBJECT  GLOBAL DEFAULT   22 __td_jni_class_12
+    73: 00000000000000c8     8 OBJECT  GLOBAL DEFAULT   22 __td_jni_method_12
+    74: 0000000000000000     8 OBJECT  GLOBAL DEFAULT   23 __td_created_dispatched
+    75: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_on_input_queue_destroyed
+    76: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_on_input_queue_created
+    77: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_alloc
+    78: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_set_activity_handle
+    79: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_input_init
+    80: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_array_new
+    81: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_activity_handle
+    82: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_panic_bounds
+    83: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_panic_div_zero
+    84: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_print
+    85: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND td_string_from_utf8

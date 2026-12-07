@@ -48,7 +48,13 @@ enum TdJniCacheSlot {
   TD_JNI_CACHE_MOTION_EVENT_GET_ACTION = 8,  // MotionEvent.getAction
   // 第 3 段 W6：Activity.startActivityForResult（启动活动并等待返回）。
   TD_JNI_CACHE_START_ACTIVITY_FOR_RESULT = 9,  // Activity.startActivityForResult
-  TD_JNI_CACHE_COUNT = 10
+  // D-75 H1：UI 恢复唤醒的 Handler（主 looper）。10/11 是实例方法
+  // （GetMethodID）；12 是静态方法 getMainLooper（GetStaticMethodID
+  // 填充——GetMethodID 在 ART 上决议不了静态方法，D-INT-46）。
+  TD_JNI_CACHE_HANDLER_INIT = 10,  // Handler.<init>(Looper)
+  TD_JNI_CACHE_HANDLER_POST = 11,  // Handler.post(Runnable)
+  TD_JNI_CACHE_LOOPER_GET_MAIN_LOOPER = 12,  // Looper.getMainLooper
+  TD_JNI_CACHE_COUNT = 13
 };
 
 #ifdef __cplusplus
