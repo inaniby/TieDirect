@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __ANDROID__
@@ -250,6 +251,79 @@ static _Thread_local int32_t g_last_jni_error = 0;
 static void* g_td_java_vm = NULL;
 static _Thread_local void* g_td_env = NULL;
 
+// Test-log mirror（第 2 件）：TieDirect 的日志输出（td_log + td_print，
+// logcat 上是同一路）同时写一份到应用私有目录 test-log.txt，
+// 用户直接 pull 文件看测试结果，adb 只抓崩溃日志。
+// 形态：每次启动清空重写（fopen "w"）；每行带 wall clock 时间戳
+// HH:MM:SS.mmm（本地时，与 logcat 对得上）+ 级别 I/W；写完立即
+// fflush（行缓冲，不等进程退出）；拿不到 filesDir 或写失败时静
+// 默只走 logcat，永不崩。多线程写同一文件用一把静态锁串行（运行
+// 时已有 g_td_tts_lock 同款先例）；镜像写永不调 td_log（无递归）。
+// 进程内只认一个文件：init 时先关旧的再以 "w" 重开。
+static FILE* g_td_log_file = NULL;
+static pthread_mutex_t g_td_log_file_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_td_log_file_dead = 0;  // 写失败过一次：停写，不再重试
+
+static void td_log_file_write(const char* level, const char* data,
+                              int64_t len) {
+  if (data == NULL || len <= 0) return;
+  pthread_mutex_lock(&g_td_log_file_lock);
+  if (g_td_log_file == NULL || g_td_log_file_dead) {
+    pthread_mutex_unlock(&g_td_log_file_lock);
+    return;
+  }
+  struct timespec ts;
+  struct tm tmv;
+  char tbuf[32];
+  if (clock_gettime(CLOCK_REALTIME, &ts) == 0 &&
+      localtime_r(&ts.tv_sec, &tmv) != NULL) {
+    snprintf(tbuf, sizeof(tbuf), "%02d:%02d:%02d.%03d", tmv.tm_hour,
+             tmv.tm_min, tmv.tm_sec, (int)(ts.tv_nsec / 1000000));
+  } else {
+    snprintf(tbuf, sizeof(tbuf), "??:??:??.???");
+  }
+  if (fprintf(g_td_log_file, "%s %s %.*s\n", tbuf, level, (int)len,
+              data) < 0 ||
+      fflush(g_td_log_file) != 0) {
+    g_td_log_file_dead = 1;
+    fclose(g_td_log_file);
+    g_td_log_file = NULL;
+  }
+  pthread_mutex_unlock(&g_td_log_file_lock);
+}
+
+// Open <dir>/test-log.txt for writing (truncate). Any failure is
+// silent: the file stays closed and logging continues to logcat only.
+static void td_log_file_open(const char* dir) {
+  if (dir == NULL || dir[0] == '\0') return;
+  size_t n = strlen(dir);
+  char path[1024];
+  if (n + 14 >= sizeof(path)) return;  // "/test-log.txt" 13 字符 + NUL
+  memcpy(path, dir, n);
+  memcpy(path + n, "/test-log.txt", 14);
+  pthread_mutex_lock(&g_td_log_file_lock);
+  if (g_td_log_file != NULL) fclose(g_td_log_file);
+  g_td_log_file = fopen(path, "w");
+  g_td_log_file_dead = 0;
+  pthread_mutex_unlock(&g_td_log_file_lock);
+}
+
+// Test-only: open the test-log mirror in an explicit directory (host
+// tests have no Context/filesDir). Same truncate semantics.
+void td_test_log_init_with_dir(const char* dir) { td_log_file_open(dir); }
+
+// Test-only: close the mirror (test isolation; the mirror flushes
+// every line, so closing is only about a clean next open).
+void td_test_log_close(void) {
+  pthread_mutex_lock(&g_td_log_file_lock);
+  if (g_td_log_file != NULL) {
+    fclose(g_td_log_file);
+    g_td_log_file = NULL;
+  }
+  g_td_log_file_dead = 0;
+  pthread_mutex_unlock(&g_td_log_file_lock);
+}
+
 // One log line (logcat on Android, stderr on host).
 static void td_log(int is_warn, const char* fmt, ...) {
   char buf[512];
@@ -264,6 +338,7 @@ static void td_log(int is_warn, const char* fmt, ...) {
   fprintf(stderr, "TieDirect %s: %s\n", is_warn ? "warn" : "info", buf);
   fflush(stderr);
 #endif
+  td_log_file_write(is_warn ? "W" : "I", buf, (int64_t)strlen(buf));
 }
 
 void* td_alloc(int64_t size) {
@@ -286,6 +361,7 @@ void td_print(const TdString* text) {
   fputc('\n', stdout);
   fflush(stdout);
 #endif
+  td_log_file_write("I", data, len);
 }
 
 int64_t td_strlen(const char* s) {
@@ -1314,6 +1390,53 @@ static char* td_jni_copy_string(void* env, void* jstr, int64_t* len_out) {
 }
 
 #ifdef __ANDROID__
+// Resolve the app's private files dir (Context.getFilesDir) and open
+// test-log.txt there (第 2 件). Every step is best-effort: any
+// failure leaves the file closed and logging stays logcat-only
+// (never crash, never log a failure line — the mirror is silent by
+// design). The returned path is validated (non-empty, absolute).
+static void td_log_file_init_from_context(void* env, void* activity) {
+  if (env == NULL || activity == NULL) return;
+  void* cls = td_jni_get_object_class(env, activity);
+  if (td_jni_failed(env, cls, "GetObjectClass (activity)")) return;
+  void* mid = td_jni_get_method_id(env, cls, "getFilesDir",
+                                   "()Ljava/io/File;");
+  if (td_jni_failed(env, mid, "GetMethodID Context.getFilesDir")) {
+    td_jni_delete_local_ref(env, cls);
+    return;
+  }
+  void* file = td_jni_call_object_method(env, activity, mid);
+  td_jni_delete_local_ref(env, cls);
+  if (file == NULL || td_jni_check_exception(env)) return;
+  void* file_cls = td_jni_get_object_class(env, file);
+  if (td_jni_failed(env, file_cls, "GetObjectClass (File)")) {
+    td_jni_delete_local_ref(env, file);
+    return;
+  }
+  void* amid = td_jni_get_method_id(env, file_cls, "getAbsolutePath",
+                                    "()Ljava/lang/String;");
+  if (td_jni_failed(env, amid, "GetMethodID File.getAbsolutePath")) {
+    td_jni_delete_local_ref(env, file_cls);
+    td_jni_delete_local_ref(env, file);
+    return;
+  }
+  void* path_jstr = td_jni_call_object_method(env, file, amid);
+  td_jni_delete_local_ref(env, file_cls);
+  td_jni_delete_local_ref(env, file);
+  if (path_jstr == NULL || td_jni_check_exception(env)) return;
+  int64_t len = 0;
+  char* dir = td_jni_copy_string(env, path_jstr, &len);
+  td_jni_delete_local_ref(env, path_jstr);
+  if (dir == NULL || len <= 0 || dir[0] != '/') {
+    if (dir != NULL) free(dir);
+    return;
+  }
+  td_log_file_open(dir);
+  free(dir);
+}
+#endif
+
+#ifdef __ANDROID__
 jint JNI_OnLoad(JavaVM* vm, void* reserved) {
   (void)reserved;
   g_td_java_vm = (void*)vm;
@@ -2074,6 +2197,14 @@ void td_input_init(void* activity) {
   } else {
     td_log(1, "jni vm missing: ANativeActivity->vm is NULL");
   }
+#ifdef __ANDROID__
+  // 第 2 件：尽早开测试日志文件（act->clazz 即 NativeActivity 的
+  // Context；拿不到 filesDir 时静默只走 logcat）。
+  if (act->clazz != NULL) {
+    void* ienv = td_jni_env();
+    if (ienv != NULL) td_log_file_init_from_context(ienv, act->clazz);
+  }
+#endif
   if (act->callbacks == NULL) return;
   // The backend wrapper assigns the same pair in emitted code; this
   // re-assignment is idempotent and keeps the runtime correct when
@@ -2125,6 +2256,10 @@ int32_t td_activity_init(void* env, void* activity) {
     td_log(1, "activity init: NULL env or activity");
     return 0;
   }
+#ifdef __ANDROID__
+  // 第 2 件：尽早开测试日志文件（拿不到 filesDir 时静默只走 logcat）。
+  td_log_file_init_from_context(env, activity);
+#endif
   if (g_td_java_vm == NULL) {
     td_log(1, "activity init: no JavaVM (JNI_OnLoad never ran)");
     return 0;

@@ -1045,6 +1045,13 @@ void td_test_reset_jni(void);
 // code.
 void td_test_reset_activity(void);
 
+// Test-only: open the test-log mirror in an explicit directory (host
+// tests have no Context/filesDir; 第 2 件). Same truncate semantics
+// as the device path. Close it with td_test_log_close when done.
+// Never called by app code.
+void td_test_log_init_with_dir(const char* dir);
+void td_test_log_close(void);
+
 #ifdef __cplusplus
 }
 #endif

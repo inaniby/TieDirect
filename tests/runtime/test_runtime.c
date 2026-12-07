@@ -62,6 +62,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -4052,6 +4053,93 @@ static void test_receiver_second_entry_broadcast(void) {
   td_test_reset_receiver();
 }
 
+// 第 2 件：测试日志镜像写应用私有目录文件 test-log.txt。
+// 每行带 wall clock 时间戳 HH:MM:SS.mmm + 级别 I/W，写完即刷；
+// 每次 init 清空重写；坏目录静默（只走 logcat，不崩）。
+static char* read_test_log_file(const char* path) {
+  FILE* f = fopen(path, "r");
+  if (f == NULL) return NULL;
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (size < 0) {
+    fclose(f);
+    return NULL;
+  }
+  char* buf = (char*)malloc((size_t)size + 1);
+  if (buf == NULL) {
+    fclose(f);
+    return NULL;
+  }
+  size_t n = fread(buf, 1, (size_t)size, f);
+  fclose(f);
+  buf[n] = '\0';
+  return buf;
+}
+
+static void test_log_file_mirror(void) {
+  const char* dir = "/tmp/td_test_log_mirror";
+  mkdir(dir, 0700);  // 已存在也无妨
+  char path[256];
+  snprintf(path, sizeof(path), "%s/test-log.txt", dir);
+
+  // (a) init 后 td_print 与 td_log（经 td_log_code_call_fail）都落
+  // 文件，写完即刷（不关文件也能读到）。
+  td_test_log_init_with_dir(dir);
+  TdString msg = make_td_string("mirror hello");
+  td_print(&msg);
+  td_log_code_call_fail("probe_method", 7);
+  char* content = read_test_log_file(path);
+  CHECK(content != NULL);
+  if (content != NULL) {
+    CHECK(strstr(content, "mirror hello") != NULL);
+    CHECK(strstr(content, "code call probe_method failed: call threw") !=
+          NULL);
+    // 时间戳形态：每行 HH:MM:SS.mmm + 级别（I/W）。
+    int hh = -1, mm = -1, ss = -1, ms = -1;
+    CHECK(sscanf(content, "%d:%d:%d.%d", &hh, &mm, &ss, &ms) == 4);
+    CHECK(hh >= 0 && hh < 24 && mm >= 0 && mm < 60 && ss >= 0 &&
+          ss < 60 && ms >= 0 && ms < 1000);
+    CHECK(strstr(content, " I mirror hello") != NULL);
+    CHECK(strstr(content, " W code call probe_method failed") != NULL);
+    free(content);
+  }
+
+  // (b) 再次 init 清空重写：旧行消失，新行照常落。
+  td_test_log_init_with_dir(dir);
+  content = read_test_log_file(path);
+  CHECK(content != NULL);
+  if (content != NULL) {
+    CHECK(content[0] == '\0');
+    free(content);
+  }
+  TdString msg2 = make_td_string("mirror second");
+  td_print(&msg2);
+  content = read_test_log_file(path);
+  CHECK(content != NULL);
+  if (content != NULL) {
+    CHECK(strstr(content, "mirror second") != NULL);
+    CHECK(strstr(content, "mirror hello") == NULL);
+    free(content);
+  }
+
+  // (c) 坏目录静默：init 不存在的深层目录不崩、td_print 照常，
+  // 文件不存在（只走 logcat）。
+  td_test_log_close();
+  td_test_log_init_with_dir("/tmp/td_test_log_mirror/no/such/dir");
+  TdString msg3 = make_td_string("mirror nowhere");
+  td_print(&msg3);  // 不崩
+  char bad_path[256];
+  snprintf(bad_path, sizeof(bad_path),
+           "/tmp/td_test_log_mirror/no/such/dir/test-log.txt");
+  FILE* bad = fopen(bad_path, "r");
+  CHECK(bad == NULL);
+  if (bad != NULL) fclose(bad);
+
+  td_test_log_close();
+  remove(path);
+}
+
 // 第 3 段 W6：多动作接收器与用户注销（设计 §7.3）。同一接收
 // 器实例挂多个动作：第二次注册重建 IntentFilter（NewObject +
 // addAction）并用同一实例重注册；重复动作失败；按动作分发；注
@@ -7385,6 +7473,7 @@ int main(void) {
   test_receiver_unregister_on_destroy();
   test_receiver_unregister_owner();  // D-INT-64: 二次进入归属
   test_receiver_second_entry_broadcast();  // D-INT-106: 二次进入后广播走当前实例
+  test_log_file_mirror();  // 第 2 件：测试日志镜像写文件
   test_activity_field_carrier();  // D-INT-66: 载体字段读写
   test_receiver_multi_action();  // 第 3 段 W6：多动作接收器
   test_receiver_static_and_dynamic_both_fire();  // 第 3 段 W9：静态+动态两路
