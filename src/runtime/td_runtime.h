@@ -1024,11 +1024,13 @@ void td_task_pool_wait_stopped(void);
 int32_t td_task_pool_live_workers(void);
 int32_t td_task_dedicated_live_count(void);
 
-// UI 恢复投递（S4-C15 (a)：复用 ALooper + 新增恢复队列 + eventfd 唤醒）。
+// UI 恢复投递（S4-C15 (a)：复用 ALooper + 新增恢复队列 + eventfd 唤醒；
+// D-75 H2 起 Activity 载体优先走 Handler.post，见 td_task_ui_wake）。
 //   td_task_drain_ui_resumes()：同步排空 UI 恢复队列（在调用线程上执行
 //     各任务的入口函数）。Android 上由挂在 UI looper 的 eventfd 回调自动
-//     调；宿主/无 looper 时由测试或宿主泵显式调。td_task_ui_queue_depth()
-//     为观测用：队列当前深度。
+//     调（NativeActivity），或由 Handler.post 到的 Activity.run() 调
+//     （Activity 载体，D-75 H2）；宿主/无 looper 时由测试或宿主泵显式调。
+//     td_task_ui_queue_depth() 为观测用：队列当前深度。
 void td_task_drain_ui_resumes(void);
 int32_t td_task_ui_queue_depth(void);
 
@@ -1050,6 +1052,16 @@ void td_test_reset_receiver(void);
 // slots (simulates a fresh process in which JNI_OnLoad never ran, i.e.
 // the NativeActivity load path, D-INT-41). Never called by app code.
 void td_test_reset_jni(void);
+
+// D-75 H2: Handler.post 的测试替身注入（设计 §9）。TdUiPostFn 与真
+// 实现同签名：调用线程自己的 env、Handler、已缓存的 post 方法 id、
+// Runnable（载体 Activity 实例）；返回 1 表已 post、0 表失败。
+// 默认指真 JNI post；测试时指计数替身（只计调用次数、不真 post；
+// drain 的执行仍由测试显式调）。NULL 恢复真实现。Never called by
+// app code.
+typedef int (*TdUiPostFn)(void* env, void* handler, void* post_mid,
+                          void* runnable);
+void td_test_set_ui_post_fn(TdUiPostFn fn);
 
 // Test-only state reset: forget the activity-instance state (D-INT-80).
 // Simulates a process in which no activity instance was ever
