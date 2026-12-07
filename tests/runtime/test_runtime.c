@@ -349,7 +349,7 @@ static int32_t g_register_natives_ret;  // 0 = success (JNI_OK)
 // declare the method (a plain NativeActivity app has no DEX carrier).
 // D-INT-46: the same list gates fake_get_static_method_id -- a
 // carrier-less app declares none of the three static natives either.
-// D-INT-80: sized 32 (was 16): the null list now holds all 19
+// D-INT-80: sized 32 (was 16): the null list now holds all 20
 // natives + 2 JS methods.
 static const char* g_get_method_id_null_names[32];
 static int g_get_method_id_null_count;
@@ -372,6 +372,9 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
     // 第 4 阶段 C13：任务事件通用转发（Activity 份；TTS 双监听器份
     // 见下，与各自的 nativeOnTts* 条目相邻）。
     {FAKE_ACTIVITY_CLASS, "nativeOnTaskEvent", "(JIJ)V"},
+    // D-75 H4：UI 恢复唤醒 tick（Activity 份；DEX 侧只在 Activity
+    // 载体上声明，注册探针与 nativeOnTaskEvent 同款）。
+    {FAKE_ACTIVITY_CLASS, "nativeOnUiResume", "()V"},
     {FAKE_RECEIVER_CLASS, "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V"},
     // 第 3 段 W5：模板 5 类的 11 个 native 方法（设计 §4.2，签名与
     // carrier_templates.cpp 的 kTemplateClasses 逐行一致）。
@@ -2716,16 +2719,17 @@ static void test_input_init_vm(void) {
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 24 static probes are
-  // the D-75 H1 getMainLooper cache fill plus the 21 carrier probes
+  // static), so they no longer count here; the 25 static probes are
+  // the D-75 H1 getMainLooper cache fill plus the 22 carrier probes
   // plus the 2 JS-method probes (第 3 段 W6). GetMethodID is 34 =
   // 12 cache fills + 3 + 15 + 4 (the 13th cache fill is static).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
   // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
   // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
-  // nativeOnTtsStop).
+  // nativeOnTtsStop). D-75 H4: 21 -> 22 (activity 6 -> 7, +
+  // nativeOnUiResume).
   CHECK(g_get_method_count == method_before + 34);
-  CHECK(g_get_static_method_count == static_before + 24);
+  CHECK(g_get_static_method_count == static_before + 25);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -2878,16 +2882,17 @@ static void test_jni_env_deref(void) {
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 24 static probes are
-  // the D-75 H1 getMainLooper cache fill plus the 21 carrier probes
+  // static), so they no longer count here; the 25 static probes are
+  // the D-75 H1 getMainLooper cache fill plus the 22 carrier probes
   // plus the 2 JS-method probes (第 3 段 W6). GetMethodID is 34 =
   // 12 cache fills + 3 + 15 + 4 (the 13th cache fill is static).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
   // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
   // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
-  // nativeOnTtsStop).
+  // nativeOnTtsStop). D-75 H4: 21 -> 22 (activity 6 -> 7, +
+  // nativeOnUiResume).
   CHECK(g_get_method_count == method_before + 34);
-  CHECK(g_get_static_method_count == static_before + 24);
+  CHECK(g_get_static_method_count == static_before + 25);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -3065,10 +3070,10 @@ static void test_register_carrier_natives(void) {
   CHECK(fake_art_resolve(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
                          "(JLjava/lang/String;Landroid/content/Intent;)V") == NULL);
 
-  // (2) The device sequence: td_input_init registers all twenty
+  // (2) The device sequence: td_input_init registers all twenty-one
   // carrier natives, with the exact DEX names/signatures and the C
   // function pointers, plus the two JS methods from the
-  // __td_js_methods table (第 3 段 W6) -- twenty-two in all -- and
+  // __td_js_methods table (第 3 段 W6) -- twenty-three in all -- and
   // nothing else (no FindClass beyond the 13 cache slots: the
   // registration path uses GetObjectClass only).
   int reg_before = g_register_natives_count;
@@ -3076,7 +3081,7 @@ static void test_register_carrier_natives(void) {
   int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_register_natives_count == reg_before + 23);
+  CHECK(g_register_natives_count == reg_before + 24);
   CHECK(g_find_class_count == find_before + 13);
   // Activity natives, in table order.
   CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_ACTIVITY_CLASS);
@@ -3115,13 +3120,19 @@ static void test_register_carrier_natives(void) {
         0);
   CHECK(strcmp(g_reg_native_sigs[reg_before + 5], "(JIJ)V") == 0);
   CHECK(g_reg_native_fns[reg_before + 5] == (void*)td_on_task_event);
-  // Receiver native, resolved through the activity's class loader.
-  CHECK(g_reg_native_clazz[reg_before + 6] == FAKE_RECEIVER_CLASS);
-  CHECK(strcmp(g_reg_native_names[reg_before + 6], "nativeOnBroadcast") ==
+  // D-75 H4：Activity 份的 UI 恢复唤醒 tick（表末，C13 之后）。
+  CHECK(g_reg_native_clazz[reg_before + 6] == FAKE_ACTIVITY_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 6], "nativeOnUiResume") ==
         0);
-  CHECK(strcmp(g_reg_native_sigs[reg_before + 6],
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 6], "()V") == 0);
+  CHECK(g_reg_native_fns[reg_before + 6] == (void*)td_on_ui_resume);
+  // Receiver native, resolved through the activity's class loader.
+  CHECK(g_reg_native_clazz[reg_before + 7] == FAKE_RECEIVER_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 7], "nativeOnBroadcast") ==
+        0);
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 7],
                "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
-  CHECK(g_reg_native_fns[reg_before + 6] == (void*)td_on_broadcast);
+  CHECK(g_reg_native_fns[reg_before + 7] == (void*)td_on_broadcast);
   // Stage-3 W5: the five template carrier classes, in registration
   // order (WebViewClient, WebChromeClient, TTS init, TTS progress,
   // overlay). This table is the sync check of design §4.4: it must
@@ -3175,8 +3186,9 @@ static void test_register_carrier_natives(void) {
   };
   for (size_t i = 0;
        i < sizeof(kTemplateNatives) / sizeof(kTemplateNatives[0]); ++i) {
-    int k = reg_before + 7 + (int)i;  // D-INT-80: 5 activity + 1 receiver
-                                      // （第 4 阶段 C13：activity 6 个）
+    int k = reg_before + 8 + (int)i;  // D-INT-80: 5 activity + 1 receiver
+                                      // （第 4 阶段 C13：activity 6 个；
+                                      // D-75 H4：activity 7 个）
     CHECK(g_reg_native_clazz[k] == kTemplateNatives[i].clazz);
     CHECK(strcmp(g_reg_native_names[k], kTemplateNatives[i].name) == 0);
     CHECK(strcmp(g_reg_native_sigs[k], kTemplateNatives[i].sig) == 0);
@@ -3194,7 +3206,7 @@ static void test_register_carrier_natives(void) {
   // overlay listener.
   CHECK(strcmp(g_loadclass_name, "com.example.demo.JsBridge") == 0);
 
-  // (3) After registration, ART resolves all twenty to the C functions.
+  // (3) After registration, ART resolves all twenty-one to the C functions.
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                          "(JI[Ljava/lang/String;[I)V") ==
         (void*)td_on_permission_result);
@@ -3208,6 +3220,9 @@ static void test_register_carrier_natives(void) {
                          "(JIJ)V") == (void*)td_on_task_event);
   CHECK(fake_art_resolve(FAKE_TTS_PROGRESS_CLASS, "nativeOnTaskEvent",
                          "(JIJ)V") == (void*)td_on_task_event);
+  // D-75 H4：nativeOnUiResume 解析到 tick 入口 td_on_ui_resume。
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnUiResume",
+                         "()V") == (void*)td_on_ui_resume);
   // D-INT-80: the three new carrier natives resolve too.
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDestroy",
                          "(Landroid/app/Activity;)V") ==
@@ -3300,7 +3315,7 @@ static void test_register_carrier_natives(void) {
   // (5) A second init is idempotent: no further registrations
   // (the carrier once-guard and the JS once-guard, 第 3 段 W6).
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_before + 23);
+  CHECK(g_register_natives_count == reg_before + 24);
 
   // (6) Registration failure is loud: RegisterNatives returns -1, the
   // warn line is logged (asserted in main), and the failed pass binds
@@ -3316,7 +3331,7 @@ static void test_register_carrier_natives(void) {
   g_register_natives_ret = 0;
 
   // (7) Greeting-like app: the carrier declares none of the native
-  // methods, so all twenty are skipped and nothing is registered;
+  // methods, so all twenty-one are skipped and nothing is registered;
   // the probe misses are expected, not JNI errors. The two JS
   // methods are in the null list too (第 3 段 W6): the app declares
   // no JS interface either, so the __td_js_methods walk binds nothing.
@@ -3325,7 +3340,8 @@ static void test_register_carrier_natives(void) {
   static const char* kAllNatives[] = {
       "nativeOnPermissionResult", "nativeOnActivityResult",
       "nativeOnDestroy", "nativeOnTouchEvent", "nativeOnKeyEvent",
-      "nativeOnTaskEvent", "nativeOnBroadcast", "nativeOnPageFinished",
+      "nativeOnTaskEvent", "nativeOnUiResume", "nativeOnBroadcast",
+      "nativeOnPageFinished",
       "nativeOnReceivedError", "nativeShouldOverrideUrlLoading",
       "nativeOnProgressChanged", "nativeOnJsAlert", "nativeOnJsConfirm",
       "nativeOnTtsInit", "nativeOnTtsStart", "nativeOnTtsDone",
@@ -3334,7 +3350,7 @@ static void test_register_carrier_natives(void) {
       "nativeJs_add"};
   for (size_t i = 0; i < sizeof(kAllNatives) / sizeof(kAllNatives[0]); ++i)
     g_get_method_id_null_names[i] = kAllNatives[i];
-  g_get_method_id_null_count = 21;
+  g_get_method_id_null_count = 22;
   int reg_skip_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
   CHECK(g_register_natives_count == reg_skip_before);
@@ -3342,7 +3358,7 @@ static void test_register_carrier_natives(void) {
   g_get_method_id_null_count = 0;
 
   // (8) No receiver class in the DEX: loadClass fails, the broadcast
-  // native is skipped, but the six activity natives still register.
+  // native is skipped, but the seven activity natives still register.
   // Scoped to this pass: the broadcast entry from (2) stays in the
   // table, so only the absence of a NEW broadcast entry proves the
   // skip. The receiver miss itself is quiet (D-INT-45); the JS
@@ -3354,7 +3370,7 @@ static void test_register_carrier_natives(void) {
   g_loadclass_fail = 1;
   int reg_norecv_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_norecv_before + 6);
+  CHECK(g_register_natives_count == reg_norecv_before + 7);
   CHECK(find_reg_entry(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                        "(JI[Ljava/lang/String;[I)V", reg_norecv_before) >=
         0);
@@ -3393,11 +3409,11 @@ static void test_register_carrier_natives(void) {
   // the right classes, with the exact DEX names/signatures.
   // D-75 H1: the first static probe of the pass is the cache fill's
   // Looper.getMainLooper (slot 12) — the carrier probes follow it,
-  // shifted by one (static_before+1..7). Its clazz is the Looper
+  // shifted by one (static_before+1..8). Its clazz is the Looper
   // class resolved in the same pass (FindClass return + NewGlobalRef
   // 0x1000), not the CURRENT cached class: §3-§8 re-init the cache
   // in this test and each refill re-mints the fake class pointers.
-  CHECK(g_get_static_method_count >= static_before + 21);
+  CHECK(g_get_static_method_count >= static_before + 22);
   CHECK(g_get_static_method_clazzes[static_before + 0] ==
         (void*)((uintptr_t)find_class_ret("android/os/Looper") +
                 0x1000));
@@ -3465,15 +3481,25 @@ static void test_register_carrier_natives(void) {
         strcmp(g_get_static_method_sigs[static_before + 6],
                "(JIJ)V") == 0);
   CHECK(g_get_static_method_rets[static_before + 6] != NULL);
+  // D-75 H4：Activity 份的 nativeOnUiResume 探针（表末，C13 之后）。
   CHECK(g_get_static_method_clazzes[static_before + 7] ==
-        FAKE_RECEIVER_CLASS);
+        FAKE_ACTIVITY_CLASS);
   CHECK(g_get_static_method_names[static_before + 7] != NULL &&
         strcmp(g_get_static_method_names[static_before + 7],
-               "nativeOnBroadcast") == 0);
+               "nativeOnUiResume") == 0);
   CHECK(g_get_static_method_sigs[static_before + 7] != NULL &&
         strcmp(g_get_static_method_sigs[static_before + 7],
-               "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
+               "()V") == 0);
   CHECK(g_get_static_method_rets[static_before + 7] != NULL);
+  CHECK(g_get_static_method_clazzes[static_before + 8] ==
+        FAKE_RECEIVER_CLASS);
+  CHECK(g_get_static_method_names[static_before + 8] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 8],
+               "nativeOnBroadcast") == 0);
+  CHECK(g_get_static_method_sigs[static_before + 8] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 8],
+               "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
+  CHECK(g_get_static_method_rets[static_before + 8] != NULL);
 }
 
 // 第 3 段 W5：模板 5 类的 11 个转发桩。W5 的桩体只记日志（事件

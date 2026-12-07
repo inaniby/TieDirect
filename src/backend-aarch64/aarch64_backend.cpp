@@ -685,8 +685,9 @@ ObjectFile AArch64Backend::emit_object() {
       const char* helper;
       // D-INT-80: true = only emitted in Activity mode (the
       // Activity-carrier natives; the native DEX carrier does not
-      // declare them, and the 14-forwarder count test pins the
-      // native table exactly).
+      // declare them, and the forwarder count test pins the
+      // native table exactly — 18 in native mode, + 3 Activity-only
+      // in Activity mode).
       bool activity_only = false;
     };
     const Forwarder kForwarders[] = {
@@ -708,6 +709,11 @@ ObjectFile AArch64Backend::emit_object() {
         {"TieDirectActivity", "nativeOnStart",
          "td_on_start_dispatch_created", true},
         {"TieDirectActivity", "nativeOnDestroy", "td_activity_destroy",
+         true},
+        // D-75 H4：UI 恢复唤醒 tick（Activity 载体专属；NativeActivity
+        // 载体不声明 nativeOnUiResume，故 activity_only，与
+        // nativeOnStart/nativeOnDestroy 同款）。
+        {"TieDirectActivity", "nativeOnUiResume", "td_on_ui_resume",
          true},
         {"TieDirectReceiver", "nativeOnBroadcast", "td_on_broadcast"},
         // 第 3 段 W6：5 个模板载体类的 11 个 native 转发（与第 2 段

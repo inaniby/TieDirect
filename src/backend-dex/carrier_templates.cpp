@@ -1958,6 +1958,29 @@ CarrierMethod build_debug_do_frame(const std::string& activity_desc,
   return m;
 }
 
+// ---- D-75 H4：UI 恢复唤醒 tick（java/lang/Runnable.run） ----
+// 载体 Activity 类自身实现 Runnable（S4-D75-2 (a)；debug 标识的
+// 接口先例同款）；run() 体为调 nativeOnUiResume() 后 return，
+// native 侧（td_on_ui_resume）排空 UI 恢复队列并打 tick 日志。
+// 寄存器：v0=this（唯一寄存器）；invoke-static 0 参，故
+// outs_size=0（校验项 139：invoke 实参个数不得超过 outs_size，
+// 0 参即 0）。单出口：return-void 为末指令。
+CarrierMethod build_d75_run(const std::string& activity_desc,
+                            uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = "run";
+  m.descriptor = "()V";
+  m.access_flags = kAccPublic;
+  m.registers_size = 1;
+  m.ins_size = 1;
+  m.outs_size = 0;
+  m.debug_line = debug_line;
+  DbgEmitter e(m);
+  e.invoke(kOpInvokeStatic, activity_desc, "nativeOnUiResume", "()V", {});
+  e.code.push_back(kOpReturnVoid);
+  return m;
+}
+
 // ---- D-INT-80：android.app.Activity 载体包装方法体 ----
 // Activity 模式下用户定义的生命周期覆写在 attach_synthetic_classes
 // 里改名（onCreate → onCreate$td 等），此处生成真正覆写同名方法的
@@ -2900,6 +2923,32 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       dispatch_key.outs_size = 3;
       dispatch_key.debug_line = 1;
       cls.methods.push_back(dispatch_key);
+      // D-75 H4：UI 恢复唤醒接线（设计 §6.2 清单；S4-D75-2 (a)）：
+      // 载体实现 java/lang/Runnable，run() 调 nativeOnUiResume()；
+      // __td_ui_handler 字段存 H1 在 td_activity_init 内建的
+      // Handler（创建已由运行时完成，DEX 侧只声明字段、不在
+      // onCreate 里另建——S4-D75-5 取 (a)，onCreate 建 Handler
+      // 是未选的一支）。NativeActivity 载体不动（本分支只在
+      // is_activity 时进）。native 方法走既有 0x100 跳过规则，
+      // run() 由 verify_carrier_platform 按接口查到，均不须豁免。
+      cls.interfaces.push_back("java/lang/Runnable");
+      cls.methods.push_back(make_native("nativeOnUiResume", "()V"));
+      {
+        CarrierField handler_field;
+        handler_field.name = "__td_ui_handler";
+        handler_field.type = "Landroid/os/Handler;";
+        handler_field.access_flags = kAccPrivate;
+        cls.fields.push_back(std::move(handler_field));
+      }
+      CarrierMethod run_method;
+      run_method.name = "run";
+      run_method.descriptor = "()V";
+      run_method.access_flags = kAccPublic;
+      run_method.registers_size = 1;
+      run_method.ins_size = 1;
+      run_method.outs_size = 0;
+      run_method.debug_line = 1;
+      cls.methods.push_back(run_method);
       // D-INT-95：debug 构建时加 debug 标识合成方法占位（体由 fill
       // 循环生成；正式版构建不生成，DEX 里不含 "debug" 字符串；
       // 原生窗口载体不加——其 ViewRootImpl 不产帧，View 形态的标识
@@ -3118,6 +3167,10 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                  cls.super_name == kActivityCarrierSuper) {
         // D-INT-99：onDestroy 时 dismiss 两 Dialog 窗（防漏窗）。
         m = build_debug_dismiss_dialogs(desc, m.debug_line);
+      } else if (m.name == "run" &&
+                 cls.super_name == kActivityCarrierSuper) {
+        // D-75 H4：Runnable.run()——调 nativeOnUiResume() 后 return。
+        m = build_d75_run(desc, m.debug_line);
       } else if (m.name == "onStart" &&
                  cls.super_name == kActivityCarrierSuper) {
         m = build_activity_on_start(desc, super_desc,

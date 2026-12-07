@@ -1950,7 +1950,7 @@ void* td_activity_jobject(void);
 static void td_register_js_methods(void);
 
 // Register the carrier classes' native methods with the VM (D-INT-45).
-// The twenty entries below are the complete set of native methods in
+// The twenty-one entries below are the complete set of native methods in
 // the emitted DEX, read from carrier_templates.cpp + the DEX method
 // table and cross-checked against the .so's exported Java_* symbols:
 //   TieDirectActivity.nativeOnPermissionResult(JI[Ljava/lang/String;[I)V
@@ -1959,6 +1959,7 @@ static void td_register_js_methods(void);
 //   TieDirectActivity.nativeOnTouchEvent(JLandroid/view/MotionEvent;)Z
 //   TieDirectActivity.nativeOnKeyEvent(JLandroid/view/KeyEvent;)Z
 //   TieDirectActivity.nativeOnTaskEvent(JIJ)V
+//   TieDirectActivity.nativeOnUiResume()V
 //   TieDirectReceiver.nativeOnBroadcast(JLjava/lang/String;Landroid/content/Intent;)V
 //   TieDirectWebViewClient.nativeOnPageFinished(JLandroid/webkit/WebView;
 //     Ljava/lang/String;)V
@@ -2074,6 +2075,11 @@ void td_register_carrier_natives(void) {
       // 第 4 阶段 C13：任务事件通用转发（TieDirectActivity 份；
       // TTS 双监听器份见下 kTtsInitNatives/kTtsProgressNatives）。
       {"nativeOnTaskEvent", "(JIJ)V", (void*)td_on_task_event},
+      // D-75 H4：UI 恢复唤醒 tick（Activity 载体专属；run() 经
+      // 此入口排空 UI 恢复队列。DEX 侧只在 Activity 载体上声明，
+      // NativeActivity 应用的探针 miss 即跳过——注册表“声明才注册”
+      // 的既有契约）。
+      {"nativeOnUiResume", "()V", (void*)td_on_ui_resume},
   };
   for (size_t i = 0;
        i < sizeof(kActivityNatives) / sizeof(kActivityNatives[0]); ++i) {
