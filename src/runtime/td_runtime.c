@@ -5679,6 +5679,43 @@ void* td_bridge_next_page_finished(void* handle) {
 }
 
 // ---------------------------------------------------------------------------
+// 第 4 阶段 E5：事件 → 任务桥——结果构造（设计稿 §3.2/§5.3；决策
+// S4-E1 (a)；布局冻结契约见 DEVIATIONS.md D-78）。
+//
+// 每事件一个构造器，照 td_permission_result_new 先例（D-69）：按已知
+// 布局常量构造结果对象（虚表 @0、字段按声明顺序排布，对象永生、虚表
+// NULL）。单字段事件（按键、网页加载）不构造对象：结果直接以 int64
+// 位模式返回，由完成点经 td_task_complete_with_result 完成（与
+// td_task_dispatch_permission_result 同款）。
+// ---------------------------------------------------------------------------
+
+// 按键：单字段事件，不构造对象——结果位模式即按键码本身。
+int64_t td_bridge_result_key(int64_t code) { return code; }
+
+void* td_bridge_result_touch(int64_t x, int64_t y) {
+  char* obj = (char*)td_alloc(TD_TOUCH_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_TOUCH_RESULT_SIZE);
+  memcpy(obj + TD_TOUCH_RESULT_X_OFF, &x, sizeof(x));
+  memcpy(obj + TD_TOUCH_RESULT_Y_OFF, &y, sizeof(y));
+  return obj;
+}
+
+void* td_bridge_result_broadcast(const TdString* action, void* intent) {
+  char* obj = (char*)td_alloc(TD_BROADCAST_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_BROADCAST_RESULT_SIZE);
+  memcpy(obj + TD_BROADCAST_RESULT_ACTION_OFF, &action, sizeof(action));
+  memcpy(obj + TD_BROADCAST_RESULT_INTENT_OFF, &intent, sizeof(intent));
+  return obj;
+}
+
+// 网页加载完毕：单字段事件，不构造对象——结果位模式即网址（文本）指针。
+int64_t td_bridge_result_page(const TdString* url) {
+  return (int64_t)(intptr_t)url;
+}
+
+// ---------------------------------------------------------------------------
 // 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；决策 S4-C4 (a)、
 // S4-C12 (a1)+(b1)；契约见 DEVIATIONS.md D-66）。
 //

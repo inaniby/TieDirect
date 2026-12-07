@@ -828,6 +828,30 @@ void* td_bridge_next_broadcast(void* handle, const TdString* action);
 void* td_bridge_next_page_finished(void* handle);
 void td_test_reset_bridge(void);
 
+// 第 4 阶段 E5：事件 → 任务桥——结果构造（设计稿 §3.2/§5.3；决策
+// S4-E1 (a)；布局冻结契约见 DEVIATIONS.md D-78）。
+//
+// 布局已冻结（与 stdlib/桥接.t 的头注释一致；字段顺序与类型一经定稿
+// 不得改，否则运行时构造与编译器布局错位）：
+//   触摸结果：虚表 @0、x @8（整数）、y @16（整数）、对象大小 24；
+//   广播结果：虚表 @0、动作 @8（文本）、意图 @16（Intent）、对象大小 24。
+// 构造器照 td_permission_result_new 先例（D-69）：td_alloc + 按已知
+// 布局常量填字段，对象永生、虚表 NULL（结果类无方法，字段访问不读虚表）。
+// 单字段事件不构造对象：td_bridge_result_key / td_bridge_result_page
+// 只返回 int64 位模式本身（按键码 / 网址指针），由 E4 的完成点经
+// td_task_complete_with_result 完成（与 td_task_dispatch_permission_result
+// 同款）。广播结果.意图 是分发时 JNI 局部引用原样进槽（帧内有效，见 D-78）。
+#define TD_TOUCH_RESULT_SIZE 24
+#define TD_TOUCH_RESULT_X_OFF 8
+#define TD_TOUCH_RESULT_Y_OFF 16
+#define TD_BROADCAST_RESULT_SIZE 24
+#define TD_BROADCAST_RESULT_ACTION_OFF 8
+#define TD_BROADCAST_RESULT_INTENT_OFF 16
+int64_t td_bridge_result_key(int64_t code);
+void* td_bridge_result_touch(int64_t x, int64_t y);
+void* td_bridge_result_broadcast(const TdString* action, void* intent);
+int64_t td_bridge_result_page(const TdString* url);
+
 // 权限结果 对象布局（stdlib/权限.t 的类 权限结果；§4.4 对象布局：
 // 虚表指针 @0、字段按声明顺序顺排、大小补齐到 8）：
 //   已授予 @8 (1 字节逻辑型)、永久拒绝 @9 (1 字节逻辑型)、对象大小 16。

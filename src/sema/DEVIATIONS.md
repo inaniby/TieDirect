@@ -762,6 +762,28 @@
     用户事件（stdlib 无 `语音朗读停止` 事件，不新增——是 API
     追加，须另立设计批了再做）。
 
+- **D-78** 桥结果类的运行时构造与布局冻结（第 4 阶段 E5；设计稿 §3.2、
+  §5.3；决策 S4-E1 (a)）：`触摸结果`（虚表 @0、x @8、y @16，对象大小
+  24）与 `广播结果`（虚表 @0、动作 @8、意图 @16，对象大小 24）由运行时
+  在分发时按固定偏移构造（`td_bridge_result_touch` /
+  `td_bridge_result_broadcast`：`td_alloc` + 按偏移填字段；常量
+  `TD_TOUCH_RESULT_SIZE`/`TD_TOUCH_RESULT_X_OFF`/`TD_TOUCH_RESULT_Y_OFF`/
+  `TD_BROADCAST_RESULT_SIZE`/`TD_BROADCAST_RESULT_ACTION_OFF`/
+  `TD_BROADCAST_RESULT_INTENT_OFF` 写死在 `td_runtime.h`，与 D-69 的
+  `权限结果` 常量同款做法——编译器定布局、运行时按固定偏移访问；
+  字段声明顺序即布局顺序，改顺序须同步改运行时常量）。虚表指针留
+  NULL：两结果类无方法故字段访问不受影响，但 `属于`/虚调用会因虚表
+  为空而返回假/陷阱——属已知局限，不静默错读（D-69 同款）。单字段事
+  件不构造对象：按键码与网址直接以 int64 位模式经
+  `td_task_complete_with_result` 完成（`td_bridge_result_key` /
+  `td_bridge_result_page` 只返回位模式本身，不分配对象；与
+  `td_task_dispatch_permission_result` 同款）。`广播结果.意图` 是分发
+  时 JNI 局部引用原样进槽（W6 Extras 同款“帧内有效”约定）：桥完成 +
+  排空都在分发这次原生调用内同步发生，等待者的恢复段在该调用返回前
+  读到意图，引用仍有效（设计稿 §3.2 R-E4；后批加进非 UI 线程分发的
+  事件时须先转全局引用或排除在外）。对象随任务结果永生、不释放
+  （无 GC，与任务对象同款）。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；

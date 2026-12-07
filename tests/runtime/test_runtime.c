@@ -6486,6 +6486,106 @@ static void test_bridge_waiter_table_e3(void) {
   td_test_reset_tasks();
 }
 
+// 第 4 阶段 E5：运行时桥结果构造器（设计稿 §3.2/§5.3；S4-E1 (a)；
+// 布局冻结契约见 DEVIATIONS.md D-78）。
+// 覆盖设计稿 §10 E5 行的四种结果：按键（int64 位模式）/ 触摸 / 广播 /
+// 网页（文本指针位模式）；单字段结果走任务完成 + 等待者读取，对象结果
+// 另直接读字段核对布局常量。
+static int64_t e5_result_i64(void* result, int off) {
+  int64_t v = 0;
+  memcpy(&v, (char*)result + off, sizeof(v));
+  return v;
+}
+
+static void* e5_result_ptr(void* result, int off) {
+  void* p = NULL;
+  memcpy(&p, (char*)result + off, sizeof(p));
+  return p;
+}
+
+static void test_bridge_result_constructors_e5(void) {
+  td_test_reset_tasks();
+
+  // A. 按键：td_bridge_result_key(25) 完成任务后等待者读到 25。
+  void* kt = td_task_new_platform();
+  void* kw = c9_suspend_ptr_waiter(kt);
+  CHECK(td_bridge_result_key(0) == 0);  // 位模式即码本身，0 不特殊
+  td_task_complete_with_result(kt, td_bridge_result_key(25));
+  CHECK(td_task_state(kt) == TD_TASK_STATE_OK);
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == (void*)(intptr_t)25);
+  CHECK(td_task_state(kw) == TD_TASK_STATE_OK);
+  td_task_finish(kw);
+
+  // B. 触摸：构造后读字段与传入一致；x/y 互换传入时字段跟着互换——
+  //    若构造器把 x/y 写反，此断言失败（负面对照的一半：测试能区分 x 与 y）。
+  void* tobj = td_bridge_result_touch(120, 340);
+  CHECK(tobj != NULL);
+  CHECK(*(void**)tobj == NULL);  // 虚表 NULL（D-78）
+  CHECK(e5_result_i64(tobj, TD_TOUCH_RESULT_X_OFF) == 120);
+  CHECK(e5_result_i64(tobj, TD_TOUCH_RESULT_Y_OFF) == 340);
+  // 经任务完成 + 等待者读取：等待者拿到同一份对象，字段仍正确。
+  void* tt = td_task_new_platform();
+  void* tw = c9_suspend_ptr_waiter(tt);
+  td_task_complete_with_result(tt, (int64_t)(intptr_t)tobj);
+  CHECK(td_task_state(tt) == TD_TASK_STATE_OK);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == tobj);
+  CHECK(e5_result_i64(g_c9_wait_result, TD_TOUCH_RESULT_X_OFF) == 120);
+  CHECK(e5_result_i64(g_c9_wait_result, TD_TOUCH_RESULT_Y_OFF) == 340);
+  CHECK(td_task_state(tw) == TD_TASK_STATE_OK);
+  td_task_finish(tw);
+  void* tobj_swapped = td_bridge_result_touch(340, 120);
+  CHECK(e5_result_i64(tobj_swapped, TD_TOUCH_RESULT_X_OFF) == 340);
+  CHECK(e5_result_i64(tobj_swapped, TD_TOUCH_RESULT_Y_OFF) == 120);
+
+  // C. 广播：动作正确（指针与传入同一份 + 内容比对）、.意图 指针与
+  //    事件载荷同一份（指针相等断言）。
+  TdString* action = td_string_from_cstr("com.example.bridge.PING", -1);
+  static char intent_obj;
+  void* intent = &intent_obj;
+  void* bobj = td_bridge_result_broadcast(action, intent);
+  CHECK(bobj != NULL);
+  CHECK(*(void**)bobj == NULL);  // 虚表 NULL（D-78）
+  CHECK(e5_result_ptr(bobj, TD_BROADCAST_RESULT_ACTION_OFF) == action);
+  CHECK(e5_result_ptr(bobj, TD_BROADCAST_RESULT_INTENT_OFF) == intent);
+  TdString ping_copy = make_td_string("com.example.bridge.PING");
+  CHECK(td_string_eq((const TdString*)e5_result_ptr(
+                         bobj, TD_BROADCAST_RESULT_ACTION_OFF),
+                     &ping_copy) == 1);
+  void* bt = td_task_new_platform();
+  void* bw = c9_suspend_ptr_waiter(bt);
+  td_task_complete_with_result(bt, (int64_t)(intptr_t)bobj);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == bobj);
+  CHECK(e5_result_ptr(g_c9_wait_result,
+                      TD_BROADCAST_RESULT_INTENT_OFF) == intent);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_OK);
+  td_task_finish(bw);
+
+  // D. 网页：结果位模式即网址指针，等待者读到的文本内容正确
+  //    （td_string_eq 内容比对，不只指针相等）。
+  TdString* url = td_string_from_cstr("https://example.com/bridge", -1);
+  CHECK(td_bridge_result_page(url) == (int64_t)(intptr_t)url);
+  void* pt = td_task_new_platform();
+  void* pw = c9_suspend_ptr_waiter(pt);
+  td_task_complete_with_result(pt, td_bridge_result_page(url));
+  CHECK(td_task_state(pt) == TD_TASK_STATE_OK);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == url);
+  TdString url_copy = make_td_string("https://example.com/bridge");
+  CHECK(td_string_eq((const TdString*)g_c9_wait_result, &url_copy) == 1);
+  CHECK(td_task_state(pw) == TD_TASK_STATE_OK);
+  td_task_finish(pw);
+
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -6535,6 +6635,7 @@ int main(void) {
   test_coro_task_registry_dint104();  // D-INT-104：登记表句柄命名空间 + TTS onStop
   test_coro_task_event_c13();  // 第 4 阶段 C13：任务事件通用转发
   test_bridge_waiter_table_e3();  // 第 4 阶段 E3：桥等待者表
+  test_bridge_result_constructors_e5();  // 第 4 阶段 E5：桥结果构造器
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);
