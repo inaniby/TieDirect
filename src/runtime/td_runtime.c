@@ -4849,6 +4849,9 @@ struct TdTask {
   // registry_handle 为登记句柄（权限取请求码），registered 为是否在表。
   int64_t registry_handle;
   int registry_registered;
+  // 第 4 阶段 E3：桥等待者表的反向登记：任务终态时据此摘除桥条目
+  // （见 E6；本项只加字段与登记时置位，终态摘除是 E6 的事）。
+  int bridge_registered;
   // 挂起标志（D-62）：入口函数已 Suspend 返回、当前未在执行。由
   // td_task_run_entry 跑后清理 / td_task_finish 在入口返回后（任务
   // 仍 pending 时）置 1，由 run_entry 在调用入口前清 0；只在持
@@ -5486,6 +5489,193 @@ int32_t td_task_on_ui_thread(void) {
               pthread_equal(pthread_self(), g_td_ui_thread);
   pthread_mutex_unlock(&g_td_sched_lock);
   return on_ui ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// 第 4 阶段 E3：事件 → 任务桥——桥等待者表（设计稿 §5.1/§5.2；决策
+// S4-E3 (a)；偏差 D-E1）。
+//
+// 表形态照抄 td_task_registry（固定 32 槽数组，随进程永生、不释放，
+// 与任务对象本身不回收同款；只由 g_td_task_lock 保护，与任务状态同
+// 一把锁，故终态转移点可直接调 _locked 形态——E6 用）。键是
+// (handle, event_no, filter) 三元组：handle 为活动句柄，event_no
+// 为 TD_EVENT_*，filter 为广播动作（TdString*，按内容比对；其余
+// 事件为空）。同一键可重复登记（S4-E5：同一事件两次调用是两个独立
+// 等待者）；满表时登记失败并打日志 "bridge table full"（不覆盖、
+// 不 panic——满表是运行期订阅过多，见 §5.1）。
+// ---------------------------------------------------------------------------
+
+typedef struct {
+  void* handle;
+  int32_t event_no;
+  const TdString* filter;  // 广播动作（借用指针，不持有）；其余事件 NULL
+  TdTask* task;
+  int32_t result_kind;  // TdBridgeResultKind：决定 E4 完成时调 E5 的
+                        // 哪个结果构造器（本项只留字段，不构造结果）
+  int32_t success_event;  // 监视的成功事件号（本项 = event_no）
+  int32_t fail_event;     // 监视的失败事件号（成对事件，E7 填；本项 = 0）
+  int in_use;
+} TdBridgeEntry;
+
+static TdBridgeEntry g_td_bridge_table[TD_BRIDGE_TABLE_MAX];
+
+// filter 比对（设计稿 §5.1）：两边都为空（非广播事件）时匹配；
+// 一边为空时不匹配；广播动作按内容比对（td_string_eq，D-INT-103
+// 的文本 == 按内容比——指针比对是错的）；空动作与 NULL 动作不匹配
+// 任何广播（空串 filter 视为无动作，不与任何到来的广播匹配）。
+static int td_bridge_filter_matches(const TdString* stored,
+                                    const TdString* query) {
+  if (stored == NULL && query == NULL) return 1;
+  if (stored == NULL || query == NULL) return 0;
+  if (stored->data == NULL || stored->len <= 0) return 0;
+  if (query->data == NULL || query->len <= 0) return 0;
+  return td_string_eq(stored, query);
+}
+
+static TdBridgeEntry* td_bridge_find_locked(void* handle, int32_t event_no,
+                                            const TdString* filter) {
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (!g_td_bridge_table[i].in_use) continue;
+    if (g_td_bridge_table[i].handle != handle) continue;
+    if (g_td_bridge_table[i].event_no != event_no) continue;
+    if (!td_bridge_filter_matches(g_td_bridge_table[i].filter, filter))
+      continue;
+    return &g_td_bridge_table[i];
+  }
+  return NULL;
+}
+
+static void td_bridge_remove_task_locked(TdTask* t) {
+  if (t == NULL) return;
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (g_td_bridge_table[i].in_use && g_td_bridge_table[i].task == t) {
+      g_td_bridge_table[i].in_use = 0;
+      g_td_bridge_table[i].handle = NULL;
+      g_td_bridge_table[i].filter = NULL;
+      g_td_bridge_table[i].task = NULL;
+    }
+  }
+  t->bridge_registered = 0;
+}
+
+int td_bridge_register(void* handle, int32_t event_no,
+                       const TdString* filter, void* task,
+                       int32_t result_kind, int32_t fail_event_no) {
+  if (task == NULL) return 0;
+  TdTask* t = (TdTask*)task;
+  pthread_mutex_lock(&g_td_task_lock);
+  // 重复登记是合法的（S4-E5：同一事件两次调用是两个独立等待者），
+  // 故不查重复、只找空槽；满表时拒绝（不覆盖已有条目——覆盖会使先
+  // 登记的任务永挂起；调用方须使本次任务失败，见 td_bridge_next_*）。
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (!g_td_bridge_table[i].in_use) {
+      g_td_bridge_table[i].in_use = 1;
+      g_td_bridge_table[i].handle = handle;
+      g_td_bridge_table[i].event_no = event_no;
+      g_td_bridge_table[i].filter = filter;
+      g_td_bridge_table[i].task = t;
+      g_td_bridge_table[i].result_kind = result_kind;
+      g_td_bridge_table[i].success_event = event_no;
+      g_td_bridge_table[i].fail_event = fail_event_no;
+      t->bridge_registered = 1;
+      pthread_mutex_unlock(&g_td_task_lock);
+      return 1;
+    }
+  }
+  td_log(1, "bridge table full (%d entries)", TD_BRIDGE_TABLE_MAX);
+  pthread_mutex_unlock(&g_td_task_lock);
+  return 0;
+}
+
+void* td_bridge_lookup(void* handle, int32_t event_no,
+                       const TdString* filter) {
+  pthread_mutex_lock(&g_td_task_lock);
+  TdBridgeEntry* e = td_bridge_find_locked(handle, event_no, filter);
+  void* out = e != NULL ? (void*)e->task : NULL;
+  pthread_mutex_unlock(&g_td_task_lock);
+  return out;
+}
+
+void td_bridge_remove_task(void* task) {
+  pthread_mutex_lock(&g_td_task_lock);
+  td_bridge_remove_task_locked((TdTask*)task);
+  pthread_mutex_unlock(&g_td_task_lock);
+}
+
+void td_test_reset_bridge(void) {
+  pthread_mutex_lock(&g_td_task_lock);
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (!g_td_bridge_table[i].in_use) continue;
+    TdTask* t = g_td_bridge_table[i].task;
+    g_td_bridge_table[i].in_use = 0;
+    g_td_bridge_table[i].handle = NULL;
+    g_td_bridge_table[i].filter = NULL;
+    g_td_bridge_table[i].task = NULL;
+    if (t != NULL) t->bridge_registered = 0;
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
+}
+
+// 6 个桥入口的公共登记段（设计稿 §5.2 步骤 1–2，与
+// td_request_permission_task 同款顺序）：建占位任务（归属按 S4-C3
+// (a1) 以调用点当前线程为准，td_task_new_platform 同款）→ 登记进
+// 桥表。满表时任务立即以通用码 1 失败（C9 先例：登记失败 → 任务失
+// 败，永不静默挂起），返回任务。完成路径是 E4 的事：此处不写完成逻辑。
+static void* td_bridge_next_register(void* handle, int32_t event_no,
+                                     const TdString* filter,
+                                     int32_t result_kind) {
+  if (handle == NULL) return NULL;
+  void* task = td_task_new_platform();
+  if (task == NULL) return NULL;
+  if (!td_bridge_register(handle, event_no, filter, task, result_kind,
+                          0)) {
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  return task;
+}
+
+void* td_bridge_next_key_down(void* handle) {
+  return td_bridge_next_register(handle, TD_EVENT_KEY_DOWN, NULL,
+                                 TD_BRIDGE_RESULT_INT);
+}
+
+void* td_bridge_next_key_up(void* handle) {
+  return td_bridge_next_register(handle, TD_EVENT_KEY_UP, NULL,
+                                 TD_BRIDGE_RESULT_INT);
+}
+
+void* td_bridge_next_touch_down(void* handle) {
+  return td_bridge_next_register(handle, TD_EVENT_TOUCH_DOWN, NULL,
+                                 TD_BRIDGE_RESULT_TOUCH);
+}
+
+void* td_bridge_next_touch_up(void* handle) {
+  return td_bridge_next_register(handle, TD_EVENT_TOUCH_UP, NULL,
+                                 TD_BRIDGE_RESULT_TOUCH);
+}
+
+void* td_bridge_next_broadcast(void* handle, const TdString* action) {
+  void* task = td_bridge_next_register(handle, TD_EVENT_BROADCAST,
+                                       action, TD_BRIDGE_RESULT_BROADCAST);
+  if (task == NULL) return NULL;
+  if (td_task_state(task) != TD_TASK_STATE_PENDING) return task;
+  // 设计稿 §5.2 步骤 3：查动作是否已注册接收器（td_receiver_lookup）
+  // ——未注册时回调永不到达，任务立即以通用码 1 失败（与 C9“申请发
+  // 不出去 → 任务失败”同款），不静默挂起；失败前先摘除刚登记的桥
+  // 条目（终态摘除是 E6 的事，本项入口的失败路径须自己摘干净）。
+  const char* action_text =
+      (action != NULL && action->data != NULL) ? action->data : NULL;
+  if (!td_receiver_lookup(action_text, NULL, NULL)) {
+    td_bridge_remove_task(task);
+    td_task_fail(task, 1, NULL);
+  }
+  return task;
+}
+
+void* td_bridge_next_page_finished(void* handle) {
+  return td_bridge_next_register(handle, TD_EVENT_PAGE_FINISHED, NULL,
+                                 TD_BRIDGE_RESULT_TEXT);
 }
 
 // ---------------------------------------------------------------------------

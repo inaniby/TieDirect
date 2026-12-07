@@ -6376,6 +6376,116 @@ static void test_coro_task_event_c13(void) {
   td_test_reset_tasks();
 }
 
+// 第 4 阶段 E3：运行时桥等待者表（设计稿 §5.1/§5.2；S4-E3 (a)）。
+// 覆盖设计稿 §10 E3 行的四种路径：登记 / 重复登记 / 表满 / 未注册动作。
+static void test_bridge_waiter_table_e3(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  static char h1_obj;
+  void* h1 = &h1_obj;
+
+  // A. 登记成功：桥入口返回任务、表里查到条目；任务挂起（完成是 E4 的事）。
+  void* t1 = td_bridge_next_key_down(h1);
+  CHECK(t1 != NULL);
+  CHECK(td_task_state(t1) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == t1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_UP, NULL) == NULL);
+  static char h2_obj;
+  void* h2 = &h2_obj;
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  // 其余 4 个非广播入口同款：各回任务、各在表里（键含事件号）。
+  void* tu = td_bridge_next_key_up(h1);
+  void* tdn = td_bridge_next_touch_down(h1);
+  void* tup = td_bridge_next_touch_up(h1);
+  void* pf = td_bridge_next_page_finished(h1);
+  CHECK(tu != NULL && tdn != NULL && tup != NULL && pf != NULL);
+  CHECK(td_task_state(tu) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(tdn) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(tup) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(pf) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_UP, NULL) == tu);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_TOUCH_DOWN, NULL) == tdn);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_TOUCH_UP, NULL) == tup);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == pf);
+  // 广播入口：动作已注册接收器时登记成功；filter 按内容比对——另
+  // 一份相同内容的 TdString 查到同一条目，不同动作查不到。
+  TdString ping = make_td_string("com.example.bridge.PING");
+  CHECK(td_receiver_register(h1, TD_EVENT_BROADCAST,
+                             "com.example.bridge.PING") == 1);
+  void* tb = td_bridge_next_broadcast(h1, &ping);
+  CHECK(tb != NULL);
+  CHECK(td_task_state(tb) == TD_TASK_STATE_PENDING);
+  TdString ping_copy = make_td_string("com.example.bridge.PING");
+  CHECK(td_bridge_lookup(h1, TD_EVENT_BROADCAST, &ping_copy) == tb);
+  TdString other = make_td_string("com.example.bridge.PONG");
+  CHECK(td_bridge_lookup(h1, TD_EVENT_BROADCAST, &other) == NULL);
+  // 空动作 / NULL 动作不匹配任何广播（设计稿 §5.1）。
+  TdString empty = make_td_string("");
+  CHECK(td_bridge_lookup(h1, TD_EVENT_BROADCAST, &empty) == NULL);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_BROADCAST, NULL) == NULL);
+
+  // B. 重复登记：同一事件两次调用得两个独立条目（S4-E5：同一任务两
+  //    次等待是两个独立等待者，本项先验条目独立）。lookup 只返首条；
+  //    摘掉首条的任务后，次条仍查得到——证明是两条独立条目。
+  void* d1 = td_bridge_next_key_down(h1);
+  void* d2 = td_bridge_next_key_down(h1);
+  CHECK(d1 != NULL && d2 != NULL && d1 != d2);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == t1);
+  td_bridge_remove_task(t1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == d1);
+  td_bridge_remove_task(d1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == d2);
+  td_bridge_remove_task(d2);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  td_bridge_remove_task(d2);  // 未登记时无操作，不崩
+
+  // C. 表满：填满 32 条后新桥调用的任务立即失败（错误码 1），不 panic；
+  //    表满打日志 "bridge table full"（main 末尾的日志断言核对）。
+  td_test_reset_bridge();
+  void* fill[32];
+  for (int i = 0; i < 32; ++i) {
+    fill[i] = td_bridge_next_key_down(h1);
+    CHECK(fill[i] != NULL);
+    CHECK(td_task_state(fill[i]) == TD_TASK_STATE_PENDING);
+  }
+  void* extra = td_bridge_next_key_down(h1);
+  CHECK(extra != NULL);
+  CHECK(td_task_state(extra) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(extra) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == fill[0]);
+  // 表满也挡直接登记（td_bridge_register 返 0）。
+  void* rt = td_task_new_platform();
+  CHECK(td_bridge_register(h1, TD_EVENT_KEY_UP, NULL, rt,
+                           TD_BRIDGE_RESULT_INT, 0) == 0);
+  td_test_reset_bridge();
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  // 复位后登记恢复。
+  CHECK(td_bridge_register(h1, TD_EVENT_KEY_UP, NULL, rt,
+                           TD_BRIDGE_RESULT_INT, 0) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_UP, NULL) == rt);
+  td_bridge_remove_task(rt);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_UP, NULL) == NULL);
+
+  // D. 未注册动作：下一次广播("未注册动作") 的任务立即失败（错误码 1），
+  //    表里不留条目。
+  TdString unreg = make_td_string("com.example.bridge.UNREGISTERED");
+  void* ub = td_bridge_next_broadcast(h1, &unreg);
+  CHECK(ub != NULL);
+  CHECK(td_task_state(ub) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(ub) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_BROADCAST, &unreg) == NULL);
+
+  // E. 句柄为 NULL：不建任务，返回 NULL（C9 同款）。
+  CHECK(td_bridge_next_key_down(NULL) == NULL);
+  TdString ping2 = make_td_string("com.example.bridge.PING");
+  CHECK(td_bridge_next_broadcast(NULL, &ping2) == NULL);
+
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -6424,12 +6534,13 @@ int main(void) {
   test_coro_tts_task_c10();  // 第 4 阶段 C10：TTS 任务形态
   test_coro_task_registry_dint104();  // D-INT-104：登记表句柄命名空间 + TTS onStop
   test_coro_task_event_c13();  // 第 4 阶段 C13：任务事件通用转发
+  test_bridge_waiter_table_e3();  // 第 4 阶段 E3：桥等待者表
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);
     close(errfd);
   }
-  char logbuf[65536];
+  char logbuf[131072];  // E3：日志已超 64KB（桥表满行在尾部），须 128KB
   size_t n = 0;
   FILE* f = fopen("/tmp/td_runtime_test.log", "r");
   if (f != NULL) {
@@ -6505,6 +6616,8 @@ int main(void) {
   CHECK(strstr(logbuf,
                "registered native nativeOnBroadcast "
                "(JLjava/lang/String;Landroid/content/Intent;)V") != NULL);
+  // 第 4 阶段 E3：桥表满打日志 "bridge table full"。
+  CHECK(strstr(logbuf, "bridge table full") != NULL);
   CHECK(strstr(logbuf,
                "register natives failed: nativeOnPermissionResult") != NULL);
   CHECK(strstr(logbuf,
