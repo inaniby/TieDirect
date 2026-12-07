@@ -796,6 +796,15 @@ int32_t td_task_on_ui_thread(void);
 //     条匹配的任务指针，未登记时 NULL（重复登记时返回首条）。
 //   td_bridge_remove_task(task)：摘掉该任务的全部桥条目并清标志
 //     （未登记时无操作；E6 终态摘除与入口的失败路径用）。
+//   td_bridge_complete(handle, event_no, pack)：E4 完成点（设计稿
+//     §5.4/§5.5；决策 S4-E3 (a)、S4-E6 (a)）：按 (handle, event_no)
+//     快照全部匹配等待者（广播须 filter 内容比对，空/NULL 动作不
+//     匹配——E3 已定规则），逐个完成并摘除（一次性），返回完成数。
+//     只完成成功事件（event_no 与条目的 success_event 相等）；
+//     失败事件（E7 的 fail_event）到达时本项不完成、不摘除。已终
+//     态任务跳过并摘除（§6.1 懒性防线）。结果按 result_kind 调 E5
+//     构造器（单字段直接位模式）；完成只入队不执行段，排空由调用
+//     点（td_event_fire）条件触发——本函数内绝不排空（R-E2 两段分离）。
 //   td_bridge_next_key_down / _key_up / _touch_down / _touch_up /
 //     _broadcast / _page_finished：6 个桥入口（每桥方法一个 C 入口，
 //     入口即知事件号与结果种别；设计稿 §3.3，与
@@ -820,6 +829,7 @@ int td_bridge_register(void* handle, int32_t event_no,
 void* td_bridge_lookup(void* handle, int32_t event_no,
                        const TdString* filter);
 void td_bridge_remove_task(void* task);
+int td_bridge_complete(void* handle, int32_t event_no, void* args);
 void* td_bridge_next_key_down(void* handle);
 void* td_bridge_next_key_up(void* handle);
 void* td_bridge_next_touch_down(void* handle);

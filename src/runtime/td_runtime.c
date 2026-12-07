@@ -470,43 +470,57 @@ int64_t td_event_fire(void* handle, int32_t event_no, void* args) {
       }
     }
   }
+  // 第 4 阶段 E4：桥挂接（设计稿 §5.4；决策 S4-E3 (a)、S4-E6 (a)）。
+  // 顺序写死：事件块先跑 → 桥完成 → 有完成且 UI 线程时条件排空 →
+  // 返回事件块的返回值原样。挂接点在 best == NULL 的提前返回之外：
+  // 无订阅时桥照常工作（ret 仍为 0）；无订阅 + 无等待者时行为不变
+  // （日志照打、返回 0）。排空只在有完成时发生——无等待者的分发零
+  // 变化（热路径不加锁、不加排空；R-E1）。完成分两段：先全部完成
+  // （td_bridge_complete 内只入队不执行段），再由本处排空；排空绝
+  // 不写进完成循环内（R-E2：排空会同步执行恢复段，恢复段里可能取
+  // 消另一等待者或新订阅，边完成边排空会改等待者列表）。
+  int64_t ret = 0;
   if (best == NULL) {
     // Unsubscribed events are silently dropped by design (§1.2.2):
     // warn, do not crash.
     td_log(1, "no handler for event %d (handle %p)", (int)event_no, handle);
-    return 0;
-  }
-  // D-INT-42: log every dispatch (event 1 = 创建完毕, 2 = 申请权限完毕,
-  // 4 = 获得广播 in the demo) so the next device log shows whether the
-  // handler was reached at all.
-  td_log(0, "event %d dispatched to %s", (int)event_no,
-         best->class_name != NULL ? best->class_name : "");
-  // Handlers are compiled (handle, arg0, ...) functions: unpack the
-  // TdArray* args pack (the same pack TriggerEvent builds) into
-  // integer registers. Integer/pointer/text/bool params arrive intact;
-  // a float/double param would arrive as raw bits in an integer
-  // register (its handler reads d0) — unsupported, see NOTES.
-  // Return value: the handler's x0. For void handlers x0 is
-  // unspecified (the backend does not zero it on void return), so
-  // callers must ignore the result for void events (S2-N27's "void
-  // events return 0" cannot be told apart at runtime — the registry
-  // carries no return type; see NOTES).
-  typedef int64_t (*TdHandlerFn)(void*, int64_t, int64_t, int64_t, int64_t,
-                                 int64_t, int64_t, int64_t);
-  TdHandlerFn fn = (TdHandlerFn)best->fn_ptr;
-  int64_t slots[TD_EVENT_MAX_ARGS] = {0, 0, 0, 0, 0, 0, 0};
-  if (args != NULL) {
-    const TdArray* pack = (const TdArray*)args;
-    int64_t n = pack->len;
-    if (n < 0) n = 0;
-    if (n > TD_EVENT_MAX_ARGS) n = TD_EVENT_MAX_ARGS;
-    if (n > 0) {
-      const int64_t* elems = (const int64_t*)pack->elems;
-      for (int64_t i = 0; i < n; ++i) slots[i] = elems[i];
+  } else {
+    // D-INT-42: log every dispatch (event 1 = 创建完毕, 2 = 申请权限完毕,
+    // 4 = 获得广播 in the demo) so the next device log shows whether the
+    // handler was reached at all.
+    td_log(0, "event %d dispatched to %s", (int)event_no,
+           best->class_name != NULL ? best->class_name : "");
+    // Handlers are compiled (handle, arg0, ...) functions: unpack the
+    // TdArray* args pack (the same pack TriggerEvent builds) into
+    // integer registers. Integer/pointer/text/bool params arrive intact;
+    // a float/double param would arrive as raw bits in an integer
+    // register (its handler reads d0) — unsupported, see NOTES.
+    // Return value: the handler's x0. For void handlers x0 is
+    // unspecified (the backend does not zero it on void return), so
+    // callers must ignore the result for void events (S2-N27's "void
+    // events return 0" cannot be told apart at runtime — the registry
+    // carries no return type; see NOTES).
+    typedef int64_t (*TdHandlerFn)(void*, int64_t, int64_t, int64_t, int64_t,
+                                   int64_t, int64_t, int64_t);
+    TdHandlerFn fn = (TdHandlerFn)best->fn_ptr;
+    int64_t slots[TD_EVENT_MAX_ARGS] = {0, 0, 0, 0, 0, 0, 0};
+    if (args != NULL) {
+      const TdArray* pack = (const TdArray*)args;
+      int64_t n = pack->len;
+      if (n < 0) n = 0;
+      if (n > TD_EVENT_MAX_ARGS) n = TD_EVENT_MAX_ARGS;
+      if (n > 0) {
+        const int64_t* elems = (const int64_t*)pack->elems;
+        for (int64_t i = 0; i < n; ++i) slots[i] = elems[i];
+      }
     }
+    ret = fn(handle, slots[0], slots[1], slots[2], slots[3], slots[4],
+             slots[5], slots[6]);
   }
-  return fn(handle, slots[0], slots[1], slots[2], slots[3], slots[4],
-            slots[5], slots[6]);
+  int completed = td_bridge_complete(handle, event_no, args);
+  if (completed > 0 && td_task_on_ui_thread())
+    td_task_drain_ui_resumes();  // D-70 (ii) 同款
+  return ret;
 }
 
 static void td_panic(const char* kind, int32_t file_id, int32_t line) {
@@ -5614,6 +5628,138 @@ void td_test_reset_bridge(void) {
     if (t != NULL) t->bridge_registered = 0;
   }
   pthread_mutex_unlock(&g_td_task_lock);
+}
+
+// 快照条目（完成循环用）：表下标用于摘除时核对身份（快照与摘除之间
+// 该槽可能已被另一登记复用，只凭下标摘会摘错条目）。
+typedef struct {
+  TdTask* task;
+  int32_t result_kind;
+  int table_index;
+} TdBridgeSnapshot;
+
+// 摘除快照指向的条目（调用方持 g_td_task_lock）：下标处须仍是同一
+// 任务的在表条目才摘；该任务若无其它在表条目，清 bridge_registered
+// （E6 终态摘除用；留 stale 标志会让终态转移多扫一次空表）。
+static void td_bridge_remove_index_locked(int idx, TdTask* task) {
+  if (task == NULL || idx < 0 || idx >= TD_BRIDGE_TABLE_MAX) return;
+  TdBridgeEntry* e = &g_td_bridge_table[idx];
+  if (!e->in_use || e->task != task) return;
+  e->in_use = 0;
+  e->handle = NULL;
+  e->filter = NULL;
+  e->task = NULL;
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (g_td_bridge_table[i].in_use && g_td_bridge_table[i].task == task)
+      return;
+  }
+  task->bridge_registered = 0;
+}
+
+// 第 4 阶段 E4：事件 → 任务桥——完成点（设计稿 §5.4/§5.5；决策
+// S4-E3 (a)、S4-E6 (a)；R-E2 两段分离）。
+//
+// td_bridge_complete(handle, event_no, pack)：完成本次事件的全部桥
+// 等待者，返回完成数。只完成成功事件（event_no 与条目的
+// success_event 相等）；失败事件（E7 的 fail_event，如网页加载失败
+// 11）到达时本项不完成、不摘除（E7 再接）。完成是两段分离的第一段：
+// 先快照、逐个完成（调 td_task_complete_with_result，只入队不执行
+// 段），排空由调用点（td_event_fire）条件触发——本函数内绝不排空
+// （R-E2：排空会同步执行恢复段，恢复段里可能取消另一等待者或新订
+// 阅同一事件；先全部完成、再排空，等待者列表才稳定）。
+//   快照：持 g_td_task_lock 扫表，匹配 (handle, success_event,
+//     filter) 的条目全拷进本地快照（至多 32 条，订阅顺序 = 表顺序，
+//     即 FIFO，先订阅的先完成，S4-E5）；快照只读表，不摘条目。
+//   逐个完成：对快照的每一条，先查任务状态——已终态（取消/完成/
+//     失败）的跳过并摘除（§6.1 懒性防线；E6 的终态摘除是主路径）；
+//     否则按 result_kind 调 E5 构造器（单字段直接位模式；触摸/广播
+//     每等待者各得一份新构造的结果对象，S4-E5）完成任务，完成后摘
+//     除条目（一次性）。完成数只计真正到达 OK 态的任务（完成与终态
+//     检查之间的竞态取消会使 complete 成为无操作，不计入）。
+//   广播 filter：到来的动作取 pack[0]，按内容比对（E3 已定规则；
+//     空/NULL 动作不匹配任何广播）；其余事件无 filter，query 取 NULL。
+//   pack 为 NULL 时各槽为 0（td_event_fire 同款）；多于 7 槽只取前 7。
+int td_bridge_complete(void* handle, int32_t event_no, void* args) {
+  if (handle == NULL) return 0;
+  int64_t slots[TD_EVENT_MAX_ARGS] = {0, 0, 0, 0, 0, 0, 0};
+  int64_t n = 0;
+  if (args != NULL) {
+    const TdArray* pack = (const TdArray*)args;
+    n = pack->len;
+    if (n < 0) n = 0;
+    if (n > TD_EVENT_MAX_ARGS) n = TD_EVENT_MAX_ARGS;
+    if (n > 0) {
+      const int64_t* elems = (const int64_t*)pack->elems;
+      for (int64_t i = 0; i < n; ++i) slots[i] = elems[i];
+    }
+  }
+  // 广播才有动作过滤：到来的动作是 pack[0]；其余事件的 filter 为
+  // 空，query 保持 NULL（两边都空才匹配；若把按键码之类的槽值当
+  // query 传，会使 filter 为空的条目误判为不匹配）。
+  const TdString* query = NULL;
+  if (event_no == TD_EVENT_BROADCAST && n >= 1)
+    query = (const TdString*)(intptr_t)slots[0];
+
+  TdBridgeSnapshot snap[TD_BRIDGE_TABLE_MAX];
+  int snap_count = 0;
+  pthread_mutex_lock(&g_td_task_lock);
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    TdBridgeEntry* e = &g_td_bridge_table[i];
+    if (!e->in_use) continue;
+    if (e->handle != handle) continue;
+    if (e->success_event != event_no) continue;
+    if (!td_bridge_filter_matches(e->filter, query)) continue;
+    snap[snap_count].task = e->task;
+    snap[snap_count].result_kind = e->result_kind;
+    snap[snap_count].table_index = i;
+    ++snap_count;
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
+
+  int completed = 0;
+  for (int i = 0; i < snap_count; ++i) {
+    TdTask* t = snap[i].task;
+    if (t == NULL) continue;
+    if (td_task_state(t) != TD_TASK_STATE_PENDING) {
+      // 已终态：跳过并摘除（§6.1 懒性防线）。
+      pthread_mutex_lock(&g_td_task_lock);
+      td_bridge_remove_index_locked(snap[i].table_index, t);
+      pthread_mutex_unlock(&g_td_task_lock);
+      continue;
+    }
+    int64_t result_bits = 0;
+    switch (snap[i].result_kind) {
+      case TD_BRIDGE_RESULT_INT:
+        result_bits = td_bridge_result_key(slots[0]);
+        break;
+      case TD_BRIDGE_RESULT_TOUCH: {
+        void* obj = td_bridge_result_touch(slots[0], slots[1]);
+        result_bits = (int64_t)(intptr_t)obj;
+        break;
+      }
+      case TD_BRIDGE_RESULT_BROADCAST: {
+        // 结果动作/意图取事件载荷 pack[0]/pack[1]（设计稿 §3.2：
+        // 动作即过滤值回显，与 filter 内容相等；意图与事件块收到
+        // 的是同一份，帧内有效，D-78）。
+        void* obj = td_bridge_result_broadcast(
+            (const TdString*)(intptr_t)slots[0], (void*)(intptr_t)slots[1]);
+        result_bits = (int64_t)(intptr_t)obj;
+        break;
+      }
+      case TD_BRIDGE_RESULT_TEXT:
+        result_bits = td_bridge_result_page(
+            (const TdString*)(intptr_t)slots[0]);
+        break;
+      default:
+        break;
+    }
+    td_task_complete_with_result(t, result_bits);
+    pthread_mutex_lock(&g_td_task_lock);
+    td_bridge_remove_index_locked(snap[i].table_index, t);
+    pthread_mutex_unlock(&g_td_task_lock);
+    if (td_task_state(t) == TD_TASK_STATE_OK) ++completed;
+  }
+  return completed;
 }
 
 // 6 个桥入口的公共登记段（设计稿 §5.2 步骤 1–2，与
