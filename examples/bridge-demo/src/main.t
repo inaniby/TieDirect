@@ -78,6 +78,24 @@
         @end
     结束 方法
 
+    // 步骤页：WebView 首页，7 步全列、高亮当前步。:target + fragment：
+    // 整份 HTML 一份内容、7 份全量字面量（每步一份，只差末尾 fragment；
+    // @code 内字符串 + 无 DEX 形态 TD-I-102，拼串走不通；语言也无整
+    // 数转文本）。同文档 fragment 切换不重载页面、不触发
+    // page-finished；V-E4 切走后切回是跨文档导航，才走守卫（见触摸按下）。
+    方法 加载步骤页(第几: 整数)
+        @code
+            android.webkit.WebView wv = #网页;
+            if (第几 == 1) wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}#bar{position:fixed;top:0;left:0;right:0;height:15vh;background:#1565c0;color:#fff;text-align:center;line-height:15vh;font-size:34px}#list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid #ccc}.s:target{background:#fff3cd;border-left-color:#f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s1");
+            else if (第几 == 2) wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}#bar{position:fixed;top:0;left:0;right:0;height:15vh;background:#1565c0;color:#fff;text-align:center;line-height:15vh;font-size:34px}#list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid #ccc}.s:target{background:#fff3cd;border-left-color:#f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s2");
+            else if (第几 == 3) wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}#bar{position:fixed;top:0;left:0;right:0;height:15vh;background:#1565c0;color:#fff;text-align:center;line-height:15vh;font-size:34px}#list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid #ccc}.s:target{background:#fff3cd;border-left-color:#f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s3");
+            else if (第几 == 4) wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}#bar{position:fixed;top:0;left:0;right:0;height:15vh;background:#1565c0;color:#fff;text-align:center;line-height:15vh;font-size:34px}#list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid #ccc}.s:target{background:#fff3cd;border-left-color:#f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s4");
+            else if (第几 == 5) wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}#bar{position:fixed;top:0;left:0;right:0;height:15vh;background:#1565c0;color:#fff;text-align:center;line-height:15vh;font-size:34px}#list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid #ccc}.s:target{background:#fff3cd;border-left-color:#f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s5");
+            else if (第几 == 6) wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}#bar{position:fixed;top:0;left:0;right:0;height:15vh;background:#1565c0;color:#fff;text-align:center;line-height:15vh;font-size:34px}#list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid #ccc}.s:target{background:#fff3cd;border-left-color:#f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s6");
+            else wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}#bar{position:fixed;top:0;left:0;right:0;height:15vh;background:#1565c0;color:#fff;text-align:center;line-height:15vh;font-size:34px}#list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid #ccc}.s:target{background:#fff3cd;border-left-color:#f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s7");
+        @end
+    结束 方法
+
     方法 加载正常页()
         @code
             android.webkit.WebView wv = #网页;
@@ -109,6 +127,7 @@
             android.webkit.WebView wv = #网页;
             wv.setWebViewClient(new com.example.bridgedemo.TieDirectWebViewClient());
         @end
+        加载步骤页(1)
         文本.输出("桥接演示：点按屏幕轮换演示，7 次一轮：1 等按键、2 等触摸、3 等广播、4 等加载、5 取消、6 等两次按键、7 共存")
     结束 事件
 
@@ -256,6 +275,24 @@
         否则
             本对象.点按次数 = 本对象.点按次数 + 1
             变量 第几: 整数 = ((本对象.点按次数 - 1) % 7) + 1
+            // 步骤页高亮切步：V-E4 当步跳过（随后加载正常页会顶掉
+            // 本次导航）；失败等待者未完成时跳过（切回是跨文档导航，
+            // 其 page-finished 会把失败等待者误完成为成功，下次轮
+            // 换再切）。其余步是同文档 fragment 切换，不重载、不触
+            // 发 page-finished。是否完成只在待查时读（任务未建时
+            // 字段为空，不直接读）。
+            变量 切回步骤页: 逻辑型 = 真
+            如果 第几 == 4 则
+                切回步骤页 = 假
+            结束 如果
+            如果 本对象.加载失败待查 则
+                如果 本对象.加载失败任务.是否完成 == 假 则
+                    切回步骤页 = 假
+                结束 如果
+            结束 如果
+            如果 切回步骤页 则
+                加载步骤页(第几)
+            结束 如果
             如果 第几 == 1 则
                 等一次按键()
             否则 第几 == 2 则
