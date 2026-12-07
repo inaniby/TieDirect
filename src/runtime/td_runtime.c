@@ -339,6 +339,19 @@ TdString* td_string_concat(const TdString* a, const TdString* b) {
   return obj;
 }
 
+// D-INT-103: == on 文本 compares contents, not TdString pointers.
+// NULL is treated as the empty string (same convention as
+// td_string_concat and td_task_error_message's NULL -> "" rule).
+int32_t td_string_eq(const TdString* a, const TdString* b) {
+  const int64_t len_a =
+      (a == NULL || a->data == NULL) ? 0 : a->len;
+  const int64_t len_b =
+      (b == NULL || b->data == NULL) ? 0 : b->len;
+  if (len_a != len_b) return 0;
+  if (len_a <= 0) return 1;
+  return memcmp(a->data, b->data, (size_t)len_a) == 0 ? 1 : 0;
+}
+
 TdString* td_string_from_cstr(const char* s, int64_t len) {
   if (s == NULL) len = 0;
   if (len < 0) len = (int64_t)strlen(s);

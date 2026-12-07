@@ -3397,6 +3397,33 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
         emit(st, call);
         return out;
       }
+      // D-INT-103: Text equality is by content. ==/!= on 文本 go
+      // through td_string_eq; the generic IrOp::Eq is a 64-bit pointer
+      // compare (emit_compare treats Text as a reference type) and
+      // td_string_from_utf8 allocates a fresh TdString per call, so two
+      // identical literals are never == by pointer. (Precedent: + on
+      // Text -> td_string_concat, above.) Only Eq/Ne are rerouted;
+      // ordering comparisons (<, <=, >, >=) on Text keep the generic
+      // path (no ordering semantics defined for 文本; no demo uses them).
+      if ((e.name == "==" || e.name == "!=") &&
+          e.object->type != nullptr &&
+          e.object->type->kind == TypeKind::Text && e.rhs != nullptr &&
+          e.rhs->type != nullptr && e.rhs->type->kind == TypeKind::Text) {
+        IrValue lhs = lower_expr(*e.object, st);
+        IrValue rhs = lower_expr(*e.rhs, st);
+        if (failed_) return IrValue{};
+        IrValue eq = emit_task_call(st, "td_string_eq", bool_type(),
+                                    {lhs, rhs}, e.range);
+        if (e.name == "==") return eq;
+        IrInstruction not_instr;
+        not_instr.op = IrOp::Not;
+        not_instr.result = new_temp(st, bool_type(), e.range);
+        not_instr.operands.push_back(eq);
+        not_instr.range = e.range;
+        IrValue out = not_instr.result;
+        emit(st, not_instr);
+        return out;
+      }
       IrValue lhs = lower_expr(*e.object, st);
       IrValue rhs = lower_expr(*e.rhs, st);
       if (failed_) return IrValue{};

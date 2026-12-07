@@ -85,6 +85,13 @@ TdString* td_string_from_utf8(int32_t table_id);
 // Either argument may be NULL (treated as empty).
 TdString* td_string_concat(const TdString* a, const TdString* b);
 
+// Compare two strings by content (D-INT-103: == on 文本 is content
+// equality, not pointer equality — td_string_from_utf8 allocates a
+// fresh object per call, so two occurrences of the same literal are
+// different pointers). Either argument may be NULL (treated as empty).
+// Returns 1 when the contents are equal, 0 otherwise.
+int32_t td_string_eq(const TdString* a, const TdString* b);
+
 // Allocate an array object (§4.7: td_array_new(elem_size: i64, len:
 // i64): ptr). Elements are zero-initialized. Returns NULL on a bad
 // size/length or allocation failure.

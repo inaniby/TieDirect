@@ -3954,6 +3954,47 @@ void test_coro_task_api_lowers_to_runtime() {
         "coro_task_api_no_virtual_call", r.dump);
 }
 
+// D-INT-103：==/!= on 文本 is content equality (td_string_eq), not a
+// pointer compare. td_string_from_utf8 allocates a fresh TdString per
+// call, so two occurrences of the same literal are different pointers
+// and the generic IrOp::Eq pointer compare is always false — V-C4's
+// `任务.错误信息 == "演示错误"` can never pass under the old lowering
+// (error code 42 propagated fine; only the message comparison failed).
+void test_text_eq_string_eq() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("甲", b.tref("文本"), b.lit_str("演示错误")));
+  body.push_back(b.var_decl("乙", b.tref("文本"), b.lit_str("演示错误")));
+  body.push_back(b.var_decl(
+      "同", b.tref("逻辑型"),
+      java_binary(b, BinaryOp::Eq, b.ident("甲"), b.ident("乙"))));
+  body.push_back(b.var_decl(
+      "异", b.tref("逻辑型"),
+      java_binary(b, BinaryOp::Ne, b.ident("甲"), b.ident("乙"))));
+  body.push_back(b.ret());
+  c->members.push_back(
+      b.method("比较文本", {}, b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  BindingTable bindings;
+  IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+  check(r.ok && r.verified, "text_eq_pipeline", r.detail);
+  if (!r.ok) return;
+  const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.比较文本");
+  check(fn != nullptr, "text_eq_fn_exists", r.dump);
+  if (fn == nullptr) return;
+  // Both == and != lower to td_string_eq (== direct, != negated).
+  check(coro_count_native_symbol(*fn, "td_string_eq") == 2,
+        "text_eq_two_string_eq_calls", r.dump);
+  // No generic pointer compare remains for the Text comparisons
+  // (old lowering would leave one IrOp::Eq and one IrOp::Ne here).
+  check(coro_count_op(*fn, IrOp::Eq) == 0, "text_eq_no_pointer_eq",
+        r.dump);
+  check(coro_count_op(*fn, IrOp::Ne) == 0, "text_eq_no_pointer_ne",
+        r.dump);
+}
+
 // 第 4 阶段 C8：任务组 API 接线（启动/全部完成/取消全部）+ 等待
 // 组.全部完成 的降法形态。stdlib/任务.t 的测试版声明（IR 单元测试
 // 不加载 stdlib；与 tests/sema/test_sema.cpp 的 task_class_decl 同款，
@@ -4391,6 +4432,7 @@ int main() {
   test_coro_hot_start_dedicated_and_finish();
   // 第 4 阶段 C7：任务 API 接线 + 恢复块重登记后检查。
   test_coro_task_api_lowers_to_runtime();
+  test_text_eq_string_eq();  // D-INT-103：文本 ==/!= 走 td_string_eq
   test_coro_resume_block_checks_after_reregister();
   // 第 4 阶段 C8：任务组 API 接线 + 等待组全部完成。
   test_coro_task_group_lowers_to_runtime();

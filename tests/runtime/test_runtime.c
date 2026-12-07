@@ -5392,7 +5392,26 @@ static void test_coro_cancel_error_c7(void) {
   td_test_reset_tasks();
 }
 
-// 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；S4-C4 (a)、S4-C12
+// D-INT-103：== on 文本 is content equality (td_string_eq), not a
+// pointer compare. Two TdString objects with identical contents but
+// different allocations must compare equal; the old generic IrOp::Eq
+// pointer compare returned false for them (V-C4's
+// `任务.错误信息 == "演示错误"` could never pass).
+static void test_string_eq_dint103(void) {
+  static TdString a = {NULL, 12, "演示错误"};
+  static TdString b = {NULL, 12, "演示错误"};
+  static TdString c = {NULL, 15, "演示错误！"};
+  static TdString d = {NULL, 6, "演示"};
+  static TdString e = {NULL, 0, ""};
+  CHECK(td_string_eq(&a, &b) == 1);  // same content, different objects
+  CHECK(td_string_eq(&a, &a) == 1);  // same object
+  CHECK(td_string_eq(&a, &c) == 0);  // different content, same prefix
+  CHECK(td_string_eq(&a, &d) == 0);  // different length
+  CHECK(td_string_eq(&a, NULL) == 0);  // NULL is empty, a is not
+  CHECK(td_string_eq(NULL, NULL) == 1);  // both empty
+  CHECK(td_string_eq(NULL, &e) == 1);  // NULL vs empty string
+  CHECK(td_string_eq(&a, &e) == 0);
+}
 // (a1)+(b1)；契约见 DEVIATIONS.md D-66）。组键用静态地址充当 Tie
 // 任务组 对象指针（运行时只比较、不解引用）。场景只用 UI 归属任务
 // （主线程创建、显式排空恢复队列），不依赖工作池；D2 用裸线程跑
@@ -6296,6 +6315,7 @@ int main(void) {
   test_activity_carrier_js_w83();  // D-INT-83: Activity 载体 JS 桥 + $code 类加载
   test_task_scheduler_c6();  // 第 4 阶段 C6：运行时调度器
   test_coro_cancel_error_c7();  // 第 4 阶段 C7：取消与错误传播
+  test_string_eq_dint103();  // D-INT-103：文本 ==/!= 按内容比较
   test_coro_task_group_c8();  // 第 4 阶段 C8：任务组
   test_coro_permission_task_c9();  // 第 4 阶段 C9：权限任务形态
   test_coro_tts_task_c10();  // 第 4 阶段 C10：TTS 任务形态
