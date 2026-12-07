@@ -593,6 +593,14 @@ const TemplateMethodDef kTtsProgressListenerMethods[] = {
      "(JLjava/lang/String;)V", false, "语音朗读完成", kTaskEventTtsDone},
     {"onError", "(Ljava/lang/String;)V", "nativeOnTtsError",
      "(JLjava/lang/String;)V", false, "语音朗读失败", kTaskEventTtsError},
+    // D-INT-104：话语被停止（onStop，API 26+ 具体方法，非抽象——
+    // 父类有空实现，覆写只转发 native，不调 super；无对应用户事件
+    // （事件名 ""），不做任务事件通用转发（task_event_no 0）。
+    // Android 对已开始播放后被停止/冲掉（QUEUE_FLUSH）的话语只发
+    // onStop、不发 onDone——无此覆写时该话语的任务永挂起、登记条目
+    // 永泄漏，见 DEVIATIONS.md D-77。
+    {"onStop", "(Ljava/lang/String;Z)V", "nativeOnTtsStop",
+     "(JLjava/lang/String;Z)V", false, "", 0},
 };
 const TemplateMethodDef kOverlayListenerMethods[] = {
     {"onTouch", "(Landroid/view/View;Landroid/view/MotionEvent;)Z",

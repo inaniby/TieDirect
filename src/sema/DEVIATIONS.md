@@ -503,8 +503,9 @@
 - **D-72** TTS 任务形态句柄与错误码（第 4 阶段 C10；设计稿 §8.3、
   §9.2；决策 S4-C2 (b1)）：句柄取**独立分配的朗读序号**（不用
   “事件号 + 序号”组合——分发器由入口（done/error）已知事件，
-  事件号进句柄是冗余信息）：进程内单调递增的 int64，从 1 起，
-  0 保留作“非任务话语编号”；分配由 `g_td_tts_lock` 保护（与登记
+  事件号进句柄是冗余信息）：进程内单调递增的 int64，从
+  `TD_TASK_HANDLE_TTS_BASE` 起（D-INT-104 之前为“从 1 起”，见
+  D-77 (a)；0 保留作“非任务话语编号”）；分配由 `g_td_tts_lock` 保护（与登记
   分开，序号唯一即够，不须与登记原子）。话语编号为
   `"td-tts-<序号>"`（运行时与载体之间的私有约定）：`td_on_tts_done`/
   `td_on_tts_error` 按前缀解析编号，解析失败（事件形态的用户自定
@@ -726,6 +727,40 @@
   - 已知局限：$code 里读写 `任务<…>` 类型活动字段仍报“字段类型
     无 DEX 描述符”fail-closed（`field_type_descriptor` 未改，需
     `is_wide(任务)` 与 DEX 寄存器分配联动，另立项）。
+
+- **D-77** 挂起任务登记表句柄命名空间与 TTS 话语被停止（D-INT-104；
+  V-C2 第 2、3 轮回归：`task registry: duplicate handle 2, rejected`）。
+  两处根因（均在运行时 + DEX 模板，与 D-INT-103 的文本 `==` 改动
+  无关——D-INT-103 只改 IR 的 `==`/`!=` 降法与新增 `td_string_eq`，
+  登记表以 int64 句柄为键、无文本比较；回归是时序相关：coro_131
+  里用户取消长任务只在朗读开始后 1.3 秒（话语仍在播、随后被下
+  一次 speak 以 QUEUE_FLUSH 冲掉），coro_130 里是 11.5 秒后取消
+  （话语已自然播完、onDone 已到））：
+  - (a) 句柄命名空间相撞：`td_task_registry` 是权限与 TTS 共用的
+    一张表、键为裸 int64；权限任务取请求码（1、2、3），TTS 任务
+    取朗读序号（1、2、3、…）。长任务的话语 td-tts-2（序号 2）
+    被冲掉后任务永挂起（见 (b)），其条目占着句柄 2；第 2 轮循环
+    演示的 `请求权限` 再登记句柄 2 即被拒，任务立即以通用码 1
+    失败、`等待` 传播失败、`循环演示()` 静默死掉。修法：朗读序号
+    从 `TD_TASK_HANDLE_TTS_BASE`（2^60）起分配，句柄 = 基址 +
+    序号；权限请求码是小整数，两段永不相交。话语编号
+    `"td-tts-<序号>"` 随之变长（26 字符内，`id_buf[32]` 装得下；
+    解析的溢出守卫仍有效）。D-72 的“从 1 起”改为“从基址起”，
+    其余不变。
+  - (b) TTS 话语被停止无分发：Android 对已开始播放后被停止/冲掉
+    （QUEUE_FLUSH）的话语只发 `onStop(String, boolean)`（API 26+
+    具体方法）、不发 onDone；旧 `TieDirectTtsProgressListener`
+    只转发 onStart/onDone/onError，无 onStop 路径，故被冲话语的
+    任务永挂起、登记条目永泄漏（32 槽满后全部任务登记失败）。
+    修法：DEX 模板加 `onStop(Ljava/lang/String;Z)V` 覆写（不调
+    super——父类方法为空实现；无对应用户事件、不做任务事件通用
+    转发）→ native `nativeOnTtsStop(JLjava/lang/String;Z)V` →
+    运行时 `td_on_tts_stop`（记日志，不触发事件）→
+    `td_task_dispatch_tts_stop`：查到 → 任务以通用码 1 失败（未
+    播完不是成功完成，与 onError 同款，见 S4-C2 (b1)）；查不到
+    → 打日志丢弃；排空规则同 done/error（D-70 方案 (ii)）。无
+    用户事件（stdlib 无 `语音朗读停止` 事件，不新增——是 API
+    追加，须另立设计批了再做）。
 
 ## 接口改动（相对设计草图）
 

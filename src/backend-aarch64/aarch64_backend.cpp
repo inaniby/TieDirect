@@ -739,6 +739,11 @@ ObjectFile AArch64Backend::emit_object() {
          "td_on_tts_done"},
         {"TieDirectTtsProgressListener", "nativeOnTtsError",
          "td_on_tts_error"},
+        // D-INT-104：TTS 话语被停止/冲掉只发 onStop（不发 onDone），
+        // 须有静态导出作 V-S7 核对依据（与 nativeOnTtsDone 同款，
+        // 否则任何用到 TTS 的应用都在 PKG-448 失败）。
+        {"TieDirectTtsProgressListener", "nativeOnTtsStop",
+         "td_on_tts_stop"},
         // 第 4 阶段 C13：任务事件通用转发（TieDirectTtsProgressListener 份）。
         {"TieDirectTtsProgressListener", "nativeOnTaskEvent",
          "td_on_task_event"},

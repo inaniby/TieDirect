@@ -945,14 +945,24 @@ static void test_tts_listeners_trigger_and_shape() {
     CHECK(prog->super_name ==
           "android/speech/tts/UtteranceProgressListener");
     CHECK(prog->interfaces.empty());
-    CHECK(prog->methods.size() == 8);  // 第 4 阶段 C13：<init> + 3 覆写 +
-                                       // 3 native + nativeOnTaskEvent
+    CHECK(prog->methods.size() == 10);  // 第 4 阶段 C13：<init> + 4 覆写 +
+                                        // 4 native + nativeOnTaskEvent
+                                        // （D-INT-104：+ onStop 覆写与
+                                        // nativeOnTtsStop）
     const CarrierMethod* start = find_method(*prog, "onStart");
     const CarrierMethod* done = find_method(*prog, "onDone");
     const CarrierMethod* error = find_method(*prog, "onError");
-    CHECK(start != nullptr && done != nullptr && error != nullptr);
-    if (!start || !done || !error) return;
+    const CarrierMethod* stop = find_method(*prog, "onStop");
+    CHECK(start != nullptr && done != nullptr && error != nullptr &&
+          stop != nullptr);
+    if (!start || !done || !error || !stop) return;
     CHECK(start->descriptor == "(Ljava/lang/String;)V");
+    // D-INT-104：onStop 是 API 26+ 的具体方法（非抽象），覆写只转
+    // 发 native，不调 super、不做任务事件通用转发。
+    CHECK(stop->descriptor == "(Ljava/lang/String;Z)V");
+    CHECK(!stop->calls_super);
+    CHECK(stop->task_event_no == 0);
+    CHECK(find_method(*prog, "nativeOnTtsStop") != nullptr);
     // 抽象父类方法：无 super 实现可调（调了即 AbstractMethodError）。
     CHECK(!start->calls_super);
     CHECK(!done->calls_super);
@@ -1251,6 +1261,35 @@ static void test_template_forward_code_units() {
       CHECK(error->code == want_error);
     }
   }
+  // D-INT-104：onStop：无任务事件通用转发（task_event_no 0）——
+  // 只有 iget-wide + invoke-static（4 参）+ return-void；this=v2、
+  // 话语编号=v3、interrupted=v4（registers 5、ins 3、outs 4）。
+  {
+    const CarrierMethod* stop = find_method(*prog, "onStop");
+    CHECK(stop != nullptr);
+    if (stop) {
+      int field_idx = t.field_index(prog_desc, "mNativeHandle", "J");
+      int stop_idx = t.method_index(prog_desc, "nativeOnTtsStop",
+                                    "(JLjava/lang/String;Z)V");
+      int task_idx =
+          t.method_index(prog_desc, "nativeOnTaskEvent", "(JIJ)V");
+      int super_idx = t.method_index(prog_super, "onStop",
+                                     "(Ljava/lang/String;Z)V");
+      CHECK(field_idx >= 0 && stop_idx >= 0 && task_idx >= 0);
+      // 父类方法是具体方法（非抽象），但 calls_super=false，故体里
+      // 不调 super、排表也不收集 super 引用，super_idx 应为 -1。
+      CHECK(super_idx < 0);
+      CHECK(stop->registers_size == 5);
+      CHECK(stop->ins_size == 3);
+      CHECK(stop->outs_size == 4);
+      CHECK(stop->task_event_no == 0);
+      std::vector<uint16_t> want_stop = {
+          0x2053, static_cast<uint16_t>(field_idx),  // iget-wide v0, v2
+          0x4071, static_cast<uint16_t>(stop_idx), 0x4310,  // {v0,v1,v3,v4}
+          0x000e};
+      CHECK(stop->code == want_stop);
+    }
+  }
 }
 
 // ---- JS 接口类（设计 §4.3） ----
@@ -1538,7 +1577,11 @@ static BindingTable make_platform_bindings() {
                      {parsed_method("<init>", "()V"),
                       parsed_method("onStart", "(Ljava/lang/String;)V"),
                       parsed_method("onDone", "(Ljava/lang/String;)V"),
-                      parsed_method("onError", "(Ljava/lang/String;)V")});
+                      parsed_method("onError", "(Ljava/lang/String;)V"),
+                      // D-INT-104：onStop 是 API 26+ 的具体方法
+                      // （(Ljava/lang/String;Z)V，与 android.jar 一致）。
+                      parsed_method("onStop",
+                                    "(Ljava/lang/String;Z)V")});
   {
     Diagnostics d;
     BindingOptions opts;

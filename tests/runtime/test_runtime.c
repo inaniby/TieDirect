@@ -339,6 +339,9 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
     {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsDone", "(JLjava/lang/String;)V"},
     {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsError",
      "(JLjava/lang/String;)V"},
+    // D-INT-104：话语被停止（onStop；与 kTtsProgressListenerMethods 同表）。
+    {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsStop",
+     "(JLjava/lang/String;Z)V"},
     {FAKE_TTS_PROGRESS_CLASS, "nativeOnTaskEvent", "(JIJ)V"},
     {FAKE_OVERLAY_CLASS, "nativeOnOverlayTouch",
      "(JLandroid/view/View;Landroid/view/MotionEvent;)Z"},
@@ -2510,13 +2513,14 @@ static void test_input_init_vm(void) {
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 22 static probes are
-  // the 20 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // static), so they no longer count here; the 23 static probes are
+  // the 21 carrier probes plus the 2 JS-method probes (第 3 段 W6).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
   // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
-  // 13 template).
+  // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
+  // nativeOnTtsStop).
   CHECK(g_get_method_count == method_before + 32);
-  CHECK(g_get_static_method_count == static_before + 22);
+  CHECK(g_get_static_method_count == static_before + 23);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -2668,13 +2672,14 @@ static void test_jni_env_deref(void) {
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 22 static probes are
-  // the 20 carrier probes plus the 2 JS-method probes (第 3 段 W6).
+  // static), so they no longer count here; the 23 static probes are
+  // the 21 carrier probes plus the 2 JS-method probes (第 3 段 W6).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
   // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
-  // 13 template).
+  // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
+  // nativeOnTtsStop).
   CHECK(g_get_method_count == method_before + 32);
-  CHECK(g_get_static_method_count == static_before + 22);
+  CHECK(g_get_static_method_count == static_before + 23);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -2863,7 +2868,7 @@ static void test_register_carrier_natives(void) {
   int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_register_natives_count == reg_before + 22);
+  CHECK(g_register_natives_count == reg_before + 23);
   CHECK(g_find_class_count == find_before + 10);
   // Activity natives, in table order.
   CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_ACTIVITY_CLASS);
@@ -2950,6 +2955,9 @@ static void test_register_carrier_natives(void) {
        "(JLjava/lang/String;)V", (void*)td_on_tts_done},
       {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsError",
        "(JLjava/lang/String;)V", (void*)td_on_tts_error},
+      // D-INT-104：话语被停止（onStop；表内相邻，同 td_runtime.c）。
+      {FAKE_TTS_PROGRESS_CLASS, "nativeOnTtsStop",
+       "(JLjava/lang/String;Z)V", (void*)td_on_tts_stop},
       // 第 4 阶段 C13：TTS-progress 份的任务事件通用转发（表内相邻）。
       {FAKE_TTS_PROGRESS_CLASS, "nativeOnTaskEvent", "(JIJ)V",
        (void*)td_on_task_event},
@@ -3084,7 +3092,7 @@ static void test_register_carrier_natives(void) {
   // (5) A second init is idempotent: no further registrations
   // (the carrier once-guard and the JS once-guard, 第 3 段 W6).
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_before + 22);
+  CHECK(g_register_natives_count == reg_before + 23);
 
   // (6) Registration failure is loud: RegisterNatives returns -1, the
   // warn line is logged (asserted in main), and the failed pass binds
@@ -3113,11 +3121,12 @@ static void test_register_carrier_natives(void) {
       "nativeOnReceivedError", "nativeShouldOverrideUrlLoading",
       "nativeOnProgressChanged", "nativeOnJsAlert", "nativeOnJsConfirm",
       "nativeOnTtsInit", "nativeOnTtsStart", "nativeOnTtsDone",
-      "nativeOnTtsError", "nativeOnOverlayTouch", "nativeJs_greet",
+      "nativeOnTtsError", "nativeOnTtsStop", "nativeOnOverlayTouch",
+      "nativeJs_greet",
       "nativeJs_add"};
   for (size_t i = 0; i < sizeof(kAllNatives) / sizeof(kAllNatives[0]); ++i)
     g_get_method_id_null_names[i] = kAllNatives[i];
-  g_get_method_id_null_count = 20;
+  g_get_method_id_null_count = 21;
   int reg_skip_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
   CHECK(g_register_natives_count == reg_skip_before);
@@ -6210,6 +6219,100 @@ static void test_coro_tts_task_c10(void) {
   td_test_reset_tasks();
 }
 
+// D-INT-104：挂起任务登记表句柄命名空间与 TTS 话语被停止
+// （V-C2 第 2、3 轮回归：`task registry: duplicate handle 2,
+// rejected`）。两处根因见 DEVIATIONS.md D-77：(a) 权限请求码与
+// TTS 朗读序号共用裸 int64 句柄空间（序号 2 撞请求码 2）；(b)
+// 被 QUEUE_FLUSH 冲掉的话语只发 onStop、不发 onDone，无 onStop
+// 分发时任务永挂起、登记条目永泄漏。
+static void test_coro_task_registry_dint104(void) {
+  td_test_reset_tasks();
+  td_test_reset_tts();
+  setup_fake_jni();
+  void* env = g_fake_jni_env_obj;
+  static char h_tts_obj;
+  void* h_tts = &h_tts_obj;
+  TdString text = make_td_string("你好");
+
+  // A. 同一登记表多轮创建/完成/再创建不撞句柄（权限码 2 三轮）。
+  for (int round = 0; round < 3; ++round) {
+    void* pt = td_task_new_platform();
+    CHECK(td_task_registry_register(2, pt) == 1);
+    td_task_complete(pt);
+    CHECK(td_task_registry_lookup(2) == NULL);
+  }
+
+  // B. 命名空间分段：两次 speak 的任务均挂起中，权限码 2 仍可登记。
+  //    负面对照：旧代码下朗读序号从 1 起，第二次 speak 占句柄 2，
+  //    此处登记即被拒（CHECK 失败）。
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  td_on_tts_init(env, NULL, 0, 0);  // 就绪（事件 14 无订阅，丢弃）
+  g_call_int_ret = 0;                // speak 返回 SUCCESS
+  g_call_int_count = 0;
+  void* s1 = td_tts_speak_task(h_tts, &text);
+  void* s2 = td_tts_speak_task(h_tts, &text);
+  CHECK(s1 != NULL && s2 != NULL);
+  CHECK(td_task_is_done(s1) == 0 && td_task_is_done(s2) == 0);
+  int64_t s2_seq = c10_seq_from_last_new_string();
+  CHECK(s2_seq == TD_TASK_HANDLE_TTS_BASE + 2);
+  CHECK(td_task_registry_lookup(s2_seq) == s2);
+  void* pt = td_task_new_platform();
+  CHECK(td_task_registry_register(2, pt) == 1);  // 权限码 2，不撞
+  CHECK(td_task_registry_lookup(2) == pt);
+  // C. onStop 分发：被冲掉的话语以通用码 1 失败、注销登记；
+  //    权限任务不受影响；句柄可重新登记。
+  td_task_dispatch_tts_stop(s2_seq);
+  CHECK(td_task_state(s2) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(s2) == 1);
+  CHECK(td_task_registry_lookup(s2_seq) == NULL);
+  CHECK(td_task_registry_lookup(2) == pt);
+  td_task_complete(pt);
+  CHECK(td_task_registry_lookup(2) == NULL);
+  void* pt2 = td_task_new_platform();
+  CHECK(td_task_registry_register(2, pt2) == 1);
+  td_task_complete(pt2);
+  // 第一句话语仍挂起：done 到达即完成、注销（s1 不受 onStop 影响）。
+  int64_t s1_seq = s2_seq - 1;
+  td_task_dispatch_tts_done(s1_seq);
+  CHECK(td_task_state(s1) == TD_TASK_STATE_OK);
+  CHECK(td_task_registry_lookup(s1_seq) == NULL);
+
+  // D. td_on_tts_stop 的 fake 话语编号路径：事件不触发（无
+  //    语音朗读停止 事件），任务以通用码 1 失败、等待者传播失败。
+  void* st = td_task_new_platform();
+  CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 5003, st) == 1);
+  void* sw = c9_suspend_ptr_waiter(st);
+  char stop_id[32];
+  snprintf(stop_id, sizeof(stop_id), "td-tts-%lld",
+           (long long)(TD_TASK_HANDLE_TTS_BASE + 5003));
+  g_fake_tts_id_override = stop_id;
+  g_h_calls = 0;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_h_calls == 0);  // 无事件
+  CHECK(td_task_state(st) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(st) == 1);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(sw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(sw) == 1);
+  CHECK(td_task_registry_lookup(TD_TASK_HANDLE_TTS_BASE + 5003) == NULL);
+  td_task_finish(sw);
+  g_fake_tts_id_override = NULL;
+  // E. 未知序号 / 序号 0：丢弃，不入队、不崩溃。
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_dispatch_tts_stop(TD_TASK_HANDLE_TTS_BASE + 4242);
+  td_task_dispatch_tts_stop(0);
+  CHECK(td_task_ui_queue_depth() == 0);
+
+  td_set_activity_handle(NULL);
+  td_test_reset_tts();
+  td_test_reset_tasks();
+}
+
 // 第 4 阶段 C13：任务事件通用转发 td_on_task_event（设计稿 §9.1；
 // D-73）。只测运行时 handler 本体（载体 Dalvik 体由 dex 套件逐码元
 // 断言；注册由 test_register_carrier_natives 断言）。
@@ -6319,6 +6422,7 @@ int main(void) {
   test_coro_task_group_c8();  // 第 4 阶段 C8：任务组
   test_coro_permission_task_c9();  // 第 4 阶段 C9：权限任务形态
   test_coro_tts_task_c10();  // 第 4 阶段 C10：TTS 任务形态
+  test_coro_task_registry_dint104();  // D-INT-104：登记表句柄命名空间 + TTS onStop
   test_coro_task_event_c13();  // 第 4 阶段 C13：任务事件通用转发
   fflush(stderr);
   if (errfd >= 0) {

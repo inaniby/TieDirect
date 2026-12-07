@@ -401,6 +401,8 @@ unsigned char td_on_key_event(void* env, void* clazz, int64_t handle,
 //   td_on_js_confirm(env, clazz, handle, webview, url, message, result)
 //   td_on_tts_init(env, clazz, handle, status)
 //   td_on_tts_start/done/error(env, clazz, handle, utterance_id)
+//   td_on_tts_stop(env, clazz, handle, utterance_id, interrupted)
+//     （D-INT-104：话语被停止，无用户事件，只做任务分发）
 //   td_on_overlay_touch(env, clazz, handle, view, event)
 // JS-interface forwarders run on the WebView JS thread, not the main
 // thread: their bodies must never touch UI directly (design §4.3).
@@ -427,6 +429,8 @@ void td_on_tts_done(void* env, void* clazz, int64_t handle,
                     void* utterance_id);
 void td_on_tts_error(void* env, void* clazz, int64_t handle,
                      void* utterance_id);
+void td_on_tts_stop(void* env, void* clazz, int64_t handle,
+                    void* utterance_id, int32_t interrupted);
 unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
                                   void* view, void* event);
 // 第 4 阶段 C13：任务事件通用转发（设计稿 §9.1；决策 S4-C6 (a)；
@@ -741,6 +745,12 @@ const TdString* td_task_error_message(void* task);
 // 查不到（已终态/已注销）丢弃并打日志，不崩溃（与 td_event_fire
 // 无订阅时丢弃一致）。句柄的含义由平台操作定：权限取请求码（sema
 // 按调用点确定性分配的 int32，见 td_request_permission_task）。
+// 句柄命名空间按操作分段（D-INT-104，见 DEVIATIONS.md D-77）：
+// 权限用小整数请求码（int32 范围），TTS 用
+// TD_TASK_HANDLE_TTS_BASE + 朗读序号（见下 C10 块）——两段永不
+// 相交，同一登记表里不同操作的任务永不撞句柄（D-INT-104 前两段
+// 共用裸序号：TTS 序号 2 与权限码 2 相撞，循环演示第 2 轮被
+// duplicate handle 拒掉）。
 // 表为固定 32 槽（权限的待决请求表同为 16 槽，先满的是请求表）；满
 // 或句柄重复时登记失败并打日志（不覆盖已有条目——覆盖会使先登记的
 // 任务永挂起；调用方须使任务失败，不静默挂死）。
@@ -810,12 +820,13 @@ void td_task_dispatch_permission_result(int32_t request_code,
 //     JNI 异常）或 speak 返回非 0（ERROR）时任务立即失败：JNI 失败
 //     取通用码 1，speak 返回值取其本身（TTS 侧状态码）。tts_obj /
 //     text 为 NULL 时返回 NULL（不建任务）。
-//   朗读序号（句柄）：进程内单调递增的 int64，从 1 起（0 保留作
-//     “非任务话语编号”）；登记表复用 C9 的 td_task_registry（句柄
-//     → 任务指针），满或重复时登记失败、任务立即以通用码 1 失败
-//     （不静默挂死，同 D-71）。话语编号前缀 "td-tts-" 是运行时与
-//     载体之间的私有约定：事件形态的用户自定编号（如 "u1"）不带此
-//     前缀，只走事件、不分发任务。
+//   朗读序号（句柄）：进程内单调递增的 int64，从
+//     TD_TASK_HANDLE_TTS_BASE 起（D-INT-104：此基址与权限请求码
+//     段分开，见上 C9 块；0 保留作“非任务话语编号”）；登记表复用
+//     C9 的 td_task_registry（句柄 → 任务指针），满或重复时登记
+//     失败、任务立即以通用码 1 失败（不静默挂死，同 D-71）。话语
+//     编号前缀 "td-tts-" 是运行时与载体之间的私有约定：事件形态
+//     的用户自定编号（如 "u1"）不带此前缀，只走事件、不分发任务。
 //   td_task_dispatch_tts_done(utterance_seq)：语音朗读完成的分发器
 //     （td_on_tts_done 在触发事件后调）：按朗读序号查登记表，查到
 //     → 任务以空完成；查不到 → 打日志丢弃。分发后若调用线程是 UI
@@ -827,14 +838,28 @@ void td_task_dispatch_permission_result(int32_t request_code,
 //     （td_on_tts_error 在触发事件后调）：查到 → 任务以通用码 1
 //     失败（onError 的一参形态不带状态码，见 S4-C2 (b1)）；查不到
 //     → 打日志丢弃；排空规则同上。
+//   td_task_dispatch_tts_stop(utterance_seq)：语音朗读被停止的分发
+//     器（td_on_tts_stop 调；D-INT-104）：Android 对已开始播放后被
+//     停止/冲掉（QUEUE_FLUSH）的话语只发 onStop、不发 onDone——无
+//     此分发时该话语的任务永挂起、登记条目永泄漏（32 槽满后全部任
+//     务登记失败）。查到 → 任务以通用码 1 失败（未播完不是成功完
+//     成，与 onError 同款）；查不到 → 打日志丢弃；排空规则同上。
+//     无用户事件（stdlib 无 语音朗读停止 事件，见 D-77）。
 //   就绪状态（g_td_tts_ready / g_td_tts_init_status）：由
 //     td_on_tts_init 维护（状态 0 = 就绪，非 0 = 未就绪）；全局量，
 //     与事件形态同款假设（单 TTS 实例；多实例时取最近一次 onInit）。
-//   td_test_reset_tts()：测试专用复位（就绪状态与朗读序号清零；
-//     不碰登记表——登记表由 td_test_reset_tasks 清）。
+//   td_test_reset_tts()：测试专用复位（就绪状态清零、朗读序号复位
+//     到 TD_TASK_HANDLE_TTS_BASE；不碰登记表——登记表由
+//     td_test_reset_tasks 清）。
+// TTS 登记句柄基址（D-INT-104）：朗读序号从此基址起分配，句柄 =
+// 基址 + 序号；权限请求码是小整数，两段永不相交（见上 C9 块）。
+// 2^60 留足序号空间（int64 远未溢出；话语编号 "td-tts-<序号>"
+// 仍可完整解析，见 td_tts_task_seq_from_id 的溢出守卫）。
+#define TD_TASK_HANDLE_TTS_BASE (1LL << 60)
 void* td_tts_speak_task(void* tts_obj, const TdString* text);
 void td_task_dispatch_tts_done(int64_t utterance_seq);
 void td_task_dispatch_tts_error(int64_t utterance_seq);
+void td_task_dispatch_tts_stop(int64_t utterance_seq);
 void td_test_reset_tts(void);
 
 // 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；决策 S4-C4 (a)、

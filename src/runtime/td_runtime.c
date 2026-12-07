@@ -1966,6 +1966,9 @@ void td_register_carrier_natives(void) {
       {"nativeOnTtsDone", "(JLjava/lang/String;)V", (void*)td_on_tts_done},
       {"nativeOnTtsError", "(JLjava/lang/String;)V",
        (void*)td_on_tts_error},
+      // D-INT-104：话语被停止（onStop；见 td_on_tts_stop）。
+      {"nativeOnTtsStop", "(JLjava/lang/String;Z)V",
+       (void*)td_on_tts_stop},
       // 第 4 阶段 C13：任务事件通用转发（TieDirectTtsProgressListener 份）。
       {"nativeOnTaskEvent", "(JIJ)V", (void*)td_on_task_event},
   };
@@ -2838,11 +2841,13 @@ unsigned char td_on_js_confirm(void* env, void* clazz, int64_t handle,
 static int32_t g_td_tts_init_status = 0;
 static int g_td_tts_init_seen = 0;
 static int g_td_tts_ready = 0;
-// 朗读序号（登记表句柄）：进程内单调递增，从 1 起；0 保留作“非任务
-// 话语编号”（解析失败/事件形态编号时回 0，分发跳过）。序号分配由
+// 朗读序号（登记表句柄）：进程内单调递增，从
+// TD_TASK_HANDLE_TTS_BASE 起（D-INT-104：基址与权限请求码段分开，
+// 见 td_runtime.h 的 C9 块；0 保留作“非任务话语编号”，解析失败/
+// 事件形态编号时回 0，分发跳过）。序号分配由
 // g_td_tts_lock 保护（g_td_task_lock 定义在文件后部的任务节，此处
 // 不可用；分配与登记是两步——序号唯一即够，不须与登记原子）。
-static int64_t g_td_tts_seq = 0;
+static int64_t g_td_tts_seq = TD_TASK_HANDLE_TTS_BASE;
 static pthread_mutex_t g_td_tts_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // 话语编号 → 任务句柄：任务形态的朗读用 "td-tts-<序号>" 作话语编号；
@@ -2929,6 +2934,25 @@ void td_on_tts_error(void* env, void* clazz, int64_t handle,
   // 第 4 阶段 C10：同上，失败分发（onError 不带状态码，任务以通用码
   // 1 失败，见 S4-C2 (b1)）。
   td_task_dispatch_tts_error(td_tts_task_seq_from_id(id_text));
+}
+
+// D-INT-104：话语被停止（onStop，(Ljava/lang/String;Z)V；
+// interrupted 暂只记日志，不进任务状态）。Android 对已开始播放后
+// 被停止/冲掉（QUEUE_FLUSH）的话语只发 onStop、不发 onDone——
+// 无此入口时该话语的任务永挂起、登记条目永泄漏（见
+// td_task_dispatch_tts_stop）。无用户事件（stdlib 无 语音朗读停止
+// 事件，只做任务分发，不调 td_event_fire）；话语编号解析同
+// td_on_tts_done/error（非任务编号回 0，分发跳过）。
+void td_on_tts_stop(void* env, void* clazz, int64_t handle,
+                    void* utterance_id, int32_t interrupted) {
+  (void)clazz;
+  (void)handle;
+  if (env == NULL) return;
+  TdString* id_text = td_text_from_jstr(env, utterance_id);
+  td_jni_check_exception(env);
+  td_log(0, "tts stop %s interrupted=%d",
+         id_text != NULL ? id_text->data : "", (int)interrupted);
+  td_task_dispatch_tts_stop(td_tts_task_seq_from_id(id_text));
 }
 
 // 第 4 阶段 C13：任务事件通用转发（设计稿 §9.1；DEVIATIONS.md D-73）。
@@ -3577,8 +3601,9 @@ void* td_tts_speak_task(void* tts_obj, const TdString* text) {
     td_task_fail(task, code, NULL);
     return task;
   }
-  // 分配朗读序号并登记（句柄 = 序号）：登记失败（表满/句柄重复）
-  // 时任务立即以通用码 1 失败，不静默挂起（同 D-71）。
+  // 分配朗读序号并登记（句柄 = TD_TASK_HANDLE_TTS_BASE + 序号，
+  // D-INT-104：与权限请求码段分开，见 td_runtime.h）：登记失败
+  // （表满/句柄重复）时任务立即以通用码 1 失败，不静默挂起（同 D-71）。
   pthread_mutex_lock(&g_td_tts_lock);
   int64_t seq = ++g_td_tts_seq;
   pthread_mutex_unlock(&g_td_tts_lock);
@@ -3687,14 +3712,33 @@ void td_task_dispatch_tts_error(int64_t utterance_seq) {
   if (td_task_on_ui_thread()) td_task_drain_ui_resumes();
 }
 
-// 测试专用复位：就绪状态与朗读序号清零（登记表由
-// td_test_reset_tasks 清；任务对象本身不释放，见该函数注释）。
+// D-INT-104：话语被停止的分发器（td_on_tts_stop 调）。已开始播放
+// 后被停止/冲掉的话语只走 onStop——无此分发时任务永挂起、登记条目
+// 永泄漏（32 槽满后全部任务登记失败）。未播完不是成功完成：任务
+// 以通用码 1 失败（与 onError 同款，见 S4-C2 (b1)）；等待者经
+// `等待` 传播该失败，不静默挂死。查不到（已终态/已注销）丢弃并打
+// 日志，不崩溃；排空规则同 td_task_dispatch_tts_done。
+void td_task_dispatch_tts_stop(int64_t utterance_seq) {
+  if (utterance_seq == 0) return;  // 非任务话语编号，不分发
+  void* task = td_task_registry_lookup(utterance_seq);
+  if (task == NULL) {
+    td_log(1, "tts stop: no pending task for utterance %lld (dropped)",
+           (long long)utterance_seq);
+    return;
+  }
+  td_task_fail(task, 1, NULL);
+  if (td_task_on_ui_thread()) td_task_drain_ui_resumes();
+}
+
+// 测试专用复位：就绪状态清零、朗读序号复位到
+// TD_TASK_HANDLE_TTS_BASE（登记表由 td_test_reset_tasks 清；任务
+// 对象本身不释放，见该函数注释）。
 void td_test_reset_tts(void) {
   g_td_tts_init_status = 0;
   g_td_tts_init_seen = 0;
   g_td_tts_ready = 0;
   pthread_mutex_lock(&g_td_tts_lock);
-  g_td_tts_seq = 0;
+  g_td_tts_seq = TD_TASK_HANDLE_TTS_BASE;
   pthread_mutex_unlock(&g_td_tts_lock);
 }
 
@@ -5336,7 +5380,10 @@ const TdString* td_task_error_message(void* task) {
 // 固定 32 槽数组（随进程永生、不释放，与任务对象本身不回收同款，
 // 见 D-60/D-66）；只由 g_td_task_lock 保护（与任务状态同一把锁，
 // 故终态转移点可直接调 _locked 形态，无锁序问题）。句柄的含义由
-// 平台操作定（权限取请求码）；表内只比较句柄，不解引用任务指针。
+// 平台操作定（权限取请求码）；句柄命名空间按操作分段（D-INT-104，
+// 见 DEVIATIONS.md D-77 与 td_runtime.h 的 C9/C10 块）：权限用小
+// 整数请求码，TTS 用 TD_TASK_HANDLE_TTS_BASE + 朗读序号——两段永
+// 不相交，表内只比较句柄，不解引用任务指针。
 // ---------------------------------------------------------------------------
 
 #define TD_TASK_REGISTRY_MAX 32
