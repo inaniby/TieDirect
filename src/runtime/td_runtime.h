@@ -628,6 +628,10 @@ int32_t td_register_receiver(void* handle, const TdString* action,
                              int32_t event_no);
 int32_t td_unregister_receiver_action(void* handle,
                                       const TdString* action);
+//   td_broadcast_send(handle, action): （第 3 件）经当前 Activity
+//     的 sendBroadcast 发出指定动作的 Intent；发送前 setPackage 为
+//     应用自己的包名（不往外漏）。无事件号/请求码。失败返 0。
+int32_t td_broadcast_send(void* handle, const TdString* action);
 int32_t td_start_activity_for_result(void* handle, void* intent,
                                      int32_t event_no,
                                      int32_t request_code);

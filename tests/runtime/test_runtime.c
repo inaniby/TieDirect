@@ -160,6 +160,7 @@ static char g_fake_uri_str;
 static char g_fake_action_jstr;
 static char g_fake_ping_jstr;  // 第 3 段 W6：多动作分发测试用
 static char g_fake_pong_jstr;
+static char g_fake_pkg_jstr;  // 第 3 件：getPackageName 返回的包名字符串
 static char g_fake_tts_id_jstr;  // 第 4 阶段 C10：话语编号测试用
 static char g_fake_activity_obj;
 static char g_fake_activity_obj2;  // D-INT-80: second instance's clazz
@@ -186,6 +187,7 @@ static char g_fake_java_lang_class_obj;  // C7：java/lang/Class 的 fake 类对
 #define FAKE_URI_STR ((void*)&g_fake_uri_str)
 #define FAKE_ACTION_JSTR ((void*)&g_fake_action_jstr)
 #define FAKE_PING_JSTR ((void*)&g_fake_ping_jstr)  // 第 3 段 W6
+#define FAKE_PKG_JSTR ((void*)&g_fake_pkg_jstr)  // 第 3 件：包名字符串
 #define FAKE_PONG_JSTR ((void*)&g_fake_pong_jstr)
 #define FAKE_TTS_ID_JSTR ((void*)&g_fake_tts_id_jstr)  // 第 4 阶段 C10
 #define FAKE_ACTIVITY_OBJ ((void*)&g_fake_activity_obj)
@@ -261,6 +263,13 @@ static void* g_gety_mid;
 static void* g_confirm_mid;
 static void* g_addaction_mid;
 static void* g_geturl_mid;
+// 第 3 件：发送广播的方法 id 记录（与 g_geturl_mid 同款）：
+// Context.getPackageName（包名）、Intent.setPackage（限定包名）、
+// Context.sendBroadcast（发出）、Intent.<init>(String)（构造）。
+static void* g_getpackagename_mid;
+static void* g_set_package_mid;
+static void* g_send_broadcast_mid;
+static void* g_intent_ctor_mid;
 // D-INT-80: KeyEvent.getAction/getKeyCode mids. fake_call_int_method
 // dispatches on them (like getX/getY for floats): getAction returns
 // g_call_int_ret, getKeyCode returns g_key_code_ret, so a key test
@@ -416,6 +425,7 @@ static int g_delete_local_ref_count;
 static int g_delete_global_ref_count;
 static void* g_delete_global_ref_obj;
 static int g_call_object_count;
+static void* g_call_object_method;
 static void* g_call_object_arg0;
 static void* g_call_object_arg1;
 static int g_call_boolean_count;
@@ -617,6 +627,11 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
     if (strcmp(name, "confirm") == 0) g_confirm_mid = r;
     if (strcmp(name, "addAction") == 0) g_addaction_mid = r;
     if (strcmp(name, "getUrl") == 0) g_geturl_mid = r;
+    // 第 3 件：发送广播的方法 id 记录。
+    if (strcmp(name, "getPackageName") == 0) g_getpackagename_mid = r;
+    if (strcmp(name, "setPackage") == 0) g_set_package_mid = r;
+    if (strcmp(name, "sendBroadcast") == 0) g_send_broadcast_mid = r;
+    if (strcmp(name, "<init>") == 0) g_intent_ctor_mid = r;
     if (strcmp(name, "unregisterReceiver") == 0) {  // D-INT-47
       g_unregister_mid = r;
       g_unregister_sig = sig;
@@ -891,6 +906,7 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
   (void)env;
   (void)obj;
   ++g_call_object_count;
+  g_call_object_method = method;
   g_call_object_arg0 = arg0;
   g_call_object_arg1 = arg1;
   g_call_object_arg2 = arg2;
@@ -969,6 +985,8 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
     return FAKE_URI_STR;  // Uri.toString
   // 第 3 段 W6：WebView.getUrl（进度事件的懒解析）返回同一假网址。
   if (method != NULL && method == g_geturl_mid) return FAKE_URI_STR;
+  // 第 3 件：getPackageName 返回包名字符串（发送广播的 setPackage 用）。
+  if (method != NULL && method == g_getpackagename_mid) return FAKE_PKG_JSTR;
   if (method != NULL && method == g_getname_mid) {
     // C7：Class.getName 只能在 Class 对象上调用；在异常对象等非 Class
     // 对象上调用是错的（ART 语义；旧 fake 不分对象一律返回类名）。
@@ -2349,6 +2367,43 @@ static void test_permission_builtins(void) {
   CHECK(td_should_show_rationale(NULL) == 0);
   CHECK(td_register_receiver(NULL, &action, 9) == 0);
   CHECK(td_register_receiver(h1, NULL, 9) == 0);
+  // 第 3 件：发送广播走当前活动（td_activity_jobject），传入句柄
+  // 不用（与注销广播接收器同款 (void)handle），故 NULL 句柄仍成功；
+  // NULL 动作返 0。
+  CHECK(td_broadcast_send(NULL, &action) == 1);
+  CHECK(td_broadcast_send(h1, NULL) == 0);
+
+  // 第 3 件：发送广播——全路径（fake JNI）：Intent(action) 构造 +
+  // setPackage(包名）+ Activity.sendBroadcast(intent)，返 1。
+  g_exception_pending = 0;  // 前面的调用可能留有挂起异常，清掉
+  {
+    int fc0 = g_find_class_count;
+    int nc0 = g_new_object_count;
+    int vc0 = g_call_void_count;
+    int oc0 = g_call_object_count;
+    CHECK(td_broadcast_send(h1, &action) == 1);
+    // FindClass("android/content/Intent") 是本路径唯一一次 FindClass，
+    // 其返回值就是 NewObject 的 Intent 类（fake 按 0x1000 + 计数编号）。
+    CHECK(g_find_class_count == fc0 + 1);
+    CHECK(g_new_object_count == nc0 + 1);
+    CHECK(g_new_object_clazz == (void*)(uintptr_t)(0x1000 + fc0));
+    CHECK(g_new_object_method == g_intent_ctor_mid);
+    // 动作字符串进了 NewStringUTF（本路径唯一一次 NewStringUTF），
+    // NewObject 的实参就是该动作 jstr。
+    CHECK(strcmp(g_new_string_utf_arg,
+                 "android.intent.action.BOOT_COMPLETED") == 0);
+    CHECK(g_new_object_arg == FAKE_ACTION_JSTR);
+    // getPackageName + setPackage：两次 CallObjectMethod；最后一次是
+    // setPackage，实参为包名字符串。
+    CHECK(g_call_object_count == oc0 + 2);
+    CHECK(g_call_object_method == g_set_package_mid);
+    CHECK(g_call_object_arg0 == FAKE_PKG_JSTR);
+    // sendBroadcast 在 Activity 上调、实参是刚构造的 Intent。
+    CHECK(g_call_void_count == vc0 + 1);
+    CHECK(g_call_void_obj == FAKE_ACTIVITY_OBJ);
+    CHECK(g_call_void_method == g_send_broadcast_mid);
+    CHECK(g_call_void_arg0 == FAKE_NEW_OBJ);
+  }
 
   // td_check_permission: CallIntMethod on the Activity (Context),
   // PERMISSION_GRANTED (0) -> 1, anything else -> 0.

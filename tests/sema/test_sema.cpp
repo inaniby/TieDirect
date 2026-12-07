@@ -777,7 +777,8 @@ static AstCompilationUnit* permission_lib_unit(Builder& b) {
     MethodDecl* m = b.method(
         name,
         params_of(b.param(
-            (name == "注册广播接收器" || name == "注销广播接收器")
+            (name == "注册广播接收器" || name == "注销广播接收器" ||
+             name == "发送广播")
                 ? "动作"
                 : "权限名",
             b.tref("文本"))),
@@ -790,6 +791,7 @@ static AstCompilationUnit* permission_lib_unit(Builder& b) {
   perm_method("应显示权限说明");
   perm_method("注册广播接收器");
   perm_method("注销广播接收器");
+  perm_method("发送广播");  // 第 3 件
   MethodDecl* start = b.method(
       "启动活动并等待返回",
       params_of(b.param("意图", b.tref("Intent")),
@@ -822,6 +824,8 @@ void test_permission_builtins_activity() {
       nullptr, "注册广播接收器", {b.lit_str("com.example.demo.PING")})));
   body.push_back(b.expr_stmt(
       b.call(nullptr, "请求权限", {b.lit_str("android.permission.CAMERA")})));
+  body.push_back(b.expr_stmt(b.call(  // 第 3 件：发送广播
+      nullptr, "发送广播", {b.lit_str("com.example.demo.PING")})));
   c->members.push_back(
       b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
   cu->classes.push_back(c);
@@ -837,8 +841,9 @@ void test_permission_builtins_activity() {
   const CallExpr* c2 = call_at(2);
   const CallExpr* c3 = call_at(3);
   const CallExpr* c4 = call_at(4);
+  const CallExpr* c5 = call_at(5);
   bool ok = r.ok && c0 != nullptr && c1 != nullptr && c2 != nullptr &&
-            c3 != nullptr && c4 != nullptr;
+            c3 != nullptr && c4 != nullptr && c5 != nullptr;
   // 请求权限 -> td_request_permission，事件号 2（申请权限完毕），
   // 请求码按调用点顺序 1、2。
   ok = ok && c0->is_builtin_call &&
@@ -857,6 +862,10 @@ void test_permission_builtins_activity() {
   ok = ok && c3->is_builtin_call &&
        c3->builtin_name == "td_register_receiver" &&
        c3->builtin_event_no == 4 && c3->builtin_request_code == 0;
+  // 第 3 件：发送广播 -> td_broadcast_send，无事件号、无请求码。
+  ok = ok && c5->is_builtin_call &&
+       c5->builtin_name == "td_broadcast_send" &&
+       c5->builtin_event_no == 0 && c5->builtin_request_code == 0;
   check(ok, "permission_builtins_activity",
         r.ok ? "builtin resolution wrong" : dump_diags(r.diags));
 }

@@ -4707,6 +4707,9 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
         {"权限已授予", "td_check_permission"},
         {"应显示权限说明", "td_should_show_rationale"},
         {"注册广播接收器", "td_register_receiver"},
+        // 第 3 件：发送广播（无事件号/请求码，操作数只 [接收者, 动作]；
+        // 见下方“注销广播接收器不带事件号/请求码”的注释）。
+        {"发送广播", "td_broadcast_send"},
         // 第 3 段 W6：启动活动并等待返回 / 注销广播接收器。
         {"启动活动并等待返回", "td_start_activity_for_result"},
         {"注销广播接收器", "td_unregister_receiver_action"},
@@ -4796,7 +4799,8 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
           // 里的用户实参须去掉，否则 IR 会把它当成第二个显式实参。
           e.filled_args.pop_back();
         }
-        // 注销广播接收器不带事件号/请求码：运行时按动作名查表。
+        // 注销广播接收器与发送广播不带事件号/请求码：前者运行时按
+        // 动作名查表，后者无事件可等、动作随显式实参走。
       }
     }
     // 第 4 阶段 C10（D-72）：TextToSpeech.朗读(话语): 任务<空> → 内置

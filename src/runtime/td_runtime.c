@@ -4763,6 +4763,110 @@ int32_t td_unregister_receiver_action(void* handle,
   return 1;
 }
 
+// 第 3 件：发送广播（builtin 发送广播）。经当前 Activity 的
+// sendBroadcast 发出指定动作的 Intent；发送前 setPackage 为应用
+// 自己的包名（与 adb 命令的 -p 同款限定，不往外漏；包名取
+// Context.getPackageName）。Intent 是 framework 类（boot
+// classpath），FindClass 可见（D-INT-28 的限制只针对应用 DEX 类）。
+// 无事件号/请求码：操作数只 [接收者, 动作]，handle 本身不用（与
+// td_unregister_receiver_action 同款 (void)handle）。失败打 warn
+// 日志返 0；无 JNIEnv/无 Activity 时静默返 0（host 上即此路）。
+int32_t td_broadcast_send(void* handle, const TdString* action) {
+  (void)handle;
+  if (action == NULL || action->data == NULL) return 0;
+  char* action_bytes = td_cstr_from_td(action);
+  if (action_bytes == NULL) return 0;
+  td_log(0, "broadcast send %s", action_bytes);
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "broadcast send: no JNIEnv");
+    free(action_bytes);
+    return 0;
+  }
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
+    td_log(1, "broadcast send: no activity");
+    free(action_bytes);
+    return 0;
+  }
+  void* intent_cls = td_jni_find_class(env, "android/content/Intent");
+  if (td_jni_failed(env, intent_cls, "FindClass android/content/Intent")) {
+    free(action_bytes);
+    return 0;
+  }
+  void* ctor = td_jni_get_method_id(env, intent_cls, "<init>",
+                                    "(Ljava/lang/String;)V");
+  if (td_jni_failed(env, ctor, "GetMethodID Intent.<init>")) {
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  void* action_jstr = td_jni_new_string_utf(env, action_bytes);
+  if (action_jstr == NULL || td_jni_check_exception(env)) {
+    td_log(1, "broadcast send: NewStringUTF failed");
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  void* intent = td_jni_new_object1(env, intent_cls, ctor, action_jstr);
+  td_jni_delete_local_ref(env, action_jstr);
+  if (intent == NULL || td_jni_check_exception(env)) {
+    td_log(1, "broadcast send: new Intent failed");
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  // setPackage(包名）：包名取 Context.getPackageName()（Activity
+  // 自身的方法）。setPackage 返回 Intent 本身；只查异常。
+  void* act_cls = td_jni_get_object_class(env, activity);
+  if (td_jni_failed(env, act_cls, "GetObjectClass (activity)")) {
+    td_jni_delete_local_ref(env, intent);
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  void* pkg_mid = td_jni_get_method_id(env, act_cls, "getPackageName",
+                                       "()Ljava/lang/String;");
+  if (td_jni_failed(env, pkg_mid, "GetMethodID getPackageName")) {
+    td_jni_delete_local_ref(env, act_cls);
+    td_jni_delete_local_ref(env, intent);
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  void* pkg_jstr = td_jni_call_object_method(env, activity, pkg_mid);
+  if (pkg_jstr != NULL && !td_jni_check_exception(env)) {
+    void* set_pkg_mid =
+        td_jni_get_method_id(env, intent_cls, "setPackage",
+                             "(Ljava/lang/String;)Landroid/content/Intent;");
+    if (!td_jni_failed(env, set_pkg_mid, "GetMethodID Intent.setPackage"))
+      td_jni_call_object_method1(env, intent, set_pkg_mid, pkg_jstr);
+    td_jni_delete_local_ref(env, pkg_jstr);
+  }
+  // sendBroadcast(intent)：Context 上的 void 方法。
+  void* send_mid = td_jni_get_method_id(env, act_cls, "sendBroadcast",
+                                        "(Landroid/content/Intent;)V");
+  if (td_jni_failed(env, send_mid, "GetMethodID sendBroadcast")) {
+    td_jni_delete_local_ref(env, act_cls);
+    td_jni_delete_local_ref(env, intent);
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  td_jni_call_void_method1(env, activity, send_mid, intent);
+  td_jni_delete_local_ref(env, act_cls);
+  td_jni_delete_local_ref(env, intent);
+  td_jni_delete_local_ref(env, intent_cls);
+  if (td_jni_check_exception_logged(env, "sendBroadcast")) {
+    td_log(1, "broadcast send failed");
+    free(action_bytes);
+    return 0;
+  }
+  td_log(0, "broadcast send %s sent", action_bytes);
+  free(action_bytes);
+  return 1;
+}
+
 // Drop ALL receiver table entries (and the held global refs):
 // the shared clearing path for the destroy hook and the test reset.
 // The test reset does NOT unregister from the system (see
