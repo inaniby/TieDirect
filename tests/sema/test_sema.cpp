@@ -2153,6 +2153,267 @@ const Symbol* find_method_symbol(SemaResult& r, const std::string& cls_name,
   return members.empty() ? nullptr : members[0];
 }
 
+// --- 第 4 阶段 V：方法返回值类型 `: 空` 可省略 -------------------------
+// 设计稿 stage4/STAGE4-VOID-OMIT-DESIGN.md §7；决策 V-C1–V-C4 全按推荐。
+// 省略在现有代码里已经通了（parser 可空 + sema 缺失默认 void + 调用点
+// task_of），本轮测试锁定语义：省略 ≡ 显式 `: 空`，≠ 显式 `: 任务<空>`。
+
+void test_void_omit_sync_block_ok() {
+  // P-1：同步方法省略（块体）编过；签名返回类型为 void，与显式 `: 空`
+  // 同一签名（同一 void_type() 单例）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(b.method("打招呼", {}, nullptr, b.block({})));
+  c->members.push_back(
+      b.method("打招呼二", {}, b.tref("空"), b.block({})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "void_omit_sync_block_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  const Symbol* omitted = find_method_symbol(r, "主窗口", "打招呼");
+  const Symbol* explicit_sym = find_method_symbol(r, "主窗口", "打招呼二");
+  check(omitted != nullptr && explicit_sym != nullptr &&
+            omitted->signature.return_type != nullptr &&
+            omitted->signature.return_type ==
+                explicit_sym->signature.return_type &&
+            omitted->signature.return_type->to_string() == "空",
+        "void_omit_sync_block_same_signature",
+        "omitted/explicit return types differ");
+}
+
+void test_void_omit_sync_single_line_void_ok() {
+  // P-2：同步方法省略（单行 void 表达式）编过——void 表达式不丢值。
+  // （设计稿用 `文本.输出(...)` 作 void 表达式；此处用同类 void 方法
+  // 调用，等价，无需 stdlib 绑定。）
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(b.method("打招呼", {}, b.tref("空"), b.block({})));
+  MethodDecl* m = b.method("问候", {}, nullptr,
+                           b.ret(b.call(b.this_expr(), "打招呼")));
+  m->is_single_line = true;
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "void_omit_sync_single_line_void_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_void_omit_async_call_task_void() {
+  // P-3（V-C1 (a)）：异步方法省略，调用得 `任务<空>`（≡ 显式 `: 空`）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "做事", nullptr, b.block({})));
+  auto* call = b.call(b.this_expr(), "做事");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "空"), call));
+  c->members.push_back(
+      async_method(b, "用事", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "void_omit_async_call_task_void",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(call) != nullptr &&
+            expr_type(call)->to_string() == "任务<空>",
+        "void_omit_async_call_task_void_type",
+        "call did not produce 任务<空>");
+}
+
+void test_void_omit_async_call_wrong_task_type_302() {
+  // P-3 对照：异步省略的调用结果确为 `任务<空>`，赋给 `任务<整数>`
+  // 报 TD-F-302（锁定调用类型，不只“编过”）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "做事", nullptr, b.block({})));
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "整数"),
+                            b.call(b.this_expr(), "做事")));
+  c->members.push_back(
+      async_method(b, "用事", b.tref("空"), b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-302"),
+        "void_omit_async_call_wrong_task_type_302", dump_diags(r.diags));
+}
+
+void test_void_omit_async_await_ok() {
+  // P-4：异步省略 + `等待`——`等待` 产出空，编过。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "做事", nullptr, b.block({})));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.call(b.this_expr(), "做事");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(await_expr));
+  c->members.push_back(
+      async_method(b, "用事", nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "void_omit_async_await_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "空",
+        "void_omit_async_await_type", "await did not produce 空");
+}
+
+void test_void_omit_async_fail_ok() {
+  // P-5：异步省略 + `失败(42, ...)` 编过，不触发 TD-F-519。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(
+      b, "流程", nullptr,
+      b.block1(fail_stmt(b, b.lit(42), b.lit_str("演示错误")))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok && !has_code(r.diags, "TD-F-519"),
+        "void_omit_async_fail_ok", r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_void_omit_async_cancel_call_ok() {
+  // P-5（取消路径）：异步省略方法内 `任务.取消()` 调用编过。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  cu->classes.push_back(task_class_decl(b));
+  ClassDecl* c = b.klass("主窗口");
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "空")));
+  body.push_back(b.expr_stmt(b.call(b.ident("t"), "取消")));
+  c->members.push_back(
+      async_method(b, "流程", nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(r.ok, "void_omit_async_cancel_call_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_void_omit_event_forms_ok() {
+  // P-6：定义事件 / 事件块省略返回类型已通（回归断言）；类以 活动
+  // 为基（自动订阅），故不触发 TD-F-311。
+  Builder b;
+  AstCompilationUnit* cu_lib = permission_lib_unit(b);
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  auto* ev = b.mk<DefineEventDecl>();
+  ev->name = "点击";
+  ev->return_type = nullptr;  // 省略
+  c->members.push_back(ev);
+  auto* eb = b.mk<EventBlockDecl>();
+  eb->target = b.this_expr();
+  eb->event_name = "点击";
+  eb->return_type = nullptr;  // 省略
+  eb->body = b.block({});
+  c->members.push_back(eb);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "void_omit_event_forms_ok",
+        r.ok ? "" : dump_diags(r.diags));
+}
+
+void test_void_omit_return_value_308() {
+  // N-1（同步）：省略方法内 `返回 42` 报 TD-F-308。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(
+      b.method("流程", {}, nullptr, b.block1(b.ret(b.lit(42)))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-308"),
+        "void_omit_return_value_308", dump_diags(r.diags));
+}
+
+void test_void_omit_async_return_value_308() {
+  // N-1（异步，设计稿探针 2）：异步省略方法内 `返回 42` 报 TD-F-308。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(async_method(b, "流程", nullptr,
+                                    b.block1(b.ret(b.lit(42)))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-308"),
+        "void_omit_async_return_value_308", dump_diags(r.diags));
+}
+
+void test_void_omit_explicit_task_void_519_302() {
+  // N-2（设计稿探针 3、§2.4 纠正）：异步方法显式写 `: 任务<空>` 不是
+  // 省略的等价写法——体无 `返回` 报 TD-F-519（T≠空缺返回），调用得
+  // 嵌套任务 `任务<任务<空>>`，赋给 `任务<空>` 报 TD-F-302。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(
+      async_method(b, "做事", task_tref(b, "空"), b.block({})));
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("t", task_tref(b, "空"),
+                            b.call(b.this_expr(), "做事")));
+  c->members.push_back(
+      b.method("用事", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-519") &&
+            has_code(r.diags, "TD-F-302"),
+        "void_omit_explicit_task_void_519_302", dump_diags(r.diags));
+}
+
+void test_void_omit_dup_def_301() {
+  // N-3（设计稿探针 7）：同名同参 `: 空` vs 省略共存报 TD-F-301
+  // 重复定义——两者同一签名。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  c->members.push_back(b.method("做事", {}, b.tref("空"), b.block({})));
+  c->members.push_back(b.method("做事", {}, nullptr, b.block({})));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "void_omit_dup_def_301", dump_diags(r.diags));
+}
+
+void test_void_omit_single_line_value_308() {
+  // N-4（V-C2 (a)，省略形态）：单行方法 `方法 取数() = 42` 报 TD-F-308，
+  // 不再静默丢值。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m = b.method("取数", {}, nullptr, b.ret(b.lit(42)));
+  m->is_single_line = true;
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-308"),
+        "void_omit_single_line_value_308", dump_diags(r.diags));
+}
+
+void test_void_omit_single_line_explicit_value_308() {
+  // N-4（V-C2 (a)，显式形态）：单行方法 `方法 取数(): 空 = 42`
+  // 同样报 TD-F-308——既有洞与省略形态同修。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  MethodDecl* m =
+      b.method("取数", {}, b.tref("空"), b.ret(b.lit(42)));
+  m->is_single_line = true;
+  c->members.push_back(m);
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-308"),
+        "void_omit_single_line_explicit_value_308", dump_diags(r.diags));
+}
+
 // `@异步方法(独立线程=真/假)` 的 Builder 形态。
 Annotation* async_annotation_with_arg(Builder& b, const std::string& arg_name,
                                       AstExpr* value) {
@@ -4810,6 +5071,21 @@ int main() {
   test_tts_speak_task_await_ok();  // 第 4 阶段 C10：TTS 任务形态
   test_tts_speak_task_typed_var_ok();
   test_tts_speak_task_wrong_receiver_301();
+  // 第 4 阶段 V：方法返回值类型 `: 空` 可省略（V-C1–V-C4 全按推荐）。
+  test_void_omit_sync_block_ok();
+  test_void_omit_sync_single_line_void_ok();
+  test_void_omit_async_call_task_void();
+  test_void_omit_async_call_wrong_task_type_302();
+  test_void_omit_async_await_ok();
+  test_void_omit_async_fail_ok();
+  test_void_omit_async_cancel_call_ok();
+  test_void_omit_event_forms_ok();
+  test_void_omit_return_value_308();
+  test_void_omit_async_return_value_308();
+  test_void_omit_explicit_task_void_519_302();
+  test_void_omit_dup_def_301();
+  test_void_omit_single_line_value_308();
+  test_void_omit_single_line_explicit_value_308();
   test_task_member_without_decl_reports_301();
   test_async_dedicated_thread_true();
   test_async_dedicated_thread_false();
