@@ -660,20 +660,38 @@
 
 - **D-75** Activity 载体无 ALooper 的缺口——V-C3/V-C5/V-C6 真机恢复
   路径核查结论（第 4 阶段 C15；设计稿 §7.3、§12 C15 行、§13.2；
-  决策 S4-C15 (a)；D-60/D-70/D-72/D-73 的收口）：
+  决策 S4-C15 (a)；D-60/D-70/D-72/D-73 的收口）——**已修**（第 4 阶段
+  D-75，H1–H5；设计稿 `stage4/STAGE4-D75-DESIGN.md`，决策 S4-D75-1–
+  S4-D75-8 全按推荐批；唤醒契约见 D-79；真机 V-D75-1–V-D75-3 待 H6 验证）：
+  - 已修（H1–H5，Handler 唤醒通道；NativeActivity 路径不动）：
+    `td_activity_init` 内建主 looper 的 `Handler`（H1），`td_task_ui_wake`
+    两档分发——Handler 已建时 `Handler.post`（载体 Activity 实例自身作
+    `Runnable`），否则现有 eventfd 路径（H2）；空→非空才 post 的合并协议
+    `g_td_ui_wake_pending`（H3）；载体 DEX 接线 `Runnable` + `run()` +
+    `nativeOnUiResume` + `__td_ui_handler` 字段 + `.so` 转发桩（H4，注册
+    总数 20 → 21）；coro-demo 收紧 V-C3/V-C6 口径 + d75-demo 两页（H5）。
+    完成方只入队 + post，恢复段仍只在 UI 线程上执行（R-C7 不变）；语言与
+    诊断零改动（无新诊断码）。站点日志只新路径打
+    `task ui resume tick: drained <n>`（n>0 才打，见 D-79）。
   - 缺口本体（代码核查，非推测）：Activity 载体无 NativeActivity
     输入队列，主线程无预备好的 native looper（Java Looper 不产生
     ALooper）；`td_task_ui_attach_looper` 无 looper 可挂，
     `td_task_ui_wake` 在无 eventfd 时 `ALooper_forThread()` 取 NULL
     即无操作。故工作池线程完成、恢复投递到 UI 归属的任务只入队
     不唤醒（`td_task_resume` → `td_task_ui_enqueue`，
-    见 `td_runtime.c` 5948–5951 注释）。UI 恢复队列的排空点只有三
-    处：显式 `td_task_drain_ui_resumes()` 调用、ALooper eventfd
-    回调（Activity 载体上不存在）、三个任务分发器内的 D-70 (ii)
-    条件排空（`td_task_dispatch_permission_result` /
-    `td_task_dispatch_tts_done` / `td_task_dispatch_tts_error` 在
-    调用线程是已记录 UI 线程时同步排空）。事件分发
-    （`td_event_fire`，含触摸按下）不排空。
+    见 `td_runtime.c` 的 `td_task_resume`（:5740）与 `td_task_ui_enqueue`
+    （:7166））。UI 恢复队列的排空点计数订正：原文“三处”是 D-INT-104
+    之前的计数，现为 **5 处调用点 + Handler tick 新路径**：(1)
+    `td_task_dispatch_permission_result` 内 D-70 (ii) 条件排空（调用线程
+    是已记录 UI 线程时同步排空，`:3889`）；(2) `td_task_dispatch_tts_done`
+    内同款（`:4006`）；(3) `td_task_dispatch_tts_error` 内同款（`:4019`）；
+    (4) `td_task_dispatch_tts_stop` 内同款（`:4037`，D-INT-104 加）；
+    (5) `td_event_fire` 尾（桥 E4：本次完成 ≥1 个桥等待者且调用线程是 UI
+    线程时，`:605`）。另加 Handler tick（`td_on_ui_resume` →
+    `td_task_drain_ui_resumes()`，`:7001`，D-75 修后新路径）。此外还有
+    ALooper eventfd 回调（Activity 载体上不存在，只 NativeActivity）与
+    宿主/测试的显式 `td_task_drain_ui_resumes()` 调用。事件分发
+    （`td_event_fire`，含触摸按下）本身不排空（无桥等待者完成时）。
   - V-C5 可过（有前提）：UI恢复流程等的是权限任务；
     `onRequestPermissionsResult` 由 Android 在主（UI）线程投递
     （D-70 的前提），分发器内 `td_task_on_ui_thread()` 为真 → 同步
@@ -684,27 +702,45 @@
     测试说明要求先在设置里撤销录音权限重测。演示页用独立权限
     RECORD_AUDIO，使 V-C5 首次点按即真挂起（不与 V-C1 的 CAMERA
     抢同一权限的首次弹窗）。
-  - V-C6 到达时机未定（须真机观察，不预断）：TTS 回调按 D-72 注释
-    走 Binder 线程 → 分发器内不排空 → 恢复只入队，须等下一次 UI
-    线程分发（如一次权限回调）排空；“朗读完成”是否在朗读结束后
-    立即出现，取决于 TTS 回调实际线程——代码注释称 Binder 线程，
-    未在真机上核实。测试说明把到达时机列为观察项：立即出现则
-    回调在 UI 线程（或另有排空），迟到下一次权限回调后才出现则
-    证实 Binder 线程 stall。事件形态 V10 不受此限（事件块在调用
-    线程上直接执行，不经恢复队列）。
-  - V-C3 取消传播的观测口径：`td_task_cancel` 使被取消任务立即
-    终态，等待者经 `td_resume_list` → `td_task_resume` 入 UI 队列
-    （不排空）；等待者以已取消完成须等一次排空。演示页的取消点按
-    同步可观测内层任务已取消（`是否取消` 真）；传播到等待者由下一
-    次点按的复查行观测——复查时仍挂起，即说明自取消后尚无 UI 线程
-    分发来排空恢复队列，如实记录，不硬凑。
-  - 工作池完成 → UI 恢复的跨线程路径仍无唤醒机制（已知局限）：
-    无 looper、无 post 目标（D-73 末段的 post 机制不在 C13 范围、
-    未做）；触发条件是恢复投递的归属为 UI 线程、而完成方不在 UI
-    线程上（工作池线程完成、Binder 线程回调完成）；绕法是宿主显
-    式调 `td_task_drain_ui_resumes()`（测试用），或经 JNI post 到
-    UI 线程（未实现）。修法须另立项（在载体里加 post 目标，或在
-    运行时准备 UI 线程 ALooper 并泵它），不在本项内静默宣称已通。
+  - V-C6 到达时机（修前未定，修后由 Handler tick 保证、待 H6 真机核对）：
+    修前：TTS 回调按 D-72 注释走 Binder 线程 → 分发器内不排空 → 恢复只入队，
+    须等下一次 UI 线程分发（如一次权限回调）排空；“朗读完成”是否在朗读结束后
+    立即出现，取决于 TTS 回调实际线程——代码注释称 Binder 线程，未在真机上核实。
+    修后（H1–H5）：无论回调在哪个线程，`td_task_ui_wake` 都经 Handler.post 唤醒
+    UI 线程 tick 排空，时延口径 ≤100ms（V-D75-3；H5 已把测试说明的到达时机由观察项
+    改为时延断言）；回调实际线程仍以 log 里 `tts start/done` 行与 tick 行两相对照
+    核实。事件形态 V10 不受此限（事件块在调用线程上直接执行，不经恢复队列）。
+  - V-C3 取消传播的观测口径（H5 已收紧，修前的“如实记录”口径退役）：
+    `td_task_cancel` 使被取消任务立即终态，等待者经 `td_resume_list` →
+    `td_task_resume` 入 UI 队列；修前等待者以已取消完成须等一次排空——取消点按
+    本身的事件分发不排空（无桥等待者完成时），故复查行“仍挂起”只说明自取消后
+    尚无 UI 线程分发来排空恢复队列，如实记录，不硬凑。修后（H1–H5）：入队即
+    Handler.post 唤醒 tick 排空，无需另一次点按，时延口径 ≤100ms（V-D75-1，
+    从 `长任务已取消` 行到 `task ui resume tick` 行的时间戳相减）；复查行须为
+    `等待者已取消`，不再接受“仍挂起”。真机时延待 H6 验证。
+  - 工作池完成 → UI 恢复的跨线程路径（修前无唤醒机制，修后已通）：
+    修前：无 looper、无 post 目标（D-73 末段的 post 机制不在 C13 范围、未做）；
+    触发条件是恢复投递的归属为 UI 线程、而完成方不在 UI 线程上（工作池线程完成、
+    Binder 线程回调完成）；绕法是宿主显式调 `td_task_drain_ui_resumes()`（测试用），
+    或经 JNI post 到 UI 线程（未实现）。修后（H1–H5）：post 目标已在载体里补上
+    （Activity 实现 `Runnable`，见 D-79），完成方在任何线程上都经
+    `Handler.post` 唤醒 UI 线程 tick 排空；Handler 未建（创建失败或宿主无 JVM）
+    时仍退回修前行为（只入队、靠既有排空点）。
+  - ALooper_prepare 路线否决（设计稿 §4.1；S4-D75-N1 的后一半）：
+    `ALooper_prepare` 只创建 looper 对象，不 pump 它；回调只在有人调
+    `ALooper_pollOnce`/`ALooper_pollAll` 时才执行。NativeActivity 路径上 pump
+    的人是框架的输入泵；Activity 主线程跑 Java `Looper.loop()`，只处理 Java
+    `MessageQueue`，永远不调 `ALooper_pollOnce`——Java Looper 与 ALooper 是两个
+    独立的循环，无桥接 API。故在 `td_activity_init` 里补 prepare 也修了等于没修：
+    eventfd 写了没人读，回调永不执行（旁证：`td_task_ui_wake` 的回退档在 UI 线程上
+    调 `ALooper_forThread()` 取 NULL，正因为从来没人 prepare 过；就算补上 prepare，
+    取到的 looper 依然没人 pump）。补救须另起泵线程（回调跑在泵线程上，违反 R-C7
+    “恢复段须在 UI 线程执行”）或在 UI 线程入口轮询（即候选 F，被候选 E 支配，否决），
+    代价均大于换路线，故否决，不实施。
+  - NativeActivity 路径不动：`td_input_init` 不建 Handler，唤醒仍走 eventfd
+    （`td_on_input_queue_created` 挂接唯一调用点不变）；`td_task_ui_wake` 的
+    eventfd 档与 `td_task_ui_resume_cb` 原样保留。宿主（无 JVM）路径不动：
+    无 Handler、无 looper，测试显式排空（现有行为）。
 
 - **D-76** 任务<…> 类型活动字段的载体形态（D-INT-102；V-C3 崩溃
   根因）：`ir_type_descriptor(Task)` 返 `""`（任务无通用 DEX
@@ -789,6 +825,90 @@
   读到意图，引用仍有效（设计稿 §3.2 R-E4；后批加进非 UI 线程分发的
   事件时须先转全局引用或排除在外）。对象随任务结果永生、不释放
   （无 GC，与任务对象同款）。
+
+- **D-79** Handler 唤醒契约（第 4 阶段 D-75，H1–H4；设计稿 §6；
+  决策 S4-D75-1–S4-D75-8 全按推荐批；D-75 的修后契约登记）：
+  - 创建点（S4-D75-5 (a)）：`td_activity_init` 内建（`td_ui_handler_create`，
+    `td_runtime.c:2330`，在 `td_task_record_ui_thread` 之后、同一 UI 线程上调，
+    调用点 `:2426`）：`Looper.getMainLooper()` → `new Handler(looper)` →
+    存全局引用 `g_td_ui_handler`。类与方法 id 走 `td_jni_init_cache` 槽位表
+    （`TD_JNI_CACHE_HANDLER_INIT` = 10、`TD_JNI_CACHE_HANDLER_POST` = 11、
+    `TD_JNI_CACHE_LOOPER_GET_MAIN_LOOPER` = 12）。`td_input_init` 不建
+    （NativeActivity 路径不动）。Handler 是 looper 绑定的、不是实例绑定的，
+    已建好即跨 Activity 实例复用；建失败时下一次 `td_activity_init` 重试
+    （guard 只在非 NULL 时跳过）。
+  - 创建失败降级（不 panic）：任一步失败（槽位空、返回 NULL、挂起异常）时记一条
+    error 日志（`ui handler unavailable: ...`），Handler 置空，`td_activity_init`
+    仍成功返回——唤醒失败不是启动失败，应用靠既有排空点继续工作。`td_jni_init_cache`
+    的失败 panic 政策只针对缓存槽位本身；Handler 对象创建是运行期对象创建，不适用。
+    （降级被误读为“已修”的风险见设计稿 §12 R-D75-7：验收先核对启动 log 里
+    `ui handler created` 行。）
+  - Runnable 形态（S4-D75-2 (a)）：载体 Activity 类自身实现 `java/lang/Runnable`
+    （零新类；debug 标识的接口先例同款），`run()V`（public，体为调
+    `nativeOnUiResume()` 后 return）。post 的对象是载体 Activity 实例自身
+    （`g_td_activity_jobject`，`td_activity_init` 每次重建时更新）；post 时取当前
+    全局引用，读引用与更新同持 `g_td_sched_lock`。已 post 但未执行的 Message 持有
+    旧实例的强引用——旧实例在消息执行前不会被回收；即使执行时 Activity 已销毁，
+    `run()` 也只是调 native 排空（队列是进程级的，与活动实例无关），无害。
+  - 唤醒分发（S4-D75-1 (a)；`td_task_ui_wake` 两档，`:7141`）：Handler 已建且
+    Activity 实例非空时优先 `Handler.post(activity-as-Runnable)`；post 用调用线程
+    自己的 `JNIEnv*`（每次 `td_jni_env()` 现取，不缓存；`JNIEnv` 不得跨线程共用），
+    `post` 方法 id 取缓存槽位。Handler 未建、或本次 post 无法尝试（无 env、无方法
+    id、无 Activity 实例）时走现有 eventfd 路径（NativeActivity 与宿主不变）。
+    测试替身：post 调用点后挂可注入函数指针（默认真 JNI post，测试时经
+    `td_test_set_ui_post_fn` 指计数替身，只计次数、不真 post；drain 仍由测试显式调）。
+  - 合并协议（S4-D75-3 (a)；`g_td_ui_wake_pending`，由 `g_td_ui_queue_lock` 保护，
+    与队列同一把锁）：入队（`td_task_ui_enqueue`，`:7166`）持锁链入节点，若标志为 0
+    则置 1 并记“须 post”，否则不 post（已有待唤醒在途）；post 在锁外做（JNI 调用
+    不持运行时锁）。排空（`td_task_drain_ui_resumes`，`:6936`）循环取节点直到队空，
+    然后持锁复查：队仍空才清标志为 0；排空期间又有入队则不清标志、继续循环排空。
+    清零只发生在持锁确认队空的那一刻——此后入队的节点必见标志 0 而 post，不丢唤醒；
+    突发入队只产生一次 post，不泛滥。同步排空点（D-70 (ii) 的 4 处、桥的 1 处）同样走
+    `td_task_drain_ui_resumes`，故同样遵守本协议；同步排空前已 post 的 Message
+    随后执行时见队空、无操作（幂等）。旧 eventfd 路径不参与本协议：Handler 未建时
+    每次入队都写 eventfd（沿用 H2 前行为）。`td_test_reset_tasks` 复位时清标志为 0。
+  - post 失败的字面行为：post 返回假或抛异常时记一条 error 日志
+    （`task ui: Handler.post failed, wake lost`），本次唤醒丢失，不 panic、不重试、
+    **不回退 eventfd**；且 `g_td_ui_wake_pending` 保持 1（入队时已置 1，失败不复位），
+    故其后入队在 Handler 路上亦不再 post（Handler 已建时 eventfd 写也被抑制），
+    队列留待下一次排空点；该次排空清标志后，后续入队重新 post。应用退出时 looper
+    已退出即属此情形，队列本就不再被需要。
+  - 降级规则（设计稿 §6.5）：Handler 未建（创建失败或宿主无 JVM）时 `td_task_ui_wake`
+    走现有 eventfd 路径；eventfd 也无时无操作，行为与 D-75 修前一致（启动时一条
+    error 日志，只记一次）。post 无法尝试时同样降级走 eventfd（见唤醒分发）。
+    机会排空扩展（候选 E）不做（S4-D75-4 (b)）：`td_event_fire` 与分发器原样不动；
+    降级模式已有 5 处条件排空；若以后需要可单加。
+  - 站点日志（S4-D75-8 (a)）：只新路径打 `task ui resume tick: drained <n>`——
+    `td_on_ui_resume`（native 回调入口，`void()`，`:7001`）排空且 n>0 时打一条 info
+    日志，n==0 不打（免空转刷屏）；n 计取走的节点数（陈旧投递也计——节点已从队列取走，
+    `run_entry` 见终态即返回，不是完成数）。旧的 5 处同步排空点与 eventfd 回调
+    调 `td_task_drain_ui_resumes()`，不经过 `td_on_ui_resume`，不打此行。
+    时延 Δ 的读法：取消点按的 `长任务已取消` 行（时间 T）→ tick 行（时间 T+Δ）→
+    下一次点按的复查行读 `等待者已取消`；Δ 从 test-log.txt 的毫秒时间戳直接相减；
+    验收阈值 ≤100ms（S4-D75-7 (a)）。
+  - DEX 改动面定格（S4-D75-5 (a) 的实际落点；设计稿 §6.2 清单第 5 项“onCreate 里
+    建 Handler”是未选的一支，不采用）：只改 Activity 载体——1 个接口
+    （`java/lang/Runnable`）+ 1 个方法（`run()V`，public）+ 1 个 native 方法
+    （`nativeOnUiResume()V`，`make_native` 声明）+ 1 个字段（`__td_ui_handler`，
+    private，`Landroid/os/Handler;`）。**字段只声明、不在 onCreate 里另建**：
+    Handler 的创建已由运行时在 `td_activity_init` 内完成并以全局引用
+    `g_td_ui_handler` 持有，DEX 侧只声明字段（`carrier_templates.cpp` 原文：
+    “创建已由运行时完成，DEX 侧只声明字段、不在 onCreate 里另建”）。
+    `run()` 由 `verify_carrier_platform` 按接口查到，native 方法走既有 0x100
+    跳过规则，均不须豁免（D-INT-97/99 与 D-73 同款）。注册：
+    `td_register_carrier_natives` 加一项
+    `{"nativeOnUiResume", "()V", (void*)td_on_ui_resume}`，总数 20 → 21；
+    `.so` 加 `Java_<pkg>_TieDirectActivity_nativeOnUiResume` 静态导出
+    （`aarch64_backend.cpp` 的 `kForwarders`，activity_only，单指令分支到
+    `td_on_ui_resume`；D-73 的 `nativeOnTaskEvent` 同款核对：DEX 引用的 native
+    在 `.so` 的 `Java_*` 导出里存在）。NativeActivity 载体、WebViewClient、
+    TTS 监听器、Receiver 类不动；`Suspend` 到 DEX 仍报 TD-I-102。
+  - 演示口径注（H5）：V-D75-2（池 → UI 空闲恢复）的后台完成方是
+    `@异步方法(独立线程=真)` 任务（独立线程），不是工作池 worker 线程——
+    d75-demo 页头注释已披露；工作池线程完成与独立线程完成走同一条唤醒路
+    （完成方在非 UI 线程调 `Handler.post`），故该页验证的是“后台线程完成 →
+    UI 空闲恢复”这一条路，工作池线程完成本身无单独演示页。V-D75-1/V-D75-3
+    用 coro-demo（V-C3/V-C6 口径已收紧，见 D-75）。
 
 ## 接口改动（相对设计草图）
 
