@@ -60,7 +60,7 @@
 | `coro-demo-dint104-95cd1a8c.apk`（第 4 阶段协程演示，D-INT-104 修后包；`~/workspace/coro-dint104/coro-demo-dint104-95cd1a8c.apk`；点按屏幕 6 次一轮：1 权限 V-C1、2 朗读 V-C6、3 循环 V-C2、4 长任务 V-C3、5 失败 V-C4、6 UI 恢复 V-C5） | 148,196 | `95cd1a8c45649a35` | `com.example.corodemo` |
 | `coro-demo-voidomit-95cd1a8c.apk`（第 4 阶段 V `: 空` 可省略重打包；`~/workspace/coro-voidomit/coro-demo-voidomit-95cd1a8c.apk`；演示源码 11 处 `: 空` 全改省略形态后重打，与 D-INT-104 包**逐字节一致**，三重验证全过） | 148,196 | `95cd1a8c45649a35` | `com.example.corodemo` |
 | `coro-demo-d75-4266843a.apk`（第 4 阶段协程演示，D-75 H5 重打包：V-C3/V-C6 口径收紧 + 运行时 Handler 唤醒接线；`~/workspace/coro-d75/coro-demo-d75-4266843a.apk`；与旧包 `95cd1a8c…` 不再逐字节一致，须先卸载旧包再装新包、重测 V-C3/V-C6 并回归 V-C1/V-C2/V-C4/V-C5） | 163,336 | `4266843a75e59c79` | `com.example.corodemo` |
-| `d75-demo.apk`（第 4 阶段 D-75 演示，H5 新包；`~/workspace/d75-demo/d75-demo-94109fd3.apk`；点按屏幕 2 次一轮：1 池恢复 V-D75-2、2 TTS 到达 V-D75-3） | 163,547 | `94109fd3bbf57a7b` | `com.example.d75demo` |
+| `d75-demo.apk`（第 4 阶段 D-75 演示，D-INT-109 修后包；`~/workspace/d75-demo-dint109/d75-demo-a0f002a7.apk`；点按屏幕 2 次一轮：1 池恢复 V-D75-2、2 TTS 到达 V-D75-3；旧包 `94109fd3…` 已作废：漏 setWebViewClient，V-D75-2 卡在“池加载”） | 163,619 | `a0f002a7a6729792` | `com.example.d75demo` |
 | `coro-demo-dint103-6c9d3ff9.apk`（第 4 阶段协程演示，D-INT-103 修后包；`~/workspace/coro-dint103/coro-demo-dint103.apk/协程演示.apk`；V-C2 第 2、3 轮回归，已作废） | 146,668 | `6c9d3ff97980960b` | `com.example.corodemo` |
 | `coro-demo-dint102-f876563f.apk`（第 4 阶段协程演示，D-INT-102 修后包；`~/workspace/coro-dint102/coro-demo-dint102-f876563f.apk`；V-C4 待 D-INT-103 修后复验，已作废） | 146,404 | `f876563f3e1c5b9b` | `com.example.corodemo` |
 | `bridge-demo-dint105-70a5ce01.apk`（第 4 阶段事件 → 任务桥演示，D-INT-105 构建；`~/workspace/bridge-dint105/bridge-demo-dint105-70a5ce01.apk`；点按屏幕 7 次一轮：1 等按键 V-E1、2 等触摸 V-E2、3 等广播 V-E3、4 等加载 V-E4、5 取消 V-E5、6 等两次按键 V-E6、7 共存 V-E7；已作废） | 155,170 | `70a5ce01bd4d44dd` | `com.example.bridgedemo` |
@@ -269,7 +269,7 @@
 
 ## 第 4 阶段 D-75 真机验证 V-D75-1–V-D75-3（待测）
 
-测什么：D-75 Handler 唤醒通道（设计稿 `stage4/STAGE4-D75-DESIGN.md` §8）：Activity 载体上，取消传播、池 → UI 恢复、TTS 完成到达三项不再等下一次 UI 事件，均在 ≤ 100ms 内经 `task ui resume tick` 排空。d75-demo 包（SHA `94109fd3…`，163,547 字节，`~/workspace/d75-demo/d75-demo-94109fd3.apk`）两页轮换；coro-demo 新包（SHA `4266843a…`，163,336 字节，`~/workspace/coro-d75/coro-demo-d75-4266843a.apk`）供 V-D75-1/V-D75-3 与 V-C 回归。**时延读法**：test-log.txt 每行带 `HH:MM:SS.mmm` 时间戳，两行时间戳相减即 Δ（毫秒），不用另接计时器；log 抓法：`adb pull /data/data/com.example.d75demo/files/test-log.txt`（d75-demo）与 `adb pull /data/data/com.example.corodemo/files/test-log.txt`（coro-demo），每次启动清空重写。**无引擎手机**：V-D75-1/V-D75-3 在该机上不可测（与 V-C3/V-C6 同款），跳过，只测 V-D75-2（池恢复不依赖 TTS）。**注意**：d75-demo 两页共用一个点按计数器，测某一页前先数好是第几次点按；中途重装/清数据后计数从 0 开始；两页运行中再点按不推进轮换（见“池恢复进行中 请稍候”/“朗读进行中 请稍候”），等当页跑完再点按。
+测什么：D-75 Handler 唤醒通道（设计稿 `stage4/STAGE4-D75-DESIGN.md` §8）：Activity 载体上，取消传播、池 → UI 恢复、TTS 完成到达三项不再等下一次 UI 事件，均在 ≤ 100ms 内经 `task ui resume tick` 排空。d75-demo 包（SHA `a0f002a7…`，163,619 字节，`~/workspace/d75-demo-dint109/d75-demo-a0f002a7.apk`）两页轮换；coro-demo 新包（SHA `4266843a…`，163,336 字节，`~/workspace/coro-d75/coro-demo-d75-4266843a.apk`）供 V-D75-1/V-D75-3 与 V-C 回归。**时延读法**：test-log.txt 每行带 `HH:MM:SS.mmm` 时间戳，两行时间戳相减即 Δ（毫秒），不用另接计时器；log 抓法：`adb pull /data/data/com.example.d75demo/files/test-log.txt`（d75-demo）与 `adb pull /data/data/com.example.corodemo/files/test-log.txt`（coro-demo），每次启动清空重写。**无引擎手机**：V-D75-1/V-D75-3 在该机上不可测（与 V-C3/V-C6 同款），跳过，只测 V-D75-2（池恢复不依赖 TTS）。**注意**：d75-demo 两页共用一个点按计数器，测某一页前先数好是第几次点按；中途重装/清数据后计数从 0 开始；两页运行中再点按不推进轮换（见“池恢复进行中 请稍候”/“朗读进行中 请稍候”），等当页跑完再点按。
 
 ### V-D75-1 — 取消传播时延【待测】
 
@@ -291,7 +291,7 @@
 2. 点按屏幕第 1 次 → log 见“池任务已启动”，界面切到触发页（“池加载”）；不要再点按屏幕，等。
 3. log 里见“池任务完成”（后台完成，时间 T）与“池恢复完成”（UI 恢复，时间 T+Δ），界面切回步骤页、步骤 1 下见“池恢复完成”。
 
-过：无需点按即见两行，且两行时间戳差 ≤ 100ms；界面见“池恢复完成”。不过：须点按/须等下一次事件才出现，或差 > 100ms。注：本页的后台完成方是 `@异步方法(独立线程=真)` 任务（语言层目前无直通共享工作池的提交 API，见 d75-demo 页头注释）；工作池恢复与独立线程恢复走同一条唤醒路（非 UI 线程完成 → Handler.post → tick 排空），故本页验证的正是“后台完成 → UI 空闲恢复”。若点按后只见“池任务已启动”、久等不见“池任务完成”，先看 test-log.txt 里有无“池加载失败”（触发页加载失败会清轮换守卫并打该行），报 log。
+过：无需点按即见两行，且两行时间戳差 ≤ 100ms；界面见“池恢复完成”。不过：须点按/须等下一次事件才出现，或差 > 100ms。注：本页的后台完成方是 `@异步方法(独立线程=真)` 任务（语言层目前无直通共享工作池的提交 API，见 d75-demo 页头注释）；工作池恢复与独立线程恢复走同一条唤醒路（非 UI 线程完成 → Handler.post → tick 排空），故本页验证的正是“后台完成 → UI 空闲恢复”。若点按后只见“池任务已启动”、久等不见“池任务完成”，先看 test-log.txt 里有无“池加载失败”（触发页加载失败会清轮换守卫并打该行），报 log。**D-INT-109（2026-12-08）**：旧包 `94109fd3…` 的 V-D75-2 卡在“池加载”不动——d75-demo 漏了 `setWebViewClient`（WebView 默认 client 是空操作，`onPageFinished` 永不到达，桥的加载等待者永不完成）；修后包已补这一行（创建完毕，照 bridge-demo），只改 d75-demo，未动 D-75 机制；旧包已作废，请用新包 `a0f002a7…` 重测。
 
 ### V-D75-3 — TTS 完成到达时延【待测】
 
