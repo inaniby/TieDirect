@@ -29,6 +29,7 @@ TIECC = sys.argv[1] if len(sys.argv) > 1 else "tiecc"
 GREETING = os.path.join(REPO, "examples", "greeting")
 CODE_A_DEMO = os.path.join(REPO, "examples", "code-a-demo")
 BRIDGE_DEMO = os.path.join(REPO, "examples", "bridge-demo")
+PERMISSION_DEMO = os.path.join(REPO, "examples", "permission-demo")
 # E8：事件桥设计基线（设计稿提交）；载体模板相对它零改动。
 BRIDGE_BASELINE_REF = "a8203f8"
 # E8：桥相关 DEX 名——CallBuiltin 名（td_bridge_next_*，设计 §3.3）
@@ -465,7 +466,8 @@ def check_bridge_demo(work):
     # 通过；apksigner v2/v3 均为 true；DEX 字符串表与方法表不含任何桥
     # 相关名（td_bridge_* / nativeOnBridge* 的反向断言，仿
     # check_webview_demo 的 setLayerType 形态）；DEX 的 native 方法集
-    # 相对不含桥的 webview-demo 基线（同树、同载体）无新增；
+    # 相对不含桥的基线（webview-demo 与 permission-demo 两演示 DEX 的
+    # native 方法集并集，见下基线对照注释）无新增；
     # nativeOnTaskEvent（C13 既有入口）须在场——证明 native 方法解析
     # 本身有效，非空集假过；载体模板相对设计基线 a8203f8 零改动。
     print("=== 桥演示工程（DEX 零改动验证，E8）===")
@@ -570,12 +572,24 @@ def check_bridge_demo(work):
     if "nativeOnTaskEvent" not in {n for (n, _p) in native}:
         return fail("bridge-demo DEX 未找到 nativeOnTaskEvent：native 方法"
                     "解析异常或载体缺 C13 入口")
-    # 基线对照：不含桥的 webview-demo DEX（同树、同 activity 载体，
-    # check_webview_demo 已在同一轮构建）。bridge-demo 的 native 方法
-    # 须全是基线已有的——任一新增即桥在 DEX 侧加了入口。比较键取
-    # (方法名, 原型)，不取声明类：两演示包名不同（bridgedemo /
-    # webviewdemo），类描述符必然不同；载体 native 方法名与原型在
-    # 两演示间应完全一致。
+    # 基线对照：不含桥的两演示 DEX 的 native 方法集并集。E8-FIX：
+    # 单一 webview-demo 基线口径有缺口——webview-demo 不注册广播
+    # 接收器，而 bridge-demo 为覆盖 V-E3 必须调 `注册广播接收器`
+    # （E3：未注册动作的桥任务以通用码 1 立即失败），该引用触发
+    # needs_receiver，载体即发射第 3 段 W6 的 TieDirectReceiver
+    # 转发方法 nativeOnBroadcast(JLjava/lang/String;
+    # Landroid/content/Intent;)V。对照实验：零桥代码的
+    # permission-demo（第 2 段演示，同样注册接收器）DEX 里同样含
+    # 该方法——任一覆盖 V-E3 的演示都会相对“不用广播的 webview-demo
+    # 基线”多出这一个 W6 转发方法，不是桥新增的入口。故基线取
+    # webview-demo（Activity/WebView 路径）与 permission-demo
+    # （广播接收器路径）两演示 native 方法集的并集：桥真正新增的
+    # native 方法不会在任一不含桥的演示里出现，仍会被本断言捕获。
+    # 比较键取 (方法名, 原型)，不取声明类：三演示包名不同，类描述
+    # 符必然不同；载体 native 方法名与原型在演示间应完全一致。
+    # permission-demo 按其自有套件 tests/permission/run_tests.py
+    # 的命令构建（默认载体、不加 --carrier）：基线只取其 DEX 的
+    # native 方法集，载体差异不影响 (方法名, 原型) 键。
     webview_apk = os.path.join(work, "webview-out", "网页演示.apk")
     if not os.path.isfile(webview_apk):
         return fail(f"基线 webview-demo APK 不存在：{webview_apk}")
@@ -585,14 +599,44 @@ def check_bridge_demo(work):
         return fail(f"基线 webview-demo APK 读失败：{e}")
     wnative = {(n, pr) for (_c, n, pr, fl) in dex_method_table(wdex)
                if fl & ACC_NATIVE}
-    extra = sorted(native - wnative)
+    perm_out = os.path.join(work, "permission-out")
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", PERMISSION_DEMO, "--out",
+         perm_out, "--android-jar", jar],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300, env=env)
+    if p.returncode != 0:
+        return fail(f"基线 permission-demo build-apk 退出码 "
+                    f"{p.returncode}")
+    perm_apk = os.path.join(perm_out, "权限演示.apk")
+    if not os.path.isfile(perm_apk):
+        return fail(f"基线 permission-demo APK 不存在：{perm_apk}")
+    try:
+        pdex = zipfile.ZipFile(perm_apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"基线 permission-demo APK 读失败：{e}")
+    pnative = {(n, pr) for (_c, n, pr, fl) in dex_method_table(pdex)
+               if fl & ACC_NATIVE}
+    baseline = wnative | pnative
+    extra = sorted(native - baseline)
     if extra:
-        return fail("bridge-demo DEX 相对 webview-demo 基线新增 native "
-                    f"方法：{extra}")
+        return fail("bridge-demo DEX 相对 webview-demo + permission-demo "
+                    f"并集基线新增 native 方法：{extra}")
+    # 负面对照：往 bridge-demo 的 native 方法集副本里临时注入一个
+    # 假的桥风格 native 方法名，基线比较须把它报出来——证明修正后
+    # 的检查仍对真正的新增敏感（不是并集把断言放空）。随后丢弃副本，
+    # 正式断言已在上文通过。
+    control = sorted((native | {("nativeOnBridgeFake", "(J)V")})
+                     - baseline)
+    if ("nativeOnBridgeFake", "(J)V") not in control:
+        return fail("负面对照未触发：并集基线比较未发现注入的假 native "
+                    "方法，E8-FIX 后的检查不敏感")
+    print(f"负面对照：注入 nativeOnBridgeFake 后基线比较命中 {control}"
+          f"（预期命中，检查敏感）")
     print(f"bridge-demo DEX：{len(table)} 个方法，native {len(native)} 个"
           f"（含 nativeOnTaskEvent，无 td_bridge/nativeOnBridge，相对 "
-          f"webview-demo 基线无新增 native 方法）；apksigner v2/v3 true；"
-          f".so：{so}")
+          f"webview-demo + permission-demo 并集基线无新增 native 方法）;"
+          f"apksigner v2/v3 true；.so：{so}")
     return 0
 
 
