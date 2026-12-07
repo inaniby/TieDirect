@@ -4707,6 +4707,9 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
         {"权限已授予", "td_check_permission"},
         {"应显示权限说明", "td_should_show_rationale"},
         {"注册广播接收器", "td_register_receiver"},
+        // 第 3 件：发送广播（无事件号/请求码，操作数只 [接收者, 动作]；
+        // 见下方“注销广播接收器不带事件号/请求码”的注释）。
+        {"发送广播", "td_broadcast_send"},
         // 第 3 段 W6：启动活动并等待返回 / 注销广播接收器。
         {"启动活动并等待返回", "td_start_activity_for_result"},
         {"注销广播接收器", "td_unregister_receiver_action"},
@@ -4714,6 +4717,23 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
     const char* builtin = nullptr;
     for (const auto& kv : kPermissionBuiltins)
       if (method_name == kv.first) builtin = kv.second;
+    // 第 4 阶段 E2（设计稿 §3.3）：桥方法 → CallBuiltin td_bridge_next_*
+    // （每桥方法一个 C 入口，入口即知事件号与结果构造器，不用再传事件号
+    // 参数）。与 td_request_permission_task / td_tts_speak_task 同款：
+    // 只在接收者派生自 活动 时映射（下方 is_derived_from 检查），
+    // 否则按普通占位方法走（非活动对象上调在决议时已报 TD-F-301）。
+    if (builtin == nullptr) {
+      static const std::pair<const char*, const char*> kBridgeBuiltins[] = {
+          {"下一次按键按下", "td_bridge_next_key_down"},
+          {"下一次按键抬起", "td_bridge_next_key_up"},
+          {"下一次触摸按下", "td_bridge_next_touch_down"},
+          {"下一次触摸抬起", "td_bridge_next_touch_up"},
+          {"下一次广播", "td_bridge_next_broadcast"},
+          {"下一次网页加载完毕", "td_bridge_next_page_finished"},
+      };
+      for (const auto& kv : kBridgeBuiltins)
+        if (method_name == kv.first) builtin = kv.second;
+    }
     // 第 4 阶段 C9：请求权限 不进上表——两形态同名，内置名按返回类型选。
     if (builtin == nullptr && method_name == "请求权限") {
       const Type* ret_base =
@@ -4779,7 +4799,8 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
           // 里的用户实参须去掉，否则 IR 会把它当成第二个显式实参。
           e.filled_args.pop_back();
         }
-        // 注销广播接收器不带事件号/请求码：运行时按动作名查表。
+        // 注销广播接收器与发送广播不带事件号/请求码：前者运行时按
+        // 动作名查表，后者无事件可等、动作随显式实参走。
       }
     }
     // 第 4 阶段 C10（D-72）：TextToSpeech.朗读(话语): 任务<空> → 内置

@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __ANDROID__
@@ -250,6 +251,79 @@ static _Thread_local int32_t g_last_jni_error = 0;
 static void* g_td_java_vm = NULL;
 static _Thread_local void* g_td_env = NULL;
 
+// Test-log mirror（第 2 件）：TieDirect 的日志输出（td_log + td_print，
+// logcat 上是同一路）同时写一份到应用私有目录 test-log.txt，
+// 用户直接 pull 文件看测试结果，adb 只抓崩溃日志。
+// 形态：每次启动清空重写（fopen "w"）；每行带 wall clock 时间戳
+// HH:MM:SS.mmm（本地时，与 logcat 对得上）+ 级别 I/W；写完立即
+// fflush（行缓冲，不等进程退出）；拿不到 filesDir 或写失败时静
+// 默只走 logcat，永不崩。多线程写同一文件用一把静态锁串行（运行
+// 时已有 g_td_tts_lock 同款先例）；镜像写永不调 td_log（无递归）。
+// 进程内只认一个文件：init 时先关旧的再以 "w" 重开。
+static FILE* g_td_log_file = NULL;
+static pthread_mutex_t g_td_log_file_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_td_log_file_dead = 0;  // 写失败过一次：停写，不再重试
+
+static void td_log_file_write(const char* level, const char* data,
+                              int64_t len) {
+  if (data == NULL || len <= 0) return;
+  pthread_mutex_lock(&g_td_log_file_lock);
+  if (g_td_log_file == NULL || g_td_log_file_dead) {
+    pthread_mutex_unlock(&g_td_log_file_lock);
+    return;
+  }
+  struct timespec ts;
+  struct tm tmv;
+  char tbuf[32];
+  if (clock_gettime(CLOCK_REALTIME, &ts) == 0 &&
+      localtime_r(&ts.tv_sec, &tmv) != NULL) {
+    snprintf(tbuf, sizeof(tbuf), "%02d:%02d:%02d.%03d", tmv.tm_hour,
+             tmv.tm_min, tmv.tm_sec, (int)(ts.tv_nsec / 1000000));
+  } else {
+    snprintf(tbuf, sizeof(tbuf), "??:??:??.???");
+  }
+  if (fprintf(g_td_log_file, "%s %s %.*s\n", tbuf, level, (int)len,
+              data) < 0 ||
+      fflush(g_td_log_file) != 0) {
+    g_td_log_file_dead = 1;
+    fclose(g_td_log_file);
+    g_td_log_file = NULL;
+  }
+  pthread_mutex_unlock(&g_td_log_file_lock);
+}
+
+// Open <dir>/test-log.txt for writing (truncate). Any failure is
+// silent: the file stays closed and logging continues to logcat only.
+static void td_log_file_open(const char* dir) {
+  if (dir == NULL || dir[0] == '\0') return;
+  size_t n = strlen(dir);
+  char path[1024];
+  if (n + 14 >= sizeof(path)) return;  // "/test-log.txt" 13 字符 + NUL
+  memcpy(path, dir, n);
+  memcpy(path + n, "/test-log.txt", 14);
+  pthread_mutex_lock(&g_td_log_file_lock);
+  if (g_td_log_file != NULL) fclose(g_td_log_file);
+  g_td_log_file = fopen(path, "w");
+  g_td_log_file_dead = 0;
+  pthread_mutex_unlock(&g_td_log_file_lock);
+}
+
+// Test-only: open the test-log mirror in an explicit directory (host
+// tests have no Context/filesDir). Same truncate semantics.
+void td_test_log_init_with_dir(const char* dir) { td_log_file_open(dir); }
+
+// Test-only: close the mirror (test isolation; the mirror flushes
+// every line, so closing is only about a clean next open).
+void td_test_log_close(void) {
+  pthread_mutex_lock(&g_td_log_file_lock);
+  if (g_td_log_file != NULL) {
+    fclose(g_td_log_file);
+    g_td_log_file = NULL;
+  }
+  g_td_log_file_dead = 0;
+  pthread_mutex_unlock(&g_td_log_file_lock);
+}
+
 // One log line (logcat on Android, stderr on host).
 static void td_log(int is_warn, const char* fmt, ...) {
   char buf[512];
@@ -264,6 +338,7 @@ static void td_log(int is_warn, const char* fmt, ...) {
   fprintf(stderr, "TieDirect %s: %s\n", is_warn ? "warn" : "info", buf);
   fflush(stderr);
 #endif
+  td_log_file_write(is_warn ? "W" : "I", buf, (int64_t)strlen(buf));
 }
 
 void* td_alloc(int64_t size) {
@@ -286,6 +361,7 @@ void td_print(const TdString* text) {
   fputc('\n', stdout);
   fflush(stdout);
 #endif
+  td_log_file_write("I", data, len);
 }
 
 int64_t td_strlen(const char* s) {
@@ -470,43 +546,57 @@ int64_t td_event_fire(void* handle, int32_t event_no, void* args) {
       }
     }
   }
+  // 第 4 阶段 E4：桥挂接（设计稿 §5.4；决策 S4-E3 (a)、S4-E6 (a)）。
+  // 顺序写死：事件块先跑 → 桥完成 → 有完成且 UI 线程时条件排空 →
+  // 返回事件块的返回值原样。挂接点在 best == NULL 的提前返回之外：
+  // 无订阅时桥照常工作（ret 仍为 0）；无订阅 + 无等待者时行为不变
+  // （日志照打、返回 0）。排空只在有完成时发生——无等待者的分发零
+  // 变化（热路径不加锁、不加排空；R-E1）。完成分两段：先全部完成
+  // （td_bridge_complete 内只入队不执行段），再由本处排空；排空绝
+  // 不写进完成循环内（R-E2：排空会同步执行恢复段，恢复段里可能取
+  // 消另一等待者或新订阅，边完成边排空会改等待者列表）。
+  int64_t ret = 0;
   if (best == NULL) {
     // Unsubscribed events are silently dropped by design (§1.2.2):
     // warn, do not crash.
     td_log(1, "no handler for event %d (handle %p)", (int)event_no, handle);
-    return 0;
-  }
-  // D-INT-42: log every dispatch (event 1 = 创建完毕, 2 = 申请权限完毕,
-  // 4 = 获得广播 in the demo) so the next device log shows whether the
-  // handler was reached at all.
-  td_log(0, "event %d dispatched to %s", (int)event_no,
-         best->class_name != NULL ? best->class_name : "");
-  // Handlers are compiled (handle, arg0, ...) functions: unpack the
-  // TdArray* args pack (the same pack TriggerEvent builds) into
-  // integer registers. Integer/pointer/text/bool params arrive intact;
-  // a float/double param would arrive as raw bits in an integer
-  // register (its handler reads d0) — unsupported, see NOTES.
-  // Return value: the handler's x0. For void handlers x0 is
-  // unspecified (the backend does not zero it on void return), so
-  // callers must ignore the result for void events (S2-N27's "void
-  // events return 0" cannot be told apart at runtime — the registry
-  // carries no return type; see NOTES).
-  typedef int64_t (*TdHandlerFn)(void*, int64_t, int64_t, int64_t, int64_t,
-                                 int64_t, int64_t, int64_t);
-  TdHandlerFn fn = (TdHandlerFn)best->fn_ptr;
-  int64_t slots[TD_EVENT_MAX_ARGS] = {0, 0, 0, 0, 0, 0, 0};
-  if (args != NULL) {
-    const TdArray* pack = (const TdArray*)args;
-    int64_t n = pack->len;
-    if (n < 0) n = 0;
-    if (n > TD_EVENT_MAX_ARGS) n = TD_EVENT_MAX_ARGS;
-    if (n > 0) {
-      const int64_t* elems = (const int64_t*)pack->elems;
-      for (int64_t i = 0; i < n; ++i) slots[i] = elems[i];
+  } else {
+    // D-INT-42: log every dispatch (event 1 = 创建完毕, 2 = 申请权限完毕,
+    // 4 = 获得广播 in the demo) so the next device log shows whether the
+    // handler was reached at all.
+    td_log(0, "event %d dispatched to %s", (int)event_no,
+           best->class_name != NULL ? best->class_name : "");
+    // Handlers are compiled (handle, arg0, ...) functions: unpack the
+    // TdArray* args pack (the same pack TriggerEvent builds) into
+    // integer registers. Integer/pointer/text/bool params arrive intact;
+    // a float/double param would arrive as raw bits in an integer
+    // register (its handler reads d0) — unsupported, see NOTES.
+    // Return value: the handler's x0. For void handlers x0 is
+    // unspecified (the backend does not zero it on void return), so
+    // callers must ignore the result for void events (S2-N27's "void
+    // events return 0" cannot be told apart at runtime — the registry
+    // carries no return type; see NOTES).
+    typedef int64_t (*TdHandlerFn)(void*, int64_t, int64_t, int64_t, int64_t,
+                                   int64_t, int64_t, int64_t);
+    TdHandlerFn fn = (TdHandlerFn)best->fn_ptr;
+    int64_t slots[TD_EVENT_MAX_ARGS] = {0, 0, 0, 0, 0, 0, 0};
+    if (args != NULL) {
+      const TdArray* pack = (const TdArray*)args;
+      int64_t n = pack->len;
+      if (n < 0) n = 0;
+      if (n > TD_EVENT_MAX_ARGS) n = TD_EVENT_MAX_ARGS;
+      if (n > 0) {
+        const int64_t* elems = (const int64_t*)pack->elems;
+        for (int64_t i = 0; i < n; ++i) slots[i] = elems[i];
+      }
     }
+    ret = fn(handle, slots[0], slots[1], slots[2], slots[3], slots[4],
+             slots[5], slots[6]);
   }
-  return fn(handle, slots[0], slots[1], slots[2], slots[3], slots[4],
-            slots[5], slots[6]);
+  int completed = td_bridge_complete(handle, event_no, args);
+  if (completed > 0 && td_task_on_ui_thread())
+    td_task_drain_ui_resumes();  // D-70 (ii) 同款
+  return ret;
 }
 
 static void td_panic(const char* kind, int32_t file_id, int32_t line) {
@@ -1300,6 +1390,53 @@ static char* td_jni_copy_string(void* env, void* jstr, int64_t* len_out) {
 }
 
 #ifdef __ANDROID__
+// Resolve the app's private files dir (Context.getFilesDir) and open
+// test-log.txt there (第 2 件). Every step is best-effort: any
+// failure leaves the file closed and logging stays logcat-only
+// (never crash, never log a failure line — the mirror is silent by
+// design). The returned path is validated (non-empty, absolute).
+static void td_log_file_init_from_context(void* env, void* activity) {
+  if (env == NULL || activity == NULL) return;
+  void* cls = td_jni_get_object_class(env, activity);
+  if (td_jni_failed(env, cls, "GetObjectClass (activity)")) return;
+  void* mid = td_jni_get_method_id(env, cls, "getFilesDir",
+                                   "()Ljava/io/File;");
+  if (td_jni_failed(env, mid, "GetMethodID Context.getFilesDir")) {
+    td_jni_delete_local_ref(env, cls);
+    return;
+  }
+  void* file = td_jni_call_object_method(env, activity, mid);
+  td_jni_delete_local_ref(env, cls);
+  if (file == NULL || td_jni_check_exception(env)) return;
+  void* file_cls = td_jni_get_object_class(env, file);
+  if (td_jni_failed(env, file_cls, "GetObjectClass (File)")) {
+    td_jni_delete_local_ref(env, file);
+    return;
+  }
+  void* amid = td_jni_get_method_id(env, file_cls, "getAbsolutePath",
+                                    "()Ljava/lang/String;");
+  if (td_jni_failed(env, amid, "GetMethodID File.getAbsolutePath")) {
+    td_jni_delete_local_ref(env, file_cls);
+    td_jni_delete_local_ref(env, file);
+    return;
+  }
+  void* path_jstr = td_jni_call_object_method(env, file, amid);
+  td_jni_delete_local_ref(env, file_cls);
+  td_jni_delete_local_ref(env, file);
+  if (path_jstr == NULL || td_jni_check_exception(env)) return;
+  int64_t len = 0;
+  char* dir = td_jni_copy_string(env, path_jstr, &len);
+  td_jni_delete_local_ref(env, path_jstr);
+  if (dir == NULL || len <= 0 || dir[0] != '/') {
+    if (dir != NULL) free(dir);
+    return;
+  }
+  td_log_file_open(dir);
+  free(dir);
+}
+#endif
+
+#ifdef __ANDROID__
 jint JNI_OnLoad(JavaVM* vm, void* reserved) {
   (void)reserved;
   g_td_java_vm = (void*)vm;
@@ -2060,6 +2197,14 @@ void td_input_init(void* activity) {
   } else {
     td_log(1, "jni vm missing: ANativeActivity->vm is NULL");
   }
+#ifdef __ANDROID__
+  // 第 2 件：尽早开测试日志文件（act->clazz 即 NativeActivity 的
+  // Context；拿不到 filesDir 时静默只走 logcat）。
+  if (act->clazz != NULL) {
+    void* ienv = td_jni_env();
+    if (ienv != NULL) td_log_file_init_from_context(ienv, act->clazz);
+  }
+#endif
   if (act->callbacks == NULL) return;
   // The backend wrapper assigns the same pair in emitted code; this
   // re-assignment is idempotent and keeps the runtime correct when
@@ -2111,6 +2256,10 @@ int32_t td_activity_init(void* env, void* activity) {
     td_log(1, "activity init: NULL env or activity");
     return 0;
   }
+#ifdef __ANDROID__
+  // 第 2 件：尽早开测试日志文件（拿不到 filesDir 时静默只走 logcat）。
+  td_log_file_init_from_context(env, activity);
+#endif
   if (g_td_java_vm == NULL) {
     td_log(1, "activity init: no JavaVM (JNI_OnLoad never ran)");
     return 0;
@@ -2633,6 +2782,17 @@ void td_on_broadcast(void* env, void* clazz, int64_t handle, void* action,
            action_text != NULL ? action_text->data : "");
     return;
   }
+  // D-INT-106：接收器表是进程级的，二次进入（同进程新 activity
+  // 实例）时旧条目仍指第一实例的句柄——2026-12-07 16:25:26 真机
+  // log：同 pid 第二次 init 打 "broadcast receiver already
+  // registered"，handle 已换。表只提供事件号，句柄取当前活动
+  // （W10 td_forwarder_handle 同款回退），分发才走到当前实例的
+  // 事件块与桥等待者表；无当前活动时（host 测试、init 前广播）
+  // 仍用表里句柄，行为不变。注意表不改指：第一实例回到前台时，
+  // 销毁第二实例会清空当前句柄（见 td_on_destroy），回退正好指
+  // 回第一实例。Java 侧接收器对象的 mNativeHandle 同样是旧的
+  // （创建时写死），但本函数本就忽略传入句柄，无影响。
+  if (g_td_activity_handle != NULL) fire_handle = g_td_activity_handle;
   TdArray* pack = td_make_pack(2);
   int64_t* slots = (int64_t*)pack->elems;
   slots[0] = (int64_t)(intptr_t)action_text;
@@ -4603,6 +4763,110 @@ int32_t td_unregister_receiver_action(void* handle,
   return 1;
 }
 
+// 第 3 件：发送广播（builtin 发送广播）。经当前 Activity 的
+// sendBroadcast 发出指定动作的 Intent；发送前 setPackage 为应用
+// 自己的包名（与 adb 命令的 -p 同款限定，不往外漏；包名取
+// Context.getPackageName）。Intent 是 framework 类（boot
+// classpath），FindClass 可见（D-INT-28 的限制只针对应用 DEX 类）。
+// 无事件号/请求码：操作数只 [接收者, 动作]，handle 本身不用（与
+// td_unregister_receiver_action 同款 (void)handle）。失败打 warn
+// 日志返 0；无 JNIEnv/无 Activity 时静默返 0（host 上即此路）。
+int32_t td_broadcast_send(void* handle, const TdString* action) {
+  (void)handle;
+  if (action == NULL || action->data == NULL) return 0;
+  char* action_bytes = td_cstr_from_td(action);
+  if (action_bytes == NULL) return 0;
+  td_log(0, "broadcast send %s", action_bytes);
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "broadcast send: no JNIEnv");
+    free(action_bytes);
+    return 0;
+  }
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
+    td_log(1, "broadcast send: no activity");
+    free(action_bytes);
+    return 0;
+  }
+  void* intent_cls = td_jni_find_class(env, "android/content/Intent");
+  if (td_jni_failed(env, intent_cls, "FindClass android/content/Intent")) {
+    free(action_bytes);
+    return 0;
+  }
+  void* ctor = td_jni_get_method_id(env, intent_cls, "<init>",
+                                    "(Ljava/lang/String;)V");
+  if (td_jni_failed(env, ctor, "GetMethodID Intent.<init>")) {
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  void* action_jstr = td_jni_new_string_utf(env, action_bytes);
+  if (action_jstr == NULL || td_jni_check_exception(env)) {
+    td_log(1, "broadcast send: NewStringUTF failed");
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  void* intent = td_jni_new_object1(env, intent_cls, ctor, action_jstr);
+  td_jni_delete_local_ref(env, action_jstr);
+  if (intent == NULL || td_jni_check_exception(env)) {
+    td_log(1, "broadcast send: new Intent failed");
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  // setPackage(包名）：包名取 Context.getPackageName()（Activity
+  // 自身的方法）。setPackage 返回 Intent 本身；只查异常。
+  void* act_cls = td_jni_get_object_class(env, activity);
+  if (td_jni_failed(env, act_cls, "GetObjectClass (activity)")) {
+    td_jni_delete_local_ref(env, intent);
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  void* pkg_mid = td_jni_get_method_id(env, act_cls, "getPackageName",
+                                       "()Ljava/lang/String;");
+  if (td_jni_failed(env, pkg_mid, "GetMethodID getPackageName")) {
+    td_jni_delete_local_ref(env, act_cls);
+    td_jni_delete_local_ref(env, intent);
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  void* pkg_jstr = td_jni_call_object_method(env, activity, pkg_mid);
+  if (pkg_jstr != NULL && !td_jni_check_exception(env)) {
+    void* set_pkg_mid =
+        td_jni_get_method_id(env, intent_cls, "setPackage",
+                             "(Ljava/lang/String;)Landroid/content/Intent;");
+    if (!td_jni_failed(env, set_pkg_mid, "GetMethodID Intent.setPackage"))
+      td_jni_call_object_method1(env, intent, set_pkg_mid, pkg_jstr);
+    td_jni_delete_local_ref(env, pkg_jstr);
+  }
+  // sendBroadcast(intent)：Context 上的 void 方法。
+  void* send_mid = td_jni_get_method_id(env, act_cls, "sendBroadcast",
+                                        "(Landroid/content/Intent;)V");
+  if (td_jni_failed(env, send_mid, "GetMethodID sendBroadcast")) {
+    td_jni_delete_local_ref(env, act_cls);
+    td_jni_delete_local_ref(env, intent);
+    td_jni_delete_local_ref(env, intent_cls);
+    free(action_bytes);
+    return 0;
+  }
+  td_jni_call_void_method1(env, activity, send_mid, intent);
+  td_jni_delete_local_ref(env, act_cls);
+  td_jni_delete_local_ref(env, intent);
+  td_jni_delete_local_ref(env, intent_cls);
+  if (td_jni_check_exception_logged(env, "sendBroadcast")) {
+    td_log(1, "broadcast send failed");
+    free(action_bytes);
+    return 0;
+  }
+  td_log(0, "broadcast send %s sent", action_bytes);
+  free(action_bytes);
+  return 1;
+}
+
 // Drop ALL receiver table entries (and the held global refs):
 // the shared clearing path for the destroy hook and the test reset.
 // The test reset does NOT unregister from the system (see
@@ -4685,6 +4949,9 @@ static void td_unregister_receiver(void* activity_obj) {
 // hook as the receiver unregister, C-8).
 // D-INT-80: `activity_obj` is the activity jobject (the Context),
 // not an ANativeActivity* — see td_unregister_receiver.
+// 前向声明（第 4 阶段 E6：桥等待者表定义在本文件后半；销毁时失败
+// 该 handle 的全部桥等待者，设计稿 §6.3）。
+static void td_bridge_fail_handle(void* handle);
 static void td_on_destroy(void* activity_obj) {
   // D-INT-64: only unregister the receiver when the instance being
   // destroyed owns the registration. A second entry in the same
@@ -4699,7 +4966,18 @@ static void td_on_destroy(void* activity_obj) {
   } else {
     td_log(0, "broadcast unregister skipped: receiver owned by another instance");
   }
+  // D-INT-106：销毁的是当前活动时，清空当前活动句柄——否则二次
+  // 进入后按 BACK 回到第一实例，广播仍会发往已销毁的第二实例
+  // （其事件表与桥等待者未清）。清空后 td_on_broadcast 回退到
+  // 接收器表里的第一实例句柄，正好是回到前台的实例。只清当前的：
+  // 后台实例被系统销毁时（前台是另一实例）不动——比较用的都是
+  // jobject（td_activity_jobject 与销毁参数同域）。
+  if (activity_obj == td_activity_jobject()) g_td_activity_handle = NULL;
   td_js_interface_release_all();
+  // 第 4 阶段 E6：销毁时该 handle 的全部桥等待者以通用码 1 失败并
+  // 摘除（设计稿 §6.3；C9“永不静默挂起”——销毁也不例外）。只管桥
+  // 表：权限/TTS 任务在销毁时的同样理论挂起不在本项范围。
+  td_bridge_fail_handle(activity_obj);
 }
 
 #ifdef __ANDROID__
@@ -4849,6 +5127,9 @@ struct TdTask {
   // registry_handle 为登记句柄（权限取请求码），registered 为是否在表。
   int64_t registry_handle;
   int registry_registered;
+  // 第 4 阶段 E3：桥等待者表的反向登记：任务终态时据此摘除桥条目
+  // （见 E6；本项只加字段与登记时置位，终态摘除是 E6 的事）。
+  int bridge_registered;
   // 挂起标志（D-62）：入口函数已 Suspend 返回、当前未在执行。由
   // td_task_run_entry 跑后清理 / td_task_finish 在入口返回后（任务
   // 仍 pending 时）置 1，由 run_entry 在调用入口前清 0；只在持
@@ -4896,6 +5177,9 @@ static void td_task_dedicated_enqueue(TdTask* t);
 // 前向声明（挂起任务登记表定义在本节后半；td_task_terminal_locked /
 // td_task_cancel 在终态时注销，见第 4 阶段 C9）。
 static void td_task_registry_remove_locked(int64_t handle);
+// 前向声明（桥等待者表定义在本节后半；td_task_terminal_locked /
+// td_task_cancel 在终态时摘除该任务的桥条目，见第 4 阶段 E6）。
+static void td_bridge_remove_task_locked(TdTask* t);
 // 前向声明（任务组通知函数定义在本节后半；三处终态转移点用）。
 static void td_task_group_on_member_terminal_locked(
     TdTask* member, TdWaiterNode** wake);
@@ -5080,6 +5364,13 @@ static void td_task_terminal_locked(TdTask* t, int32_t state, int32_t err_code,
     td_task_registry_remove_locked(t->registry_handle);
     t->registry_registered = 0;
   }
+  // 第 4 阶段 E6：终态时摘除该任务的全部桥等待者条目
+  // （bridge_registered 标志，与 registry_registered 注销同款；
+  // 设计稿 §6.1。调用方持 g_td_task_lock，桥表与任务状态同一把
+  // 锁，故可直接调 _locked 形态）。
+  if (t->bridge_registered) {
+    td_bridge_remove_task_locked(t);
+  }
   if (t->frame != NULL) {
     if (state == TD_TASK_STATE_OK) {
       // __result 在帧 +48（D-58：void T 也有 8 字节槽位，故总可读 8 字节）。
@@ -5160,6 +5451,12 @@ int32_t td_task_cancel(void* task) {
   if (t->registry_registered) {
     td_task_registry_remove_locked(t->registry_handle);
     t->registry_registered = 0;
+  }
+  // 第 4 阶段 E6：取消即终态，摘除该任务的全部桥等待者条目（同款；
+  // 设计稿 §6.1。取消后任务即已取消态，`等待` 它按既有语义传播
+  // 取消，不再挂起）。
+  if (t->bridge_registered) {
+    td_bridge_remove_task_locked(t);
   }
   if (t->frame != NULL) {
     td_frame_set_u8(t->frame, TD_TASK_FRAME_CANCELLED, 1);
@@ -5486,6 +5783,455 @@ int32_t td_task_on_ui_thread(void) {
               pthread_equal(pthread_self(), g_td_ui_thread);
   pthread_mutex_unlock(&g_td_sched_lock);
   return on_ui ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// 第 4 阶段 E3：事件 → 任务桥——桥等待者表（设计稿 §5.1/§5.2；决策
+// S4-E3 (a)；偏差 D-E1）。
+//
+// 表形态照抄 td_task_registry（固定 32 槽数组，随进程永生、不释放，
+// 与任务对象本身不回收同款；只由 g_td_task_lock 保护，与任务状态同
+// 一把锁，故终态转移点可直接调 _locked 形态——E6 用）。键是
+// (handle, event_no, filter) 三元组：handle 为活动句柄，event_no
+// 为 TD_EVENT_*，filter 为广播动作（TdString*，按内容比对；其余
+// 事件为空）。同一键可重复登记（S4-E5：同一事件两次调用是两个独立
+// 等待者）；满表时登记失败并打日志 "bridge table full"（不覆盖、
+// 不 panic——满表是运行期订阅过多，见 §5.1）。
+// ---------------------------------------------------------------------------
+
+typedef struct {
+  void* handle;
+  int32_t event_no;
+  const TdString* filter;  // 广播动作（借用指针，不持有）；其余事件 NULL
+  TdTask* task;
+  int32_t result_kind;  // TdBridgeResultKind：决定 E4 完成时调 E5 的
+                        // 哪个结果构造器（本项只留字段，不构造结果）
+  int32_t success_event;  // 监视的成功事件号（本项 = event_no）
+  int32_t fail_event;     // 监视的失败事件号（成对事件，E7 填；本项 = 0）
+  int in_use;
+} TdBridgeEntry;
+
+static TdBridgeEntry g_td_bridge_table[TD_BRIDGE_TABLE_MAX];
+
+// filter 比对（设计稿 §5.1）：两边都为空（非广播事件）时匹配；
+// 一边为空时不匹配；广播动作按内容比对（td_string_eq，D-INT-103
+// 的文本 == 按内容比——指针比对是错的）；空动作与 NULL 动作不匹配
+// 任何广播（空串 filter 视为无动作，不与任何到来的广播匹配）。
+static int td_bridge_filter_matches(const TdString* stored,
+                                    const TdString* query) {
+  if (stored == NULL && query == NULL) return 1;
+  if (stored == NULL || query == NULL) return 0;
+  if (stored->data == NULL || stored->len <= 0) return 0;
+  if (query->data == NULL || query->len <= 0) return 0;
+  return td_string_eq(stored, query);
+}
+
+static TdBridgeEntry* td_bridge_find_locked(void* handle, int32_t event_no,
+                                            const TdString* filter) {
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (!g_td_bridge_table[i].in_use) continue;
+    if (g_td_bridge_table[i].handle != handle) continue;
+    if (g_td_bridge_table[i].event_no != event_no) continue;
+    if (!td_bridge_filter_matches(g_td_bridge_table[i].filter, filter))
+      continue;
+    return &g_td_bridge_table[i];
+  }
+  return NULL;
+}
+
+static void td_bridge_remove_task_locked(TdTask* t) {
+  if (t == NULL) return;
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (g_td_bridge_table[i].in_use && g_td_bridge_table[i].task == t) {
+      g_td_bridge_table[i].in_use = 0;
+      g_td_bridge_table[i].handle = NULL;
+      g_td_bridge_table[i].filter = NULL;
+      g_td_bridge_table[i].task = NULL;
+    }
+  }
+  t->bridge_registered = 0;
+}
+
+int td_bridge_register(void* handle, int32_t event_no,
+                       const TdString* filter, void* task,
+                       int32_t result_kind, int32_t fail_event_no) {
+  if (task == NULL) return 0;
+  TdTask* t = (TdTask*)task;
+  pthread_mutex_lock(&g_td_task_lock);
+  // 重复登记是合法的（S4-E5：同一事件两次调用是两个独立等待者），
+  // 故不查重复、只找空槽；满表时拒绝（不覆盖已有条目——覆盖会使先
+  // 登记的任务永挂起；调用方须使本次任务失败，见 td_bridge_next_*）。
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (!g_td_bridge_table[i].in_use) {
+      g_td_bridge_table[i].in_use = 1;
+      g_td_bridge_table[i].handle = handle;
+      g_td_bridge_table[i].event_no = event_no;
+      g_td_bridge_table[i].filter = filter;
+      g_td_bridge_table[i].task = t;
+      g_td_bridge_table[i].result_kind = result_kind;
+      g_td_bridge_table[i].success_event = event_no;
+      g_td_bridge_table[i].fail_event = fail_event_no;
+      t->bridge_registered = 1;
+      pthread_mutex_unlock(&g_td_task_lock);
+      return 1;
+    }
+  }
+  td_log(1, "bridge table full (%d entries)", TD_BRIDGE_TABLE_MAX);
+  pthread_mutex_unlock(&g_td_task_lock);
+  return 0;
+}
+
+void* td_bridge_lookup(void* handle, int32_t event_no,
+                       const TdString* filter) {
+  pthread_mutex_lock(&g_td_task_lock);
+  TdBridgeEntry* e = td_bridge_find_locked(handle, event_no, filter);
+  void* out = e != NULL ? (void*)e->task : NULL;
+  pthread_mutex_unlock(&g_td_task_lock);
+  return out;
+}
+
+void td_bridge_remove_task(void* task) {
+  pthread_mutex_lock(&g_td_task_lock);
+  td_bridge_remove_task_locked((TdTask*)task);
+  pthread_mutex_unlock(&g_td_task_lock);
+}
+
+// 第 4 阶段 E6：销毁时失败该 handle 的全部桥等待者（设计稿 §6.3；
+// 决策 S4-E4 (a)；C9“永不静默挂起”——销毁也不例外）。
+//
+// 先持 g_td_task_lock 快照并摘除全部匹配条目（清各任务的
+// bridge_registered 标志——只当该任务在表中已无其它条目，与
+// td_bridge_remove_index_locked 同款核对），再在锁外逐个以通用码 1
+// 失败：td_task_fail 自取 g_td_task_lock，须在锁外调。失败经终态转
+// 移又会走桥摘除（条目已摘、标志已清，是无操作）。其它 handle 的
+// 条目原样不动。只管桥表：权限/TTS 任务在销毁时的同样理论挂起不
+// 在本项范围。handle 为 NULL 时无操作（td_on_destroy 的空活动同款）。
+static void td_bridge_fail_handle(void* handle) {
+  if (handle == NULL) return;
+  void* tasks[TD_BRIDGE_TABLE_MAX];
+  int n = 0;
+  pthread_mutex_lock(&g_td_task_lock);
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (!g_td_bridge_table[i].in_use) continue;
+    if (g_td_bridge_table[i].handle != handle) continue;
+    TdTask* t = g_td_bridge_table[i].task;
+    g_td_bridge_table[i].in_use = 0;
+    g_td_bridge_table[i].handle = NULL;
+    g_td_bridge_table[i].filter = NULL;
+    g_td_bridge_table[i].task = NULL;
+    if (t == NULL) continue;
+    int seen = 0;
+    for (int j = 0; j < n; ++j) {
+      if (tasks[j] == t) { seen = 1; break; }
+    }
+    if (!seen) tasks[n++] = t;
+  }
+  for (int j = 0; j < n; ++j) {
+    TdTask* t = (TdTask*)tasks[j];
+    int still = 0;
+    for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+      if (g_td_bridge_table[i].in_use && g_td_bridge_table[i].task == t) {
+        still = 1;
+        break;
+      }
+    }
+    if (!still) t->bridge_registered = 0;
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
+  for (int j = 0; j < n; ++j) td_task_fail(tasks[j], 1, NULL);
+}
+
+void td_test_reset_bridge(void) {
+  pthread_mutex_lock(&g_td_task_lock);
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (!g_td_bridge_table[i].in_use) continue;
+    TdTask* t = g_td_bridge_table[i].task;
+    g_td_bridge_table[i].in_use = 0;
+    g_td_bridge_table[i].handle = NULL;
+    g_td_bridge_table[i].filter = NULL;
+    g_td_bridge_table[i].task = NULL;
+    if (t != NULL) t->bridge_registered = 0;
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
+}
+
+// 快照条目（完成循环用）：表下标用于摘除时核对身份（快照与摘除之间
+// 该槽可能已被另一登记复用，只凭下标摘会摘错条目）。
+typedef struct {
+  TdTask* task;
+  int32_t result_kind;
+  int table_index;
+  int is_fail;  // E7：本次到达的是该条目的失败事件（fail_event）
+} TdBridgeSnapshot;
+
+// 摘除快照指向的条目（调用方持 g_td_task_lock）：下标处须仍是同一
+// 任务的在表条目才摘；该任务若无其它在表条目，清 bridge_registered
+// （E6 终态摘除用；留 stale 标志会让终态转移多扫一次空表）。
+static void td_bridge_remove_index_locked(int idx, TdTask* task) {
+  if (task == NULL || idx < 0 || idx >= TD_BRIDGE_TABLE_MAX) return;
+  TdBridgeEntry* e = &g_td_bridge_table[idx];
+  if (!e->in_use || e->task != task) return;
+  e->in_use = 0;
+  e->handle = NULL;
+  e->filter = NULL;
+  e->task = NULL;
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (g_td_bridge_table[i].in_use && g_td_bridge_table[i].task == task)
+      return;
+  }
+  task->bridge_registered = 0;
+}
+
+// 第 4 阶段 E4：事件 → 任务桥——完成点（设计稿 §5.4/§5.5；决策
+// S4-E3 (a)、S4-E6 (a)；R-E2 两段分离）。
+//
+// td_bridge_complete(handle, event_no, pack)：完成本次事件的全部桥
+// 等待者，返回完成数（成功与失败都计入——失败的等待者同样有恢复段
+// 待排空，td_event_fire 凭此数条件排空）。成功事件（event_no 与条
+// 目的 success_event 相等）按 result_kind 调 E5 构造器完成任务；
+// 失败事件（event_no 与条目的 fail_event 相等，如网页加载失败 11，
+// E7 成对事件）以失败完成任务：错误码取失败事件的错误码参数
+// （pack[1]，原样透传，不映射，R-E7），错误信息取描述参数
+// （pack[2]）；失败事件号为空（0）的条目只响应成功事件。成功与失
+// 败到达时条目都摘除（一次性）。完成是两段分离的第一段：
+// 先快照、逐个完成（调 td_task_complete_with_result / td_task_fail，
+// 只入队不执行段），排空由调用点（td_event_fire）条件触发——本函数
+// 内绝不排空（R-E2：排空会同步执行恢复段，恢复段里可能取消另一等
+// 待者或新订阅同一事件；先全部完成、再排空，等待者列表才稳定）。
+//   快照：持 g_td_task_lock 扫表，匹配 (handle, success_event 或
+//     fail_event, filter) 的条目全拷进本地快照（至多 32 条，订阅顺
+//     序 = 表顺序，即 FIFO，先订阅的先完成，S4-E5）；快照只读表，
+//     不摘条目。同一条目成功与失败事件号相同时（本批无此情形）成
+//     功优先。
+//   逐个完成：对快照的每一条，先查任务状态——已终态（取消/完成/
+//     失败）的跳过并摘除（§6.1 懒性防线；E6 的终态摘除是主路径）；
+//     否则成功事件按 result_kind 调 E5 构造器（单字段直接位模式；
+//     触摸/广播每等待者各得一份新构造的结果对象，S4-E5）完成任务，
+//     失败事件以事件自带的错误码/描述失败任务，完成后摘除条目
+//     （一次性）。完成数计真正到达终态的任务（完成与终态检查之间
+//     的竞态取消会使 complete/fail 成为无操作，不计入）。
+//   广播 filter：到来的动作取 pack[0]，按内容比对（E3 已定规则；
+//     空/NULL 动作不匹配任何广播）；其余事件无 filter，query 取 NULL。
+//   pack 为 NULL 时各槽为 0（td_event_fire 同款）；多于 7 槽只取前 7。
+int td_bridge_complete(void* handle, int32_t event_no, void* args) {
+  if (handle == NULL) return 0;
+  int64_t slots[TD_EVENT_MAX_ARGS] = {0, 0, 0, 0, 0, 0, 0};
+  int64_t n = 0;
+  if (args != NULL) {
+    const TdArray* pack = (const TdArray*)args;
+    n = pack->len;
+    if (n < 0) n = 0;
+    if (n > TD_EVENT_MAX_ARGS) n = TD_EVENT_MAX_ARGS;
+    if (n > 0) {
+      const int64_t* elems = (const int64_t*)pack->elems;
+      for (int64_t i = 0; i < n; ++i) slots[i] = elems[i];
+    }
+  }
+  // 广播才有动作过滤：到来的动作是 pack[0]；其余事件的 filter 为
+  // 空，query 保持 NULL（两边都空才匹配；若把按键码之类的槽值当
+  // query 传，会使 filter 为空的条目误判为不匹配）。
+  const TdString* query = NULL;
+  if (event_no == TD_EVENT_BROADCAST && n >= 1)
+    query = (const TdString*)(intptr_t)slots[0];
+
+  TdBridgeSnapshot snap[TD_BRIDGE_TABLE_MAX];
+  int snap_count = 0;
+  pthread_mutex_lock(&g_td_task_lock);
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    TdBridgeEntry* e = &g_td_bridge_table[i];
+    if (!e->in_use) continue;
+    if (e->handle != handle) continue;
+    // E7 成对事件：成功事件号或失败事件号任一匹配即快照；成功与
+    // 失败同号时成功优先（本批无此情形）。
+    int is_fail = 0;
+    if (e->success_event == event_no) {
+      is_fail = 0;
+    } else if (e->fail_event != 0 && e->fail_event == event_no) {
+      is_fail = 1;
+    } else {
+      continue;
+    }
+    if (!td_bridge_filter_matches(e->filter, query)) continue;
+    snap[snap_count].task = e->task;
+    snap[snap_count].result_kind = e->result_kind;
+    snap[snap_count].table_index = i;
+    snap[snap_count].is_fail = is_fail;
+    ++snap_count;
+  }
+  pthread_mutex_unlock(&g_td_task_lock);
+
+  int completed = 0;
+  for (int i = 0; i < snap_count; ++i) {
+    TdTask* t = snap[i].task;
+    if (t == NULL) continue;
+    if (td_task_state(t) != TD_TASK_STATE_PENDING) {
+      // 已终态：跳过并摘除（§6.1 懒性防线）。
+      pthread_mutex_lock(&g_td_task_lock);
+      td_bridge_remove_index_locked(snap[i].table_index, t);
+      pthread_mutex_unlock(&g_td_task_lock);
+      continue;
+    }
+    if (snap[i].is_fail) {
+      // E7 成对事件的失败分支：错误码取失败事件的错误码参数
+      // （pack[1]，原样透传，不映射，R-E7），错误信息取描述参数
+      // （pack[2]，可为 NULL——td_task_fail 接受 NULL 信息）。
+      td_task_fail(t, (int32_t)slots[1],
+                   (const TdString*)(intptr_t)slots[2]);
+      pthread_mutex_lock(&g_td_task_lock);
+      td_bridge_remove_index_locked(snap[i].table_index, t);
+      pthread_mutex_unlock(&g_td_task_lock);
+      if (td_task_state(t) == TD_TASK_STATE_FAILED) ++completed;
+      continue;
+    }
+    int64_t result_bits = 0;
+    switch (snap[i].result_kind) {
+      case TD_BRIDGE_RESULT_INT:
+        result_bits = td_bridge_result_key(slots[0]);
+        break;
+      case TD_BRIDGE_RESULT_TOUCH: {
+        void* obj = td_bridge_result_touch(slots[0], slots[1]);
+        result_bits = (int64_t)(intptr_t)obj;
+        break;
+      }
+      case TD_BRIDGE_RESULT_BROADCAST: {
+        // 结果动作/意图取事件载荷 pack[0]/pack[1]（设计稿 §3.2：
+        // 动作即过滤值回显，与 filter 内容相等；意图与事件块收到
+        // 的是同一份，帧内有效，D-78）。
+        void* obj = td_bridge_result_broadcast(
+            (const TdString*)(intptr_t)slots[0], (void*)(intptr_t)slots[1]);
+        result_bits = (int64_t)(intptr_t)obj;
+        break;
+      }
+      case TD_BRIDGE_RESULT_TEXT:
+        result_bits = td_bridge_result_page(
+            (const TdString*)(intptr_t)slots[0]);
+        break;
+      default:
+        break;
+    }
+    td_task_complete_with_result(t, result_bits);
+    pthread_mutex_lock(&g_td_task_lock);
+    td_bridge_remove_index_locked(snap[i].table_index, t);
+    pthread_mutex_unlock(&g_td_task_lock);
+    if (td_task_state(t) == TD_TASK_STATE_OK) ++completed;
+  }
+  return completed;
+}
+
+// 6 个桥入口的公共登记段（设计稿 §5.2 步骤 1–2，与
+// td_request_permission_task 同款顺序）：建占位任务（归属按 S4-C3
+// (a1) 以调用点当前线程为准，td_task_new_platform 同款）→ 登记进
+// 桥表。满表时任务立即以通用码 1 失败（C9 先例：登记失败 → 任务失
+// 败，永不静默挂起），返回任务。完成路径是 E4 的事：此处不写完成逻辑。
+// fail_event_no：E7 成对事件的失败事件号（本批只有网页加载一对，
+// 其余入口传 0）。
+static void* td_bridge_next_register(void* handle, int32_t event_no,
+                                     const TdString* filter,
+                                     int32_t result_kind,
+                                     int32_t fail_event_no) {
+  if (handle == NULL) return NULL;
+  void* task = td_task_new_platform();
+  if (task == NULL) return NULL;
+  if (!td_bridge_register(handle, event_no, filter, task, result_kind,
+                          fail_event_no)) {
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  return task;
+}
+
+void* td_bridge_next_key_down(void* handle) {
+  return td_bridge_next_register(handle, TD_EVENT_KEY_DOWN, NULL,
+                                 TD_BRIDGE_RESULT_INT, 0);
+}
+
+void* td_bridge_next_key_up(void* handle) {
+  return td_bridge_next_register(handle, TD_EVENT_KEY_UP, NULL,
+                                 TD_BRIDGE_RESULT_INT, 0);
+}
+
+void* td_bridge_next_touch_down(void* handle) {
+  return td_bridge_next_register(handle, TD_EVENT_TOUCH_DOWN, NULL,
+                                 TD_BRIDGE_RESULT_TOUCH, 0);
+}
+
+void* td_bridge_next_touch_up(void* handle) {
+  return td_bridge_next_register(handle, TD_EVENT_TOUCH_UP, NULL,
+                                 TD_BRIDGE_RESULT_TOUCH, 0);
+}
+
+void* td_bridge_next_broadcast(void* handle, const TdString* action) {
+  void* task = td_bridge_next_register(handle, TD_EVENT_BROADCAST,
+                                       action, TD_BRIDGE_RESULT_BROADCAST,
+                                       0);
+  if (task == NULL) return NULL;
+  if (td_task_state(task) != TD_TASK_STATE_PENDING) return task;
+  // 设计稿 §5.2 步骤 3：查动作是否已注册接收器（td_receiver_lookup）
+  // ——未注册时回调永不到达，任务立即以通用码 1 失败（与 C9“申请发
+  // 不出去 → 任务失败”同款），不静默挂起；失败前先摘除刚登记的桥
+  // 条目（终态摘除是 E6 的事，本项入口的失败路径须自己摘干净）。
+  const char* action_text =
+      (action != NULL && action->data != NULL) ? action->data : NULL;
+  if (!td_receiver_lookup(action_text, NULL, NULL)) {
+    td_bridge_remove_task(task);
+    td_task_fail(task, 1, NULL);
+  }
+  return task;
+}
+
+void* td_bridge_next_page_finished(void* handle) {
+  // E7 成对事件：本条目同时监视网页加载失败（11）——失败到达时
+  // 任务以事件自带的错误码/描述失败（R-E7，原样透传）。
+  return td_bridge_next_register(handle, TD_EVENT_PAGE_FINISHED, NULL,
+                                 TD_BRIDGE_RESULT_TEXT,
+                                 TD_EVENT_PAGE_ERROR);
+}
+
+// ---------------------------------------------------------------------------
+// 第 4 阶段 E5：事件 → 任务桥——结果构造（设计稿 §3.2/§5.3；决策
+// S4-E1 (a)；布局冻结契约见 DEVIATIONS.md D-78）。
+//
+// 每事件一个构造器，照 td_permission_result_new 先例（D-69）：按已知
+// 布局常量构造结果对象（虚表 @0、字段按声明顺序排布，对象永生、虚表
+// NULL）。单字段事件（按键、网页加载）不构造对象：结果直接以 int64
+// 位模式返回，由完成点经 td_task_complete_with_result 完成（与
+// td_task_dispatch_permission_result 同款）。
+// ---------------------------------------------------------------------------
+
+// 按键：单字段事件，不构造对象——结果位模式即按键码本身。
+int64_t td_bridge_result_key(int64_t code) { return code; }
+
+void* td_bridge_result_touch(int64_t x, int64_t y) {
+  // D-INT-105：整数 是 I32（4 字节），编译器布局为 x @8、y @12、对象
+  // 大小 16；按 int32 写。入参仍为 int64_t（事件 pack 槽的位宽），截断
+  // 须显式（坐标来自 Android 触摸事件，int32 足够；超范围值截断，见
+  // D-78 布局冻结契约）。旧实现按 int64 写 @8/@16，y 落到编译器不读
+  // 的 @16，#12 读到 x 的高 32 位、恒为 0。
+  int32_t xi = (int32_t)x;
+  int32_t yi = (int32_t)y;
+  char* obj = (char*)td_alloc(TD_TOUCH_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_TOUCH_RESULT_SIZE);
+  memcpy(obj + TD_TOUCH_RESULT_X_OFF, &xi, sizeof(xi));
+  memcpy(obj + TD_TOUCH_RESULT_Y_OFF, &yi, sizeof(yi));
+  // V-E2 精确坐标的判定依据：等待者将收到的坐标（与 dispatch touch 行
+  // 交叉核对，±20px 内算一致）。
+  td_log(0, "bridge touch result x=%d y=%d", (int)xi, (int)yi);
+  return obj;
+}
+
+void* td_bridge_result_broadcast(const TdString* action, void* intent) {
+  char* obj = (char*)td_alloc(TD_BROADCAST_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_BROADCAST_RESULT_SIZE);
+  memcpy(obj + TD_BROADCAST_RESULT_ACTION_OFF, &action, sizeof(action));
+  memcpy(obj + TD_BROADCAST_RESULT_INTENT_OFF, &intent, sizeof(intent));
+  return obj;
+}
+
+// 网页加载完毕：单字段事件，不构造对象——结果位模式即网址（文本）指针。
+int64_t td_bridge_result_page(const TdString* url) {
+  return (int64_t)(intptr_t)url;
 }
 
 // ---------------------------------------------------------------------------

@@ -3872,11 +3872,22 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
 
   // 权限/广播/活动返回内置调用（W5/W6）：通用内置路径只传显式实参，但这
   // 些内置须另传接收者句柄与隐藏参数（事件号；请求权限/启动活动并等待
-  // 返回另传请求码），运行时靠它们查请求表/接收器表。操作数 = [接收者,
-  // 显式实参..., 事件号(, 请求码)]；签名按实际操作数类型现拼（ir_verify
-  // 要求操作数与签名逐项一致，类型须逐项相等）。启动活动并等待返回的
-  // 请求码已由 sema 决议进 builtin_request_code，filled_args 里的用户
-  // 实参已在 sema 去掉，这里只剩意图一个显式实参。
+  // 返回另传请求码）。操作数 = [接收者, 显式实参..., 事件号(, 请求码)]；
+  // 签名按实际操作数类型现拼（ir_verify 要求操作数与签名逐项一致，类型
+  // 须逐项相等）。启动活动并等待返回的请求码已由 sema 决议进
+  // builtin_request_code，filled_args 里的用户实参已在 sema 去掉，这里
+  // 只剩意图一个显式实参。
+  // 第 4 阶段 E2-FIX（设计稿 §3.3）：桥方法 td_bridge_next_* 同款进本
+  // 分支、只另传接收者句柄——入口即知事件号与结果构造器，不传事件号/
+  // 请求码；操作数 = [接收者, 显式实参...]（广播的动作随显式实参走，
+  // 仍按文本传，sema 已做类型检查）。
+  bool is_bridge_builtin =
+      e.builtin_name == "td_bridge_next_key_down" ||
+      e.builtin_name == "td_bridge_next_key_up" ||
+      e.builtin_name == "td_bridge_next_touch_down" ||
+      e.builtin_name == "td_bridge_next_touch_up" ||
+      e.builtin_name == "td_bridge_next_broadcast" ||
+      e.builtin_name == "td_bridge_next_page_finished";
   if (e.is_builtin &&
       (e.builtin_name == "td_request_permission" ||
        // 第 4 阶段 C9：任务形态同款操作数 [接收者, 权限名, 事件号,
@@ -3889,7 +3900,11 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
        // 由运行时按朗读序号分配）；其余与上同款（DEX 内 fail-closed）。
        e.builtin_name == "td_tts_speak_task" ||
        e.builtin_name == "td_register_receiver" ||
-       e.builtin_name == "td_start_activity_for_result")) {
+       // 第 3 件：发送广播（操作数 [接收者, 动作]，无事件号/请求码；
+       // 发送不需新载体类，不进 is_carrier_trigger_builtin）。
+       e.builtin_name == "td_broadcast_send" ||
+       e.builtin_name == "td_start_activity_for_result" ||
+       is_bridge_builtin)) {
     if (e.object == nullptr) {
       error(e.range, "内部错误：权限/广播内置调用缺少接收者");
       return IrValue{};
@@ -3915,9 +3930,11 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
       if (failed_) return IrValue{};
       call.operands.push_back(v);
     }
-    // td_tts_speak_task 不带事件号/请求码（见上）；其余四名带事件号，
-    // 其中三名另带请求码。
-    if (e.builtin_name != "td_tts_speak_task")
+    // td_tts_speak_task、6 个桥方法与 td_broadcast_send 不带事件号/
+    // 请求码（TTS 见上；桥方法入口即知事件号，见设计稿 §3.3；发送
+    // 广播无事件可等）；其余四名带事件号，其中三名另带请求码。
+    if (e.builtin_name != "td_tts_speak_task" && !is_bridge_builtin &&
+        e.builtin_name != "td_broadcast_send")
       call.operands.push_back(
           const_int(e.builtin_event_no, i32_type(), e.range));
     if (e.builtin_name == "td_request_permission" ||

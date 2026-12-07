@@ -46,6 +46,11 @@ ALLOWED_UNDEFINED = {
     # __vsnprintf_chk 同类，皆为 libc 的 fortify 包装；NDK 链接时
     # bionic 同样提供）。
     "__snprintf_chk",
+    # 第 2 件：测试日志镜像写文件用 fopen/fclose（打开/关闭
+    # test-log.txt）与 clock_gettime/localtime_r（每行时间戳
+    # HH:MM:SS.mmm，本地 wall clock）；四者皆为纯 libc 调用，
+    # bionic（minSdk 26）与 glibc 均提供，与已列的 stdio 同类。
+    "fopen", "fclose", "clock_gettime", "localtime_r",
     "_ITM_deregisterTMCloneTable", "_ITM_registerTMCloneTable",
     "__gmon_start__", "__cxa_finalize",
     "ALooper_forThread", "ALooper_prepare",

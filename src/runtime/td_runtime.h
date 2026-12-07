@@ -628,6 +628,10 @@ int32_t td_register_receiver(void* handle, const TdString* action,
                              int32_t event_no);
 int32_t td_unregister_receiver_action(void* handle,
                                       const TdString* action);
+//   td_broadcast_send(handle, action): （第 3 件）经当前 Activity
+//     的 sendBroadcast 发出指定动作的 Intent；发送前 setPackage 为
+//     应用自己的包名（不往外漏）。无事件号/请求码。失败返 0。
+int32_t td_broadcast_send(void* handle, const TdString* action);
 int32_t td_start_activity_for_result(void* handle, void* intent,
                                      int32_t event_no,
                                      int32_t request_code);
@@ -771,6 +775,116 @@ void td_task_registry_remove(int64_t handle);
 void* td_task_new_platform(void);
 void td_task_complete_with_result(void* task, int64_t result_bits);
 int32_t td_task_on_ui_thread(void);
+
+// 第 4 阶段 E3：事件 → 任务桥——桥等待者表（设计稿
+// stage4/STAGE4-EVENT-BRIDGE-DESIGN.md §5.1/§5.2；决策 S4-E3 (a)；
+// 偏差 D-E1：表容量 32 与满表行为是本设计新定）。
+//
+// 桥等待者表：固定 32 条数组，键为 (handle, event_no, filter)
+// 三元组——与 td_task_registry 的裸 int64 句柄键不同（filter 是
+// 字符串、编不进 int64），故另建一张表、不复用登记表。每条：活动
+// 句柄、事件号、过滤（广播动作为 TdString*，按内容比对；其余事件
+// 为空）、占位任务指针（td_task_new_platform() 建）、结果种别
+// （决定完成时调 E5 的哪个结果构造器）、监视事件集（成功事件号与
+// 失败事件号；本批只有网页加载一对有失败事件（E7：
+// 下一次网页加载完毕 的 fail_event = 网页加载失败 11），其余条目的
+// 失败事件号为空 = 0）。
+// filter 比对（§5.1）：广播动作按内容比对（td_string_eq，
+// D-INT-103）；两边都为空（非广播事件）时匹配；空动作与 NULL 动作
+// 不匹配任何广播。同一键可重复登记（S4-E5：同一事件两次调用是两
+// 个独立等待者）；满表时登记失败并打日志 "bridge table full"（不
+// 覆盖、不 panic——满表是运行期订阅过多，不是编译器 bug；调用方须
+// 使任务以通用码 1 失败，见 td_bridge_next_*）。
+//   td_bridge_register(handle, event_no, filter, task, result_kind,
+//     fail_event_no)：登记一条，1 成功 / 0 满（task 为 NULL 时 0）；
+//     成功时任务记 bridge_registered = 1（E6 终态摘除用）。
+//   td_bridge_lookup(handle, event_no, filter)：按三元组查，返回首
+//     条匹配的任务指针，未登记时 NULL（重复登记时返回首条）。
+//   td_bridge_remove_task(task)：摘掉该任务的全部桥条目并清标志
+//     （未登记时无操作；E6 终态摘除与入口的失败路径用）。
+//   第 4 阶段 E6（设计稿 §6.1/§6.3；决策 S4-E4 (a)）：任务终态时
+//     （完成/失败/取消——td_task_terminal_locked 与 td_task_cancel
+//     内）按 bridge_registered 标志摘除该任务的全部桥条目，与
+//     registry_registered 注销同款；活动销毁时（td_on_destroy 路径）
+//     该 handle 的全部桥等待者以通用码 1 失败并摘除，其它 handle
+//     的等待者不受影响；只管桥表，不管权限/TTS 任务。
+//   td_bridge_complete(handle, event_no, pack)：E4 完成点（设计稿
+//     §5.4/§5.5；决策 S4-E3 (a)、S4-E6 (a)；E7 成对事件）：按
+//     (handle, event_no) 快照全部匹配等待者（广播须 filter 内容比
+//     对，空/NULL 动作不匹配——E3 已定规则），逐个完成并摘除（一
+//     次性），返回完成数（成功与失败都计入——失败的等待者同样有恢
+//     复段待排空）。成功事件（event_no 与条目的 success_event 相
+//     等）按 result_kind 调 E5 构造器完成任务；失败事件（event_no
+//     与条目的 fail_event 相等，如网页加载失败 11）以失败完成任务：
+//     错误码取失败事件的错误码参数（pack[1]，原样透传，不映射，
+//     R-E7），错误信息取描述参数（pack[2]）；失败事件号为空（0）
+//     的条目只响应成功事件。已终态任务跳过并摘除（§6.1 懒性防线）。
+//     结果按 result_kind 调 E5 构造器（单字段直接位模式）；完成只
+//     入队不执行段，排空由调用点（td_event_fire）条件触发——本函数
+//     内绝不排空（R-E2 两段分离）。
+//   td_bridge_next_key_down / _key_up / _touch_down / _touch_up /
+//     _broadcast / _page_finished：6 个桥入口（每桥方法一个 C 入口，
+//     入口即知事件号与结果种别；设计稿 §3.3，与
+//     td_request_permission_task 同款顺序）：建占位任务（归属按
+//     S4-C3 (a1) 以调用点当前线程为准）→ 登记进桥表（满 → 任务立即
+//     以通用码 1 失败，返回任务）→ 广播桥查动作是否已注册接收器
+//     （td_receiver_lookup；未注册 → 摘除条目、任务立即以通用码 1
+//     失败，返回任务）→ 返回任务。handle 为 NULL 时返回 NULL（不建
+//     任务；C9 同款）。下一次网页加载完毕 登记时 fail_event 置
+//     TD_EVENT_PAGE_ERROR（E7 成对事件），其余 5 个入口的 fail_event
+//     为空（0）。完成路径是 E4 的事：本项入口内不写完成逻辑。
+//   td_test_reset_bridge()：测试专用复位：清空桥表（并清各任务的
+//     bridge_registered 标志）；不碰 td_task_registry。
+#define TD_BRIDGE_TABLE_MAX 32
+typedef enum {
+  TD_BRIDGE_RESULT_INT = 1,       // 按键按下/抬起：结果即按键码（整数）
+  TD_BRIDGE_RESULT_TOUCH = 2,     // 触摸按下/抬起：触摸结果（E5 构造）
+  TD_BRIDGE_RESULT_BROADCAST = 3, // 获得广播：广播结果（E5 构造）
+  TD_BRIDGE_RESULT_TEXT = 4       // 网页加载完毕：结果即网址（文本）
+} TdBridgeResultKind;
+int td_bridge_register(void* handle, int32_t event_no,
+                       const TdString* filter, void* task,
+                       int32_t result_kind, int32_t fail_event_no);
+void* td_bridge_lookup(void* handle, int32_t event_no,
+                       const TdString* filter);
+void td_bridge_remove_task(void* task);
+int td_bridge_complete(void* handle, int32_t event_no, void* args);
+void* td_bridge_next_key_down(void* handle);
+void* td_bridge_next_key_up(void* handle);
+void* td_bridge_next_touch_down(void* handle);
+void* td_bridge_next_touch_up(void* handle);
+void* td_bridge_next_broadcast(void* handle, const TdString* action);
+void* td_bridge_next_page_finished(void* handle);
+void td_test_reset_bridge(void);
+
+// 第 4 阶段 E5：事件 → 任务桥——结果构造（设计稿 §3.2/§5.3；决策
+// S4-E1 (a)；布局冻结契约见 DEVIATIONS.md D-78）。
+//
+// 布局已冻结（与 stdlib/桥接.t 的头注释一致；字段顺序与类型一经定稿
+// 不得改，否则运行时构造与编译器布局错位）：
+//   触摸结果：虚表 @0、x @8（整数）、y @12（整数）、对象大小 16；
+//   广播结果：虚表 @0、动作 @8（文本）、意图 @16（Intent）、对象大小 24。
+// D-INT-105 订正：触摸结果 的 y 是 @12 不是 @16、大小是 16 不是 24——
+// 整数 是 I32（4 字节），编译器布局为 x @8、y @12（layout_for：偏移从 8
+// 起、逐字段 align_up + type_size_bytes；I32 对齐/大小均为 4）。旧常量
+// 按 int64 排布（y @16、大小 24），运行时把 y 写到 @16，编译器在 #12
+// 读到的是 x 那个 int64 的高 32 位、小正数恒为 0，致 结果.y 恒为 0。
+// 构造器照 td_permission_result_new 先例（D-69）：td_alloc + 按已知
+// 布局常量填字段，对象永生、虚表 NULL（结果类无方法，字段访问不读虚表）。
+// 单字段事件不构造对象：td_bridge_result_key / td_bridge_result_page
+// 只返回 int64 位模式本身（按键码 / 网址指针），由 E4 的完成点经
+// td_task_complete_with_result 完成（与 td_task_dispatch_permission_result
+// 同款）。广播结果.意图 是分发时 JNI 局部引用原样进槽（帧内有效，见 D-78）。
+#define TD_TOUCH_RESULT_SIZE 16
+#define TD_TOUCH_RESULT_X_OFF 8
+#define TD_TOUCH_RESULT_Y_OFF 12
+#define TD_BROADCAST_RESULT_SIZE 24
+#define TD_BROADCAST_RESULT_ACTION_OFF 8
+#define TD_BROADCAST_RESULT_INTENT_OFF 16
+int64_t td_bridge_result_key(int64_t code);
+void* td_bridge_result_touch(int64_t x, int64_t y);
+void* td_bridge_result_broadcast(const TdString* action, void* intent);
+int64_t td_bridge_result_page(const TdString* url);
 
 // 权限结果 对象布局（stdlib/权限.t 的类 权限结果；§4.4 对象布局：
 // 虚表指针 @0、字段按声明顺序顺排、大小补齐到 8）：
@@ -934,6 +1048,13 @@ void td_test_reset_jni(void);
 // (td_activity_init only, no ANativeActivity). Never called by app
 // code.
 void td_test_reset_activity(void);
+
+// Test-only: open the test-log mirror in an explicit directory (host
+// tests have no Context/filesDir; 第 2 件). Same truncate semantics
+// as the device path. Close it with td_test_log_close when done.
+// Never called by app code.
+void td_test_log_init_with_dir(const char* dir);
+void td_test_log_close(void);
 
 #ifdef __cplusplus
 }

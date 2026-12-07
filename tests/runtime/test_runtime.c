@@ -22,12 +22,47 @@
 // last because it fills the 16-slot table.
 //
 // Usage: test_runtime   (prints "runtime: N passed, M failed")
+//
+// 第 4 阶段 E9：桥单测汇总（设计稿 §11.1；无新诊断码，见 S4-E7 (a)）。
+// E3–E7 的 5 个桥单测全部注册进 main()（顺序 E3 → E4 → E5 → E6 → E7，
+// 各函数首尾均复位任务/桥表/接收器，互不依赖）；下表是 §11.1 的九节
+// 逐节落点（节后括号为函数内小节）：
+//   登记         E3 §A（6 入口各登记、各查到；广播 filter 按内容比对，
+//                  空/NULL 动作不匹配）+ §B（重复登记得两条独立条目）
+//   表满         E3 §C（填满 32 条后新任务立即以通用码 1 失败、不 panic；
+//                  打日志 "bridge table full"；直接登记返 0）
+//   未注册动作   E3 §D（任务立即以通用码 1 失败、表里不留条目）；
+//                  编译期对照见 tests/sema/test_sema.cpp E9：
+//                  同形态源码在 sema 层编过，失败是运行期的
+//   有无事件块   E4 §A（有事件块：事件块先跑、桥后完成、返回值原样、
+//                  发火返回时等待者已同步恢复）
+//                + §B（无事件块：桥照常完成、返回值 0）
+//                + §C（无等待者分发零变化：不排空、恢复仍在队列里）
+//   四种结果     E5 §A–D（按键 int64 位模式 / 触摸 x,y / 广播动作+意图
+//                  同一份指针 / 网页文本指针位模式）+ E4 §G（触摸与
+//                  网页结果经真实发火路径）
+//   取消摘除     E6 §A（取消即终态摘除、再发火无完成、重订阅正常）
+//                + §B（取消返回值）+ §C（取消后 `等待` 传播）
+//                + E4 §E（恢复段内取消另一等待者，两段分离 R-E2）
+//                + E4 §I（发火时跳过已终态任务，§6.1 懒性防线）
+//   销毁失败     E6 §D（td_on_destroy 后等待者以通用码 1 失败）
+//                + §E（裸调用不报错：订阅后无人等不是错误）
+//   成对事件     E7 §A（加载失败 → 任务失败，错误码 -2 原样透传、
+//                  信息 = 描述、条目摘除、后续成功不再完成）
+//                + §B（成功路径回归锚点）+ §C（失败后重订阅）
+//                + §D（其它事件无失败配对）+ §E（失败事件到达时
+//                  事件块仍先跑）+ E4 §H（失败事件完成）
+//   多等待者广播 E4 §F（同一事件两个等待者都完成，各得一份新结果
+//                  对象）+ E3 §B（重复登记条目独立）
+// E9 本身不在运行期加新测试函数：诊断负向在 sema 层（TD-F-304/518、
+// TD-F-301、编译期对照），见 tests/sema/test_sema.cpp 的 E9 节。
 #define _DEFAULT_SOURCE  // usleep (第 4 阶段 C6 的轮询等待用）
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -125,6 +160,7 @@ static char g_fake_uri_str;
 static char g_fake_action_jstr;
 static char g_fake_ping_jstr;  // 第 3 段 W6：多动作分发测试用
 static char g_fake_pong_jstr;
+static char g_fake_pkg_jstr;  // 第 3 件：getPackageName 返回的包名字符串
 static char g_fake_tts_id_jstr;  // 第 4 阶段 C10：话语编号测试用
 static char g_fake_activity_obj;
 static char g_fake_activity_obj2;  // D-INT-80: second instance's clazz
@@ -151,6 +187,7 @@ static char g_fake_java_lang_class_obj;  // C7：java/lang/Class 的 fake 类对
 #define FAKE_URI_STR ((void*)&g_fake_uri_str)
 #define FAKE_ACTION_JSTR ((void*)&g_fake_action_jstr)
 #define FAKE_PING_JSTR ((void*)&g_fake_ping_jstr)  // 第 3 段 W6
+#define FAKE_PKG_JSTR ((void*)&g_fake_pkg_jstr)  // 第 3 件：包名字符串
 #define FAKE_PONG_JSTR ((void*)&g_fake_pong_jstr)
 #define FAKE_TTS_ID_JSTR ((void*)&g_fake_tts_id_jstr)  // 第 4 阶段 C10
 #define FAKE_ACTIVITY_OBJ ((void*)&g_fake_activity_obj)
@@ -226,6 +263,13 @@ static void* g_gety_mid;
 static void* g_confirm_mid;
 static void* g_addaction_mid;
 static void* g_geturl_mid;
+// 第 3 件：发送广播的方法 id 记录（与 g_geturl_mid 同款）：
+// Context.getPackageName（包名）、Intent.setPackage（限定包名）、
+// Context.sendBroadcast（发出）、Intent.<init>(String)（构造）。
+static void* g_getpackagename_mid;
+static void* g_set_package_mid;
+static void* g_send_broadcast_mid;
+static void* g_intent_ctor_mid;
 // D-INT-80: KeyEvent.getAction/getKeyCode mids. fake_call_int_method
 // dispatches on them (like getX/getY for floats): getAction returns
 // g_call_int_ret, getKeyCode returns g_key_code_ret, so a key test
@@ -381,6 +425,7 @@ static int g_delete_local_ref_count;
 static int g_delete_global_ref_count;
 static void* g_delete_global_ref_obj;
 static int g_call_object_count;
+static void* g_call_object_method;
 static void* g_call_object_arg0;
 static void* g_call_object_arg1;
 static int g_call_boolean_count;
@@ -582,6 +627,11 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
     if (strcmp(name, "confirm") == 0) g_confirm_mid = r;
     if (strcmp(name, "addAction") == 0) g_addaction_mid = r;
     if (strcmp(name, "getUrl") == 0) g_geturl_mid = r;
+    // 第 3 件：发送广播的方法 id 记录。
+    if (strcmp(name, "getPackageName") == 0) g_getpackagename_mid = r;
+    if (strcmp(name, "setPackage") == 0) g_set_package_mid = r;
+    if (strcmp(name, "sendBroadcast") == 0) g_send_broadcast_mid = r;
+    if (strcmp(name, "<init>") == 0) g_intent_ctor_mid = r;
     if (strcmp(name, "unregisterReceiver") == 0) {  // D-INT-47
       g_unregister_mid = r;
       g_unregister_sig = sig;
@@ -856,6 +906,7 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
   (void)env;
   (void)obj;
   ++g_call_object_count;
+  g_call_object_method = method;
   g_call_object_arg0 = arg0;
   g_call_object_arg1 = arg1;
   g_call_object_arg2 = arg2;
@@ -934,6 +985,8 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
     return FAKE_URI_STR;  // Uri.toString
   // 第 3 段 W6：WebView.getUrl（进度事件的懒解析）返回同一假网址。
   if (method != NULL && method == g_geturl_mid) return FAKE_URI_STR;
+  // 第 3 件：getPackageName 返回包名字符串（发送广播的 setPackage 用）。
+  if (method != NULL && method == g_getpackagename_mid) return FAKE_PKG_JSTR;
   if (method != NULL && method == g_getname_mid) {
     // C7：Class.getName 只能在 Class 对象上调用；在异常对象等非 Class
     // 对象上调用是错的（ART 语义；旧 fake 不分对象一律返回类名）。
@@ -2314,6 +2367,43 @@ static void test_permission_builtins(void) {
   CHECK(td_should_show_rationale(NULL) == 0);
   CHECK(td_register_receiver(NULL, &action, 9) == 0);
   CHECK(td_register_receiver(h1, NULL, 9) == 0);
+  // 第 3 件：发送广播走当前活动（td_activity_jobject），传入句柄
+  // 不用（与注销广播接收器同款 (void)handle），故 NULL 句柄仍成功；
+  // NULL 动作返 0。
+  CHECK(td_broadcast_send(NULL, &action) == 1);
+  CHECK(td_broadcast_send(h1, NULL) == 0);
+
+  // 第 3 件：发送广播——全路径（fake JNI）：Intent(action) 构造 +
+  // setPackage(包名）+ Activity.sendBroadcast(intent)，返 1。
+  g_exception_pending = 0;  // 前面的调用可能留有挂起异常，清掉
+  {
+    int fc0 = g_find_class_count;
+    int nc0 = g_new_object_count;
+    int vc0 = g_call_void_count;
+    int oc0 = g_call_object_count;
+    CHECK(td_broadcast_send(h1, &action) == 1);
+    // FindClass("android/content/Intent") 是本路径唯一一次 FindClass，
+    // 其返回值就是 NewObject 的 Intent 类（fake 按 0x1000 + 计数编号）。
+    CHECK(g_find_class_count == fc0 + 1);
+    CHECK(g_new_object_count == nc0 + 1);
+    CHECK(g_new_object_clazz == (void*)(uintptr_t)(0x1000 + fc0));
+    CHECK(g_new_object_method == g_intent_ctor_mid);
+    // 动作字符串进了 NewStringUTF（本路径唯一一次 NewStringUTF），
+    // NewObject 的实参就是该动作 jstr。
+    CHECK(strcmp(g_new_string_utf_arg,
+                 "android.intent.action.BOOT_COMPLETED") == 0);
+    CHECK(g_new_object_arg == FAKE_ACTION_JSTR);
+    // getPackageName + setPackage：两次 CallObjectMethod；最后一次是
+    // setPackage，实参为包名字符串。
+    CHECK(g_call_object_count == oc0 + 2);
+    CHECK(g_call_object_method == g_set_package_mid);
+    CHECK(g_call_object_arg0 == FAKE_PKG_JSTR);
+    // sendBroadcast 在 Activity 上调、实参是刚构造的 Intent。
+    CHECK(g_call_void_count == vc0 + 1);
+    CHECK(g_call_void_obj == FAKE_ACTIVITY_OBJ);
+    CHECK(g_call_void_method == g_send_broadcast_mid);
+    CHECK(g_call_void_arg0 == FAKE_NEW_OBJ);
+  }
 
   // td_check_permission: CallIntMethod on the Activity (Context),
   // PERMISSION_GRANTED (0) -> 1, anything else -> 0.
@@ -2481,6 +2571,9 @@ static void test_input_init_vm(void) {
   setup_fake_jni();
   td_test_reset_jni();
   g_exception_pending = 0;
+  // D-INT-106：末尾的 mNativeHandle 写路径会发布句柄，须恢复现场——
+  // 否则残留句柄会劫持后续测试的广播分发（分发优先取当前活动句柄）。
+  void* saved_handle = td_activity_handle();
   memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
   memset(&g_fake_activity, 0, sizeof(g_fake_activity));
   g_fake_activity.callbacks = &g_fake_callbacks;
@@ -2561,6 +2654,7 @@ static void test_input_init_vm(void) {
 
   // Clean up the pending entry so later tests start fresh.
   td_request_remove(TD_REQUEST_PERMISSION, 43);
+  td_set_activity_handle(saved_handle);  // D-INT-106：恢复现场
 }
 
 // D-INT-42: the full device sequence under the device-loader model.
@@ -3914,6 +4008,191 @@ static void test_receiver_unregister_owner(void) {
                            &lookup_event) == 0);
   g_find_class_fail_app_classes = 0;
   td_test_reset_receiver();
+}
+
+// D-INT-106：二次进入后广播分发须走到当前实例的等待者表，而非
+// 残留的旧句柄。2026-12-07 16:25:26 真机 log（pid 15006，
+// D-INT-105 包 70a5ce01）：同进程第二次 activity init 打
+// "broadcast receiver already registered"，handle 已换（首轮
+// no handler 事件 9 句柄 0xb4000073b23050a0，次轮
+// 0xb4000073b22f2090），接收器表仍指第一实例——广播若按表句柄
+// 分发，当前实例的 获得广播 事件块与 下一次<获得广播> 等待者
+// 永远收不到（广播按钮在重建后点按失效）。修法：分发时句柄取
+// 当前活动（W10 同款），销毁当前实例时清空当前句柄、回退到表。
+static void test_receiver_second_entry_broadcast(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;  // device-loader model (D-INT-42)
+  static ANativeActivity g_fake_activity2;
+  static ANativeActivityCallbacks g_fake_callbacks2;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  memset(&g_fake_callbacks2, 0, sizeof(g_fake_callbacks2));
+  memset(&g_fake_activity2, 0, sizeof(g_fake_activity2));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  g_fake_activity2.callbacks = &g_fake_callbacks2;
+  // D-INT-80：第二实例的 jobject 须与第一实例不同。
+  g_fake_activity2.clazz = FAKE_ACTIVITY_OBJ2;
+  g_fake_activity2.vm = &g_vm_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  static char h2_obj;
+  void* h2 = &h2_obj;
+  TdString action = make_td_string("com.example.demo.PING");
+  TdString cls = make_class_name("示例.应用.主窗口");
+  void* env = g_fake_jni_env_obj;
+  void* saved_handle = td_activity_handle();
+  td_set_activity_handle(NULL);
+  void* lookup_handle = NULL;
+  int32_t lookup_event = -1;
+
+  // 第一实例：init + 注册（拥有者），事件订阅 h1。
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(g_fake_callbacks.onDestroy != NULL);
+  CHECK(td_register_receiver(h1, &action, TD_EVENT_BROADCAST) == 1);
+  td_event_register(h1, &cls, TD_EVENT_BROADCAST, (void*)handler_record);
+
+  // 第二次进入：新实例 init，入口代码发布当前句柄 h2；重复注册
+  // 被拒，表仍指 h1（D-INT-64 的既有行为）；事件订阅 h2。
+  td_input_init(&g_fake_activity2);
+  CHECK(g_fake_callbacks2.onDestroy != NULL);
+  td_set_activity_handle(h2);
+  CHECK(td_activity_handle() == h2);
+  CHECK(td_register_receiver(h2, &action, TD_EVENT_BROADCAST) == 0);
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 1);
+  CHECK(lookup_handle == h1 && lookup_event == TD_EVENT_BROADCAST);
+  td_event_register(h2, &cls, TD_EVENT_BROADCAST, (void*)handler_record);
+
+  // 桥等待者各挂一个：h1（旧实例，停在后台）与 h2（当前实例）。
+  void* w1 = td_bridge_next_broadcast(h1, &action);
+  void* w2 = td_bridge_next_broadcast(h2, &action);
+  CHECK(w1 != NULL && w2 != NULL);
+  CHECK(td_task_state(w1) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(w2) == TD_TASK_STATE_PENDING);
+
+  // (a) 广播到达：事件块走 h2，h2 的等待者完成，h1 的仍挂起。
+  g_h_calls = 0;
+  td_on_broadcast(env, NULL, 0, FAKE_PING_JSTR, FAKE_INTENT);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_handle == h2);
+  CHECK(td_task_state(w2) == TD_TASK_STATE_OK);
+  CHECK(td_task_state(w1) == TD_TASK_STATE_PENDING);
+
+  // (b) 第二实例销毁：当前句柄清空（回退到表里的 h1），表不动；
+  // 第二实例不得注销第一实例的接收器（D-INT-64）。
+  g_fake_callbacks2.onDestroy(&g_fake_activity2);
+  CHECK(td_activity_handle() == NULL);
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 1);
+  CHECK(lookup_handle == h1);
+
+  // (c) 再来一次广播：回到第一实例（已恢复前台），h1 的等待者完成。
+  g_h_calls = 0;
+  td_on_broadcast(env, NULL, 0, FAKE_PING_JSTR, FAKE_INTENT);
+  CHECK(g_h_calls == 1);
+  CHECK(g_h_handle == h1);
+  CHECK(td_task_state(w1) == TD_TASK_STATE_OK);
+
+  // 收尾：销毁第一实例（拥有者注销），恢复现场。
+  g_fake_callbacks.onDestroy(&g_fake_activity);
+  CHECK(td_receiver_lookup("com.example.demo.PING", &lookup_handle,
+                           &lookup_event) == 0);
+  td_set_activity_handle(saved_handle);
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_receiver();
+}
+
+// 第 2 件：测试日志镜像写应用私有目录文件 test-log.txt。
+// 每行带 wall clock 时间戳 HH:MM:SS.mmm + 级别 I/W，写完即刷；
+// 每次 init 清空重写；坏目录静默（只走 logcat，不崩）。
+static char* read_test_log_file(const char* path) {
+  FILE* f = fopen(path, "r");
+  if (f == NULL) return NULL;
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (size < 0) {
+    fclose(f);
+    return NULL;
+  }
+  char* buf = (char*)malloc((size_t)size + 1);
+  if (buf == NULL) {
+    fclose(f);
+    return NULL;
+  }
+  size_t n = fread(buf, 1, (size_t)size, f);
+  fclose(f);
+  buf[n] = '\0';
+  return buf;
+}
+
+static void test_log_file_mirror(void) {
+  const char* dir = "/tmp/td_test_log_mirror";
+  mkdir(dir, 0700);  // 已存在也无妨
+  char path[256];
+  snprintf(path, sizeof(path), "%s/test-log.txt", dir);
+
+  // (a) init 后 td_print 与 td_log（经 td_log_code_call_fail）都落
+  // 文件，写完即刷（不关文件也能读到）。
+  td_test_log_init_with_dir(dir);
+  TdString msg = make_td_string("mirror hello");
+  td_print(&msg);
+  td_log_code_call_fail("probe_method", 7);
+  char* content = read_test_log_file(path);
+  CHECK(content != NULL);
+  if (content != NULL) {
+    CHECK(strstr(content, "mirror hello") != NULL);
+    CHECK(strstr(content, "code call probe_method failed: call threw") !=
+          NULL);
+    // 时间戳形态：每行 HH:MM:SS.mmm + 级别（I/W）。
+    int hh = -1, mm = -1, ss = -1, ms = -1;
+    CHECK(sscanf(content, "%d:%d:%d.%d", &hh, &mm, &ss, &ms) == 4);
+    CHECK(hh >= 0 && hh < 24 && mm >= 0 && mm < 60 && ss >= 0 &&
+          ss < 60 && ms >= 0 && ms < 1000);
+    CHECK(strstr(content, " I mirror hello") != NULL);
+    CHECK(strstr(content, " W code call probe_method failed") != NULL);
+    free(content);
+  }
+
+  // (b) 再次 init 清空重写：旧行消失，新行照常落。
+  td_test_log_init_with_dir(dir);
+  content = read_test_log_file(path);
+  CHECK(content != NULL);
+  if (content != NULL) {
+    CHECK(content[0] == '\0');
+    free(content);
+  }
+  TdString msg2 = make_td_string("mirror second");
+  td_print(&msg2);
+  content = read_test_log_file(path);
+  CHECK(content != NULL);
+  if (content != NULL) {
+    CHECK(strstr(content, "mirror second") != NULL);
+    CHECK(strstr(content, "mirror hello") == NULL);
+    free(content);
+  }
+
+  // (c) 坏目录静默：init 不存在的深层目录不崩、td_print 照常，
+  // 文件不存在（只走 logcat）。
+  td_test_log_close();
+  td_test_log_init_with_dir("/tmp/td_test_log_mirror/no/such/dir");
+  TdString msg3 = make_td_string("mirror nowhere");
+  td_print(&msg3);  // 不崩
+  char bad_path[256];
+  snprintf(bad_path, sizeof(bad_path),
+           "/tmp/td_test_log_mirror/no/such/dir/test-log.txt");
+  FILE* bad = fopen(bad_path, "r");
+  CHECK(bad == NULL);
+  if (bad != NULL) fclose(bad);
+
+  td_test_log_close();
+  remove(path);
 }
 
 // 第 3 段 W6：多动作接收器与用户注销（设计 §7.3）。同一接收
@@ -6376,6 +6655,849 @@ static void test_coro_task_event_c13(void) {
   td_test_reset_tasks();
 }
 
+// 第 4 阶段 E3：运行时桥等待者表（设计稿 §5.1/§5.2；S4-E3 (a)）。
+// 覆盖设计稿 §10 E3 行的四种路径：登记 / 重复登记 / 表满 / 未注册动作。
+static void test_bridge_waiter_table_e3(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  static char h1_obj;
+  void* h1 = &h1_obj;
+
+  // A. 登记成功：桥入口返回任务、表里查到条目；任务挂起（完成是 E4 的事）。
+  void* t1 = td_bridge_next_key_down(h1);
+  CHECK(t1 != NULL);
+  CHECK(td_task_state(t1) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == t1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_UP, NULL) == NULL);
+  static char h2_obj;
+  void* h2 = &h2_obj;
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  // 其余 4 个非广播入口同款：各回任务、各在表里（键含事件号）。
+  void* tu = td_bridge_next_key_up(h1);
+  void* tdn = td_bridge_next_touch_down(h1);
+  void* tup = td_bridge_next_touch_up(h1);
+  void* pf = td_bridge_next_page_finished(h1);
+  CHECK(tu != NULL && tdn != NULL && tup != NULL && pf != NULL);
+  CHECK(td_task_state(tu) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(tdn) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(tup) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(pf) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_UP, NULL) == tu);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_TOUCH_DOWN, NULL) == tdn);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_TOUCH_UP, NULL) == tup);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == pf);
+  // 广播入口：动作已注册接收器时登记成功；filter 按内容比对——另
+  // 一份相同内容的 TdString 查到同一条目，不同动作查不到。
+  TdString ping = make_td_string("com.example.bridge.PING");
+  CHECK(td_receiver_register(h1, TD_EVENT_BROADCAST,
+                             "com.example.bridge.PING") == 1);
+  void* tb = td_bridge_next_broadcast(h1, &ping);
+  CHECK(tb != NULL);
+  CHECK(td_task_state(tb) == TD_TASK_STATE_PENDING);
+  TdString ping_copy = make_td_string("com.example.bridge.PING");
+  CHECK(td_bridge_lookup(h1, TD_EVENT_BROADCAST, &ping_copy) == tb);
+  TdString other = make_td_string("com.example.bridge.PONG");
+  CHECK(td_bridge_lookup(h1, TD_EVENT_BROADCAST, &other) == NULL);
+  // 空动作 / NULL 动作不匹配任何广播（设计稿 §5.1）。
+  TdString empty = make_td_string("");
+  CHECK(td_bridge_lookup(h1, TD_EVENT_BROADCAST, &empty) == NULL);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_BROADCAST, NULL) == NULL);
+
+  // B. 重复登记：同一事件两次调用得两个独立条目（S4-E5：同一任务两
+  //    次等待是两个独立等待者，本项先验条目独立）。lookup 只返首条；
+  //    摘掉首条的任务后，次条仍查得到——证明是两条独立条目。
+  void* d1 = td_bridge_next_key_down(h1);
+  void* d2 = td_bridge_next_key_down(h1);
+  CHECK(d1 != NULL && d2 != NULL && d1 != d2);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == t1);
+  td_bridge_remove_task(t1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == d1);
+  td_bridge_remove_task(d1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == d2);
+  td_bridge_remove_task(d2);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  td_bridge_remove_task(d2);  // 未登记时无操作，不崩
+
+  // C. 表满：填满 32 条后新桥调用的任务立即失败（错误码 1），不 panic；
+  //    表满打日志 "bridge table full"（main 末尾的日志断言核对）。
+  td_test_reset_bridge();
+  void* fill[32];
+  for (int i = 0; i < 32; ++i) {
+    fill[i] = td_bridge_next_key_down(h1);
+    CHECK(fill[i] != NULL);
+    CHECK(td_task_state(fill[i]) == TD_TASK_STATE_PENDING);
+  }
+  void* extra = td_bridge_next_key_down(h1);
+  CHECK(extra != NULL);
+  CHECK(td_task_state(extra) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(extra) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == fill[0]);
+  // 表满也挡直接登记（td_bridge_register 返 0）。
+  void* rt = td_task_new_platform();
+  CHECK(td_bridge_register(h1, TD_EVENT_KEY_UP, NULL, rt,
+                           TD_BRIDGE_RESULT_INT, 0) == 0);
+  td_test_reset_bridge();
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  // 复位后登记恢复。
+  CHECK(td_bridge_register(h1, TD_EVENT_KEY_UP, NULL, rt,
+                           TD_BRIDGE_RESULT_INT, 0) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_UP, NULL) == rt);
+  td_bridge_remove_task(rt);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_UP, NULL) == NULL);
+
+  // D. 未注册动作：下一次广播("未注册动作") 的任务立即失败（错误码 1），
+  //    表里不留条目。
+  TdString unreg = make_td_string("com.example.bridge.UNREGISTERED");
+  void* ub = td_bridge_next_broadcast(h1, &unreg);
+  CHECK(ub != NULL);
+  CHECK(td_task_state(ub) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(ub) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_BROADCAST, &unreg) == NULL);
+
+  // E. 句柄为 NULL：不建任务，返回 NULL（C9 同款）。
+  CHECK(td_bridge_next_key_down(NULL) == NULL);
+  TdString ping2 = make_td_string("com.example.bridge.PING");
+  CHECK(td_bridge_next_broadcast(NULL, &ping2) == NULL);
+
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 E5：运行时桥结果构造器（设计稿 §3.2/§5.3；S4-E1 (a)；
+// 布局冻结契约见 DEVIATIONS.md D-78）。
+// 覆盖设计稿 §10 E5 行的四种结果：按键（int64 位模式）/ 触摸 / 广播 /
+// 网页（文本指针位模式）；单字段结果走任务完成 + 等待者读取，对象结果
+// 另直接读字段核对布局常量。
+// D-INT-105：触摸结果的 x/y 是 整数（I32、4 字节），须按 int32 读；
+// 旧 helper e5_result_i64（8 字节）读 @8 会把 x 与 y 拼成一个 int64，
+// 断言值永远不对——已随本轮删掉。仍走 TD_TOUCH_RESULT_* 常量读回，
+// 只改读宽。
+static int32_t e5_result_i32(void* result, int off) {
+  int32_t v = 0;
+  memcpy(&v, (char*)result + off, sizeof(v));
+  return v;
+}
+
+static void* e5_result_ptr(void* result, int off) {
+  void* p = NULL;
+  memcpy(&p, (char*)result + off, sizeof(p));
+  return p;
+}
+
+static void test_bridge_result_constructors_e5(void) {
+  td_test_reset_tasks();
+
+  // A. 按键：td_bridge_result_key(25) 完成任务后等待者读到 25。
+  void* kt = td_task_new_platform();
+  void* kw = c9_suspend_ptr_waiter(kt);
+  CHECK(td_bridge_result_key(0) == 0);  // 位模式即码本身，0 不特殊
+  td_task_complete_with_result(kt, td_bridge_result_key(25));
+  CHECK(td_task_state(kt) == TD_TASK_STATE_OK);
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == (void*)(intptr_t)25);
+  CHECK(td_task_state(kw) == TD_TASK_STATE_OK);
+  td_task_finish(kw);
+
+  // B. 触摸：构造后读字段与传入一致；x/y 互换传入时字段跟着互换——
+  //    若构造器把 x/y 写反，此断言失败（负面对照的一半：测试能区分 x 与 y）。
+  void* tobj = td_bridge_result_touch(120, 340);
+  CHECK(tobj != NULL);
+  CHECK(*(void**)tobj == NULL);  // 虚表 NULL（D-78）
+  CHECK(e5_result_i32(tobj, TD_TOUCH_RESULT_X_OFF) == 120);
+  CHECK(e5_result_i32(tobj, TD_TOUCH_RESULT_Y_OFF) == 340);
+  // 经任务完成 + 等待者读取：等待者拿到同一份对象，字段仍正确。
+  void* tt = td_task_new_platform();
+  void* tw = c9_suspend_ptr_waiter(tt);
+  td_task_complete_with_result(tt, (int64_t)(intptr_t)tobj);
+  CHECK(td_task_state(tt) == TD_TASK_STATE_OK);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == tobj);
+  CHECK(e5_result_i32(g_c9_wait_result, TD_TOUCH_RESULT_X_OFF) == 120);
+  CHECK(e5_result_i32(g_c9_wait_result, TD_TOUCH_RESULT_Y_OFF) == 340);
+  CHECK(td_task_state(tw) == TD_TASK_STATE_OK);
+  td_task_finish(tw);
+  void* tobj_swapped = td_bridge_result_touch(340, 120);
+  CHECK(e5_result_i32(tobj_swapped, TD_TOUCH_RESULT_X_OFF) == 340);
+  CHECK(e5_result_i32(tobj_swapped, TD_TOUCH_RESULT_Y_OFF) == 120);
+
+  // C. 广播：动作正确（指针与传入同一份 + 内容比对）、.意图 指针与
+  //    事件载荷同一份（指针相等断言）。
+  TdString* action = td_string_from_cstr("com.example.bridge.PING", -1);
+  static char intent_obj;
+  void* intent = &intent_obj;
+  void* bobj = td_bridge_result_broadcast(action, intent);
+  CHECK(bobj != NULL);
+  CHECK(*(void**)bobj == NULL);  // 虚表 NULL（D-78）
+  CHECK(e5_result_ptr(bobj, TD_BROADCAST_RESULT_ACTION_OFF) == action);
+  CHECK(e5_result_ptr(bobj, TD_BROADCAST_RESULT_INTENT_OFF) == intent);
+  TdString ping_copy = make_td_string("com.example.bridge.PING");
+  CHECK(td_string_eq((const TdString*)e5_result_ptr(
+                         bobj, TD_BROADCAST_RESULT_ACTION_OFF),
+                     &ping_copy) == 1);
+  void* bt = td_task_new_platform();
+  void* bw = c9_suspend_ptr_waiter(bt);
+  td_task_complete_with_result(bt, (int64_t)(intptr_t)bobj);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == bobj);
+  CHECK(e5_result_ptr(g_c9_wait_result,
+                      TD_BROADCAST_RESULT_INTENT_OFF) == intent);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_OK);
+  td_task_finish(bw);
+
+  // D. 网页：结果位模式即网址指针，等待者读到的文本内容正确
+  //    （td_string_eq 内容比对，不只指针相等）。
+  TdString* url = td_string_from_cstr("https://example.com/bridge", -1);
+  CHECK(td_bridge_result_page(url) == (int64_t)(intptr_t)url);
+  void* pt = td_task_new_platform();
+  void* pw = c9_suspend_ptr_waiter(pt);
+  td_task_complete_with_result(pt, td_bridge_result_page(url));
+  CHECK(td_task_state(pt) == TD_TASK_STATE_OK);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == url);
+  TdString url_copy = make_td_string("https://example.com/bridge");
+  CHECK(td_string_eq((const TdString*)g_c9_wait_result, &url_copy) == 1);
+  CHECK(td_task_state(pw) == TD_TASK_STATE_OK);
+  td_task_finish(pw);
+
+  td_test_reset_tasks();
+}
+
+// D-INT-105：触摸结果须按编译器可见布局构造——整数 是 I32（4 字节），
+// 编译器布局为 x @8、y @12、对象大小 16（layout_for：偏移从 8 起、逐字
+// 段 align_up + type_size_bytes）。旧实现按 int64 写 @8/@16（y @16、
+// 大小 24），编译器在 #12 读到 x 的高 32 位、恒为 0，真机 V-E2 三次点
+// 按全判“上区”（log ___133_7iuj.log：(187,1646) 与 (1069,2551) 均
+// 应为下区）。本测试按字面偏移读 int32，不走 TD_TOUCH_RESULT_* 常量
+// ——旧 E5 的常量读回断言是自证自销、盖不住此错，保留在上。
+// 负面对照：Y_OFF 改回 16（或把写回 int64 @16），本测试恰好失败；
+// 恢复后全过（2026-12-07 实测，见提交说明）。
+static void test_bridge_touch_result_compiler_layout_dint105(void) {
+  td_test_reset_tasks();
+
+  void* tobj = td_bridge_result_touch(120, 340);
+  CHECK(tobj != NULL);
+  // 按编译器可见布局直接读（字面偏移，不走常量）：x @8、y @12。
+  CHECK(*(int32_t*)((char*)tobj + 8) == 120);
+  CHECK(*(int32_t*)((char*)tobj + 12) == 340);
+  // 常量本身须与编译器布局一致（旧值 Y_OFF=16、SIZE=24 即错）。
+  CHECK(TD_TOUCH_RESULT_X_OFF == 8);
+  CHECK(TD_TOUCH_RESULT_Y_OFF == 12);
+  CHECK(TD_TOUCH_RESULT_SIZE == 16);
+  // x/y 互换传入时字段跟着互换（与 E5 的 B 节同款区分力）。
+  void* tobj_swapped = td_bridge_result_touch(340, 120);
+  CHECK(*(int32_t*)((char*)tobj_swapped + 8) == 340);
+  CHECK(*(int32_t*)((char*)tobj_swapped + 12) == 120);
+
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 E4：运行时 td_event_fire 挂接桥完成（设计稿 §5.4/§5.5；
+// 决策 S4-E3 (a)、S4-E6 (a)；R-E1/R-E2）。
+// 覆盖设计稿 §10 E4 行：有/无事件块两种；排空只在有完成时发生
+// （无等待者的分发零变化）；完成分两段（恢复段内取消另一等待者）；
+// 多等待者广播；四种结果经真实发火路径；失败事件本项不完成；
+// 已终态任务跳过（§6.1 懒性防线）。
+static int g_e4_tick;
+static int g_e4_handler_tick;
+static int g_e4_waiter_tick;
+
+static int64_t e4_handler_consume(void* h, int64_t a0, int64_t a1,
+                                  int64_t a2, int64_t a3, int64_t a4,
+                                  int64_t a5, int64_t a6) {
+  (void)h;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  g_e4_handler_tick = ++g_e4_tick;
+  return 1;  // 消费（按键消费标志）
+}
+
+// 指针值等待者（c9_entry_wait_ptr 同款，另记恢复段的 tick，用于
+// “事件块先跑、桥后完成”的顺序断言）。
+static void* g_e4_awaited;
+static void* g_e4_wait_result;
+static int g_e4_wait_runs;
+
+static void e4_entry_wait_ptr(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  ++g_e4_wait_runs;
+  int64_t v = td_task_await_register(g_e4_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_e4_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_e4_waiter_tick = ++g_e4_tick;
+  g_e4_wait_result = (void*)(intptr_t)v;
+  td_task_complete(self);
+}
+
+// 恢复段内取消另一等待者的等待者（R-E2 的试金石）：恢复时取消
+// g_e4_cancel_target（另一桥任务），并记下取消的返回值——两段分离
+// 下目标在排空前已完成，取消应返回 0；若排空写进完成循环内，目标
+// 尚挂起、取消返回 1，目标随后被跳过、永不完成。
+static void* g_e4_cancel_target;
+static int g_e4_cancel_ret;
+
+static void e4_entry_wait_cancel(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  ++g_e4_wait_runs;
+  int64_t v = td_task_await_register(g_e4_awaited, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_e4_awaited)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  if (g_e4_cancel_target != NULL)
+    g_e4_cancel_ret = td_task_cancel(g_e4_cancel_target);
+  g_e4_wait_result = (void*)(intptr_t)v;
+  td_task_complete(self);
+}
+
+static void* e4_suspend_ptr_waiter(void* awaited, void (*entry)(void*)) {
+  g_e4_awaited = awaited;
+  g_e4_wait_result = NULL;
+  g_e4_wait_runs = 0;
+  g_e4_waiter_tick = 0;
+  void* frame = c6_make_frame();
+  void* w = td_task_new(frame, entry);
+  entry(frame);  // 登记，挂起
+  td_task_finish(w);
+  return w;
+}
+
+// 第二槽等待者（多等待者广播用；与 c6_awaited2 同款——两个等待者
+// 不能共用一组全局量，否则后挂起的等待者会改掉先挂起者的 awaited）。
+static void* g_e4_awaited2;
+static void* g_e4_wait_result2;
+static int g_e4_wait_runs2;
+
+static void e4_entry_wait_ptr2(void* frame) {
+  void* self = c6_frame_ptr(frame, TD_TASK_FRAME_TASK);
+  ++g_e4_wait_runs2;
+  int64_t v = td_task_await_register(g_e4_awaited2, self);
+  if (c6_frame_i32(frame, TD_TASK_FRAME_ERR_CODE) != 0) return;
+  if (((char*)frame)[TD_TASK_FRAME_CANCELLED] != 0) return;
+  if (!td_task_is_done(g_e4_awaited2)) {
+    c6_frame_set_i32(frame, TD_TASK_FRAME_STATE, 1);
+    return;
+  }
+  g_e4_wait_result2 = (void*)(intptr_t)v;
+  td_task_complete(self);
+}
+
+static void* e4_suspend_ptr_waiter2(void* awaited) {
+  g_e4_awaited2 = awaited;
+  g_e4_wait_result2 = NULL;
+  g_e4_wait_runs2 = 0;
+  void* frame = c6_make_frame();
+  void* w = td_task_new(frame, e4_entry_wait_ptr2);
+  e4_entry_wait_ptr2(frame);  // 登记，挂起
+  td_task_finish(w);
+  return w;
+}
+
+static void test_bridge_event_fire_hookup_e4(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  int64_t key25[1] = {25};
+  TdString cls = make_class_name("示例.应用.主窗口");
+
+  // A. 有事件块 + 桥等待者：事件块先跑、桥后完成；返回值原样
+  //    （按键消费标志 1 不受桥影响）；发火返回时等待者已同步恢复
+  //    （UI 线程条件排空）。
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  g_e4_tick = 0;
+  g_e4_handler_tick = 0;
+  td_event_register(h1, &cls, TD_EVENT_KEY_DOWN,
+                    (void*)e4_handler_consume);
+  void* ka = td_bridge_next_key_down(h1);
+  void* kw = e4_suspend_ptr_waiter(ka, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  CHECK(td_event_fire(h1, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 1);
+  CHECK(g_e4_handler_tick == 1);  // 事件块先跑
+  CHECK(g_e4_waiter_tick == 2);   // 桥恢复段后跑
+  CHECK(td_task_state(ka) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result == (void*)(intptr_t)25);
+  CHECK(td_task_state(kw) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(kw);
+
+  // B. 无事件块 + 桥等待者：桥照常完成（挂接点在 best == NULL 的
+  //    提前返回之外）；返回值 0（无订阅）。
+  static char h2_obj;
+  void* h2 = &h2_obj;
+  void* kb = td_bridge_next_key_down(h2);
+  void* kbw = e4_suspend_ptr_waiter(kb, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h2, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(kb) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result == (void*)(intptr_t)25);
+  CHECK(td_task_state(kbw) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  td_task_finish(kbw);
+
+  // C. 无等待者分发：行为零变化——返回值 0、排空不触发。先挂一个
+  //    与事件无关的恢复（完成一平台任务、只入队），再发无等待者
+  //    的事件：恢复仍在队列里（未被排空），等待者未再跑。
+  static char h3_obj;
+  void* h3 = &h3_obj;
+  void* pb = td_task_new_platform();
+  void* pw = c9_suspend_ptr_waiter(pb);
+  CHECK(g_c9_wait_runs == 1);
+  td_task_complete_with_result(pb, 77);
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(td_event_fire(h3, TD_EVENT_KEY_DOWN, NULL) == 0);
+  CHECK(g_c9_wait_runs == 1);            // 未排空：等待者未再跑
+  CHECK(td_task_ui_queue_depth() == 1);  // 恢复仍在队列里
+  td_task_drain_ui_resumes();            // 清理：手动排空
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == (void*)(intptr_t)77);
+  td_task_finish(pw);
+
+  // D. 有等待者但本次事件不匹配（广播动作不同）：完成数为 0，
+  //    不排空；等待者仍挂起、条目仍在。
+  static char h4_obj;
+  void* h4 = &h4_obj;
+  TdString ping = make_td_string("com.example.bridge.PING");
+  CHECK(td_receiver_register(h4, TD_EVENT_BROADCAST,
+                             "com.example.bridge.PING") == 1);
+  void* bw = td_bridge_next_broadcast(h4, &ping);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_PENDING);
+  void* pd = td_task_new_platform();
+  void* pdw = c9_suspend_ptr_waiter(pd);
+  td_task_complete_with_result(pd, 88);
+  CHECK(td_task_ui_queue_depth() == 1);
+  TdString pong = make_td_string("com.example.bridge.PONG");
+  int64_t pong_vals[2] = {(int64_t)(intptr_t)&pong, 0};
+  CHECK(td_event_fire(h4, TD_EVENT_BROADCAST,
+                      make_pack(2, pong_vals)) == 0);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_PENDING);  // 未完成
+  CHECK(td_bridge_lookup(h4, TD_EVENT_BROADCAST, &ping) == bw);
+  CHECK(g_c9_wait_runs == 1);            // 未排空
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();            // 清理
+  CHECK(g_c9_wait_runs == 2);
+  td_task_finish(pdw);
+  td_bridge_remove_task(bw);  // 清理：本次不测广播完成，摘掉条目
+  CHECK(td_bridge_lookup(h4, TD_EVENT_BROADCAST, &ping) == NULL);
+
+  // E. 恢复段内取消另一等待者（R-E2 两段分离的证据）：A、B 同等
+  //    一次按键；A 的恢复段里取消 B。两段分离下 B 在排空前已完成
+  //    ——取消返回 0（B 已终态），B 为 OK 态；若实现把排空写进完成
+  //    循环内，A 完成即排空、恢复段取消时尚挂起的 B（返回 1），B
+  //    随后被跳过、永不完成——本断言失败（负面对照）。
+  //    注：任务原文“ B 不完成”是倒置的表述——按设计稿 §5.4 两段
+  //    分离，快照的全部等待者在任何恢复段运行前已完成，故 B 完成；
+  //    “不完成”恰是逐个完成逐个排空的错误实现的结果，见本节注释。
+  static char h5_obj;
+  void* h5 = &h5_obj;
+  void* ta = td_bridge_next_key_down(h5);
+  void* tb = td_bridge_next_key_down(h5);
+  g_e4_cancel_target = tb;
+  g_e4_cancel_ret = -1;
+  void* aw = e4_suspend_ptr_waiter(ta, e4_entry_wait_cancel);
+  CHECK(g_e4_wait_runs == 1);
+  CHECK(td_event_fire(h5, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(g_e4_cancel_ret == 0);  // B 取消时已终态：取消无效
+  CHECK(td_task_state(tb) == TD_TASK_STATE_OK);  // B 已完成，不受取消影响
+  CHECK(td_task_state(ta) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result == (void*)(intptr_t)25);
+  CHECK(td_bridge_lookup(h5, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  td_task_finish(aw);
+
+  // F. 多等待者广播（S4-E5）：同一事件两个等待者都完成，各得一份
+  //    新的广播结果对象（指针不同、动作/意图字段相同）；只发一次事件。
+  static char h6_obj;
+  void* h6 = &h6_obj;
+  TdString ping6 = make_td_string("com.example.bridge.PING2");
+  CHECK(td_receiver_register(h6, TD_EVENT_BROADCAST,
+                             "com.example.bridge.PING2") == 1);
+  void* b1 = td_bridge_next_broadcast(h6, &ping6);
+  void* b2 = td_bridge_next_broadcast(h6, &ping6);
+  void* w1 = e4_suspend_ptr_waiter(b1, e4_entry_wait_ptr);
+  void* w2 = e4_suspend_ptr_waiter2(b2);
+  static char intent6_obj;
+  void* intent6 = &intent6_obj;
+  int64_t bvals[2] = {(int64_t)(intptr_t)&ping6, (int64_t)(intptr_t)intent6};
+  CHECK(td_event_fire(h6, TD_EVENT_BROADCAST, make_pack(2, bvals)) == 0);
+  CHECK(td_task_state(b1) == TD_TASK_STATE_OK);
+  CHECK(td_task_state(b2) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_runs2 == 2);
+  CHECK(g_e4_wait_result != NULL);
+  CHECK(g_e4_wait_result2 != NULL);
+  CHECK(g_e4_wait_result != g_e4_wait_result2);  // 各一份新对象
+  CHECK(e5_result_ptr(g_e4_wait_result,
+                      TD_BROADCAST_RESULT_ACTION_OFF) == &ping6);
+  CHECK(e5_result_ptr(g_e4_wait_result2,
+                      TD_BROADCAST_RESULT_ACTION_OFF) == &ping6);
+  CHECK(e5_result_ptr(g_e4_wait_result,
+                      TD_BROADCAST_RESULT_INTENT_OFF) == intent6);
+  CHECK(e5_result_ptr(g_e4_wait_result2,
+                      TD_BROADCAST_RESULT_INTENT_OFF) == intent6);
+  CHECK(td_task_state(w1) == TD_TASK_STATE_OK);
+  CHECK(td_task_state(w2) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h6, TD_EVENT_BROADCAST, &ping6) == NULL);
+  td_task_finish(w1);
+  td_task_finish(w2);
+
+  // G. 触摸与网页结果经真实发火路径：触摸取 x/y 字段、网页取网址指针。
+  static char h7_obj;
+  void* h7 = &h7_obj;
+  void* tt = td_bridge_next_touch_down(h7);
+  void* tw = e4_suspend_ptr_waiter(tt, e4_entry_wait_ptr);
+  int64_t tvals[2] = {120, 340};
+  CHECK(td_event_fire(h7, TD_EVENT_TOUCH_DOWN, make_pack(2, tvals)) == 0);
+  CHECK(td_task_state(tt) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(e5_result_i32(g_e4_wait_result, TD_TOUCH_RESULT_X_OFF) == 120);
+  CHECK(e5_result_i32(g_e4_wait_result, TD_TOUCH_RESULT_Y_OFF) == 340);
+  CHECK(td_task_state(tw) == TD_TASK_STATE_OK);
+  td_task_finish(tw);
+  static char h8_obj;
+  void* h8 = &h8_obj;
+  TdString* url = td_string_from_cstr("https://example.com/bridge", -1);
+  void* pt = td_bridge_next_page_finished(h8);
+  void* ptw = e4_suspend_ptr_waiter(pt, e4_entry_wait_ptr);
+  int64_t pvals[1] = {(int64_t)(intptr_t)url};
+  CHECK(td_event_fire(h8, TD_EVENT_PAGE_FINISHED,
+                      make_pack(1, pvals)) == 0);
+  CHECK(td_task_state(pt) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result == url);
+  TdString url_copy = make_td_string("https://example.com/bridge");
+  CHECK(td_string_eq((const TdString*)g_e4_wait_result, &url_copy) == 1);
+  CHECK(td_task_state(ptw) == TD_TASK_STATE_OK);
+  td_task_finish(ptw);
+
+  // H. 失败事件完成（E7 成对事件，接替本项旧断言“失败事件本项不
+  //    完成”）：等网页加载完毕的任务收到网页加载失败（11）时以失
+  //    败完成——错误码 = 事件自带的错误码（-2，原样透传，R-E7，
+  //    非通用码 1），错误信息 = 事件描述；条目摘除；随后加载完毕
+  //    到达时任务已终态，不再完成（仍为 FAILED）。
+  void* pf = td_bridge_next_page_finished(h8);
+  TdString* edesc = td_string_from_cstr("net::ERR_NAME_NOT_RESOLVED", -1);
+  int64_t evals[3] = {(int64_t)(intptr_t)url, -2,
+                      (int64_t)(intptr_t)edesc};
+  CHECK(td_event_fire(h8, TD_EVENT_PAGE_ERROR,
+                      make_pack(3, evals)) == 0);
+  CHECK(td_task_state(pf) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(pf) == -2);
+  CHECK(td_task_error_message(pf) == edesc);
+  CHECK(td_bridge_lookup(h8, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+  CHECK(td_event_fire(h8, TD_EVENT_PAGE_FINISHED,
+                      make_pack(1, pvals)) == 0);
+  CHECK(td_task_state(pf) == TD_TASK_STATE_FAILED);  // 已终态，不再完成
+  CHECK(td_task_error_code(pf) == -2);
+  CHECK(td_bridge_lookup(h8, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+
+  // I. 已终态任务跳过（§6.1 懒性防线 + E6 终态摘除）：先取消桥任
+  //    务——E6 已接线，取消即终态摘除，条目取消后立即不在表里
+  //    （“取消后立即查表”是 E6 负面对照的靶点）；再发火——任务不
+  //    完成、表里无残留；完成数为 0，故不排空（无关恢复仍在队列
+  //    里）。发火时跳过已终态任务是第二层防线（防取消与发火竞态），
+  //    本节的发火断言仍覆盖它。
+  static char h9_obj;
+  void* h9 = &h9_obj;
+  void* kx = td_bridge_next_key_down(h9);
+  CHECK(td_task_cancel(kx) == 1);
+  CHECK(td_task_state(kx) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_bridge_lookup(h9, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  void* px = td_task_new_platform();
+  void* pxw = c9_suspend_ptr_waiter(px);
+  td_task_complete_with_result(px, 55);
+  CHECK(td_task_ui_queue_depth() == 1);
+  CHECK(td_event_fire(h9, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(kx) == TD_TASK_STATE_CANCELLED);  // 未被完成
+  CHECK(td_bridge_lookup(h9, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(g_c9_wait_runs == 1);            // 未排空
+  CHECK(td_task_ui_queue_depth() == 1);
+  td_task_drain_ui_resumes();            // 清理
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(g_c9_wait_result == (void*)(intptr_t)55);
+  td_task_finish(pxw);
+
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 E6：运行时桥取消摘除与销毁失败（设计稿 §6.1/§6.3；
+// 决策 S4-E4 (a)；取消语义 S4-C1）。
+// 覆盖设计稿 §10 E6 行：终态/取消时摘除桥条目；销毁时挂起的桥等
+// 待者以通用码 1 失败。语义确认（设计稿 §5.4 为准，两段分离）：
+// 快照的全部等待者在任何恢复段运行前已完成——恢复段内取消另一等
+// 待者时，被取消者已是 OK 态、取消返回假（0），见 E4 第 E 节，
+// 本项不推翻、只复用其取消返回值形态。
+static void test_bridge_cancel_destroy_e6(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  int64_t key25[1] = {25};
+
+  // A. 取消后发火：取消即终态摘除——取消后立即查表已无条目；再发
+  //    火，任务不完成（仍为已取消）、表空；随后同一事件重新订阅仍
+  //    能正常完成（表未泄漏、槽位已释放）。
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  void* ka = td_bridge_next_key_down(h1);
+  CHECK(ka != NULL);
+  CHECK(td_task_state(ka) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == ka);
+  CHECK(td_task_cancel(ka) == 1);  // 挂起中取消返真
+  CHECK(td_task_state(ka) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(ka) == TD_TASK_CANCELLED);
+  // 取消后立即查表：条目已摘除（E6 负面对照的靶点——删掉终态摘除
+  // 分支后本断言失败；只断言“发火无完成”不够，发火时懒性防线会
+  // 让它仍过）。
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_event_fire(h1, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(ka) == TD_TASK_STATE_CANCELLED);  // 未被完成
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  void* ka2 = td_bridge_next_key_down(h1);
+  void* ka2w = e4_suspend_ptr_waiter(ka2, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h1, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(ka2) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result == (void*)(intptr_t)25);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  td_task_finish(ka2w);
+
+  // B. 取消返回值：挂起中取消返真（A 节已验）；已终态（已完成/
+  //    已取消）再取消返假（S4-C1 (b1)+(c1)）。完成经终态转移时条
+  //    目亦摘除（不只取消路径）。
+  void* kb = td_bridge_next_key_down(h1);
+  td_task_complete_with_result(kb, 25);
+  CHECK(td_task_state(kb) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_task_cancel(kb) == 0);  // 已完成再取消返假
+  CHECK(td_task_state(kb) == TD_TASK_STATE_OK);
+  void* kc = td_bridge_next_key_down(h1);
+  CHECK(td_task_cancel(kc) == 1);
+  CHECK(td_task_cancel(kc) == 0);  // 已取消再取消返假
+  CHECK(td_task_state(kc) == TD_TASK_STATE_CANCELLED);
+
+  // C. 取消后 `等待` 传播（C7 第 K 节形态）：等待者挂起后，被等
+  //    的桥任务被取消 → 等待者以已取消完成（取消码 -1），`等待`
+  //    后代码不执行。
+  void* kd = td_bridge_next_key_down(h1);
+  void* kw = e4_suspend_ptr_waiter(kd, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  CHECK(td_task_state(kd) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_cancel(kd) == 1);
+  CHECK(td_task_state(kd) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_task_ui_queue_depth() == 1);  // 取消只入队、不内联恢复
+  td_task_drain_ui_resumes();
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result == NULL);  // `等待` 后代码未执行
+  CHECK(td_task_state(kw) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(kw) == TD_TASK_CANCELLED);
+  CHECK(td_task_cancel(kw) == 0);  // 重复取消返假
+  td_task_finish(kw);
+
+  // D. 销毁后等待者失败（§6.3）：td_on_destroy 路径（经公开的
+  //    td_activity_destroy，nativeOnDestroy 运行时一半）把该 handle
+  //    的全部等待者以通用码 1 失败并摘除；其它 handle 的等待者不
+  //    受影响（仍挂起、仍在表里）；重复销毁是无操作。
+  static char h2_obj;
+  void* h2 = &h2_obj;
+  static char h3_obj;
+  void* h3 = &h3_obj;
+  void* d1 = td_bridge_next_key_down(h2);
+  void* d2 = td_bridge_next_key_up(h2);
+  void* d3 = td_bridge_next_key_down(h3);
+  CHECK(td_task_state(d1) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(d2) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_state(d3) == TD_TASK_STATE_PENDING);
+  td_activity_destroy(NULL, NULL, h2);
+  CHECK(td_task_state(d1) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d1) == 1);
+  CHECK(td_task_state(d2) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d2) == 1);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_UP, NULL) == NULL);
+  CHECK(td_task_state(d3) == TD_TASK_STATE_PENDING);  // 其它 handle 不受影响
+  CHECK(td_bridge_lookup(h3, TD_EVENT_KEY_DOWN, NULL) == d3);
+  td_activity_destroy(NULL, NULL, h2);  // 重复销毁无操作
+  CHECK(td_task_state(d3) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h3, TD_EVENT_KEY_DOWN, NULL) == d3);
+  td_bridge_remove_task(d3);  // 清理
+  CHECK(td_bridge_lookup(h3, TD_EVENT_KEY_DOWN, NULL) == NULL);
+
+  // E. 裸调用不报错（§6.3）：桥方法调用后不 `等待`，事件到达时
+  //    任务照常完成并摘除，无泄漏、无报错；再发一次同事件，无等
+  //    待者时静默（返回值 0），表仍空。
+  void* e1 = td_bridge_next_key_down(h1);
+  CHECK(td_task_state(e1) == TD_TASK_STATE_PENDING);
+  CHECK(td_event_fire(h1, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(e1) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  CHECK(td_event_fire(h1, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 E7：运行时桥成对事件（设计稿 §5.5；§12 R-E7；决策 S4-E2）。
+// 覆盖设计稿 §10 E7 行：网页加载失败 → 等加载的任务失败（错误码 =
+// 事件自带码，原样透传，不映射；错误信息 = 事件描述）；成功与失败
+// 到达时条目都摘除（一次性）；其余事件无失败配对；失败事件到达时
+// 同一事件的事件块仍先跑（§5.4 顺序不变）。
+//
+// 失败事件的事件块（顺序断言用）：跑时桥尚未完成等待者，任务仍挂起。
+static void* g_e7_handler_task;
+static int g_e7_handler_saw_pending;
+
+static int64_t e7_handler_page_error(void* h, int64_t a0, int64_t a1,
+                                     int64_t a2, int64_t a3, int64_t a4,
+                                     int64_t a5, int64_t a6) {
+  (void)h;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  g_e7_handler_saw_pending =
+      (g_e7_handler_task != NULL &&
+       td_task_state(g_e7_handler_task) == TD_TASK_STATE_PENDING);
+  return 0;
+}
+
+static void test_bridge_paired_events_e7(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  TdString* url = td_string_from_cstr("https://example.com/bridge", -1);
+  TdString* desc = td_string_from_cstr("net::ERR_NAME_NOT_RESOLVED", -1);
+  int64_t pvals[1] = {(int64_t)(intptr_t)url};
+  int64_t evals[3] = {(int64_t)(intptr_t)url, -2,
+                      (int64_t)(intptr_t)desc};
+
+  // A. 加载失败路径：等加载完毕的任务收到加载失败（11）时以失败
+  //    完成——错误码 = 事件自带的错误码（WebView 的 -2），错误信
+  //    息 = 事件描述；等待者以同一错误失败（`等待` 后代码不执行）；
+  //    条目摘除；随后加载完毕到达不再完成该任务（已终态）。
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  void* pf = td_bridge_next_page_finished(h1);
+  void* pfw = e4_suspend_ptr_waiter(pf, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  CHECK(td_event_fire(h1, TD_EVENT_PAGE_ERROR,
+                      make_pack(3, evals)) == 0);
+  CHECK(td_task_state(pf) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(pf) == -2);  // 事件自带码，非通用码 1
+  CHECK(td_task_error_message(pf) == desc);
+  TdString desc_copy = make_td_string("net::ERR_NAME_NOT_RESOLVED");
+  CHECK(td_string_eq(td_task_error_message(pf), &desc_copy) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+  CHECK(g_e4_wait_runs == 2);  // 失败也计入完成数、触发排空
+  CHECK(g_e4_wait_result == NULL);  // `等待` 后代码未执行
+  CHECK(td_task_state(pfw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(pfw) == -2);  // 等待者以同一错误失败
+  td_task_finish(pfw);
+  CHECK(td_event_fire(h1, TD_EVENT_PAGE_FINISHED,
+                      make_pack(1, pvals)) == 0);
+  CHECK(td_task_state(pf) == TD_TASK_STATE_FAILED);  // 不再完成
+  CHECK(td_task_error_code(pf) == -2);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+
+  // B. 成功路径不受影响（E4 的 G 节已覆盖，此处是 E7 的回归锚点——
+  //    同一函数内失败与成功两条路都走）：加载完毕到达时任务 OK、
+  //    网址正确。
+  void* ps = td_bridge_next_page_finished(h1);
+  void* psw = e4_suspend_ptr_waiter(ps, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h1, TD_EVENT_PAGE_FINISHED,
+                      make_pack(1, pvals)) == 0);
+  CHECK(td_task_state(ps) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result == url);
+  CHECK(td_task_state(psw) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+  td_task_finish(psw);
+
+  // C. 失败后重订阅：失败摘除后，同一调用方重新
+  //    下一次网页加载完毕() 可正常登记并在下一次成功到达时完成
+  //    （槽位已释放）。
+  void* pr = td_bridge_next_page_finished(h1);
+  CHECK(td_task_state(pr) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == pr);
+  void* prw = e4_suspend_ptr_waiter(pr, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h1, TD_EVENT_PAGE_FINISHED,
+                      make_pack(1, pvals)) == 0);
+  CHECK(td_task_state(pr) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_result == url);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+  td_task_finish(prw);
+
+  // D. 其它事件无失败配对：等按键的任务收到网页加载失败事件时不
+  //    受影响（仍挂起、条目仍在）；随后按键到达照常完成。
+  static char h2_obj;
+  void* h2 = &h2_obj;
+  void* ka = td_bridge_next_key_down(h2);
+  void* kaw = e4_suspend_ptr_waiter(ka, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h2, TD_EVENT_PAGE_ERROR,
+                      make_pack(3, evals)) == 0);
+  CHECK(td_task_state(ka) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == ka);
+  int64_t key25[1] = {25};
+  CHECK(td_event_fire(h2, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(ka) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_result == (void*)(intptr_t)25);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  td_task_finish(kaw);
+
+  // E. 失败事件到达时同一事件的事件块仍先跑（§5.4 顺序不变）：
+  //    事件块跑时桥尚未完成等待者（任务仍挂起）；事件块跑完后桥
+  //    以失败完成等待者；事件块的返回值原样返回。
+  static char h3_obj;
+  void* h3 = &h3_obj;
+  TdString cls = make_class_name("示例.应用.主窗口");
+  td_event_register(h3, &cls, TD_EVENT_PAGE_ERROR,
+                    (void*)e7_handler_page_error);
+  void* pe = td_bridge_next_page_finished(h3);
+  g_e7_handler_task = pe;
+  g_e7_handler_saw_pending = 0;
+  void* pew = e4_suspend_ptr_waiter(pe, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h3, TD_EVENT_PAGE_ERROR,
+                      make_pack(3, evals)) == 0);
+  CHECK(g_e7_handler_saw_pending == 1);  // 事件块先跑
+  CHECK(td_task_state(pe) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(pe) == -2);
+  CHECK(td_task_error_message(pe) == desc);
+  CHECK(td_bridge_lookup(h3, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+  CHECK(td_task_state(pew) == TD_TASK_STATE_FAILED);
+  td_task_finish(pew);
+  g_e7_handler_task = NULL;
+
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -6405,6 +7527,8 @@ int main(void) {
   test_register_receiver_api34();
   test_receiver_unregister_on_destroy();
   test_receiver_unregister_owner();  // D-INT-64: 二次进入归属
+  test_receiver_second_entry_broadcast();  // D-INT-106: 二次进入后广播走当前实例
+  test_log_file_mirror();  // 第 2 件：测试日志镜像写文件
   test_activity_field_carrier();  // D-INT-66: 载体字段读写
   test_receiver_multi_action();  // 第 3 段 W6：多动作接收器
   test_receiver_static_and_dynamic_both_fire();  // 第 3 段 W9：静态+动态两路
@@ -6424,12 +7548,18 @@ int main(void) {
   test_coro_tts_task_c10();  // 第 4 阶段 C10：TTS 任务形态
   test_coro_task_registry_dint104();  // D-INT-104：登记表句柄命名空间 + TTS onStop
   test_coro_task_event_c13();  // 第 4 阶段 C13：任务事件通用转发
+  test_bridge_waiter_table_e3();  // 第 4 阶段 E3：桥等待者表
+  test_bridge_event_fire_hookup_e4();  // 第 4 阶段 E4：td_event_fire 挂接桥完成
+  test_bridge_result_constructors_e5();  // 第 4 阶段 E5：桥结果构造器
+  test_bridge_touch_result_compiler_layout_dint105();  // D-INT-105：触摸结果按编译器布局（x @8、y @12、大小 16）
+  test_bridge_cancel_destroy_e6();  // 第 4 阶段 E6：桥取消摘除与销毁失败
+  test_bridge_paired_events_e7();  // 第 4 阶段 E7：桥成对事件（网页加载失败 → 任务失败）
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);
     close(errfd);
   }
-  char logbuf[65536];
+  char logbuf[131072];  // E3：日志已超 64KB（桥表满行在尾部），须 128KB
   size_t n = 0;
   FILE* f = fopen("/tmp/td_runtime_test.log", "r");
   if (f != NULL) {
@@ -6505,6 +7635,8 @@ int main(void) {
   CHECK(strstr(logbuf,
                "registered native nativeOnBroadcast "
                "(JLjava/lang/String;Landroid/content/Intent;)V") != NULL);
+  // 第 4 阶段 E3：桥表满打日志 "bridge table full"。
+  CHECK(strstr(logbuf, "bridge table full") != NULL);
   CHECK(strstr(logbuf,
                "register natives failed: nativeOnPermissionResult") != NULL);
   CHECK(strstr(logbuf,
