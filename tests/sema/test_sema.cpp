@@ -2040,7 +2040,8 @@ void test_permission_task_wrong_expected_301() {
 // （stdlib/桥接.t 同形：只含字段、无方法）与 6 个桥占位方法
 // （stdlib/活动.t 同形）。E1 只做声明：调用按普通占位方法决议、
 // 类型为 任务<T>；决议到 CallBuiltin td_bridge_next_* 是 E2 的事，
-// 本项不断言 is_builtin_call / builtin_name（待 E2 补）。
+// 由 test_bridge_next_builtin_names 断言 is_builtin_call /
+// builtin_name（E2 已补）。
 AstCompilationUnit* bridge_lib_unit(Builder& b) {
   AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
   ClassDecl* touch = b.klass("触摸结果");
@@ -2280,6 +2281,83 @@ void test_bridge_next_non_activity_301() {
   SemaResult r = run_sema1(b, cu);
   check(!r.ok && has_code(r.diags, "TD-F-301"),
         "bridge_next_non_activity_301",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
+// --- 第 4 阶段事件 → 任务桥 E2：桥方法决议为 CallBuiltin
+// td_bridge_next_*（设计稿 §3.3；sema.cpp kBridgeBuiltins 表，
+// 与 td_request_permission_task / td_tts_speak_task 同款）。---
+
+void test_bridge_next_builtin_names() {
+  // E2 正向：6 个桥方法调用决议为 CallBuiltin，is_builtin_call 为真
+  // 且 builtin_name 各为 td_bridge_next_*；调用类型仍为 任务<T>
+  //（E1 的类型断言仍覆盖，此处只钉内置名）。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* key_down = b.call(nullptr, "下一次按键按下", {});
+  body.push_back(b.var_decl("t1", task_tref(b, "整数"), key_down));
+  auto* key_up = b.call(nullptr, "下一次按键抬起", {});
+  body.push_back(b.var_decl("t2", task_tref(b, "整数"), key_up));
+  auto* touch_down = b.call(nullptr, "下一次触摸按下", {});
+  body.push_back(b.var_decl("t3", task_tref(b, "触摸结果"), touch_down));
+  auto* touch_up = b.call(nullptr, "下一次触摸抬起", {});
+  body.push_back(b.var_decl("t4", task_tref(b, "触摸结果"), touch_up));
+  auto* broadcast = b.call(nullptr, "下一次广播",
+                           {b.lit_str("com.example.bridge.PING")});
+  body.push_back(b.var_decl("t5", task_tref(b, "广播结果"), broadcast));
+  auto* page = b.call(nullptr, "下一次网页加载完毕", {});
+  body.push_back(b.var_decl("t6", task_tref(b, "文本"), page));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_next_builtin_names_setup",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(key_down->is_builtin_call &&
+            key_down->builtin_name == "td_bridge_next_key_down",
+        "bridge_next_key_down_builtin", "not td_bridge_next_key_down");
+  check(key_up->is_builtin_call &&
+            key_up->builtin_name == "td_bridge_next_key_up",
+        "bridge_next_key_up_builtin", "not td_bridge_next_key_up");
+  check(touch_down->is_builtin_call &&
+            touch_down->builtin_name == "td_bridge_next_touch_down",
+        "bridge_next_touch_down_builtin", "not td_bridge_next_touch_down");
+  check(touch_up->is_builtin_call &&
+            touch_up->builtin_name == "td_bridge_next_touch_up",
+        "bridge_next_touch_up_builtin", "not td_bridge_next_touch_up");
+  check(broadcast->is_builtin_call &&
+            broadcast->builtin_name == "td_bridge_next_broadcast",
+        "bridge_next_broadcast_builtin", "not td_bridge_next_broadcast");
+  check(page->is_builtin_call &&
+            page->builtin_name == "td_bridge_next_page_finished",
+        "bridge_next_page_finished_builtin",
+        "not td_bridge_next_page_finished");
+}
+
+void test_bridge_next_broadcast_non_text_arg_302() {
+  // E2 负向：`下一次广播` 的动作参数按文本类型检查；传 `空` 字面量
+  // 报 TD-F-302（与 请求权限 的参数类型检查同款——实参类型不符）。
+  // 注意：整数/逻辑型等值经 §2.7.2 第 7 步值输出规则可隐式转文本，
+  // 故传 42 是合法调用、不报错；`空` 不是文本值、且 文本 参数不可空，
+  // 才是真能走到 TD-F-302 的非文本实参。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* call = b.call(nullptr, "下一次广播", {b.mk<NullLiteral>()});
+  body.push_back(
+      b.var_decl("任务", task_tref(b, "广播结果"), call));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-302"),
+        "bridge_next_broadcast_non_text_arg_302",
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
@@ -5326,6 +5404,8 @@ int main() {
   test_bridge_next_typed_var_ok();
   test_bridge_result_field_shape();
   test_bridge_next_non_activity_301();
+  test_bridge_next_builtin_names();
+  test_bridge_next_broadcast_non_text_arg_302();
   test_tts_speak_task_await_ok();  // 第 4 阶段 C10：TTS 任务形态
   test_tts_speak_task_typed_var_ok();
   test_tts_speak_task_wrong_receiver_301();

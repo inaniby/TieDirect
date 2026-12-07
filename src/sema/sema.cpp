@@ -4714,6 +4714,23 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
     const char* builtin = nullptr;
     for (const auto& kv : kPermissionBuiltins)
       if (method_name == kv.first) builtin = kv.second;
+    // 第 4 阶段 E2（设计稿 §3.3）：桥方法 → CallBuiltin td_bridge_next_*
+    // （每桥方法一个 C 入口，入口即知事件号与结果构造器，不用再传事件号
+    // 参数）。与 td_request_permission_task / td_tts_speak_task 同款：
+    // 只在接收者派生自 活动 时映射（下方 is_derived_from 检查），
+    // 否则按普通占位方法走（非活动对象上调在决议时已报 TD-F-301）。
+    if (builtin == nullptr) {
+      static const std::pair<const char*, const char*> kBridgeBuiltins[] = {
+          {"下一次按键按下", "td_bridge_next_key_down"},
+          {"下一次按键抬起", "td_bridge_next_key_up"},
+          {"下一次触摸按下", "td_bridge_next_touch_down"},
+          {"下一次触摸抬起", "td_bridge_next_touch_up"},
+          {"下一次广播", "td_bridge_next_broadcast"},
+          {"下一次网页加载完毕", "td_bridge_next_page_finished"},
+      };
+      for (const auto& kv : kBridgeBuiltins)
+        if (method_name == kv.first) builtin = kv.second;
+    }
     // 第 4 阶段 C9：请求权限 不进上表——两形态同名，内置名按返回类型选。
     if (builtin == nullptr && method_name == "请求权限") {
       const Type* ret_base =
