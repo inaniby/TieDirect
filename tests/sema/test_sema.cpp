@@ -2032,6 +2032,257 @@ void test_permission_task_wrong_expected_301() {
         "permission_task_wrong_expected_301", dump_diags(r.diags));
 }
 
+// --- 第 4 阶段事件 → 任务桥 E1：桥结果类与桥方法声明（S4-E1 (a) /
+// S4-E2 (a)；设计稿 stage4/STAGE4-EVENT-BRIDGE-DESIGN.md §3.1/§3.2/§5.3）---
+//
+// bridge_lib_unit：permission_task_lib_unit（活动 + Intent 替身 +
+// 任务<T> + 请求权限两形态）之上补两结果类 触摸结果/广播结果
+// （stdlib/桥接.t 同形：只含字段、无方法）与 6 个桥占位方法
+// （stdlib/活动.t 同形）。E1 只做声明：调用按普通占位方法决议、
+// 类型为 任务<T>；决议到 CallBuiltin td_bridge_next_* 是 E2 的事，
+// 本项不断言 is_builtin_call / builtin_name（待 E2 补）。
+AstCompilationUnit* bridge_lib_unit(Builder& b) {
+  AstCompilationUnit* cu_lib = permission_task_lib_unit(b);
+  ClassDecl* touch = b.klass("触摸结果");
+  touch->members.push_back(b.var_decl("x", b.tref("整数")));
+  touch->members.push_back(b.var_decl("y", b.tref("整数")));
+  cu_lib->classes.push_back(touch);
+  ClassDecl* bc = b.klass("广播结果");
+  bc->members.push_back(b.var_decl("动作", b.tref("文本")));
+  bc->members.push_back(b.var_decl("意图", b.tref("Intent")));
+  cu_lib->classes.push_back(bc);
+  for (ClassDecl* cls : cu_lib->classes) {
+    if (cls->name != "活动") continue;
+    auto add = [&](const std::string& name, std::vector<Param> params,
+                   TypeRef* ret) {
+      MethodDecl* m = b.method(name, std::move(params), ret);
+      m->is_placeholder = true;
+      cls->members.push_back(m);
+    };
+    add("下一次按键按下", {}, task_tref(b, "整数"));
+    add("下一次按键抬起", {}, task_tref(b, "整数"));
+    add("下一次触摸按下", {}, task_tref(b, "触摸结果"));
+    add("下一次触摸抬起", {}, task_tref(b, "触摸结果"));
+    add("下一次广播",
+        params_of(b.param("动作", b.tref("文本"))),
+        task_tref(b, "广播结果"));
+    add("下一次网页加载完毕", {}, task_tref(b, "文本"));
+  }
+  return cu_lib;
+}
+
+void test_bridge_next_key_await_ok() {
+  // E1 正向：`等待 下一次按键按下()` 取任务形态，产出 整数；
+  // 调用本身类型为 任务<整数>；抬起同款。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* down = b.call(nullptr, "下一次按键按下", {});
+  auto* await_down = b.mk<AwaitExpr>();
+  await_down->operand = down;
+  body.push_back(b.var_decl("码", b.tref("整数"), await_down));
+  auto* up = b.call(nullptr, "下一次按键抬起", {});
+  auto* await_up = b.mk<AwaitExpr>();
+  await_up->operand = up;
+  body.push_back(b.var_decl("码二", b.tref("整数"), await_up));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_next_key_await_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(down) != nullptr &&
+            expr_type(down)->to_string() == "任务<整数>",
+        "bridge_next_key_down_type", "下一次按键按下 not 任务<整数>");
+  check(expr_type(await_down) != nullptr &&
+            expr_type(await_down)->to_string() == "整数",
+        "bridge_next_key_await_type", "await did not produce 整数");
+  check(expr_type(up) != nullptr &&
+            expr_type(up)->to_string() == "任务<整数>",
+        "bridge_next_key_up_type", "下一次按键抬起 not 任务<整数>");
+}
+
+void test_bridge_next_touch_await_ok() {
+  // E1 正向：`等待 下一次触摸按下()` 产出 触摸结果，两字段读为整数；
+  // 抬起调用类型为 任务<触摸结果>。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* down = b.call(nullptr, "下一次触摸按下", {});
+  auto* await_down = b.mk<AwaitExpr>();
+  await_down->operand = down;
+  body.push_back(b.var_decl("点", b.tref("触摸结果"), await_down));
+  auto* x_read = b.field(b.ident("点"), "x");
+  body.push_back(b.var_decl("横", b.tref("整数"), x_read));
+  auto* y_read = b.field(b.ident("点"), "y");
+  body.push_back(b.var_decl("纵", b.tref("整数"), y_read));
+  auto* up = b.call(nullptr, "下一次触摸抬起", {});
+  body.push_back(b.var_decl("抬起任务", task_tref(b, "触摸结果"), up));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_next_touch_await_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(await_down) != nullptr &&
+            expr_type(await_down)->to_string() == "结绳.安卓.触摸结果",
+        "bridge_next_touch_await_type", "await did not produce 触摸结果");
+  check(expr_type(x_read) != nullptr &&
+            expr_type(x_read)->to_string() == "整数",
+        "bridge_next_touch_x_type", "触摸结果.x not 整数");
+  check(expr_type(y_read) != nullptr &&
+            expr_type(y_read)->to_string() == "整数",
+        "bridge_next_touch_y_type", "触摸结果.y not 整数");
+  check(expr_type(up) != nullptr &&
+            expr_type(up)->to_string() == "任务<结绳.安卓.触摸结果>",
+        "bridge_next_touch_up_type", "下一次触摸抬起 not 任务<触摸结果>");
+}
+
+void test_bridge_next_broadcast_await_ok() {
+  // E1 正向：`等待 下一次广播(动作)` 产出 广播结果；动作读为文本，
+  // 意图读为 Intent（动作参数按文本类型检查）。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* call = b.call(nullptr, "下一次广播",
+                      {b.lit_str("com.example.bridge.PING")});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = call;
+  body.push_back(b.var_decl("结果", b.tref("广播结果"), await_expr));
+  auto* action_read = b.field(b.ident("结果"), "动作");
+  body.push_back(b.var_decl("动作", b.tref("文本"), action_read));
+  auto* intent_read = b.field(b.ident("结果"), "意图");
+  body.push_back(b.var_decl("意图", b.tref("Intent"), intent_read));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_next_broadcast_await_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(call) != nullptr &&
+            expr_type(call)->to_string() == "任务<结绳.安卓.广播结果>",
+        "bridge_next_broadcast_type", "下一次广播 not 任务<广播结果>");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "结绳.安卓.广播结果",
+        "bridge_next_broadcast_await_type", "await did not produce 广播结果");
+  check(expr_type(action_read) != nullptr &&
+            expr_type(action_read)->to_string() == "文本",
+        "bridge_next_broadcast_action_type", "广播结果.动作 not 文本");
+  check(expr_type(intent_read) != nullptr &&
+            expr_type(intent_read)->to_string() == "结绳.安卓.Intent",
+        "bridge_next_broadcast_intent_type", "广播结果.意图 not Intent");
+}
+
+void test_bridge_next_page_finished_await_ok() {
+  // E1 正向：`等待 下一次网页加载完毕()` 产出 文本（网址）；调用
+  // 本身类型为 任务<文本>。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* call = b.call(nullptr, "下一次网页加载完毕", {});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = call;
+  body.push_back(b.var_decl("网址", b.tref("文本"), await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_next_page_finished_await_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(call) != nullptr &&
+            expr_type(call)->to_string() == "任务<文本>",
+        "bridge_next_page_finished_type",
+        "下一次网页加载完毕 not 任务<文本>");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "文本",
+        "bridge_next_page_finished_await_type", "await did not produce 文本");
+}
+
+void test_bridge_next_typed_var_ok() {
+  // E1 正向：任务<触摸结果> 变量初值取桥方法；存下任务再 `等待` 它
+  // 产出 触摸结果（先存后等形态，与 请求权限 任务形态同款）。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* call = b.call(nullptr, "下一次触摸按下", {});
+  body.push_back(b.var_decl("任务", task_tref(b, "触摸结果"), call));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.ident("任务");
+  body.push_back(b.var_decl("点", b.tref("触摸结果"), await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_next_typed_var_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "结绳.安卓.触摸结果",
+        "bridge_next_typed_var_await_type",
+        "await did not produce 触摸结果");
+}
+
+void test_bridge_result_field_shape() {
+  // 布局钉：触摸结果 的字段须恰为 [x, y]、广播结果 恰为 [动作, 意图]
+  // （声明顺序即运行时布局顺序，见设计稿 §5.3；改顺序须同步改 E5
+  // 写进 td_runtime.h 的布局常量）。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block({})));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_result_field_shape_setup",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  std::vector<const Symbol*> touch =
+      r.sema->symbol_table().lookup_class_by_short_name("触摸结果");
+  bool touch_shape = touch.size() == 1 && touch[0]->members.size() == 2 &&
+                     touch[0]->members[0]->name == "x" &&
+                     touch[0]->members[1]->name == "y";
+  check(touch_shape, "bridge_touch_result_field_shape",
+        "field order changed");
+  std::vector<const Symbol*> bc =
+      r.sema->symbol_table().lookup_class_by_short_name("广播结果");
+  bool bc_shape = bc.size() == 1 && bc[0]->members.size() == 2 &&
+                  bc[0]->members[0]->name == "动作" &&
+                  bc[0]->members[1]->name == "意图";
+  check(bc_shape, "bridge_broadcast_result_field_shape",
+        "field order changed");
+}
+
+void test_bridge_next_non_activity_301() {
+  // E1 负向：桥方法只在活动子类上可用；非活动对象上调报 TD-F-301
+  //（方法未找到；设计稿 §3.1，不新增诊断码）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  ClassDecl* c = b.klass("工具");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(b.call(nullptr, "下一次按键按下", {})));
+  c->members.push_back(
+      b.method("执行", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "bridge_next_non_activity_301",
+        r.ok ? "no error" : dump_diags(r.diags));
+}
+
 // --- 第 4 阶段 C10：TTS 任务形态（S4-N10 / §8.3；D-72）---
 //
 // tts_lib_unit：包 android.speech.tts 的 TextToSpeech 类，只含占位
@@ -5068,6 +5319,13 @@ int main() {
   test_permission_task_if_condition_ok();
   test_permission_task_bare_statement_ambiguous_301();
   test_permission_task_wrong_expected_301();
+  test_bridge_next_key_await_ok();
+  test_bridge_next_touch_await_ok();
+  test_bridge_next_broadcast_await_ok();
+  test_bridge_next_page_finished_await_ok();
+  test_bridge_next_typed_var_ok();
+  test_bridge_result_field_shape();
+  test_bridge_next_non_activity_301();
   test_tts_speak_task_await_ok();  // 第 4 阶段 C10：TTS 任务形态
   test_tts_speak_task_typed_var_ok();
   test_tts_speak_task_wrong_receiver_301();
