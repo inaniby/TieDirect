@@ -5704,6 +5704,7 @@ typedef struct {
   TdTask* task;
   int32_t result_kind;
   int table_index;
+  int is_fail;  // E7：本次到达的是该条目的失败事件（fail_event）
 } TdBridgeSnapshot;
 
 // 摘除快照指向的条目（调用方持 g_td_task_lock）：下标处须仍是同一
@@ -5728,22 +5729,30 @@ static void td_bridge_remove_index_locked(int idx, TdTask* task) {
 // S4-E3 (a)、S4-E6 (a)；R-E2 两段分离）。
 //
 // td_bridge_complete(handle, event_no, pack)：完成本次事件的全部桥
-// 等待者，返回完成数。只完成成功事件（event_no 与条目的
-// success_event 相等）；失败事件（E7 的 fail_event，如网页加载失败
-// 11）到达时本项不完成、不摘除（E7 再接）。完成是两段分离的第一段：
-// 先快照、逐个完成（调 td_task_complete_with_result，只入队不执行
-// 段），排空由调用点（td_event_fire）条件触发——本函数内绝不排空
-// （R-E2：排空会同步执行恢复段，恢复段里可能取消另一等待者或新订
-// 阅同一事件；先全部完成、再排空，等待者列表才稳定）。
-//   快照：持 g_td_task_lock 扫表，匹配 (handle, success_event,
-//     filter) 的条目全拷进本地快照（至多 32 条，订阅顺序 = 表顺序，
-//     即 FIFO，先订阅的先完成，S4-E5）；快照只读表，不摘条目。
+// 等待者，返回完成数（成功与失败都计入——失败的等待者同样有恢复段
+// 待排空，td_event_fire 凭此数条件排空）。成功事件（event_no 与条
+// 目的 success_event 相等）按 result_kind 调 E5 构造器完成任务；
+// 失败事件（event_no 与条目的 fail_event 相等，如网页加载失败 11，
+// E7 成对事件）以失败完成任务：错误码取失败事件的错误码参数
+// （pack[1]，原样透传，不映射，R-E7），错误信息取描述参数
+// （pack[2]）；失败事件号为空（0）的条目只响应成功事件。成功与失
+// 败到达时条目都摘除（一次性）。完成是两段分离的第一段：
+// 先快照、逐个完成（调 td_task_complete_with_result / td_task_fail，
+// 只入队不执行段），排空由调用点（td_event_fire）条件触发——本函数
+// 内绝不排空（R-E2：排空会同步执行恢复段，恢复段里可能取消另一等
+// 待者或新订阅同一事件；先全部完成、再排空，等待者列表才稳定）。
+//   快照：持 g_td_task_lock 扫表，匹配 (handle, success_event 或
+//     fail_event, filter) 的条目全拷进本地快照（至多 32 条，订阅顺
+//     序 = 表顺序，即 FIFO，先订阅的先完成，S4-E5）；快照只读表，
+//     不摘条目。同一条目成功与失败事件号相同时（本批无此情形）成
+//     功优先。
 //   逐个完成：对快照的每一条，先查任务状态——已终态（取消/完成/
 //     失败）的跳过并摘除（§6.1 懒性防线；E6 的终态摘除是主路径）；
-//     否则按 result_kind 调 E5 构造器（单字段直接位模式；触摸/广播
-//     每等待者各得一份新构造的结果对象，S4-E5）完成任务，完成后摘
-//     除条目（一次性）。完成数只计真正到达 OK 态的任务（完成与终态
-//     检查之间的竞态取消会使 complete 成为无操作，不计入）。
+//     否则成功事件按 result_kind 调 E5 构造器（单字段直接位模式；
+//     触摸/广播每等待者各得一份新构造的结果对象，S4-E5）完成任务，
+//     失败事件以事件自带的错误码/描述失败任务，完成后摘除条目
+//     （一次性）。完成数计真正到达终态的任务（完成与终态检查之间
+//     的竞态取消会使 complete/fail 成为无操作，不计入）。
 //   广播 filter：到来的动作取 pack[0]，按内容比对（E3 已定规则；
 //     空/NULL 动作不匹配任何广播）；其余事件无 filter，query 取 NULL。
 //   pack 为 NULL 时各槽为 0（td_event_fire 同款）；多于 7 槽只取前 7。
@@ -5775,11 +5784,21 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
     TdBridgeEntry* e = &g_td_bridge_table[i];
     if (!e->in_use) continue;
     if (e->handle != handle) continue;
-    if (e->success_event != event_no) continue;
+    // E7 成对事件：成功事件号或失败事件号任一匹配即快照；成功与
+    // 失败同号时成功优先（本批无此情形）。
+    int is_fail = 0;
+    if (e->success_event == event_no) {
+      is_fail = 0;
+    } else if (e->fail_event != 0 && e->fail_event == event_no) {
+      is_fail = 1;
+    } else {
+      continue;
+    }
     if (!td_bridge_filter_matches(e->filter, query)) continue;
     snap[snap_count].task = e->task;
     snap[snap_count].result_kind = e->result_kind;
     snap[snap_count].table_index = i;
+    snap[snap_count].is_fail = is_fail;
     ++snap_count;
   }
   pthread_mutex_unlock(&g_td_task_lock);
@@ -5793,6 +5812,18 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
       pthread_mutex_lock(&g_td_task_lock);
       td_bridge_remove_index_locked(snap[i].table_index, t);
       pthread_mutex_unlock(&g_td_task_lock);
+      continue;
+    }
+    if (snap[i].is_fail) {
+      // E7 成对事件的失败分支：错误码取失败事件的错误码参数
+      // （pack[1]，原样透传，不映射，R-E7），错误信息取描述参数
+      // （pack[2]，可为 NULL——td_task_fail 接受 NULL 信息）。
+      td_task_fail(t, (int32_t)slots[1],
+                   (const TdString*)(intptr_t)slots[2]);
+      pthread_mutex_lock(&g_td_task_lock);
+      td_bridge_remove_index_locked(snap[i].table_index, t);
+      pthread_mutex_unlock(&g_td_task_lock);
+      if (td_task_state(t) == TD_TASK_STATE_FAILED) ++completed;
       continue;
     }
     int64_t result_bits = 0;
@@ -5835,14 +5866,17 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
 // (a1) 以调用点当前线程为准，td_task_new_platform 同款）→ 登记进
 // 桥表。满表时任务立即以通用码 1 失败（C9 先例：登记失败 → 任务失
 // 败，永不静默挂起），返回任务。完成路径是 E4 的事：此处不写完成逻辑。
+// fail_event_no：E7 成对事件的失败事件号（本批只有网页加载一对，
+// 其余入口传 0）。
 static void* td_bridge_next_register(void* handle, int32_t event_no,
                                      const TdString* filter,
-                                     int32_t result_kind) {
+                                     int32_t result_kind,
+                                     int32_t fail_event_no) {
   if (handle == NULL) return NULL;
   void* task = td_task_new_platform();
   if (task == NULL) return NULL;
   if (!td_bridge_register(handle, event_no, filter, task, result_kind,
-                          0)) {
+                          fail_event_no)) {
     td_task_fail(task, 1, NULL);
     return task;
   }
@@ -5851,27 +5885,28 @@ static void* td_bridge_next_register(void* handle, int32_t event_no,
 
 void* td_bridge_next_key_down(void* handle) {
   return td_bridge_next_register(handle, TD_EVENT_KEY_DOWN, NULL,
-                                 TD_BRIDGE_RESULT_INT);
+                                 TD_BRIDGE_RESULT_INT, 0);
 }
 
 void* td_bridge_next_key_up(void* handle) {
   return td_bridge_next_register(handle, TD_EVENT_KEY_UP, NULL,
-                                 TD_BRIDGE_RESULT_INT);
+                                 TD_BRIDGE_RESULT_INT, 0);
 }
 
 void* td_bridge_next_touch_down(void* handle) {
   return td_bridge_next_register(handle, TD_EVENT_TOUCH_DOWN, NULL,
-                                 TD_BRIDGE_RESULT_TOUCH);
+                                 TD_BRIDGE_RESULT_TOUCH, 0);
 }
 
 void* td_bridge_next_touch_up(void* handle) {
   return td_bridge_next_register(handle, TD_EVENT_TOUCH_UP, NULL,
-                                 TD_BRIDGE_RESULT_TOUCH);
+                                 TD_BRIDGE_RESULT_TOUCH, 0);
 }
 
 void* td_bridge_next_broadcast(void* handle, const TdString* action) {
   void* task = td_bridge_next_register(handle, TD_EVENT_BROADCAST,
-                                       action, TD_BRIDGE_RESULT_BROADCAST);
+                                       action, TD_BRIDGE_RESULT_BROADCAST,
+                                       0);
   if (task == NULL) return NULL;
   if (td_task_state(task) != TD_TASK_STATE_PENDING) return task;
   // 设计稿 §5.2 步骤 3：查动作是否已注册接收器（td_receiver_lookup）
@@ -5888,8 +5923,11 @@ void* td_bridge_next_broadcast(void* handle, const TdString* action) {
 }
 
 void* td_bridge_next_page_finished(void* handle) {
+  // E7 成对事件：本条目同时监视网页加载失败（11）——失败到达时
+  // 任务以事件自带的错误码/描述失败（R-E7，原样透传）。
   return td_bridge_next_register(handle, TD_EVENT_PAGE_FINISHED, NULL,
-                                 TD_BRIDGE_RESULT_TEXT);
+                                 TD_BRIDGE_RESULT_TEXT,
+                                 TD_EVENT_PAGE_ERROR);
 }
 
 // ---------------------------------------------------------------------------

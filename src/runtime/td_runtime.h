@@ -782,7 +782,9 @@ int32_t td_task_on_ui_thread(void);
 // 句柄、事件号、过滤（广播动作为 TdString*，按内容比对；其余事件
 // 为空）、占位任务指针（td_task_new_platform() 建）、结果种别
 // （决定完成时调 E5 的哪个结果构造器）、监视事件集（成功事件号与
-// 失败事件号；失败事件 E7 填，本项留空 = 0）。
+// 失败事件号；本批只有网页加载一对有失败事件（E7：
+// 下一次网页加载完毕 的 fail_event = 网页加载失败 11），其余条目的
+// 失败事件号为空 = 0）。
 // filter 比对（§5.1）：广播动作按内容比对（td_string_eq，
 // D-INT-103）；两边都为空（非广播事件）时匹配；空动作与 NULL 动作
 // 不匹配任何广播。同一键可重复登记（S4-E5：同一事件两次调用是两
@@ -803,14 +805,19 @@ int32_t td_task_on_ui_thread(void);
 //     该 handle 的全部桥等待者以通用码 1 失败并摘除，其它 handle
 //     的等待者不受影响；只管桥表，不管权限/TTS 任务。
 //   td_bridge_complete(handle, event_no, pack)：E4 完成点（设计稿
-//     §5.4/§5.5；决策 S4-E3 (a)、S4-E6 (a)）：按 (handle, event_no)
-//     快照全部匹配等待者（广播须 filter 内容比对，空/NULL 动作不
-//     匹配——E3 已定规则），逐个完成并摘除（一次性），返回完成数。
-//     只完成成功事件（event_no 与条目的 success_event 相等）；
-//     失败事件（E7 的 fail_event）到达时本项不完成、不摘除。已终
-//     态任务跳过并摘除（§6.1 懒性防线）。结果按 result_kind 调 E5
-//     构造器（单字段直接位模式）；完成只入队不执行段，排空由调用
-//     点（td_event_fire）条件触发——本函数内绝不排空（R-E2 两段分离）。
+//     §5.4/§5.5；决策 S4-E3 (a)、S4-E6 (a)；E7 成对事件）：按
+//     (handle, event_no) 快照全部匹配等待者（广播须 filter 内容比
+//     对，空/NULL 动作不匹配——E3 已定规则），逐个完成并摘除（一
+//     次性），返回完成数（成功与失败都计入——失败的等待者同样有恢
+//     复段待排空）。成功事件（event_no 与条目的 success_event 相
+//     等）按 result_kind 调 E5 构造器完成任务；失败事件（event_no
+//     与条目的 fail_event 相等，如网页加载失败 11）以失败完成任务：
+//     错误码取失败事件的错误码参数（pack[1]，原样透传，不映射，
+//     R-E7），错误信息取描述参数（pack[2]）；失败事件号为空（0）
+//     的条目只响应成功事件。已终态任务跳过并摘除（§6.1 懒性防线）。
+//     结果按 result_kind 调 E5 构造器（单字段直接位模式）；完成只
+//     入队不执行段，排空由调用点（td_event_fire）条件触发——本函数
+//     内绝不排空（R-E2 两段分离）。
 //   td_bridge_next_key_down / _key_up / _touch_down / _touch_up /
 //     _broadcast / _page_finished：6 个桥入口（每桥方法一个 C 入口，
 //     入口即知事件号与结果种别；设计稿 §3.3，与
@@ -819,7 +826,9 @@ int32_t td_task_on_ui_thread(void);
 //     以通用码 1 失败，返回任务）→ 广播桥查动作是否已注册接收器
 //     （td_receiver_lookup；未注册 → 摘除条目、任务立即以通用码 1
 //     失败，返回任务）→ 返回任务。handle 为 NULL 时返回 NULL（不建
-//     任务；C9 同款）。完成路径是 E4 的事：本项入口内不写完成逻辑。
+//     任务；C9 同款）。下一次网页加载完毕 登记时 fail_event 置
+//     TD_EVENT_PAGE_ERROR（E7 成对事件），其余 5 个入口的 fail_event
+//     为空（0）。完成路径是 E4 的事：本项入口内不写完成逻辑。
 //   td_test_reset_bridge()：测试专用复位：清空桥表（并清各任务的
 //     bridge_registered 标志）；不碰 td_task_registry。
 #define TD_BRIDGE_TABLE_MAX 32

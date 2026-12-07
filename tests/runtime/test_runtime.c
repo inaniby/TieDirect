@@ -6877,18 +6877,25 @@ static void test_bridge_event_fire_hookup_e4(void) {
   CHECK(td_task_state(ptw) == TD_TASK_STATE_OK);
   td_task_finish(ptw);
 
-  // H. 失败事件本项不完成（E7 再接）：等网页加载完毕的任务收到
-  //    网页加载失败（11）时仍挂起、条目仍在；随后加载完毕到达时
-  //    照常完成。
+  // H. 失败事件完成（E7 成对事件，接替本项旧断言“失败事件本项不
+  //    完成”）：等网页加载完毕的任务收到网页加载失败（11）时以失
+  //    败完成——错误码 = 事件自带的错误码（-2，原样透传，R-E7，
+  //    非通用码 1），错误信息 = 事件描述；条目摘除；随后加载完毕
+  //    到达时任务已终态，不再完成（仍为 FAILED）。
   void* pf = td_bridge_next_page_finished(h8);
-  int64_t evals[3] = {(int64_t)(intptr_t)url, -2, 0};
+  TdString* edesc = td_string_from_cstr("net::ERR_NAME_NOT_RESOLVED", -1);
+  int64_t evals[3] = {(int64_t)(intptr_t)url, -2,
+                      (int64_t)(intptr_t)edesc};
   CHECK(td_event_fire(h8, TD_EVENT_PAGE_ERROR,
                       make_pack(3, evals)) == 0);
-  CHECK(td_task_state(pf) == TD_TASK_STATE_PENDING);
-  CHECK(td_bridge_lookup(h8, TD_EVENT_PAGE_FINISHED, NULL) == pf);
+  CHECK(td_task_state(pf) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(pf) == -2);
+  CHECK(td_task_error_message(pf) == edesc);
+  CHECK(td_bridge_lookup(h8, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
   CHECK(td_event_fire(h8, TD_EVENT_PAGE_FINISHED,
                       make_pack(1, pvals)) == 0);
-  CHECK(td_task_state(pf) == TD_TASK_STATE_OK);
+  CHECK(td_task_state(pf) == TD_TASK_STATE_FAILED);  // 已终态，不再完成
+  CHECK(td_task_error_code(pf) == -2);
   CHECK(td_bridge_lookup(h8, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
 
   // I. 已终态任务跳过（§6.1 懒性防线 + E6 终态摘除）：先取消桥任
@@ -7041,6 +7048,144 @@ static void test_bridge_cancel_destroy_e6(void) {
   td_test_reset_tasks();
 }
 
+// 第 4 阶段 E7：运行时桥成对事件（设计稿 §5.5；§12 R-E7；决策 S4-E2）。
+// 覆盖设计稿 §10 E7 行：网页加载失败 → 等加载的任务失败（错误码 =
+// 事件自带码，原样透传，不映射；错误信息 = 事件描述）；成功与失败
+// 到达时条目都摘除（一次性）；其余事件无失败配对；失败事件到达时
+// 同一事件的事件块仍先跑（§5.4 顺序不变）。
+//
+// 失败事件的事件块（顺序断言用）：跑时桥尚未完成等待者，任务仍挂起。
+static void* g_e7_handler_task;
+static int g_e7_handler_saw_pending;
+
+static int64_t e7_handler_page_error(void* h, int64_t a0, int64_t a1,
+                                     int64_t a2, int64_t a3, int64_t a4,
+                                     int64_t a5, int64_t a6) {
+  (void)h;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  g_e7_handler_saw_pending =
+      (g_e7_handler_task != NULL &&
+       td_task_state(g_e7_handler_task) == TD_TASK_STATE_PENDING);
+  return 0;
+}
+
+static void test_bridge_paired_events_e7(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  TdString* url = td_string_from_cstr("https://example.com/bridge", -1);
+  TdString* desc = td_string_from_cstr("net::ERR_NAME_NOT_RESOLVED", -1);
+  int64_t pvals[1] = {(int64_t)(intptr_t)url};
+  int64_t evals[3] = {(int64_t)(intptr_t)url, -2,
+                      (int64_t)(intptr_t)desc};
+
+  // A. 加载失败路径：等加载完毕的任务收到加载失败（11）时以失败
+  //    完成——错误码 = 事件自带的错误码（WebView 的 -2），错误信
+  //    息 = 事件描述；等待者以同一错误失败（`等待` 后代码不执行）；
+  //    条目摘除；随后加载完毕到达不再完成该任务（已终态）。
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  void* pf = td_bridge_next_page_finished(h1);
+  void* pfw = e4_suspend_ptr_waiter(pf, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  CHECK(td_event_fire(h1, TD_EVENT_PAGE_ERROR,
+                      make_pack(3, evals)) == 0);
+  CHECK(td_task_state(pf) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(pf) == -2);  // 事件自带码，非通用码 1
+  CHECK(td_task_error_message(pf) == desc);
+  TdString desc_copy = make_td_string("net::ERR_NAME_NOT_RESOLVED");
+  CHECK(td_string_eq(td_task_error_message(pf), &desc_copy) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+  CHECK(g_e4_wait_runs == 2);  // 失败也计入完成数、触发排空
+  CHECK(g_e4_wait_result == NULL);  // `等待` 后代码未执行
+  CHECK(td_task_state(pfw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(pfw) == -2);  // 等待者以同一错误失败
+  td_task_finish(pfw);
+  CHECK(td_event_fire(h1, TD_EVENT_PAGE_FINISHED,
+                      make_pack(1, pvals)) == 0);
+  CHECK(td_task_state(pf) == TD_TASK_STATE_FAILED);  // 不再完成
+  CHECK(td_task_error_code(pf) == -2);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+
+  // B. 成功路径不受影响（E4 的 G 节已覆盖，此处是 E7 的回归锚点——
+  //    同一函数内失败与成功两条路都走）：加载完毕到达时任务 OK、
+  //    网址正确。
+  void* ps = td_bridge_next_page_finished(h1);
+  void* psw = e4_suspend_ptr_waiter(ps, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h1, TD_EVENT_PAGE_FINISHED,
+                      make_pack(1, pvals)) == 0);
+  CHECK(td_task_state(ps) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result == url);
+  CHECK(td_task_state(psw) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+  td_task_finish(psw);
+
+  // C. 失败后重订阅：失败摘除后，同一调用方重新
+  //    下一次网页加载完毕() 可正常登记并在下一次成功到达时完成
+  //    （槽位已释放）。
+  void* pr = td_bridge_next_page_finished(h1);
+  CHECK(td_task_state(pr) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == pr);
+  void* prw = e4_suspend_ptr_waiter(pr, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h1, TD_EVENT_PAGE_FINISHED,
+                      make_pack(1, pvals)) == 0);
+  CHECK(td_task_state(pr) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_result == url);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+  td_task_finish(prw);
+
+  // D. 其它事件无失败配对：等按键的任务收到网页加载失败事件时不
+  //    受影响（仍挂起、条目仍在）；随后按键到达照常完成。
+  static char h2_obj;
+  void* h2 = &h2_obj;
+  void* ka = td_bridge_next_key_down(h2);
+  void* kaw = e4_suspend_ptr_waiter(ka, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h2, TD_EVENT_PAGE_ERROR,
+                      make_pack(3, evals)) == 0);
+  CHECK(td_task_state(ka) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == ka);
+  int64_t key25[1] = {25};
+  CHECK(td_event_fire(h2, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(ka) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_result == (void*)(intptr_t)25);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  td_task_finish(kaw);
+
+  // E. 失败事件到达时同一事件的事件块仍先跑（§5.4 顺序不变）：
+  //    事件块跑时桥尚未完成等待者（任务仍挂起）；事件块跑完后桥
+  //    以失败完成等待者；事件块的返回值原样返回。
+  static char h3_obj;
+  void* h3 = &h3_obj;
+  TdString cls = make_class_name("示例.应用.主窗口");
+  td_event_register(h3, &cls, TD_EVENT_PAGE_ERROR,
+                    (void*)e7_handler_page_error);
+  void* pe = td_bridge_next_page_finished(h3);
+  g_e7_handler_task = pe;
+  g_e7_handler_saw_pending = 0;
+  void* pew = e4_suspend_ptr_waiter(pe, e4_entry_wait_ptr);
+  CHECK(td_event_fire(h3, TD_EVENT_PAGE_ERROR,
+                      make_pack(3, evals)) == 0);
+  CHECK(g_e7_handler_saw_pending == 1);  // 事件块先跑
+  CHECK(td_task_state(pe) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(pe) == -2);
+  CHECK(td_task_error_message(pe) == desc);
+  CHECK(td_bridge_lookup(h3, TD_EVENT_PAGE_FINISHED, NULL) == NULL);
+  CHECK(td_task_state(pew) == TD_TASK_STATE_FAILED);
+  td_task_finish(pew);
+  g_e7_handler_task = NULL;
+
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  td_test_reset_tasks();
+}
+
 int main(void) {
   // Capture td_log (host: stderr) so the suite can assert every
   // startup/request step logged (D-INT-42 observability). The
@@ -7093,6 +7238,7 @@ int main(void) {
   test_bridge_result_constructors_e5();  // 第 4 阶段 E5：桥结果构造器
   test_bridge_event_fire_hookup_e4();  // 第 4 阶段 E4：td_event_fire 挂接桥完成
   test_bridge_cancel_destroy_e6();  // 第 4 阶段 E6：桥取消摘除与销毁失败
+  test_bridge_paired_events_e7();  // 第 4 阶段 E7：桥成对事件（网页加载失败 → 任务失败）
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);
