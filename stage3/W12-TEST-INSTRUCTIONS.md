@@ -29,6 +29,7 @@
 > D-INT-100 `@指代类` 分隔符改 `.`（2026-12-06，第 4 阶段第一件）：`@指代类("android/webkit/WebView")`
 > 改为 `@指代类("android.webkit.WebView")`；`/` 形态不再接受（源码报 TD-F-313、`.d.t` 报 DT-233）。
 > webview-demo 正式版重打与 D-INT-94 包逐字节同（SHA `292bbb28…`），**无真机可见变化、不用重测**。
+> D-INT-113 统一 SurfaceView 缎带启动崩溃修复（2026-12-08）：(b) 轮 7 包启动即崩（`NoSuchMethodError: No virtual method setFormat(I)V in class Landroid/view/SurfaceView`——`setupDebugSurface` 把 `setFormat` 调在了 `SurfaceView` 上，`SurfaceView` 无此方法，须调 `getHolder()` 返回的 `SurfaceHolder`）；修法只改 DEX 发射，7 包已在 `~/workspace/carrier-fix-b/dint113/` 重打（新 SHA 见下表），旧 (b) 包 `1afe9d56…` / `08f686cb…` / `3f938744…` / `a3831ecb…` / `05553da4…` / `8830ef8e…` 已作废，勿再测；keytouch 包无 `classes.dex`、重打后与旧包逐字节一致（SHA 仍 `8e953a12…`），仍以 dint113 目录新包为准。V-B/V-DBG 判定口径不变，只换包。
 
 ## 通用做法（每次测试都一样）
 
@@ -72,16 +73,16 @@
 | `notify-demo-b1-701b44e3.apk`（第 4 阶段第一批 B1-4 通知演示；`~/workspace/notify-demo/notify-demo-b1-701b44e3.apk`；中文名副本 `通知演示.apk` 同目录，字节一致；点按屏幕 3 次一轮：1 无权限发送 V-N2、2 申请通知权限、3 发送通知 V-N1；V-N3 是 V-N1 通过后再发一次第 3 步） | 169,329 | `701b44e3155dd9c0` | `com.example.notifydemo` |
 | `ttsstop-demo-b1-d13b43bd.apk`（第 4 阶段第一批 B1-4 语音朗读停止演示；`~/workspace/ttsstop-demo/ttsstop-demo-b1-d13b43bd.apk`；中文名副本 `语音停止演示.apk` 同目录，字节一致；点按屏幕 3 次一轮：1 事件块接停止 V-T1、2 桥等停止 V-T2、3 取消不产生停止 V-T3；仅限有 TTS 引擎的手机） | 175,775 | `d13b43bdeecb15d5` | `com.example.ttsstopdemo` |
 | `coro-demo-native-cac1d793.apk`（第 4 阶段第一批 B1-4 V-C1 原生窗口搭车包；`~/workspace/coro-native/coro-demo-native-cac1d793.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；coro-demo 同一份源码、`--carrier native` 重打，源码不动；与安卓窗口包同包名，须先卸载安卓窗口包再装） | 166,244 | `cac1d7933045f5f1` | `com.example.corodemo` |
-| `webview-demo-native-a015f894.apk`（载体修法 (a) V-A1/V-A3 包；`~/workspace/carrier-fix-dint111/webview-demo-native-a015f894.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；旧包 `b1257ae1…` 已作废：D-INT-111，takeSurface 参数类型误写 `Window$Callback2`、启动即崩；**(a) 轮已验，(b) 轮换新包 `1afe9d56…`，见下**） | 167,112 | `a015f894c640155f` | `com.example.webviewdemo` |
-| `keytouch-demo-native-12c7fd62.apk`（载体修法 (a) V-A2 包；`~/workspace/carrier-fix-a/keytouch-demo-native-12c7fd62.apk`；中文名副本 `按键触摸.apk` 同目录，字节一致；本包无 `classes.dex`，清单直接用 `android.app.NativeActivity`；D-INT-111 重打后 SHA 一致，保留旧包；**(a) 轮已验；(b) 轮重打后 SHA 变了，见新包 `8e953a12…`，以新包为准**） | 146,229 | `12c7fd621066774a` | `com.example.keytouch` |
-| `coro-demo-native-24ed35bf.apk`（载体修法 (a) V-A4 包；`~/workspace/carrier-fix-dint111/coro-demo-native-24ed35bf.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；上一轮 V-C1-native 包 `cac1d793…` 已由本包取代，V-A4 只用本包；旧包 `3fe73840…` 已作废：D-INT-111，takeSurface 参数类型误写 `Window$Callback2`、启动即崩；**(a) 轮已验，(b) 轮换新包 `08f686cb…`，见下**） | 166,531 | `24ed35bfefc156ba` | `com.example.corodemo` |
-| `webview-demo-native-1afe9d56.apk`（载体修法 (b) + 缎带 V-B1/V-B3/V-DBG-1/V-DBG-3 包；`~/workspace/carrier-fix-b/native/webview-demo-native-1afe9d56.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；webview-demo 源码 R7 改动：同时订阅 `触摸按下`/`触摸移动`/`触摸抬起`（空处理块）；与安卓窗口包同包名，须先卸载安卓窗口包再装） | 181,628 | `1afe9d5659d8e7d1` | `com.example.webviewdemo` |
-| `keytouch-demo-native-8e953a12.apk`（载体修法 (b) V-B2/V-B3/V-B4 包；`~/workspace/carrier-fix-b/native/keytouch-demo-native-8e953a12.apk`；中文名副本 `按键触摸.apk` 同目录，字节一致；源码不动；本包无 `classes.dex`，清单直接用 `android.app.NativeActivity`；(a) 轮旧包 `12c7fd62…` 已由本包取代——(b) 轮重打后 SHA 变了（运行时改动），以新包为准） | 155,765 | `8e953a12958cefe0` | `com.example.keytouch` |
-| `coro-demo-native-08f686cb.apk`（载体修法 (b) + 缎带 V-B/V-DBG 回归包；`~/workspace/carrier-fix-b/native/coro-demo-native-08f686cb.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；源码不动；与安卓窗口包同包名，须先卸载安卓窗口包再装） | 179,975 | `08f686cb5b78390a` | `com.example.corodemo` |
-| `webview-demo-activity-3f938744.apk`（载体修法 (b) + 缎带 activity 侧 V-DBG-2/V-DBG-10 包；`~/workspace/carrier-fix-b/activity/webview-demo-activity-3f938744.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；webview-demo 源码 R7 改动同原生包；Dialog 缎带已换 SurfaceView，须重验，旧 Dialog 包 `cb499bcd…` 的结论不继承） | 182,536 | `3f938744fed7b8ae` | `com.example.webviewdemo` |
-| `coro-demo-activity-a3831ecb.apk`（载体修法 (b) + 缎带 activity 侧回归包；`~/workspace/carrier-fix-b/activity/coro-demo-activity-a3831ecb.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；源码不动） | 180,887 | `a3831ecbc1acb268` | `com.example.corodemo` |
-| `webview-demo-native-release-05553da4.apk`（载体修法 (b) + 缎带 V-DBG-8 正式版包（原生载体）；`~/workspace/carrier-fix-b/release-native/webview-demo-native-release-05553da4.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用） | 178,388 | `05553da4d86dec46` | `com.example.webviewdemo` |
-| `webview-demo-activity-release-8830ef8e.apk`（载体修法 (b) + 缎带 V-DBG-8 正式版包（安卓窗口载体）；`~/workspace/carrier-fix-b/release-activity/webview-demo-activity-release-8830ef8e.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用） | 179,240 | `8830ef8e526598bd` | `com.example.webviewdemo` |
+| `webview-demo-native-a015f894.apk`（载体修法 (a) V-A1/V-A3 包；`~/workspace/carrier-fix-dint111/webview-demo-native-a015f894.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；旧包 `b1257ae1…` 已作废：D-INT-111，takeSurface 参数类型误写 `Window$Callback2`、启动即崩；**(a) 轮已验，D-INT-113 重打新包 `8ee5b6e5…`，见下**） | 167,112 | `a015f894c640155f` | `com.example.webviewdemo` |
+| `keytouch-demo-native-12c7fd62.apk`（载体修法 (a) V-A2 包；`~/workspace/carrier-fix-a/keytouch-demo-native-12c7fd62.apk`；中文名副本 `按键触摸.apk` 同目录，字节一致；本包无 `classes.dex`，清单直接用 `android.app.NativeActivity`；D-INT-111 重打后 SHA 一致，保留旧包；**(a) 轮已验；D-INT-113 重打后 SHA 不变，见新包 `8e953a12…`（`~/workspace/carrier-fix-b/dint113/native/`），以新包为准**） | 146,229 | `12c7fd621066774a` | `com.example.keytouch` |
+| `coro-demo-native-24ed35bf.apk`（载体修法 (a) V-A4 包；`~/workspace/carrier-fix-dint111/coro-demo-native-24ed35bf.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；上一轮 V-C1-native 包 `cac1d793…` 已由本包取代，V-A4 只用本包；旧包 `3fe73840…` 已作废：D-INT-111，takeSurface 参数类型误写 `Window$Callback2`、启动即崩；**(a) 轮已验，D-INT-113 重打新包 `172af963…`，见下**） | 166,531 | `24ed35bfefc156ba` | `com.example.corodemo` |
+| `webview-demo-native-8ee5b6e5.apk`（载体修法 (b) + 缎带 V-B1/V-B3/V-DBG-1/V-DBG-3 包，D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/native/webview-demo-native-8ee5b6e5.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；webview-demo 源码 R7 改动：同时订阅 `触摸按下`/`触摸移动`/`触摸抬起`（空处理块）；与安卓窗口包同包名，须先卸载安卓窗口包再装；旧 (b) 包 `1afe9d56…` 已作废：D-INT-113，`setupDebugSurface` 的 `setFormat` 调在 `SurfaceView` 上、启动即崩 `NoSuchMethodError`，勿再测） | 181,628 | `8ee5b6e58a11d161` | `com.example.webviewdemo` |
+| `keytouch-demo-native-8e953a12.apk`（载体修法 (b) V-B2/V-B3/V-B4 包，D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/native/keytouch-demo-native-8e953a12.apk`；中文名副本 `按键触摸.apk` 同目录，字节一致；源码不动；本包无 `classes.dex`，清单直接用 `android.app.NativeActivity`；(a) 轮旧包 `12c7fd62…` 已由本包取代——重打后与 (b) 轮旧包逐字节一致（修法只动 DEX），SHA 不变，仍以 dint113 目录新包为准） | 155,765 | `8e953a12958cefe0` | `com.example.keytouch` |
+| `coro-demo-native-172af963.apk`（载体修法 (b) + 缎带 V-B/V-DBG 回归包，D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/native/coro-demo-native-172af963.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；源码不动；与安卓窗口包同包名，须先卸载安卓窗口包再装；旧 (b) 包 `08f686cb…` 已作废：D-INT-113，`setFormat` 接收者错、启动即崩，勿再测） | 179,975 | `172af963eb454790` | `com.example.corodemo` |
+| `webview-demo-activity-522777cc.apk`（载体修法 (b) + 缎带 activity 侧 V-DBG-2/V-DBG-10 包，D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/activity/webview-demo-activity-522777cc.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；webview-demo 源码 R7 改动同原生包；Dialog 缎带已换 SurfaceView，须重验，旧 Dialog 包 `cb499bcd…` 的结论不继承；旧 (b) 包 `3f938744…` 已作废：D-INT-113，`setFormat` 接收者错、启动即崩，勿再测） | 182,536 | `522777ccc95556fe` | `com.example.webviewdemo` |
+| `coro-demo-activity-f8573a6b.apk`（载体修法 (b) + 缎带 activity 侧回归包，D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/activity/coro-demo-activity-f8573a6b.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；源码不动；旧 (b) 包 `a3831ecb…` 已作废：D-INT-113，`setFormat` 接收者错、启动即崩，勿再测） | 180,887 | `f8573a6b63fffb88` | `com.example.corodemo` |
+| `webview-demo-native-release-24336eb3.apk`（载体修法 (b) + 缎带 V-DBG-8 正式版包（原生载体），D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/release-native/webview-demo-native-release-24336eb3.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用；旧 (b) 包 `05553da4…` 已作废：D-INT-113 重打，勿再测） | 178,396 | `24336eb30e520449` | `com.example.webviewdemo` |
+| `webview-demo-activity-release-c3b69b49.apk`（载体修法 (b) + 缎带 V-DBG-8 正式版包（安卓窗口载体），D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/release-activity/webview-demo-activity-release-c3b69b49.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用；旧 (b) 包 `8830ef8e…` 已作废：D-INT-113 重打，勿再测） | 179,248 | `c3b69b49685a1f61` | `com.example.webviewdemo` |
 | `tampered-v2.apk`（V18 篡改包） | 91,309 | `541861d50c8877d5` | `com.example.webviewdemo` |
 
 ## D-INT-99 debug 缎带改到最顶层：Dialog 窗（待测）
@@ -476,20 +477,20 @@
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo-native-a015f894.apk`（载体修法 (a) V-A1/V-A3 包；`~/workspace/carrier-fix-dint111/webview-demo-native-a015f894.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；与安卓窗口包同包名，须先卸载安卓窗口包再装；旧包 `b1257ae1…` 已作废：D-INT-111，启动即崩；**(a) 轮已验，(b) 轮换新包 `1afe9d56…`**） | 167,112 | `a015f894c640155f` | `com.example.webviewdemo` |
-| `keytouch-demo-native-12c7fd62.apk`（载体修法 (a) V-A2 包；`~/workspace/carrier-fix-a/keytouch-demo-native-12c7fd62.apk`；中文名副本 `按键触摸.apk` 同目录，字节一致；本包无 `classes.dex`，清单直接用 `android.app.NativeActivity`；**(a) 轮已验；(b) 轮重打后 SHA 变了，见新包 `8e953a12…`，以新包为准**） | 146,229 | `12c7fd621066774a` | `com.example.keytouch` |
-| `coro-demo-native-24ed35bf.apk`（载体修法 (a) V-A4 包；`~/workspace/carrier-fix-dint111/coro-demo-native-24ed35bf.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；上一轮 V-C1-native 包 `cac1d793…` 已由本包取代，V-A4 只用本包；旧包 `3fe73840…` 已作废：D-INT-111，启动即崩；**(a) 轮已验，(b) 轮换新包 `08f686cb…`**） | 166,531 | `24ed35bfefc156ba` | `com.example.corodemo` |
+| `webview-demo-native-a015f894.apk`（载体修法 (a) V-A1/V-A3 包；`~/workspace/carrier-fix-dint111/webview-demo-native-a015f894.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；与安卓窗口包同包名，须先卸载安卓窗口包再装；旧包 `b1257ae1…` 已作废：D-INT-111，启动即崩；**(a) 轮已验，D-INT-113 重打新包 `8ee5b6e5…`**） | 167,112 | `a015f894c640155f` | `com.example.webviewdemo` |
+| `keytouch-demo-native-12c7fd62.apk`（载体修法 (a) V-A2 包；`~/workspace/carrier-fix-a/keytouch-demo-native-12c7fd62.apk`；中文名副本 `按键触摸.apk` 同目录，字节一致；本包无 `classes.dex`，清单直接用 `android.app.NativeActivity`；**(a) 轮已验；D-INT-113 重打后 SHA 不变，见新包 `8e953a12…`（`~/workspace/carrier-fix-b/dint113/native/`），以新包为准**） | 146,229 | `12c7fd621066774a` | `com.example.keytouch` |
+| `coro-demo-native-24ed35bf.apk`（载体修法 (a) V-A4 包；`~/workspace/carrier-fix-dint111/coro-demo-native-24ed35bf.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；上一轮 V-C1-native 包 `cac1d793…` 已由本包取代，V-A4 只用本包；旧包 `3fe73840…` 已作废：D-INT-111，启动即崩；**(a) 轮已验，D-INT-113 重打新包 `172af963…`**） | 166,531 | `24ed35bfefc156ba` | `com.example.corodemo` |
 | `code-a-demo` 原生载体包（上一轮 CF-1 验收包，151,513 字节，SHA `a2f20734…`；本轮不重打，V-A 不含 code-a-demo 项，只作 DEX 核对参照） | 151,513 | `a2f20734…`（前 8 位） | `com.example.codeademo` |
 
 ## 第 4 阶段载体修法 (b) 真机验证 V-B1–V-B4（待测）
 
-测什么：(b) 全套（设计稿 `stage4/STAGE4-CARRIER-DESIGN.md` §4、§6.2；CF-4：(a) 之上加 `takeInputQueue(null)` + dispatchTouchEvent/dispatchKeyEvent 转发；输入改走 View 分发）。三包：webview-demo 原生载体包（SHA `1afe9d56…`，181,628 字节，`~/workspace/carrier-fix-b/native/webview-demo-native-1afe9d56.apk`）、keytouch-demo 原生载体包（SHA `8e953a12…`，155,765 字节，`~/workspace/carrier-fix-b/native/keytouch-demo-native-8e953a12.apk`）、coro-demo 原生载体包（SHA `08f686cb…`，179,975 字节，`~/workspace/carrier-fix-b/native/coro-demo-native-08f686cb.apk`）。每包另有中文名副本同目录（`网页演示.apk` / `按键触摸.apk` / `协程演示.apk`，与 ASCII 名包逐字节一致）。**分发语义口径（设计稿 §4.3，D-INT-107 继承原样，不改契约）**：View 触摸只在 .t 订阅了对应事件型时才透传——native 返回 0（无 .t 处理块）→ 跳过 super（View 收不到），非零（有处理块）→ 调 super（View 也收到）。**验证演示改动（R7，S4-CF-5 (a) 订正）**：webview-demo 源码已同时订阅 `触摸按下` / `触摸移动` / `触摸抬起`（DOWN + MOVE + UP，空处理块放行，不印复查行、不推进轮换、不改其它逻辑）；没有 DOWN 订阅点按进不了 View 树，WebView 的手势起不来、缎带也点不开。keytouch-demo 与 coro-demo 源码不动。**log 抓法**：`adb pull /data/data/<包名>/files/test-log.txt`（webview-demo 为 `com.example.webviewdemo`，keytouch-demo 为 `com.example.keytouch`，coro-demo 为 `com.example.corodemo`），每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳。**注意**：三包与各自安卓窗口包同包名，测前须先卸载安卓窗口包再装原生载体包；测完如需再测安卓窗口项，须重装安卓窗口包。
+测什么：(b) 全套（设计稿 `stage4/STAGE4-CARRIER-DESIGN.md` §4、§6.2；CF-4：(a) 之上加 `takeInputQueue(null)` + dispatchTouchEvent/dispatchKeyEvent 转发；输入改走 View 分发）。三包（D-INT-113 重打，旧 (b) 包 `1afe9d56…` / `8e953a12…`（旧目录）/ `08f686cb…` 已作废，勿再测——keytouch 新包与旧包逐字节一致，SHA 不变）：webview-demo 原生载体包（SHA `8ee5b6e5…`，181,628 字节，`~/workspace/carrier-fix-b/dint113/native/webview-demo-native-8ee5b6e5.apk`）、keytouch-demo 原生载体包（SHA `8e953a12…`，155,765 字节，`~/workspace/carrier-fix-b/dint113/native/keytouch-demo-native-8e953a12.apk`）、coro-demo 原生载体包（SHA `172af963…`，179,975 字节，`~/workspace/carrier-fix-b/dint113/native/coro-demo-native-172af963.apk`）。每包另有中文名副本同目录（`网页演示.apk` / `按键触摸.apk` / `协程演示.apk`，与 ASCII 名包逐字节一致）。**分发语义口径（设计稿 §4.3，D-INT-107 继承原样，不改契约）**：View 触摸只在 .t 订阅了对应事件型时才透传——native 返回 0（无 .t 处理块）→ 跳过 super（View 收不到），非零（有处理块）→ 调 super（View 也收到）。**验证演示改动（R7，S4-CF-5 (a) 订正）**：webview-demo 源码已同时订阅 `触摸按下` / `触摸移动` / `触摸抬起`（DOWN + MOVE + UP，空处理块放行，不印复查行、不推进轮换、不改其它逻辑）；没有 DOWN 订阅点按进不了 View 树，WebView 的手势起不来、缎带也点不开。keytouch-demo 与 coro-demo 源码不动。**log 抓法**：`adb pull /data/data/<包名>/files/test-log.txt`（webview-demo 为 `com.example.webviewdemo`，keytouch-demo 为 `com.example.keytouch`，coro-demo 为 `com.example.corodemo`），每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳。**注意**：三包与各自安卓窗口包同包名，测前须先卸载安卓窗口包再装原生载体包；测完如需再测安卓窗口项，须重装安卓窗口包。
 
 ### V-B1 — (b) View 触摸透传【待测】
 
 测什么：(b) 下 View 收到触摸（设计稿 §6.2；演示已同时订阅 DOWN + MOVE + UP，见上）。
 
-1. 先卸载安卓窗口包（同包名 `com.example.webviewdemo`）：`adb uninstall com.example.webviewdemo`；再装原生载体包：`adb install -r ~/workspace/carrier-fix-b/native/webview-demo-native-1afe9d56.apk`（SHA 以包表为准）；启动应用（网页演示），等 2–3 秒。
+1. 先卸载安卓窗口包（同包名 `com.example.webviewdemo`）：`adb uninstall com.example.webviewdemo`；再装原生载体包：`adb install -r ~/workspace/carrier-fix-b/dint113/native/webview-demo-native-8ee5b6e5.apk`（SHA 以包表为准）；启动应用（网页演示），等 2–3 秒。
 2. 点 WebView 里的链接 / 上下滑动页面（页面是 data: URL 自带页，见 V8/V9；链接点按后页面内容有变化即算响应）。
 3. 抓 log：`adb pull /data/data/com.example.webviewdemo/files/test-log.txt`。
 
@@ -499,7 +500,7 @@
 
 测什么：(b) 下 .t 的触摸/按键事件仍到达（设计稿 §6.2；V16 口径）。
 
-1. 先卸载安卓窗口包（同包名 `com.example.keytouch`）：`adb uninstall com.example.keytouch`；再装原生载体包：`adb install -r ~/workspace/carrier-fix-b/native/keytouch-demo-native-8e953a12.apk`；启动应用（按键触摸）。
+1. 先卸载安卓窗口包（同包名 `com.example.keytouch`）：`adb uninstall com.example.keytouch`；再装原生载体包：`adb install -r ~/workspace/carrier-fix-b/dint113/native/keytouch-demo-native-8e953a12.apk`；启动应用（按键触摸）。
 2. 点按屏幕数次；按音量+、音量− 各数次；按 BACK 退出。
 3. 抓 log：`adb pull /data/data/com.example.keytouch/files/test-log.txt`。
 
@@ -524,19 +525,19 @@
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo-native-1afe9d56.apk`（载体修法 (b) V-B1 包；`~/workspace/carrier-fix-b/native/webview-demo-native-1afe9d56.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；与安卓窗口包同包名，须先卸载安卓窗口包再装；webview-demo 源码 R7 改动：同时订阅 `触摸按下`/`触摸移动`/`触摸抬起`（空处理块）） | 181,628 | `1afe9d5659d8e7d1` | `com.example.webviewdemo` |
-| `keytouch-demo-native-8e953a12.apk`（载体修法 (b) V-B2/V-B3/V-B4 包；`~/workspace/carrier-fix-b/native/keytouch-demo-native-8e953a12.apk`；中文名副本 `按键触摸.apk` 同目录，字节一致；本包无 `classes.dex`，清单直接用 `android.app.NativeActivity`；(a) 轮旧包 `12c7fd62…` 已由本包取代） | 155,765 | `8e953a12958cefe0` | `com.example.keytouch` |
-| `coro-demo-native-08f686cb.apk`（载体修法 (b) V-B 回归包；`~/workspace/carrier-fix-b/native/coro-demo-native-08f686cb.apk`；中文名副本 `协程演示.apk` 同目录，字节一致） | 179,975 | `08f686cb5b78390a` | `com.example.corodemo` |
+| `webview-demo-native-8ee5b6e5.apk`（载体修法 (b) V-B1 包，D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/native/webview-demo-native-8ee5b6e5.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；与安卓窗口包同包名，须先卸载安卓窗口包再装；webview-demo 源码 R7 改动：同时订阅 `触摸按下`/`触摸移动`/`触摸抬起`（空处理块）；旧 (b) 包 `1afe9d56…` 已作废：D-INT-113，启动即崩，勿再测） | 181,628 | `8ee5b6e58a11d161` | `com.example.webviewdemo` |
+| `keytouch-demo-native-8e953a12.apk`（载体修法 (b) V-B2/V-B3/V-B4 包，D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/native/keytouch-demo-native-8e953a12.apk`；中文名副本 `按键触摸.apk` 同目录，字节一致；本包无 `classes.dex`，清单直接用 `android.app.NativeActivity`；(a) 轮旧包 `12c7fd62…` 已由本包取代；重打后与 (b) 轮旧包逐字节一致，SHA 不变） | 155,765 | `8e953a12958cefe0` | `com.example.keytouch` |
+| `coro-demo-native-172af963.apk`（载体修法 (b) V-B 回归包，D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/native/coro-demo-native-172af963.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；旧 (b) 包 `08f686cb…` 已作废：D-INT-113，启动即崩，勿再测） | 179,975 | `172af963eb454790` | `com.example.corodemo` |
 
 ## 第 4 阶段统一 SurfaceView debug 标识真机验证 V-DBG-1–V-DBG-10（待测）
 
-测什么：debug 标识改走统一 SurfaceView（设计补充稿 `stage4/STAGE4-DBG-SURFACE-DESIGN.md` §12；DBG-1–DBG-3：两块小 SurfaceView——缎带 86×86dp + 面板 288×208dp，`setZOrderOnTop` + TRANSLUCENT；载体类实现 `SurfaceHolder.Callback`；7 个新 native 方法；内嵌手绘 ASCII 位图字体；FPS 采样复用 DEX `doFrame`，1 秒窗口结束时推一次 native；Dialog 缎带已删——`addDebugBadge` 改名 `setupDebugSurface`，`dismissDebugDialogs` 与 2 个 Dialog 字段已删）。**判定各自独立**：V-DBG 某一项不过不拖 V-B 下水，反之亦然；定位时分开报（(b) 的问题看 dispatch log，缎带的问题看 surface log）。**截图判据**：缎带红像素 > 100 px（AsterUI B 项口径）、面板暗像素 > 20000 px（AsterUI C 项口径），方向下行 `\`（红斜率与白字斜率均为正，画反成 `/` 即错）。**log 行**：面板展开时每秒一行 `dbg fps=<n> frame_max=<m> ms`，收起时不打。**原生侧缎带点不开的排查顺序**（补充稿 §13 第 2 条）：先看 log 有无 `dispatch touch` 行（无 → (b) 问题），再看演示是否订阅 DOWN（无 → 演示问题，本轮 webview-demo 已按 R7 订阅），最后看 SurfaceView 层级（有 dispatch 行、无 onClick → 层级问题）。三包：webview-demo 原生载体 debug 包（SHA `1afe9d56…`，181,628 字节，`~/workspace/carrier-fix-b/native/webview-demo-native-1afe9d56.apk`）、webview-demo 安卓窗口载体 debug 包（SHA `3f938744…`，182,536 字节，`~/workspace/carrier-fix-b/activity/webview-demo-activity-3f938744.apk`）、正式版两包见 V-DBG-8（原生 `05553da4…`、安卓窗口 `8830ef8e…`）。每包另有中文名副本同目录（`网页演示.apk`，与 ASCII 名包逐字节一致）。**log 抓法**：`adb pull /data/data/com.example.webviewdemo/files/test-log.txt`，每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳；截图另加 `adb shell dumpsys gfxinfo com.example.webviewdemo`。**注意**：两载体包同包名，测前须先卸载另一载体包再装；缎带在状态栏下方、标题栏之上（Dialog 版盖在标题栏之上、坐在屏幕最顶端；SurfaceView 版 `setZOrderOnTop` 的 surface 在窗口内容之上、状态栏之下，位置与 Dialog 版不完全相同，以截图为准）。
+测什么：debug 标识改走统一 SurfaceView（设计补充稿 `stage4/STAGE4-DBG-SURFACE-DESIGN.md` §12；DBG-1–DBG-3：两块小 SurfaceView——缎带 86×86dp + 面板 288×208dp，`setZOrderOnTop` + TRANSLUCENT；载体类实现 `SurfaceHolder.Callback`；7 个新 native 方法；内嵌手绘 ASCII 位图字体；FPS 采样复用 DEX `doFrame`，1 秒窗口结束时推一次 native；Dialog 缎带已删——`addDebugBadge` 改名 `setupDebugSurface`，`dismissDebugDialogs` 与 2 个 Dialog 字段已删）。**判定各自独立**：V-DBG 某一项不过不拖 V-B 下水，反之亦然；定位时分开报（(b) 的问题看 dispatch log，缎带的问题看 surface log）。**截图判据**：缎带红像素 > 100 px（AsterUI B 项口径）、面板暗像素 > 20000 px（AsterUI C 项口径），方向下行 `\`（红斜率与白字斜率均为正，画反成 `/` 即错）。**log 行**：面板展开时每秒一行 `dbg fps=<n> frame_max=<m> ms`，收起时不打。**原生侧缎带点不开的排查顺序**（补充稿 §13 第 2 条）：先看 log 有无 `dispatch touch` 行（无 → (b) 问题），再看演示是否订阅 DOWN（无 → 演示问题，本轮 webview-demo 已按 R7 订阅），最后看 SurfaceView 层级（有 dispatch 行、无 onClick → 层级问题）。三包（D-INT-113 重打，旧 (b) 包 `1afe9d56…` / `3f938744…` 已作废，勿再测）：webview-demo 原生载体 debug 包（SHA `8ee5b6e5…`，181,628 字节，`~/workspace/carrier-fix-b/dint113/native/webview-demo-native-8ee5b6e5.apk`）、webview-demo 安卓窗口载体 debug 包（SHA `522777cc…`，182,536 字节，`~/workspace/carrier-fix-b/dint113/activity/webview-demo-activity-522777cc.apk`）、正式版两包见 V-DBG-8（原生 `24336eb3…`、安卓窗口 `c3b69b49…`）。每包另有中文名副本同目录（`网页演示.apk`，与 ASCII 名包逐字节一致）。**log 抓法**：`adb pull /data/data/com.example.webviewdemo/files/test-log.txt`，每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳；截图另加 `adb shell dumpsys gfxinfo com.example.webviewdemo`。**注意**：两载体包同包名，测前须先卸载另一载体包再装；缎带在状态栏下方、标题栏之上（Dialog 版盖在标题栏之上、坐在屏幕最顶端；SurfaceView 版 `setZOrderOnTop` 的 surface 在窗口内容之上、状态栏之下，位置与 Dialog 版不完全相同，以截图为准）。
 
 ### V-DBG-1 — 缎带在原生载体可见【待测】
 
 测什么：原生载体 debug 包右上角见斜向红缎带 + 白字 `DEBUG`（补充稿 §12；(a) 回归：`Total frames rendered > 0`）。
 
-1. 先卸载安卓窗口包（同包名 `com.example.webviewdemo`）：`adb uninstall com.example.webviewdemo`；再装原生载体 debug 包：`adb install -r ~/workspace/carrier-fix-b/native/webview-demo-native-1afe9d56.apk`（SHA 以包表为准）；启动应用（网页演示），等 2–3 秒。
+1. 先卸载安卓窗口包（同包名 `com.example.webviewdemo`）：`adb uninstall com.example.webviewdemo`；再装原生载体 debug 包：`adb install -r ~/workspace/carrier-fix-b/dint113/native/webview-demo-native-8ee5b6e5.apk`（SHA 以包表为准）；启动应用（网页演示），等 2–3 秒。
 2. 截图；再跑 `adb shell dumpsys gfxinfo com.example.webviewdemo`，看 `Total frames rendered` 与 `Contexts`。
 
 过：截图右上角见斜向红缎带 + 白字 `DEBUG`（缎带红像素 > 100 px，方向下行 `\`，红斜率 > 0）；`Total frames rendered > 0`（(a) 回归）；缎带在状态栏下方、标题栏之上。不过：3 秒后仍无缎带（先查 surface 回调是否到——见 §13 第 4 条；缎带比应用内容晚出现一瞬是预期，surfaceCreated 可能晚于 onCreate 返回一到两帧）；或缎带方向画反成 `/`（旋转方向错）；或帧数为 0（(a) 回归失败，先报 V-A1）。
@@ -545,7 +546,7 @@
 
 测什么：安卓窗口载体 debug 包右上角见斜向红缎带 + 白字 `DEBUG`（补充稿 §12；Dialog 代码已删，主机核对为主）。
 
-1. 先卸载原生载体包（同包名 `com.example.webviewdemo`）；再装安卓窗口载体 debug 包：`adb install -r ~/workspace/carrier-fix-b/activity/webview-demo-activity-3f938744.apk`；启动应用，等 2–3 秒。
+1. 先卸载原生载体包（同包名 `com.example.webviewdemo`）；再装安卓窗口载体 debug 包：`adb install -r ~/workspace/carrier-fix-b/dint113/activity/webview-demo-activity-522777cc.apk`；启动应用，等 2–3 秒。
 2. 截图；主机核对：DEX 无 `dismissDebugDialogs`、无 `__td_dbg_*_dlg` 字段、无 Dialog 缎带方法引用（主机已验，见包表注）；`dumpsys window windows` 无缎带/面板 Dialog 窗。
 
 过：同 V-DBG-1 的截图口径（缎带红 > 100 px、方向下行 `\`、状态栏下方、标题栏之上）；主机核对三项全过。不过：截图无缎带（SurfaceView 替换失败）；或 DEX 仍含 Dialog 缎带引用（删除不彻底）；或仍有缎带/面板 Dialog 窗（旧实现残留）。
@@ -554,7 +555,7 @@
 
 测什么：点缎带展开/收起指标面板，缎带/面板之外的点按穿透到底层（补充稿 §12；AsterUI C/E 项口径）。
 
-1. 两载体各一轮（原生包 `1afe9d56…`、安卓窗口包 `3f938744…`，各先卸载另一载体包再装）：启动，等 2–3 秒。
+1. 两载体各一轮（原生包 `8ee5b6e5…`、安卓窗口包 `522777cc…`，各先卸载另一载体包再装）：启动，等 2–3 秒。
 2. 点缎带中心（W-30dp, 30dp）→ 截图；再点一次 → 截图；点空白处与底层按钮各一次。
 
 过：展开后见面板（288×208dp、暗底、头 + 4 卡 + 脚注，面板暗像素 > 20000 px）；再点收起（缎带红仍在）；点空白处 overlay 状态不变、底层按钮仍能点到（AsterUI E 项口径）。不过：点缎带无反应——**先对口径，再判缎带**：原生侧演示须订阅 `触摸按下`（补充稿 §8.2 的依赖；未订阅则缎带点不开，不得判缎带没过——本轮 webview-demo 已按 R7 订阅三型，若仍点不开，按排查顺序定位：先看 log 有无 `dispatch touch` 行（无 → (b) 问题），再看演示是否订阅 DOWN（无 → 演示问题），最后看 SurfaceView 层级（有 dispatch 行、无 onClick → 层级问题）。
@@ -596,7 +597,7 @@
 
 测什么：`--release` 构建的 DEX 不含 `"debug"` / `"DEBUG"` 字符串、不含缎带方法与字段、屏幕无缎带（补充稿 §12；任务外增补两包，仅供本项用）。
 
-1. 主机核对：`strings` / `dexdump` 查两正式版包（原生 `~/workspace/carrier-fix-b/release-native/webview-demo-native-release-05553da4.apk`、安卓窗口 `~/workspace/carrier-fix-b/release-activity/webview-demo-activity-release-8830ef8e.apk`；中文名拷 ASCII 路径再验）。
+1. 主机核对：`strings` / `dexdump` 查两正式版包（原生 `~/workspace/carrier-fix-b/dint113/release-native/webview-demo-native-release-24336eb3.apk`、安卓窗口 `~/workspace/carrier-fix-b/dint113/release-activity/webview-demo-activity-release-c3b69b49.apk`；中文名拷 ASCII 路径再验）。
 2. 各装包、启动，等 2–3 秒，截图。
 
 过：DEX 不含 `"debug"` / `"DEBUG"` 字符串（`strings classes.dex | grep -i debug` 为空）；DEX 无缎带方法与字段；屏幕无缎带（截图右上角干净）。不过：DEX 仍含任一 `debug`/`DEBUG` 串（正式版门控漏了）；或屏幕见缎带（正式版生成了标识）。
@@ -605,7 +606,7 @@
 
 测什么：同一批包（带 (b) + 缎带）重跑 V-A1–V-A4 与 V-B1–V-B4，缎带不改变任一 V-A/V-B 的判定（补充稿 §12）。
 
-1. 同一批包（原生 `1afe9d56…`、keytouch `8e953a12…`、coro `08f686cb…`）重跑 V-A1–V-A4 与 V-B1–V-B4（判定各自独立，见本节首）。
+1. 同一批包（原生 `8ee5b6e5…`、keytouch `8e953a12…`、coro `172af963…`）重跑 V-A1–V-A4 与 V-B1–V-B4（判定各自独立，见本节首）。
 
 过：V-A 与 V-B 各自全过；缎带的存在不改变任一 V-A/V-B 的 log 行（`native window:` 行数、dispatch 行、tick 行均与无缎带轮一致）。不过：任一 V-A/V-B 项不过（先定位是 (a)/(b) 的问题还是缎带引入的回归，分开报）。
 
@@ -613,16 +614,16 @@
 
 测什么：Activity 载体 debug 包（Dialog 已换 SurfaceView）重跑 V-DBG-1–V-DBG-5（补充稿 §12；用户 19:20 定的“须重验”）。
 
-1. Activity 载体 debug 包（`~/workspace/carrier-fix-b/activity/webview-demo-activity-3f938744.apk`）重跑 V-DBG-1–V-DBG-5。
+1. Activity 载体 debug 包（`~/workspace/carrier-fix-b/dint113/activity/webview-demo-activity-522777cc.apk`）重跑 V-DBG-1–V-DBG-5。
 
 过：V-DBG-1–V-DBG-5 在 activity 侧全过。**旧 Dialog 包（SHA `cb499bcd…`）的结论不继承**——新实现须重新拿证据，不得以旧结论代新实现。不过：任一 V-DBG-1–V-DBG-5 在 activity 侧不过（Dialog 换 SurfaceView 的回归，分开报）。
 
 | 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
 |---|---|---|---|
-| `webview-demo-native-1afe9d56.apk`（统一 SurfaceView 缎带 V-DBG-1/V-DBG-3–V-DBG-9 包（原生载体）；`~/workspace/carrier-fix-b/native/webview-demo-native-1afe9d56.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；与安卓窗口包同包名，须先卸载安卓窗口包再装） | 181,628 | `1afe9d5659d8e7d1` | `com.example.webviewdemo` |
-| `webview-demo-activity-3f938744.apk`（统一 SurfaceView 缎带 V-DBG-2/V-DBG-3–V-DBG-10 包（安卓窗口载体）；`~/workspace/carrier-fix-b/activity/webview-demo-activity-3f938744.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；Dialog 缎带已换 SurfaceView，须重验，旧 Dialog 包 `cb499bcd…` 的结论不继承） | 182,536 | `3f938744fed7b8ae` | `com.example.webviewdemo` |
-| `webview-demo-native-release-05553da4.apk`（统一 SurfaceView 缎带 V-DBG-8 正式版包（原生载体）；`~/workspace/carrier-fix-b/release-native/webview-demo-native-release-05553da4.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用） | 178,388 | `05553da4d86dec46` | `com.example.webviewdemo` |
-| `webview-demo-activity-release-8830ef8e.apk`（统一 SurfaceView 缎带 V-DBG-8 正式版包（安卓窗口载体）；`~/workspace/carrier-fix-b/release-activity/webview-demo-activity-release-8830ef8e.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用） | 179,240 | `8830ef8e526598bd` | `com.example.webviewdemo` |
+| `webview-demo-native-8ee5b6e5.apk`（统一 SurfaceView 缎带 V-DBG-1/V-DBG-3–V-DBG-9 包（原生载体），D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/native/webview-demo-native-8ee5b6e5.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；与安卓窗口包同包名，须先卸载安卓窗口包再装；旧 (b) 包 `1afe9d56…` 已作废：D-INT-113，启动即崩，勿再测） | 181,628 | `8ee5b6e58a11d161` | `com.example.webviewdemo` |
+| `webview-demo-activity-522777cc.apk`（统一 SurfaceView 缎带 V-DBG-2/V-DBG-3–V-DBG-10 包（安卓窗口载体），D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/activity/webview-demo-activity-522777cc.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；Dialog 缎带已换 SurfaceView，须重验，旧 Dialog 包 `cb499bcd…` 的结论不继承；旧 (b) 包 `3f938744…` 已作废：D-INT-113，启动即崩，勿再测） | 182,536 | `522777ccc95556fe` | `com.example.webviewdemo` |
+| `webview-demo-native-release-24336eb3.apk`（统一 SurfaceView 缎带 V-DBG-8 正式版包（原生载体），D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/release-native/webview-demo-native-release-24336eb3.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用；旧 (b) 包 `05553da4…` 已作废：D-INT-113 重打，勿再测） | 178,396 | `24336eb30e520449` | `com.example.webviewdemo` |
+| `webview-demo-activity-release-c3b69b49.apk`（统一 SurfaceView 缎带 V-DBG-8 正式版包（安卓窗口载体），D-INT-113 重打；`~/workspace/carrier-fix-b/dint113/release-activity/webview-demo-activity-release-c3b69b49.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用；旧 (b) 包 `8830ef8e…` 已作废：D-INT-113 重打，勿再测） | 179,248 | `c3b69b49685a1f61` | `com.example.webviewdemo` |
 
 ## 已完成的（不用重测）
 
