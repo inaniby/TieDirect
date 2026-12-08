@@ -9279,8 +9279,10 @@ static int dbg_count_dark(const uint32_t* bits, int n) {
   int c = 0;
   for (int i = 0; i < n; ++i) {
     uint32_t v = bits[i];
-    if (((v >> 16) & 0xff) < 64 && ((v >> 8) & 0xff) < 64 &&
-        (v & 0xff) < 64)
+    // D-INT-114：按 SurfaceFlinger 的读法取通道（byte0=R）：
+    // R=v&0xff、G=(v>>8)&0xff、B=(v>>16)&0xff。
+    if ((v & 0xff) < 64 && ((v >> 8) & 0xff) < 64 &&
+        ((v >> 16) & 0xff) < 64)
       ++c;
   }
   return c;
@@ -9328,6 +9330,11 @@ static uint64_t dbg_fnv1a(const uint32_t* bits, int n) {
 // （密度 3.0，864×624）。缎带红 > 100 px、面板暗像素 > 20000 px、
 // 红斜率与白字斜率均为正（下行 \）；两帧各冻一行 FNV-1a 64 位哈希
 // 进 golden（S4-DBG-3；哈希由本测试首次运行取数后钉住）。
+// D-INT-114：颜色按 SurfaceFlinger 的读法取通道（byte0=R），
+// “红”计 (R,G,B,A)=(155,38,52,255) 的像素（uint32 0xFF34269B），
+// 旧互换值 0xFF9B2634 计 0（互换重现时主机即失败）；绿同理
+// （新值 0xFF7DD143，旧 0xFF43D17D 计 0）。缎带 DEBUG 白像素须
+// 高于旧 846（加粗 + 14sp 的回归线）。
 static void test_dbg_badge_golden(void) {
   td_dbg_test_reset();
   td_on_debug_setup(NULL, NULL, 0, 3.0f, 1080, 2400);
@@ -9338,20 +9345,25 @@ static void test_dbg_badge_golden(void) {
     if (bits == NULL) return;
     TdDbgPixels px = {bits, w, h, w};
     td_dbg_draw_ribbon_pixels(&px, 3.0f);
-    int red = dbg_count_color(bits, w * h, 0xFF9B2634u);
+    int red = dbg_count_color(bits, w * h, 0xFF34269Bu);
     int white = dbg_count_color(bits, w * h, 0xFFFFFFFFu);
-    double red_slope = dbg_slope(bits, w, h, w, 0xFF9B2634u);
+    double red_slope = dbg_slope(bits, w, h, w, 0xFF34269Bu);
     double white_slope = dbg_slope(bits, w, h, w, 0xFFFFFFFFu);
+    // D-INT-114 负面对照：旧互换值计 0（互换重现时主机即失败）。
+    int red_swapped = dbg_count_color(bits, w * h, 0xFF9B2634u);
     uint64_t hash = dbg_fnv1a(bits, w * h);
     printf("DBG GOLDEN ribbon red=%d white=%d red_slope=%.3f "
-           "white_slope=%.3f fnv=%016llx\n",
-           red, white, red_slope, white_slope, (unsigned long long)hash);
+           "white_slope=%.3f red_swapped=%d fnv=%016llx\n",
+           red, white, red_slope, white_slope, red_swapped,
+           (unsigned long long)hash);
     CHECK(red > 100);
-    CHECK(white > 0);
+    CHECK(white > 846);  // D-INT-114：加粗 + 14sp，白像素须高于旧 846
     CHECK(red_slope > 0);
     CHECK(white_slope > 0);
-    CHECK(hash == 0xbc5329c96e2a3275ULL);  // S4-DBG-3：密度 3.0 缎带帧
-    // （red=6842、white=846、red_slope=0.818、white_slope=0.773）
+    CHECK(red_swapped == 0);
+    CHECK(hash == 0xce3d938a4bb2a059ULL);  // D-INT-114：密度 3.0 缎带帧
+    // （red=5699、white=1989、red_slope=0.805、white_slope=0.783、
+    // red_swapped=0；旧 6842/846/0.818/0.773）
     free(bits);
   }
   {
@@ -9363,18 +9375,63 @@ static void test_dbg_badge_golden(void) {
     td_dbg_draw_panel_pixels(&px, 3.0f, 60, 16, 1080, 2400);
     int dark = dbg_count_dark(bits, w * h);
     int white = dbg_count_color(bits, w * h, 0xFFFFFFFFu);
-    int green = dbg_count_color(bits, w * h, 0xFF43D17Du);
+    int green = dbg_count_color(bits, w * h, 0xFF7DD143u);
+    int green_swapped = dbg_count_color(bits, w * h, 0xFF43D17Du);
     uint64_t hash = dbg_fnv1a(bits, w * h);
-    printf("DBG GOLDEN panel dark=%d white=%d green=%d fnv=%016llx\n",
-           dark, white, green, (unsigned long long)hash);
+    printf("DBG GOLDEN panel dark=%d white=%d green=%d green_swapped=%d "
+           "fnv=%016llx\n",
+           dark, white, green, green_swapped, (unsigned long long)hash);
     CHECK(dark > 20000);
     CHECK(white > 100);
     CHECK(green > 10);
-    CHECK(hash == 0x8909b90558806521ULL);  // S4-DBG-3：密度 3.0 面板帧
-    // （dark=509487、white=11423、green=1914）
+    CHECK(green_swapped == 0);
+    CHECK(hash == 0xcb17842cebae91f8ULL);  // D-INT-114：密度 3.0 面板帧
+    // （dark=492432、white=17748、green=2620、green_swapped=0；
+    // 旧 509487/11423/1914）
     free(bits);
   }
   td_dbg_test_reset();
+}
+
+// D-INT-114 字体加粗回归：面板标题 "TieDirect Performance" 里
+// 'D'（第 4 字）的左竖笔画在字形表里是 1 字形像素宽（行 0x84，
+// 仅 gx0 置位）；渲染器侧加粗后 bold_row=0x84|0x42=0xC6，gx1 同
+// 行亦置位，竖笔画渲染后为 2 字形像素宽。密度 3.0 时标题
+// scale=5、标题左上角 (84,46)：'D' 原点 x=84+3*8*5=204，
+// gy=3 行 y∈[61,66)，gx0 列 x∈[204,209)、gx1 列 x∈[209,214)。
+// 未加粗时 (211,63) 为面板底色（行 0x84 的 gx1 为 0）；加粗后
+// 为白。对照点 (206,63)（gx0）两版均为白，(221,63)（gx3，两版
+// 皆 0）为面板底色。
+static void test_dbg_font_bold_stroke(void) {
+  td_dbg_test_reset();
+  td_on_debug_setup(NULL, NULL, 0, 3.0f, 1080, 2400);
+  {
+    int w = 864, h = 624;
+    uint32_t* bits = (uint32_t*)malloc((size_t)w * (size_t)h * 4);
+    CHECK(bits != NULL);
+    if (bits == NULL) return;
+    TdDbgPixels px = {bits, w, h, w};
+    td_dbg_draw_panel_pixels(&px, 3.0f, 60, 16, 1080, 2400);
+    CHECK(bits[(size_t)63 * (size_t)w + 211] == 0xFFFFFFFFu);
+    CHECK(bits[(size_t)63 * (size_t)w + 206] == 0xFFFFFFFFu);
+    CHECK(bits[(size_t)63 * (size_t)w + 221] == 0xF71F1611u);
+    free(bits);
+  }
+  td_dbg_test_reset();
+}
+
+// D-INT-114 颜色负面对照：填旧互换常量的缓冲跑新通道断言即失败
+// （新红/新绿计 0、旧值计满）——证明黄金测试的通道断言能抓住
+// 互换重现，而不是对任何红/绿都放行。
+static void test_dbg_color_swapped_buffer(void) {
+  uint32_t bits[16];
+  int i;
+  for (i = 0; i < 16; ++i) bits[i] = 0xFF9B2634u;  // 旧互换缎带色
+  CHECK(dbg_count_color(bits, 16, 0xFF34269Bu) == 0);
+  CHECK(dbg_count_color(bits, 16, 0xFF9B2634u) == 16);
+  for (i = 0; i < 16; ++i) bits[i] = 0xFF43D17Du;  // 旧互换绿
+  CHECK(dbg_count_color(bits, 16, 0xFF7DD143u) == 0);
+  CHECK(dbg_count_color(bits, 16, 0xFF43D17Du) == 16);
 }
 
 // 正式版（未 setup / enabled=0）：绘制入口直接 return、buffer 全零。
@@ -9586,6 +9643,8 @@ int main(void) {
   test_bridge_cancel_destroy_e6();  // 第 4 阶段 E6：桥取消摘除与销毁失败
   test_bridge_paired_events_e7();  // 第 4 阶段 E7：桥成对事件（网页加载失败 → 任务失败）
   test_dbg_badge_golden();  // S4-DBG-3：缎带/面板黄金像素
+  test_dbg_font_bold_stroke();  // D-INT-114：加粗后竖笔画 2 字形像素宽
+  test_dbg_color_swapped_buffer();  // D-INT-114：旧互换缓冲跑新通道断言即失败
   test_dbg_badge_release_mode();  // S4-DBG-3：正式版绘制入口直接 return
   test_dbg_font_glyphs();  // S4-DBG-5：手绘字形抽查
   test_dbg_badge_natives();  // S4-DBG-3：7 个 native 入口窗口级接线
