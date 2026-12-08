@@ -158,7 +158,7 @@ uint16_t const_high16_unit0(int reg_a) {
 }
 // 31i 格式（const，D-INT-97）：3 个码元，unit0 = opcode | (A << 8)，
 // unit1 = 32 位值的低 16 位，unit2 = 高 16 位（全 32 位字面量，如
-// 0xFF9B2634 缎带色，const/high16 写不出低 16 位非零的值）。
+// 0xFF34269B 缎带色，const/high16 写不出低 16 位非零的值）。
 uint16_t const_unit0(int reg_a) {
   return static_cast<uint16_t>(kOpConst | (reg_a << 8));
 }
@@ -1279,24 +1279,30 @@ struct DbgEmitter {
 // SurfaceHolder.Callback（getHolder().addCallback(this)）。
 // 对照 AsterUI/HuxerUI 的 DebugRibbon + DebugPanel（见
 // ~/workspace/projects/AsterUI/tests/debug_overlay_test.ast）：缎带
-// 104×16 dp、色 0xFF9B2634（RGB 155,38,52）、+45° 顺时针、白字 DEBUG
-// 11sp、中心 (W-30dp, 30dp)；面板 288×208 dp、右下 16dp 边距、暗底
+// 104×16 dp、色 (155,38,52)（RGBA_8888 缓冲值 0xFF34269B，
+// D-INT-114：旧 AARRGGBB 字面量 0xFF9B2634 在小端缓冲里 R/B 互换）、
+// +45° 顺时针、白字 DEBUG 14sp（D-INT-114：11sp → 14sp）、
+// 中心 (W-30dp, 状态栏高+42.4dp)；面板 288×208 dp、右下 16dp 边距、暗底
 // #11161F、头（绿点 + TieDirect Performance + LIVE）+ 2×2 指标卡
 // （FPS/FRAME/BLIT/CMDS）+ 脚注——几何与文字由 native 侧画进各自的
 // surface（见 td_runtime.c 的 badge 节），DEX 侧只建 View、挂回调、
 // 传 density 与窗口尺寸（nativeOnDebugSetup）与展开初态
-// （nativeOnDebugIsExpanded）。缎带在容器内仍按 TOP|RIGHT +
-// translation (22dp, 22dp) 放，中心落在 (W-30dp, 30dp)，不要 insets
-// 下移（SurfaceView 在窗口内容之上，缎带在状态栏下方、标题栏之上，
-// 与 Dialog 版同款位置）。面板初始 GONE（无 surface、无 buffer、
-// 不占合成），只在展开时 VISIBLE；点缎带展开/收起走 onClick（调
-// nativeOnDebugToggle 取返回值设显隐）。
+// （nativeOnDebugIsExpanded）。缎带在容器内仍按 TOP|RIGHT 放，
+// translationX 22dp 不变、translationY = 状态栏高 px + 34.4dp
+// 换算 px（D-INT-114：带顶恰落在状态栏下沿；旧 22dp 时带顶在窗
+// 口 y=-12.4dp、文字上部被状态栏盖住），中心落在
+// (W-30dp, 状态栏高+42.4dp)，不要 insets 下移（SurfaceView 在窗
+// 口内容之上，缎带在状态栏下方、标题栏之上，与 Dialog 版同款位置）。
+// 面板初始 GONE（无 surface、无 buffer、不占合成），只在展开时
+// VISIBLE；点缎带展开/收起走 onClick（调 nativeOnDebugToggle 取
+// 返回值设显隐）。
 // 寄存器布局：v15=this；v0=当前对象/句柄低半部；v1=句柄高半部；
 // v2=临时 int；v3=decor view（check-cast 到 ViewGroup 后）；
 // v4=DisplayMetrics；v5=density（float）；v6=面板 SurfaceView；
-// v9=缎带 SurfaceView；v10=宽 px；v11=高 px；v12=临时 float/int
-// （dp→px）；v13/v14=LayoutParams 宽/高 px。outs_size=5
-// （nativeOnDebugSetup 为 5 参）。
+// v7=Resources（状态栏高用，D-INT-114；v4 已被 DisplayMetrics 覆盖）；
+// v8=状态栏高 px（D-INT-114）；v9=缎带 SurfaceView；v10=宽 px；
+// v11=高 px；v12=临时 float/int（dp→px）；v13/v14=LayoutParams
+// 宽/高 px。outs_size=5（nativeOnDebugSetup 为 5 参）。
 CarrierMethod build_debug_setup_surface(const std::string& activity_desc,
                                         uint32_t debug_line) {
   CarrierMethod m;
@@ -1342,6 +1348,36 @@ CarrierMethod build_debug_setup_surface(const std::string& activity_desc,
   e.field_get(kOpIget, 11, 4, "Landroid/util/DisplayMetrics;", "heightPixels",
               "I");
   e.field_put(kOpIput, 5, 15, ad, "__td_dbg_density", "F");
+  // ---- 状态栏高（D-INT-114）：缎带 translationY = 状态栏高 px +
+  // 34.4dp 换算 px，使斜带顶恰落在状态栏下沿（旧 22dp 时带顶在
+  // 窗口 y=-12.4dp、文字上部 7–24dp 被状态栏盖住）。34.4dp =
+  // 斜带半高垂向 42.4dp − 带中心局部 y 8dp。Resources 须另存 v7
+  // （v4 已被 DisplayMetrics 覆盖）；getIdentifier 得 0 时回退
+  // 24dp。签名已按 android.jar（API 35）类文件核对：
+  // getIdentifier(Ljava/lang/String;Ljava/lang/String;
+  //   Ljava/lang/String;)I、getDimensionPixelSize(I)I，均为
+  // android.content.res.Resources 的公开虚方法。
+  e.invoke(kOpInvokeVirtual, "Landroid/content/Context;", "getResources",
+           "()Landroid/content/res/Resources;", {15});
+  e.move_result(kOpMoveResultObject, 7);
+  e.const_string(0, "status_bar_height");
+  e.const_string(1, "dimen");
+  e.const_string(2, "android");
+  e.invoke(kOpInvokeVirtual, "Landroid/content/res/Resources;",
+           "getIdentifier",
+           "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+           {7, 0, 1, 2});
+  e.move_result(kOpMoveResult, 8);
+  uint32_t sb_fallback_off = e.branch21t(kOpIfEqz, 8);  // id 0 → 回退 24dp
+  e.invoke(kOpInvokeVirtual, "Landroid/content/res/Resources;",
+           "getDimensionPixelSize", "(I)I", {7, 8});
+  e.move_result(kOpMoveResult, 8);
+  uint32_t sb_end_off = e.goto16();
+  uint32_t sb_fallback_pc = static_cast<uint32_t>(e.code.size());
+  dp_px(8, 24.0f);  // 回退：24dp 换算 px
+  uint32_t sb_end_pc = static_cast<uint32_t>(e.code.size());
+  e.patch_branch(sb_fallback_off, sb_fallback_pc);
+  e.patch_branch(sb_end_off, sb_end_pc);
   // ---- decor view：getWindow().getDecorView()，cast 到 ViewGroup ----
   // getDecorView() 的声明返回类型是 View；addView 是 ViewGroup 的
   // 方法，对 View 静态类型直接调会拒载（ART 校验：对象类型须是方
@@ -1376,12 +1412,17 @@ CarrierMethod build_debug_setup_surface(const std::string& activity_desc,
               "Landroid/view/SurfaceHolder;");
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setOnClickListener",
            "(Landroid/view/View$OnClickListener;)V", {9, 15});
-  // translation (22dp, 22dp)：容器右上角即屏幕右上角，缎带中心落
-  // 在 (W-30dp, 30dp)，与 Dialog 版同值。
+  // translationX 22dp 不变；translationY = 状态栏高 px (v8) +
+  // 34.4dp 换算 px（D-INT-114）：带顶恰落在状态栏下沿。v7 暂存
+  // (int)状态栏高 → float，与 34.4dp 的 px 值相加。
   e.const_float(12, 22.0f);
   e.binop(kOpMulFloat, 12, 12, 5);
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationX",
            "(F)V", {9, 12});
+  e.const_float(12, 34.4f);
+  e.binop(kOpMulFloat, 12, 12, 5);
+  e.convert(kOpIntToFloat, 7, 8);
+  e.binop(kOpAddFloat, 12, 12, 7);
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationY",
            "(F)V", {9, 12});
   dp_px(13, 86.0f);
