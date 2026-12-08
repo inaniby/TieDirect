@@ -72,6 +72,9 @@
 | `notify-demo-b1-701b44e3.apk`（第 4 阶段第一批 B1-4 通知演示；`~/workspace/notify-demo/notify-demo-b1-701b44e3.apk`；中文名副本 `通知演示.apk` 同目录，字节一致；点按屏幕 3 次一轮：1 无权限发送 V-N2、2 申请通知权限、3 发送通知 V-N1；V-N3 是 V-N1 通过后再发一次第 3 步） | 169,329 | `701b44e3155dd9c0` | `com.example.notifydemo` |
 | `ttsstop-demo-b1-d13b43bd.apk`（第 4 阶段第一批 B1-4 语音朗读停止演示；`~/workspace/ttsstop-demo/ttsstop-demo-b1-d13b43bd.apk`；中文名副本 `语音停止演示.apk` 同目录，字节一致；点按屏幕 3 次一轮：1 事件块接停止 V-T1、2 桥等停止 V-T2、3 取消不产生停止 V-T3；仅限有 TTS 引擎的手机） | 175,775 | `d13b43bdeecb15d5` | `com.example.ttsstopdemo` |
 | `coro-demo-native-cac1d793.apk`（第 4 阶段第一批 B1-4 V-C1 原生窗口搭车包；`~/workspace/coro-native/coro-demo-native-cac1d793.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；coro-demo 同一份源码、`--carrier native` 重打，源码不动；与安卓窗口包同包名，须先卸载安卓窗口包再装） | 166,244 | `cac1d7933045f5f1` | `com.example.corodemo` |
+| `webview-demo-native-b1257ae1.apk`（载体修法 (a) V-A1/V-A3 包；`~/workspace/carrier-fix-a/webview-demo-native-b1257ae1.apk`；中文名副本 `网页演示.apk` 同目录，字节一致） | 167,104 | `b1257ae1f33e7529` | `com.example.webviewdemo` |
+| `keytouch-demo-native-12c7fd62.apk`（载体修法 (a) V-A2 包；`~/workspace/carrier-fix-a/keytouch-demo-native-12c7fd62.apk`；中文名副本 `按键触摸.apk` 同目录，字节一致；本包无 `classes.dex`，清单直接用 `android.app.NativeActivity`） | 146,229 | `12c7fd621066774a` | `com.example.keytouch` |
+| `coro-demo-native-3fe73840.apk`（载体修法 (a) V-A4 包；`~/workspace/carrier-fix-a/coro-demo-native-3fe73840.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；V-A4 只用本包，上一轮 V-C1-native 包 `cac1d793…` 已由本包取代） | 166,523 | `3fe7384013bbec24` | `com.example.corodemo` |
 | `tampered-v2.apk`（V18 篡改包） | 91,309 | `541861d50c8877d5` | `com.example.webviewdemo` |
 
 ## D-INT-99 debug 缎带改到最顶层：Dialog 窗（待测）
@@ -420,6 +423,56 @@
 5. 误点恢复：黑屏盲点按，若点错步数（log 出现非预期的轮换行），回到第 1 步：BACK 退出重进，或按轮换数补点（6 次一轮，设计稿 §10 风险 4）。
 
 过：系统权限弹窗出现；允许轮 log 见“权限已授予”（+ 事件侧行），拒绝轮见“权限已拒绝”。不过：弹窗不出现——是发现，不是“过”：记为 V-C1 原生窗口的待修项，另立项（本批不修，设计稿 §5.2）。
+
+## 第 4 阶段载体修法 (a) 真机验证 V-A1–V-A4（待测）
+
+测什么：(a) 只释 surface（设计稿 `stage4/STAGE4-CARRIER-DESIGN.md` §3、§6.1；CF-1 原生载体 onCreate 包装：super → `takeSurface(null)` → 用户体；输入保持 native 泵）。三包：webview-demo 原生载体包（SHA `b1257ae1…`，167,104 字节，`~/workspace/carrier-fix-a/webview-demo-native-b1257ae1.apk`）、keytouch-demo 原生载体包（SHA `12c7fd62…`，146,229 字节，`~/workspace/carrier-fix-a/keytouch-demo-native-12c7fd62.apk`）、coro-demo 原生载体包（SHA `3fe73840…`，166,523 字节，`~/workspace/carrier-fix-a/coro-demo-native-3fe73840.apk`）。三包均为同一份源码、只换 `--carrier native` 重打，源码不动；每包另有中文名副本同目录（`网页演示.apk` / `按键触摸.apk` / `协程演示.apk`，与 ASCII 名包逐字节一致）。code-a-demo 原生载体包（上一轮 CF-1 验收包，151,513 字节，SHA `a2f20734…`）本轮不重打，V-A 不含 code-a-demo 项，只作 DEX 核对参照（主机已验：载体类父类确为 `android/app/NativeActivity`、DEX 含 `Window.takeSurface` 方法引用、onCreate 包装体反汇编为 super → getWindow → takeSurface(null) → 用户体）。**log 抓法**：`adb pull /data/data/<包名>/files/test-log.txt`（webview-demo 为 `com.example.webviewdemo`，keytouch-demo 为 `com.example.keytouch`，coro-demo 为 `com.example.corodemo`），每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳。**注意**：三包与各自安卓窗口包同包名，测前须先卸载安卓窗口包再装原生载体包；测完如需再测安卓窗口项，须重装安卓窗口包。
+
+### V-A1 — (a) 画出来【待测】
+
+测什么：原生载体上 View 首帧能画出来（设计稿 §6.1；探针已证 takeSurface(null) 是解，本项是 CF-1 修法后的正式验证；启动窗口由 View 首帧消除，§3.5）。
+
+1. 先卸载安卓窗口包（同包名 `com.example.webviewdemo`）：`adb uninstall com.example.webviewdemo`；再装原生载体包：`adb install -r ~/workspace/carrier-fix-a/webview-demo-native-b1257ae1.apk`（SHA 以包表为准）；启动应用（网页演示），等 2–3 秒。
+2. 看屏幕；再跑 `adb shell dumpsys gfxinfo com.example.webviewdemo`，看 `Total frames rendered` 与 `Contexts`。
+
+过：屏幕出现两行字（`你好TieDirect` + `你好 世界|普通方法不可达`，V8 同款口径）；`Total frames rendered > 0`、Contexts ≥ 1；启动窗口无久留（进应用后不久即消失，不是一直盖在画面上）。不过：屏幕黑屏或只有一行字（画仍未出来——(a) 未生效）；或帧数为 0（有字但无帧计数，截图与 gfxinfo 一并回传，另议）；或启动窗口久留不退（View 首帧未消启动窗口）。
+
+### V-A2 — (a) 输入泵仍在【待测】
+
+测什么：(a) 下 native 输入泵仍在工作，点按与按键分发到事件（设计稿 §6.1；V16 口径）。
+
+1. 先卸载安卓窗口包（同包名 `com.example.keytouch`）：`adb uninstall com.example.keytouch`；再装原生载体包：`adb install -r ~/workspace/carrier-fix-a/keytouch-demo-native-12c7fd62.apk`；启动应用（按键触摸）。
+2. 点按屏幕数次；按音量+、音量− 各数次；按 BACK 退出。
+3. 抓 log：`adb pull /data/data/com.example.keytouch/files/test-log.txt`。
+
+过：log 见 `input pump: motion event action=…` 行（每次点按一行）与 `触摸按下` / `按键按下` 行（音量键每次一行 `按键按下`）；屏幕仍黑是预期（两演示无 View、无原生绘图，设计稿 §3.5），不是没过；BACK 退出，无崩溃。不过：`input pump: motion event action=…` 行完全没有（motion 没到泵，V16 同款症状——(a) 之后泵丢了）；或只有按键行、无触摸行（点按分发断了）；或应用崩溃。注意：keytouch-demo 工程无 @code 内容、不发 DEX——本包无 `classes.dex`，清单直接用 `android.app.NativeActivity` 作载体，CF-1 的 takeSurface 包装不适用；本项只验输入泵，不以 DEX 判。
+
+### V-A3 — (a) 原生窗口不到（反向判据）【待测】
+
+测什么：(a) 下原生窗口不到（`td_on_native_window_created` 不跑，设计稿 §3.5、§6.1）。**这是反向判据**：V-A1 的“过”只证明 View 画出来了，不证明窗口没到——窗口到否只能凭本项判。
+
+1. 同 V-A1 的包与 log（不用重装、不用重跑，V-A1 抓到的同一份 `test-log.txt` 即可；若 V-A1 时没抓 log，重新启动一次再抓）。
+2. 在 log 里找 `native window:` 行（注意冒号后有空格）。
+
+过：log 里**没有** `native window:` 行。不过：log 里出现任一 `native window:` 行——即机制假设错（窗口仍到，surface 仍被 NativeActivity 占着），**停下复核，不得把 V-A1 的“过”当成窗口也到的证据**，也不要继续测 V-A4（先报 log 与包 SHA，另议）。V-A1 过了、V-A3 不过时，结论是“画出来了但机制假设错”，不是“全过”。
+
+### V-A4 — (a) 回归【待测】
+
+测什么：(a) 下 coro-demo 权限任务形态回归（设计稿 §6.1；V-C1-native 允许轮重跑 + V19 的 BACK 退出重进）。
+
+1. 先卸载安卓窗口包（同包名 `com.example.corodemo`）：`adb uninstall com.example.corodemo`；再装原生载体包：`adb install -r ~/workspace/carrier-fix-a/coro-demo-native-3fe73840.apk`（SHA 以包表为准）；启动应用。
+2. 允许轮重跑一轮：点按屏幕第 1 次 → 系统弹出 CAMERA 权限申请框 → 点“允许”→ log 见“权限已授予”（+ 事件侧“事件：申请权限完毕 android.permission.CAMERA”，V-C1-native 同款口径）。
+3. BACK 退出重进一次（V19 口径）：按 BACK 退出应用，再启动一次，创建完毕重跑、无 ANR；log 见新一轮启动行。
+4. 抓 log：`adb pull /data/data/com.example.corodemo/files/test-log.txt`。
+
+过：允许轮过（弹窗出现、“权限已授予”）；二次进入后创建完毕重跑、无 ANR；log 里无 `task ui resume tick` 行是预期（原生载体无 Handler），不是失败证据。不过：弹窗不出现（V-C1-native 同款“发现”口径，记待修项另立项）；或“权限已授予”未见（任务未完成）；或二次进入 ANR / 创建完毕未重跑。
+
+| 包 | 体积 | SHA-256（前 16 位） | Android 包名 |
+|---|---|---|---|
+| `webview-demo-native-b1257ae1.apk`（载体修法 (a) V-A1/V-A3 包；`~/workspace/carrier-fix-a/webview-demo-native-b1257ae1.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；与安卓窗口包同包名，须先卸载安卓窗口包再装） | 167,104 | `b1257ae1f33e7529` | `com.example.webviewdemo` |
+| `keytouch-demo-native-12c7fd62.apk`（载体修法 (a) V-A2 包；`~/workspace/carrier-fix-a/keytouch-demo-native-12c7fd62.apk`；中文名副本 `按键触摸.apk` 同目录，字节一致；本包无 `classes.dex`，清单直接用 `android.app.NativeActivity`） | 146,229 | `12c7fd621066774a` | `com.example.keytouch` |
+| `coro-demo-native-3fe73840.apk`（载体修法 (a) V-A4 包；`~/workspace/carrier-fix-a/coro-demo-native-3fe73840.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；上一轮 V-C1-native 包 `cac1d793…` 已由本包取代，V-A4 只用本包） | 166,523 | `3fe7384013bbec24` | `com.example.corodemo` |
+| `code-a-demo` 原生载体包（上一轮 CF-1 验收包，151,513 字节，SHA `a2f20734…`；本轮不重打，V-A 不含 code-a-demo 项，只作 DEX 核对参照） | 151,513 | `a2f20734…`（前 8 位） | `com.example.codeademo` |
 
 ## 已完成的（不用重测）
 
