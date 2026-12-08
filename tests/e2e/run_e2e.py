@@ -1080,16 +1080,19 @@ def check_d75_ui_resume_wiring(work):
 
 def taskgroup_demo_issues(src):
     # 返回问题表（空表 = 通过）。任务组真机验证演示（V-G1–V-G4）：
-    # 源码半钉四件事——(a) 组 API 四件齐全（创建/启动/全部完成/
-    # 取消全部），缺一件即演示不覆盖该语义；(b) setWebViewClient
-    # 挂接在 创建完毕（D-INT-109 同款：缺它则 onPageFinished 永不到达、
-    # 等网页加载的组员永挂起）；(c) 步骤页 4 步齐全（id=s1..s4）；
-    # (d) 两条复查行齐全（V-G2 错误码 42 / V-G3 已取消），缺它则失败/
-    # 取消的证据无处可读（等待者方法剩余代码不跑）。
+    # 源码半钉五件事——(a) 组 API 四件齐全（创建/启动/全部完成/
+    # 取消全部），缺一件即演示不覆盖该语义；(b) V-G3 的广播接收器
+    # 注册齐全（组员等永不发送的广播，缺注册则广播等待形态不成立）；
+    # (c) setWebViewClient 挂接在 创建完毕（D-INT-109 同款：缺它则
+    # onPageFinished 永不到达、等网页加载的组员永挂起）；(d) 步骤页
+    # 4 步齐全（id=s1..s4）；(e) 两条复查行齐全（V-G2 错误码 42 /
+    # V-G3 已取消），缺它则失败/取消的证据无处可读（等待者方法剩余
+    # 代码不跑）。
     issues = []
-    for marker in ("创建 任务组()", ".启动(", "全部完成()", "取消全部()"):
+    for marker in ("创建 任务组()", ".启动(", "全部完成()", "取消全部()",
+                   "注册广播接收器(\"com.example.taskgroup.PING\")"):
         if marker not in src:
-            issues.append(f"taskgroup-demo 缺组 API：{marker}")
+            issues.append(f"taskgroup-demo 缺组 API 或广播注册：{marker}")
     call = ("wv.setWebViewClient(new "
             "com.example.taskgroupdemo.TieDirectWebViewClient());")
     if call not in src:
