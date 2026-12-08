@@ -1026,6 +1026,24 @@
   `test_bridge_next_tts_stop_await_ok` 与
   `test_bridge_next_builtin_names`（t7 内置名）；IR 单测
   `test_bridge_next_lowering_passes_receiver`（7 个桥入口）。
+- **D-84** 原生窗口载体 onCreate 包装的寄存器布局（第 4 阶段 CF-1a；
+  设计稿 §3.1；决策 S4-CF-N2）：设计稿写 `v0=Window、v1=this
+  (p0)、v2=Bundle (p1)、v3=null`，但 DEX ins 规则是 ins 占最高的
+  `ins_size` 个寄存器（D-INT-81 同款：`this = registers_size -
+  ins_size`），`registers_size=4、ins_size=2` 时 `p0=v2、p1=v3`，
+  设计稿的编号按此规则不成立。实装纠正为 `v0=Window
+  （move-result-object）、v1=null 常量、v2=this (p0)、v3=Bundle
+  (p1)`，指令序列与设计一致（super → getWindow → takeSurface(null)
+  → 用户体 → return），只改寄存器编号、不改语义。单测
+  `test_native_carrier_oncreate_wrapper_cf1` 逐码元对照纠正后的
+  布局；设计口径不改（设计稿 §3.1 的编号以本条为准）。
+- **CF-2（SurfaceView）本轮不做**（设计稿 §3.5–§3.6、决策
+  S4-CF-2 推荐 (a)）：现有演示无原生绘制——greeting 只有 `文本框`
+  字段声明 + 创建完毕打 log，keytouch 同款 + 两事件，全仓无生产
+  代码调 `td_native_window()`、无 .t 绘制 builtin 经原生窗口；
+  (a) 后两演示屏幕仍是黑的（首帧黑），无画面回归，事件与 log
+  照常。SurfaceView 待将来有原生绘制需求（游戏、自定义画布）时
+  另立项。
 
 ## 接口改动（相对设计草图）
 
