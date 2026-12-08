@@ -2248,13 +2248,13 @@ static void test_dint98_reg_width_assertions() {
     b[off] = static_cast<uint8_t>(v & 0xFF);
     b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
   };
-  // 正向 1（代负向 1）：setupDebugSurface 157 码元，沿指令边界走
+  // 正向 1（代负向 1）：setupDebugSurface 192 码元，沿指令边界走
   // 一遍，体内无任何 const-wide 族指令（0x16 const-wide/16、
   // 0x17 const-wide/32、0x18 const-wide、0x19 const-wide/high16）
   // ——D-INT-98 的 wide 加载后复用低半部模式在新体里无从发生。
   // 注意：须按指令边界走，不能逐码元扫低字节——类型/方法引用下标
   // （如 check-cast 的 0x16）与字面量低字节会撞上 0x16–0x19。
-  CHECK_MSG(setup->code.size() == 157, "修后 setupDebugSurface 须为 157 码元");
+  CHECK_MSG(setup->code.size() == 192, "修后 setupDebugSurface 须为 192 码元");
   {
     auto insn_len = [](uint8_t op) -> size_t {
       if (op == 0x00 || (op >= 0x0a && op <= 0x0f)) return 1;

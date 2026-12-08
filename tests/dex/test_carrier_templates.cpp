@@ -2053,6 +2053,9 @@ static void test_activity_carrier_super_and_wrappers() {
   // 288×208dp），加进 decor view，setZOrderOnTop(true) +
   // PixelFormat.TRANSLUCENT，挂 SurfaceHolder 回调 + onClick +
   // doFrame；调 nativeOnDebugSetup / nativeOnDebugIsExpanded 设初态。
+  // D-INT-114：先读状态栏高（Resources.getIdentifier +
+  // getDimensionPixelSize，得 0 回退 24dp），缎带 translationY =
+  // 状态栏高 px + 34.4dp 换算 px，带顶恰落在状态栏下沿。
   const CarrierMethod* badge = find_method(cls, "setupDebugSurface");
   CHECK(badge != nullptr);
   if (badge != nullptr) {
@@ -2061,87 +2064,117 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(badge->registers_size == 16);
     CHECK(badge->ins_size == 1);
     CHECK(badge->outs_size == 5);
-    CHECK(badge->code.size() == 157);
-    if (badge->code.size() == 157) {
+    CHECK(badge->code.size() == 192);
+    if (badge->code.size() == 192) {
       CHECK(badge->code[0] == 0x106e);   // invoke-virtual {v15} getResources
       CHECK(badge->code[3] == 0x040c);   // move-result-object v4
       CHECK(badge->code[8] == 0x4552);   // iget v5, v4 density
-      CHECK(badge->code[16] == 0x106e);  // invoke-virtual {v15} getWindow
-      CHECK(badge->code[20] == 0x106e);  // invoke-virtual {v3} getDecorView
-      CHECK(badge->code[24] == 0x031f);  // check-cast v3, ViewGroup（getDecorView 声明返 View）
-      CHECK(badge->code[26] == 0x0922);  // new-instance v9, SurfaceView（缎带）
-      CHECK(badge->code[28] == 0x2070);  // invoke-direct {v9,v15} <init>
-      CHECK(badge->code[32] == 0x206e);  // invoke-virtual setZOrderOnTop
-      CHECK(badge->code[35] == 0x106e);  // invoke-virtual {v9} getHolder（D-INT-113：先 getHolder）
-      CHECK(badge->code[40] == 0x2072);  // invoke-interface {v0,v2} setFormat（SurfaceHolder，D-INT-113）
-      CHECK(badge->code[43] == 0x2072);  // invoke-interface {v3,v15} addCallback（SurfaceHolder 是接口）
-      CHECK(badge->code[48] == 0x206e);  // invoke-virtual setOnClickListener
-      CHECK(badge->code[146] == 0x206e);  // invoke-virtual setVisibility（初态）
-      CHECK(badge->code[153] == 0x206e);  // invoke-virtual postFrameCallback
-      CHECK(badge->code[156] == 0x000e);  // return-void（末尾，单出口）
+      CHECK(badge->code[43] == 0x106e);  // invoke-virtual {v15} getWindow
+      CHECK(badge->code[47] == 0x106e);  // invoke-virtual {v3} getDecorView
+      CHECK(badge->code[51] == 0x031f);  // check-cast v3, ViewGroup（getDecorView 声明返 View）
+      CHECK(badge->code[53] == 0x0922);  // new-instance v9, SurfaceView（缎带）
+      CHECK(badge->code[55] == 0x2070);  // invoke-direct {v9,v15} <init>
+      CHECK(badge->code[59] == 0x206e);  // invoke-virtual setZOrderOnTop
+      CHECK(badge->code[62] == 0x106e);  // invoke-virtual {v9} getHolder（D-INT-113：先 getHolder）
+      CHECK(badge->code[67] == 0x2072);  // invoke-interface {v0,v2} setFormat（SurfaceHolder，D-INT-113）
+      CHECK(badge->code[70] == 0x2072);  // invoke-interface {v3,v15} addCallback（SurfaceHolder 是接口）
+      CHECK(badge->code[75] == 0x206e);  // invoke-virtual setOnClickListener
+      CHECK(badge->code[181] == 0x206e);  // invoke-virtual setVisibility（初态）
+      CHECK(badge->code[188] == 0x206e);  // invoke-virtual postFrameCallback
+      CHECK(badge->code[191] == 0x000e);  // return-void（末尾，单出口）
     }
-    CHECK(badge->ref_fixups.size() == 41);
+    CHECK(badge->ref_fixups.size() == 47);
     // 密度与视口 + 密度字段。
     const DexRefFixup* f_den = find_fixup(*badge, 15);
     CHECK(f_den != nullptr && f_den->kind == DexRefFixup::Kind::Field &&
           f_den->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_den->name == "__td_dbg_density" && f_den->proto == "F");
+    // D-INT-114：状态栏高读法（Resources.getIdentifier +
+    // getDimensionPixelSize；签名已按 android.jar 类文件核对，
+    // 均为 Resources 的公开虚方法）。getIdentifier 的三串常量
+    // 与两方法引用是 setupDebugSurface 里仅有的字符串/新增引用。
+    const DexRefFixup* f_res2 = find_fixup(*badge, 17);
+    CHECK(f_res2 != nullptr && f_res2->kind == DexRefFixup::Kind::Method &&
+          f_res2->class_desc == "Landroid/content/Context;" &&
+          f_res2->name == "getResources" &&
+          f_res2->proto == "()Landroid/content/res/Resources;");
+    for (uint32_t off : {21u, 23u, 25u}) {
+      const DexRefFixup* f_s = find_fixup(*badge, off);
+      CHECK(f_s != nullptr && f_s->kind == DexRefFixup::Kind::String);
+    }
+    const DexRefFixup* f_sid = find_fixup(*badge, 21);
+    CHECK(f_sid != nullptr && f_sid->value == "status_bar_height");
+    const DexRefFixup* f_stype = find_fixup(*badge, 23);
+    CHECK(f_stype != nullptr && f_stype->value == "dimen");
+    const DexRefFixup* f_spkg = find_fixup(*badge, 25);
+    CHECK(f_spkg != nullptr && f_spkg->value == "android");
+    const DexRefFixup* f_gid = find_fixup(*badge, 27);
+    CHECK(f_gid != nullptr && f_gid->kind == DexRefFixup::Kind::Method &&
+          f_gid->class_desc == "Landroid/content/res/Resources;" &&
+          f_gid->name == "getIdentifier" &&
+          f_gid->proto == "(Ljava/lang/String;Ljava/lang/String;"
+                          "Ljava/lang/String;)I");
+    const DexRefFixup* f_dim = find_fixup(*badge, 33);
+    CHECK(f_dim != nullptr && f_dim->kind == DexRefFixup::Kind::Method &&
+          f_dim->class_desc == "Landroid/content/res/Resources;" &&
+          f_dim->name == "getDimensionPixelSize" &&
+          f_dim->proto == "(I)I");
     // getDecorView 后 check-cast 到 ViewGroup（类型引用）。
-    const DexRefFixup* f_vg = find_fixup(*badge, 25);
+    const DexRefFixup* f_vg = find_fixup(*badge, 52);
     CHECK(f_vg != nullptr && f_vg->kind == DexRefFixup::Kind::Type &&
           f_vg->value == "Landroid/view/ViewGroup;");
     // 缎带 SurfaceView：类型 + <init> + Z-order + 格式 + holder 回调。
-    const DexRefFixup* f_sv = find_fixup(*badge, 27);
+    const DexRefFixup* f_sv = find_fixup(*badge, 54);
     CHECK(f_sv != nullptr && f_sv->kind == DexRefFixup::Kind::Type &&
           f_sv->value == "Landroid/view/SurfaceView;");
-    const DexRefFixup* f_z = find_fixup(*badge, 33);
+    const DexRefFixup* f_z = find_fixup(*badge, 60);
     CHECK(f_z != nullptr && f_z->kind == DexRefFixup::Kind::Method &&
           f_z->class_desc == "Landroid/view/SurfaceView;" &&
           f_z->name == "setZOrderOnTop" && f_z->proto == "(Z)V");
     // D-INT-113：setFormat 在 SurfaceHolder 上（SurfaceView 无此方法，
-    // 旧版接收者写错致真机 NoSuchMethodError）。先 getHolder（码元 36）、
-    // 再对 holder 调 setFormat（码元 41）。
-    const DexRefFixup* f_holder = find_fixup(*badge, 36);
+    // 旧版接收者写错致真机 NoSuchMethodError）。先 getHolder（码元 62）、
+    // 再对 holder 调 setFormat（码元 67）。
+    const DexRefFixup* f_holder = find_fixup(*badge, 63);
     CHECK(f_holder != nullptr &&
           f_holder->kind == DexRefFixup::Kind::Method &&
           f_holder->class_desc == "Landroid/view/SurfaceView;" &&
           f_holder->name == "getHolder" &&
           f_holder->proto == "()Landroid/view/SurfaceHolder;");
-    const DexRefFixup* f_fmt = find_fixup(*badge, 41);
+    const DexRefFixup* f_fmt = find_fixup(*badge, 68);
     CHECK(f_fmt != nullptr && f_fmt->kind == DexRefFixup::Kind::Method &&
           f_fmt->class_desc == "Landroid/view/SurfaceHolder;" &&
           f_fmt->name == "setFormat" && f_fmt->proto == "(I)V");
-    const DexRefFixup* f_cb = find_fixup(*badge, 44);
+    const DexRefFixup* f_cb = find_fixup(*badge, 71);
     CHECK(f_cb != nullptr && f_cb->kind == DexRefFixup::Kind::Method &&
           f_cb->class_desc == "Landroid/view/SurfaceHolder;" &&
           f_cb->name == "addCallback" &&
           f_cb->proto == "(Landroid/view/SurfaceHolder$Callback;)V");
-    const DexRefFixup* f_rh = find_fixup(*badge, 47);
+    const DexRefFixup* f_rh = find_fixup(*badge, 74);
     CHECK(f_rh != nullptr && f_rh->kind == DexRefFixup::Kind::Field &&
           f_rh->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_rh->name == "__td_dbg_ribbon_holder" &&
           f_rh->proto == "Landroid/view/SurfaceHolder;");
-    const DexRefFixup* f_click = find_fixup(*badge, 49);
+    const DexRefFixup* f_click = find_fixup(*badge, 76);
     CHECK(f_click != nullptr && f_click->kind == DexRefFixup::Kind::Method &&
           f_click->class_desc == "Landroid/view/View;" &&
           f_click->name == "setOnClickListener" &&
           f_click->proto == "(Landroid/view/View$OnClickListener;)V");
     // 面板 SurfaceView：同款 Z-order/格式/holder 回调 + 先 GONE 再 addView。
-    const DexRefFixup* f_z2 = find_fixup(*badge, 88);
+    const DexRefFixup* f_z2 = find_fixup(*badge, 123);
     CHECK(f_z2 != nullptr && f_z2->kind == DexRefFixup::Kind::Method &&
           f_z2->class_desc == "Landroid/view/SurfaceView;" &&
           f_z2->name == "setZOrderOnTop" && f_z2->proto == "(Z)V");
-    const DexRefFixup* f_ph = find_fixup(*badge, 102);
+    const DexRefFixup* f_ph = find_fixup(*badge, 137);
     CHECK(f_ph != nullptr && f_ph->kind == DexRefFixup::Kind::Field &&
           f_ph->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_ph->name == "__td_dbg_panel_holder" &&
           f_ph->proto == "Landroid/view/SurfaceHolder;");
-    const DexRefFixup* f_vis = find_fixup(*badge, 110);
+    const DexRefFixup* f_vis = find_fixup(*badge, 145);
     CHECK(f_vis != nullptr && f_vis->kind == DexRefFixup::Kind::Method &&
           f_vis->class_desc == "Landroid/view/View;" &&
           f_vis->name == "setVisibility" && f_vis->proto == "(I)V");
     // 两块 View 都经 ViewGroup.addView 加进 decor view。
-    for (uint32_t off : {79u, 130u}) {
+    for (uint32_t off : {114u, 165u}) {
       const DexRefFixup* f_add = find_fixup(*badge, off);
       CHECK(f_add != nullptr && f_add->kind == DexRefFixup::Kind::Method &&
             f_add->class_desc == "Landroid/view/ViewGroup;" &&
@@ -2150,24 +2183,27 @@ static void test_activity_carrier_super_and_wrappers() {
                              "Landroid/view/ViewGroup$LayoutParams;)V");
     }
     // native 接线：setup（密度/宽高）+ 初态 + 帧回调挂接。
-    const DexRefFixup* f_setup = find_fixup(*badge, 135);
+    const DexRefFixup* f_setup = find_fixup(*badge, 170);
     CHECK(f_setup != nullptr && f_setup->kind == DexRefFixup::Kind::Method &&
           f_setup->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_setup->name == "nativeOnDebugSetup" && f_setup->proto == "(JFII)V");
-    const DexRefFixup* f_exp = find_fixup(*badge, 140);
+    const DexRefFixup* f_exp = find_fixup(*badge, 175);
     CHECK(f_exp != nullptr && f_exp->kind == DexRefFixup::Kind::Method &&
           f_exp->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_exp->name == "nativeOnDebugIsExpanded" && f_exp->proto == "(J)Z");
-    const DexRefFixup* f_post = find_fixup(*badge, 154);
+    const DexRefFixup* f_post = find_fixup(*badge, 189);
     CHECK(f_post != nullptr && f_post->kind == DexRefFixup::Kind::Method &&
           f_post->class_desc == "Landroid/view/Choreographer;" &&
           f_post->name == "postFrameCallback" &&
           f_post->proto == "(Landroid/view/Choreographer$FrameCallback;)V");
-    // 负面对照（Dialog 版残留）：无字符串引用（DEBUG/标题/FPS 等文
-    // 字已移进 native 位图字体）、无 Dialog/TextView 引用、无旧
-    // 8 字段引用。
+    // 负面对照（Dialog 版残留）：字符串引用只允许 D-INT-114 的
+    // 状态栏三串（DEBUG/标题/FPS 等文字仍在 native 位图字体里）、
+    // 无 Dialog/TextView 引用、无旧 8 字段引用。
     for (const DexRefFixup& f : badge->ref_fixups) {
-      CHECK(f.kind != DexRefFixup::Kind::String);
+      if (f.kind == DexRefFixup::Kind::String) {
+        CHECK(f.value == "status_bar_height" || f.value == "dimen" ||
+              f.value == "android");
+      }
       CHECK(f.class_desc != "Landroid/app/Dialog;");
       CHECK(f.class_desc != "Landroid/widget/TextView;");
       CHECK(f.name != "__td_dbg_panel" && f.name != "__td_dbg_ribbon" &&
@@ -2175,6 +2211,17 @@ static void test_activity_carrier_super_and_wrappers() {
             f.name != "__td_dbg_panel_dlg" &&
             f.name != "__td_dbg_tv_fps" && f.name != "__td_dbg_tv_frame" &&
             f.name != "__td_dbg_tv_framed" && f.name != "__td_dbg_expanded");
+    }
+    // D-INT-114 截断算术负面对照（单位：十分 dp，整数算无浮点误差）：
+    // 斜带半高垂向 42.4dp（(104*sin45°+16*cos45°)/2），带中心局部
+    // y 8dp。旧 translationY 22dp 时带顶 = 22+8-42.4 = -12.4dp <
+    // 状态栏高 24dp（被盖）；新 translationY = 状态栏高+34.4dp
+    // 时带顶 = (24+34.4)+8-42.4 = 24dp，恰在状态栏下沿。
+    {
+      int old_top_t = 220 + 80 - 424;        // -124（十分 dp）
+      int new_top_t = (240 + 344) + 80 - 424;  // 240（十分 dp）
+      CHECK(old_top_t < 240);
+      CHECK(new_top_t == 240);
     }
   }
   // S4-DBG：载体实现三 debug 接口（点按/帧回调/surface 回调），

@@ -119,7 +119,7 @@ static void test_emit_both_carriers() {
   CHECK(!diags.has_errors());
   CHECK(!bytes.empty());
   CHECK(std::memcmp(bytes.data(), "dex\n038\0", 8) == 0);
-  // 引用计数：方法 57、字段 18（第 4 阶段 C13：Activity 载体多一个
+  // 引用计数：方法 59、字段 18（第 4 阶段 C13：Activity 载体多一个
   // nativeOnTaskEvent 方法引用；见 NOTES.md 的推导；S4-CF-N2 (a)：
   // 原生 onCreate 包装新增 4 个方法引用——包装体自身 onCreate、
   // super NativeActivity.onCreate、Activity.getWindow、
@@ -130,9 +130,11 @@ static void test_emit_both_carriers() {
   // （setup/onClick/doFrame/3 surface 回调）+ 19 个平台方法引用
   // 净增（SurfaceView/SurfaceHolder/View/ViewGroup/LayoutParams/
   // Choreographer/DisplayMetrics/Window 等，减去已删的 Dialog/
-  // TextView 引用）；字段 +16——13 个 debug 字段 + setup 读的
-  // 3 个 DisplayMetrics 字段（density/widthPixels/heightPixels）。
-  CHECK(stats.method_ref_count == 57);
+  // TextView 引用）；D-INT-114：方法 +2——Resources.getIdentifier
+  // 与 getDimensionPixelSize（状态栏高）；字段 +16——13 个 debug
+  // 字段 + setup 读的 3 个 DisplayMetrics 字段
+  // （density/widthPixels/heightPixels）。
+  CHECK(stats.method_ref_count == 59);
   CHECK(stats.field_ref_count == 18);
   CHECK(stats.dex_bytes == bytes.size());
   CHECK(stats.dex_version == 38);
@@ -659,15 +661,17 @@ static void test_dex_backend_driver() {
     DexFile dex = backend.emit_dex();
     CHECK(!diags.has_errors());
     CHECK(!dex.bytes.empty());
-    CHECK(dex.method_ref_count == 52);  // Activity 类：6 + 超类 3
+    CHECK(dex.method_ref_count == 54);  // Activity 类：6 + 超类 3
     // （第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ 4，
     // 原生 onCreate 包装——自身 onCreate、super NativeActivity
     // .onCreate、Activity.getWindow、Window.takeSurface；
     // S4-CF-N4 (b)：+ 7——takeInputQueue、dispatch ×2 自身、
     // native 声明 ×2、super NativeActivity.dispatch ×2；
     // S4-DBG：+ 32——7 个 debug native 声明 + 6 个 debug 方法 +
-    // 19 个平台方法引用净增；字段 +16——13 个 debug 字段 +
-    // 3 个 DisplayMetrics 字段，见 test_emit_both_carriers）
+    // 19 个平台方法引用净增；D-INT-114：+ 2——Resources.
+    // getIdentifier 与 getDimensionPixelSize（状态栏高）；字段
+    // +16——13 个 debug 字段 + 3 个 DisplayMetrics 字段，见
+    // test_emit_both_carriers）
     CHECK(dex.field_ref_count == 17);
     Diagnostics vdiags;
     CHECK(verify_dex_bytes(dex.bytes, vdiags));
