@@ -1196,7 +1196,7 @@ std::vector<uint8_t> emit_dex_bytes(const CarrierSet& carriers,
     // D-INT-95：direct 方法 = 构造器、静态方法、私有方法（DEX 格式
     // 规范）。旧实现只认 <init> 与静态（0x8），把私有实例方法错放
     // 进 virtual 表；libdexfile 校验拒绝（dexdump：Direct/virtual
-    // method ... not in expected list）。addDebugBadge 是首个私有
+    // method ... not in expected list）。setupDebugSurface 是首个私有
     // 实例载体方法，故此前未暴露；本机校验器亦未查分类（见
     // dex_verify.cpp 校验项 141），故构建自验与 verify-apk 均放行。
     for (const CarrierMethod& m : cls.methods) {

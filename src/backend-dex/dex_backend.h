@@ -63,7 +63,7 @@ class DexBackend {
   void set_so_name(const std::string& so_name) { so_name_ = so_name; }
   // D-INT-95：debug 构建（默认 true，与 CLI 默认一致）。false = 正式版
   // 构建（--release）：不生成 debug 标识（Activity 载体的
-  // addDebugBadge 方法与 onCreate 里的调用均不生成，DEX 里不含
+  // setupDebugSurface 方法与 onCreate 里的调用均不生成，DEX 里不含
   // "debug" 字符串）。驱动层在 emit_dex 前设定。
   void set_debug_build(bool debug_build) { debug_build_ = debug_build; }
   // CarrierSet built by the last emit_dex() call (empty before it).

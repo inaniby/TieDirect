@@ -729,7 +729,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         // D-INT-95，校验项 141：direct/virtual 分类须合 DEX 规范——
         // direct 只含构造器、静态方法、私有方法；virtual 不含这三
         // 类。旧实现以 (void)is_direct 忽略分类，错放的私有方法
-        // （如 debug 标识 addDebugBadge）漏网，libdexfile 拒载
+        // （如 debug 标识 setupDebugSurface）漏网，libdexfile 拒载
         // （dexdump：Direct/virtual method ... not in expected list）。
         bool must_be_direct = method_name[prev] == "<init>" ||
                               (access & 0x8) != 0 ||
@@ -779,7 +779,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   // 不得调私有方法，invoke-direct（0x70、/range 0x76）不得调虚方
   // 法（非构造器/静态/私有）。只核本 DEX 内定义的方法（目标不在
   // 本 DEX 时标志未知、放行，如平台方法）。旧包（onCreate 用
-  // invoke-virtual 调私有方法 addDebugBadge）即此形态，ART 在类加
+  // invoke-virtual 调私有方法 setupDebugSurface）即此形态，ART 在类加
   // 载时报 VerifyError、应用启动即崩；校验项 141 只管 direct/
   // virtual 分表，不管调用点 opcode，故本轮之前漏网。
   auto check_invoke_kind = [&](uint8_t op, uint16_t ref,
@@ -946,7 +946,8 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     // 寄存器（低半部 + 高半部）；窄值（int/float/引用）占一个。要
     // 求窄值的操作数（iput、invoke 实参、return、if-*、cmp 的窄侧
     // 等）不得是 wide 值的低半部/高半部，反之宽值操作数不得是窄值。
-    // 旧包 addDebugBadge 的字段初始化段：const-wide/16 v2, 0 置
+    // 旧包 setupDebugSurface 的前身 addDebugBadge 的字段初始化段：
+    // const-wide/16 v2, 0 置
     // v2-v3 为长整对后，多个 int 字段 iput 直接复用 v2，ART 认 v2
     // 为 Low-half Constant 而拒载整个类（真机 VerifyError [0x388]）。
     // 线性扫描（定义支配使用；发射器从不跨宽窄复用寄存器）；未写
