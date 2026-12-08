@@ -37,6 +37,11 @@
 // exactly like the real ABI.
 #include "td_runtime.h"
 #include "td_jni_cache.h"
+#include "td_dbg_font.h"
+// S4-DBG-5：链接器只编一个运行时 C 文件（src/packaging/linker.cpp
+// 的 runtime_c_path），故把手绘字体表并入同一 TU（链接器不动；
+// td_dbg_font.c 自含其头文件包含）。
+#include "td_dbg_font.c"
 
 #include <errno.h>
 #include <pthread.h>
@@ -54,6 +59,9 @@
 #include <android/looper.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
+// S4-DBG：ANativeWindow_fromSurface 不在 native_window.h，在
+// native_window_jni.h（NDK 头自带强符号；host 分支见下弱声明）。
+#include <android/native_window_jni.h>
 #else
 // Host build: minimal ABI-compatible stand-ins (field order copied
 // from the NDK headers; only the fields the runtime touches are
@@ -154,6 +162,13 @@ __attribute__((weak)) int32_t ANativeWindow_setBuffersGeometry(
 __attribute__((weak)) int32_t ANativeWindow_lock(ANativeWindow* window,
     ANativeWindow_Buffer* outBuffer, ARect* inOutDirtyBounds);
 __attribute__((weak)) void ANativeWindow_unlockAndPost(ANativeWindow* window);
+// S4-DBG：Surface → ANativeWindow 的转换与释放（宿主弱声明；
+// Android 上走 <android/native_window.h> 的强符号）。host 构建无
+// libandroid 时为 NULL，badge 通路 fail-open（见
+// td_on_debug_surface_created）。
+__attribute__((weak)) ANativeWindow* ANativeWindow_fromSurface(
+    void* env, void* surface);
+__attribute__((weak)) void ANativeWindow_release(ANativeWindow* window);
 #endif
 // JNIEnv* function-table slot indices (jni.h order; see file header).
 enum {
@@ -2019,8 +2034,462 @@ void* td_activity_jobject(void);
 // (__td_js_methods table), defined with the JS helpers below.
 static void td_register_js_methods(void);
 
+// ---- S4-DBG：统一 SurfaceView debug 缎带（native 绘制，设计稿 §6/§7/§11） ----
+// 缎带与面板各走一块独立 SurfaceView（DEX 侧 setupDebugSurface 建，
+// 载体直实现 SurfaceHolder.Callback）；native 侧只按像素往两块
+// surface 里画（ANativeWindow_lock / unlockAndPost，与
+// td_draw_first_frame 同款调用形态）。绘制是纯内存写：不 malloc、
+// 不调 JNI、不碰文件；ANativeWindow_lock 失败即跳过本帧。
+// 颜色（与 Dialog 版逐项对齐，设计稿 §1.1）：缎带 0xFF9B2634、面板
+// 暗底 0xF711161F、绿 0xFF43D17D、蓝 0xFF5C9EFF、橙 0xFFFFB74D、
+// 紫 0xFFBA84FF、次色 0xFFA4AEBE、白 0xFFFFFFFF。
+// 旋转用整数数学（Q16.16，cos45° = sin45° = 46341）：缎带 rect 与
+// DEBUG 文字共用同一个旋转变换（方向下行 \，红斜率与白字斜率均为
+// 正；画反成 / 即错，见 AsterUI 的 B2 口径）。
+// 正式版（debug_build 关）DEX 不调任何 badge 入口：badge 状态的
+// enabled 恒为 0，绘制入口直接 return（黄金测试的“正式版 buffer
+// 全零”即此形态）。
+#define TD_DBG_RIBBON_COLOR 0xFF9B2634u
+#define TD_DBG_PANEL_BG 0xF711161Fu
+// 卡片底 0x11FFFFFF 在面板暗底上的 src-over 混合值（a=0x11 的白叠
+// 在 0xF711161F 上：r=(255*17+17*247*238/255)/247≈33，
+// g≈38，b≈46，a≈247）。
+#define TD_DBG_CARD_BG 0xF721262Eu
+#define TD_DBG_GREEN 0xFF43D17Du
+#define TD_DBG_BLUE 0xFF5C9EFFu
+#define TD_DBG_ORANGE 0xFFFFB74Du
+#define TD_DBG_PURPLE 0xFFBA84FFu
+#define TD_DBG_SECONDARY 0xFFA4AEBEu
+#define TD_DBG_WHITE 0xFFFFFFFFu
+#define TD_DBG_TRANSPARENT 0x00000000u
+#define TD_DBG_COS45_Q16 46341
+#define TD_DBG_SIN45_Q16 46341
+
+// Native badge 状态（设计稿 §5.1：唯一事实来源；DEX 侧不再存展开
+// 标志）。两 ANativeWindow* 指针初始 NULL；surfaceCreated 存、
+// surfaceDestroyed 释 + 置 NULL（幂等）、td_on_destroy 兜底。
+typedef struct TdDbgState {
+  float density;
+  int32_t width_px;
+  int32_t height_px;
+  int32_t expanded;
+  int32_t fps;
+  int32_t frame_max_ms;
+  int32_t enabled;  // nativeOnDebugSetup 调过才为 1
+  ANativeWindow* ribbon_window;
+  ANativeWindow* panel_window;
+} TdDbgState;
+
+static TdDbgState g_td_dbg;
+
+// badge 通路的函数可用性（与 td_native_window_fns_available 同款
+// 形态：Android 上是强符号、恒可用；host 上弱符号为 NULL 时
+// fail-open——Android 编译时对强符号的 NULL 比较是 -Werror 的
+// tautological-pointer-compare，故不用直比，改走本 helper）。
+#ifdef __ANDROID__
+static int td_dbg_have_lock_fns(void) { return 1; }
+static int td_dbg_have_surface_fns(void) { return 1; }
+#else
+static int td_dbg_have_lock_fns(void) {
+  return ANativeWindow_lock != NULL &&
+         ANativeWindow_unlockAndPost != NULL;
+}
+static int td_dbg_have_surface_fns(void) {
+  return ANativeWindow_fromSurface != NULL &&
+         ANativeWindow_release != NULL &&
+         ANativeWindow_setBuffersGeometry != NULL;
+}
+#endif
+
+// Test-only: forget the badge state（密度/尺寸/展开标志/fps 与两窗
+// 口指针置 NULL，不 release——调用方须先走 surfaceDestroyed 兜底
+// 释放；只供黄金测试在同一进程里复位，应用代码永不调）。
+void td_dbg_test_reset(void) {
+  memset(&g_td_dbg, 0, sizeof(g_td_dbg));
+}
+
+// 字号换算（设计稿 §6.3）：px = sp × density 后取最近的 8px 整数
+// 倍（位图字形 8x8）；1x 用于 ≤11sp、2x 用于 14–18sp（160dpi 下）。
+static int32_t td_dbg_text_scale(float sp, float density) {
+  int32_t s = (int32_t)(sp * density / 8.0f + 0.5f);
+  return s < 1 ? 1 : s;
+}
+
+static void td_dbg_put_pixel(TdDbgPixels* px, int32_t x, int32_t y,
+                             uint32_t color) {
+  if (px == NULL || px->bits == NULL) return;
+  if (x < 0 || y < 0 || x >= px->width || y >= px->height) return;
+  px->bits[(size_t)y * (size_t)px->stride + (size_t)x] = color;
+}
+
+static void td_dbg_fill_rect(TdDbgPixels* px, int32_t x, int32_t y,
+                             int32_t w, int32_t h, uint32_t color) {
+  int32_t x0, y0, x1, y1, yy, xx;
+  if (px == NULL || px->bits == NULL || w <= 0 || h <= 0) return;
+  x0 = x < 0 ? 0 : x;
+  y0 = y < 0 ? 0 : y;
+  x1 = x + w > px->width ? px->width : x + w;
+  y1 = y + h > px->height ? px->height : y + h;
+  for (yy = y0; yy < y1; ++yy) {
+    uint32_t* row = px->bits + (size_t)yy * (size_t)px->stride;
+    for (xx = x0; xx < x1; ++xx) row[xx] = color;
+  }
+}
+
+static int32_t td_dbg_text_width(const char* text, int32_t scale) {
+  if (text == NULL) return 0;
+  return (int32_t)strlen(text) * 8 * scale;
+}
+
+// 水平文本：(x, y) 为左上角（像素）；逐字形点亮，不清底（调用方
+// 先填底色）。
+static void td_dbg_draw_text(TdDbgPixels* px, int32_t x, int32_t y,
+                             int32_t scale, uint32_t color,
+                             const char* text) {
+  int32_t cx;
+  const char* p;
+  int32_t gy, gx;
+  if (px == NULL || text == NULL || scale < 1) return;
+  cx = x;
+  for (p = text; *p != '\0'; ++p) {
+    const uint8_t* g = td_dbg_glyph((unsigned char)*p);
+    for (gy = 0; gy < 8; ++gy) {
+      uint8_t row = g[gy];
+      for (gx = 0; gx < 8; ++gx) {
+        if (((row >> (7 - gx)) & 1u) == 0) continue;
+        td_dbg_fill_rect(px, cx + gx * scale, y + gy * scale, scale,
+                         scale, color);
+      }
+    }
+    cx += 8 * scale;
+  }
+}
+
+// 旋转文本：字形像素逐点绕 (cx, cy) 旋 +45°（Q16.16；屏幕坐标 y
+// 朝下，公式即视觉顺时针 45°，方向下行 \）。(x, y) 为未旋转坐标
+// 系下的文本左上角；调用方先算好起点，使整行文字以缎带中心为中点。
+static void td_dbg_draw_text_rotated(TdDbgPixels* px, int32_t x, int32_t y,
+                                     int32_t cx, int32_t cy, int32_t scale,
+                                     uint32_t color, const char* text) {
+  int32_t ox;
+  const char* p;
+  int32_t gy, gx, sy, sx;
+  if (px == NULL || text == NULL || scale < 1) return;
+  ox = x;
+  for (p = text; *p != '\0'; ++p) {
+    const uint8_t* g = td_dbg_glyph((unsigned char)*p);
+    for (gy = 0; gy < 8; ++gy) {
+      uint8_t row = g[gy];
+      for (gx = 0; gx < 8; ++gx) {
+        if (((row >> (7 - gx)) & 1u) == 0) continue;
+        for (sy = 0; sy < scale; ++sy) {
+          for (sx = 0; sx < scale; ++sx) {
+            int32_t lx = ox + gx * scale + sx;
+            int32_t ly = y + gy * scale + sy;
+            int32_t dx = lx - cx;
+            int32_t dy = ly - cy;
+            int32_t rx =
+                cx + (dx * TD_DBG_COS45_Q16 - dy * TD_DBG_SIN45_Q16) /
+                         65536;
+            int32_t ry =
+                cy + (dx * TD_DBG_SIN45_Q16 + dy * TD_DBG_COS45_Q16) /
+                         65536;
+            td_dbg_put_pixel(px, rx, ry, color);
+          }
+        }
+      }
+    }
+    ox += 8 * scale;
+  }
+}
+
+// 缎带帧：buffer 为缎带 SurfaceView 的 surface 尺寸（86dp × density）。
+// 先整块填透明，再画旋转后的缎带 rect（104×16dp）与白字 DEBUG
+// （11sp）。缎带 rect 中心在 surface 局部坐标 (34dp, 8dp)：
+// SurfaceView 在窗口内 TOP|RIGHT + translation (22dp, 22dp)，窗口
+// 坐标的缎带中心 (W-30dp, 30dp) 换算到局部即 (34dp, 8dp)。
+void td_dbg_draw_ribbon_pixels(TdDbgPixels* px, float density) {
+  int32_t cx, cy, rw, rh, u, v;
+  int32_t scale, tw, th;
+  const char* text = "DEBUG";
+  if (px == NULL || px->bits == NULL) return;
+  if (!g_td_dbg.enabled) return;  // 正式版：绘制入口直接 return
+  if (density <= 0.0f) density = 1.0f;
+  for (int32_t y = 0; y < px->height; ++y) {
+    uint32_t* row = px->bits + (size_t)y * (size_t)px->stride;
+    for (int32_t x = 0; x < px->width; ++x) row[x] = TD_DBG_TRANSPARENT;
+  }
+  cx = (int32_t)(34.0f * density + 0.5f);
+  cy = (int32_t)(8.0f * density + 0.5f);
+  rw = (int32_t)(104.0f * density + 0.5f);
+  rh = (int32_t)(16.0f * density + 0.5f);
+  for (v = -rh / 2; v <= rh / 2; ++v) {
+    for (u = -rw / 2; u <= rw / 2; ++u) {
+      int32_t rx =
+          cx + (u * TD_DBG_COS45_Q16 - v * TD_DBG_SIN45_Q16) / 65536;
+      int32_t ry =
+          cy + (u * TD_DBG_SIN45_Q16 + v * TD_DBG_COS45_Q16) / 65536;
+      td_dbg_put_pixel(px, rx, ry, TD_DBG_RIBBON_COLOR);
+    }
+  }
+  scale = td_dbg_text_scale(11.0f, density);
+  tw = td_dbg_text_width(text, scale);
+  th = 8 * scale;
+  td_dbg_draw_text_rotated(px, cx - tw / 2, cy - th / 2, cx, cy, scale,
+                           TD_DBG_WHITE, text);
+}
+
+// 指标卡：label/value/detail 三行，卡内边距 6dp。
+static void td_dbg_draw_card(TdDbgPixels* px, int32_t x, int32_t y,
+                             int32_t w, int32_t h, float density,
+                             const char* label, uint32_t label_color,
+                             const char* value, const char* detail) {
+  int32_t pad = (int32_t)(6.0f * density + 0.5f);
+  int32_t gap = (int32_t)(2.0f * density + 0.5f);
+  int32_t label_scale = td_dbg_text_scale(10.0f, density);
+  int32_t value_scale = td_dbg_text_scale(18.0f, density);
+  int32_t detail_scale = td_dbg_text_scale(10.0f, density);
+  int32_t ly = y + pad;
+  int32_t vy = ly + 8 * label_scale + gap;
+  int32_t dy = vy + 8 * value_scale + gap;
+  td_dbg_fill_rect(px, x, y, w, h, TD_DBG_CARD_BG);
+  td_dbg_draw_text(px, x + pad, ly, label_scale, label_color, label);
+  td_dbg_draw_text(px, x + pad, vy, value_scale, TD_DBG_WHITE, value);
+  td_dbg_draw_text(px, x + pad, dy, detail_scale, TD_DBG_SECONDARY,
+                   detail);
+}
+
+// 面板帧：buffer 为面板 SurfaceView 的 surface 尺寸（288×208dp）。
+// 布局（dp）：边距 12；头 20；行间距 8；卡高 60；脚注 14。
+void td_dbg_draw_panel_pixels(TdDbgPixels* px, float density, int32_t fps,
+                              int32_t frame_max_ms, int32_t win_w_px,
+                              int32_t win_h_px) {
+  int32_t pad, gap, header_h, card_h, card_gap, footer_h;
+  int32_t header_y, row1_y, row2_y, footer_y;
+  int32_t card_w, card_x2;
+  int32_t title_scale, live_scale, foot_scale;
+  int32_t dot, ty, lx;
+  char fps_text[32];
+  char frame_text[32];
+  char frame_detail[32];
+  char foot[64];
+  if (px == NULL || px->bits == NULL) return;
+  if (!g_td_dbg.enabled) return;  // 正式版：绘制入口直接 return
+  if (density <= 0.0f) density = 1.0f;
+  for (int32_t y = 0; y < px->height; ++y) {
+    uint32_t* row = px->bits + (size_t)y * (size_t)px->stride;
+    for (int32_t x = 0; x < px->width; ++x) row[x] = TD_DBG_PANEL_BG;
+  }
+  pad = (int32_t)(12.0f * density + 0.5f);
+  gap = (int32_t)(8.0f * density + 0.5f);
+  header_h = (int32_t)(20.0f * density + 0.5f);
+  card_h = (int32_t)(60.0f * density + 0.5f);
+  card_gap = gap;
+  footer_h = (int32_t)(14.0f * density + 0.5f);
+  header_y = pad;
+  row1_y = header_y + header_h + gap;
+  row2_y = row1_y + card_h + card_gap;
+  footer_y = row2_y + card_h + gap;
+  // ---- 头：绿点 8×8dp + 标题 + LIVE（推到右端） ----
+  dot = (int32_t)(8.0f * density + 0.5f);
+  td_dbg_fill_rect(px, pad, header_y + (header_h - dot) / 2, dot, dot,
+                   TD_DBG_GREEN);
+  title_scale = td_dbg_text_scale(14.0f, density);
+  ty = header_y + (header_h - 8 * title_scale) / 2;
+  td_dbg_draw_text(px, pad + dot + gap, ty, title_scale, TD_DBG_WHITE,
+                   "TieDirect Performance");
+  live_scale = td_dbg_text_scale(9.0f, density);
+  lx = px->width - pad - td_dbg_text_width("LIVE", live_scale);
+  td_dbg_draw_text(px, lx, header_y + (header_h - 8 * live_scale) / 2,
+                   live_scale, TD_DBG_GREEN, "LIVE");
+  // ---- 卡值（S4-DBG-6：FRAME 卡的值是 1 秒窗口的 frame_max_last） ----
+  if (fps <= 0) {
+    snprintf(fps_text, sizeof(fps_text), "Idle");
+  } else {
+    snprintf(fps_text, sizeof(fps_text), "%d", (int)fps);
+  }
+  if (fps <= 0 && frame_max_ms <= 0) {
+    snprintf(frame_text, sizeof(frame_text), "--");
+    snprintf(frame_detail, sizeof(frame_detail), "No painted frames");
+  } else {
+    snprintf(frame_text, sizeof(frame_text), "%d ms", (int)frame_max_ms);
+    snprintf(frame_detail, sizeof(frame_detail), "Max %d ms",
+             (int)frame_max_ms);
+  }
+  card_w = (px->width - 2 * pad - card_gap) / 2;
+  card_x2 = pad + card_w + card_gap;
+  td_dbg_draw_card(px, pad, row1_y, card_w, card_h, density, "FPS",
+                   TD_DBG_GREEN, fps_text, "Painted frames/s");
+  td_dbg_draw_card(px, card_x2, row1_y, card_w, card_h, density, "FRAME",
+                   TD_DBG_BLUE, frame_text, frame_detail);
+  td_dbg_draw_card(px, pad, row2_y, card_w, card_h, density, "BLIT",
+                   TD_DBG_ORANGE, "--", "blit frames");
+  td_dbg_draw_card(px, card_x2, row2_y, card_w, card_h, density, "CMDS",
+                   TD_DBG_PURPLE, "--", "draw commands");
+  // ---- 脚注：Blit --% / <W> x <H>（窗口像素尺寸） ----
+  snprintf(foot, sizeof(foot), "Blit --%% / %d x %d", (int)win_w_px,
+           (int)win_h_px);
+  foot_scale = td_dbg_text_scale(10.0f, density);
+  td_dbg_draw_text(px, pad,
+                   footer_y + (footer_h - 8 * foot_scale) / 2, foot_scale,
+                   TD_DBG_SECONDARY, foot);
+}
+
+// 窗口级绘制：lock → 像素函数 → unlockAndPost。返回 1 表已提交，
+// 0 表跳过（指针空、弱符号 NULL、lock 失败、格式非 RGBA_8888）。
+// 首画前整块 buffer 填透明（设计稿 §3.3：lock 给的 buffer 可能含
+// 旧内容，不填会漏出上一帧的残影）；像素函数本身亦先填底色，双
+// 保险。
+static int td_dbg_draw_window(ANativeWindow* win, int32_t kind) {
+  ANativeWindow_Buffer buf;
+  TdDbgPixels px;
+  int32_t y, x;
+  if (win == NULL) return 0;
+  if (!g_td_dbg.enabled) return 0;
+  if (!td_dbg_have_lock_fns()) return 0;
+  memset(&buf, 0, sizeof(buf));
+  if (ANativeWindow_lock(win, &buf, NULL) != 0 || buf.bits == NULL) {
+    td_log(1, "dbg: lock failed, skip frame");
+    return 0;
+  }
+  if (buf.format != 1 /* WINDOW_FORMAT_RGBA_8888 */) {
+    td_log(1, "dbg: unexpected format %d, skip frame", (int)buf.format);
+    ANativeWindow_unlockAndPost(win);
+    return 0;
+  }
+  px.bits = (uint32_t*)buf.bits;
+  px.width = buf.width;
+  px.height = buf.height;
+  px.stride = buf.stride;
+  for (y = 0; y < buf.height; ++y) {
+    uint32_t* row = px.bits + (size_t)y * (size_t)px.stride;
+    for (x = 0; x < buf.width; ++x) row[x] = TD_DBG_TRANSPARENT;
+  }
+  if (kind == 0) {
+    td_dbg_draw_ribbon_pixels(&px, g_td_dbg.density);
+  } else {
+    td_dbg_draw_panel_pixels(&px, g_td_dbg.density, g_td_dbg.fps,
+                             g_td_dbg.frame_max_ms, g_td_dbg.width_px,
+                             g_td_dbg.height_px);
+  }
+  ANativeWindow_unlockAndPost(win);
+  return 1;
+}
+
+static ANativeWindow** td_dbg_window_slot(int32_t kind) {
+  if (kind == 0) return &g_td_dbg.ribbon_window;
+  if (kind == 1) return &g_td_dbg.panel_window;
+  return NULL;
+}
+
+// 释放一路窗口（幂等：指针已 NULL 时无操作；release 后立即置 NULL）。
+static void td_dbg_release_window(int32_t kind) {
+  ANativeWindow** slot = td_dbg_window_slot(kind);
+  if (slot == NULL || *slot == NULL) return;
+  if (!td_dbg_have_surface_fns()) {  // host 无 libandroid：丢指针，不崩
+    *slot = NULL;
+    return;
+  }
+  ANativeWindow_release(*slot);
+  *slot = NULL;
+}
+
+// ---- 7 个 badge native 入口（设计稿 §4.2；签名先定死） ----
+// JNI 约定：首参 env、次参 clazz（static native），与 td_on_touch_event
+// 同款 void* 形态；handle 本入口不直接用（DEX 侧按既有形态传
+// mNativeHandle，native 状态是进程级单例）。
+void td_on_debug_setup(void* env, void* clazz, int64_t handle,
+                       float density, int32_t width_px, int32_t height_px) {
+  (void)env;
+  (void)clazz;
+  (void)handle;
+  g_td_dbg.density = density;
+  g_td_dbg.width_px = width_px;
+  g_td_dbg.height_px = height_px;
+  g_td_dbg.enabled = 1;
+}
+
+void td_on_debug_surface_created(void* env, void* clazz, int64_t handle,
+                                 int32_t kind, void* surface) {
+  ANativeWindow* win;
+  ANativeWindow** slot;
+  (void)clazz;
+  (void)handle;
+  if (env == NULL || surface == NULL) return;
+  if (!td_dbg_have_surface_fns()) return;  // host 构建无 libandroid：
+  // badge 通路 fail-open，不画、不崩。
+  win = ANativeWindow_fromSurface(env, surface);
+  if (win == NULL) return;  // surface 已失效，不存指针
+  slot = td_dbg_window_slot(kind);
+  if (slot == NULL) {  // 未知 kind：不存，立即释放，不漏
+    ANativeWindow_release(win);
+    return;
+  }
+  if (*slot != NULL) td_dbg_release_window(kind);  // 重建：先释旧窗口
+  *slot = win;
+  ANativeWindow_setBuffersGeometry(win, 0, 0, 1);  // RGBA_8888
+  td_dbg_draw_window(win, kind);  // 画当前内容（缎带全画；面板按
+  // 当前展开标志与最新值画——收起时 surface 不存在，到不了这里）
+}
+
+void td_on_debug_surface_changed(void* env, void* clazz, int64_t handle,
+                                 int32_t kind, int32_t width,
+                                 int32_t height) {
+  ANativeWindow** slot;
+  (void)env;
+  (void)clazz;
+  (void)handle;
+  (void)width;
+  (void)height;
+  slot = td_dbg_window_slot(kind);
+  if (slot == NULL || *slot == NULL) return;
+  if (td_dbg_have_surface_fns()) {
+    ANativeWindow_setBuffersGeometry(*slot, 0, 0, 1);
+  }
+  td_dbg_draw_window(*slot, kind);  // 尺寸变化时重设几何 + 重画
+}
+
+void td_on_debug_surface_destroyed(void* env, void* clazz, int64_t handle,
+                                   int32_t kind) {
+  (void)env;
+  (void)clazz;
+  (void)handle;
+  td_dbg_release_window(kind);  // 幂等：重复调无操作
+}
+
+void td_on_debug_frame(void* env, void* clazz, int64_t handle, int32_t fps,
+                       int32_t frame_max_ms) {
+  (void)env;
+  (void)clazz;
+  (void)handle;
+  g_td_dbg.fps = fps;
+  g_td_dbg.frame_max_ms = frame_max_ms;
+  // S4-DBG-6：只在 1 秒窗口结束时推送；展开且面板 surface 存在时
+  // 重画面板并打一行 log（V-DBG-4 的判据）；收起时不打、不画。
+  if (g_td_dbg.expanded && g_td_dbg.panel_window != NULL) {
+    td_log(0, "dbg fps=%d frame_max=%d ms", (int)fps,
+           (int)frame_max_ms);
+    td_dbg_draw_window(g_td_dbg.panel_window, 1);
+  }
+}
+
+unsigned char td_dbg_toggle(void* env, void* clazz, int64_t handle) {
+  (void)env;
+  (void)clazz;
+  (void)handle;
+  g_td_dbg.expanded = g_td_dbg.expanded ? 0 : 1;
+  return (unsigned char)(g_td_dbg.expanded ? 1 : 0);
+}
+
+unsigned char td_dbg_is_expanded(void* env, void* clazz, int64_t handle) {
+  (void)env;
+  (void)clazz;
+  (void)handle;
+  return (unsigned char)(g_td_dbg.expanded ? 1 : 0);
+}
+
 // Register the carrier classes' native methods with the VM (D-INT-45).
-// The twenty-one entries below are the complete set of native methods in
+// The twenty-eight entries below are the complete set of native methods in
 // the emitted DEX, read from carrier_templates.cpp + the DEX method
 // table and cross-checked against the .so's exported Java_* symbols:
 //   TieDirectActivity.nativeOnPermissionResult(JI[Ljava/lang/String;[I)V
@@ -2051,6 +2520,13 @@ static void td_register_js_methods(void);
 //   TieDirectTtsProgressListener.nativeOnTaskEvent(JIJ)V
 //   TieDirectOverlayListener.nativeOnOverlayTouch(JLandroid/view/View;
 //     Landroid/view/MotionEvent;)Z
+//   TieDirectActivity.nativeOnDebugSetup(JFII)V (S4-DBG)
+//   TieDirectActivity.nativeOnDebugSurfaceCreated(JILandroid/view/Surface;)V
+//   TieDirectActivity.nativeOnDebugSurfaceChanged(JIII)V
+//   TieDirectActivity.nativeOnDebugSurfaceDestroyed(JI)V
+//   TieDirectActivity.nativeOnDebugFrame(JII)V
+//   TieDirectActivity.nativeOnDebugToggle(J)Z
+//   TieDirectActivity.nativeOnDebugIsExpanded(J)Z
 // (D-INT-80: nativeOnDestroy/nativeOnTouchEvent/nativeOnKeyEvent were
 // missing from this list although registered; 第 4 阶段 C13 adds the
 // three nativeOnTaskEvent entries — one per task-event carrier class.)
@@ -2150,6 +2626,20 @@ void td_register_carrier_natives(void) {
       // NativeActivity 应用的探针 miss 即跳过——注册表“声明才注册”
       // 的既有契约）。
       {"nativeOnUiResume", "()V", (void*)td_on_ui_resume},
+      // S4-DBG：debug 缎带 native（设计稿 §4.2；签名先定死）。
+      // 7 个入口对应 DEX 侧的 7 个 static native 声明；两载体
+      // 共用（原生载体也调，探针 miss 即跳过）。
+      {"nativeOnDebugSetup", "(JFII)V", (void*)td_on_debug_setup},
+      {"nativeOnDebugSurfaceCreated",
+       "(JILandroid/view/Surface;)V",
+       (void*)td_on_debug_surface_created},
+      {"nativeOnDebugSurfaceChanged", "(JIII)V",
+       (void*)td_on_debug_surface_changed},
+      {"nativeOnDebugSurfaceDestroyed", "(JI)V",
+       (void*)td_on_debug_surface_destroyed},
+      {"nativeOnDebugFrame", "(JII)V", (void*)td_on_debug_frame},
+      {"nativeOnDebugToggle", "(J)Z", (void*)td_dbg_toggle},
+      {"nativeOnDebugIsExpanded", "(J)Z", (void*)td_dbg_is_expanded},
   };
   for (size_t i = 0;
        i < sizeof(kActivityNatives) / sizeof(kActivityNatives[0]); ++i) {
@@ -5656,6 +6146,10 @@ static void td_on_destroy(void* activity_obj) {
   // 摘除（设计稿 §6.3；C9“永不静默挂起”——销毁也不例外）。只管桥
   // 表：权限/TTS 任务在销毁时的同样理论挂起不在本项范围。
   td_bridge_fail_handle(activity_obj);
+  // S4-DBG：缎带 surface 兜底释放（surfaceDestroyed 主路径 + 本
+  // 处第二道防线；幂等，仍持有的指针一律 release + 置 NULL）。
+  td_dbg_release_window(0);
+  td_dbg_release_window(1);
 }
 
 #ifdef __ANDROID__

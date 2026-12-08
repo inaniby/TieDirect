@@ -686,7 +686,7 @@ ObjectFile AArch64Backend::emit_object() {
       // D-INT-80: true = only emitted in Activity mode (the
       // Activity-carrier natives; the native DEX carrier does not
       // declare them, and the forwarder count test pins the
-      // native table exactly — 20 in native mode, + 3 Activity-only
+      // native table exactly — 27 in native mode, + 3 Activity-only
       // in Activity mode).
       bool activity_only = false;
     };
@@ -711,6 +711,24 @@ ObjectFile AArch64Backend::emit_object() {
         // 导出是备用解析路径与 V-S7 核对依据，与模板类同款）。
         {"TieDirectActivity", "nativeOnTouchEvent", "td_on_touch_event"},
         {"TieDirectActivity", "nativeOnKeyEvent", "td_on_key_event"},
+        // S4-DBG (D-INT-112 教训)：7 个缎带 native 的静态导出。
+        // 非 activity_only：两载体都声明（原生载体也调
+        // setupDebugSurface）；CF-4 的 nativeOnTouchEvent/
+        // nativeOnKeyEvent 就因缺项致 V-S7 PKG-448 在原生模式自验
+        // 失败（V-S7 的该核对只在 lib_name 非空时跑），同款缺口不
+        // 能再留。helper 即运行时新增的 td_on_debug_*/td_dbg_*
+        // 函数（kActivityNatives 表同款入口）。
+        {"TieDirectActivity", "nativeOnDebugSetup", "td_on_debug_setup"},
+        {"TieDirectActivity", "nativeOnDebugSurfaceCreated",
+         "td_on_debug_surface_created"},
+        {"TieDirectActivity", "nativeOnDebugSurfaceChanged",
+         "td_on_debug_surface_changed"},
+        {"TieDirectActivity", "nativeOnDebugSurfaceDestroyed",
+         "td_on_debug_surface_destroyed"},
+        {"TieDirectActivity", "nativeOnDebugFrame", "td_on_debug_frame"},
+        {"TieDirectActivity", "nativeOnDebugToggle", "td_dbg_toggle"},
+        {"TieDirectActivity", "nativeOnDebugIsExpanded",
+         "td_dbg_is_expanded"},
         // D-INT-80: Activity-carrier natives. nativeOnStart branches
         // to the backend-generated td_on_start_dispatch_created (the
         // D-INT-59 onStart dispatch, emitted for both carriers);

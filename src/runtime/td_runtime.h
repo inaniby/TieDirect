@@ -394,6 +394,41 @@ unsigned char td_on_touch_event(void* env, void* clazz, int64_t handle,
                                 void* event);
 unsigned char td_on_key_event(void* env, void* clazz, int64_t handle,
                               void* event);
+// S4-DBG：统一 SurfaceView debug 缎带（设计稿 §6/§7/§11）。
+// 像素缓冲与绘制入口：黄金测试直接调（离屏 buffer）；窗口级绘制
+// 先 lock 再调同款函数。绘制入口在 badge 未 setup（enabled=0，
+// 正式版形态）时直接 return、不碰 buffer。
+typedef struct TdDbgPixels {
+  uint32_t* bits;
+  int32_t width;
+  int32_t height;
+  int32_t stride;  // 行跨度（像素数，>= width）
+} TdDbgPixels;
+void td_dbg_draw_ribbon_pixels(TdDbgPixels* px, float density);
+void td_dbg_draw_panel_pixels(TdDbgPixels* px, float density, int32_t fps,
+                              int32_t frame_max_ms, int32_t win_w_px,
+                              int32_t win_h_px);
+// 7 个 badge native 入口（DEX 侧 nativeOnDebug* 的 C 实现；
+// RegisterNatives 注册，见 kActivityNatives 表；签名以设计稿
+// §4.2 表为准，先定死）。td_dbg_toggle / td_dbg_is_expanded
+// 返回 1 表展开。
+void td_on_debug_setup(void* env, void* clazz, int64_t handle,
+                       float density, int32_t width_px, int32_t height_px);
+void td_on_debug_surface_created(void* env, void* clazz, int64_t handle,
+                                 int32_t kind, void* surface);
+void td_on_debug_surface_changed(void* env, void* clazz, int64_t handle,
+                                 int32_t kind, int32_t width,
+                                 int32_t height);
+void td_on_debug_surface_destroyed(void* env, void* clazz, int64_t handle,
+                                   int32_t kind);
+void td_on_debug_frame(void* env, void* clazz, int64_t handle, int32_t fps,
+                       int32_t frame_max_ms);
+unsigned char td_dbg_toggle(void* env, void* clazz, int64_t handle);
+unsigned char td_dbg_is_expanded(void* env, void* clazz, int64_t handle);
+// Test-only: forget the badge state（密度/尺寸/展开标志/fps 与两窗
+// 口指针置 NULL，不 release——调用方须先走 surfaceDestroyed；
+// 只供黄金测试在同一进程里复位，应用代码永不调）。
+void td_dbg_test_reset(void);
 // Stage-3 W5 forwarders (design §4.2/§4.3): the five template carrier
 // classes' native methods. Same shape as the three above; W6 bodies
 // dispatch the matching 活动 event (event numbers TD_EVENT_* above);
