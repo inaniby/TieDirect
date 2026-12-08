@@ -2442,6 +2442,9 @@ void td_on_debug_surface_created(void* env, void* clazz, int64_t handle,
   }
   if (*slot != NULL) td_dbg_release_window(kind);  // 重建：先释旧窗口
   *slot = win;
+  // D-INT-114 补轮诊断：kind 0=缎带、1=面板；本行只在窗口确实存下
+  // 时打（surface 已失效 / 未知 kind 时不打）。
+  td_log(0, "dbg surface created kind=%d", (int)kind);
   ANativeWindow_setBuffersGeometry(win, 0, 0, 1);  // RGBA_8888
   td_dbg_draw_window(win, kind);  // 画当前内容（缎带全画；面板按
   // 当前展开标志与最新值画——收起时 surface 不存在，到不了这里）
@@ -2454,10 +2457,11 @@ void td_on_debug_surface_changed(void* env, void* clazz, int64_t handle,
   (void)env;
   (void)clazz;
   (void)handle;
-  (void)width;
-  (void)height;
   slot = td_dbg_window_slot(kind);
   if (slot == NULL || *slot == NULL) return;
+  // D-INT-114 补轮诊断：kind 0=缎带、1=面板。
+  td_log(0, "dbg surface changed kind=%d %dx%d", (int)kind, (int)width,
+         (int)height);
   if (td_dbg_have_surface_fns()) {
     ANativeWindow_setBuffersGeometry(*slot, 0, 0, 1);
   }
@@ -2469,6 +2473,8 @@ void td_on_debug_surface_destroyed(void* env, void* clazz, int64_t handle,
   (void)env;
   (void)clazz;
   (void)handle;
+  // D-INT-114 补轮诊断：kind 0=缎带、1=面板；释放幂等，重复调也打。
+  td_log(0, "dbg surface destroyed kind=%d", (int)kind);
   td_dbg_release_window(kind);  // 幂等：重复调无操作
 }
 
@@ -2493,6 +2499,10 @@ unsigned char td_dbg_toggle(void* env, void* clazz, int64_t handle) {
   (void)clazz;
   (void)handle;
   g_td_dbg.expanded = g_td_dbg.expanded ? 0 : 1;
+  // D-INT-114 补轮诊断：onClick 唯一调用方（DEX 模板
+  // carrier_templates.cpp  build_debug_on_click），本行即 onClick 已
+  // 触发的证据；返回值 = 新展开态（1=展开、0=收起）。
+  td_log(0, "dbg onclick toggle expanded=%d", (int)g_td_dbg.expanded);
   return (unsigned char)(g_td_dbg.expanded ? 1 : 0);
 }
 

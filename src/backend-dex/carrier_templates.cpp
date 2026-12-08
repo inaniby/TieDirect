@@ -2050,8 +2050,8 @@ CarrierMethod build_activity_on_destroy(const std::string& activity_desc,
 }
 
 // dispatchTouchEvent / dispatchKeyEvent 覆写（同形，事件类型不同）：
-// iget-wide mNativeHandle → nativeOn*Event(handle, event) → 已消费
-// （结果非零）则跳过 super 直接返回，否则调 super.dispatch*Event
+// iget-wide mNativeHandle → nativeOn*Event(handle, event) → 结果为 0
+// （无 .t 处理块）则跳过 super 直接返回，否则调 super.dispatch*Event
 // 并返回其结果。寄存器：v0-v1 = handle，v2 = 结果，v3 = this，
 // v4 = 事件；registers_size=5、ins_size=2、outs_size=3。
 // D-INT-81：DEX 规定 ins 必须是最高的 ins_size 个寄存器
@@ -2059,7 +2059,11 @@ CarrierMethod build_activity_on_destroy(const std::string& activity_desc,
 // 局部寄存器 v2。旧版把 this 写成 v2（入口时未定义的局部寄存器），
 // ART 在 [0x0] 首条 iget 即报 VerifyError、拒载整个类。
 // 单一出口（自验项 32：return 须是末指令）：if-nez 在 code[6]，
-// 已消费时跳到 code[12] 的 return，偏移 = 12 - 6 = 6。
+// native 返回 0（无 .t 处理块）时跳到 code[12] 的 return，偏移 =
+// 12 - 6 = 6；非零（有处理块）时落到 code[8] 调 super。
+// D-INT-114 补轮：此处旧注释“已消费时跳 return”把极性写反了——
+// if-nez 分支条件是 v2 == 0，即 native 返回 0（未消费）；(c) 误判
+// 即由此注释误导，见 DEVIATIONS D-INT-114 补轮订正。
 CarrierMethod build_dispatch_method(const std::string& activity_desc,
                                     const std::string& super_desc,
                                     const std::string& name,

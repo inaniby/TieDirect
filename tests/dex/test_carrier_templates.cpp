@@ -2570,7 +2570,12 @@ static void test_activity_carrier_super_and_wrappers() {
           f_nat->proto == "(Landroid/app/Activity;)V");
   }
   // dispatchTouchEvent / dispatchKeyEvent（同形）：iget-wide →
-  // native → if-nez（已消费跳 return）→ super → return。
+  // native → if-nez v2（native 返回 0——无 .t 处理块——跳 return；
+  // 非零——有处理块——落下调 super）→ return。
+  // D-INT-114 补轮：此处旧注释“已消费跳 return”把极性写反了
+  // （if-nez 的分支条件是 v2 == 0）；(c) 误判即由此误导。字节断言
+  // 本身一直是对的（code[6] = 0x0239 if-nez、code[7] = 6 →
+  // code[12] return），见 DEVIATIONS D-INT-114 补轮订正。
   // D-INT-81：寄存器须合 DEX 的 ins 规则（this = v3、事件 = v4、
   // 结果 = 局部 v2）；旧断言写的是错的 v2/v3/v4，ART 在 [0x0] 拒载。
   const CarrierMethod* dt = find_method(cls, "dispatchTouchEvent");
