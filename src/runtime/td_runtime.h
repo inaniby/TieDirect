@@ -985,6 +985,29 @@ void td_task_dispatch_tts_error(int64_t utterance_seq);
 void td_task_dispatch_tts_stop(int64_t utterance_seq);
 void td_test_reset_tts(void);
 
+// 第 4 阶段 B1-1：通知任务形态（设计稿 §3；决策 S4-B1-1 (a)、
+// S4-B1-4 (a)、S4-B1-5 (a)、S4-B1-8 (a)；运行时契约见 DEVIATIONS.md
+// D-81）。
+//
+//   td_notify_post_task(handle, title, body) -> 任务<空>：`活动` 上
+//     `发送通知(标题: 文本, 正文: 文本)` 的内置实现（操作数 [接收者,
+//     标题, 正文]；无事件号/请求码）。建平台任务 → 同步发送 → 成功
+//     即以空完成（位模式 0）、失败即任务失败；不登记（无后续回调，
+//     故不进 td_task_registry）。发送在调用线程执行，不另起线程、
+//     不进工作池。失败码：-1 未授权（SDK >= 33 且
+//     POST_NOTIFICATIONS 未授予；与取消码 -1 以任务状态区分，见
+//     D-72 同款规则）、-2 频道未建（createNotificationChannel 调用
+//     失败）、其余失败一律通用码 1。SDK < 33 时跳过权限检查直接发送
+//     （API 26–32 无此运行时权限）；SDK 读不到时按 >= 33 处理
+//     （fail-closed：多查一次权限）。固定默认渠道（id
+//     tiedirect-default，名 通知，重要度 3，首次发送自动创建）与固定
+//     通知 id 1（同 id 覆盖）；小图标为框架 drawable
+//     android.R$drawable.ic_dialog_info（运行时 JNI 解析）；发送不自
+//     动申请权限、不追踪点击。DEX 零改动（全走 JNI）。handle/title/
+//     body 为 NULL 时返回 NULL（不建任务）。
+void* td_notify_post_task(void* handle, const TdString* title,
+                          const TdString* body);
+
 // 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；决策 S4-C4 (a)、
 // S4-C12 (a1)+(b1)；运行时契约见 DEVIATIONS.md D-66）。
 // 组对象本身是普通的 Tie 任务组 实例（运行时只取其指针作注册表键，

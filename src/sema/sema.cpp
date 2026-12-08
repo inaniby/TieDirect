@@ -4707,6 +4707,11 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
         {"权限已授予", "td_check_permission"},
         {"应显示权限说明", "td_should_show_rationale"},
         {"注册广播接收器", "td_register_receiver"},
+        // 第 4 阶段 B1-1：通知任务形态（设计稿 §3；D-81）——
+        // 活动.发送通知(标题, 正文): 任务<空> → td_notify_post_task
+        // （操作数 [接收者, 标题, 正文]；无事件号/请求码，与
+        // td_tts_speak_task / td_broadcast_send 同款）。
+        {"发送通知", "td_notify_post_task"},
         // 第 3 件：发送广播（无事件号/请求码，操作数只 [接收者, 动作]；
         // 见下方“注销广播接收器不带事件号/请求码”的注释）。
         {"发送广播", "td_broadcast_send"},

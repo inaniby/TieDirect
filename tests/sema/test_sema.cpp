@@ -2581,6 +2581,104 @@ void test_tts_speak_task_wrong_receiver_301() {
         "tts_speak_task_wrong_receiver_301", dump_diags(r.diags));
 }
 
+// --- 第 4 阶段 B1-1：通知任务形态（设计稿 §3；D-81）---
+//
+// notify_lib_unit：包 结绳.安卓 的 活动 类，只含占位方法
+// 发送通知(标题: 文本, 正文: 文本): 任务<空> + 泛型类 任务<T>（与
+// stdlib/活动.t 的声明同形）。演示类 主窗口 : 活动，在异步方法里
+// `等待 发送通知("标题", "正文")`。
+AstCompilationUnit* notify_lib_unit(Builder& b) {
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  MethodDecl* m = b.method(
+      "发送通知",
+      params_of(b.param("标题", b.tref("文本")),
+                b.param("正文", b.tref("文本"))),
+      task_tref(b, "空"));
+  m->is_placeholder = true;
+  act->members.push_back(m);
+  cu_lib->classes.push_back(act);
+  cu_lib->classes.push_back(task_class_decl(b));
+  return cu_lib;
+}
+
+void test_notify_task_await_ok() {
+  // B1-1 正向：`等待 发送通知("标题", "正文")` 取任务形态
+  //（td_notify_post_task），`等待` 产出 空。
+  Builder b;
+  AstCompilationUnit* cu_lib = notify_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* notify = b.call(nullptr, "发送通知",
+                        {b.lit_str("标题"), b.lit_str("正文")});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = notify;
+  body.push_back(b.expr_stmt(await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "notify_task_await_ok", r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(notify->is_builtin_call &&
+            notify->builtin_name == "td_notify_post_task",
+        "notify_task_await_builtin", "not notify task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "空",
+        "notify_task_await_type", "await did not produce 空");
+  check(expr_type(notify) != nullptr &&
+            expr_type(notify)->to_string() == "任务<空>",
+        "notify_task_call_type", "call did not produce 任务<空>");
+}
+
+void test_notify_task_typed_var_ok() {
+  // B1-1 正向：任务<空> 变量初值取任务形态；存下任务再 `等待` 它
+  //（先存后等形态，演示页的写法）。
+  Builder b;
+  AstCompilationUnit* cu_lib = notify_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* notify = b.call(nullptr, "发送通知",
+                        {b.lit_str("标题"), b.lit_str("正文")});
+  body.push_back(b.var_decl("任务", task_tref(b, "空"), notify));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.ident("任务");
+  body.push_back(b.expr_stmt(await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "notify_task_typed_var_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(notify->is_builtin_call &&
+            notify->builtin_name == "td_notify_post_task",
+        "notify_task_typed_var_builtin", "not notify task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "空",
+        "notify_task_typed_var_await_type", "await did not produce 空");
+}
+
+void test_notify_task_non_activity_301() {
+  // B1-1 负向：发送通知 只在 活动（及派生类）接收者上映射为内置；
+  // 非活动类上无此方法，报 TD-F-301（不静默按普通方法走）。
+  Builder b;
+  AstCompilationUnit* cu_lib = notify_lib_unit(b);
+  ClassDecl* c = b.klass("演示");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(b.call(
+      nullptr, "发送通知", {b.lit_str("标题"), b.lit_str("正文")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  cu->classes.push_back(c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "notify_task_non_activity_301", dump_diags(r.diags));
+}
+
 // 在 Sema 结果里找类成员符号（无则返回 nullptr；供注解置位断言用）。
 const Symbol* find_method_symbol(SemaResult& r, const std::string& cls_name,
                                  const std::string& method_name) {
@@ -5523,6 +5621,9 @@ int main() {
   test_tts_speak_task_await_ok();  // 第 4 阶段 C10：TTS 任务形态
   test_tts_speak_task_typed_var_ok();
   test_tts_speak_task_wrong_receiver_301();
+  test_notify_task_await_ok();  // 第 4 阶段 B1-1：通知任务形态
+  test_notify_task_typed_var_ok();
+  test_notify_task_non_activity_301();
   // 第 4 阶段 V：方法返回值类型 `: 空` 可省略（V-C1–V-C4 全按推荐）。
   test_void_omit_sync_block_ok();
   test_void_omit_sync_single_line_void_ok();

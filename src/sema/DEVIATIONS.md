@@ -955,6 +955,37 @@
     类须保持 L，合成类捕获须保持活动类重映射）与“纯原生类”，
     `ir_carrier_field_descriptor` 现只取 `IrType`、无模块上下文，改签
     名牵连三处调用点与校验器，故本轮只修任务组，通用规则另立项。
+- **D-81** 通知任务形态（第 4 阶段 B1-1；设计稿 §3；决策 S4-B1-1 (a)、
+  S4-B1-4 (a)、S4-B1-5 (a)、S4-B1-8 (a)）：`活动.发送通知(标题: 文本,
+  正文: 文本): 任务<空>`，sema 决议为 CallBuiltin
+  `td_notify_post_task`（操作数 [接收者, 标题, 正文]，无事件号/请求
+  码；IR 与 `td_tts_speak_task` 同款分支，DEX 内 fail-closed，不触发
+  载体）。运行时建平台任务 → 同步发送 → 成功以空完成（位模式 0）、
+  失败以 -1（未授权，SDK >= 33 且 POST_NOTIFICATIONS 未授予；与取消
+  码 -1 以任务状态区分，D-72 同款规则）/ -2（频道未建，
+  createNotificationChannel 调用失败）/ 通用码 1 失败；不进
+  `td_task_registry`（同步完成，无后续回调）。固定默认渠道（id
+  `tiedirect-default`，名 `通知`，重要度 3，首次发送自动创建）与固定
+  通知 id 1（同 id 覆盖）；小图标为框架 drawable
+  `android.R$drawable.ic_dialog_info`（运行时 JNI 解析）；发送不自动
+  申请权限、不追踪点击；发送在调用线程执行，不另起线程、不进工作池；
+  DEX 零改动；不新增诊断码、不新增清单能力键。
+  - 实施偏差（设计稿 §3.5 称“新增 JNI 小助手 3 个，其余调用复用现有
+    助手”，实际须 6 个，均属同一固定原型模式、无口径变化）：(a)
+    `setSmallIcon(int)` 返 Builder，须对象返回的 int 参调用
+    `td_jni_call_object_method_int`（现有助手无 (int) 形态，且
+    CallVoidMethod 只能用于 void 返回方法）；(b) SDK 判定与小图标解析
+    须读静态 int 字段，新增 `td_jni_get_static_field_id`（槽 144）与
+    `td_jni_get_static_int_field`（槽 150，槽位按 NDK sysroot jni.h
+    的 JNINativeInterface_ 顺序核对）及 `td_jni_read_static_int`；
+    (c) 其余 3 个与设计一致：`td_jni_new_object2`（Builder 构造）、
+    `td_jni_new_object3`（Channel 构造）、
+    `td_jni_call_void_method_int_object`（notify(int, Notification)）。
+    SDK 读不到（-1）时按 >= 33 处理（fail-closed：多查一次权限）。
+    单测 `test_coro_notify_task_b1_1`（未授权 -1、频道失败 -2、成功完
+    成、SDK 判定、助手缺失负面对照）；sema 单测
+    `test_notify_task_await_ok` 等；IR 单测
+    `test_coro_notify_task_lowers_to_runtime`。
 
 ## 接口改动（相对设计草图）
 

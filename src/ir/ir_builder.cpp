@@ -3899,6 +3899,11 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
        // 返回 任务<空>——无事件号（固定 14–17 号）、无请求码（句柄
        // 由运行时按朗读序号分配）；其余与上同款（DEX 内 fail-closed）。
        e.builtin_name == "td_tts_speak_task" ||
+       // 第 4 阶段 B1-1（D-81）：通知任务形态操作数 [接收者, 标题,
+       // 正文]，返回 任务<空>——无事件号/请求码（固定默认渠道与固定
+       // 通知 id 1；其余与上同款，DEX 内 fail-closed；不触发载体，
+       // 见 is_carrier_trigger_builtin）。
+       e.builtin_name == "td_notify_post_task" ||
        e.builtin_name == "td_register_receiver" ||
        // 第 3 件：发送广播（操作数 [接收者, 动作]，无事件号/请求码；
        // 发送不需新载体类，不进 is_carrier_trigger_builtin）。
@@ -3930,11 +3935,14 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
       if (failed_) return IrValue{};
       call.operands.push_back(v);
     }
-    // td_tts_speak_task、6 个桥方法与 td_broadcast_send 不带事件号/
-    // 请求码（TTS 见上；桥方法入口即知事件号，见设计稿 §3.3；发送
-    // 广播无事件可等）；其余四名带事件号，其中三名另带请求码。
+    // td_tts_speak_task、6 个桥方法、td_broadcast_send 与
+    // td_notify_post_task 不带事件号/请求码（TTS 见上；桥方法入口即知
+    // 事件号，见设计稿 §3.3；发送广播无事件可等；通知无事件可等、
+    // 固定渠道与固定通知 id，见 D-81）；其余四名带事件号，其中三名
+    // 另带请求码。
     if (e.builtin_name != "td_tts_speak_task" && !is_bridge_builtin &&
-        e.builtin_name != "td_broadcast_send")
+        e.builtin_name != "td_broadcast_send" &&
+        e.builtin_name != "td_notify_post_task")
       call.operands.push_back(
           const_int(e.builtin_event_no, i32_type(), e.range));
     if (e.builtin_name == "td_request_permission" ||
