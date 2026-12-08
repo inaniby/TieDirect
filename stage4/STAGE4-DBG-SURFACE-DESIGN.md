@@ -360,7 +360,7 @@ DEX 一声明即注册，见主设计稿 §4.2）：
 - 语义变化（写死）：FRAME 卡的值由“每帧的 frame_last”改为“1 秒窗口的 frame_max_last”，
   与 detail 文本同值；FPS 卡的值仍是 fps。理由：人眼读的面板 1 秒一变足够；
   60 次/秒的 JNI 推送 + 面板重画是浪费；FPS 数字本身也只 1 秒一变。
-  （Dialog 版每帧刷新 FRAME 值文本的形态不再保留——见 §13 未决点 R7，若用户要求
+  （Dialog 版每帧刷新 FRAME 值文本的形态不再保留——见 §13 未决点 R6，若用户要求
   逐帧刷新，推送节律改回每帧，代价是 60 次/秒重画。）
 - `doFrame` 的注册点不变：setup 方法内 `Choreographer.getInstance().postFrameCallback(this)`
   （Dialog 版在 `addDebugBadge` 内挂，见 `build_debug_badge_method` 末段；新 setup 同款）。
