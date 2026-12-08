@@ -2108,7 +2108,7 @@ CarrierMethod build_native_on_create(const std::string& activity_desc,
                                      "()Landroid/view/Window;", ""});
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 9,
                                      "Landroid/view/Window;", "takeSurface",
-                                     "(Landroid/view/Window$Callback2;)V",
+                                     "(Landroid/view/SurfaceHolder$Callback2;)V",
                                      ""});
   if (has_user_body) {
     m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 12,

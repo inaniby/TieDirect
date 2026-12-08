@@ -2660,7 +2660,7 @@ static void test_native_carrier_oncreate_wrapper_cf1() {
     CHECK(f_take != nullptr && f_take->kind == DexRefFixup::Kind::Method &&
           f_take->class_desc == "Landroid/view/Window;" &&
           f_take->name == "takeSurface" &&
-          f_take->proto == "(Landroid/view/Window$Callback2;)V");
+          f_take->proto == "(Landroid/view/SurfaceHolder$Callback2;)V");
     const DexRefFixup* f_user = find_fixup(*wrap, 12);
     CHECK(f_user != nullptr && f_user->kind == DexRefFixup::Kind::Method &&
           f_user->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
@@ -2677,15 +2677,15 @@ static void test_native_carrier_oncreate_wrapper_cf1() {
       CHECK(op != 0x6f && op != 0x75);
     }
   }
-  // 新方法引用进表：takeSurface 方法引用与 Window$Callback2 类型
+  // 新方法引用进表：takeSurface 方法引用与 SurfaceHolder$Callback2 类型
   // 均在排表结果里（`$` 嵌套类描述符进表，与既有
   // WindowManager$LayoutParams 同款形态）。
   {
     DexRefTables tables = build_ref_tables(set, diags);
     CHECK(!diags.has_errors());
     CHECK(tables.method_index("Landroid/view/Window;", "takeSurface",
-                              "(Landroid/view/Window$Callback2;)V") >= 0);
-    CHECK(tables.type_index("Landroid/view/Window$Callback2;") >= 0);
+                              "(Landroid/view/SurfaceHolder$Callback2;)V") >= 0);
+    CHECK(tables.type_index("Landroid/view/SurfaceHolder$Callback2;") >= 0);
     CHECK(tables.method_index("Landroid/app/NativeActivity;", "onCreate",
                               "(Landroid/os/Bundle;)V") >= 0);
   }
@@ -2838,7 +2838,7 @@ static void test_take_surface_ref_native_only_cf1() {
     DexRefTables tables = build_ref_tables(set, d);
     if (d.has_errors()) return false;
     if (tables.method_index("Landroid/view/Window;", "takeSurface",
-                            "(Landroid/view/Window$Callback2;)V") < 0)
+                            "(Landroid/view/SurfaceHolder$Callback2;)V") < 0)
       return false;
     for (const std::string& s : tables.strings)
       if (s == "takeSurface") return true;
@@ -2859,6 +2859,44 @@ static void test_take_surface_ref_native_only_cf1() {
     CHECK(!diags.has_errors());
     CHECK(!has_take_surface(set));  // 旧形态：Activity 载体无此引用
   }
+}
+
+// D-INT-111：takeSurface 方法引用的参数类型须恰为
+// SurfaceHolder$Callback2（探针 DEX 形态，真机已证）。CF-1 初版写
+// 成 Window$Callback2，ART 启动即报 NoSuchMethodError（公开
+// android.jar 无此 @hide 方法，主机校验拦不住）。本测试钉住完整
+// 引用字符串，并断言错误形态在排表结果里不存在——把引用改回
+// Window$Callback2 时两处同时失败（负面对照）。
+static void test_take_surface_ref_exact_dint111() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();  // 自带空体 onCreate 覆写 → 改名 onCreate$td
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  const CarrierMethod* wrap = find_method(*cls, "onCreate");
+  CHECK(wrap != nullptr);
+  if (wrap != nullptr) {
+    const DexRefFixup* f_take = find_fixup(*wrap, 9);
+    CHECK(f_take != nullptr);
+    if (f_take != nullptr) {
+      std::string ref = f_take->class_desc + "." + f_take->name + ":" +
+                        f_take->proto;
+      CHECK(ref == "Landroid/view/Window;.takeSurface:"
+                   "(Landroid/view/SurfaceHolder$Callback2;)V");
+    }
+  }
+  DexRefTables tables = build_ref_tables(set, diags);
+  CHECK(!diags.has_errors());
+  CHECK(tables.method_index("Landroid/view/Window;", "takeSurface",
+                            "(Landroid/view/SurfaceHolder$Callback2;)V") >= 0);
+  CHECK(tables.type_index("Landroid/view/SurfaceHolder$Callback2;") >= 0);
+  // 负面对照：错误形态须不存在。
+  CHECK(tables.method_index("Landroid/view/Window;", "takeSurface",
+                            "(Landroid/view/Window$Callback2;)V") < 0);
+  CHECK(tables.type_index("Landroid/view/Window$Callback2;") < 0);
 }
 
 // CF-1 项 3：verify_carrier_platform 放行核实——原生 onCreate
@@ -3257,6 +3295,7 @@ int main() {
   test_native_carrier_start_destroy_not_renamed_cf1();  // S4-CF-N3
   test_native_carrier_td_super_call_stripped_cf1();  // S4-CF-N3
   test_take_surface_ref_native_only_cf1();  // S4-CF-N2 (a) 负面对照
+  test_take_surface_ref_exact_dint111();  // D-INT-111：引用字符串钉死
   test_platform_verification_native_oncreate_cf1();  // CF-1 项 3
   test_activity_carrier_dex_verifies();  // D-INT-80
   test_activity_carrier_td_dex_verifies();  // D-INT-80

@@ -319,16 +319,46 @@ def check_code_a_demo(work):
     print(f"code-a-demo DEX：{len(strs)} 个字符串，含 $code$0/$code$1、"
           f"onCreate、setTitle、run；.so：{so}")
     # S4-CF-N2 (a)：原生载体 onCreate 包装——DEX 方法表须含
-    # Window.takeSurface(Window$Callback2;)V 引用（新方法引用，
+    # Window.takeSurface(SurfaceHolder$Callback2;)V 引用（新方法引用，
     # 修前全仓 0 次）与 takeSurface 字符串。
     triples = {(c, n, pr)
                for (c, n, pr, _f) in dex_method_table(dex_bytes)}
     if ("Landroid/view/Window;", "takeSurface",
-            "(Landroid/view/Window$Callback2;)V") not in triples:
+            "(Landroid/view/SurfaceHolder$Callback2;)V") not in triples:
         return fail("code-a-demo DEX 缺 takeSurface 方法引用：原生 "
                     "onCreate 包装未生成")
     if "takeSurface" not in strs:
         return fail("code-a-demo DEX 缺 takeSurface 字符串")
+    # D-INT-111：与探针 APK 的 DEX 方法引用逐项比对——探针 DEX
+    # （javac 产出、真机已证能画）是框架方法签名的权威；CF-1 初版
+    # 写成 Window$Callback2，启动即 NoSuchMethodError。另断言错误
+    # 类型在 DEX 字符串表里不存在。
+    probe = os.path.expanduser(
+        "~/workspace/takesurface-probe/takesurface-probe.apk")
+    if not os.path.exists(probe):
+        print("E2E BLOCKED：找不到探针 APK "
+              "~/workspace/takesurface-probe/takesurface-probe.apk，"
+              "takeSurface 探针比对未执行。")
+        return 2
+    try:
+        pz = zipfile.ZipFile(probe)
+        probe_triples = {(c, n, pr)
+                         for (c, n, pr, _f) in
+                         dex_method_table(pz.read("classes.dex"))}
+    except Exception as e:
+        return fail(f"探针 APK 读失败：{e}")
+    want = ("Landroid/view/Window;", "takeSurface",
+            "(Landroid/view/SurfaceHolder$Callback2;)V")
+    if want not in probe_triples:
+        return fail("探针 DEX 缺 takeSurface(SurfaceHolder$Callback2) "
+                    "引用：探针包异常，先核对探针")
+    if want not in triples:
+        return fail("code-a-demo DEX 的 takeSurface 引用与探针不一致")
+    if any("Window$Callback2" in s for s in strs):
+        return fail("code-a-demo DEX 含错误类型 Window$Callback2："
+                    "D-INT-111 回归")
+    print("code-a-demo DEX（D-INT-111）：takeSurface 引用与探针逐项"
+          "一致，无 Window$Callback2 残留")
     # S4-CF-N3：onCreate$td 体内不得含 invoke-super（改名剥离；
     # 否则第二次 NativeActivity.onCreate 重注册 takeSurface(this)），
     # onCreate 包装体须含 takeSurface 与 onCreate$td 调用——须真实
