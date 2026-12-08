@@ -392,8 +392,9 @@ static void test_line_map_entries() {
   CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
   CHECK(!diags.has_errors());
   std::vector<LineMapEntry> entries = carrier_line_map(ir, set);
-  // 有 code 的方法：Activity <init>/perm/result + Receiver <init>/onReceive。
-  CHECK(entries.size() == 5);
+  // 有 code 的方法：Activity <init>/perm/result + Receiver
+  // <init>/onReceive + 原生 onCreate 包装（S4-CF-N2 (a)，模板行）。
+  CHECK(entries.size() == 6);
   bool found_perm = false;
   bool found_init_template = false;
   for (const LineMapEntry& e : entries) {
@@ -557,7 +558,9 @@ static void test_synthetic_class_builds_carrier() {
       find_class(set, "com/example/demo/TieDirectActivity");
   CHECK(act != nullptr);
   if (act == nullptr) return;
-  const CarrierMethod* on_create = find_method(*act, "onCreate");
+  // S4-CF-N3：原生模式下用户 onCreate 改名 onCreate$td（包装体
+  // onCreate 另见 CF-1 单测）；用户体形态断言改查 onCreate$td。
+  const CarrierMethod* on_create = find_method(*act, "onCreate$td");
   CHECK(on_create != nullptr);
   if (on_create != nullptr) {
     CHECK(on_create->descriptor == "(Landroid/os/Bundle;)V");
@@ -1519,6 +1522,10 @@ static BindingTable make_platform_bindings() {
   add_platform_class(t, "java/lang/Object", "", {}, {parsed_method("<init>", "()V")});
   add_platform_class(t, "android/app/Activity", "java/lang/Object", {},
                      {parsed_method("<init>", "()V"),
+                      // S4-CF-N2 (a)：原生载体 onCreate 包装是 public
+                      // 覆写，平台核对须在表里找得到（与真 android.jar
+                      // 一致），否则整类被擦除。
+                      parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
                       parsed_method("onRequestPermissionsResult",
                                     "(I[Ljava/lang/String;[I)V"),
                       parsed_method("onActivityResult",
@@ -1668,6 +1675,7 @@ static void test_platform_missing_method_bnd_134_skips_class() {
                      {parsed_method("<init>", "()V")});
   add_platform_class(partial, "android/app/Activity", "java/lang/Object", {},
                      {parsed_method("<init>", "()V"),
+                      parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
                       parsed_method("onRequestPermissionsResult",
                                     "(I[Ljava/lang/String;[I)V"),
                       parsed_method("onActivityResult",
@@ -1704,6 +1712,7 @@ static void test_platform_signature_mismatch_td_d_117() {
                      {parsed_method("<init>", "()V")});
   add_platform_class(wrong, "android/app/Activity", "java/lang/Object", {},
                      {parsed_method("<init>", "()V"),
+                      parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
                       parsed_method("onRequestPermissionsResult",
                                     "(I[Ljava/lang/String;[I)V"),
                       parsed_method("onActivityResult",
@@ -1731,6 +1740,7 @@ static void test_platform_missing_super_td_d_111() {
   add_platform_class(bindings, "android/app/Activity", "java/lang/Object",
                      {},
                      {parsed_method("<init>", "()V"),
+                      parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
                       parsed_method("onRequestPermissionsResult",
                                     "(I[Ljava/lang/String;[I)V"),
                       parsed_method("onActivityResult",
@@ -2598,6 +2608,290 @@ static void test_platform_verification_skips_td_renamed() {
   CHECK(find_method(*cls, "onCreate") != nullptr);
 }
 
+// ---- S4-CF-N2/N3 (a)：原生窗口载体 onCreate 包装 + 仅 onCreate 改名 ----
+
+// 包装体指令序列逐项对照（有用户体）：super → getWindow →
+// takeSurface(null) → 用户体 → return。寄存器布局按 DEX ins 规则
+// （D-84）：v0=Window、v1=null 常量、v2=this(p0)、v3=Bundle(p1)。
+static void test_native_carrier_oncreate_wrapper_cf1() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();  // 自带空体 onCreate 覆写 → 改名 onCreate$td
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  CHECK(cls->super_name == "android/app/NativeActivity");
+  const CarrierMethod* wrap = find_method(*cls, "onCreate");
+  CHECK(wrap != nullptr);
+  if (wrap != nullptr) {
+    CHECK(wrap->descriptor == "(Landroid/os/Bundle;)V");
+    CHECK(wrap->access_flags == 0x1);  // PUBLIC 覆写
+    CHECK(wrap->registers_size == 4);
+    CHECK(wrap->ins_size == 2);
+    CHECK(wrap->outs_size == 2);
+    CHECK(wrap->code.size() == 15);
+    if (wrap->code.size() == 15) {
+      CHECK(wrap->code[0] == 0x206f);   // invoke-super {v2,v3} onCreate
+      CHECK(wrap->code[2] == 0x0032);   // unit2 {v2,v3}
+      CHECK(wrap->code[3] == 0x106e);   // invoke-virtual {v2} getWindow
+      CHECK(wrap->code[5] == 0x0002);   // unit2 {v2}
+      CHECK(wrap->code[6] == 0x000c);   // move-result-object v0
+      CHECK(wrap->code[7] == 0x0112);   // const/4 v1, 0
+      CHECK(wrap->code[8] == 0x206e);   // invoke-virtual {v0,v1} takeSurface
+      CHECK(wrap->code[10] == 0x0010);  // unit2 {v0,v1}
+      CHECK(wrap->code[11] == 0x206e);  // invoke-virtual {v2,v3} onCreate$td
+      CHECK(wrap->code[13] == 0x0032);  // unit2 {v2,v3}
+      CHECK(wrap->code[14] == 0x000e);  // return-void
+    }
+    CHECK(wrap->ref_fixups.size() == 4);
+    const DexRefFixup* f_sup = find_fixup(*wrap, 1);
+    CHECK(f_sup != nullptr && f_sup->kind == DexRefFixup::Kind::Method &&
+          f_sup->class_desc == "Landroid/app/NativeActivity;" &&
+          f_sup->name == "onCreate" &&
+          f_sup->proto == "(Landroid/os/Bundle;)V");
+    const DexRefFixup* f_win = find_fixup(*wrap, 4);
+    CHECK(f_win != nullptr && f_win->kind == DexRefFixup::Kind::Method &&
+          f_win->class_desc == "Landroid/app/Activity;" &&
+          f_win->name == "getWindow" &&
+          f_win->proto == "()Landroid/view/Window;");
+    const DexRefFixup* f_take = find_fixup(*wrap, 9);
+    CHECK(f_take != nullptr && f_take->kind == DexRefFixup::Kind::Method &&
+          f_take->class_desc == "Landroid/view/Window;" &&
+          f_take->name == "takeSurface" &&
+          f_take->proto == "(Landroid/view/Window$Callback2;)V");
+    const DexRefFixup* f_user = find_fixup(*wrap, 12);
+    CHECK(f_user != nullptr && f_user->kind == DexRefFixup::Kind::Method &&
+          f_user->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_user->name == "onCreate$td" &&
+          f_user->proto == "(Landroid/os/Bundle;)V");
+  }
+  // 用户体已改名 onCreate$td（S4-CF-N3），体内无 invoke-super。
+  const CarrierMethod* user = find_method(*cls, "onCreate$td");
+  CHECK(user != nullptr);
+  if (user != nullptr) {
+    CHECK(user->descriptor == "(Landroid/os/Bundle;)V");
+    for (uint16_t u : user->code) {
+      uint16_t op = static_cast<uint16_t>(u & 0xFF);
+      CHECK(op != 0x6f && op != 0x75);
+    }
+  }
+  // 新方法引用进表：takeSurface 方法引用与 Window$Callback2 类型
+  // 均在排表结果里（`$` 嵌套类描述符进表，与既有
+  // WindowManager$LayoutParams 同款形态）。
+  {
+    DexRefTables tables = build_ref_tables(set, diags);
+    CHECK(!diags.has_errors());
+    CHECK(tables.method_index("Landroid/view/Window;", "takeSurface",
+                              "(Landroid/view/Window$Callback2;)V") >= 0);
+    CHECK(tables.type_index("Landroid/view/Window$Callback2;") >= 0);
+    CHECK(tables.method_index("Landroid/app/NativeActivity;", "onCreate",
+                              "(Landroid/os/Bundle;)V") >= 0);
+  }
+  // 全程出 DEX 且自验通过。
+  {
+    Diagnostics d2;
+    DexBackend backend(ir, nullptr, d2);
+    backend.set_package("com.example.demo");
+    backend.set_so_name("demo");
+    DexFile dex = backend.emit_dex();
+    CHECK(!d2.has_errors());
+    CHECK(!dex.bytes.empty());
+    if (!dex.bytes.empty()) {
+      Diagnostics vdiags;
+      CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+                "原生 onCreate 包装 DEX 须通过校验");
+    }
+  }
+}
+
+// 无用户体时包装体 12 码元：super → getWindow → takeSurface(null)
+// → return（无 onCreate$td 调用、无该 fixup）。
+static void test_native_carrier_oncreate_wrapper_no_user_body_cf1() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"申请权限完毕"});
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  const CarrierMethod* wrap = find_method(*cls, "onCreate");
+  CHECK(wrap != nullptr);
+  if (wrap != nullptr) {
+    CHECK(wrap->code.size() == 12);
+    if (wrap->code.size() == 12) {
+      CHECK(wrap->code[0] == 0x206f);   // invoke-super {v2,v3}
+      CHECK(wrap->code[3] == 0x106e);   // invoke-virtual {v2} getWindow
+      CHECK(wrap->code[6] == 0x000c);   // move-result-object v0
+      CHECK(wrap->code[7] == 0x0112);   // const/4 v1, 0
+      CHECK(wrap->code[8] == 0x206e);   // invoke-virtual {v0,v1} takeSurface
+      CHECK(wrap->code[11] == 0x000e);  // return-void
+    }
+    CHECK(wrap->ref_fixups.size() == 3);
+    CHECK(find_fixup(*wrap, 12) == nullptr);
+  }
+  CHECK(find_method(*cls, "onCreate$td") == nullptr);
+}
+
+// S4-CF-N3 对照：原生模式下 onStart/onDestroy 不改名（无包装体，
+// 改名即丢用户体，设计稿 §10 风险 3）——仍实码覆写；仅 onCreate
+// 改名。
+static void test_native_carrier_start_destroy_not_renamed_cf1() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir_with_start_destroy();
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  CHECK(find_method(*cls, "onCreate$td") != nullptr);
+  CHECK(find_method(*cls, "onCreate") != nullptr);  // 包装体
+  for (const char* name : {"onStart", "onDestroy"}) {
+    const CarrierMethod* m = find_method(*cls, name);
+    CHECK(m != nullptr);
+    if (m != nullptr) CHECK(!m->code.empty());  // 用户体仍实码覆写
+    std::string td = std::string(name) + "$td";
+    CHECK(find_method(*cls, td) == nullptr);
+  }
+}
+
+// 给 onCreate 体加 super.onCreate 调用（code-a-demo 形态：
+// 首句 super.onCreate，再调 setTitle）。
+static void add_super_oncreate_call(IrModule& ir) {
+  for (IrFunction& fn : ir.functions) {
+    if (!fn.is_lifecycle_override) continue;
+    IrBasicBlock bb;
+    bb.id = 0;
+    IrInstruction call;
+    call.op = IrOp::CallSuper;
+    call.symbol = "onCreate";
+    IrValue this_val;
+    this_val.kind = IrValue::Kind::Param;
+    this_val.id = 0;
+    this_val.type = class_type("示例.演示.主窗口");
+    IrValue arg_val;
+    arg_val.kind = IrValue::Kind::Param;
+    arg_val.id = 1;
+    arg_val.type = class_type("android/os/Bundle");
+    call.operands = {this_val, arg_val};
+    call.signature.return_type = void_type();
+    call.signature.params = {class_type("android/os/Bundle")};
+    call.has_signature = true;
+    call.range = make_range(0, 20, 1);
+    bb.instructions.push_back(call);
+    IrInstruction ret;
+    ret.op = IrOp::Return;
+    ret.range = make_range(0, 20, 1);
+    bb.instructions.push_back(ret);
+    fn.blocks.push_back(bb);
+  }
+}
+
+// S4-CF-N3：原生模式下改名后用户体内的 super 调用同样须去掉
+// （校验项 66；否则第二次 NativeActivity.onCreate 重注册
+// takeSurface(this)、抵消修复，设计稿 §3.3）。
+static void test_native_carrier_td_super_call_stripped_cf1() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();
+  add_super_oncreate_call(ir);
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  const CarrierMethod* user = find_method(*cls, "onCreate$td");
+  CHECK(user != nullptr);
+  if (user == nullptr) return;
+  for (const DexRefFixup& f : user->ref_fixups) CHECK(f.name != "onCreate");
+  for (uint16_t u : user->code) {
+    uint16_t op = static_cast<uint16_t>(u & 0xFF);
+    CHECK(op != 0x6f && op != 0x75);
+  }
+  CHECK(!user->code.empty());
+  if (!user->code.empty()) CHECK(user->code.back() == 0x000e);
+  {
+    Diagnostics d2;
+    DexBackend backend(ir, nullptr, d2);
+    backend.set_package("com.example.demo");
+    backend.set_so_name("demo");
+    DexFile dex = backend.emit_dex();
+    CHECK(!d2.has_errors());
+    CHECK(!dex.bytes.empty());
+    if (!dex.bytes.empty()) {
+      Diagnostics vdiags;
+      CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+                "原生去 super 后的 DEX 须通过校验（含项 66）");
+    }
+  }
+}
+
+// 负面对照（D-INT-105 同款“新增检查须旧工件失败、新工件通过”）：
+// 同一 takeSurface 引用断言在 Activity 载体上须为假——Activity
+// 包装不调 takeSurface；若本断言在两载体上都真，检查不敏感。
+static void test_take_surface_ref_native_only_cf1() {
+  auto has_take_surface = [](const CarrierSet& set) {
+    Diagnostics d;
+    DexRefTables tables = build_ref_tables(set, d);
+    if (d.has_errors()) return false;
+    if (tables.method_index("Landroid/view/Window;", "takeSurface",
+                            "(Landroid/view/Window$Callback2;)V") < 0)
+      return false;
+    for (const std::string& s : tables.strings)
+      if (s == "takeSurface") return true;
+    return false;
+  };
+  {
+    Diagnostics diags;
+    IrModule ir = make_ir({"申请权限完毕"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+    CHECK(!diags.has_errors());
+    CHECK(has_take_surface(set));  // 新工件：原生载体含 takeSurface 引用
+  }
+  {
+    Diagnostics diags;
+    IrModule ir = make_ir({"申请权限完毕"});
+    CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                    false, CarrierKind::kActivity, "demo");
+    CHECK(!diags.has_errors());
+    CHECK(!has_take_surface(set));  // 旧形态：Activity 载体无此引用
+  }
+}
+
+// CF-1 项 3：verify_carrier_platform 放行核实——原生 onCreate
+// 包装是 public 覆写（平台链 NativeActivity → Activity 有
+// onCreate），onCreate$td 已由既有 `$td` 规则跳过，takeSurface
+// 只是代码引用、不在声明方法核对之列；故不补豁免。本测试以完整
+// 平台表建原生载体：无 BND-134、类不被擦除。
+static void test_platform_verification_native_oncreate_cf1() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();  // 自带 onCreate 覆写 → 改名 onCreate$td
+  BindingTable bindings;
+  add_platform_class(bindings, "java/lang/Object", "", {},
+                     {parsed_method("<init>", "()V")});
+  add_platform_class(bindings, "android/app/Activity", "java/lang/Object", {},
+                     {parsed_method("<init>", "()V"),
+                      parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
+                      parsed_method("onRequestPermissionsResult",
+                                    "(I[Ljava/lang/String;[I)V"),
+                      parsed_method("onActivityResult",
+                                    "(IILandroid/content/Intent;)V")});
+  add_platform_class(bindings, "android/app/NativeActivity",
+                     "android/app/Activity", {},
+                     {parsed_method("<init>", "()V")});
+  CarrierSet set = build_carriers(ir, ir.module_name, &bindings, diags);
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  CHECK(find_method(*cls, "onCreate") != nullptr);    // 包装体通过核对
+  CHECK(find_method(*cls, "onCreate$td") != nullptr);  // 用户体（跳过核对）
+}
+
 // D-INT-80：Activity 载体经 DexBackend 全程出 DEX 且自验通过
 // （fixup 全解析、分支偏移与字符串引用合法）。
 static void test_activity_carrier_dex_verifies() {
@@ -2958,6 +3252,12 @@ int main() {
   test_activity_carrier_user_oncreate_renamed();  // D-INT-80
   test_activity_carrier_wrappers_call_super_with_user_body();  // D-INT-82
   test_platform_verification_skips_td_renamed();  // D-INT-80
+  test_native_carrier_oncreate_wrapper_cf1();  // S4-CF-N2 (a)
+  test_native_carrier_oncreate_wrapper_no_user_body_cf1();  // S4-CF-N2 (a)
+  test_native_carrier_start_destroy_not_renamed_cf1();  // S4-CF-N3
+  test_native_carrier_td_super_call_stripped_cf1();  // S4-CF-N3
+  test_take_surface_ref_native_only_cf1();  // S4-CF-N2 (a) 负面对照
+  test_platform_verification_native_oncreate_cf1();  // CF-1 项 3
   test_activity_carrier_dex_verifies();  // D-INT-80
   test_activity_carrier_td_dex_verifies();  // D-INT-80
   test_activity_carrier_td_super_call_stripped();  // D-INT-80

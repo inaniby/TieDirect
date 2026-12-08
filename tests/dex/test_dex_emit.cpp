@@ -119,9 +119,12 @@ static void test_emit_both_carriers() {
   CHECK(!diags.has_errors());
   CHECK(!bytes.empty());
   CHECK(std::memcmp(bytes.data(), "dex\n038\0", 8) == 0);
-  // 引用计数：方法 14、字段 2（第 4 阶段 C13：Activity 载体多一个
-  // nativeOnTaskEvent 方法引用；见 NOTES.md 的推导）。
-  CHECK(stats.method_ref_count == 14);
+  // 引用计数：方法 18、字段 2（第 4 阶段 C13：Activity 载体多一个
+  // nativeOnTaskEvent 方法引用；见 NOTES.md 的推导；S4-CF-N2 (a)：
+  // 原生 onCreate 包装新增 4 个方法引用——包装体自身 onCreate、
+  // super NativeActivity.onCreate、Activity.getWindow、
+  // Window.takeSurface）。
+  CHECK(stats.method_ref_count == 18);
   CHECK(stats.field_ref_count == 2);
   CHECK(stats.dex_bytes == bytes.size());
   CHECK(stats.dex_version == 38);
@@ -648,8 +651,10 @@ static void test_dex_backend_driver() {
     DexFile dex = backend.emit_dex();
     CHECK(!diags.has_errors());
     CHECK(!dex.bytes.empty());
-    CHECK(dex.method_ref_count == 9);  // Activity 类：6 + 超类 3
-    // （第 4 阶段 C13：+ nativeOnTaskEvent）
+    CHECK(dex.method_ref_count == 13);  // Activity 类：6 + 超类 3
+    // （第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ 4，
+    // 原生 onCreate 包装——自身 onCreate、super NativeActivity
+    // .onCreate、Activity.getWindow、Window.takeSurface）
     CHECK(dex.field_ref_count == 1);
     Diagnostics vdiags;
     CHECK(verify_dex_bytes(dex.bytes, vdiags));
@@ -1192,7 +1197,7 @@ static void test_emit_synthetic_classes() {
   const dextest::TestMethod* run =
       find_class_method(methods, "L示例/主窗口$1;", "run");
   const dextest::TestMethod* on_create = find_class_method(
-      methods, "Lcom/example/demo/TieDirectActivity;", "onCreate");
+      methods, "Lcom/example/demo/TieDirectActivity;", "onCreate$td");
   CHECK(init != nullptr && run != nullptr && on_create != nullptr);
   if (!init || !run || !on_create) return;
   CHECK(init->descriptor == "(ILjava/lang/String;)V");
@@ -1208,7 +1213,8 @@ static void test_emit_synthetic_classes() {
   CHECK(run->code == std::vector<uint16_t>{0x000e});  // 空体编译为 return-void
   CHECK(on_create->descriptor == "(Landroid/os/Bundle;)V");
   // 第 3 段 W4：编译体寄存器布局 = scratch v0-v2 + ins（this + 1 参）
-  // = 5；W3 桩体只计 ins（2）。
+  // = 5；W3 桩体只计 ins（2）。S4-CF-N3：原生模式下用户体已改名
+  // onCreate$td（同名 onCreate 是 CF-1a 的包装体），故查 $td。
   CHECK(on_create->registers == 5);
   CHECK(on_create->code == std::vector<uint16_t>{0x000e});  // 空体编译为 return-void
   // Determinism: emit twice, byte-identical.

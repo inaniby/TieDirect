@@ -318,6 +318,56 @@ def check_code_a_demo(work):
             return fail(f"code-a-demo DEX 缺标识 {want}")
     print(f"code-a-demo DEX：{len(strs)} 个字符串，含 $code$0/$code$1、"
           f"onCreate、setTitle、run；.so：{so}")
+    # S4-CF-N2 (a)：原生载体 onCreate 包装——DEX 方法表须含
+    # Window.takeSurface(Window$Callback2;)V 引用（新方法引用，
+    # 修前全仓 0 次）与 takeSurface 字符串。
+    triples = {(c, n, pr)
+               for (c, n, pr, _f) in dex_method_table(dex_bytes)}
+    if ("Landroid/view/Window;", "takeSurface",
+            "(Landroid/view/Window$Callback2;)V") not in triples:
+        return fail("code-a-demo DEX 缺 takeSurface 方法引用：原生 "
+                    "onCreate 包装未生成")
+    if "takeSurface" not in strs:
+        return fail("code-a-demo DEX 缺 takeSurface 字符串")
+    # S4-CF-N3：onCreate$td 体内不得含 invoke-super（改名剥离；
+    # 否则第二次 NativeActivity.onCreate 重注册 takeSurface(this)），
+    # onCreate 包装体须含 takeSurface 与 onCreate$td 调用——须真实
+    # dexdump -d 核对（D-75 同款，不只信字符串表）。
+    dexdump = find_dexdump()
+    if not dexdump:
+        print("E2E BLOCKED：找不到 dexdump（TIECC_DEXDUMP / 内置回退 / "
+              "PATH 均无），code-a-demo onCreate$td invoke-super 核对"
+              "未执行。")
+        return 2
+    with open(os.path.join(work, "code-a.dex"), "wb") as f:
+        f.write(dex_bytes)
+    p = subprocess.run([dexdump, "-d", os.path.join(work, "code-a.dex")],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    if p.returncode != 0:
+        return fail(f"code-a-demo dexdump 退出码 {p.returncode}："
+                    f"{p.stderr[:500]}")
+    block = d75_activity_block(p.stdout)
+    if block is None:
+        return fail("code-a-demo DEX 里找不到 TieDirectActivity 类")
+    td = dex_method_section(block, "onCreate$td")
+    if td is None:
+        return fail("code-a-demo DEX 缺 onCreate$td 方法：原生用户体"
+                    "未改名")
+    if "invoke-super" in td:
+        return fail("code-a-demo onCreate$td 仍含 invoke-super：改名剥离"
+                    "未生效，第二次 NativeActivity.onCreate 会重注册 "
+                    "takeSurface(this)")
+    wrap = dex_method_section(block, "onCreate")
+    if wrap is None:
+        return fail("code-a-demo DEX 缺 onCreate 包装方法")
+    if "takeSurface" not in wrap:
+        return fail("code-a-demo onCreate 包装体不含 takeSurface 调用")
+    if "onCreate$td" not in wrap:
+        return fail("code-a-demo onCreate 包装体不含 onCreate$td 调用")
+    print("code-a-demo DEX（CF-1）：含 takeSurface 方法引用；"
+          "onCreate 包装体含 takeSurface + onCreate$td 调用；"
+          "onCreate$td 无 invoke-super")
     return 0
 
 
@@ -440,6 +490,11 @@ def check_webview_demo(work):
         return fail("webview-demo DEX 仍含 addContentView：D-INT-99 的"
                     "debug 缎带/面板已改走 Dialog 窗，不得再用"
                     "addContentView 挂进 Activity")
+    # S4-CF-N2 (a) 负面对照：Activity 载体不调 takeSurface——
+    # 同一检查在旧形态 DEX 上须为假（D-INT-105 同款敏感性）。
+    if "takeSurface" in strs:
+        return fail("webview-demo DEX 不应含 takeSurface：Activity 载体"
+                    "无原生 onCreate 包装")
     print(f"webview-demo DEX：{len(strs)} 个字符串，含 $code$0、"
           f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告、"
           f"postDelayed、getLocationOnScreen、静态对照、度量体高、"
@@ -454,13 +509,16 @@ def check_webview_demo(work):
 
 
 def check_carrier_templates_only_d75_diff():
-    # E8 + D-75 H4：载体模板相对桥设计基线 a8203f8 的改动只允许
-    # H4 的 D-75 唤醒接线——carrier_templates.cpp 净增 53 行、0 行
-    # 删除，且 diff 里须含四处 D-75 标识（Runnable /
-    # nativeOnUiResume / __td_ui_handler / build_d75_run）。桥本身
-    # 仍是 DEX 零改动（其 native 方法集对照见 check_bridge_demo
-    # 的基线比较）；模板再有任何改动都须先有意识地更新本 pin
-    # （只读 git diff，不改工作树）。
+    # E8 + D-75 H4 + S4-CF-N2/N3：载体模板相对桥设计基线 a8203f8 的
+    # 改动只允许 H4 的 D-75 唤醒接线与 CF-1 的原生 onCreate 包装 +
+    # 改名扩展——carrier_templates.cpp 净增 134 行、删 2 行
+    # （53/0 是 D-75，余 81/2 是 CF-1a 包装体），synth_classes.cpp
+    # 净增 12 行、删 3 行（CF-1b 改名），且 diff 里须含四处 D-75
+    # 标识（Runnable / nativeOnUiResume / __td_ui_handler /
+    # build_d75_run）与两处 CF-1 标识（takeSurface /
+    # build_native_on_create）。桥本身仍是 DEX 零改动（其 native
+    # 方法集对照见 check_bridge_demo 的基线比较）；模板再有任何
+    # 改动都须先有意识地更新本 pin（只读 git diff，不改工作树）。
     p = subprocess.run(
         ["git", "-C", REPO, "diff", "--numstat",
          BRIDGE_BASELINE_REF + "..HEAD", "--", "src/backend-dex/"],
@@ -468,12 +526,14 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = "53\t0\tsrc/backend-dex/carrier_templates.cpp"
+    want = ("134\t2\tsrc/backend-dex/carrier_templates.cpp\n"
+            "12\t3\tsrc/backend-dex/synth_classes.cpp")
     if p.stdout.strip() != want:
         return fail("载体模板相对桥设计基线 "
                     f"{BRIDGE_BASELINE_REF} 的改动不是 H4 的 D-75 接线"
-                    f"（应为 53 增 0 删，仅 carrier_templates.cpp）："
-                    f"\n{p.stdout}")
+                    f" + CF-1 的原生 onCreate 包装与改名扩展"
+                    f"（应为 134 增 2 删 carrier_templates.cpp、12 增 "
+                    f"3 删 synth_classes.cpp）：\n{p.stdout}")
     p = subprocess.run(
         ["git", "-C", REPO, "diff", BRIDGE_BASELINE_REF + "..HEAD",
          "--", "src/backend-dex/"],
@@ -486,8 +546,14 @@ def check_carrier_templates_only_d75_diff():
         if marker not in p.stdout:
             return fail(f"载体模板 diff 缺 D-75 标识 {marker}：不是 D-75 "
                         f"接线改动")
+    for marker in ("takeSurface", "build_native_on_create"):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 CF-1 标识 {marker}：不是 CF-1 "
+                        f"原生 onCreate 包装改动")
     print(f"载体模板：相对桥设计基线 {BRIDGE_BASELINE_REF} 仅 H4 的 "
-          f"D-75 接线（53 增 0 删，carrier_templates.cpp）")
+          f"D-75 接线（53 增 0 删）+ CF-1 的原生 onCreate 包装与改名"
+          f"扩展（carrier_templates.cpp 81 增 2 删、synth_classes.cpp "
+          f"12 增 3 删）")
     return 0
 
 
@@ -835,6 +901,21 @@ def d75_activity_block(dexdump_text):
     start = m.start()
     nxt = dexdump_text.find("\nClass #", start + 10)
     return dexdump_text[start:nxt if nxt != -1 else len(dexdump_text)]
+
+
+def dex_method_section(block, name):
+    # 返回 dexdump -d 块内名为 name 的方法的节（从其 name 行起到
+    # 下一个 name 行止；无此方法返回 None）。节内含反汇编，可断言
+    # invoke-super / takeSurface 等指令的有无（S4-CF-N2 (a) 用）。
+    starts = [m.start() for m in re.finditer(r"name\s+: '([^']+)'",
+                                             block)]
+    names = re.findall(r"name\s+: '([^']+)'", block)
+    for i, n in enumerate(names):
+        if n != name:
+            continue
+        end = starts[i + 1] if i + 1 < len(starts) else len(block)
+        return block[starts[i]:end]
+    return None
 
 
 def d75_wiring_issues(block, mode):

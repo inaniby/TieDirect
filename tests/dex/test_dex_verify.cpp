@@ -501,11 +501,12 @@ static void test_debug_info_contiguity() {
     Diagnostics diags;
     CHECK_MSG(verify_dex_bytes(bytes, diags), "好 DEX 的 debug_info 须连续通过");
   }
-  // 负向——在 debug_info 项 0..n-2 之后各插 2 个 0x00 填充（D-INT-34
-  // 的逐项 align4 错法原样复现），后续 debug_info_off、map_off、
-  // data_size、file_size 相应修正、重算 checksum/signature：逐项解
-  // 析走偏，段尾超过 map_list，须由校验项 115 以 ART 的 overlap 文
-  // 案抓住（"Section overlap or out-of-order map"）。
+  // 负向——在 debug_info 项 0..n-2 之后各插 4 个 0x00 填充（D-INT-34
+  // 的逐项 align4 错法，间隙由 2 字节改为 4 字节，见下 S4-CF-N2 (a)
+  // 注释），后续 debug_info_off、map_off、data_size、file_size
+  // 相应修正、重算 checksum/signature：逐项解析走偏，段尾超过
+  // map_list，须由校验项 115 以 ART 的 overlap 文案抓住
+  // （"Section overlap or out-of-order map"）。
   {
     std::vector<uint8_t> bytes = good_carrier_dex();
     std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
@@ -535,16 +536,21 @@ static void test_debug_info_contiguity() {
       if (e == 0) return;
       ends.push_back(e);
     }
-    // 从后往前插（前面的偏移保持有效）：在项 0..n-2 末尾各插 2 字节。
+    // 从后往前插（前面的偏移保持有效）：在项 0..n-2 末尾各插 4 字节。
+    // S4-CF-N2 (a)：插 4 字节而非 D-INT-34 原样的 2 字节——总位移
+    // 4*(n-1) 恒为 4 的倍数，map_off 保持 4 字节对齐；插 2 字节时
+    // 总位移 2*(n-1)，n 为偶数（CF-1 的 onCreate 包装使 debug_info
+    // 项数由 3 变 4）即失对齐、校验项 98 先报、掩盖待测的 115。
+    // 4 字节间隙同样破坏 debug_info 紧密排列，待测行为不变。
     std::vector<uint8_t> bad = bytes;
     size_t n = dbg_offs.size();
     for (size_t k = n - 1; k-- > 0;) {
-      bad.insert(bad.begin() + static_cast<long>(ends[k]), 2, 0x00);
+      bad.insert(bad.begin() + static_cast<long>(ends[k]), 4, 0x00);
     }
-    uint32_t shift = static_cast<uint32_t>(2 * (n - 1));
-    // 项 j 的 debug_info_off += 2j（code_item 在插入点之前，位置不动）。
+    uint32_t shift = static_cast<uint32_t>(4 * (n - 1));
+    // 项 j 的 debug_info_off += 4j（code_item 在插入点之前，位置不动）。
     for (size_t j = 1; j < n; ++j) {
-      dextest::wr32(bad, code_offs[j] + 8, dbg_offs[j] + 2 * static_cast<uint32_t>(j));
+      dextest::wr32(bad, code_offs[j] + 8, dbg_offs[j] + 4 * static_cast<uint32_t>(j));
     }
     dextest::wr32(bad, 52, dextest::rd32(bad, 52) + shift);   // map_off
     dextest::wr32(bad, 104, dextest::rd32(bad, 104) + shift); // data_size
