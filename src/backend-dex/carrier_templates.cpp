@@ -2062,6 +2062,62 @@ CarrierMethod build_activity_on_create(const std::string& activity_desc,
   return m;
 }
 
+// S4-CF-N2 (a)：原生窗口（NativeActivity）载体 onCreate 包装：
+// super.onCreate → getWindow().takeSurface(null) → 用户体
+// onCreate$td（有）。takeSurface(null) 清 PhoneWindow 的
+// mTakeSurfaceCallback，View 层级恢复自绘（D-INT-79 根因，探针
+// 已真机证实；设计稿 §3.1–§3.2）。
+// 寄存器（D-84：DEX ins 规则——ins 是最高的 ins_size 个寄存器，
+// D-INT-81 同款；设计稿 §3.1 的 v1=this/v2=Bundle 编号按此纠正，
+// 见 DEVIATIONS.md D-84）：v0 = Window（move-result-object）、
+// v1 = null 常量、v2 = this（p0）、v3 = Bundle（p1）；
+// registers_size=4、ins_size=2、outs_size=2。用户体在 takeSurface
+// 之后、return-void 之前调（super 已调一次，用户体内的 super 已
+// 由改名剥离，设计稿 §3.3）。
+CarrierMethod build_native_on_create(const std::string& activity_desc,
+                                     const std::string& super_desc,
+                                     bool has_user_body,
+                                     uint32_t debug_line) {
+  CarrierMethod m;
+  m.name = "onCreate";
+  m.descriptor = "(Landroid/os/Bundle;)V";
+  m.access_flags = kAccPublic;
+  m.registers_size = 4;
+  m.ins_size = 2;
+  m.outs_size = 2;
+  m.debug_line = debug_line;
+  m.code = {invoke_unit0(kOpInvokeSuper, 2, 0),
+            0x0000, invoke_unit2(2, 3, 0, 0),
+            invoke_unit0(kOpInvokeVirtual, 1, 0),
+            0x0000, invoke_unit2(2, 0, 0, 0),
+            reg11x(kOpMoveResultObject, 0),
+            const4_unit0(1, 0),
+            invoke_unit0(kOpInvokeVirtual, 2, 0),
+            0x0000, invoke_unit2(0, 1, 0, 0)};
+  if (has_user_body) {
+    m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
+    m.code.push_back(0x0000);
+    m.code.push_back(invoke_unit2(2, 3, 0, 0));
+  }
+  m.code.push_back(kOpReturnVoid);
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 1,
+                                     super_desc, "onCreate",
+                                     "(Landroid/os/Bundle;)V", ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 4,
+                                     "Landroid/app/Activity;", "getWindow",
+                                     "()Landroid/view/Window;", ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 9,
+                                     "Landroid/view/Window;", "takeSurface",
+                                     "(Landroid/view/Window$Callback2;)V",
+                                     ""});
+  if (has_user_body) {
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 12,
+                                       activity_desc, "onCreate$td",
+                                       "(Landroid/os/Bundle;)V", ""});
+  }
+  return m;
+}
+
 // onStart 包装：super.onStart → 用户体 onStart$td（有）→
 // iget-wide mNativeHandle → nativeOnStart(handle)。D-INT-82：与
 // onCreate 同款——旧版“用户体或 super 二选一”，有用户体时漏调
@@ -3027,6 +3083,21 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
         debug_dismiss.debug_line = 1;
         cls.methods.push_back(debug_dismiss);
       }
+    } else {
+      // S4-CF-N2 (a)：原生窗口载体同样加 onCreate 占位（public，
+      // (Landroid/os/Bundle;)V），供 fill 循环以
+      // build_native_on_create 填体（super → takeSurface(null) →
+      // 用户体 onCreate$td）。寄存器布局见 build_native_on_create
+      // 的 D-84 注释（v2=this/p0、v3=Bundle/p1）。
+      CarrierMethod on_create;
+      on_create.name = "onCreate";
+      on_create.descriptor = "(Landroid/os/Bundle;)V";
+      on_create.access_flags = kAccPublic;
+      on_create.registers_size = 4;
+      on_create.ins_size = 2;
+      on_create.outs_size = 2;
+      on_create.debug_line = 1;
+      cls.methods.push_back(on_create);
     }
     cls.methods[1].name = "onRequestPermissionsResult";
     cls.methods[1].descriptor = "(I[Ljava/lang/String;[I)V";
@@ -3146,11 +3217,19 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
         m = build_on_receive_method(desc, m.debug_line);
       } else if (m.name == "onCreate" &&
                  cls.super_name == kActivityCarrierSuper) {
-        // D-INT-80：Activity 载体 onCreate 包装（原生模式的同名
-        // 方法是用户覆写实码，父类不同，不进此分支）。
+        // D-INT-80：Activity 载体 onCreate 包装（S4-CF-N2 (a) 起
+        // 原生模式的同名方法也是包装体，见下一分支；父类不同，
+        // 两分支互斥）。
         m = build_activity_on_create(desc, super_desc, so_name,
                                      has_renamed("onCreate"), m.debug_line,
                                      debug_build);
+      } else if (m.name == "onCreate" &&
+                 cls.super_name == kActivitySuper) {
+        // S4-CF-N2 (a)：原生窗口载体 onCreate 包装（super →
+        // takeSurface(null) → 用户体 onCreate$td）；与 Activity
+        // 分支并列、互斥（父类不同）。
+        m = build_native_on_create(desc, super_desc,
+                                   has_renamed("onCreate"), m.debug_line);
       } else if (m.name == "addDebugBadge" &&
                  cls.super_name == kActivityCarrierSuper) {
         // D-INT-95：debug 标识合成方法体（只在 debug 构建时存在占位）。

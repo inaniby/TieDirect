@@ -93,7 +93,7 @@ static void test_permission_event_builds_activity() {
   CHECK(cls.fields[0].name == "mNativeHandle");
   CHECK(cls.fields[0].type == "J");
   CHECK(cls.fields[0].access_flags == 0x2);  // ACC_PRIVATE
-  CHECK(cls.methods.size() == 6);  // 第 4 阶段 C13：+ nativeOnTaskEvent
+  CHECK(cls.methods.size() == 7);  // 第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ onCreate 包装
   const CarrierMethod* init = find_method(cls, "<init>");
   const CarrierMethod* perm = find_method(cls, "onRequestPermissionsResult");
   const CarrierMethod* result = find_method(cls, "onActivityResult");
@@ -2293,15 +2293,17 @@ static void test_activity_carrier_super_and_wrappers() {
             f_sup->name == d->name);
     }
   }
-  // 原生模式对照：同一 IR 默认仍是 NativeActivity，且无新方法。
+  // 原生模式对照：同一 IR 默认仍是 NativeActivity；S4-CF-N2 (a)
+  // 起原生载体亦有 onCreate 包装（takeSurface），但无 Activity
+  // 模式的 native 声明与 dispatch 覆写。
   Diagnostics diags2;
   CarrierSet set2 = build_carriers(ir, ir.module_name, nullptr, diags2);
   CHECK(!diags2.has_errors());
   CHECK(set2.classes.size() == 1);
   CHECK(set2.classes[0].super_name == "android/app/NativeActivity");
-  CHECK(set2.classes[0].methods.size() == 6);  // 第 4 阶段 C13：+ nativeOnTaskEvent
+  CHECK(set2.classes[0].methods.size() == 7);  // 第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ onCreate 包装
   CHECK(find_method(set2.classes[0], "nativeOnActivityCreate") == nullptr);
-  CHECK(find_method(set2.classes[0], "onCreate") == nullptr);
+  CHECK(find_method(set2.classes[0], "onCreate") != nullptr);
   CHECK(find_method(set2.classes[0], "dispatchTouchEvent") == nullptr);
 }
 
@@ -2780,7 +2782,8 @@ static void test_debug_badge_release_and_native() {
       if (s == "DEBUG") has_debug = true;
     CHECK(has_debug);
   }
-  // 原生窗口载体（debug 构建）：无标识方法、无 onCreate 包装。
+  // 原生窗口载体（debug 构建）：无标识方法；S4-CF-N2 (a) 起有
+  // onCreate 包装（takeSurface，体见 CF-1 单测），仍无 debug 标识。
   {
     Diagnostics diags;
     IrModule ir = make_ir({"申请权限完毕"});
@@ -2791,7 +2794,7 @@ static void test_debug_badge_release_and_native() {
     CHECK(cls != nullptr);
     if (cls != nullptr) {
       CHECK(find_method(*cls, "addDebugBadge") == nullptr);
-      CHECK(find_method(*cls, "onCreate") == nullptr);
+      CHECK(find_method(*cls, "onCreate") != nullptr);
       // D-75 H4：原生窗口载体反向断言——无 Runnable、无 run、无
       // nativeOnUiResume、无 __td_ui_handler（唤醒接线只在 Activity
       // 载体上；NativeActivity 路径已有 eventfd 唤醒，不动）。
