@@ -3313,19 +3313,30 @@ void td_on_tts_error(void* env, void* clazz, int64_t handle,
 // interrupted 暂只记日志，不进任务状态）。Android 对已开始播放后
 // 被停止/冲掉（QUEUE_FLUSH）的话语只发 onStop、不发 onDone——
 // 无此入口时该话语的任务永挂起、登记条目永泄漏（见
-// td_task_dispatch_tts_stop）。无用户事件（stdlib 无 语音朗读停止
-// 事件，只做任务分发，不调 td_event_fire）；话语编号解析同
-// td_on_tts_done/error（非任务编号回 0，分发跳过）。
+// td_task_dispatch_tts_stop）。
+// 第 4 阶段 B1-2（S4-B1-N2/N3）：另发 19 号用户事件
+// 语音朗读停止(话语编号)——任务分发在先、事件分发在后（任务的
+// 失败先落袋，再跑事件块；桥完成在 td_event_fire 内事件块之后，
+// 与 td_on_tts_done/error 的“事件与任务共存”同款挂接，只是顺序
+// 相反：done/error 是事件先行、任务随后，本处按设计稿 §4.2 取
+// 任务分发 → 事件分发）。取消不产生停止事件：取消只置标志、朗读
+// 继续到 onDone，本函数只在引擎 onStop 到达时被调；任务已终态或
+// 从未建任务时分发丢弃、事件照发（事件与任务独立）。话语编号解析
+// 同 td_on_tts_done/error（非任务编号回 0，分发跳过；事件包仍带
+// 原编号文本）。
 void td_on_tts_stop(void* env, void* clazz, int64_t handle,
                     void* utterance_id, int32_t interrupted) {
   (void)clazz;
-  (void)handle;
   if (env == NULL) return;
   TdString* id_text = td_text_from_jstr(env, utterance_id);
   td_jni_check_exception(env);
   td_log(0, "tts stop %s interrupted=%d",
          id_text != NULL ? id_text->data : "", (int)interrupted);
   td_task_dispatch_tts_stop(td_tts_task_seq_from_id(id_text));
+  TdArray* pack = td_make_pack(1);
+  int64_t* slots = (int64_t*)pack->elems;
+  slots[0] = (int64_t)(intptr_t)id_text;
+  td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_STOPPED, pack);
 }
 
 // 第 4 阶段 C13：任务事件通用转发（设计稿 §9.1；DEVIATIONS.md D-73）。

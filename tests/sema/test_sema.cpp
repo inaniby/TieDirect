@@ -714,7 +714,7 @@ void test_text_output_static_stdlib() {
 }
 
 // W5/W6: 活动权限/广播方法决议为 CallBuiltin（设计 §3.1/§1.2.8）。
-// stdlib 活动.t 形态：@虚拟事件 18 个（声明顺序即事件号 1..18，
+// stdlib 活动.t 形态：@虚拟事件 19 个（声明顺序即事件号 1..19，
 // 设计 §7.1）+ 六个占位方法。Intent 替身：真实 stdlib 在 Intent.t
 // （包 android.content）声明；本夹具只用一个包，借同名空类使意图
 // 参数类型可决议。
@@ -773,6 +773,9 @@ static AstCompilationUnit* permission_lib_unit(Builder& b) {
        params_of(b.param("动作", b.tref("整数")),
                  b.param("x", b.tref("整数")),
                  b.param("y", b.tref("整数"))));
+  // 第 4 阶段 B1-2：19 号事件 语音朗读停止(话语编号: 文本)
+  //（S4-B1-N2；stdlib/活动.t 同形，声明顺序接在悬浮窗触摸之后）。
+  virt("语音朗读停止", params_of(b.param("话语编号", b.tref("文本"))));
   auto perm_method = [&](const std::string& name) {
     MethodDecl* m = b.method(
         name,
@@ -888,8 +891,8 @@ void test_permission_builtins_non_activity() {
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
-// 第 3 段 W6：18 个事件的事件号与运行时 TdActivityEvent 常量对照
-// （设计 §7.1 顺序，1..18；事件号 = 声明顺序，见 Sema
+// 第 3 段 W6：19 个事件的事件号与运行时 TdActivityEvent 常量对照
+// （设计 §7.1 顺序，1..19；事件号 = 声明顺序，见 Sema
 // event_number_in_chain）。
 void test_w6_event_numbers() {
   Builder b;
@@ -915,6 +918,7 @@ void test_w6_event_numbers() {
       {"网页加载完毕", 10}, {"网页加载失败", 11}, {"网页加载进度", 12},
       {"网页脚本弹窗", 13}, {"语音合成就绪", 14}, {"语音朗读开始", 15},
       {"语音朗读完成", 16}, {"语音朗读失败", 17}, {"悬浮窗触摸", 18},
+      {"语音朗读停止", 19},
   };
   for (const auto& kv : kEvents) {
     if (!ok) break;
@@ -929,7 +933,8 @@ void test_w6_event_numbers() {
     const Symbol* win = table.lookup_class("示例.演示.主窗口");
     ok = win != nullptr &&
          table.event_number_in_chain(win, "获得返回数据") == 3 &&
-         table.event_number_in_chain(win, "悬浮窗触摸") == 18;
+         table.event_number_in_chain(win, "悬浮窗触摸") == 18 &&
+         table.event_number_in_chain(win, "语音朗读停止") == 19;
   }
   check(ok, "w6_event_numbers",
         r.ok ? "event number mismatch" : dump_diags(r.diags));

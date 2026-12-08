@@ -120,7 +120,8 @@ enum TdActivityEvent {
   TD_EVENT_TTS_START = 15,        // 语音朗读开始
   TD_EVENT_TTS_DONE = 16,         // 语音朗读完成
   TD_EVENT_TTS_ERROR = 17,        // 语音朗读失败
-  TD_EVENT_OVERLAY_TOUCH = 18     // 悬浮窗触摸
+  TD_EVENT_OVERLAY_TOUCH = 18,    // 悬浮窗触摸
+  TD_EVENT_TTS_STOPPED = 19       // 语音朗读停止（第 4 阶段 B1-2；S4-B1-N2）
 };
 
 // Event registration / firing (§4.7, §3.8 #2). Stage-2 real dispatch
@@ -411,7 +412,9 @@ unsigned char td_on_key_event(void* env, void* clazz, int64_t handle,
 //   td_on_tts_init(env, clazz, handle, status)
 //   td_on_tts_start/done/error(env, clazz, handle, utterance_id)
 //   td_on_tts_stop(env, clazz, handle, utterance_id, interrupted)
-//     （D-INT-104：话语被停止，无用户事件，只做任务分发）
+//     （D-INT-104：话语被停止，只做任务分发；第 4 阶段 B1-2：
+//     另发 19 号用户事件 语音朗读停止(话语编号)，任务分发在先、
+//     事件分发在后）
 //   td_on_overlay_touch(env, clazz, handle, view, event)
 // JS-interface forwarders run on the WebView JS thread, not the main
 // thread: their bodies must never touch UI directly (design §4.3).

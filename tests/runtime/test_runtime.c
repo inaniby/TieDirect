@@ -7937,8 +7937,11 @@ static void test_coro_task_registry_dint104(void) {
   CHECK(td_task_state(s1) == TD_TASK_STATE_OK);
   CHECK(td_task_registry_lookup(s1_seq) == NULL);
 
-  // D. td_on_tts_stop 的 fake 话语编号路径：事件不触发（无
-  //    语音朗读停止 事件），任务以通用码 1 失败、等待者传播失败。
+  // D. td_on_tts_stop 的 fake 话语编号路径：第 4 阶段 B1-2 起
+  //    onStop 另发 19 号事件——本处未订阅 19 号事件块（g_h_calls
+  //    仍为 0，事件被丢弃），任务以通用码 1 失败、等待者传播失败。
+  //    事件块跑不跑只看订阅，与任务分发无关（见
+  //    test_coro_tts_stop_event_b1_2）。
   void* st = td_task_new_platform();
   CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 5003, st) == 1);
   void* sw = c9_suspend_ptr_waiter(st);
@@ -7963,6 +7966,153 @@ static void test_coro_task_registry_dint104(void) {
   td_task_dispatch_tts_stop(0);
   CHECK(td_task_ui_queue_depth() == 0);
 
+  td_set_activity_handle(NULL);
+  td_test_reset_tts();
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 B1-2：语音朗读停止事件（事件块，19 号；设计稿 §4；
+// S4-B1-N2/N3）。只测运行时挂接点 td_on_tts_stop（fake 话语编号
+// jstring 路径）与事件分发：事件块跑、任务分发在先、任务已终态/
+// 无任务时事件照发、取消不产生停止事件；负面对照为修前形态
+// （只走任务分发）。
+static void* g_b12_task;
+static int g_b12_task_state_at_fire;
+static int g_b12_calls;
+static const TdString* g_b12_id_text;
+
+static int64_t b1_2_handler(void* h, int64_t a0, int64_t a1, int64_t a2,
+                            int64_t a3, int64_t a4, int64_t a5,
+                            int64_t a6) {
+  (void)h;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  ++g_b12_calls;
+  g_b12_id_text = (const TdString*)(intptr_t)a0;
+  // 挂接顺序断言：事件块跑时任务分发已完成——任务须已是终态。
+  g_b12_task_state_at_fire =
+      g_b12_task != NULL ? td_task_state(g_b12_task) : -1;
+  return 0;
+}
+
+static void test_coro_tts_stop_event_b1_2(void) {
+  td_test_reset_tasks();
+  td_test_reset_tts();
+  setup_fake_jni();
+  void* env = g_fake_jni_env_obj;
+  static char h_obj;
+  void* h = &h_obj;
+  TdString cls = make_class_name("示例.演示");
+  td_set_activity_handle(h);
+  td_event_register(h, &cls, TD_EVENT_TTS_STOPPED, (void*)b1_2_handler);
+
+  // A. onStop 到达时事件块跑、任务以通用码 1 失败；任务分发在先
+  //    （handler 内任务已 FAILED）、事件块在后。
+  void* st = td_task_new_platform();
+  CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 6001, st) == 1);
+  void* sw = c9_suspend_ptr_waiter(st);
+  CHECK(g_c9_wait_runs == 1);
+  char stop_id[32];
+  snprintf(stop_id, sizeof(stop_id), "td-tts-%lld",
+           (long long)(TD_TASK_HANDLE_TTS_BASE + 6001));
+  g_fake_tts_id_override = stop_id;
+  g_b12_calls = 0;
+  g_b12_task = st;
+  g_b12_task_state_at_fire = -1;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_b12_calls == 1);
+  TdString want_id = make_td_string(stop_id);
+  CHECK(g_b12_id_text != NULL &&
+        td_string_eq(g_b12_id_text, &want_id) == 1);
+  CHECK(g_b12_task_state_at_fire == TD_TASK_STATE_FAILED);
+  CHECK(td_task_state(st) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(st) == 1);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(sw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(sw) == 1);
+  CHECK(td_task_registry_lookup(TD_TASK_HANDLE_TTS_BASE + 6001) == NULL);
+  td_task_finish(sw);
+  g_fake_tts_id_override = NULL;
+
+  // B. 任务已终态 / 从未建任务时 onStop 照发事件（事件与任务独立）。
+  // B1. 任务已完成（登记已注销）：事件照发。
+  void* done_task = td_task_new_platform();
+  CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 6002,
+                                  done_task) == 1);
+  td_task_complete(done_task);
+  CHECK(td_task_registry_lookup(TD_TASK_HANDLE_TTS_BASE + 6002) == NULL);
+  char done_id[32];
+  snprintf(done_id, sizeof(done_id), "td-tts-%lld",
+           (long long)(TD_TASK_HANDLE_TTS_BASE + 6002));
+  g_fake_tts_id_override = done_id;
+  g_b12_task = done_task;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_b12_calls == 2);
+  TdString want_done = make_td_string(done_id);
+  CHECK(g_b12_id_text != NULL &&
+        td_string_eq(g_b12_id_text, &want_done) == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // B2. 从未建任务（未知序号）：事件照发。
+  char unknown_id[32];
+  snprintf(unknown_id, sizeof(unknown_id), "td-tts-%lld",
+           (long long)(TD_TASK_HANDLE_TTS_BASE + 6003));
+  g_fake_tts_id_override = unknown_id;
+  g_b12_task = NULL;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 0);
+  CHECK(g_b12_calls == 3);
+  TdString want_unknown = make_td_string(unknown_id);
+  CHECK(g_b12_id_text != NULL &&
+        td_string_eq(g_b12_id_text, &want_unknown) == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // B3. 非任务编号（事件形态朗读 "u1"）：事件照发，包带原编号。
+  g_fake_tts_id_override = "u1";
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_b12_calls == 4);
+  TdString want_u1 = make_td_string("u1");
+  CHECK(g_b12_id_text != NULL &&
+        td_string_eq(g_b12_id_text, &want_u1) == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  g_fake_tts_id_override = NULL;
+
+  // C. 取消不产生停止事件：取消只置标志、不调 onStop——取消后
+  //    事件块一次也未跑（朗读继续到 onDone 是真机行为，本处只钉
+  //    “取消本身不发事件”）。
+  void* ct = td_task_new_platform();
+  CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 6004, ct) == 1);
+  void* cw = c9_suspend_ptr_waiter(ct);
+  CHECK(g_c9_wait_runs == 1);
+  CHECK(td_task_cancel(ct) == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(cw) == TD_TASK_STATE_CANCELLED);
+  CHECK(g_b12_calls == 4);  // 取消后无停止事件
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(cw);
+
+  // D. 负面对照（修前形态）：只走任务分发时事件不发——旧
+  //    td_on_tts_stop 只调 td_task_dispatch_tts_stop、不调
+  //    td_event_fire；直接调分发器须只失败任务、不跑事件块。
+  void* dt = td_task_new_platform();
+  CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 6005, dt) == 1);
+  void* dw = c9_suspend_ptr_waiter(dt);
+  CHECK(g_c9_wait_runs == 1);
+  td_task_dispatch_tts_stop(TD_TASK_HANDLE_TTS_BASE + 6005);
+  CHECK(td_task_state(dt) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(dt) == 1);
+  CHECK(g_b12_calls == 4);  // 分发器不发事件
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(dw) == TD_TASK_STATE_FAILED);
+  td_task_finish(dw);
+
+  // E. env 为 NULL：无操作，不崩溃、不发事件。
+  td_on_tts_stop(NULL, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_b12_calls == 4);
+
+  g_fake_tts_id_override = NULL;
   td_set_activity_handle(NULL);
   td_test_reset_tts();
   td_test_reset_tasks();
@@ -8926,6 +9076,7 @@ int main(void) {
   test_coro_permission_task_c9();  // 第 4 阶段 C9：权限任务形态
   test_coro_tts_task_c10();  // 第 4 阶段 C10：TTS 任务形态
   test_coro_notify_task_b1_1();  // 第 4 阶段 B1-1：通知任务形态
+  test_coro_tts_stop_event_b1_2();  // 第 4 阶段 B1-2：语音朗读停止事件（事件块，19 号）
   test_coro_task_registry_dint104();  // D-INT-104：登记表句柄命名空间 + TTS onStop
   test_coro_task_event_c13();  // 第 4 阶段 C13：任务事件通用转发
   test_bridge_waiter_table_e3();  // 第 4 阶段 E3：桥等待者表
