@@ -509,20 +509,22 @@ def check_webview_demo(work):
                  # 监听器方法；getInsets/setTranslationY/requestApplyInsets/
                  # setOnApplyWindowInsetsListener 是调用链；statusBars/
                  # captionBar 是掩码（`|` 位运算）。
-                 # D-INT-95：debug 标识——debug 构建的 DEX 含
-                 # addDebugBadge 方法与 "DEBUG" 字符串（右上角缎带）。
-                 # D-INT-97：缎带重做为斜向红缎带 + 点按展开指标面板：
-                 # onClick（点缎带切换面板）与 doFrame（Choreographer
-                 # 帧采样）是三回调的另两项，setRotation 画 +45° 缎带，
-                 # "TieDirect Performance" 是面板标题。
-                 # D-INT-99：缎带/面板改走两个透明 Dialog 窗（盖在
-                 # 标题栏之上）：requestWindowFeature（去标题）、
-                 # setDimAmount（不压暗底层）、setBackgroundDrawable
-                 # （透明背景）、dismiss（点缎带收起面板窗、
-                 # onDestroy dismiss 两窗）、dismissDebugDialogs
-                 # （onDestroy 调的防漏窗 helper）。onApplyWindowInsets
-                 # 等 insets 串仍由 D-INT-94 的 WebView 自身监听器
-                 # （网页演示$3）提供，debug 缎带已不再用 insets。
+                 # S4-DBG：debug 标识改走统一 SurfaceView（设计稿
+                 # stage4/STAGE4-DBG-SURFACE-DESIGN.md §10/§12.1）：
+                 # setupDebugSurface（取代 addDebugBadge）建两块
+                 # SurfaceView（缎带 86×86dp + 面板 288×208dp），
+                 # setZOrderOnTop + TRANSLUCENT；载体类实现
+                 # SurfaceHolder$Callback（surfaceCreated/Changed/
+                 # Destroyed 转发 native）；onClick 调
+                 # nativeOnDebugToggle 切换面板，doFrame 每秒推
+                 # nativeOnDebugFrame；缎带文字与面板文字由 native
+                 # 位图字体画进独立 surface，故 DEX 里不再有 "DEBUG" /
+                 # "TieDirect Performance" 字符串（改在 .so 里），
+                 # 也不再有 Dialog 相关串（requestWindowFeature/
+                 # setDimAmount/setBackgroundDrawable/dismiss/
+                 # dismissDebugDialogs）与 setRotation（旋转改 native
+                 # 整数数学）。onApplyWindowInsets 等 insets 串仍由
+                 # D-INT-94 的 WebView 自身监听器（网页演示$3）提供。
                  # D-75 H4：UI 恢复唤醒接线（Activity 载体）：
                  # nativeOnUiResume（native 方法）与 __td_ui_handler
                  # （Handler 字段）；Runnable 接口与 run()V 的形态
@@ -531,14 +533,28 @@ def check_webview_demo(work):
                  # 全表搜会串味）。
                  "onApplyWindowInsets", "getInsets", "setTranslationY",
                  "requestApplyInsets", "setOnApplyWindowInsetsListener",
-                 "statusBars", "captionBar", "addDebugBadge", "DEBUG",
-                 "onClick", "doFrame", "setRotation",
-                 "TieDirect Performance", "requestWindowFeature",
-                 "setDimAmount", "setBackgroundDrawable", "dismiss",
-                 "dismissDebugDialogs", "nativeOnUiResume",
-                 "__td_ui_handler"):
+                 "statusBars", "captionBar", "setupDebugSurface",
+                 "onClick", "doFrame", "surfaceCreated", "surfaceChanged",
+                 "surfaceDestroyed", "nativeOnDebugSetup",
+                 "nativeOnDebugSurfaceCreated", "nativeOnDebugFrame",
+                 "nativeOnDebugToggle", "nativeOnDebugIsExpanded",
+                 "setZOrderOnTop", "Landroid/view/SurfaceView;",
+                 "Landroid/view/SurfaceHolder$Callback;",
+                 "__td_dbg_ribbon_sv", "__td_dbg_panel_sv",
+                 "nativeOnUiResume", "__td_ui_handler"):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
+    # S4-DBG：Dialog 缎带残留不得回来（设计稿 §10/§12.1：DEX 里须无
+    # Dialog 缎带引用；"DEBUG"/"TieDirect Performance" 改由 native
+    # 位图字体画，DEX 字符串表里也不应再有）。
+    for gone in ("addDebugBadge", "dismissDebugDialogs", "DEBUG",
+                 "TieDirect Performance", "requestWindowFeature",
+                 "setDimAmount", "setBackgroundDrawable", "dismiss",
+                 "setRotation", "Landroid/app/Dialog;",
+                 "__td_dbg_ribbon_dlg", "__td_dbg_panel_dlg",
+                 "__td_dbg_expanded"):
+        if gone in strs:
+            return fail(f"webview-demo DEX 仍含 Dialog 缎带残留 {gone}")
     # D-INT-88：清单 theme 必须是 TYPE_REFERENCE 0x01030007
     # （NoTitleBar.Fullscreen），字符串形式会被系统忽略、标题栏
     # 盖住 WebView 内容。
@@ -556,10 +572,11 @@ def check_webview_demo(work):
     if "setLayerType" in strs:
         return fail("webview-demo DEX 仍含 setLayerType：D-INT-84 去掉的"
                     "软件渲染层不得回来")
-    # D-INT-99：debug 缎带/面板改走 Dialog 窗，不再 addContentView。
+    # S4-DBG：debug 缎带/面板改走 SurfaceView（decor view 的 addView
+    # 挂两块小 SurfaceView），不再 addContentView。
     if "addContentView" in strs:
-        return fail("webview-demo DEX 仍含 addContentView：D-INT-99 的"
-                    "debug 缎带/面板已改走 Dialog 窗，不得再用"
+        return fail("webview-demo DEX 仍含 addContentView：S4-DBG 的"
+                    "debug 缎带/面板已改走 SurfaceView，不得再用"
                     "addContentView 挂进 Activity")
     # S4-CF-N2 (a) 负面对照：Activity 载体不调 takeSurface——
     # 同一检查在旧形态 DEX 上须为假（D-INT-105 同款敏感性）。
@@ -569,11 +586,11 @@ def check_webview_demo(work):
     print(f"webview-demo DEX：{len(strs)} 个字符串，含 $code$0、"
           f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告、"
           f"postDelayed、getLocationOnScreen、静态对照、度量体高、"
-          f"addDebugBadge、DEBUG、onClick、doFrame、setRotation、"
-          f"TieDirect Performance、requestWindowFeature、setDimAmount、"
-          f"setBackgroundDrawable、dismiss、dismissDebugDialogs"
-          f"（D-INT-95/97/99 debug 标识），"
-          f"无 setLayerType、无 addContentView；"
+          f"setupDebugSurface、surfaceCreated/Changed/Destroyed、"
+          f"nativeOnDebugSetup/SurfaceCreated/Frame/Toggle/IsExpanded、"
+          f"setZOrderOnTop、SurfaceView、SurfaceHolder$Callback、"
+          f"onClick、doFrame（S4-DBG 统一 SurfaceView 缎带），"
+          f"无 setLayerType、无 addContentView、无 Dialog 缎带残留；"
           f"清单 theme=TYPE_REFERENCE 0x01030007；"
           f".so：{so}")
     return 0
@@ -1066,13 +1083,22 @@ def d75_wiring_issues(block, mode):
             issues.append("debug 版载体缺 OnClickListener 接口")
         if "Landroid/view/Choreographer$FrameCallback;" not in ifaces:
             issues.append("debug 版载体缺 FrameCallback 接口")
-        for name in ("onClick", "doFrame", "addDebugBadge"):
+        # S4-DBG：统一 SurfaceView 缎带——载体类实现
+        # SurfaceHolder$Callback，setup 方法取代 addDebugBadge，
+        # 另有三个 surface 回调方法。
+        if "Landroid/view/SurfaceHolder$Callback;" not in ifaces:
+            issues.append("debug 版载体缺 SurfaceHolder$Callback 接口")
+        for name in ("onClick", "doFrame", "setupDebugSurface",
+                     "surfaceCreated", "surfaceChanged",
+                     "surfaceDestroyed"):
             if name not in names:
                 issues.append(f"debug 版载体缺 {name} 方法")
     elif mode == "release":
         if len(ifaces) != 1:
             issues.append(f"正式版载体接口应只有 Runnable，实为 {ifaces}")
-        for name in ("onClick", "doFrame", "addDebugBadge",
+        for name in ("onClick", "doFrame", "setupDebugSurface",
+                     "surfaceCreated", "surfaceChanged",
+                     "surfaceDestroyed", "addDebugBadge",
                      "dismissDebugDialogs"):
             if name in names:
                 issues.append(f"正式版载体不应有 {name} 方法")
