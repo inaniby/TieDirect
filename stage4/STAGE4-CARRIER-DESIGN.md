@@ -93,7 +93,7 @@
 | # | 事项 | 决定（一句话） |
 |---|---|---|
 | S4-CF-N1 | 根因定性 | 唯一根因是 `takeSurface(this)` 接管 surface（§0.2）；格式/Looper/vsync 均已死（D-INT-79 排除链）；探针单变量已证 `takeSurface(null)` 恢复绘制 |
-| S4-CF-N2 | (a) 的 DEX 形态 | 原生载体新增 onCreate 覆写：super.onCreate → `takeSurface(null)` → 用户体 `onCreate$td`（若有）；寄存器与指令序列见 §3.2；新方法引用 `Window.takeSurface(Window$Callback2;)V` |
+| S4-CF-N2 | (a) 的 DEX 形态 | 原生载体新增 onCreate 覆写：super.onCreate → `takeSurface(null)` → 用户体 `onCreate$td`（若有）；寄存器与指令序列见 §3.2；新方法引用 `Window.takeSurface(SurfaceHolder$Callback2;)V`（D-INT-111 订正：初版误写 `Window$Callback2`，真机启动即 `NoSuchMethodError`） |
 | S4-CF-N3 | 用户 onCreate 改名范围扩展 | 原生模式下**仅 onCreate** 改名 `onCreate$td` + 去 super 调用（validator 66 同款）；onStart/onDestroy 在原生模式下不动（无包装体，改名即丢用户体） |
 | S4-CF-N4 | (a) 下输入与窗口 | 输入保持 native 泵（不释输入队列；V16 + 探针 ANR 反证）；`td_on_native_window_created` 不跑（窗口不到），首帧黑绘与 setBuffersGeometry 随之停用，启动窗口改由 View 首帧消除；`g_td_native_window` 恒 NULL，但生产代码无读出点（§3.5） |
 | S4-CF-N5 | (b) 的形态 | (a) 之上加 `takeInputQueue(null)` + dispatchTouchEvent/dispatchKeyEvent 转发（复用 `build_dispatch_method` 与 `td_on_touch_event`/`td_on_key_event`；注册表“声明才注册”契约，运行时零改动）；分发语义继承 D-INT-107（0 → 跳过 super，非零 → 调 super） |
@@ -133,7 +133,7 @@
    invoke-virtual {v1}, Landroid/app/Activity;.getWindow()Landroid/view/Window;
    move-result-object v0
    const/4 v3, 0x0
-   invoke-virtual {v0, v3}, Landroid/view/Window;.takeSurface(Landroid/view/Window$Callback2;)V
+   invoke-virtual {v0, v3}, Landroid/view/Window;.takeSurface(Landroid/view/SurfaceHolder$Callback2;)V
    return-void
    ```
 
@@ -145,17 +145,26 @@
 
    ref fixups（`DexRefFixup`，Method 种，与 `build_activity_on_create` 的 `:2050–2062` 同款）：
    super onCreate（`android/app/NativeActivity`）、`getWindow`（`android/app/Activity`）、
-   `takeSurface`（`android/view/Window`，描述符含 `Landroid/view/Window$Callback2;`）、
+   `takeSurface`（`android/view/Window`，描述符含 `Landroid/view/SurfaceHolder$Callback2;`）、
    `onCreate$td`（载体类自身，有用户体时）。排表须在填体之后（D-INT-80 的既有规矩，`:3201`），
    新方法引用随 fixup 进表，无须另改排表逻辑。
 4. **新方法引用**：`Window.takeSurface` 在 `src/` 与 `tests/` 里今天出现 0 次（已核），
-   须新加。`$` 类型（`Window$Callback2`）在引用表里的处理，实施时须确认——
+   须新加。`$` 类型（`SurfaceHolder$Callback2`）在引用表里的处理，实施时须确认——
    全仓另有“Java 类名 `$` 试解逻辑重复”的已知缺口，(a) 不修它，只要求新引用能进表；
    负面对照：修前 DEX 无此引用（`dexdump` 核对）。
 5. **校验**：`verify_carrier_platform` 须放行——新 onCreate 是 public 覆写（框架方法，
    非私有，无 invoke-direct 要求）；新方法引用是框架方法（非载体私有方法，不须豁免）。
    实施验收：旧 DEX 跑新检查须失败（无 takeSurface 引用）、新 DEX 须通过（D-INT-105 同款
    “新增检查须旧工件失败、新工件通过”规则）。
+
+   **D-INT-111（2026-12-08，真机启动即崩）**：初版把参数类型写成 `Window$Callback2`，
+   webview-demo 与 coro-demo 两包在 `TieDirectActivity.onCreate` 报
+   `NoSuchMethodError: No virtual method takeSurface(Landroid/view/Window$Callback2;)V`。
+   正确是 `SurfaceHolder$Callback2`——探针 DEX（javac 产出、真机已证）即此形态，
+   AOSP `PhoneWindow.java` 亦然（`import android.view.SurfaceHolder.Callback2;`，
+   `public void takeSurface(Callback2 callback)`）。`javap android.jar` 查不到
+   takeSurface（@hide 方法不在公开 android.jar 里），主机校验拦不住；今后手写的方法
+   引用须以探针 DEX 为准。设计稿本节签名已按此订正；寄存器编号仍按 D-84（见 DEVIATIONS.md）。
 
 ### §3.2 时序（为什么 super 之后、addView 之前这个点是对的）
 

@@ -17,7 +17,7 @@
 | # | 事项 | 决定（一句话） |
 |---|---|---|
 | S4-CF-N1 | 根因定性 | 唯一根因是 `takeSurface(this)` 接管 surface（设计稿 §0.2：AOSP 三行 + `takeSurface` 文档原文 + `PhoneWindow` 只做赋值；D-INT-79 排除链 8 项全死；探针单变量已证 `takeSurface(null)` 恢复绘制） |
-| S4-CF-N2 | (a) 的 DEX 形态 | 原生载体新增 onCreate 覆写：super.onCreate → `takeSurface(null)` → 用户体 `onCreate$td`（若有）；registers_size=4（v0=Window、v1=this、v2=Bundle、v3=null）；新方法引用 `Window.takeSurface(Window$Callback2;)V`（设计稿 §3.1–§3.2） |
+| S4-CF-N2 | (a) 的 DEX 形态 | 原生载体新增 onCreate 覆写：super.onCreate → `takeSurface(null)` → 用户体 `onCreate$td`（若有）；registers_size=4（v0=Window、v1=this、v2=Bundle、v3=null）；新方法引用 `Window.takeSurface(SurfaceHolder$Callback2;)V`（设计稿 §3.1–§3.2；D-INT-111 订正：初版误写 `Window$Callback2`，真机启动即 `NoSuchMethodError`） |
 | S4-CF-N3 | 用户 onCreate 改名范围扩展 | 原生模式下**仅 onCreate** 改名 `onCreate$td` + 去 super 调用（validator 66 同款）；onStart/onDestroy 在原生模式下不动（无包装体，改名即丢用户体）（设计稿 §3.3） |
 | S4-CF-N4 | (a) 下输入与窗口 | 输入保持 native 泵（不释输入队列；V16 + 探针 ANR 反证）；`td_on_native_window_created` 不跑（窗口不到），首帧黑绘与 setBuffersGeometry 随之停用，启动窗口改由 View 首帧消除；`g_td_native_window` 恒 NULL，但生产代码无读出点（设计稿 §3.4–§3.5） |
 | S4-CF-N5 | (b) 的形态 | (a) 之上加 `takeInputQueue(null)` + dispatchTouchEvent/dispatchKeyEvent 转发（复用 `build_dispatch_method` 与 `td_on_touch_event`/`td_on_key_event`；注册表“声明才注册”契约，运行时零改动）；分发语义继承 D-INT-107（0 → 跳过 super，非零 → 调 super）（设计稿 §4） |
