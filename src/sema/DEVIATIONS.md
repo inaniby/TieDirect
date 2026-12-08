@@ -1097,6 +1097,41 @@
   native 声明时须同步核对 .so 转发桩表与 V-S7——Activity 载体
   的“一直缺导出也过”不是导出齐全的证据，只是核对未覆盖。
 
+- **D-INT-113** setupDebugSurface 的 setFormat 接收者写错致真机启动
+  即崩（第 4 阶段 S4-DBG；2026-12-08）：缎带实施在
+  `build_debug_setup_surface` 里两处（缎带/面板）把 `setFormat(I)V`
+  的接收者写成 `SurfaceView`，用户真机启动即报
+  `NoSuchMethodError: No virtual method setFormat(I)V in class
+  Landroid/view/SurfaceView`，栈顶 `setupDebugSurface` →
+  `onCreate`，两次（PID 21685、30823），(b) 包与 activity 包都崩
+  （setupDebugSurface 两载体共用），V-B1/V-DBG 全部阻塞。正确是
+  `SurfaceHolder.setFormat(int)`——`javap android.jar` 实证：
+  `SurfaceView` 有 `getHolder()`、`setZOrderOnTop(boolean)`，无
+  `setFormat`；`SurfaceHolder` 有 `public abstract void
+  setFormat(int)`。修法：两处均先 `getHolder`、再对 holder 以
+  invoke-interface 调 `SurfaceHolder.setFormat(I)V`，指令总数不
+  变，setupDebugSurface 仍为 157 码元；单测码元/fixup 钉点同步订
+  正（码元 35/40、fixup 36/41）。教训：与 D-INT-111 同类——手写
+  方法引用接收者类写错；主机校验不查方法引用、拦不住；javap 能
+  查到的须以 javap 为准，不得凭“方法名属于哪个类”的直觉写接收
+  者。审计（本轮新增全部手写方法引用，javap android.jar API 35 /
+  AOSP）：缎带——`setZOrderOnTop` / `getHolder` /
+  `SurfaceView(Context)` / `addCallback` / `setOnClickListener` /
+  `setTranslationX/Y` / `setClickable` / `setVisibility` /
+  `getResources` / `getDisplayMetrics` / `getWindow` /
+  `getDecorView` / `addView` / `FrameLayout$LayoutParams(III)` /
+  `postFrameCallback` 均已核对无误；CF-4——`takeSurface` /
+  `takeInputQueue`（D-INT-111/AOSP 已核）、
+  `dispatchTouchEvent` / `dispatchKeyEvent`（Activity 有此二方法；
+  super 目标 NativeActivity/Activity 由 CF-4 单测钉住）；7 个新
+  native 方法已由 D-INT-112 的转发桩覆盖。回归检查
+  `test_set_format_holder_ref_dint113` 扫描缎带/面板两处引用
+  （`SurfaceHolder.setFormat` 恰 2 处、`SurfaceView.setFormat` 0
+  处）并在排表层断言错误形态不存在（接收者改回即失败）；旧 (b)
+  包 DEX（`1afe9d56…` / `3f938744…`）含 `SurfaceView.setFormat`，
+  跑新检查失败；新包 DEX 含 `SurfaceHolder.setFormat`、无
+  `SurfaceView.setFormat` 残留（dexdump 实核）。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；
