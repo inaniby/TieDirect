@@ -192,7 +192,7 @@
             // D-INT-89：loadUrl 前置 #探针加载已调（见字段注释）。
             #探针加载已调 = 1;
             // D-INT-114：主页追加 80 行编号行（滚动行 1–80），使文档高远大于窗口高、滑动可见；静态对照页不动。
-            wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}bridge.报告(document.body.innerHTML);for(var i=1;i<=80;i++){document.body.innerHTML+=\"<p>滚动行 \"+i+\"</p>\";}setTimeout(function(){bridge.报告(\"度量体高=\" + document.body.offsetHeight + \" 文档高=\" + document.documentElement.scrollHeight + \" 窗口高=\" + window.innerHeight);},1000);</script>");
+            wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}bridge.报告(document.body.innerHTML);for(var i=1;i<=80;i++){document.body.innerHTML+=\"<p>滚动行 \"+i+\"</p>\";}setTimeout(function(){bridge.报告(\"度量体高=\" + document.body.offsetHeight + \" 文档高=\" + document.documentElement.scrollHeight + \" 窗口高=\" + window.innerHeight);},1000);window.addEventListener('scroll',function(){bridge.报告('滚动Y='+window.scrollY);});setInterval(function(){bridge.报告('轮询滚动Y='+window.scrollY);},1000);</script>");
             // D-INT-87：延时 5 秒重读内容高 + 加载静态对照页。
             // Runnable 里只读 #字段、不拷 Java 局部（run 里现读
             // #网页，与 D-INT-79 只写字段同款机制）；5 秒是给用户
