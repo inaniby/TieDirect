@@ -384,7 +384,7 @@ super 被跳过 → WebView 收不到 UP）。
 
 | # | 测什么 | 怎么操作 | 看到什么算过 |
 |---|---|---|---|
-| V-B1 | (b) View 触摸透传 | webview-demo 换 `--carrier native` 重打（(b) 形态）；演示须先订阅 `触摸移动` / `触摸抬起`（空处理块放行，S4-CF-5 (a) 的口径——否则 §4.3 的语义会拦住 MOVE/UP）；启动，点 WebView 里的链接 / 上下滑动页面；抓 log | 链接点按有响应（页面跳转或 JS 桥行）或页面滚动可见；log 见 `dispatch touch action 0/2/1` 三种 action 都有（DOWN/MOVE/UP 全到 .t）；**若只测默认轮换形态**（只订阅 DOWN），MOVE/UP 不透传是语义内（§4.3），不算 (b) 没过——但须在测试说明里写明该口径，不得降级判定 |
+| V-B1 | (b) View 触摸透传 | webview-demo 换 `--carrier native` 重打（(b) 形态）；演示须先同时订阅 `触摸按下` / `触摸移动` / `触摸抬起`（DOWN + MOVE + UP，空处理块放行，S4-CF-5 (a) 的口径——没有 DOWN 订阅点按进不了 View 树，§4.3 的语义会拦住未订阅的事件型）；启动，点 WebView 里的链接 / 上下滑动页面；抓 log | 链接点按有响应（页面跳转或 JS 桥行）或页面滚动可见；log 见 `dispatch touch action 0/2/1` 三种 action 都有（DOWN/MOVE/UP 全到 .t）；**若只测默认轮换形态**（只订阅 DOWN），MOVE/UP 不透传是语义内（§4.3），不算 (b) 没过——但须在测试说明里写明该口径，不得降级判定 |
 | V-B2 | (b) .t 事件仍到 | keytouch-demo 换 `--carrier native` 重打（(b) 形态）；点按、按键；抓 log | log 见 `触摸按下` / `按键按下` 行（V16 口径，改走 dispatch 仍到）；`dispatch touch/key` 行出现（走 Java 分发，不是 `input pump` 行——两路 log 不同，不得混认） |
 | V-B3 | (b) BACK 退出 | 同 V-B2 的包；按 BACK（音量键旁的返回键或手势返回）；重进一次 | 应用退出（`td_on_key_event` 内一次 finish）；重进后创建完毕重跑、无 ANR（V19 口径） |
 | V-B4 | (b) 无 ANR（探针 ANR 的反向对照） | 同 V-B1/V-B2 的包；连续点按 10 次以上、每次间隔 < 1 秒；抓 log | 全程无 `Input dispatching timed out`、无 ANR 弹窗；点按每次都有 `dispatch touch` 行（输入有人消费，不再晾队列） |
