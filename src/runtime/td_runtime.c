@@ -2040,26 +2040,35 @@ static void td_register_js_methods(void);
 // surface 里画（ANativeWindow_lock / unlockAndPost，与
 // td_draw_first_frame 同款调用形态）。绘制是纯内存写：不 malloc、
 // 不调 JNI、不碰文件；ANativeWindow_lock 失败即跳过本帧。
-// 颜色（与 Dialog 版逐项对齐，设计稿 §1.1）：缎带 0xFF9B2634、面板
-// 暗底 0xF711161F、绿 0xFF43D17D、蓝 0xFF5C9EFF、橙 0xFFFFB74D、
-// 紫 0xFFBA84FF、次色 0xFFA4AEBE、白 0xFFFFFFFF。
+// 颜色（与 Dialog 版逐项对齐，设计稿 §1.1；D-INT-114：全部按
+// (R,G,B,A) 记，存进小端 RGBA_8888 缓冲时内存字节序为 [R,G,B,A]，
+// SurfaceFlinger 按 byte0=R 读——旧写法把 AARRGGBB 字面量直接当
+// 缓冲值写，R/B 互换、屏上缎带变蓝 (52,38,155)；TD_DBG_RGBA 按
+// 缓冲字节序组 uint32：((a)<<24)|((b)<<16)|((g)<<8)|(r)。
+// 缎带 (155,38,52,255)、面板暗底 (17,22,31,247)、绿 (67,209,125,255)、
+// 蓝 (92,158,255,255)、橙 (255,183,77,255)、紫 (186,132,255,255)、
+// 次色 (164,174,190,255)、白 (255,255,255,255)。
 // 旋转用整数数学（Q16.16，cos45° = sin45° = 46341）：缎带 rect 与
 // DEBUG 文字共用同一个旋转变换（方向下行 \，红斜率与白字斜率均为
 // 正；画反成 / 即错，见 AsterUI 的 B2 口径）。
 // 正式版（debug_build 关）DEX 不调任何 badge 入口：badge 状态的
 // enabled 恒为 0，绘制入口直接 return（黄金测试的“正式版 buffer
 // 全零”即此形态）。
-#define TD_DBG_RIBBON_COLOR 0xFF9B2634u
-#define TD_DBG_PANEL_BG 0xF711161Fu
-// 卡片底 0x11FFFFFF 在面板暗底上的 src-over 混合值（a=0x11 的白叠
-// 在 0xF711161F 上：r=(255*17+17*247*238/255)/247≈33，
-// g≈38，b≈46，a≈247）。
-#define TD_DBG_CARD_BG 0xF721262Eu
-#define TD_DBG_GREEN 0xFF43D17Du
-#define TD_DBG_BLUE 0xFF5C9EFFu
-#define TD_DBG_ORANGE 0xFFFFB74Du
-#define TD_DBG_PURPLE 0xFFBA84FFu
-#define TD_DBG_SECONDARY 0xFFA4AEBEu
+// TD_DBG_RGBA(r,g,b,a)：按小端 RGBA_8888 缓冲字节序 [R,G,B,A]
+// 组 uint32（byte0=R）。白/透明不经它（两端值相同）。
+#define TD_DBG_RGBA(r, g, b, a) \
+  ((((uint32_t)(a)) << 24) | (((uint32_t)(b)) << 16) | \
+   (((uint32_t)(g)) << 8) | ((uint32_t)(r)))
+#define TD_DBG_RIBBON_COLOR TD_DBG_RGBA(155, 38, 52, 255)
+#define TD_DBG_PANEL_BG TD_DBG_RGBA(0x11, 0x16, 0x1F, 0xF7)
+// 卡片底 (33,38,46,247) 是 a=0x11 的白叠在面板暗底上的 src-over
+// 混合值（r=(255*17+17*247*238/255)/247≈33，g≈38，b≈46，a≈247）。
+#define TD_DBG_CARD_BG TD_DBG_RGBA(0x21, 0x26, 0x2E, 0xF7)
+#define TD_DBG_GREEN TD_DBG_RGBA(0x43, 0xD1, 0x7D, 0xFF)
+#define TD_DBG_BLUE TD_DBG_RGBA(0x5C, 0x9E, 0xFF, 0xFF)
+#define TD_DBG_ORANGE TD_DBG_RGBA(0xFF, 0xB7, 0x4D, 0xFF)
+#define TD_DBG_PURPLE TD_DBG_RGBA(0xBA, 0x84, 0xFF, 0xFF)
+#define TD_DBG_SECONDARY TD_DBG_RGBA(0xA4, 0xAE, 0xBE, 0xFF)
 #define TD_DBG_WHITE 0xFFFFFFFFu
 #define TD_DBG_TRANSPARENT 0x00000000u
 #define TD_DBG_COS45_Q16 46341
