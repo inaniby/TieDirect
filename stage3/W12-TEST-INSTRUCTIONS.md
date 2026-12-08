@@ -68,7 +68,7 @@
 | `bridge-demo-stepsfix-225088ff.apk`（第 4 阶段事件 → 任务桥演示，D-INT-107 修后包：步骤页 data: URL 里文档部分的 # 全改 %23（末尾 #sN 锚点不动），修白屏；`~/workspace/bridge-steps-fix/bridge-demo-stepsfix-225088ff.apk`；其余同三件改进包；V-E1/V-E2/V-E4/V-E5 已过、V-E3/V-E6/V-E7 待测；已作废——蓝条被标题栏盖住致无字，见 D-INT-108） | 180,342 | `225088ffa09dded39` | `com.example.bridgedemo` |
 | `bridge-demo-barfix-df54f146.apk`（第 4 阶段事件 → 任务桥演示，D-INT-108 修后包：创建完毕挂 webview-demo D-INT-94 同款 insets 监听（statusBars + captionBar → setTranslationY），WebView 下移、蓝条白字完整可见；顶栏命中区改为 顶移 <= y < 顶移 + 屏高 16%（MotionEvent y 是窗口坐标，不随下移变）；`~/workspace/bridge-barfix/bridge-demo-barfix-df54f146.apk`；其余同 D-INT-107 包；V-E1/V-E2/V-E4/V-E5 已过、V-E3/V-E6/V-E7 待测） | 181,346 | `df54f146e51c87fa` | `com.example.bridgedemo` |
 | `bridge-demo-d75-1710e20f.apk`（第 4 阶段事件 → 任务桥演示，D-75 重打：源码与 D-INT-108 包一致，只换 D-75 新运行时（Handler 唤醒接线 + `task ui resume tick`）；`~/workspace/bridge-d75/bridge-demo-d75-1710e20f.apk`；供 V-E1–V-E7 在新运行时上回归；旧包 `df54f146…` 的 V-E 结论是旧运行时下的，勿再以旧包判新运行时；须先卸载旧包再装新包） | 186,018 | `1710e20fda8425d5` | `com.example.bridgedemo` |
-| `taskgroup-demo.apk`（第 4 阶段任务组演示；`~/workspace/taskgroup-demo/任务组演示.apk`；点按屏幕 4 次一轮：1 全部完成 V-G1、2 首个失败 V-G2、3 取消全部 V-G3（两下点按：启动、再取消）、4 离开作用域 V-G4） | 174,633 | `2751a9f5aa95f44d` | `com.example.taskgroupdemo` |
+| `taskgroup-demo.apk`（第 4 阶段任务组演示；`~/workspace/taskgroup-demo/任务组演示.apk`；点按屏幕 4 次一轮：1 全部完成 V-G1、2 首个失败 V-G2、3 取消全部 V-G3（两下点按：启动、再取消）、4 离开作用域 V-G4；旧包 `2751a9f5…` 已作废：V-G3 组员等网页加载，启动点按的步骤页加载会在订阅后先完成组员、取消落空，修后 V-G3 组员改等永不发送的广播） | 177,117 | `a95fdb2b7f094772` | `com.example.taskgroupdemo` |
 | `tampered-v2.apk`（V18 篡改包） | 91,309 | `541861d50c8877d5` | `com.example.webviewdemo` |
 
 ## D-INT-99 debug 缎带改到最顶层：Dialog 窗（待测）
@@ -307,7 +307,7 @@
 
 ## 第 4 阶段任务组真机验证 V-G1–V-G4（待测）
 
-测什么：任务组（设计稿 `stage4/STAGE4-CORO-DESIGN.md` §3.3，决策 S4-C4/S4-C12；第 4 阶段 C8 已实现、主机套件已覆盖，本轮是首次真机验证）：`创建 任务组()`、`组.启动(异步调用)`、`等待 组.全部完成()`、`组.取消全部()`。taskgroup-demo 包（SHA `2751a9f5…`，174,633 字节，`~/workspace/taskgroup-demo/任务组演示.apk`）四步轮换。**log 抓法**：`adb pull /data/data/com.example.taskgroupdemo/files/test-log.txt`，每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳。**注意**：四步共用一个点按计数器，测某一项前先数好是第几次点按；中途重装/清数据后计数从 0 开始；V-G3 启动后下一次点按是取消（不计轮换），取消后下一次点按先印复查行、再跑当轮演示；V-G2 的复查行也在下一次点按开头先印。组员挂起原语与 d75-demo 同款（等一次网页加载，订阅在先、触发页加载在后），不依赖 TTS 引擎，任何手机都能测。点按后界面会切到触发页（“组加载”），V-G1 完成后切回完成页，V-G2/V-G4 的触发页留到下一次点按（点按处理先切回步骤页），以 log 行为准、不用等界面。
+测什么：任务组（设计稿 `stage4/STAGE4-CORO-DESIGN.md` §3.3，决策 S4-C4/S4-C12；第 4 阶段 C8 已实现、主机套件已覆盖，本轮是首次真机验证）：`创建 任务组()`、`组.启动(异步调用)`、`等待 组.全部完成()`、`组.取消全部()`。taskgroup-demo 包（SHA `a95fdb2b…`，177,117 字节，`~/workspace/taskgroup-demo/任务组演示.apk`）四步轮换。**log 抓法**：`adb pull /data/data/com.example.taskgroupdemo/files/test-log.txt`，每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳。**注意**：四步共用一个点按计数器，测某一项前先数好是第几次点按；中途重装/清数据后计数从 0 开始；V-G3 启动后下一次点按是取消（不计轮换），取消后下一次点按先印复查行、再跑当轮演示；V-G2 的复查行也在下一次点按开头先印。组员挂起原语：V-G1/V-G2/V-G4 与 d75-demo 同款（等一次网页加载，订阅在先、触发页加载在后），不依赖 TTS 引擎；V-G3 组员等一个永不发送的广播（若等网页加载，启动点按的步骤页加载会在订阅后先完成组员、取消落空），任何手机都能测。点按后界面会切到触发页（“组加载”），V-G1 完成后切回完成页，V-G2/V-G4 的触发页留到下一次点按（点按处理先切回步骤页），以 log 行为准、不用等界面。
 
 ### V-G1 — 全部完成【待测】
 
