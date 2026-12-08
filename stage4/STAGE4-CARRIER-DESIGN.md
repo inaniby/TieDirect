@@ -311,11 +311,16 @@ NativeActivity → `APP_CMD_INIT_WINDOW` 不到 → `td_on_native_window_created
 ### §4.3 分发语义继承（D-INT-107，已核对 builder 代码）
 
 `build_dispatch_method`（`:2183–2200`）的体是：iget-wide mNativeHandle → invoke-static native →
-move-result v2 → `if-nez v2, +6` → invoke-super → move-result v2 → return v2。
+move-result v2 → `if-eqz v2, +6` → invoke-super → move-result v2 → return v2。
 即：**native 返回 0（无 .t 处理块）→ 跳过 super（事件丢弃，View 收不到）；非零（有处理块）→
 调 super（View 也收到）**。与 D-INT-107 纠正后的机制一致（“native 返回 0 才跳过 super，
 非零时调 super”；DOWN 有处理块 → 返回 1 → WebView 收到 DOWN；UP 无处理块 → 返回 0 →
 super 被跳过 → WebView 收不到 UP）。
+D-INT-115 订正：此前此处写的是 `if-nez v2, +6`——if-nez（0x39）在 v2 != 0 时分支，与上
+述语义正好相反，shipped 代码实际是“非零跳 return、0 调 super”（D-INT-114 (c) 对代码
+的读法是对的；补轮称“if-nez 的分支条件是 v2 == 0”才是错的——if-nez 在 v2 != 0 时分支，
+if-eqz 才在 v2 == 0 时分支；dexdump 自解 0x39 为 if-nez、目标 000c return）。D-INT-115
+把 builder 改为 `if-eqz`（0x38），代码与本节语义一致；语义本身（契约）不动。
 
 后果（写死）：
 
@@ -490,7 +495,7 @@ CF-1 与 CF-4 共享 onCreate 包装体，须在同一轮回归里验；CF-3 通
 - AOSP：`PhoneWindow.java`（`mTakeSurfaceCallback` 全文件只两处：L379 声明、L1027 赋值；
   `takeSurface` 只做赋值，无空检查）；`Window.takeSurface` javadoc（“will no longer draw into
   the surface, though it will otherwise continue to operate (such as for receiving input events)”）。
-- DEX 载体：`src/backend-dex/carrier_templates.cpp:81–82`（两父类常量）；`:2817–2821`（父类选择）；`:2881–2889`（onCreate 占位只在 `is_activity` 分支）；`:3147–3152`（fill 循环 onCreate 分支，注释原话“原生模式的同名方法是用户覆写实码”）；`:2004–2062`（`build_activity_on_create` 体 + fixup 模式）；`:2183–2200`（`build_dispatch_method`，if-nez +6）；`:1985–2000`（D-INT-80/82 注释：改名 + 剥 super + 包装体是 super 唯一调用处）；`:3201`（排表须在填体之后）。
+- DEX 载体：`src/backend-dex/carrier_templates.cpp:81–82`（两父类常量）；`:2817–2821`（父类选择）；`:2881–2889`（onCreate 占位只在 `is_activity` 分支）；`:3147–3152`（fill 循环 onCreate 分支，注释原话“原生模式的同名方法是用户覆写实码”）；`:2004–2062`（`build_activity_on_create` 体 + fixup 模式）；`:2183–2200`（`build_dispatch_method`，if-eqz +6；D-INT-115 前为 if-nez +6，见 §4.3 订正）；`:1985–2000`（D-INT-80/82 注释：改名 + 剥 super + 包装体是 super 唯一调用处）；`:3201`（排表须在填体之后）。
 - 改名：`src/backend-dex/synth_classes.cpp:323–336`（改名条件 `carrier_kind == kActivity` 且
   onCreate/onStart/onDestroy；剥离只删 `symbol == <名>` 的 void CallSuper）；`:354–360`（改名命名）。
 - 运行时输入泵：`src/runtime/td_runtime.c:2295`（`td_input_init`）；`:2501`（`td_on_input_queue_created`，looper 挂接 + `td_task_ui_attach_looper`）；`:2530`（`td_on_input`）；`:1919`（`td_on_native_window_created`，setBuffersGeometry + 首帧）；`:1917`（`td_native_window()`，唯一读出点在单测里）。

@@ -1275,6 +1275,86 @@
   `dbg surface created|changed|destroyed kind=`），一次缎带区点按
   即可判定，见测试说明 V-DBG-3。
 
+- **D-INT-115** 缎带全文被裁 + 点按不到 onClick + 滑动失效（第 4 阶段
+  S4-DBG；2026-12-09）：用户真机复验 dint114b 原生 webview 包
+  （`2988cc04…`，log `test-log_172` / 截图 `1000543915_171`）：缎带
+  只见“BUG”，“DE”被裁；两次缎带区点按 (1168,298)/(1148,288) 均落
+  可见带上，log 有 dispatch + 事件 7/9、全程无 `dbg onclick` 行；
+  随后 log `test-log_173` 多次滑动 DOWN/MOVE/UP 全到、事件 7/8/9
+  全分发、文档高 3173，页面不动。三项根因 + 一项潜伏缺陷 + 一项
+  探针缺口（提交见下；全量与包见测试说明）：
+  (1) 框内裁切——`td_dbg_draw_ribbon_pixels`（`td_runtime.c:2226`）
+  把带子 rect（104×16dp）与文字 “DEBUG” 14sp（scale 5、
+  200×40px）的中心都定在 surface 局部 (34dp, 8dp)；45° 旋转后带
+  子竖向半伸 37dp、文字框竖向半伸 28.3dp，中心离顶仅 8dp → 带子
+  上半与文字 “DE”（上端伸至约 -14dp）画到 surface 外被裁。
+  dint114 的 translationY（状态栏高 + 34.4dp）只移动整个框子，
+  改不了框内裁切。修法：带子+文字中心放回 surface 正中
+  (43dp, 43dp)，SurfaceView 框子 translation 改为 (+13dp, -13dp)
+  对准既定缎带中心 (W-30dp, 30dp)，框 [W-73, W+13]×[-13, 73]；
+  状态栏高读法（`getIdentifier` + `getDimensionPixelSize` 与三串
+  常量）随之删除，`setupDebugSurface` 192 码元 → 165 码元、
+  fixup 47 → 43。带子顶 -12.4dp 由屏幕角裁（与 HuxerUI 一致），文
+  字框顶屏上 1.7dp、全文在屏内。主机黄金测试同步加五字母分箱断言
+  （白像素按逆旋转映射回未旋转文字坐标，按字母分箱；密度 3.0、
+  中心 43dp）：新黄金数缎带红 9422、白 3167、红斜率 0.954、白斜率
+  0.933、FNV `3b63c7a0b9675861`（旧 5699/1989/0.805/0.783/
+  `ce3d938a4bb2a059`），五字母 D/E/B/U/G = 677/588/712/600/590
+  （全部 > 0）；负面对照：中心临时回 (34,8) 时红/白/FNV 恰回旧数、
+  五字母分箱全为 0、6 项失败，恢复 (43,43) 后 0 失败。教训：主机
+  黄金测试只数红/白像素总量与斜率、不查五个字母是否齐全，放过了
+  “DE”被裁。
+  (2) dispatch 分支极性倒置——**点按 (a) 与滑动失效的真正原因，
+  同一根因**。`build_dispatch_method` 用的是 `if-nez`（0x39）：
+  dexdump 自解 dint114b 原生 webview 包
+  `0006: if-nez v2, 000c // +0006`，`000c` 是 return——if-nez 在
+  v2 != 0 时分支，故 native 返回非零（有 .t 处理块，`td_on_touch_
+  event` / `td_on_key_event` 均 `answer != 0 ? 1 : 0`）→ 跳过
+  super、直接返回 1；返回 0（无处理块）→ 落下调 super。与设计稿
+  §4.3 / S4-CF-N5 / R7 的契约（0 → 跳过 super，非零 → 调 super）
+  正好相反。后果：webview-demo 同时订阅 DOWN/MOVE/UP（R7 空处理
+  块）时，三种点按全被拦在 View 树之外——缎带 SurfaceView 永远
+  收不到点按（onClick 永不触发），WebView 也收不到点按（滑动、
+  链接点按全不通）；反之不订阅时 native 返 0 才会调 super、点按
+  才进 View 树。D-INT-114 (c) 对代码的读法是对的（“三种点按永不
+  进 View 树”），补轮称“if-nez 的分支条件是 v2 == 0”才是错的
+  （if-nez 在 v2 != 0 时分支，if-eqz 才在 v2 == 0 时分支；补轮引
+  用的 dexdump 行本身 `if-nez v2, 000c` 即是证据——目标 000c 是
+  return，不是 super）。修法：builder 改用 `if-eqz`（0x38），
+  代码与契约一致，契约本身不动；设计稿 §4.3 的代码引用与
+  `CARRIER-DECISIONS.md` S4-CF-4 的括号注随之订正（语义表述本
+  来就是对的，只改操作码引用）。dex 测试钉死新操作码
+  （`code[6] = 0x0238` if-eqz）与分发尾形。
+  (3) 潜伏 `_sv` NPE——`__td_dbg_ribbon_sv` 与 `__td_dbg_panel_sv`
+  字段在 `carrier_templates.cpp:2903-2904` 声明，但全仓无任何写
+  入；dexdump 证实旧包 `setupDebugSurface` 里无此二字段的 iput，
+  `onClick` 两处 iget `__td_dbg_panel_sv`。首次点缎带成功触发
+  onClick 时，`setVisibility` 调在 null 上即 NPE。修法：
+  `setupDebugSurface` 里缎带 addView 后存 `__td_dbg_ribbon_sv`
+  （v9）、面板 addView 后存 `__td_dbg_panel_sv`（v6）；dex 测试
+  钉死两处 iput（码元 85 `0xF95b`、138 `0xF65b`）与 fixup（86、
+  139）。
+  (4) dispatch 探针缺口（本轮新加，D-INT-112 同款）——探针
+  `nativeOnDebugDispatchProbe` 已在运行时注册表（`kActivityNatives`
+  8 项）与 DEX 声明，但 .so 转发桩表 `kForwarders` 缺此项，原生
+  模式自验 V-S7 会报 PKG-448。修法：补转发桩（helper
+  `td_on_debug_dispatch_probe`），后端测试导出表 27 → 28 项。
+  另：探针 fixup 偏移初版写错（12，应为引用字 13；`patch_compiled_
+  refs` 按 `code_offset` 写表索引，写 12 会覆盖 invoke 操作码），
+  已纠正为 13，dex 测试钉死 `find_fixup(*dt, 13)`。
+  探针与滚动打点（本轮新加，供真机判定）：`nativeOnDebugDispatchProbe`
+  只记 DOWN/UP（MOVE 跳过），日志行 `dbg dispatch action=%d
+  (%d, %d) super=%d ribbon=screen(%d,%d) %dx%d clickable=%d pressed=%d
+  vis=%d`（字段为空时 `ribbon=null`；super 语义：0 = super 未调或
+  super 返 false，1 = 某 View 消费了此次点按）；`dispatchTouchEvent`
+  16 码元（探针 [12]–[14]、[15] return，两路汇合于 [12]），
+  `dispatchKeyEvent` 保持 13 码元、不调探针；方法数原生 24 → 25、
+  活动 31 → 32。演示主页 JS 加 scroll 监听 + 每秒轮询，上报
+  `滚动Y=` / `轮询滚动Y=`（`window.scrollY`）。判定树（见测试说明
+  V-B / V-DBG-3）：super 真 + scrollY 变 → WebView 滚了但屏上没动
+  （渲染/合成问题）；super 真 + scrollY 恒 0 → WebView 收到点按但
+  不滚；super 假 → View 树没消费。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；
