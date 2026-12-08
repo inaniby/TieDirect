@@ -1132,6 +1132,116 @@
   跑新检查失败；新包 DEX 含 `SurfaceHolder.setFormat`、无
   `SurfaceView.setFormat` 残留（dexdump 实核）。
 
+- **D-INT-114** 缎带字体/截断/通道互换 + 点按路径判定 (c)（第 4 阶段
+  S4-DBG；2026-12-09）：用户真机报字体不行、靠状态栏处被截断；
+  主代理实测颜色也不对。三项修法（提交 `a5243d4` / `7d17ca5` /
+  `dc3f9c2` / `2e1bb75` / `ed9a8be` / `93cafe1`，另演示加高
+  `e9cd1a4`；全量 9393/9393、0 失败；e2e pin 637/653 → 680/655）：
+  (1) 字体——8x8 手绘字形（`td_dbg_font.h/.c`，`td_dbg_font_gen.py`
+  生成，字形表未动）；缎带 `DEBUG` 用 11sp，密度 3.0 时 scale 4，
+  每字 32×32 设备 px、4px 细笔画，+45° 最近邻旋转后锯齿发虚，
+  且一半文字被状态栏盖住，致细小难认。修法：渲染器侧假粗体
+  （`td_dbg_draw_text` / `td_dbg_draw_text_rotated` 里
+  `bold_row = row | (row >> 1)`，bit7 最左列，向右多画一列；不改
+  字形表，字形抽查继续过）+ 缎带 `DEBUG` 11sp → 14sp（scale 4→5，
+  文字 200×40px，落在 312×48px 斜带内）；面板 sp 不变，同享加粗。
+  黄金测试白像素 846 → 1989。(2) 截断——实测几何：缎带
+  SurfaceView 86×86dp、TOP|RIGHT + translation (22,22)dp；斜带
+  104×16dp、中心局部 (34,8)dp，半高垂向 42.4dp → 带顶在窗口 y =
+  −12.4dp；`DEBUG` 文块垂向半幅约 23dp → 文字跨窗口 y 7–53dp；
+  状态栏盖住屏幕 y 0–约 71 设备 px ≈ 24dp（截图 y 0–54，926×2048
+  图、比例 0.7615）→ 带顶与文字上部（7–24dp）被盖。修法：DEX 侧
+  `build_debug_setup_surface` 里缎带 translationY 改为状态栏高 px
+  + 34.4dp 换算 px（34.4 = 42.4 − 8），带顶恰落状态栏下沿；
+  translationX 保持 22dp；状态栏高用
+  `Resources.getIdentifier("status_bar_height","dimen","android")`
+  + `getDimensionPixelSize` 读（android.jar 类文件解析核对，均为
+  Resources 公开虚方法：`(Ljava/lang/String;Ljava/lang/String;
+  Ljava/lang/String;)I`、`(I)I`；本机无 javap 二进制），得 0 回退
+  24dp；86×86dp、+45°、中心 x (W-30dp) 不变，面板不动。Dialog 版
+  (W-30,30) 的屏幕相对几何不能直接搬用（SurfaceView 的窗口从状态
+  栏下方才开始）。(3) 颜色——代码往 RGBA_8888 缓冲（format 1，
+  `ANativeWindow_setBuffersGeometry(win,0,0,1)` 钉死；`td_dbg_draw_
+  window` 拒非 1 格式）里直接写 AARRGGBB 形态的 uint32 常量
+  `0xFF9B2634`；小端内存字节为 [0x34,0x26,0x9B,0xFF]，SurfaceFlinger
+  按 RGBA_8888 读 byte0=R → 显示 (52,38,155) 蓝色，与截图采样逐字节
+  吻合。修法：新增 `TD_DBG_RGBA(r,g,b,a)` 宏，按小端 RGBA_8888 缓冲
+  字节序组值 `((a)<<24)|((b)<<16)|((g)<<8)|(r)`，全部 8 个
+  `TD_DBG_*` 颜色常量改走它（缎带 `0xFF34269B`、面板底
+  `0xF71F1611`、卡片底 `0xF72E2621`、绿 `0xFF7DD143`、蓝
+  `0xFFFF9E5C`、橙 `0xFF4DB7FF`、紫 `0xFFFF84BA`、次色
+  `0xFFBEAEA4`；白/透明不受影响；首帧黑 `0xFF000000` 是碰巧对的，
+  R=G=B=0）。黄金测试改按 SurfaceFlinger 的读法取通道（byte0=R），
+  并加互换负面对照（旧值 `0xFF9B2634` / `0xFF43D17D` 各计 0；互换
+  缓冲跑新检查失败，见 `test_dbg_color_swapped_buffer`）；新黄金数：
+  缎带红 5699、白 1989、红斜率 0.805、白斜率 0.783、FNV
+  `ce3d938a4bb2a059`（旧 6842/846/0.818/0.773/
+  `bc5329c96e2a3275`；红+白恒 7688，文字多盖 1143 红像素），面板暗
+  492432、白 17748、绿 2620、FNV `cb17842cebae91f8`（旧 509487/
+  11423/1914/`8909b90558806521`）。教训：主机黄金测试须按合成器
+  解释缓冲区的字节序断言通道顺序，不得按代码自身字节序读数——
+  “主机数红、真机显蓝”即由此漏检。回归检查：旧 dint113 DEX
+  （setupDebugSurface 157 码元、`getIdentifier` /
+  `getDimensionPixelSize` 引用 0 处）跑新检查失败；新包 192 码元、
+  两方法引用各 1 处（dexdump 实核）。
+  点按路径判定 (c)（本轮新定性，修法待用户拍板、本轮未改契约）：
+  log 169/170 里 11 次缎带区点按一次没展开面板。dexdump 实证两包
+  （原生 `8ee5b6e5…`、activity `522777cc…`）的
+  `dispatchTouchEvent` 完全同形：`if-nez v2, +6`——native 返回非零
+  → 跳过 super、直接返回 1，返回 0 → 调 super；与
+  `build_dispatch_method` 注释一致，与 git 历史一致（if-nez 分发由
+  `ffd64e8` D-INT-80 (B) 引入，仅经 `32acabf` D-INT-81 修寄存器错位，
+  分支方向从未改过）。`td_event_fire` 返回处理块的 x0；后端不对
+  void 返回清零 x0（`td_event_fire` 注释原文）；空处理块返回时
+  x0 = handle（首参、非零指针）→ `td_on_touch_event` 返 1 → super
+  被跳过。结论：(a) 命中框与绘制位置错位——已排除（点按
+  (1188,136)/(1149,116) 采样为实色带色 (54,44,131)/(51,41,128)，
+  落在可见斜带上且在 View 命中框内）；(b) onClick 已触发但
+  toggle/显隐未生效——不可达，非原因（dexdump 已证接线正确：
+  `setOnClickListener`、`onClick` 调 `nativeOnDebugToggle` 后按
+  返回值切面板显隐；但 onClick 从未被触发，无 `dbg fps` 行）；
+  (c) 真正原因：dispatch 契约把已订阅的点按拦在 View 树之外——
+  webview-demo 同时订阅 DOWN/MOVE/UP（空处理块，R7）时，三种点按
+  都被 native 消费、永不进 View 树：缎带 SurfaceView 永远收不到
+  点按，WebView 也收不到点按。佐证：log 169 里所谓“点链接切到
+  静态页”实际是 D-INT-87 的 5 秒定时器（`main.t` 第 195–211 行，
+  主页加载 00:46:20.287、静态页加载 00:46:25.173，相隔 4.9 秒），
+  不是点按所致。影响：V-B1 的“页面响应”判定（链接点按/滚动可见）
+  与 V-DBG-3（点缎带展开）在演示订阅触摸事件的前提下不可达，须
+  用户拍板修法方向后才可验，不得以 log dispatch 行代判。候选方向
+  （待用户定）：(A) void/空处理块返回 0 使 super 被调（改后端 void
+  返回清零 x0 或事件分发返回值口径，属编译器改动）；(B) dispatch
+  改为 native 与 super 都走（改“已消费”语义）；(C) native 侧缎带
+  命中判定（`td_on_touch_event` 内按缎带几何判断点按是否落带上、
+  落带则直接 toggle 面板并返回 1，缎带级修法、不改契约）；(D) 接受
+  缎带在订阅触摸事件的演示里点不开，改在不订阅的演示里验
+  V-DBG-3。**订正**：此前 D-INT-107 摘要口径（“native 返回 0 才
+  跳过 super，非零时调 super”）与 shipped DEX 相反，以 dexdump
+  为准；D-INT-107 的症状本身仍可用真实语义解释（DOWN 有处理块 →
+  native 非零 → super 被跳过 → WebView 收不到 DOWN，UP 无处理块
+  → native 0 → 调 super → WebView 只收到 UP，按钮缺 DOWN 故不可
+  用）；R7 的推理同样倒置——订阅 DOWN 并不会让点按“进 View 树”，
+  反而使其进不了 View 树；不订阅时 native 返回 0 才会调 super、
+  点按才进 View 树。设计稿 §4.3 与测试说明里的相关表述随本条
+  订正。
+  演示主页加高（`e9cd1a4`）：用户报“无法滑动”，log 170 已证分发
+  全通（MOVE 242 条、事件 8 分发），原因是演示页无溢出（度量体高
+  811、文档高 827、窗口高 827，内容高 = 窗口高）；只改主页
+  data: URL，追加 80 行编号行（滚动行 1–80），文档高目标 ≥2000px；
+  静态对照页不动；度量上报行数值会变（只作信息、不作判定口径），
+  V8/V9 判定不受影响。
+  附带实测（两处预期被推翻）：keytouch 包 SHA 在 dint114 变了
+  （`442a08b6…`，旧 `8e953a12…`，字节数同为 155765）——同一树重打
+  一次 SHA 逐字节同（构建确定性得证）；新旧 .so 同长 144744 字节，
+  差异呈 +0/+4 字节移位形态（旧 .text 片段在新 .so 里以 +4 偏移
+  重现），首个 .text 差异在偏移 0xde2c——即 `td_runtime.c` 缎带改动
+  （加粗/14sp/颜色）被链接进了无 DEX 的 keytouch .so（未被 GC 掉），
+  致后续代码移位；keytouch 输入里只有 `td_runtime.c` 变过，归因
+  成立；本轮未动链接/GC（超出范围），只报现象。正式版 SHA 也变了
+  （原生 178396→178544、activity 179248→179392）：演示含 e9cd1a4
+  加高内容（.so 含“滚动行”），变化在预期内；DEX 侧正式版仍 0
+  debug 串。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；
