@@ -182,6 +182,8 @@ static char g_fake_perm_array;
 static char g_fake_looper_obj;  // D-75 H1：Looper.getMainLooper() 的假返回值
 static void* g_fake_loader_obj;
 static char g_fake_receiver_class_obj;
+static char g_fake_notification_manager_obj;  // 第 4 阶段 B1-1：通知
+static char g_fake_notification_obj;  // 第 4 阶段 B1-1：build() 的返回值
 // 第 3 段 W5：模板载体类与 JS 接口类的 fake 类对象（loadClass 按
 // 后缀返回其中一个，注册断言借此区分各载体类）。
 static char g_fake_webview_client_class_obj;
@@ -208,6 +210,8 @@ static char g_fake_java_lang_class_obj;  // C7：java/lang/Class 的 fake 类对
 #define FAKE_CLASS_NAME_JSTR ((void*)&g_fake_class_name_jstr)
 #define FAKE_NEW_OBJ ((void*)&g_fake_new_obj)
 #define FAKE_LOOPER ((void*)&g_fake_looper_obj)  // D-75 H1：假主 looper
+#define FAKE_NOTIFICATION_MANAGER ((void*)&g_fake_notification_manager_obj)
+#define FAKE_NOTIFICATION ((void*)&g_fake_notification_obj)
 #define FAKE_PERM_ARRAY ((void*)&g_fake_perm_array)
 #define FAKE_FIELD_ID ((void*)(uintptr_t)0x4001)
 #define FAKE_LOADER ((void*)&g_fake_loader_obj)
@@ -507,6 +511,44 @@ static void* g_call_static_object_method;
 static int g_call_static_object_fail;
 static void* g_getmainlooper_mid;  // Looper.getMainLooper 的方法 id
 static int g_new_object_array_count;
+// 第 4 阶段 B1-1：通知任务形态的 fake 探针（方法 id 由
+// fake_get_method_id 按名 + 签名记录，与 g_getx_mid 同款）。
+static void* g_get_system_service_mid;  // Context.getSystemService
+static void* g_create_channel_mid;  // NotificationManager.createNotificationChannel
+static void* g_channel_ctor_mid;  // NotificationChannel.<init>(String, CharSequence, int)
+static void* g_builder_ctor_mid;  // Notification$Builder.<init>(Context, String)
+static void* g_set_title_mid;  // Builder.setContentTitle
+static void* g_set_text_mid;  // Builder.setContentText
+static void* g_set_icon_mid;  // Builder.setSmallIcon
+static void* g_build_mid;  // Builder.build
+static void* g_notify_mid;  // NotificationManager.notify
+static int g_create_channel_count;
+static int g_create_channel_fail;  // 置 1 时 createNotificationChannel 抛异常（-2 场景）
+static void* g_create_channel_obj;
+static int g_notify_called;
+static int32_t g_notify_id;  // notify 的首参（固定 1）
+static int g_notify_throws;  // 置 1 时 notify 抛异常（通用码 1 场景）
+static int32_t g_set_icon_id;  // setSmallIcon 的首参（框架 drawable id）
+static int g_channel_ctor_called;
+static void* g_channel_ctor_arg0;  // 渠道 id 串
+static void* g_channel_ctor_arg1;  // 渠道名串
+static int32_t g_channel_ctor_arg2;  // 重要度（IMPORTANCE_DEFAULT = 3）
+static int g_builder_ctor_called;
+static void* g_builder_ctor_arg0;  // 活动对象
+// 第 4 阶段 B1-1：静态字段读 fake（JNI 槽 144 GetStaticFieldID、
+// 150 GetStaticIntField；SDK_INT 与 ic_dialog_info 各一字段 id）。
+static const char* g_get_static_field_names[16];
+static const char* g_get_static_field_sigs[16];
+static void* g_get_static_field_rets[16];
+static int g_get_static_field_count;
+static int g_get_static_field_fail;  // 置 1 时字段查找失败（返 NULL + 挂起异常）
+static void* g_sdk_int_field_id;  // Build.VERSION.SDK_INT 的字段 id
+static void* g_icon_field_id;  // android.R$drawable.ic_dialog_info 的字段 id
+static int32_t g_fake_sdk_int = 34;  // fake 的 Build.VERSION.SDK_INT
+static int32_t g_fake_icon_id = 17301543;  // fake 的 ic_dialog_info
+static int g_get_static_int_field_count;
+static void* g_new_object_arg1;  // fake_new_object 的第 2 个变参
+static int32_t g_new_object_arg2;  // fake_new_object 的第 3 个变参（int）
 static int32_t g_new_object_array_len;
 static void* g_new_object_array_elem_class;
 static int g_set_object_array_count;
@@ -682,6 +724,25 @@ static void* fake_get_method_id(void* env, void* clazz, const char* name,
     }
     if (strcmp(name, "getClassLoader") == 0) g_getclassloader_mid = r;
     if (strcmp(name, "loadClass") == 0) g_loadclass_mid = r;
+    // 第 4 阶段 B1-1：通知任务形态的方法 id 记录（与 g_geturl_mid
+    // 同款；<init> 按签名区分渠道构造与 Builder 构造）。
+    if (strcmp(name, "getSystemService") == 0)
+      g_get_system_service_mid = r;
+    if (strcmp(name, "createNotificationChannel") == 0)
+      g_create_channel_mid = r;
+    if (strcmp(name, "setContentTitle") == 0) g_set_title_mid = r;
+    if (strcmp(name, "setContentText") == 0) g_set_text_mid = r;
+    if (strcmp(name, "setSmallIcon") == 0) g_set_icon_mid = r;
+    if (strcmp(name, "build") == 0) g_build_mid = r;
+    if (strcmp(name, "notify") == 0) g_notify_mid = r;
+    if (strcmp(name, "<init>") == 0) {
+      if (strcmp(sig, "(Ljava/lang/String;Ljava/lang/CharSequence;I)V") ==
+          0)
+        g_channel_ctor_mid = r;
+      else if (strcmp(sig, "(Landroid/content/Context;Ljava/lang/String;)V") ==
+               0)
+        g_builder_ctor_mid = r;
+    }
     // D-INT-46: remember the registerReceiver overloads so the call
     // fake can tell the 2-arg and 3-arg calls apart.
     if (strcmp(name, "registerReceiver") == 0) {
@@ -748,6 +809,45 @@ static void* fake_get_static_method_id(void* env, void* clazz,
   }
   ++g_get_static_method_count;
   return r;
+}
+
+// 第 4 阶段 B1-1：GetStaticFieldID（JNI 槽 144）——读
+// Build.VERSION.SDK_INT 与 android.R$drawable.ic_dialog_info 用。
+// 每个字段名得一个 distinct 的字段 id（0x6000 + 计数），调用方按
+// 字段 id 分发取值（见 fake_get_static_int_field）；失败注入时返
+// NULL + 挂起异常（ART 语义：字段不存在即 NoSuchFieldError）。
+static void* fake_get_static_field_id(void* env, void* clazz,
+                                      const char* name, const char* sig) {
+  (void)env;
+  (void)clazz;
+  void* r = (void*)(uintptr_t)(0x6000 + g_get_static_field_count);
+  if (g_get_static_field_fail) {
+    r = NULL;
+    g_exception_pending = 1;
+  }
+  if (g_get_static_field_count < 16) {
+    g_get_static_field_names[g_get_static_field_count] = name;
+    g_get_static_field_sigs[g_get_static_field_count] = sig;
+    g_get_static_field_rets[g_get_static_field_count] = r;
+  }
+  if (r != NULL) {
+    if (strcmp(name, "SDK_INT") == 0) g_sdk_int_field_id = r;
+    if (strcmp(name, "ic_dialog_info") == 0) g_icon_field_id = r;
+  }
+  ++g_get_static_field_count;
+  return r;
+}
+
+// 第 4 阶段 B1-1：GetStaticIntField（JNI 槽 150）——按字段 id 返回
+// fake 的 SDK_INT / 图标 id；未知字段返 0（运行时只查上述两字段）。
+static int32_t fake_get_static_int_field(void* env, void* clazz,
+                                         void* field) {
+  (void)env;
+  (void)clazz;
+  ++g_get_static_int_field_count;
+  if (field != NULL && field == g_sdk_int_field_id) return g_fake_sdk_int;
+  if (field != NULL && field == g_icon_field_id) return g_fake_icon_id;
+  return 0;
 }
 
 static void* fake_get_object_class(void* env, void* obj) {
@@ -1046,6 +1146,20 @@ static void* fake_call_object_method(void* env, void* obj, void* method,
     }
     return FAKE_CLASS_NAME_JSTR;  // Class.getName
   }
+  // 第 4 阶段 B1-1：通知任务形态的调用分发。
+  if (method != NULL && method == g_get_system_service_mid)
+    return FAKE_NOTIFICATION_MANAGER;  // getSystemService("notification")
+  if (method != NULL && method == g_build_mid)
+    return FAKE_NOTIFICATION;  // Builder.build()
+  // Builder.setContentTitle/Text 与 setSmallIcon 返 Builder 本身
+  // （setSmallIcon 经 CallObjectMethod 调，int 首参落在 arg0 寄存器里，
+  // 与 CallIntMethod 的 g_call_int_arg 同款固定原型变参模型）。
+  if (method != NULL && method == g_set_title_mid) return obj;
+  if (method != NULL && method == g_set_text_mid) return obj;
+  if (method != NULL && method == g_set_icon_mid) {
+    g_set_icon_id = (int32_t)(intptr_t)arg0;
+    return obj;
+  }
   return NULL;
 }
 
@@ -1085,6 +1199,20 @@ static void fake_call_void_method(void* env, void* obj, void* method,
   g_call_void_method = method;
   g_call_void_arg0 = arg0;
   g_call_void_arg1 = arg1;
+  // 第 4 阶段 B1-1：通知任务形态的 void 调用分发。createNotificationChannel
+  // 失败注入时挂起异常（-2 场景）；notify 经 (int, Object) 固定原型调，
+  // int 首参落在 arg0 寄存器里（与 CallIntMethod 的 g_call_int_arg 同款
+  // 固定原型变参模型），Object 次参在 arg1 里只留低 32 位、不断言。
+  if (method != NULL && method == g_create_channel_mid) {
+    ++g_create_channel_count;
+    g_create_channel_obj = arg0;
+    if (g_create_channel_fail) g_exception_pending = 1;
+  }
+  if (method != NULL && method == g_notify_mid) {
+    g_notify_called = 1;
+    g_notify_id = (int32_t)(intptr_t)arg0;
+    if (g_notify_throws) g_exception_pending = 1;
+  }
   if (g_raise_exception_in_call_void) g_exception_pending = 1;
 }
 
@@ -1112,7 +1240,7 @@ static void* fake_new_string_utf(void* env, const char* s) {
 }
 
 static void* fake_new_object(void* env, void* clazz, void* method,
-                             void* arg) {
+                             void* arg0, void* arg1, int32_t arg2) {
   (void)env;
   if (g_new_object_count < 4) {
     g_new_object_clazzes[g_new_object_count] = clazz;
@@ -1121,7 +1249,23 @@ static void* fake_new_object(void* env, void* clazz, void* method,
   ++g_new_object_count;
   g_new_object_clazz = clazz;
   g_new_object_method = method;
-  g_new_object_arg = arg;
+  g_new_object_arg = arg0;
+  g_new_object_arg1 = arg1;
+  g_new_object_arg2 = arg2;
+  // 第 4 阶段 B1-1：通知渠道/Builder 构造快照（构造实参只在构造时
+  // 可读：后续 NewObject 会覆盖 g_new_object_arg*，故按方法 id 快照；
+  // 0 参 NewObject 调用（如接收器构造）的 arg0/1/2 是垃圾寄存器，
+  // 只在渠道/Builder 分支里读，不影响其它断言）。
+  if (method != NULL && method == g_channel_ctor_mid) {
+    g_channel_ctor_called = 1;
+    g_channel_ctor_arg0 = arg0;
+    g_channel_ctor_arg1 = arg1;
+    g_channel_ctor_arg2 = arg2;
+  }
+  if (method != NULL && method == g_builder_ctor_mid) {
+    g_builder_ctor_called = 1;
+    g_builder_ctor_arg0 = arg0;
+  }
   // D-75 H1：失败注入——调用仍记一次，返回值改 NULL，模拟 Handler
   // 构造失败（td_ui_handler_create 须降级、不 panic；见
   // test_ui_handler_create_d75_h1 的 §D）。
@@ -1250,6 +1394,8 @@ static void setup_fake_jni(void) {
   g_env_table[110] = fake_set_long_field;
   g_env_table[113] = fake_get_static_method_id;  // D-INT-46
   g_env_table[114] = fake_call_static_object_method;  // D-75 H1
+  g_env_table[144] = fake_get_static_field_id;  // 第 4 阶段 B1-1
+  g_env_table[150] = fake_get_static_int_field;  // 第 4 阶段 B1-1
   g_env_table[167] = fake_new_string_utf;
   g_env_table[168] = fake_get_string_utf_length;
   g_env_table[169] = fake_get_string_utf_chars;
@@ -1320,6 +1466,42 @@ static void setup_fake_jni(void) {
   g_call_static_object_fail = 0;
   g_getmainlooper_mid = NULL;
   g_new_object_fail = 0;
+  // 第 4 阶段 B1-1：通知任务形态的 fake 探针按测试清零（与静态探查
+  // 记录同例；SDK/图标默认值复位，场景内再改）。
+  g_get_system_service_mid = NULL;
+  g_create_channel_mid = NULL;
+  g_channel_ctor_mid = NULL;
+  g_builder_ctor_mid = NULL;
+  g_set_title_mid = NULL;
+  g_set_text_mid = NULL;
+  g_set_icon_mid = NULL;
+  g_build_mid = NULL;
+  g_notify_mid = NULL;
+  g_create_channel_count = 0;
+  g_create_channel_fail = 0;
+  g_create_channel_obj = NULL;
+  g_notify_called = 0;
+  g_notify_id = -1;
+  g_notify_throws = 0;
+  g_set_icon_id = -1;
+  g_channel_ctor_called = 0;
+  g_channel_ctor_arg0 = NULL;
+  g_channel_ctor_arg1 = NULL;
+  g_channel_ctor_arg2 = -1;
+  g_builder_ctor_called = 0;
+  g_builder_ctor_arg0 = NULL;
+  g_get_static_field_count = 0;
+  g_get_static_field_fail = 0;
+  memset(g_get_static_field_names, 0, sizeof(g_get_static_field_names));
+  memset(g_get_static_field_sigs, 0, sizeof(g_get_static_field_sigs));
+  memset(g_get_static_field_rets, 0, sizeof(g_get_static_field_rets));
+  g_sdk_int_field_id = NULL;
+  g_icon_field_id = NULL;
+  g_fake_sdk_int = 34;
+  g_fake_icon_id = 17301543;
+  g_get_static_int_field_count = 0;
+  g_new_object_arg1 = NULL;
+  g_new_object_arg2 = 0;
 }
 
 // FindClass return value recorded for `name` (NULL when never looked
@@ -7510,6 +7692,188 @@ static void test_coro_tts_task_c10(void) {
   td_test_reset_tasks();
 }
 
+// 第 4 阶段 B1-1：通知任务形态（设计稿 §3；D-81）。fake-JNI 路径
+// （fake 活动 + VM，与 C10 D 节同款夹具）：成功完成、未授权 -1、
+// 频道失败 -2、SDK 判定（32 跳过检查、33 查）、notify 抛异常 →
+// 通用码 1、助手缺失负面对照（静态字段槽缺失 / notify 方法缺失）、
+// NULL 入参、无 JNIEnv、无活动。`等待` 传播只验同步终态任务上的
+// waiter（已完成/已失败任务的 waiter 立即取终态，与 C9 G1 同款）。
+static void test_coro_notify_task_b1_1(void) {
+  td_test_reset_tasks();
+  setup_fake_jni();
+  td_test_reset_jni();
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString title = make_td_string("标题");
+  TdString body = make_td_string("正文");
+
+  // fake 活动 + VM：td_input_init 装活动并填 JNI 缓存
+  // （checkSelfPermission 槽 1 须已填，否则权限检查走“无绑定”分支）。
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
+
+  // A. 成功（SDK 34，已授予）：任务以空完成；渠道以重要度 3 创建、
+  // Builder 以活动对象构造、小图标为框架 drawable id、notify(1, …)
+  // 恰调一次；不进登记表（同步完成、无后续回调——无句柄可查，改由
+  // waiter 立即取终态验证：已完成任务的 waiter 只跑一次即 OK）。
+  g_fake_sdk_int = 34;
+  g_call_int_ret = 0;  // PERMISSION_GRANTED
+  g_notify_called = 0;
+  g_create_channel_count = 0;
+  g_channel_ctor_called = 0;
+  g_builder_ctor_called = 0;
+  g_set_icon_id = -1;
+  void* a = td_notify_post_task(h1, &title, &body);
+  CHECK(a != NULL);
+  CHECK(td_task_state(a) == TD_TASK_STATE_OK);
+  CHECK(g_create_channel_count == 1);
+  CHECK(g_create_channel_obj == FAKE_NEW_OBJ);
+  CHECK(g_channel_ctor_called == 1);
+  CHECK(g_channel_ctor_arg2 == 3);  // IMPORTANCE_DEFAULT
+  CHECK(g_builder_ctor_called == 1);
+  CHECK(g_builder_ctor_arg0 == FAKE_ACTIVITY_OBJ);
+  CHECK(g_set_title_mid != NULL && g_set_text_mid != NULL);
+  CHECK(g_build_mid != NULL && g_notify_mid != NULL);
+  CHECK(g_set_icon_id == g_fake_icon_id);
+  CHECK(g_notify_called == 1);
+  CHECK(g_notify_id == 1);  // 固定通知 id 1
+  void* aw = c9_suspend_ptr_waiter(a);
+  CHECK(g_c9_wait_runs == 1);
+  CHECK(td_task_state(aw) == TD_TASK_STATE_OK);
+  td_task_finish(aw);
+
+  // B. 未授权（SDK 34，DENIED）：任务立即以 -1 失败，频道未建、
+  // 未调 notify；等待者传播 -1 失败（状态 FAILED、码 -1——不是取消，
+  // 取消态的码也是 -1，以状态区分，见 D-72 同款规则）。
+  g_fake_sdk_int = 34;
+  g_call_int_ret = -1;  // PERMISSION_DENIED
+  int nobj_before = g_new_object_count;
+  g_notify_called = 0;
+  g_create_channel_count = 0;
+  void* b = td_notify_post_task(h1, &title, &body);
+  CHECK(b != NULL);
+  CHECK(td_task_state(b) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(b) == -1);
+  CHECK(g_notify_called == 0);
+  CHECK(g_create_channel_count == 0);
+  CHECK(g_new_object_count == nobj_before);  // 未建任何 Java 对象
+  void* bw = c9_suspend_ptr_waiter(b);
+  CHECK(g_c9_wait_runs == 1);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(bw) == -1);
+  td_task_finish(bw);
+
+  // C. SDK 判定：API 32 跳过权限检查——checkSelfPermission 未调
+  // （调用计数不变），即使 fake 的检查会返 DENIED 也照常发送成功。
+  g_fake_sdk_int = 32;
+  g_call_int_ret = -1;  // 若查了就会拒
+  int ci_before = g_call_int_count;
+  g_notify_called = 0;
+  void* c = td_notify_post_task(h1, &title, &body);
+  CHECK(c != NULL);
+  CHECK(td_task_state(c) == TD_TASK_STATE_OK);
+  CHECK(g_call_int_count == ci_before);
+  CHECK(g_notify_called == 1);
+  CHECK(g_notify_id == 1);
+
+  // C2. SDK 判定边界：API 33 查权限——检查恰调一次，未授予即 -1。
+  g_fake_sdk_int = 33;
+  g_call_int_ret = -1;
+  ci_before = g_call_int_count;
+  g_notify_called = 0;
+  void* c2 = td_notify_post_task(h1, &title, &body);
+  CHECK(c2 != NULL);
+  CHECK(td_task_state(c2) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(c2) == -1);
+  CHECK(g_call_int_count == ci_before + 1);
+  CHECK(g_notify_called == 0);
+
+  // D. 频道失败（createNotificationChannel 抛异常）：任务以 -2
+  // 失败，notify 未调。
+  g_fake_sdk_int = 34;
+  g_call_int_ret = 0;
+  g_create_channel_fail = 1;
+  g_notify_called = 0;
+  void* d = td_notify_post_task(h1, &title, &body);
+  g_create_channel_fail = 0;
+  CHECK(d != NULL);
+  CHECK(td_task_state(d) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(d) == -2);
+  CHECK(g_notify_called == 0);
+
+  // E. notify 抛异常：任务以通用码 1 失败（设计稿 §3.2：其余失败
+  // 一律归通用码 1，不得静默挂起）。
+  g_fake_sdk_int = 34;
+  g_call_int_ret = 0;
+  g_notify_throws = 1;
+  g_notify_called = 0;
+  void* e = td_notify_post_task(h1, &title, &body);
+  g_notify_throws = 0;
+  CHECK(e != NULL);
+  CHECK(td_task_state(e) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(e) == 1);
+  CHECK(g_notify_called == 1);  // 已调出、抛错在调用内
+
+  // F. 负面对照 1：静态字段读助手缺失（GetStaticFieldID 槽为空，
+  // 模拟旧形态/缺失助手）——SDK 读不到按 >= 33 处理、图标解析失败，
+  // 任务以通用码 1 失败，notify 未调（不是静默成功、不是崩溃）。
+  // 槽位事后恢复，供后续场景用。
+  void* saved144 = g_env_table[144];
+  g_env_table[144] = NULL;
+  g_fake_sdk_int = 34;
+  g_call_int_ret = 0;
+  g_notify_called = 0;
+  void* f = td_notify_post_task(h1, &title, &body);
+  g_env_table[144] = saved144;
+  CHECK(f != NULL);
+  CHECK(td_task_state(f) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(f) == 1);
+  CHECK(g_notify_called == 0);
+
+  // F2. 负面对照 2：notify 方法缺失（GetMethodID 探针拒识，模拟
+  // 无 notify 的旧载体）——任务以通用码 1 失败，notify 未调。
+  g_get_method_id_null_names[0] = "notify";
+  g_get_method_id_null_count = 1;
+  g_fake_sdk_int = 34;
+  g_call_int_ret = 0;
+  g_notify_called = 0;
+  void* f2 = td_notify_post_task(h1, &title, &body);
+  g_get_method_id_null_count = 0;
+  CHECK(f2 != NULL);
+  CHECK(td_task_state(f2) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(f2) == 1);
+  CHECK(g_notify_called == 0);
+
+  // G. NULL 入参：不建任务。
+  CHECK(td_notify_post_task(NULL, &title, &body) == NULL);
+  CHECK(td_notify_post_task(h1, NULL, &body) == NULL);
+  CHECK(td_notify_post_task(h1, &title, NULL) == NULL);
+
+  // H. 无 JNIEnv：任务以通用码 1 失败；随后重装 fake 活动恢复。
+  td_test_reset_jni();
+  void* n = td_notify_post_task(h1, &title, &body);
+  CHECK(n != NULL);
+  CHECK(td_task_state(n) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(n) == 1);
+  td_input_init(&g_fake_activity);
+
+  // I. 无活动：任务以通用码 1 失败；随后重装活动恢复（后续测试各
+  // 自装夹具，此处只求本测试不留脏状态）。
+  td_test_reset_activity();
+  void* i = td_notify_post_task(h1, &title, &body);
+  CHECK(i != NULL);
+  CHECK(td_task_state(i) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(i) == 1);
+  td_input_init(&g_fake_activity);
+
+  td_test_reset_tasks();
+}
+
 // D-INT-104：挂起任务登记表句柄命名空间与 TTS 话语被停止
 // （V-C2 第 2、3 轮回归：`task registry: duplicate handle 2,
 // rejected`）。两处根因见 DEVIATIONS.md D-77：(a) 权限请求码与
@@ -7573,8 +7937,11 @@ static void test_coro_task_registry_dint104(void) {
   CHECK(td_task_state(s1) == TD_TASK_STATE_OK);
   CHECK(td_task_registry_lookup(s1_seq) == NULL);
 
-  // D. td_on_tts_stop 的 fake 话语编号路径：事件不触发（无
-  //    语音朗读停止 事件），任务以通用码 1 失败、等待者传播失败。
+  // D. td_on_tts_stop 的 fake 话语编号路径：第 4 阶段 B1-2 起
+  //    onStop 另发 19 号事件——本处未订阅 19 号事件块（g_h_calls
+  //    仍为 0，事件被丢弃），任务以通用码 1 失败、等待者传播失败。
+  //    事件块跑不跑只看订阅，与任务分发无关（见
+  //    test_coro_tts_stop_event_b1_2）。
   void* st = td_task_new_platform();
   CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 5003, st) == 1);
   void* sw = c9_suspend_ptr_waiter(st);
@@ -7600,6 +7967,282 @@ static void test_coro_task_registry_dint104(void) {
   CHECK(td_task_ui_queue_depth() == 0);
 
   td_set_activity_handle(NULL);
+  td_test_reset_tts();
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 B1-2：语音朗读停止事件（事件块，19 号；设计稿 §4；
+// S4-B1-N2/N3）。只测运行时挂接点 td_on_tts_stop（fake 话语编号
+// jstring 路径）与事件分发：事件块跑、任务分发在先、任务已终态/
+// 无任务时事件照发、取消不产生停止事件；负面对照为修前形态
+// （只走任务分发）。
+static void* g_b12_task;
+static int g_b12_task_state_at_fire;
+static int g_b12_calls;
+static const TdString* g_b12_id_text;
+
+static int64_t b1_2_handler(void* h, int64_t a0, int64_t a1, int64_t a2,
+                            int64_t a3, int64_t a4, int64_t a5,
+                            int64_t a6) {
+  (void)h;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  ++g_b12_calls;
+  g_b12_id_text = (const TdString*)(intptr_t)a0;
+  // 挂接顺序断言：事件块跑时任务分发已完成——任务须已是终态。
+  g_b12_task_state_at_fire =
+      g_b12_task != NULL ? td_task_state(g_b12_task) : -1;
+  return 0;
+}
+
+static void test_coro_tts_stop_event_b1_2(void) {
+  td_test_reset_tasks();
+  td_test_reset_tts();
+  setup_fake_jni();
+  void* env = g_fake_jni_env_obj;
+  static char h_obj;
+  void* h = &h_obj;
+  TdString cls = make_class_name("示例.演示");
+  td_set_activity_handle(h);
+  td_event_register(h, &cls, TD_EVENT_TTS_STOPPED, (void*)b1_2_handler);
+
+  // A. onStop 到达时事件块跑、任务以通用码 1 失败；任务分发在先
+  //    （handler 内任务已 FAILED）、事件块在后。
+  void* st = td_task_new_platform();
+  CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 6001, st) == 1);
+  void* sw = c9_suspend_ptr_waiter(st);
+  CHECK(g_c9_wait_runs == 1);
+  char stop_id[32];
+  snprintf(stop_id, sizeof(stop_id), "td-tts-%lld",
+           (long long)(TD_TASK_HANDLE_TTS_BASE + 6001));
+  g_fake_tts_id_override = stop_id;
+  g_b12_calls = 0;
+  g_b12_task = st;
+  g_b12_task_state_at_fire = -1;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_b12_calls == 1);
+  TdString want_id = make_td_string(stop_id);
+  CHECK(g_b12_id_text != NULL &&
+        td_string_eq(g_b12_id_text, &want_id) == 1);
+  CHECK(g_b12_task_state_at_fire == TD_TASK_STATE_FAILED);
+  CHECK(td_task_state(st) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(st) == 1);
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(sw) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(sw) == 1);
+  CHECK(td_task_registry_lookup(TD_TASK_HANDLE_TTS_BASE + 6001) == NULL);
+  td_task_finish(sw);
+  g_fake_tts_id_override = NULL;
+
+  // B. 任务已终态 / 从未建任务时 onStop 照发事件（事件与任务独立）。
+  // B1. 任务已完成（登记已注销）：事件照发。
+  void* done_task = td_task_new_platform();
+  CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 6002,
+                                  done_task) == 1);
+  td_task_complete(done_task);
+  CHECK(td_task_registry_lookup(TD_TASK_HANDLE_TTS_BASE + 6002) == NULL);
+  char done_id[32];
+  snprintf(done_id, sizeof(done_id), "td-tts-%lld",
+           (long long)(TD_TASK_HANDLE_TTS_BASE + 6002));
+  g_fake_tts_id_override = done_id;
+  g_b12_task = done_task;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_b12_calls == 2);
+  TdString want_done = make_td_string(done_id);
+  CHECK(g_b12_id_text != NULL &&
+        td_string_eq(g_b12_id_text, &want_done) == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // B2. 从未建任务（未知序号）：事件照发。
+  char unknown_id[32];
+  snprintf(unknown_id, sizeof(unknown_id), "td-tts-%lld",
+           (long long)(TD_TASK_HANDLE_TTS_BASE + 6003));
+  g_fake_tts_id_override = unknown_id;
+  g_b12_task = NULL;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 0);
+  CHECK(g_b12_calls == 3);
+  TdString want_unknown = make_td_string(unknown_id);
+  CHECK(g_b12_id_text != NULL &&
+        td_string_eq(g_b12_id_text, &want_unknown) == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  // B3. 非任务编号（事件形态朗读 "u1"）：事件照发，包带原编号。
+  g_fake_tts_id_override = "u1";
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_b12_calls == 4);
+  TdString want_u1 = make_td_string("u1");
+  CHECK(g_b12_id_text != NULL &&
+        td_string_eq(g_b12_id_text, &want_u1) == 1);
+  CHECK(td_task_ui_queue_depth() == 0);
+  g_fake_tts_id_override = NULL;
+
+  // C. 取消不产生停止事件：取消只置标志、不调 onStop——取消后
+  //    事件块一次也未跑（朗读继续到 onDone 是真机行为，本处只钉
+  //    “取消本身不发事件”）。
+  void* ct = td_task_new_platform();
+  CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 6004, ct) == 1);
+  void* cw = c9_suspend_ptr_waiter(ct);
+  CHECK(g_c9_wait_runs == 1);
+  CHECK(td_task_cancel(ct) == 1);
+  td_task_drain_ui_resumes();
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(cw) == TD_TASK_STATE_CANCELLED);
+  CHECK(g_b12_calls == 4);  // 取消后无停止事件
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(cw);
+
+  // D. 负面对照（修前形态）：只走任务分发时事件不发——旧
+  //    td_on_tts_stop 只调 td_task_dispatch_tts_stop、不调
+  //    td_event_fire；直接调分发器须只失败任务、不跑事件块。
+  void* dt = td_task_new_platform();
+  CHECK(td_task_registry_register(TD_TASK_HANDLE_TTS_BASE + 6005, dt) == 1);
+  void* dw = c9_suspend_ptr_waiter(dt);
+  CHECK(g_c9_wait_runs == 1);
+  td_task_dispatch_tts_stop(TD_TASK_HANDLE_TTS_BASE + 6005);
+  CHECK(td_task_state(dt) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(dt) == 1);
+  CHECK(g_b12_calls == 4);  // 分发器不发事件
+  CHECK(g_c9_wait_runs == 2);
+  CHECK(td_task_state(dw) == TD_TASK_STATE_FAILED);
+  td_task_finish(dw);
+
+  // E. env 为 NULL：无操作，不崩溃、不发事件。
+  td_on_tts_stop(NULL, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_b12_calls == 4);
+
+  g_fake_tts_id_override = NULL;
+  td_set_activity_handle(NULL);
+  td_test_reset_tts();
+  td_test_reset_tasks();
+}
+
+// 第 4 阶段 B1-3：语音朗读停止事件的桥方法
+// `下一次语音朗读停止(): 任务<文本>`（设计稿 §4；S4-B1-2 (c)）。
+// 只测运行时入口与完成路径：桥等待者在 onStop 时完成、值为话语
+// 编号；事件块先跑、桥后完成；负面对照为修前形态（只走任务分发）。
+// 本测试复用后方 E4 节的夹具（e4_handler_consume /
+// e4_entry_wait_ptr / e4_suspend_ptr_waiter 与 g_e4_* 全局量），
+// 故先行前置声明（定义在 test_bridge_event_fire_hookup_e4 之前）。
+static int64_t e4_handler_consume(void* h, int64_t a0, int64_t a1,
+                                  int64_t a2, int64_t a3, int64_t a4,
+                                  int64_t a5, int64_t a6);
+static void e4_entry_wait_ptr(void* frame);
+static void* e4_suspend_ptr_waiter(void* awaited, void (*entry)(void*));
+static int g_e4_tick;
+static int g_e4_handler_tick;
+static int g_e4_waiter_tick;
+static int g_e4_wait_runs;
+static void* g_e4_wait_result;
+static void test_coro_tts_stop_bridge_b1_3(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_tts();
+  setup_fake_jni();
+  void* env = g_fake_jni_env_obj;
+  static char h_obj;
+  void* h = &h_obj;
+  static char h_other_obj;
+  void* h_other = &h_other_obj;
+  TdString cls = make_class_name("示例.演示");
+  td_set_activity_handle(h);
+  td_event_register(h, &cls, TD_EVENT_TTS_STOPPED,
+                    (void*)e4_handler_consume);
+
+  // A. 桥等待者在 onStop 时完成、值为话语编号；事件块先跑、桥后完成。
+  g_e4_tick = 0;
+  g_e4_handler_tick = 0;
+  void* bt = td_bridge_next_tts_stop(h);
+  CHECK(bt != NULL);
+  CHECK(td_task_state(bt) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h, TD_EVENT_TTS_STOPPED, NULL) == bt);
+  void* bw = e4_suspend_ptr_waiter(bt, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  char stop_id[32];
+  snprintf(stop_id, sizeof(stop_id), "td-tts-%lld",
+           (long long)(TD_TASK_HANDLE_TTS_BASE + 7001));
+  g_fake_tts_id_override = stop_id;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_e4_handler_tick == 1);  // 事件块先跑
+  CHECK(g_e4_waiter_tick == 2);   // 桥恢复段后跑
+  CHECK(td_task_state(bt) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  TdString want_id = make_td_string(stop_id);
+  CHECK(g_e4_wait_result != NULL &&
+        td_string_eq((const TdString*)g_e4_wait_result, &want_id) == 1);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h, TD_EVENT_TTS_STOPPED, NULL) == NULL);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(bw);
+  g_fake_tts_id_override = NULL;
+
+  // B. 负面对照（修前形态）：只走任务分发时桥等待者不完成——旧
+  //    td_on_tts_stop 只调 td_task_dispatch_tts_stop、不发事件，
+  //    桥完成点在 td_event_fire 内，永不到达。
+  void* bt2 = td_bridge_next_tts_stop(h);
+  CHECK(bt2 != NULL);
+  void* bw2 = e4_suspend_ptr_waiter(bt2, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  td_task_dispatch_tts_stop(TD_TASK_HANDLE_TTS_BASE + 7001);
+  CHECK(td_task_state(bt2) == TD_TASK_STATE_PENDING);
+  CHECK(g_e4_wait_runs == 1);  // 等待者未恢复
+  CHECK(td_bridge_lookup(h, TD_EVENT_TTS_STOPPED, NULL) == bt2);
+  CHECK(td_task_cancel(bt2) == 1);  // 清理：取消即终态摘除
+  td_task_drain_ui_resumes();
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(td_task_state(bw2) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_bridge_lookup(h, TD_EVENT_TTS_STOPPED, NULL) == NULL);
+  td_task_finish(bw2);
+
+  // C. 句柄隔离：另一句柄的 onStop 不完成本句柄的桥等待者；回退
+  //    到活动句柄（handle 0）的 onStop 才完成。
+  void* bt3 = td_bridge_next_tts_stop(h);
+  void* bw3 = e4_suspend_ptr_waiter(bt3, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  g_fake_tts_id_override = stop_id;
+  td_on_tts_stop(env, NULL, (int64_t)(intptr_t)h_other, FAKE_TTS_ID_JSTR,
+                 1);
+  CHECK(td_task_state(bt3) == TD_TASK_STATE_PENDING);
+  CHECK(g_e4_wait_runs == 1);
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);  // 回退到 h
+  CHECK(td_task_state(bt3) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result != NULL &&
+        td_string_eq((const TdString*)g_e4_wait_result, &want_id) == 1);
+  td_task_finish(bw3);
+  g_fake_tts_id_override = NULL;
+
+  // D. 已取消的桥等待者不被 onStop 完成（E6 终态摘除是主路径）。
+  void* bt4 = td_bridge_next_tts_stop(h);
+  void* bw4 = e4_suspend_ptr_waiter(bt4, e4_entry_wait_ptr);
+  CHECK(td_task_cancel(bt4) == 1);
+  td_task_drain_ui_resumes();
+  CHECK(td_task_state(bw4) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_bridge_lookup(h, TD_EVENT_TTS_STOPPED, NULL) == NULL);
+  g_fake_tts_id_override = stop_id;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(td_task_state(bt4) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(bw4);
+  g_fake_tts_id_override = NULL;
+
+  // E. env 为 NULL：无操作，不崩溃，桥等待者仍挂起；NULL 句柄不建任务。
+  void* bt5 = td_bridge_next_tts_stop(h);
+  void* bw5 = e4_suspend_ptr_waiter(bt5, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  td_on_tts_stop(NULL, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(td_task_state(bt5) == TD_TASK_STATE_PENDING);
+  CHECK(g_e4_wait_runs == 1);
+  CHECK(td_bridge_next_tts_stop(NULL) == NULL);
+  CHECK(td_task_cancel(bt5) == 1);  // 清理
+  td_task_drain_ui_resumes();
+  CHECK(td_task_state(bw5) == TD_TASK_STATE_CANCELLED);
+  td_task_finish(bw5);
+
+  g_fake_tts_id_override = NULL;
+  td_set_activity_handle(NULL);
+  td_test_reset_bridge();
   td_test_reset_tts();
   td_test_reset_tasks();
 }
@@ -8561,6 +9204,9 @@ int main(void) {
   test_coro_task_group_c8();  // 第 4 阶段 C8：任务组
   test_coro_permission_task_c9();  // 第 4 阶段 C9：权限任务形态
   test_coro_tts_task_c10();  // 第 4 阶段 C10：TTS 任务形态
+  test_coro_notify_task_b1_1();  // 第 4 阶段 B1-1：通知任务形态
+  test_coro_tts_stop_event_b1_2();  // 第 4 阶段 B1-2：语音朗读停止事件（事件块，19 号）
+  test_coro_tts_stop_bridge_b1_3();  // 第 4 阶段 B1-3：语音朗读停止事件（桥方法）
   test_coro_task_registry_dint104();  // D-INT-104：登记表句柄命名空间 + TTS onStop
   test_coro_task_event_c13();  // 第 4 阶段 C13：任务事件通用转发
   test_bridge_waiter_table_e3();  // 第 4 阶段 E3：桥等待者表
@@ -8574,7 +9220,8 @@ int main(void) {
     dup2(errfd, STDERR_FILENO);
     close(errfd);
   }
-  char logbuf[131072];  // E3：日志已超 64KB（桥表满行在尾部），须 128KB
+  char logbuf[262144];  // E3：日志已超 64KB（桥表满行在尾部），须 128KB；
+  // 第 4 阶段 B1-1：通知单测的日志使总量超 128KB（138KB），再扩到 256KB
   size_t n = 0;
   FILE* f = fopen("/tmp/td_runtime_test.log", "r");
   if (f != NULL) {

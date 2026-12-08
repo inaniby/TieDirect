@@ -120,7 +120,8 @@ enum TdActivityEvent {
   TD_EVENT_TTS_START = 15,        // 语音朗读开始
   TD_EVENT_TTS_DONE = 16,         // 语音朗读完成
   TD_EVENT_TTS_ERROR = 17,        // 语音朗读失败
-  TD_EVENT_OVERLAY_TOUCH = 18     // 悬浮窗触摸
+  TD_EVENT_OVERLAY_TOUCH = 18,    // 悬浮窗触摸
+  TD_EVENT_TTS_STOPPED = 19       // 语音朗读停止（第 4 阶段 B1-2；S4-B1-N2）
 };
 
 // Event registration / firing (§4.7, §3.8 #2). Stage-2 real dispatch
@@ -411,7 +412,9 @@ unsigned char td_on_key_event(void* env, void* clazz, int64_t handle,
 //   td_on_tts_init(env, clazz, handle, status)
 //   td_on_tts_start/done/error(env, clazz, handle, utterance_id)
 //   td_on_tts_stop(env, clazz, handle, utterance_id, interrupted)
-//     （D-INT-104：话语被停止，无用户事件，只做任务分发）
+//     （D-INT-104：话语被停止，只做任务分发；第 4 阶段 B1-2：
+//     另发 19 号用户事件 语音朗读停止(话语编号)，任务分发在先、
+//     事件分发在后）
 //   td_on_overlay_touch(env, clazz, handle, view, event)
 // JS-interface forwarders run on the WebView JS thread, not the main
 // thread: their bodies must never touch UI directly (design §4.3).
@@ -832,15 +835,15 @@ int32_t td_task_on_ui_thread(void);
 //     入队不执行段，排空由调用点（td_event_fire）条件触发——本函数
 //     内绝不排空（R-E2 两段分离）。
 //   td_bridge_next_key_down / _key_up / _touch_down / _touch_up /
-//     _broadcast / _page_finished：6 个桥入口（每桥方法一个 C 入口，
-//     入口即知事件号与结果种别；设计稿 §3.3，与
+//     _broadcast / _page_finished / _tts_stop：7 个桥入口（每桥方法
+//     一个 C 入口，入口即知事件号与结果种别；设计稿 §3.3，与
 //     td_request_permission_task 同款顺序）：建占位任务（归属按
 //     S4-C3 (a1) 以调用点当前线程为准）→ 登记进桥表（满 → 任务立即
 //     以通用码 1 失败，返回任务）→ 广播桥查动作是否已注册接收器
 //     （td_receiver_lookup；未注册 → 摘除条目、任务立即以通用码 1
 //     失败，返回任务）→ 返回任务。handle 为 NULL 时返回 NULL（不建
 //     任务；C9 同款）。下一次网页加载完毕 登记时 fail_event 置
-//     TD_EVENT_PAGE_ERROR（E7 成对事件），其余 5 个入口的 fail_event
+//     TD_EVENT_PAGE_ERROR（E7 成对事件），其余 6 个入口的 fail_event
 //     为空（0）。完成路径是 E4 的事：本项入口内不写完成逻辑。
 //   td_test_reset_bridge()：测试专用复位：清空桥表（并清各任务的
 //     bridge_registered 标志）；不碰 td_task_registry。
@@ -849,7 +852,8 @@ typedef enum {
   TD_BRIDGE_RESULT_INT = 1,       // 按键按下/抬起：结果即按键码（整数）
   TD_BRIDGE_RESULT_TOUCH = 2,     // 触摸按下/抬起：触摸结果（E5 构造）
   TD_BRIDGE_RESULT_BROADCAST = 3, // 获得广播：广播结果（E5 构造）
-  TD_BRIDGE_RESULT_TEXT = 4       // 网页加载完毕：结果即网址（文本）
+  TD_BRIDGE_RESULT_TEXT = 4       // 网页加载完毕：结果即网址（文本）；
+                                  // 语音朗读停止：结果即话语编号（文本）
 } TdBridgeResultKind;
 int td_bridge_register(void* handle, int32_t event_no,
                        const TdString* filter, void* task,
@@ -864,6 +868,7 @@ void* td_bridge_next_touch_down(void* handle);
 void* td_bridge_next_touch_up(void* handle);
 void* td_bridge_next_broadcast(void* handle, const TdString* action);
 void* td_bridge_next_page_finished(void* handle);
+void* td_bridge_next_tts_stop(void* handle);
 void td_test_reset_bridge(void);
 
 // 第 4 阶段 E5：事件 → 任务桥——结果构造（设计稿 §3.2/§5.3；决策
@@ -984,6 +989,29 @@ void td_task_dispatch_tts_done(int64_t utterance_seq);
 void td_task_dispatch_tts_error(int64_t utterance_seq);
 void td_task_dispatch_tts_stop(int64_t utterance_seq);
 void td_test_reset_tts(void);
+
+// 第 4 阶段 B1-1：通知任务形态（设计稿 §3；决策 S4-B1-1 (a)、
+// S4-B1-4 (a)、S4-B1-5 (a)、S4-B1-8 (a)；运行时契约见 DEVIATIONS.md
+// D-81）。
+//
+//   td_notify_post_task(handle, title, body) -> 任务<空>：`活动` 上
+//     `发送通知(标题: 文本, 正文: 文本)` 的内置实现（操作数 [接收者,
+//     标题, 正文]；无事件号/请求码）。建平台任务 → 同步发送 → 成功
+//     即以空完成（位模式 0）、失败即任务失败；不登记（无后续回调，
+//     故不进 td_task_registry）。发送在调用线程执行，不另起线程、
+//     不进工作池。失败码：-1 未授权（SDK >= 33 且
+//     POST_NOTIFICATIONS 未授予；与取消码 -1 以任务状态区分，见
+//     D-72 同款规则）、-2 频道未建（createNotificationChannel 调用
+//     失败）、其余失败一律通用码 1。SDK < 33 时跳过权限检查直接发送
+//     （API 26–32 无此运行时权限）；SDK 读不到时按 >= 33 处理
+//     （fail-closed：多查一次权限）。固定默认渠道（id
+//     tiedirect-default，名 通知，重要度 3，首次发送自动创建）与固定
+//     通知 id 1（同 id 覆盖）；小图标为框架 drawable
+//     android.R$drawable.ic_dialog_info（运行时 JNI 解析）；发送不自
+//     动申请权限、不追踪点击。DEX 零改动（全走 JNI）。handle/title/
+//     body 为 NULL 时返回 NULL（不建任务）。
+void* td_notify_post_task(void* handle, const TdString* title,
+                          const TdString* body);
 
 // 第 4 阶段 C8：任务组（设计稿 §3.3、§12 C8 行；决策 S4-C4 (a)、
 // S4-C12 (a1)+(b1)；运行时契约见 DEVIATIONS.md D-66）。

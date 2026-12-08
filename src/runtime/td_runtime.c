@@ -177,6 +177,16 @@ enum {
   // Object first) and cross-checked by the backend's
   // CallStaticIntMethodA == 1048 (131*8).
   TD_JNI_IDX_CALL_STATIC_OBJECT_METHOD = 114,
+  // 第 4 阶段 B1-1：静态字段读（通知的 SDK 判定与小图标解析用）。
+  // 槽位按 NDK sysroot jni.h 的 JNINativeInterface_ 顺序核对：
+  // CallStaticVoidMethod 141（每型 3 槽：Method/MethodV/MethodA），
+  // 其后 GetStaticFieldID 144、GetStaticObjectField 145、
+  // GetStaticBooleanField 146、GetStaticByteField 147、
+  // GetStaticCharField 148、GetStaticShortField 149、
+  // GetStaticIntField 150（与本文件既有的 GetFieldID 94 /
+  // GetIntField 100 同款按型排布；另见 tests/runtime 的 fake 槽位）。
+  TD_JNI_IDX_GET_STATIC_FIELD_ID = 144,
+  TD_JNI_IDX_GET_STATIC_INT_FIELD = 150,
   TD_JNI_IDX_CALL_OBJECT_METHOD = 34,
   TD_JNI_IDX_CALL_BOOLEAN_METHOD = 37,
   TD_JNI_IDX_CALL_INT_METHOD = 49,
@@ -799,6 +809,24 @@ static void* td_jni_get_static_method_id(void* env, void* clazz,
   return f == NULL ? NULL : f(env, clazz, name, sig);
 }
 
+// 第 4 阶段 B1-1：GetStaticFieldID（槽 144）与 GetStaticIntField
+// （槽 150）——读 Build.VERSION.SDK_INT 与
+// android.R$drawable.ic_dialog_info 用（见 td_jni_read_static_int）。
+// 与 td_jni_get_static_method_id 同款固定原型。
+static void* td_jni_get_static_field_id(void* env, void* clazz,
+                                        const char* name, const char* sig) {
+  typedef void* (*Fn)(void*, void*, const char*, const char*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_STATIC_FIELD_ID, Fn);
+  return f == NULL ? NULL : f(env, clazz, name, sig);
+}
+
+static int32_t td_jni_get_static_int_field(void* env, void* clazz,
+                                           void* field) {
+  typedef int32_t (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_GET_STATIC_INT_FIELD, Fn);
+  return f == NULL ? -1 : f(env, clazz, field);
+}
+
 static void* td_jni_get_field_id(void* env, void* clazz, const char* name,
                                  const char* sig) {
   typedef void* (*Fn)(void*, void*, const char*, const char*);
@@ -1018,6 +1046,24 @@ static void* td_jni_new_object_long(void* env, void* clazz, void* method,
   return f == NULL ? NULL : f(env, clazz, method, arg);
 }
 
+// 第 4 阶段 B1-1：NewObject 2 参与 3 参形态（设计稿 §3.5：
+// Notification.Builder(Context, String) 2 参、
+// NotificationChannel(String, CharSequence, int) 3 参）。
+// 与 td_jni_new_object1 同款固定原型调变参 NewObject 入口。
+static void* td_jni_new_object2(void* env, void* clazz, void* method,
+                                void* arg0, void* arg1) {
+  typedef void* (*Fn)(void*, void*, void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_NEW_OBJECT, Fn);
+  return f == NULL ? NULL : f(env, clazz, method, arg0, arg1);
+}
+
+static void* td_jni_new_object3(void* env, void* clazz, void* method,
+                                void* arg0, void* arg1, int32_t arg2) {
+  typedef void* (*Fn)(void*, void*, void*, void*, void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_NEW_OBJECT, Fn);
+  return f == NULL ? NULL : f(env, clazz, method, arg0, arg1, arg2);
+}
+
 static void* td_jni_new_object_array(void* env, int32_t len,
                                      void* elem_class, void* init) {
   typedef void* (*Fn)(void*, int32_t, void*, void*);
@@ -1097,6 +1143,18 @@ static void td_jni_call_void_method1(void* env, void* obj, void* method,
   if (f != NULL) f(env, obj, method, arg0);
 }
 
+// 第 4 阶段 B1-1：void 方法 (int, Object) 形态
+// （NotificationManager.notify(int, Notification)——设计稿 §3.5：
+// 现有 td_jni_call_void_method 是 (void*, int32) 顺序，与 (int,
+// Object) 的寄存器顺序不符，不可复用，须新助手）。
+static void td_jni_call_void_method_int_object(void* env, void* obj,
+                                              void* method, int32_t arg0,
+                                              void* arg1) {
+  typedef void (*Fn)(void*, void*, void*, int32_t, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_VOID_METHOD, Fn);
+  if (f != NULL) f(env, obj, method, arg0, arg1);
+}
+
 static void* td_jni_call_object_method2(void* env, void* obj, void* method,
                                         void* arg0, void* arg1) {
   typedef void* (*Fn)(void*, void*, void*, void*, void*);
@@ -1121,6 +1179,18 @@ static void* td_jni_call_object_method3(void* env, void* obj, void* method,
 static void* td_jni_call_object_method1(void* env, void* obj, void* method,
                                         void* arg0) {
   typedef void* (*Fn)(void*, void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_OBJECT_METHOD, Fn);
+  return f == NULL ? NULL : f(env, obj, method, arg0);
+}
+
+// 第 4 阶段 B1-1：单 int 实参的对象返回调用
+// （Notification.Builder.setSmallIcon(int) 返 Builder——返回对象型，
+// 故走 CallObjectMethod 而非 CallVoidMethod；设计稿 §3.5 称
+// setSmallIcon“复用现有助手”，但现有助手无 (int) 形态，见
+// DEVIATIONS.md D-81）。返回值由调用方视作 Builder 续调或删局部引用。
+static void* td_jni_call_object_method_int(void* env, void* obj,
+                                           void* method, int32_t arg0) {
+  typedef void* (*Fn)(void*, void*, void*, int32_t);
   Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_OBJECT_METHOD, Fn);
   return f == NULL ? NULL : f(env, obj, method, arg0);
 }
@@ -3243,19 +3313,30 @@ void td_on_tts_error(void* env, void* clazz, int64_t handle,
 // interrupted 暂只记日志，不进任务状态）。Android 对已开始播放后
 // 被停止/冲掉（QUEUE_FLUSH）的话语只发 onStop、不发 onDone——
 // 无此入口时该话语的任务永挂起、登记条目永泄漏（见
-// td_task_dispatch_tts_stop）。无用户事件（stdlib 无 语音朗读停止
-// 事件，只做任务分发，不调 td_event_fire）；话语编号解析同
-// td_on_tts_done/error（非任务编号回 0，分发跳过）。
+// td_task_dispatch_tts_stop）。
+// 第 4 阶段 B1-2（S4-B1-N2/N3）：另发 19 号用户事件
+// 语音朗读停止(话语编号)——任务分发在先、事件分发在后（任务的
+// 失败先落袋，再跑事件块；桥完成在 td_event_fire 内事件块之后，
+// 与 td_on_tts_done/error 的“事件与任务共存”同款挂接，只是顺序
+// 相反：done/error 是事件先行、任务随后，本处按设计稿 §4.2 取
+// 任务分发 → 事件分发）。取消不产生停止事件：取消只置标志、朗读
+// 继续到 onDone，本函数只在引擎 onStop 到达时被调；任务已终态或
+// 从未建任务时分发丢弃、事件照发（事件与任务独立）。话语编号解析
+// 同 td_on_tts_done/error（非任务编号回 0，分发跳过；事件包仍带
+// 原编号文本）。
 void td_on_tts_stop(void* env, void* clazz, int64_t handle,
                     void* utterance_id, int32_t interrupted) {
   (void)clazz;
-  (void)handle;
   if (env == NULL) return;
   TdString* id_text = td_text_from_jstr(env, utterance_id);
   td_jni_check_exception(env);
   td_log(0, "tts stop %s interrupted=%d",
          id_text != NULL ? id_text->data : "", (int)interrupted);
   td_task_dispatch_tts_stop(td_tts_task_seq_from_id(id_text));
+  TdArray* pack = td_make_pack(1);
+  int64_t* slots = (int64_t*)pack->elems;
+  slots[0] = (int64_t)(intptr_t)id_text;
+  td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_STOPPED, pack);
 }
 
 // 第 4 阶段 C13：任务事件通用转发（设计稿 §9.1；DEVIATIONS.md D-73）。
@@ -4047,6 +4128,456 @@ void td_test_reset_tts(void) {
   pthread_mutex_lock(&g_td_tts_lock);
   g_td_tts_seq = TD_TASK_HANDLE_TTS_BASE;
   pthread_mutex_unlock(&g_td_tts_lock);
+}
+
+// ---------------------------------------------------------------------------
+// 第 4 阶段 B1-1：通知任务形态（设计稿 §3；契约见 DEVIATIONS.md D-81）。
+// ---------------------------------------------------------------------------
+
+// 读一个 int 型静态字段（Build.VERSION.SDK_INT、
+// android.R$drawable.ic_dialog_info）：FindClass → GetStaticFieldID
+// ("I") → GetStaticIntField。任一步失败（类/字段不存在、JNI 槽缺失、
+// 挂起异常）返 -1——SDK_INT 与框架 drawable id 永不为 -1，故 -1 可作
+// “未知”哨兵。失败一律先 ExceptionDescribe 再 clear
+// （td_jni_failed / td_jni_check_exception_logged 的口径，D-INT-45
+// 以来的规矩），记 td_log 错误行。
+static int32_t td_jni_read_static_int(void* env, const char* class_name,
+                                      const char* field_name) {
+  void* cls = td_jni_find_class(env, class_name);
+  if (td_jni_failed(env, cls, "FindClass (static int field)")) return -1;
+  void* fid = td_jni_get_static_field_id(env, cls, field_name, "I");
+  if (td_jni_failed(env, fid, "GetStaticFieldID")) {
+    td_jni_delete_local_ref(env, cls);
+    return -1;
+  }
+  int32_t value = td_jni_get_static_int_field(env, cls, fid);
+  if (td_jni_check_exception_logged(env, "GetStaticIntField")) {
+    td_jni_delete_local_ref(env, cls);
+    return -1;
+  }
+  td_jni_delete_local_ref(env, cls);
+  return value;
+}
+
+void* td_notify_post_task(void* handle, const TdString* title,
+                          const TdString* body) {
+  if (handle == NULL || title == NULL || body == NULL) return NULL;
+  // 建平台任务 → 同步发送 → 成功完成 / 失败（-1/-2/1）。不登记——
+  // 发送是同步完成，没有后续回调来完成它，故不进 td_task_registry
+  // （与权限“已授予同步完成”路径同款，见 D-81）。
+  void* task = td_task_new_platform();
+  if (task == NULL) return NULL;
+  void* env = td_jni_env();
+  if (env == NULL) {
+    td_log(1, "notify post: no JNIEnv");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* activity = td_activity_jobject();
+  if (activity == NULL) {
+    td_log(1, "notify post: no activity");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  // SDK >= 33 才查 POST_NOTIFICATIONS（设计稿 §3.4）：API 26–32 无此
+  // 运行时权限，checkSelfPermission 对不存在的权限名返 DENIED，会误
+  // 判。SDK 读不到（-1）时按 >= 33 处理——宁可多查一次权限，不在未
+  // 知 SDK 上无校验发送。未授予时任务立即以 -1 失败（与取消码 -1 以
+  // 任务状态区分，D-72 同款规则）；查不出去（缓存空、抛异常）时以
+  // 通用码 1 失败。
+  int32_t sdk =
+      td_jni_read_static_int(env, "android/os/Build$VERSION", "SDK_INT");
+  if (sdk < 0 || sdk >= 33) {
+    void* check_mid =
+        td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION);
+    if (check_mid == NULL) {
+      td_log(1, "notify post: no JNI bindings (check permission cache "
+                "empty)");
+      td_task_fail(task, 1, NULL);
+      return task;
+    }
+    void* perm_jstr = td_jni_new_string_utf(
+        env, "android.permission.POST_NOTIFICATIONS");
+    if (td_jni_failed(env, perm_jstr,
+                      "NewStringUTF (notify permission)")) {
+      td_task_fail(task, 1, NULL);
+      return task;
+    }
+    // td_check_permission 同款调用形态：PERMISSION_GRANTED == 0；
+    // 抛异常时按 DENIED 计（fail-closed，见 td_check_permission）。
+    int32_t granted = td_jni_call_int_method(env, activity, check_mid,
+                                             perm_jstr);
+    if (td_jni_check_exception(env)) granted = 1;
+    td_jni_delete_local_ref(env, perm_jstr);
+    if (granted != 0) {
+      td_log(1, "notify post: not authorized (POST_NOTIFICATIONS denied)");
+      td_task_fail(task, -1, NULL);
+      return task;
+    }
+  }
+  char* title_bytes = td_cstr_from_td(title);
+  char* body_bytes = td_cstr_from_td(body);
+  if (title_bytes == NULL || body_bytes == NULL) {
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: bad title/body string");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  // NotificationManager：Activity.getSystemService("notification")。
+  void* activity_cls = td_jni_get_object_class(env, activity);
+  if (td_jni_failed(env, activity_cls, "GetObjectClass (activity)")) {
+    free(title_bytes);
+    free(body_bytes);
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* service_mid = td_jni_get_method_id(
+      env, activity_cls, "getSystemService",
+      "(Ljava/lang/String;)Ljava/lang/Object;");
+  if (td_jni_failed(env, service_mid,
+                    "GetMethodID Context.getSystemService")) {
+    td_jni_delete_local_ref(env, activity_cls);
+    free(title_bytes);
+    free(body_bytes);
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  td_jni_delete_local_ref(env, activity_cls);
+  void* service_name = td_jni_new_string_utf(env, "notification");
+  if (td_jni_failed(env, service_name,
+                    "NewStringUTF (notification service)")) {
+    free(title_bytes);
+    free(body_bytes);
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* manager =
+      td_jni_call_object_method1(env, activity, service_mid, service_name);
+  td_jni_delete_local_ref(env, service_name);
+  if (td_jni_failed(env, manager,
+                    "Context.getSystemService(notification)")) {
+    free(title_bytes);
+    free(body_bytes);
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  // 固定默认渠道（设计稿 §3.3）：id tiedirect-default，名 通知，
+  // 重要度 IMPORTANCE_DEFAULT = 3，首次发送时自动创建。频道创建调用
+  // 失败（类/构造/调用任一步）时任务以 -2 失败。
+  void* channel_cls =
+      td_jni_find_class(env, "android/app/NotificationChannel");
+  if (td_jni_failed(env, channel_cls, "FindClass NotificationChannel")) {
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: channel class missing");
+    td_task_fail(task, -2, NULL);
+    return task;
+  }
+  void* channel_ctor = td_jni_get_method_id(
+      env, channel_cls, "<init>",
+      "(Ljava/lang/String;Ljava/lang/CharSequence;I)V");
+  if (td_jni_failed(env, channel_ctor,
+                    "GetMethodID NotificationChannel.<init>")) {
+    td_jni_delete_local_ref(env, channel_cls);
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: channel constructor missing");
+    td_task_fail(task, -2, NULL);
+    return task;
+  }
+  void* channel_id = td_jni_new_string_utf(env, "tiedirect-default");
+  void* channel_name = td_jni_new_string_utf(env, "通知");
+  if (td_jni_failed(env, channel_id,
+                    "NewStringUTF (notification channel id)") ||
+      td_jni_failed(env, channel_name,
+                    "NewStringUTF (notification channel name)")) {
+    if (channel_id != NULL) td_jni_delete_local_ref(env, channel_id);
+    if (channel_name != NULL) td_jni_delete_local_ref(env, channel_name);
+    td_jni_delete_local_ref(env, channel_cls);
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: channel strings failed");
+    td_task_fail(task, -2, NULL);
+    return task;
+  }
+  void* channel = td_jni_new_object3(env, channel_cls, channel_ctor,
+                                     channel_id, channel_name, 3);
+  td_jni_delete_local_ref(env, channel_id);
+  td_jni_delete_local_ref(env, channel_name);
+  td_jni_delete_local_ref(env, channel_cls);
+  if (td_jni_failed(env, channel, "NewObject NotificationChannel")) {
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: channel construction failed");
+    td_task_fail(task, -2, NULL);
+    return task;
+  }
+  void* manager_cls = td_jni_get_object_class(env, manager);
+  if (td_jni_failed(env, manager_cls,
+                    "GetObjectClass (NotificationManager)")) {
+    td_jni_delete_local_ref(env, channel);
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: manager class missing");
+    td_task_fail(task, -2, NULL);
+    return task;
+  }
+  void* create_mid = td_jni_get_method_id(
+      env, manager_cls, "createNotificationChannel",
+      "(Landroid/app/NotificationChannel;)V");
+  if (td_jni_failed(env, create_mid,
+                    "GetMethodID createNotificationChannel")) {
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, channel);
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: createNotificationChannel missing");
+    td_task_fail(task, -2, NULL);
+    return task;
+  }
+  td_jni_call_void_method1(env, manager, create_mid, channel);
+  td_jni_delete_local_ref(env, channel);
+  if (td_jni_check_exception_logged(env, "createNotificationChannel")) {
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: createNotificationChannel failed");
+    td_task_fail(task, -2, NULL);
+    return task;
+  }
+  // 小图标：框架 drawable android.R$drawable.ic_dialog_info，运行时
+  // JNI 解析（设计稿 §3.3；S4-B1-8 (a)）。解析失败时以通用码 1
+  // 失败——无有效小图标时 notify() 会抛 IllegalArgumentException，
+  // 不如在解析点就失败。
+  int32_t icon =
+      td_jni_read_static_int(env, "android/R$drawable", "ic_dialog_info");
+  if (icon < 0) {
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: cannot resolve ic_dialog_info");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  // Notification.Builder(活动, "tiedirect-default")，标题 + 正文只含
+  // 文本；build() 后 notify(1, notification)（固定通知 id 1，同 id
+  // 覆盖旧通知）。Builder 构造/填充/build/notify 任一步失败时以通用
+  // 码 1 失败。
+  void* builder_cls =
+      td_jni_find_class(env, "android/app/Notification$Builder");
+  if (td_jni_failed(env, builder_cls, "FindClass Notification$Builder")) {
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: builder class missing");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* builder_ctor = td_jni_get_method_id(
+      env, builder_cls, "<init>",
+      "(Landroid/content/Context;Ljava/lang/String;)V");
+  if (td_jni_failed(env, builder_ctor,
+                    "GetMethodID Notification.Builder.<init>")) {
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: builder constructor missing");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* builder_channel_id =
+      td_jni_new_string_utf(env, "tiedirect-default");
+  if (td_jni_failed(env, builder_channel_id,
+                    "NewStringUTF (builder channel id)")) {
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: builder channel id failed");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* builder = td_jni_new_object2(env, builder_cls, builder_ctor,
+                                     activity, builder_channel_id);
+  td_jni_delete_local_ref(env, builder_channel_id);
+  if (td_jni_failed(env, builder, "NewObject Notification.Builder")) {
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    free(title_bytes);
+    free(body_bytes);
+    td_log(1, "notify post: builder construction failed");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* title_jstr = td_jni_new_string_utf(env, title_bytes);
+  void* body_jstr = td_jni_new_string_utf(env, body_bytes);
+  free(title_bytes);
+  free(body_bytes);
+  if (td_jni_failed(env, title_jstr, "NewStringUTF (notify title)") ||
+      td_jni_failed(env, body_jstr, "NewStringUTF (notify body)")) {
+    if (title_jstr != NULL) td_jni_delete_local_ref(env, title_jstr);
+    if (body_jstr != NULL) td_jni_delete_local_ref(env, body_jstr);
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: title/body strings failed");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* title_mid = td_jni_get_method_id(
+      env, builder_cls, "setContentTitle",
+      "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;");
+  if (td_jni_failed(env, title_mid, "GetMethodID setContentTitle")) {
+    td_jni_delete_local_ref(env, title_jstr);
+    td_jni_delete_local_ref(env, body_jstr);
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: setContentTitle missing");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* title_ret =
+      td_jni_call_object_method1(env, builder, title_mid, title_jstr);
+  if (td_jni_failed(env, title_ret, "Builder.setContentTitle")) {
+    td_jni_delete_local_ref(env, title_jstr);
+    td_jni_delete_local_ref(env, body_jstr);
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: setContentTitle failed");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  if (title_ret != NULL) td_jni_delete_local_ref(env, title_ret);
+  void* body_mid = td_jni_get_method_id(
+      env, builder_cls, "setContentText",
+      "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;");
+  if (td_jni_failed(env, body_mid, "GetMethodID setContentText")) {
+    td_jni_delete_local_ref(env, title_jstr);
+    td_jni_delete_local_ref(env, body_jstr);
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: setContentText missing");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* body_ret =
+      td_jni_call_object_method1(env, builder, body_mid, body_jstr);
+  if (td_jni_failed(env, body_ret, "Builder.setContentText")) {
+    td_jni_delete_local_ref(env, title_jstr);
+    td_jni_delete_local_ref(env, body_jstr);
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: setContentText failed");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  if (body_ret != NULL) td_jni_delete_local_ref(env, body_ret);
+  td_jni_delete_local_ref(env, title_jstr);
+  td_jni_delete_local_ref(env, body_jstr);
+  void* icon_mid = td_jni_get_method_id(
+      env, builder_cls, "setSmallIcon",
+      "(I)Landroid/app/Notification$Builder;");
+  if (td_jni_failed(env, icon_mid, "GetMethodID setSmallIcon")) {
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: setSmallIcon missing");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* icon_ret =
+      td_jni_call_object_method_int(env, builder, icon_mid, icon);
+  if (td_jni_failed(env, icon_ret, "Builder.setSmallIcon")) {
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: setSmallIcon failed");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  if (icon_ret != NULL) td_jni_delete_local_ref(env, icon_ret);
+  void* build_mid = td_jni_get_method_id(
+      env, builder_cls, "build", "()Landroid/app/Notification;");
+  if (td_jni_failed(env, build_mid, "GetMethodID Notification.build")) {
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: build missing");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* notification =
+      td_jni_call_object_method(env, builder, build_mid);
+  if (td_jni_failed(env, notification, "Builder.build")) {
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: build failed");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  void* notify_mid = td_jni_get_method_id(
+      env, manager_cls, "notify", "(ILandroid/app/Notification;)V");
+  if (td_jni_failed(env, notify_mid, "GetMethodID NotificationManager.notify")) {
+    td_jni_delete_local_ref(env, notification);
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: notify missing");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  td_jni_call_void_method_int_object(env, manager, notify_mid, 1,
+                                     notification);
+  if (td_jni_check_exception_logged(env, "NotificationManager.notify")) {
+    td_jni_delete_local_ref(env, notification);
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_jni_delete_local_ref(env, manager_cls);
+    td_jni_delete_local_ref(env, manager);
+    td_log(1, "notify post: notify failed");
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  td_jni_delete_local_ref(env, notification);
+  td_jni_delete_local_ref(env, builder);
+  td_jni_delete_local_ref(env, builder_cls);
+  td_jni_delete_local_ref(env, manager_cls);
+  td_jni_delete_local_ref(env, manager);
+  // 发送完成即完成（设计稿 §3.1/§3.5）：`notify()` 未抛错即任务完成
+  // （空 的位模式 0）；不追踪点击。发送在调用线程执行，不另起线程、
+  // 不进工作池。
+  td_log(0, "notify posted");
+  td_task_complete_with_result(task, 0);
+  return task;
 }
 
 int32_t td_check_permission(const TdString* permission) {
@@ -6274,7 +6805,7 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
   return completed;
 }
 
-// 6 个桥入口的公共登记段（设计稿 §5.2 步骤 1–2，与
+// 7 个桥入口的公共登记段（设计稿 §5.2 步骤 1–2，与
 // td_request_permission_task 同款顺序）：建占位任务（归属按 S4-C3
 // (a1) 以调用点当前线程为准，td_task_new_platform 同款）→ 登记进
 // 桥表。满表时任务立即以通用码 1 失败（C9 先例：登记失败 → 任务失
@@ -6341,6 +6872,17 @@ void* td_bridge_next_page_finished(void* handle) {
   return td_bridge_next_register(handle, TD_EVENT_PAGE_FINISHED, NULL,
                                  TD_BRIDGE_RESULT_TEXT,
                                  TD_EVENT_PAGE_ERROR);
+}
+
+void* td_bridge_next_tts_stop(void* handle) {
+  // 第 4 阶段 B1-3（S4-B1-2 (c)）：语音朗读停止的桥入口——以
+  // (handle, 19, filter=NULL) 登记，单字段事件直接返话语编号文本
+  // （TD_BRIDGE_RESULT_TEXT，复用 td_bridge_result_page 的位模式
+  // 直返）；无失败事件（fail_event = 0，只响应成功事件）；完成
+  // 路径是 E4 的事：本函数内不写完成逻辑（完成由 td_on_tts_stop
+  // 经 td_event_fire → td_bridge_complete 触发）。
+  return td_bridge_next_register(handle, TD_EVENT_TTS_STOPPED, NULL,
+                                 TD_BRIDGE_RESULT_TEXT, 0);
 }
 
 // ---------------------------------------------------------------------------

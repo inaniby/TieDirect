@@ -714,7 +714,7 @@ void test_text_output_static_stdlib() {
 }
 
 // W5/W6: 活动权限/广播方法决议为 CallBuiltin（设计 §3.1/§1.2.8）。
-// stdlib 活动.t 形态：@虚拟事件 18 个（声明顺序即事件号 1..18，
+// stdlib 活动.t 形态：@虚拟事件 19 个（声明顺序即事件号 1..19，
 // 设计 §7.1）+ 六个占位方法。Intent 替身：真实 stdlib 在 Intent.t
 // （包 android.content）声明；本夹具只用一个包，借同名空类使意图
 // 参数类型可决议。
@@ -773,6 +773,9 @@ static AstCompilationUnit* permission_lib_unit(Builder& b) {
        params_of(b.param("动作", b.tref("整数")),
                  b.param("x", b.tref("整数")),
                  b.param("y", b.tref("整数"))));
+  // 第 4 阶段 B1-2：19 号事件 语音朗读停止(话语编号: 文本)
+  //（S4-B1-N2；stdlib/活动.t 同形，声明顺序接在悬浮窗触摸之后）。
+  virt("语音朗读停止", params_of(b.param("话语编号", b.tref("文本"))));
   auto perm_method = [&](const std::string& name) {
     MethodDecl* m = b.method(
         name,
@@ -888,8 +891,8 @@ void test_permission_builtins_non_activity() {
         r.ok ? "no error" : dump_diags(r.diags));
 }
 
-// 第 3 段 W6：18 个事件的事件号与运行时 TdActivityEvent 常量对照
-// （设计 §7.1 顺序，1..18；事件号 = 声明顺序，见 Sema
+// 第 3 段 W6：19 个事件的事件号与运行时 TdActivityEvent 常量对照
+// （设计 §7.1 顺序，1..19；事件号 = 声明顺序，见 Sema
 // event_number_in_chain）。
 void test_w6_event_numbers() {
   Builder b;
@@ -915,6 +918,7 @@ void test_w6_event_numbers() {
       {"网页加载完毕", 10}, {"网页加载失败", 11}, {"网页加载进度", 12},
       {"网页脚本弹窗", 13}, {"语音合成就绪", 14}, {"语音朗读开始", 15},
       {"语音朗读完成", 16}, {"语音朗读失败", 17}, {"悬浮窗触摸", 18},
+      {"语音朗读停止", 19},
   };
   for (const auto& kv : kEvents) {
     if (!ok) break;
@@ -929,7 +933,8 @@ void test_w6_event_numbers() {
     const Symbol* win = table.lookup_class("示例.演示.主窗口");
     ok = win != nullptr &&
          table.event_number_in_chain(win, "获得返回数据") == 3 &&
-         table.event_number_in_chain(win, "悬浮窗触摸") == 18;
+         table.event_number_in_chain(win, "悬浮窗触摸") == 18 &&
+         table.event_number_in_chain(win, "语音朗读停止") == 19;
   }
   check(ok, "w6_event_numbers",
         r.ok ? "event number mismatch" : dump_diags(r.diags));
@@ -2046,7 +2051,7 @@ void test_permission_task_wrong_expected_301() {
 //
 // bridge_lib_unit：permission_task_lib_unit（活动 + Intent 替身 +
 // 任务<T> + 请求权限两形态）之上补两结果类 触摸结果/广播结果
-// （stdlib/桥接.t 同形：只含字段、无方法）与 6 个桥占位方法
+// （stdlib/桥接.t 同形：只含字段、无方法）与 7 个桥占位方法
 // （stdlib/活动.t 同形）。E1 只做声明：调用按普通占位方法决议、
 // 类型为 任务<T>；决议到 CallBuiltin td_bridge_next_* 是 E2 的事，
 // 由 test_bridge_next_builtin_names 断言 is_builtin_call /
@@ -2077,6 +2082,9 @@ AstCompilationUnit* bridge_lib_unit(Builder& b) {
         params_of(b.param("动作", b.tref("文本"))),
         task_tref(b, "广播结果"));
     add("下一次网页加载完毕", {}, task_tref(b, "文本"));
+    // 第 4 阶段 B1-3：语音朗读停止的桥方法（stdlib/活动.t 同形；
+    // 单字段事件直接返话语编号文本）。
+    add("下一次语音朗读停止", {}, task_tref(b, "文本"));
   }
   return cu_lib;
 }
@@ -2220,6 +2228,35 @@ void test_bridge_next_page_finished_await_ok() {
         "bridge_next_page_finished_await_type", "await did not produce 文本");
 }
 
+void test_bridge_next_tts_stop_await_ok() {
+  // 第 4 阶段 B1-3 正向：`等待 下一次语音朗读停止()` 产出 文本
+  // （话语编号）；调用本身类型为 任务<文本>（单字段事件直接返载荷
+  // 类型，设计稿 §4.1；S4-B1-2 (c)）。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* call = b.call(nullptr, "下一次语音朗读停止", {});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = call;
+  body.push_back(b.var_decl("编号", b.tref("文本"), await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_next_tts_stop_await_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(call) != nullptr &&
+            expr_type(call)->to_string() == "任务<文本>",
+        "bridge_next_tts_stop_type",
+        "下一次语音朗读停止 not 任务<文本>");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "文本",
+        "bridge_next_tts_stop_await_type", "await did not produce 文本");
+}
+
 void test_bridge_next_typed_var_ok() {
   // E1 正向：任务<触摸结果> 变量初值取桥方法；存下任务再 `等待` 它
   // 产出 触摸结果（先存后等形态，与 请求权限 任务形态同款）。
@@ -2298,7 +2335,7 @@ void test_bridge_next_non_activity_301() {
 // 与 td_request_permission_task / td_tts_speak_task 同款）。---
 
 void test_bridge_next_builtin_names() {
-  // E2 正向：6 个桥方法调用决议为 CallBuiltin，is_builtin_call 为真
+  // E2 正向：7 个桥方法调用决议为 CallBuiltin，is_builtin_call 为真
   // 且 builtin_name 各为 td_bridge_next_*；调用类型仍为 任务<T>
   //（E1 的类型断言仍覆盖，此处只钉内置名）。
   Builder b;
@@ -2318,6 +2355,10 @@ void test_bridge_next_builtin_names() {
   body.push_back(b.var_decl("t5", task_tref(b, "广播结果"), broadcast));
   auto* page = b.call(nullptr, "下一次网页加载完毕", {});
   body.push_back(b.var_decl("t6", task_tref(b, "文本"), page));
+  // 第 4 阶段 B1-3：语音朗读停止的桥方法决议为 CallBuiltin
+  // td_bridge_next_tts_stop，类型为 任务<文本>。
+  auto* tts_stop = b.call(nullptr, "下一次语音朗读停止", {});
+  body.push_back(b.var_decl("t7", task_tref(b, "文本"), tts_stop));
   body.push_back(b.ret());
   c->members.push_back(
       async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
@@ -2345,6 +2386,9 @@ void test_bridge_next_builtin_names() {
             page->builtin_name == "td_bridge_next_page_finished",
         "bridge_next_page_finished_builtin",
         "not td_bridge_next_page_finished");
+  check(tts_stop->is_builtin_call &&
+            tts_stop->builtin_name == "td_bridge_next_tts_stop",
+        "bridge_next_tts_stop_builtin", "not td_bridge_next_tts_stop");
 }
 
 void test_bridge_next_broadcast_non_text_arg_302() {
@@ -2579,6 +2623,104 @@ void test_tts_speak_task_wrong_receiver_301() {
   SemaResult r = run_sema(b, {{cu_lib, "TextToSpeech.t"}, {cu, "主.t"}});
   check(!r.ok && has_code(r.diags, "TD-F-301"),
         "tts_speak_task_wrong_receiver_301", dump_diags(r.diags));
+}
+
+// --- 第 4 阶段 B1-1：通知任务形态（设计稿 §3；D-81）---
+//
+// notify_lib_unit：包 结绳.安卓 的 活动 类，只含占位方法
+// 发送通知(标题: 文本, 正文: 文本): 任务<空> + 泛型类 任务<T>（与
+// stdlib/活动.t 的声明同形）。演示类 主窗口 : 活动，在异步方法里
+// `等待 发送通知("标题", "正文")`。
+AstCompilationUnit* notify_lib_unit(Builder& b) {
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  MethodDecl* m = b.method(
+      "发送通知",
+      params_of(b.param("标题", b.tref("文本")),
+                b.param("正文", b.tref("文本"))),
+      task_tref(b, "空"));
+  m->is_placeholder = true;
+  act->members.push_back(m);
+  cu_lib->classes.push_back(act);
+  cu_lib->classes.push_back(task_class_decl(b));
+  return cu_lib;
+}
+
+void test_notify_task_await_ok() {
+  // B1-1 正向：`等待 发送通知("标题", "正文")` 取任务形态
+  //（td_notify_post_task），`等待` 产出 空。
+  Builder b;
+  AstCompilationUnit* cu_lib = notify_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* notify = b.call(nullptr, "发送通知",
+                        {b.lit_str("标题"), b.lit_str("正文")});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = notify;
+  body.push_back(b.expr_stmt(await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "notify_task_await_ok", r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(notify->is_builtin_call &&
+            notify->builtin_name == "td_notify_post_task",
+        "notify_task_await_builtin", "not notify task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "空",
+        "notify_task_await_type", "await did not produce 空");
+  check(expr_type(notify) != nullptr &&
+            expr_type(notify)->to_string() == "任务<空>",
+        "notify_task_call_type", "call did not produce 任务<空>");
+}
+
+void test_notify_task_typed_var_ok() {
+  // B1-1 正向：任务<空> 变量初值取任务形态；存下任务再 `等待` 它
+  //（先存后等形态，演示页的写法）。
+  Builder b;
+  AstCompilationUnit* cu_lib = notify_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* notify = b.call(nullptr, "发送通知",
+                        {b.lit_str("标题"), b.lit_str("正文")});
+  body.push_back(b.var_decl("任务", task_tref(b, "空"), notify));
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = b.ident("任务");
+  body.push_back(b.expr_stmt(await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "notify_task_typed_var_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(notify->is_builtin_call &&
+            notify->builtin_name == "td_notify_post_task",
+        "notify_task_typed_var_builtin", "not notify task builtin");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "空",
+        "notify_task_typed_var_await_type", "await did not produce 空");
+}
+
+void test_notify_task_non_activity_301() {
+  // B1-1 负向：发送通知 只在 活动（及派生类）接收者上映射为内置；
+  // 非活动类上无此方法，报 TD-F-301（不静默按普通方法走）。
+  Builder b;
+  AstCompilationUnit* cu_lib = notify_lib_unit(b);
+  ClassDecl* c = b.klass("演示");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(b.call(
+      nullptr, "发送通知", {b.lit_str("标题"), b.lit_str("正文")})));
+  c->members.push_back(
+      b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  cu->classes.push_back(c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "notify_task_non_activity_301", dump_diags(r.diags));
 }
 
 // 在 Sema 结果里找类成员符号（无则返回 nullptr；供注解置位断言用）。
@@ -5511,6 +5653,7 @@ int main() {
   test_bridge_next_touch_await_ok();
   test_bridge_next_broadcast_await_ok();
   test_bridge_next_page_finished_await_ok();
+  test_bridge_next_tts_stop_await_ok();  // 第 4 阶段 B1-3：语音朗读停止桥方法
   test_bridge_next_typed_var_ok();
   test_bridge_result_field_shape();
   test_bridge_next_non_activity_301();
@@ -5523,6 +5666,9 @@ int main() {
   test_tts_speak_task_await_ok();  // 第 4 阶段 C10：TTS 任务形态
   test_tts_speak_task_typed_var_ok();
   test_tts_speak_task_wrong_receiver_301();
+  test_notify_task_await_ok();  // 第 4 阶段 B1-1：通知任务形态
+  test_notify_task_typed_var_ok();
+  test_notify_task_non_activity_301();
   // 第 4 阶段 V：方法返回值类型 `: 空` 可省略（V-C1–V-C4 全按推荐）。
   test_void_omit_sync_block_ok();
   test_void_omit_sync_single_line_void_ok();

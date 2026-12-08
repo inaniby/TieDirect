@@ -955,6 +955,77 @@
     类须保持 L，合成类捕获须保持活动类重映射）与“纯原生类”，
     `ir_carrier_field_descriptor` 现只取 `IrType`、无模块上下文，改签
     名牵连三处调用点与校验器，故本轮只修任务组，通用规则另立项。
+- **D-81** 通知任务形态（第 4 阶段 B1-1；设计稿 §3；决策 S4-B1-1 (a)、
+  S4-B1-4 (a)、S4-B1-5 (a)、S4-B1-8 (a)）：`活动.发送通知(标题: 文本,
+  正文: 文本): 任务<空>`，sema 决议为 CallBuiltin
+  `td_notify_post_task`（操作数 [接收者, 标题, 正文]，无事件号/请求
+  码；IR 与 `td_tts_speak_task` 同款分支，DEX 内 fail-closed，不触发
+  载体）。运行时建平台任务 → 同步发送 → 成功以空完成（位模式 0）、
+  失败以 -1（未授权，SDK >= 33 且 POST_NOTIFICATIONS 未授予；与取消
+  码 -1 以任务状态区分，D-72 同款规则）/ -2（频道未建，
+  createNotificationChannel 调用失败）/ 通用码 1 失败；不进
+  `td_task_registry`（同步完成，无后续回调）。固定默认渠道（id
+  `tiedirect-default`，名 `通知`，重要度 3，首次发送自动创建）与固定
+  通知 id 1（同 id 覆盖）；小图标为框架 drawable
+  `android.R$drawable.ic_dialog_info`（运行时 JNI 解析）；发送不自动
+  申请权限、不追踪点击；发送在调用线程执行，不另起线程、不进工作池；
+  DEX 零改动；不新增诊断码、不新增清单能力键。
+  - 实施偏差（设计稿 §3.5 称“新增 JNI 小助手 3 个，其余调用复用现有
+    助手”，实际须 6 个，均属同一固定原型模式、无口径变化）：(a)
+    `setSmallIcon(int)` 返 Builder，须对象返回的 int 参调用
+    `td_jni_call_object_method_int`（现有助手无 (int) 形态，且
+    CallVoidMethod 只能用于 void 返回方法）；(b) SDK 判定与小图标解析
+    须读静态 int 字段，新增 `td_jni_get_static_field_id`（槽 144）与
+    `td_jni_get_static_int_field`（槽 150，槽位按 NDK sysroot jni.h
+    的 JNINativeInterface_ 顺序核对）及 `td_jni_read_static_int`；
+    (c) 其余 3 个与设计一致：`td_jni_new_object2`（Builder 构造）、
+    `td_jni_new_object3`（Channel 构造）、
+    `td_jni_call_void_method_int_object`（notify(int, Notification)）。
+    SDK 读不到（-1）时按 >= 33 处理（fail-closed：多查一次权限）。
+    单测 `test_coro_notify_task_b1_1`（未授权 -1、频道失败 -2、成功完
+    成、SDK 判定、助手缺失负面对照）；sema 单测
+    `test_notify_task_await_ok` 等；IR 单测
+    `test_coro_notify_task_lowers_to_runtime`。
+- **D-82** 语音朗读停止事件（事件块，19 号；第 4 阶段 B1-2；设计稿
+  §4；决策 S4-B1-2 (c)、S4-B1-3 (a)、S4-B1-N2/N3）：`活动` 上
+  `语音朗读停止(话语编号: 文本)`，事件号 19（`TD_EVENT_TTS_STOPPED`，
+  接在 18 悬浮窗触摸之后；声明顺序即事件号，跨套件对照
+  `test_w6_event_numbers` 同步扩展为 1..19）。运行时
+  `td_on_tts_stop` 内任务分发（`td_task_dispatch_tts_stop`，被冲掉
+  的话语任务以通用码 1 失败，D-77 (b) 既有行为不变）在先、事件分发
+  （`td_event_fire`，1 槽包带话语编号文本）在后；事件块先跑、桥完
+  成在 `td_event_fire` 内事件块之后（桥设计 §8 共存规则，桥方法见
+  D-83）。取消不产生停止事件：取消只置标志、朗读继续到 onDone，
+  本函数只在引擎 onStop 到达时被调；任务已终态或从未建任务时分发
+  丢弃、事件照发（事件与任务独立）。`interrupted` 不暴露（只记日志）。
+  DEX 零改动（onStop 转发已在模板里）；不新增诊断码。单测
+  `test_coro_tts_stop_event_b1_2`（onStop 时事件块跑且任务已先失败、
+  任务已终态/无任务时事件照发、取消后无停止事件、只走任务分发的
+  修前形态负面对照、env NULL）；sema 单测为事件号对照扩展。
+  - 实施说明（设计稿 §4.2 措辞与代码的出入）：设计稿称挂接顺序
+    “与 td_on_tts_done/error 的既有顺序一致：任务分发 → 事件分发”，
+    但代码里 done/error 是事件先行、任务随后；本项按任务指令取
+    任务分发 → 事件分发（任务的失败先落袋，再跑事件块），与
+    done/error 的顺序相反——不是笔误，是 B1-2 的既定挂接顺序。
+- **D-83** 语音朗读停止事件的桥方法（第 4 阶段 B1-3；设计稿 §4；
+  决策 S4-B1-2 (c)、S4-B1-3 (a)）：`活动` 上
+  `下一次语音朗读停止(): 任务<文本>`，sema 决议为 CallBuiltin
+  `td_bridge_next_tts_stop`，IR 操作数只 [接收者]（入口即知事件号，
+  与其余 6 个桥方法同款，见 `is_bridge_builtin`）；运行时以
+  (handle, 19, filter=NULL) 登记进桥等待者表，结果种别
+  TD_BRIDGE_RESULT_TEXT（单字段事件直接返话语编号文本，复用
+  `td_bridge_result_page` 的位模式直返，不另立结果类；无失败事件，
+  fail_event = 0）。完成走既有路径：`td_on_tts_stop` 经
+  `td_event_fire`（事件块先跑）→ `td_bridge_complete`（桥后完成，
+  两段分离 + D-75 Handler tick / 条件排空，与桥第一批同款）；取消
+  即同步摘除、销毁时挂起等待者以通用码 1 失败（E6 既有机制）。
+  DEX 零改动；不新增诊断码。单测
+  `test_coro_tts_stop_bridge_b1_3`（onStop 时桥等待者完成、值为话
+  语编号、事件块先跑桥后完成、只走任务分发的修前形态负面对照、
+  句柄隔离、已取消等待者不被完成、env NULL/句柄 NULL）；sema 单测
+  `test_bridge_next_tts_stop_await_ok` 与
+  `test_bridge_next_builtin_names`（t7 内置名）；IR 单测
+  `test_bridge_next_lowering_passes_receiver`（7 个桥入口）。
 
 ## 接口改动（相对设计草图）
 
