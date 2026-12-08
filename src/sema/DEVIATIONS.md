@@ -1242,6 +1242,39 @@
   加高内容（.so 含“滚动行”），变化在预期内；DEX 侧正式版仍 0
   debug 串。
 
+- **D-INT-114 补轮订正：点按路径判定 (c) 有误**（2026-12-09，主代理
+  复核推翻；提交 `d0f12d6` / `ecc43cf`）：本条 (c) 把
+  `dispatchTouchEvent` 的 `if-nez` 分支极性读反了——称“native 返回
+  非零 → 跳过 super、返回 0 → 调 super”，并据此把 D-INT-107 摘要
+  口径、R7 推理、测试说明里的分发语义与 V-DBG-3 排查顺序全写反，
+  还称“设计稿 §4.3 随本条订正”。实证（主代理，dint113 activity
+  包 `522777cc…` 与 dint114 原生包 `8cf939d5…` 两包 dexdump 同形）：
+  `0006: if-nez v2, 000c`（opcode `0x39`）——native 返回 0 → 跳到
+  `000c: return v2`（跳过 super），非零 → `0008: invoke-super`
+  （调 super）；`td_on_touch_event`（`td_runtime.c:3952`）有处理块
+  时返 1（`answer != 0 ? 1 : 0`），`td_runtime.h` 注明“Boolean
+  forwarders return 1 when the event was consumed”。所以真实语义仍
+  是原设计 §4.3——0 → 跳过 super，非零 → 调 super；(c) 所称“三
+  种点按永不进 View 树”不成立，候选修法 A/B/C/D 的前提随之作废
+  （不再由用户拍板）。误判根源：`carrier_templates.cpp` 里
+  `build_dispatch_method` 的头注释与 `test_carrier_templates.cpp`
+  的 dispatch 断言注释都写着“已消费（非零）跳 return”，把极性写
+  反了——if-nez 的分支条件是 v2 == 0；字节断言本身一直是对的
+  （code[6]=0x0239、code[7]=6 → code[12] return），两处注释已在
+  `ecc43cf` 订正。另：本条称“设计稿 §4.3 随本条订正”不实——git
+  log 证实 D-INT-114 轮没有任何提交动过设计稿，§4.3 从未被改错，
+  补轮只回滚了测试说明（`d0f12d6`）。本条其余内容仍有效：字体/
+  截断/颜色三修、演示加高、keytouch 与正式版 SHA 变化归因、以及
+  “log 169 的‘点链接切静态页’实为 D-INT-87 的 5 秒定时器”——后
+  者另行订正了 V-B1（静态页导航是 `postDelayed 5000L` 所致，链接
+  点按响应仍待证，须点按后 1 秒内立即变化才算）。点按路径现状：
+  接线（`setOnClickListener`、`onClick` 调 `nativeOnDebugToggle`
+  后按返回值切显隐）与 toggle（翻转 `expanded` 返回新值）均已证
+  无误，原因仍未决——(a) 命中框错位或 (d) 面板 surface 未绘制；
+  补轮在 `ecc43cf` 加诊断打点（`dbg onclick toggle expanded=` /
+  `dbg surface created|changed|destroyed kind=`），一次缎带区点按
+  即可判定，见测试说明 V-DBG-3。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；
