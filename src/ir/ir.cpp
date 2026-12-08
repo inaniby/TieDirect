@@ -263,8 +263,21 @@ std::string ir_type_descriptor(const IrType& t) {
 // native handle, so its carrier field is a J; ir_type_descriptor(Task)
 // stays "" (Task has no general DEX form: synthetic-class capture still
 // errors TD-D-107, $code Task-field access still errors).
+// D-INT-110: same for 任务组 (stdlib 结绳.安卓.任务组, a pure-native
+// class with no DEX class_def): its value is the native object pointer
+// (8 bytes, type_size_bytes(Class) == 8; 创建 lowers to IrOp::Alloc
+// via td_alloc), and the runtime group API takes void* keyed by that
+// pointer (td_task_group_find_or_create_locked), so the carrier field
+// holds it as J. Matched by qualified name so a user class merely
+// named 任务组 in another package is not silently remapped. Other
+// pure-native classes as activity fields still get a dangling L
+// descriptor (see DEVIATIONS D-80); the general rule is a separate
+// item.
 std::string ir_carrier_field_descriptor(const IrType& t) {
   if (t.kind == IrTypeKind::Task) return "J";
+  if (t.kind == IrTypeKind::Class &&
+      t.qualified_name == "结绳.安卓.任务组")
+    return "J";
   return ir_type_descriptor(t);
 }
 

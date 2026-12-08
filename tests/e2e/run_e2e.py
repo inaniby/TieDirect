@@ -30,6 +30,7 @@ GREETING = os.path.join(REPO, "examples", "greeting")
 CODE_A_DEMO = os.path.join(REPO, "examples", "code-a-demo")
 BRIDGE_DEMO = os.path.join(REPO, "examples", "bridge-demo")
 D75_DEMO = os.path.join(REPO, "examples", "d75-demo")
+TASKGROUP_DEMO = os.path.join(REPO, "examples", "taskgroup-demo")
 PERMISSION_DEMO = os.path.join(REPO, "examples", "permission-demo")
 # E8：事件桥设计基线（设计稿提交）；载体模板相对它零改动。
 BRIDGE_BASELINE_REF = "a8203f8"
@@ -1077,6 +1078,153 @@ def check_d75_ui_resume_wiring(work):
     return 0
 
 
+def taskgroup_demo_issues(src):
+    # 返回问题表（空表 = 通过）。任务组真机验证演示（V-G1–V-G4）：
+    # 源码半钉五件事——(a) 组 API 四件齐全（创建/启动/全部完成/
+    # 取消全部），缺一件即演示不覆盖该语义；(b) V-G3 的广播接收器
+    # 注册齐全（组员等永不发送的广播，缺注册则广播等待形态不成立）；
+    # (c) setWebViewClient 挂接在 创建完毕（D-INT-109 同款：缺它则
+    # onPageFinished 永不到达、等网页加载的组员永挂起）；(d) 步骤页
+    # 4 步齐全（id=s1..s4）；(e) 两条复查行齐全（V-G2 错误码 42 /
+    # V-G3 已取消），缺它则失败/取消的证据无处可读（等待者方法剩余
+    # 代码不跑）。
+    issues = []
+    for marker in ("创建 任务组()", ".启动(", "全部完成()", "取消全部()",
+                   "注册广播接收器(\"com.example.taskgroup.PING\")"):
+        if marker not in src:
+            issues.append(f"taskgroup-demo 缺组 API 或广播注册：{marker}")
+    call = ("wv.setWebViewClient(new "
+            "com.example.taskgroupdemo.TieDirectWebViewClient());")
+    if call not in src:
+        issues.append("taskgroup-demo 缺 setWebViewClient 挂接：创建完毕 "
+                      "里须有 wv.setWebViewClient(new "
+                      "com.example.taskgroupdemo.TieDirectWebViewClient());")
+    else:
+        start = src.find("事件 任务组演示:创建完毕()")
+        end = src.find("结束 事件", start) if start != -1 else -1
+        block = src[start:end] if start != -1 and end != -1 else ""
+        if call not in block:
+            issues.append("setWebViewClient 调用不在 创建完毕 里"
+                          "（须照 d75-demo 挂在 创建完毕）")
+    for step in ("id=s1", "id=s2", "id=s3", "id=s4"):
+        if step not in src:
+            issues.append(f"taskgroup-demo 步骤页缺第 {step[-1]} 步")
+    for line in ("组等待者失败 错误码 42 信息正确", "组等待者已取消"):
+        if line not in src:
+            issues.append(f"taskgroup-demo 缺复查行：{line}")
+    return issues
+
+
+def check_taskgroup_demo(work):
+    # 任务组演示检查：源码半（组 API + 挂接 + 步骤页 + 复查行）与
+    # DEX 半（现打 taskgroup-demo 包，dexdump 实核类定义与
+    # setWebViewClient 调用恰 1 处，D-INT-109 同款）与 .so 半
+    # （组运行时三入口字符串在 .so 里——冒烟检查，不是语义证明；
+    # 语义由真机 V-G1–V-G4 验）。
+    print("=== taskgroup-demo 任务组演示检查（V-G1–V-G4）===")
+    main_t = os.path.join(TASKGROUP_DEMO, "src", "main.t")
+    try:
+        src = open(main_t, encoding="utf-8").read()
+    except Exception as e:
+        return fail(f"taskgroup-demo main.t 读失败：{e}")
+    issues = taskgroup_demo_issues(src)
+    if issues:
+        return fail("taskgroup-demo 检查未通过：\n" + "\n".join(issues))
+    # 负面对照一：删挂接调用（即 D-INT-109 修前形态），同一检查必须报出。
+    bad = src.replace(
+        "wv.setWebViewClient(new "
+        "com.example.taskgroupdemo.TieDirectWebViewClient());",
+        "REMOVED-D-INT-109")
+    neg = taskgroup_demo_issues(bad)
+    if not neg:
+        return fail("负面对照未触发：修前形态（无 setWebViewClient 调用）"
+                    "未被 taskgroup-demo 检查报出")
+    print(f"负面对照一：修前形态命中 {len(neg)} 项（预期命中，检查敏感）")
+    # 负面对照二：删组 API 调用（缺 取消全部），同一检查必须报出。
+    bad2 = src.replace("取消全部()", "REMOVED-GROUP-API")
+    neg2 = taskgroup_demo_issues(bad2)
+    if not neg2:
+        return fail("负面对照未触发：缺组 API 形态（无 取消全部 调用）"
+                    "未被 taskgroup-demo 检查报出")
+    print(f"负面对照二：缺组 API 形态命中 {len(neg2)} 项（预期命中）")
+    jar = find_android_jar()
+    if not jar:
+        print("E2E BLOCKED：找不到平台 android.jar，taskgroup-demo 未执行。")
+        return 2
+    dexdump = find_dexdump()
+    if not dexdump:
+        print("E2E BLOCKED：找不到 dexdump，taskgroup-demo DEX 核对未执行。")
+        return 2
+    out_dir = os.path.join(work, "taskgroup-out")
+    env = dict(os.environ)
+    env.setdefault("TIECC_STDLIB", os.path.join(REPO, "stdlib"))
+    env.setdefault("TIEDIRECT_RUNTIME_C",
+                  os.path.join(REPO, "src", "runtime", "td_runtime.c"))
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", TASKGROUP_DEMO, "--out", out_dir,
+         "--android-jar", jar, "--carrier", "activity"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300, env=env)
+    print("--- taskgroup-demo build-apk stdout ---")
+    print(p.stdout, end="")
+    print("--- taskgroup-demo build-apk stderr ---")
+    print(p.stderr, end="")
+    if p.returncode != 0:
+        return fail(f"taskgroup-demo build-apk 退出码 {p.returncode}")
+    apk = os.path.join(out_dir, "任务组演示.apk")
+    if not os.path.isfile(apk):
+        return fail(f"taskgroup-demo APK 不存在：{apk}")
+    size = os.path.getsize(apk)
+    sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+    print(f"taskgroup-demo APK：{apk}（{size} 字节，SHA-256 {sha}）")
+    try:
+        dex = zipfile.ZipFile(apk).read("classes.dex")
+        so = zipfile.ZipFile(apk).read("lib/arm64-v8a/libtaskgroupdemo.so")
+    except Exception as e:
+        return fail(f"taskgroup-demo APK 读 classes.dex/.so 失败：{e}")
+    for sym in (b"td_task_group_start", b"td_task_group_all_done",
+                b"td_task_group_cancel_all"):
+        if sym not in so:
+            return fail(f"taskgroup-demo .so 里找不到组运行时入口：{sym!r}")
+    print("taskgroup-demo .so：组运行时三入口齐全")
+    tmp = os.path.join(work, "taskgroup-dex")
+    os.makedirs(tmp, exist_ok=True)
+    with open(os.path.join(tmp, "classes.dex"), "wb") as f:
+        f.write(dex)
+    p = subprocess.run([dexdump, "-d", os.path.join(tmp, "classes.dex")],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    if p.returncode != 0:
+        return fail(f"taskgroup-demo dexdump 退出码 {p.returncode}："
+                    f"{p.stderr[:500]}")
+    dump = p.stdout
+    if ("Class descriptor  : "
+            "'Lcom/example/taskgroupdemo/TieDirectWebViewClient;'") not in dump:
+        return fail("taskgroup-demo DEX 里找不到 TieDirectWebViewClient 类定义")
+    n_calls = dump.count("WebView;.setWebViewClient")
+    if n_calls != 1:
+        return fail("taskgroup-demo DEX 里 WebView.setWebViewClient 调用应恰为 "
+                    f"1 处，实为 {n_calls} 处")
+    print("taskgroup-demo DEX：含 TieDirectWebViewClient 类定义，"
+          "WebView.setWebViewClient 调用恰 1 处")
+    # D-INT-110：载体字段 当前组 的类型须为 J（原生对象指针句柄）。
+    # 修前形态为悬空的 L结绳/安卓/任务组;（任务组是纯原生类，DEX 里
+    # 无 class_def），运行时 GetFieldID 查不到、V-G3 启动点按
+    # SIGABRT。负面对照是旧包 a95fdb2b 的 DEX：字段类型确为
+    # L结绳/安卓/任务组;（已实核），以下两断言在该 DEX 上均失败。
+    idx = dump.find("name          : '当前组'")
+    if idx == -1:
+        return fail("taskgroup-demo DEX 里找不到载体字段 当前组")
+    seg = dump[idx:idx + 300]
+    if "type          : 'J'" not in seg:
+        return fail("taskgroup-demo DEX 里载体字段 当前组 的类型应为 J")
+    if "L结绳/安卓/任务组;" in dump:
+        return fail("taskgroup-demo DEX 里仍有悬空的 L结绳/安卓/任务组; 引用")
+    print("taskgroup-demo DEX：载体字段 当前组 类型为 J，"
+          "无悬空任务组引用")
+    return 0
+
+
 def d75_webview_client_issues(src):
     # 返回问题表（空表 = 通过）。D-INT-109：d75-demo 漏了
     # setWebViewClient，WebView 默认 client 是空操作，onPageFinished
@@ -1267,6 +1415,9 @@ def main():
     if rc != 0:
         return rc
     rc = check_d75_webview_client(work)
+    if rc != 0:
+        return rc
+    rc = check_taskgroup_demo(work)
     if rc != 0:
         return rc
     print("E2E PASS：问候 + @code A 演示 + WebView 演示 + 桥演示均构建并自验通过")
