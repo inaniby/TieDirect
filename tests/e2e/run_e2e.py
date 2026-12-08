@@ -17,6 +17,7 @@
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,8 @@ CODE_A_DEMO = os.path.join(REPO, "examples", "code-a-demo")
 BRIDGE_DEMO = os.path.join(REPO, "examples", "bridge-demo")
 D75_DEMO = os.path.join(REPO, "examples", "d75-demo")
 TASKGROUP_DEMO = os.path.join(REPO, "examples", "taskgroup-demo")
+NOTIFY_DEMO = os.path.join(REPO, "examples", "notify-demo")
+TTSSTOP_DEMO = os.path.join(REPO, "examples", "ttsstop-demo")
 PERMISSION_DEMO = os.path.join(REPO, "examples", "permission-demo")
 # E8：事件桥设计基线（设计稿提交）；载体模板相对它零改动。
 BRIDGE_BASELINE_REF = "a8203f8"
@@ -1341,6 +1344,255 @@ def check_d75_webview_client(work):
     return 0
 
 
+def b1_data_url_issues(literals):
+    # 返回问题表（空表 = 通过）。B1 两演示的步骤页 data: URL：3 份
+    # （每步一份），每份只含一个裸 #（末尾锚点 #sN），文档部分的
+    # 4 个 # 全写 %23（D-INT-107 同款；本页 CSS 只有 4 处 #：list
+    # 选择器、ccc 边框、fff3cd 高亮底、f0ad4e 高亮边框），且文档含
+    # 3 个步骤 div。
+    issues = []
+    if len(literals) != 3:
+        issues.append(f"步骤页 data: URL 应为 3 份，实得 {len(literals)} 份")
+        return issues
+    for i, lit in enumerate(literals, 1):
+        head, sep, frag = lit.rpartition("#")
+        if not sep:
+            issues.append(f"第 {i} 份无锚点 #s{i}")
+            continue
+        if "#" in head:
+            issues.append(f"第 {i} 份文档部分含裸 #（应在首个 # 前截断）："
+                          f"{head[-40:]}")
+        if frag != f"s{i}":
+            issues.append(f"第 {i} 份锚点应为 #s{i}，实为 #{frag}")
+        if lit.count("%23") != 4:
+            issues.append(f"第 {i} 份 %23 应为 4 个，实为 "
+                          f"{lit.count('%23')} 个")
+        if head.count("<div class=s id=s") != 3:
+            issues.append(f"第 {i} 份文档部分步骤 div 应为 3 个，实为 "
+                          f"{head.count('<div class=s id=s')} 个")
+    return issues
+
+
+def b1_demo_issues(name, class_name, pkg, src, api_markers, review_lines):
+    # 返回问题表（空表 = 通过）。B1 演示源码半钉五件事——(a) 本批
+    # API 调用齐全（通知：发送通知/请求权限/附加权限；停止：桥方法/
+    # 朗读/取消/停止事件块），缺一件即演示不覆盖该语义；(b)
+    # setWebViewClient 挂接在 创建完毕（D-INT-109 同款）；(c)
+    # insets 监听在 创建完毕（D-INT-108 同款：statusBars +
+    # captionBar → setTranslationY → requestApplyInsets，顶移存
+    # #顶移 字段；监听放 onCreate 会报 TD-F-511）；(d) 步骤页 3 步
+    # 齐全且 data: URL 转义正确（D-INT-107 同款）；(e) 复查行齐全。
+    issues = []
+    for marker in api_markers:
+        if marker not in src:
+            issues.append(f"{name} 缺本批 API 调用：{marker}")
+    call = ("wv.setWebViewClient(new "
+            f"{pkg}.TieDirectWebViewClient());")
+    if call not in src:
+        issues.append(f"{name} 缺 setWebViewClient 挂接：创建完毕 里须有 "
+                      f"wv.setWebViewClient(new {pkg}."
+                      "TieDirectWebViewClient());")
+    else:
+        start = src.find(f"事件 {class_name}:创建完毕()")
+        end = src.find("结束 事件", start) if start != -1 else -1
+        block = src[start:end] if start != -1 and end != -1 else ""
+        if call not in block:
+            issues.append("setWebViewClient 调用不在 创建完毕 里"
+                          "（须照 d75-demo 挂在 创建完毕）")
+    for needle in ("statusBars()", "captionBar()", "setTranslationY",
+                   "requestApplyInsets", "setOnApplyWindowInsetsListener",
+                   "OnApplyWindowInsetsListener"):
+        if needle not in src:
+            issues.append(f"{name} 创建完毕 缺 insets 监听要素：{needle}")
+    if "#顶移 = t;" not in src:
+        issues.append(f"{name} 监听未把 insets top 存入 #顶移 字段")
+    if "变量 顶移" not in src:
+        issues.append(f"{name} 缺 顶移 字段声明")
+    prep_start = src.find("方法 准备界面()")
+    if prep_start != -1:
+        prep_end = src.find("结束 方法", prep_start)
+        prep_block = src[prep_start:prep_end] if prep_end != -1 else ""
+        if "OnApplyWindowInsetsListener" in prep_block:
+            issues.append(f"{name} 监听不得放在 准备界面 的 onCreate 里"
+                          "（TD-F-511）")
+    for step in ("id=s1", "id=s2", "id=s3"):
+        if step not in src:
+            issues.append(f"{name} 步骤页缺第 {step[-1]} 步")
+    lits = re.findall(
+        r'wv\.loadUrl\("(data:text/html,<meta name=viewport.*?)"\);', src)
+    for issue in b1_data_url_issues(lits):
+        issues.append(f"{name} {issue}")
+    for line in review_lines:
+        if line not in src:
+            issues.append(f"{name} 缺复查行：{line}")
+    return issues
+
+
+def check_b1_demos(work):
+    # 第一批 B1-4 演示检查：notify-demo（V-N1–V-N3）与 ttsstop-demo
+    # （V-T1–V-T3）。源码半（本批 API + setWebViewClient 挂接 +
+    # insets 监听 + 步骤页 3 步与 data: URL 转义 + 复查行）与 DEX 半
+    # （现打两演示包，dexdump 实核类定义与 setWebViewClient 调用恰
+    # 1 处，D-INT-109 同款）；负面对照：源码半删挂接/删复查行/还原
+    # %23 三形态须被同一检查报出，DEX 半以无挂接的临时副本实打实核
+    # 0 处（证明 ==1 断言真实敏感，不只数源码行）。
+    print("=== 第一批 B1-4 演示检查（notify-demo + ttsstop-demo）===")
+    demos = (
+        ("notify-demo", NOTIFY_DEMO, "通知演示",
+         "com.example.notifydemo", "通知演示.apk",
+         ("发送通知(", "请求权限(\"android.permission.POST_NOTIFICATIONS\")",
+          "@附加权限(\"android.permission.POST_NOTIFICATIONS\")"),
+         ("通知发送失败 错误码 -1", "通知权限已授予", "通知已发送")),
+        ("ttsstop-demo", TTSSTOP_DEMO, "语音停止演示",
+         "com.example.ttsstopdemo", "语音停止演示.apk",
+         ("下一次语音朗读停止()", "语音.朗读(本对象.长文本)",
+          ".取消()", "语音朗读停止(话语编号: 文本)"),
+         ("语音朗读停止 ", "桥等到停止 ", "语音朗读完成 ",
+          "长朗读任务失败 错误码 1", "已取消长朗读任务")),
+    )
+    for name, demo_dir, class_name, pkg, _apk, markers, lines in demos:
+        main_t = os.path.join(demo_dir, "src", "main.t")
+        try:
+            src = open(main_t, encoding="utf-8").read()
+        except Exception as e:
+            return fail(f"{name} main.t 读失败：{e}")
+        issues = b1_demo_issues(name, class_name, pkg, src, markers, lines)
+        if issues:
+            return fail(f"{name} 检查未通过：\n" + "\n".join(issues))
+        print(f"{name} 源码半通过：本批 API + 挂接 + 监听 + 3 步页 + "
+              "复查行齐全")
+        # 负面对照一：删挂接调用（D-INT-109 修前形态）。
+        call = (f"wv.setWebViewClient(new {pkg}.TieDirectWebViewClient());")
+        bad = src.replace(call, "REMOVED-D-INT-109")
+        neg = b1_demo_issues(name, class_name, pkg, bad, markers, lines)
+        if not neg:
+            return fail(f"负面对照未触发：{name} 修前形态（无 "
+                        "setWebViewClient 调用）未被检查报出")
+        print(f"{name} 负面对照一：修前形态命中 {len(neg)} 项（预期命中）")
+        # 负面对照二：删一条复查行。
+        bad2 = src.replace(lines[0], "REMOVED-REVIEW-LINE")
+        neg2 = b1_demo_issues(name, class_name, pkg, bad2, markers, lines)
+        if not neg2:
+            return fail(f"负面对照未触发：{name} 缺复查行形态未被检查报出")
+        print(f"{name} 负面对照二：缺复查行形态命中 {len(neg2)} 项"
+              "（预期命中）")
+        # 负面对照三：把第 1 份 data: URL 的 %23 还原成裸 #（D-INT-107
+        # 修前形态）。
+        lits = re.findall(
+            r'wv\.loadUrl\("(data:text/html,<meta name=viewport.*?)"\);',
+            src)
+        bad_lits = list(lits)
+        if bad_lits:
+            bad_lits[0] = bad_lits[0].replace("%23", "#")
+        neg3 = b1_data_url_issues(bad_lits)
+        if not any("裸 #" in s for s in neg3):
+            return fail(f"负面对照未触发：{name} 修前形态（裸 #）未被步骤页"
+                        "检查报出")
+        print(f"{name} 负面对照三：修前形态命中 {neg3}（预期命中）")
+    jar = find_android_jar()
+    if not jar:
+        print("E2E BLOCKED：找不到平台 android.jar，B1 演示未执行。")
+        return 2
+    dexdump = find_dexdump()
+    if not dexdump:
+        print("E2E BLOCKED：找不到 dexdump，B1 演示 DEX 核对未执行。")
+        return 2
+    env = dict(os.environ)
+    env.setdefault("TIECC_STDLIB", os.path.join(REPO, "stdlib"))
+    env.setdefault("TIEDIRECT_RUNTIME_C",
+                  os.path.join(REPO, "src", "runtime", "td_runtime.c"))
+    for name, demo_dir, _class_name, pkg, apk_name, _m, _l in demos:
+        out_dir = os.path.join(work, f"{name}-out")
+        p = subprocess.run(
+            [TIECC, "build-apk", "--project", demo_dir, "--out", out_dir,
+             "--android-jar", jar, "--carrier", "activity"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=300, env=env)
+        print(f"--- {name} build-apk stdout ---")
+        print(p.stdout, end="")
+        print(f"--- {name} build-apk stderr ---")
+        print(p.stderr, end="")
+        if p.returncode != 0:
+            return fail(f"{name} build-apk 退出码 {p.returncode}")
+        apk = os.path.join(out_dir, apk_name)
+        if not os.path.isfile(apk):
+            return fail(f"{name} APK 不存在：{apk}")
+        size = os.path.getsize(apk)
+        sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+        print(f"{name} APK：{apk}（{size} 字节，SHA-256 {sha}）")
+        try:
+            dex = zipfile.ZipFile(apk).read("classes.dex")
+        except Exception as e:
+            return fail(f"{name} APK 读 classes.dex 失败：{e}")
+        tmp = os.path.join(work, f"{name}-dex")
+        os.makedirs(tmp, exist_ok=True)
+        with open(os.path.join(tmp, "classes.dex"), "wb") as f:
+            f.write(dex)
+        p = subprocess.run([dexdump, "-d", os.path.join(tmp, "classes.dex")],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=120)
+        if p.returncode != 0:
+            return fail(f"{name} dexdump 退出码 {p.returncode}："
+                        f"{p.stderr[:500]}")
+        dump = p.stdout
+        if ("Class descriptor  : "
+                f"'L{pkg.replace('.', '/')}/TieDirectWebViewClient;'") \
+                not in dump:
+            return fail(f"{name} DEX 里找不到 TieDirectWebViewClient 类定义")
+        n_calls = dump.count("WebView;.setWebViewClient")
+        if n_calls != 1:
+            return fail(f"{name} DEX 里 WebView.setWebViewClient 调用应恰为 "
+                        f"1 处，实为 {n_calls} 处")
+        print(f"{name} DEX：含 TieDirectWebViewClient 类定义，"
+              "WebView.setWebViewClient 调用恰 1 处")
+    # DEX 负面对照：notify-demo 临时副本删挂接调用后实打一包，DEX 里
+    # 该调用应为 0 处（==1 断言在其上须失败）——证明 DEX 半真实敏感，
+    # 不只数源码行。副本在临时工作目录内，不动仓库内演示。
+    neg_dir = os.path.join(work, "notify-demo-neg")
+    shutil.copytree(NOTIFY_DEMO, neg_dir)
+    neg_main = os.path.join(neg_dir, "src", "main.t")
+    neg_src = open(neg_main, encoding="utf-8").read()
+    # 删挂接调用须保持源码可编译：替换成 Java 注释行（不是裸标识符，
+    # 裸 REMOVED-D-INT-109 会被 @code 侧解析、报 TD-F-301，包打不出
+    # 来、负面对照无从核对），DEX 里该调用即为 0 处。
+    neg_src = neg_src.replace(
+        "wv.setWebViewClient(new "
+        "com.example.notifydemo.TieDirectWebViewClient());",
+        "// REMOVED-D-INT-109")
+    with open(neg_main, "w", encoding="utf-8") as f:
+        f.write(neg_src)
+    out_dir = os.path.join(work, "notify-neg-out")
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", neg_dir, "--out", out_dir,
+         "--android-jar", jar, "--carrier", "activity"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300, env=env)
+    if p.returncode != 0:
+        return fail(f"DEX 负面对照包 build-apk 退出码 {p.returncode}")
+    apk = os.path.join(out_dir, "通知演示.apk")
+    try:
+        dex = zipfile.ZipFile(apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"DEX 负面对照包读 classes.dex 失败：{e}")
+    tmp = os.path.join(work, "notify-neg-dex")
+    os.makedirs(tmp, exist_ok=True)
+    with open(os.path.join(tmp, "classes.dex"), "wb") as f:
+        f.write(dex)
+    p = subprocess.run([dexdump, "-d", os.path.join(tmp, "classes.dex")],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    if p.returncode != 0:
+        return fail(f"DEX 负面对照 dexdump 退出码 {p.returncode}："
+                    f"{p.stderr[:500]}")
+    n_calls = p.stdout.count("WebView;.setWebViewClient")
+    if n_calls != 0:
+        return fail("DEX 负面对照未触发：无挂接副本的 DEX 里 "
+                    f"WebView.setWebViewClient 调用应为 0 处，实为 {n_calls} 处")
+    print("DEX 负面对照：无挂接副本 DEX 里 setWebViewClient 调用为 0 处"
+          "（==1 断言在其上失败，检查敏感）")
+    return 0
+
+
 def main():
     work = tempfile.mkdtemp(prefix="tiecc-e2e-")
     out_dir = os.path.join(work, "out")
@@ -1418,6 +1670,9 @@ def main():
     if rc != 0:
         return rc
     rc = check_taskgroup_demo(work)
+    if rc != 0:
+        return rc
+    rc = check_b1_demos(work)
     if rc != 0:
         return rc
     print("E2E PASS：问候 + @code A 演示 + WebView 演示 + 桥演示均构建并自验通过")
