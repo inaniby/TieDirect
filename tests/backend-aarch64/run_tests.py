@@ -115,6 +115,21 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
+# Golden disasm.txt: `objdump -d` echoes the input .o path in its header
+# line ("<path>:     file format elf64-littleaarch64"), and the golden
+# was generated with the main-checkout absolute path baked in. Running
+# the suite from any other checkout (e.g. a git worktree) then fails on
+# that one line although the disassembly is identical. Normalize the
+# header to the bare file name so the comparison is independent of the
+# checkout location. Scoped to disasm.txt only; the other goldens carry
+# no input path and are compared byte-for-byte as before.
+_OBJDUMP_HEADER_RE = re.compile(r"^\S*\.build/greeting\.o:", re.M)
+
+
+def _normalize_objdump_header(text):
+    return _OBJDUMP_HEADER_RE.sub("greeting.o:", text, count=1)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--update-goldens", action="store_true",
@@ -338,7 +353,8 @@ def main():
         if args.update_goldens:
             os.makedirs(EXPECTED_DIR, exist_ok=True)
             with open(path, "w") as f:
-                f.write(r.stdout)
+                f.write(_normalize_objdump_header(r.stdout)
+                        if name == "disasm.txt" else r.stdout)
             check(r.returncode == 0, f"golden {name} regenerated")
             continue
         if not os.path.exists(path):
@@ -346,12 +362,16 @@ def main():
             continue
         with open(path) as f:
             expected = f.read()
-        if r.stdout == expected:
+        actual = r.stdout
+        if name == "disasm.txt":
+            expected = _normalize_objdump_header(expected)
+            actual = _normalize_objdump_header(actual)
+        if actual == expected:
             check(True, f"golden {name} matches")
         else:
             check(False, f"golden {name} matches")
             diff = list(difflib.unified_diff(
-                expected.splitlines(), r.stdout.splitlines(),
+                expected.splitlines(), actual.splitlines(),
                 fromfile=f"expected/{name}", tofile=f"actual/{name}"))[:40]
             print("\n".join(diff))
 
