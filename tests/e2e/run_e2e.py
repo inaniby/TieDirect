@@ -597,12 +597,13 @@ def check_webview_demo(work):
 
 
 def check_carrier_templates_only_d75_diff():
-    # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG：载体模板相对桥设计基线 a8203f8 的
+    # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG + D-INT-113：载体模板相对桥设计基线 a8203f8 的
     # 改动只允许 H4 的 D-75 唤醒接线与 CF-1 的原生 onCreate 包装 +
     # 改名扩展与 CF-4 的 (b) takeInputQueue + dispatch 覆写与 S4-DBG
-    # 的统一 SurfaceView 缎带——carrier_templates.cpp 净增 633 行、
-    # 删 652 行（190/4 是 D-75 + CF-1 + CF-4，余 443/648 是 S4-DBG
-    # 的 Dialog 版改 SurfaceView 版），另 4 文件各 1–4 行注释改名
+    # 的统一 SurfaceView 缎带与 D-INT-113 的 setFormat 接收者订正
+    # ——carrier_templates.cpp 净增 637 行、删 653 行（190/4 是 D-75
+    # + CF-1 + CF-4，余 447/649 是 S4-DBG 的 Dialog 版改 SurfaceView
+    # 版 443/648 + D-INT-113 4/1），另 4 文件各 1–4 行注释改名
     # （carrier_templates.h、dex_backend.h、dex_emit.cpp 各 1/1，
     # dex_verify.cpp 4/3），synth_classes.cpp 净增 12 行、删 3 行
     # （CF-1b 改名），且 diff 里须含四处 D-75 标识（Runnable /
@@ -619,7 +620,7 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = ("633\t652\tsrc/backend-dex/carrier_templates.cpp\n"
+    want = ("637\t653\tsrc/backend-dex/carrier_templates.cpp\n"
             "1\t1\tsrc/backend-dex/carrier_templates.h\n"
             "1\t1\tsrc/backend-dex/dex_backend.h\n"
             "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
@@ -630,8 +631,8 @@ def check_carrier_templates_only_d75_diff():
                     f"{BRIDGE_BASELINE_REF} 的改动不是 H4 的 D-75 接线"
                     f" + CF-1 的原生 onCreate 包装与改名扩展 + CF-4 的 "
                     f"(b) takeInputQueue + dispatch 覆写 + S4-DBG 的统一 "
-                    f"SurfaceView 缎带"
-                    f"（应为 633 增 652 删 carrier_templates.cpp、"
+                    f"SurfaceView 缎带 + D-INT-113 的 setFormat 接收者订正"
+                    f"（应为 637 增 653 删 carrier_templates.cpp、"
                     f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
                     f"dex_emit.cpp、4 增 3 删 dex_verify.cpp、12 增 "
                     f"3 删 synth_classes.cpp）：\n{p.stdout}")
@@ -665,7 +666,8 @@ def check_carrier_templates_only_d75_diff():
           f"12 增 3 删）+ CF-4 的 (b) takeInputQueue + dispatch 覆写"
           f"（carrier_templates.cpp 56 增 2 删）+ S4-DBG 的统一 "
           f"SurfaceView 缎带（carrier_templates.cpp 443 增 648 删、"
-          f"另 4 文件注释改名）")
+          f"另 4 文件注释改名）+ D-INT-113 的 setFormat 接收者订正"
+          f"（carrier_templates.cpp 4 增 1 删）")
     return 0
 
 
