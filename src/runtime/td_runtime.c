@@ -2151,7 +2151,8 @@ static int32_t td_dbg_text_width(const char* text, int32_t scale) {
 }
 
 // 水平文本：(x, y) 为左上角（像素）；逐字形点亮，不清底（调用方
-// 先填底色）。
+// 先填底色）。D-INT-114 加粗：每个置位字形像素向右多画一列
+// （bold_row = row | (row >> 1)，bit7 为最左列），不改字形表。
 static void td_dbg_draw_text(TdDbgPixels* px, int32_t x, int32_t y,
                              int32_t scale, uint32_t color,
                              const char* text) {
@@ -2164,8 +2165,9 @@ static void td_dbg_draw_text(TdDbgPixels* px, int32_t x, int32_t y,
     const uint8_t* g = td_dbg_glyph((unsigned char)*p);
     for (gy = 0; gy < 8; ++gy) {
       uint8_t row = g[gy];
+      uint8_t bold_row = (uint8_t)(row | (row >> 1));
       for (gx = 0; gx < 8; ++gx) {
-        if (((row >> (7 - gx)) & 1u) == 0) continue;
+        if (((bold_row >> (7 - gx)) & 1u) == 0) continue;
         td_dbg_fill_rect(px, cx + gx * scale, y + gy * scale, scale,
                          scale, color);
       }
@@ -2177,6 +2179,7 @@ static void td_dbg_draw_text(TdDbgPixels* px, int32_t x, int32_t y,
 // 旋转文本：字形像素逐点绕 (cx, cy) 旋 +45°（Q16.16；屏幕坐标 y
 // 朝下，公式即视觉顺时针 45°，方向下行 \）。(x, y) 为未旋转坐标
 // 系下的文本左上角；调用方先算好起点，使整行文字以缎带中心为中点。
+// D-INT-114 加粗：与 td_dbg_draw_text 同款 bold_row，不改字形表。
 static void td_dbg_draw_text_rotated(TdDbgPixels* px, int32_t x, int32_t y,
                                      int32_t cx, int32_t cy, int32_t scale,
                                      uint32_t color, const char* text) {
@@ -2189,8 +2192,9 @@ static void td_dbg_draw_text_rotated(TdDbgPixels* px, int32_t x, int32_t y,
     const uint8_t* g = td_dbg_glyph((unsigned char)*p);
     for (gy = 0; gy < 8; ++gy) {
       uint8_t row = g[gy];
+      uint8_t bold_row = (uint8_t)(row | (row >> 1));
       for (gx = 0; gx < 8; ++gx) {
-        if (((row >> (7 - gx)) & 1u) == 0) continue;
+        if (((bold_row >> (7 - gx)) & 1u) == 0) continue;
         for (sy = 0; sy < scale; ++sy) {
           for (sx = 0; sx < scale; ++sx) {
             int32_t lx = ox + gx * scale + sx;
@@ -2214,7 +2218,9 @@ static void td_dbg_draw_text_rotated(TdDbgPixels* px, int32_t x, int32_t y,
 
 // 缎带帧：buffer 为缎带 SurfaceView 的 surface 尺寸（86dp × density）。
 // 先整块填透明，再画旋转后的缎带 rect（104×16dp）与白字 DEBUG
-// （11sp）。缎带 rect 中心在 surface 局部坐标 (34dp, 8dp)：
+// （D-INT-114：11sp → 14sp，密度 3.0 时 scale 4→5，文字 200×40px，
+// 落在 312×48px 斜带内；同享渲染器侧加粗）。缎带 rect 中心在
+// surface 局部坐标 (34dp, 8dp)：
 // SurfaceView 在窗口内 TOP|RIGHT + translation (22dp, 22dp)，窗口
 // 坐标的缎带中心 (W-30dp, 30dp) 换算到局部即 (34dp, 8dp)。
 void td_dbg_draw_ribbon_pixels(TdDbgPixels* px, float density) {
@@ -2241,7 +2247,7 @@ void td_dbg_draw_ribbon_pixels(TdDbgPixels* px, float density) {
       td_dbg_put_pixel(px, rx, ry, TD_DBG_RIBBON_COLOR);
     }
   }
-  scale = td_dbg_text_scale(11.0f, density);
+  scale = td_dbg_text_scale(14.0f, density);  // D-INT-114：11sp → 14sp
   tw = td_dbg_text_width(text, scale);
   th = 8 * scale;
   td_dbg_draw_text_rotated(px, cx - tw / 2, cy - th / 2, cx, cy, scale,
