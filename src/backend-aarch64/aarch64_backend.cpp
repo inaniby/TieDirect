@@ -729,6 +729,11 @@ ObjectFile AArch64Backend::emit_object() {
         {"TieDirectActivity", "nativeOnDebugToggle", "td_dbg_toggle"},
         {"TieDirectActivity", "nativeOnDebugIsExpanded",
          "td_dbg_is_expanded"},
+        // D-INT-115：dispatch 探针的静态导出（D-INT-112 同款缺口：
+        // DEX 声明了 nativeOnDebugDispatchProbe，.so 缺此项即
+        // V-S7 PKG-448；非 activity_only，两载体都调 dispatch）。
+        {"TieDirectActivity", "nativeOnDebugDispatchProbe",
+         "td_on_debug_dispatch_probe"},
         // D-INT-80: Activity-carrier natives. nativeOnStart branches
         // to the backend-generated td_on_start_dispatch_created (the
         // D-INT-59 onStart dispatch, emitted for both carriers);

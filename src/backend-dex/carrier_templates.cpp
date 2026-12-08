@@ -1282,27 +1282,31 @@ struct DbgEmitter {
 // 104×16 dp、色 (155,38,52)（RGBA_8888 缓冲值 0xFF34269B，
 // D-INT-114：旧 AARRGGBB 字面量 0xFF9B2634 在小端缓冲里 R/B 互换）、
 // +45° 顺时针、白字 DEBUG 14sp（D-INT-114：11sp → 14sp）、
-// 中心 (W-30dp, 状态栏高+42.4dp)；面板 288×208 dp、右下 16dp 边距、暗底
+// 中心 (W-30dp, 30dp)；面板 288×208 dp、右下 16dp 边距、暗底
 // #11161F、头（绿点 + TieDirect Performance + LIVE）+ 2×2 指标卡
 // （FPS/FRAME/BLIT/CMDS）+ 脚注——几何与文字由 native 侧画进各自的
 // surface（见 td_runtime.c 的 badge 节），DEX 侧只建 View、挂回调、
 // 传 density 与窗口尺寸（nativeOnDebugSetup）与展开初态
-// （nativeOnDebugIsExpanded）。缎带在容器内仍按 TOP|RIGHT 放，
-// translationX 22dp 不变、translationY = 状态栏高 px + 34.4dp
-// 换算 px（D-INT-114：带顶恰落在状态栏下沿；旧 22dp 时带顶在窗
-// 口 y=-12.4dp、文字上部被状态栏盖住），中心落在
-// (W-30dp, 状态栏高+42.4dp)，不要 insets 下移（SurfaceView 在窗
-// 口内容之上，缎带在状态栏下方、标题栏之上，与 Dialog 版同款位置）。
+// （nativeOnDebugIsExpanded）。缎带 SurfaceView 86×86dp，框子以
+// (W-30dp, 30dp) 为中心（D-INT-115）：布局 TOP|RIGHT 得框
+// [W-86, W]×[0, 86]，translation (+13dp, -13dp) 移到
+// [W-73, W+13]×[-13, 73]；native 在框内正中 (43dp, 43dp) 画带子与
+// 文字（见 td_dbg_draw_ribbon_pixels）。D-INT-114 的状态栏高 +
+// 34.4dp 写法已废：它只移动整个框子，框内中心仍在 (34dp, 8dp)，
+// 带顶与文字 "DE" 照样画出 surface 外被裁。带子顶端 -12.4dp 由
+// 屏幕角裁（与 HuxerUI 一致），文字 y 3.8–56.2dp 全文在屏内可认；
+// 不要 insets 下移。缎带/面板 View 存 __td_dbg_ribbon_sv /
+// __td_dbg_panel_sv 字段（D-INT-115：之前只声明未写，onClick 读
+// panel_sv 得 null、首次点缎带即 NPE；探针读 ribbon_sv）。
 // 面板初始 GONE（无 surface、无 buffer、不占合成），只在展开时
 // VISIBLE；点缎带展开/收起走 onClick（调 nativeOnDebugToggle 取
 // 返回值设显隐）。
 // 寄存器布局：v15=this；v0=当前对象/句柄低半部；v1=句柄高半部；
 // v2=临时 int；v3=decor view（check-cast 到 ViewGroup 后）；
 // v4=DisplayMetrics；v5=density（float）；v6=面板 SurfaceView；
-// v7=Resources（状态栏高用，D-INT-114；v4 已被 DisplayMetrics 覆盖）；
-// v8=状态栏高 px（D-INT-114）；v9=缎带 SurfaceView；v10=宽 px；
-// v11=高 px；v12=临时 float/int（dp→px）；v13/v14=LayoutParams
-// 宽/高 px。outs_size=5（nativeOnDebugSetup 为 5 参）。
+// v9=缎带 SurfaceView；v10=宽 px；v11=高 px；v12=临时 float/int
+// （dp→px）；v13/v14=LayoutParams 宽/高 px。outs_size=5
+// （nativeOnDebugSetup 为 5 参）。
 CarrierMethod build_debug_setup_surface(const std::string& activity_desc,
                                         uint32_t debug_line) {
   CarrierMethod m;
@@ -1348,36 +1352,6 @@ CarrierMethod build_debug_setup_surface(const std::string& activity_desc,
   e.field_get(kOpIget, 11, 4, "Landroid/util/DisplayMetrics;", "heightPixels",
               "I");
   e.field_put(kOpIput, 5, 15, ad, "__td_dbg_density", "F");
-  // ---- 状态栏高（D-INT-114）：缎带 translationY = 状态栏高 px +
-  // 34.4dp 换算 px，使斜带顶恰落在状态栏下沿（旧 22dp 时带顶在
-  // 窗口 y=-12.4dp、文字上部 7–24dp 被状态栏盖住）。34.4dp =
-  // 斜带半高垂向 42.4dp − 带中心局部 y 8dp。Resources 须另存 v7
-  // （v4 已被 DisplayMetrics 覆盖）；getIdentifier 得 0 时回退
-  // 24dp。签名已按 android.jar（API 35）类文件核对：
-  // getIdentifier(Ljava/lang/String;Ljava/lang/String;
-  //   Ljava/lang/String;)I、getDimensionPixelSize(I)I，均为
-  // android.content.res.Resources 的公开虚方法。
-  e.invoke(kOpInvokeVirtual, "Landroid/content/Context;", "getResources",
-           "()Landroid/content/res/Resources;", {15});
-  e.move_result(kOpMoveResultObject, 7);
-  e.const_string(0, "status_bar_height");
-  e.const_string(1, "dimen");
-  e.const_string(2, "android");
-  e.invoke(kOpInvokeVirtual, "Landroid/content/res/Resources;",
-           "getIdentifier",
-           "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
-           {7, 0, 1, 2});
-  e.move_result(kOpMoveResult, 8);
-  uint32_t sb_fallback_off = e.branch21t(kOpIfEqz, 8);  // id 0 → 回退 24dp
-  e.invoke(kOpInvokeVirtual, "Landroid/content/res/Resources;",
-           "getDimensionPixelSize", "(I)I", {7, 8});
-  e.move_result(kOpMoveResult, 8);
-  uint32_t sb_end_off = e.goto16();
-  uint32_t sb_fallback_pc = static_cast<uint32_t>(e.code.size());
-  dp_px(8, 24.0f);  // 回退：24dp 换算 px
-  uint32_t sb_end_pc = static_cast<uint32_t>(e.code.size());
-  e.patch_branch(sb_fallback_off, sb_fallback_pc);
-  e.patch_branch(sb_end_off, sb_end_pc);
   // ---- decor view：getWindow().getDecorView()，cast 到 ViewGroup ----
   // getDecorView() 的声明返回类型是 View；addView 是 ViewGroup 的
   // 方法，对 View 静态类型直接调会拒载（ART 校验：对象类型须是方
@@ -1412,23 +1386,24 @@ CarrierMethod build_debug_setup_surface(const std::string& activity_desc,
               "Landroid/view/SurfaceHolder;");
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setOnClickListener",
            "(Landroid/view/View$OnClickListener;)V", {9, 15});
-  // translationX 22dp 不变；translationY = 状态栏高 px (v8) +
-  // 34.4dp 换算 px（D-INT-114）：带顶恰落在状态栏下沿。v7 暂存
-  // (int)状态栏高 → float，与 34.4dp 的 px 值相加。
-  e.const_float(12, 22.0f);
+  // D-INT-115：框中心对准 (W-30dp, 30dp)——translation (+13dp, -13dp)；
+  // 取代 D-INT-114 的状态栏高 + 34.4dp 写法（只移框子、不改框内裁切）。
+  e.const_float(12, 13.0f);
   e.binop(kOpMulFloat, 12, 12, 5);
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationX",
            "(F)V", {9, 12});
-  e.const_float(12, 34.4f);
+  e.const_float(12, -13.0f);
   e.binop(kOpMulFloat, 12, 12, 5);
-  e.convert(kOpIntToFloat, 7, 8);
-  e.binop(kOpAddFloat, 12, 12, 7);
   e.invoke(kOpInvokeVirtual, "Landroid/view/View;", "setTranslationY",
            "(F)V", {9, 12});
   dp_px(13, 86.0f);
   dp_px(14, 86.0f);
   new_fl_lp(13, 14, 0x35);  // TOP|RIGHT
   add_view(3, 9);
+  // D-INT-115：缎带 View 存字段（之前只声明未写；探针读它，onClick
+  // 间接触发时亦须它非空——见面板字段注释）。
+  e.field_put(kOpIputObject, 9, 15, ad, "__td_dbg_ribbon_sv",
+              "Landroid/view/SurfaceView;");
   // ---- 面板 SurfaceView (v6)：288×208dp，初始 GONE ----
   e.new_instance(6, "Landroid/view/SurfaceView;");
   e.invoke(kOpInvokeDirect, "Landroid/view/SurfaceView;", "<init>",
@@ -1461,6 +1436,11 @@ CarrierMethod build_debug_setup_surface(const std::string& activity_desc,
   dp_px(14, 208.0f);
   new_fl_lp(13, 14, 0x55);  // BOTTOM|RIGHT
   add_view(3, 6);
+  // D-INT-115：面板 View 存字段——之前只声明未写，onClick 读
+  // __td_dbg_panel_sv 得 null、首次点缎带即 NPE（dexdump 实证：
+  // 旧包 setupDebugSurface 里无此字段的 iput，onClick 两处 iget）。
+  e.field_put(kOpIputObject, 6, 15, ad, "__td_dbg_panel_sv",
+              "Landroid/view/SurfaceView;");
   // ---- native 接线：setup（density 与窗口尺寸）+ 展开初态 ----
   e.field_get(kOpIgetWide, 0, 15, ad, "mNativeHandle", "J");
   e.invoke(kOpInvokeStatic, ad, "nativeOnDebugSetup", "(JFII)V",
@@ -2058,12 +2038,16 @@ CarrierMethod build_activity_on_destroy(const std::string& activity_desc,
 // （this = registers_size - ins_size = v3，事件 = v4）；结果须用
 // 局部寄存器 v2。旧版把 this 写成 v2（入口时未定义的局部寄存器），
 // ART 在 [0x0] 首条 iget 即报 VerifyError、拒载整个类。
-// 单一出口（自验项 32：return 须是末指令）：if-nez 在 code[6]，
+// 单一出口（自验项 32：return 须是末指令）：if-eqz 在 code[6]，
 // native 返回 0（无 .t 处理块）时跳到 code[12] 的 return，偏移 =
 // 12 - 6 = 6；非零（有处理块）时落到 code[8] 调 super。
-// D-INT-114 补轮：此处旧注释“已消费时跳 return”把极性写反了——
-// if-nez 分支条件是 v2 == 0，即 native 返回 0（未消费）；(c) 误判
-// 即由此注释误导，见 DEVIATIONS D-INT-114 补轮订正。
+// D-INT-115：此前此处用的是 if-nez（0x39）——if-nez 在 v2 != 0 时
+// 分支，与注释所称的“0 跳 return、非零调 super”正好相反，
+// shipped 代码实际是“非零跳 return、0 调 super”，与设计稿 §4.3
+// / S4-CF-N5 / R7 的契约相反；D-INT-114 (c) 对代码的读法是对的，
+// 补轮称“if-nez 的分支条件是 v2 == 0”才是错的（if-nez 在 v2 != 0
+// 时分支，if-eqz 才在 v2 == 0 时分支）。修法：改用 if-eqz（0x38），
+// 代码与契约一致，契约本身不动；见 DEVIATIONS D-INT-115。
 CarrierMethod build_dispatch_method(const std::string& activity_desc,
                                     const std::string& super_desc,
                                     const std::string& name,
@@ -2082,7 +2066,7 @@ CarrierMethod build_dispatch_method(const std::string& activity_desc,
   m.code = {field22c_unit0(kOpIgetWide, 0, 3), 0x0000,
             invoke_unit0(kOpInvokeStatic, 3, 0), 0x0000,
             invoke_unit2(0, 1, 4, 0), reg11x(kOpMoveResult, 2),
-            branch21t_unit0(kOpIfNez, 2), 6,
+            branch21t_unit0(kOpIfEqz, 2), 6,
             invoke_unit0(kOpInvokeSuper, 2, 0), 0x0000,
             invoke_unit2(3, 4, 0, 0), reg11x(kOpMoveResult, 2),
             reg11x(kOpReturn, 2)};
@@ -2094,6 +2078,23 @@ CarrierMethod build_dispatch_method(const std::string& activity_desc,
                                      ""});
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 9,
                                      super_desc, name, m.descriptor, ""});
+  if (name == "dispatchTouchEvent") {
+    // D-INT-115：dispatch 探针——return 前调
+    // nativeOnDebugDispatchProbe(this, event, super 返回值)，记 super
+    // 返回值与缎带 View 屏上矩形/命中态（见 td_runtime.c）。[6] 的
+    // if-eqz 分支目标仍是 [12]（现为探针 invoke，两路汇合于此）；
+    // 探针为 void、不改 v2，返回语义与分发契约不变；按键分发不调。
+    m.code.pop_back();  // [12] return → 由探针后的 return 取代
+    m.code.push_back(invoke_unit0(kOpInvokeStatic, 3, 0));  // [12]
+    m.code.push_back(0x0000);                               // [13]
+    m.code.push_back(invoke_unit2(3, 4, 2, 0));             // [14]
+    m.code.push_back(reg11x(kOpReturn, 2));                 // [15]
+    m.ref_fixups.push_back(
+        DexRefFixup{DexRefFixup::Kind::Method, 13, activity_desc,
+                    "nativeOnDebugDispatchProbe",
+                    "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V",
+                    ""});
+  }
   return m;
 }
 
@@ -2913,7 +2914,7 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       dbg_field("__td_dbg_frame_max_last", "I");
       dbg_field("__td_dbg_fps", "I");
       dbg_field("__td_dbg_prev_ms", "J");
-      // 7 个新 native 方法（设计稿 §4.2；签名先定死，见
+      // 8 个新 native 方法（设计稿 §4.2；签名先定死，见
       // td_runtime.c 的 kActivityNatives 表）。
       cls.methods.push_back(
           make_native("nativeOnDebugSetup", "(JFII)V"));
@@ -2929,6 +2930,11 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       cls.methods.push_back(make_native("nativeOnDebugToggle", "(J)Z"));
       cls.methods.push_back(
           make_native("nativeOnDebugIsExpanded", "(J)Z"));
+      // D-INT-115：dispatch 探针（仅 dispatchTouchEvent 调；8 个
+      // debug native 声明，见 td_runtime.c 的 kActivityNatives 表）。
+      cls.methods.push_back(make_native(
+          "nativeOnDebugDispatchProbe",
+          "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V"));
       CarrierMethod debug_setup;
       debug_setup.name = "setupDebugSurface";
       debug_setup.descriptor = "()V";
