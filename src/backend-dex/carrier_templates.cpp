@@ -2067,12 +2067,22 @@ CarrierMethod build_activity_on_create(const std::string& activity_desc,
 // onCreate$td（有）。takeSurface(null) 清 PhoneWindow 的
 // mTakeSurfaceCallback，View 层级恢复自绘（D-INT-79 根因，探针
 // 已真机证实；设计稿 §3.1–§3.2）。
+// S4-CF-N4 (b)：takeSurface 之后、用户体之前再调一次
+// getWindow().takeInputQueue(null)（同一 v0 Window、同一 v1 null
+// 常量槽位——设计稿 §4.1 的“v3 null”是 §3.1 旧编号，D-84 已纠正
+// 为 v1，见 DEVIATIONS.md D-84）。takeInputQueue(null) 后框架不
+// 再把输入队列交给 native——onInputQueueCreated 永不到，输入改走
+// View 分发（dispatchTouchEvent/dispatchKeyEvent 转发，见骨架与
+// fill 循环的 CF-4 分支）。签名已按探针 DEX 独立核对：
+// Landroid/view/Window;.takeInputQueue:(Landroid/view/InputQueue$Callback;)V
+// （javac 17 + D8 + dexdump，见 CF-4 实施报告；D-INT-111 同款教训——
+// 不得凭方法名推测嵌套类归属）。
 // 寄存器（D-84：DEX ins 规则——ins 是最高的 ins_size 个寄存器，
 // D-INT-81 同款；设计稿 §3.1 的 v1=this/v2=Bundle 编号按此纠正，
 // 见 DEVIATIONS.md D-84）：v0 = Window（move-result-object）、
 // v1 = null 常量、v2 = this（p0）、v3 = Bundle（p1）；
 // registers_size=4、ins_size=2、outs_size=2。用户体在 takeSurface
-// 之后、return-void 之前调（super 已调一次，用户体内的 super 已
+// 与 takeInputQueue 之后、return-void 之前调（super 已调一次，用户体内的 super 已
 // 由改名剥离，设计稿 §3.3）。
 CarrierMethod build_native_on_create(const std::string& activity_desc,
                                      const std::string& super_desc,
@@ -2093,6 +2103,10 @@ CarrierMethod build_native_on_create(const std::string& activity_desc,
             reg11x(kOpMoveResultObject, 0),
             const4_unit0(1, 0),
             invoke_unit0(kOpInvokeVirtual, 2, 0),
+            0x0000, invoke_unit2(0, 1, 0, 0),
+            // S4-CF-N4 (b)：takeInputQueue(null)，与 takeSurface
+            // 同一 {v0, v1}（Window、null）。
+            invoke_unit0(kOpInvokeVirtual, 2, 0),
             0x0000, invoke_unit2(0, 1, 0, 0)};
   if (has_user_body) {
     m.code.push_back(invoke_unit0(kOpInvokeVirtual, 2, 0));
@@ -2110,8 +2124,12 @@ CarrierMethod build_native_on_create(const std::string& activity_desc,
                                      "Landroid/view/Window;", "takeSurface",
                                      "(Landroid/view/SurfaceHolder$Callback2;)V",
                                      ""});
+  m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 12,
+                                     "Landroid/view/Window;", "takeInputQueue",
+                                     "(Landroid/view/InputQueue$Callback;)V",
+                                     ""});
   if (has_user_body) {
-    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 12,
+    m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 15,
                                        activity_desc, "onCreate$td",
                                        "(Landroid/os/Bundle;)V", ""});
   }
@@ -3098,6 +3116,34 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       on_create.outs_size = 2;
       on_create.debug_line = 1;
       cls.methods.push_back(on_create);
+      // S4-CF-N4 (b)：dispatch 覆写 + native 声明（与 Activity 分支
+      // 的 dispatch 占位同款形态：public、registers_size=5、ins_size=2、
+      // outs_size=3；native 声明 0x109）。分发语义继承 D-INT-107
+      // 原样（native 返回 0 → 跳过 super，非零 → 调 super），不改
+      // 契约。运行时零改动：kActivityNatives 已含 nativeOnTouchEvent /
+      // nativeOnKeyEvent（td_runtime.c:2141–2144），“声明才注册”。
+      cls.methods.push_back(make_native(
+          "nativeOnTouchEvent", "(JLandroid/view/MotionEvent;)Z"));
+      cls.methods.push_back(make_native(
+          "nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z"));
+      CarrierMethod dispatch_touch;
+      dispatch_touch.name = "dispatchTouchEvent";
+      dispatch_touch.descriptor = "(Landroid/view/MotionEvent;)Z";
+      dispatch_touch.access_flags = kAccPublic;
+      dispatch_touch.registers_size = 5;
+      dispatch_touch.ins_size = 2;
+      dispatch_touch.outs_size = 3;
+      dispatch_touch.debug_line = 1;
+      cls.methods.push_back(dispatch_touch);
+      CarrierMethod dispatch_key;
+      dispatch_key.name = "dispatchKeyEvent";
+      dispatch_key.descriptor = "(Landroid/view/KeyEvent;)Z";
+      dispatch_key.access_flags = kAccPublic;
+      dispatch_key.registers_size = 5;
+      dispatch_key.ins_size = 2;
+      dispatch_key.outs_size = 3;
+      dispatch_key.debug_line = 1;
+      cls.methods.push_back(dispatch_key);
     }
     cls.methods[1].name = "onRequestPermissionsResult";
     cls.methods[1].descriptor = "(I[Ljava/lang/String;[I)V";
@@ -3260,14 +3306,22 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                                       has_renamed("onDestroy"), m.debug_line,
                                       debug_build);
       } else if (m.name == "dispatchTouchEvent" &&
-                 cls.super_name == kActivityCarrierSuper) {
+                 (cls.super_name == kActivityCarrierSuper ||
+                  cls.super_name == kActivitySuper)) {
+        // S4-CF-N4 (b)：原生窗口载体亦复用 build_dispatch_method
+        // （super_desc 取 NativeActivity 描述符——NativeActivity
+        // 不覆写 dispatch，解析到 Activity 的实现，二者同款）；
+        // Activity 分支条件放宽，非原生类不受影响（dispatch 占位
+        // 只在两载体骨架上存在）。
         m = build_dispatch_method(desc, super_desc, "dispatchTouchEvent",
                                   "Landroid/view/MotionEvent;",
                                   "nativeOnTouchEvent",
                                   "(JLandroid/view/MotionEvent;)Z",
                                   m.debug_line);
       } else if (m.name == "dispatchKeyEvent" &&
-                 cls.super_name == kActivityCarrierSuper) {
+                 (cls.super_name == kActivityCarrierSuper ||
+                  cls.super_name == kActivitySuper)) {
+        // S4-CF-N4 (b)：同上（dispatchKeyEvent）。
         m = build_dispatch_method(desc, super_desc, "dispatchKeyEvent",
                                   "Landroid/view/KeyEvent;",
                                   "nativeOnKeyEvent",
