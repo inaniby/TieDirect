@@ -2103,9 +2103,9 @@ void IrBuilder::lower_await_stmt(const HirStmt& stmt, FuncState& st) {
 IrValue IrBuilder::lower_async_call(const HirExpr& e, FuncState& st) {
   // 入口函数名：被调方法的 HIR 函数限定名（lower_method /
   // lower_property_read / lower_property_write 所定）。注意 callee->
-  // qualified_name 已是方法全名（含方法名），不可再拼 e.name（既有
-  // 静态调用路径 `qualified_name + "." + name` 在此会把方法名拼两
-  // 遍——见 probe：`示例.主窗口.取数.取数`，既有 bug，不在此修）；
+  // qualified_name 已是方法全名（含方法名），不可再拼 e.name；同步
+  // 静态调用路径曾在此把方法名拼两遍（`示例.主窗口.取数.取数`），
+  // D-55 已修为与此处同款（owner_class + "." + e.name）；
   // 属性存取器（取<属性>/置<属性>）的 HIR 函数名是类名 + "." +
   // e.name（e.name 已是取/置形态），故用 owner_class 拼。
   std::string entry_name;
@@ -4025,10 +4025,18 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
   } else if (e.is_static_call || e.callee == nullptr ||
              e.object == nullptr) {
     // Static call (or a call with no receiver, e.g. a free function).
+    // D-55：callee->qualified_name 已是方法全名（含方法名），不可再
+    // 拼 name（旧 `qualified_name + "." + name` 把方法名拼两遍，
+    // `主窗口.取数()` 降为 `call 示例.主窗口.取数.取数`）；与热启动
+    // 路径（lower_async_call）同款：owner_class + "." + e.name
+    // （属性存取器的取/置形态同），无持有类时直接用 qualified_name。
     call.op = IrOp::Call;
-    call.symbol = e.callee != nullptr
-                      ? e.callee->qualified_name + "." + e.callee->name
-                      : e.name;
+    if (e.callee != nullptr && e.callee->owner_class != nullptr) {
+      call.symbol = e.callee->owner_class->qualified_name + "." + e.name;
+    } else {
+      call.symbol =
+          e.callee != nullptr ? e.callee->qualified_name : e.name;
+    }
   } else {
     // Virtual call on a receiver.
     IrValue receiver = lower_expr(*e.object, st);
