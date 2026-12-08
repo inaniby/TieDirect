@@ -3272,6 +3272,51 @@ static void test_take_input_queue_ref_exact_cf4() {
 // onCreate），onCreate$td 已由既有 `$td` 规则跳过，takeSurface
 // 只是代码引用、不在声明方法核对之列；故不补豁免。本测试以完整
 // 平台表建原生载体：无 BND-134、类不被擦除。
+// D-INT-113：setupDebugSurface 里 setFormat 的接收者须是 SurfaceHolder
+// （getHolder() 的返回值），不是 SurfaceView——SurfaceView 无 setFormat
+// 方法，写错致真机启动即报 NoSuchMethodError（与 D-INT-111 同类教训：
+// javap 能查到的须以 javap 为准，主机校验不查方法引用、拦不住）。
+// 本测试扫描缎带/面板两处引用：SurfaceHolder.setFormat 恰 2 处、
+// SurfaceView.setFormat 0 处；排表层同样钉死。
+static void test_set_format_holder_ref_dint113() {
+  Diagnostics diags;
+  IrModule ir = make_ir({"申请权限完毕"});
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags,
+                                  false, CarrierKind::kActivity,
+                                  "webviewdemo", true);
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  const CarrierMethod* setup = find_method(*cls, "setupDebugSurface");
+  CHECK(setup != nullptr);
+  if (setup != nullptr) {
+    int holder_fmt = 0, view_fmt = 0, other_fmt = 0;
+    for (const DexRefFixup& f : setup->ref_fixups) {
+      if (f.kind == DexRefFixup::Kind::Method && f.name == "setFormat") {
+        std::string ref = f.class_desc + "." + f.name + ":" + f.proto;
+        if (ref == "Landroid/view/SurfaceHolder;.setFormat:(I)V")
+          ++holder_fmt;
+        else if (ref == "Landroid/view/SurfaceView;.setFormat:(I)V")
+          ++view_fmt;
+        else
+          ++other_fmt;
+      }
+    }
+    CHECK(holder_fmt == 2);  // 缎带 + 面板，各一处
+    CHECK(view_fmt == 0);    // 错误形态须不存在
+    CHECK(other_fmt == 0);   // setFormat 不得有第三种形态
+  }
+  DexRefTables tables = build_ref_tables(set, diags);
+  CHECK(!diags.has_errors());
+  CHECK(tables.method_index("Landroid/view/SurfaceHolder;", "setFormat",
+                            "(I)V") >= 0);
+  // 负面对照：错误形态须不存在（把接收者改回 SurfaceView 时本处失败）。
+  CHECK(tables.method_index("Landroid/view/SurfaceView;", "setFormat",
+                            "(I)V") < 0);
+}
+
 static void test_platform_verification_native_oncreate_cf1() {
   Diagnostics diags;
   IrModule ir = make_synth_ir();  // 自带 onCreate 覆写 → 改名 onCreate$td
@@ -3788,6 +3833,7 @@ int main() {
   test_take_surface_ref_native_only_cf1();  // S4-CF-N2 (a) 负面对照
   test_take_surface_ref_exact_dint111();  // D-INT-111：引用字符串钉死
   test_take_input_queue_ref_exact_cf4();  // S4-CF-N4 (b)：takeInputQueue 引用钉死 + dispatch 在原生载体上
+  test_set_format_holder_ref_dint113();  // D-INT-113：setFormat 接收者须为 SurfaceHolder
   test_platform_verification_native_oncreate_cf1();  // CF-1 项 3
   test_activity_carrier_dex_verifies();  // D-INT-80
   test_activity_carrier_td_dex_verifies();  // D-INT-80
