@@ -190,11 +190,14 @@ const char* ir_op_name(IrOp op);
 std::string ir_type_descriptor(const IrType& t);
 // DEX/JNI descriptor of an Activity carrier field (D-INT-102): a
 // 任务<…> value is a native handle (pointer, 8 bytes), so its carrier
-// field holds the handle as J (long); every other type is the same as
-// ir_type_descriptor. Ptr still has no descriptor (""). Callers are
-// the IR builder's carrier-field redirect (emit_carrier_field_get/set)
-// and the DEX backend's carrier field materialization; both must agree
-// or GetFieldID misses the field (the crash in D-INT-102).
+// field holds the handle as J (long); D-INT-110: same for 任务组
+// (stdlib 结绳.安卓.任务组, pure-native class, no DEX class_def —
+// its value is the native object pointer, also held as J). Every
+// other type is the same as ir_type_descriptor. Ptr still has no
+// descriptor (""). Callers are the IR builder's carrier-field redirect
+// (emit_carrier_field_get/set) and the DEX backend's carrier field
+// materialization; both must agree or GetFieldID misses the field (the
+// crash in D-INT-102, and in D-INT-110 for 任务组).
 std::string ir_carrier_field_descriptor(const IrType& t);
 // JVM method descriptor for a signature ("(params)ret", "" when any
 // type has no DEX form).

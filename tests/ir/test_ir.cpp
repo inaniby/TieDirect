@@ -3889,6 +3889,90 @@ void test_activity_task_field_carrier_sig_j() {
   check(saw_set, "activity_task_field_carrier_sig_j_set_sig", r.detail);
 }
 
+// 前置声明：定义在下方 C8 一节（coro_task_group_class_decl /
+// coro_create）；D-INT-102 的测试只用 coro_task_class_decl（已定义
+// 在上），故此处只补这两枚。
+ClassDecl* coro_task_group_class_decl(Builder& b);
+CreateExpr* coro_create(Builder& b, const std::string& name);
+
+// D-INT-110：任务组 类型活动字段在 native 方法里读写时，载体字段
+// 重定向的签名须为 "J"（原生对象指针句柄），且 IR 校验器（TD-I-105）
+// 须放行。旧行为：ir_carrier_field_descriptor 对 Class 型落到
+// ir_type_descriptor，得悬空的 "L结绳/安卓/任务组;"（任务组是纯原生
+// 类，DEX 里无 class_def），运行时 GetFieldID 查不到、get 返 0，
+// 第 273 行读到空接收者调 .启动 即 CheckNull trap → td_panic_null
+// → SIGABRT（V-G3 启动点按 main.t:273
+// `本对象.当前组.启动(等广播的成员甲())`）。
+void test_activity_task_group_field_carrier_sig_j() {
+  Builder b;
+  BindingTable bindings = make_java_bindings();
+  AstCompilationUnit* cu_lib = b.unit("结绳.安卓");
+  ClassDecl* act = b.klass("活动");
+  cu_lib->classes.push_back(act);
+  cu_lib->classes.push_back(coro_task_class_decl(b));
+  cu_lib->classes.push_back(coro_task_group_class_decl(b));
+  AstCompilationUnit* cu = b.unit("示例");
+  auto* imp = b.mk<ImportDecl>();
+  imp->target = "结绳.安卓";
+  imp->is_symbol = false;
+  cu->imports.push_back(imp);
+  ClassDecl* c = b.klass("主窗口");
+  c->base = b.tref("活动");
+  VarDecl* group_decl = b.var_decl("当前组", b.tref("任务组"));
+  group_decl->is_field = true;
+  c->members.push_back(group_decl);
+  // 同步方法：本对象.当前组 = 创建 任务组();
+  //           本对象.当前组.取消全部();
+  auto* create_group = coro_create(b, "任务组");
+  auto* assign = b.mk<BinaryExpr>();
+  assign->op = BinaryOp::Assign;
+  assign->lhs = b.field(b.this_expr(), "当前组");
+  assign->rhs = create_group;
+  auto* cancel = b.expr_stmt(
+      b.call(b.field(b.this_expr(), "当前组"), "取消全部"));
+  c->members.push_back(b.method(
+      "组取消演示开始", {}, nullptr,
+      b.block({b.expr_stmt(assign), cancel})));
+  cu->classes.push_back(c);
+  IrPipeline r = run_ir_pipeline(
+      b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+  check(r.ok, "activity_task_group_field_carrier_sig_j", r.detail);
+  if (!r.ok) return;
+  check(r.verified, "activity_task_group_field_carrier_sig_j_verify",
+        r.detail);
+  check(r.dump.find("td_activity_field_get") != std::string::npos,
+        "activity_task_group_field_carrier_sig_j_get", r.detail);
+  check(r.dump.find("td_activity_field_set") != std::string::npos,
+        "activity_task_group_field_carrier_sig_j_set", r.detail);
+  // 两处重定向的签名操作数（字符串表 id）须解析为 "J"。
+  bool saw_get = false, saw_set = false;
+  for (const IrFunction& fn : r.module->functions) {
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::CallNative) continue;
+        if (in.symbol != "td_activity_field_get" &&
+            in.symbol != "td_activity_field_set")
+          continue;
+        if (in.operands.size() < 2 ||
+            in.operands[1].kind != IrValue::Kind::ConstInt)
+          continue;
+        int64_t id = in.operands[1].int_value;
+        if (id < 0 ||
+            id >= static_cast<int64_t>(r.module->string_table.size()))
+          continue;
+        if (r.module->string_table[static_cast<size_t>(id)] == "J") {
+          if (in.symbol == "td_activity_field_get") saw_get = true;
+          if (in.symbol == "td_activity_field_set") saw_set = true;
+        }
+      }
+    }
+  }
+  check(saw_get, "activity_task_group_field_carrier_sig_j_get_sig",
+        r.detail);
+  check(saw_set, "activity_task_group_field_carrier_sig_j_set_sig",
+        r.detail);
+}
+
 size_t coro_count_native_symbol(const IrFunction& fn,
                                 const std::string& symbol) {
   size_t n = 0;
@@ -4531,6 +4615,7 @@ int main() {
   // D-INT-66：Activity 本对象字段读写走载体。
   test_activity_this_field_carrier_ir();
   test_activity_task_field_carrier_sig_j();  // D-INT-102：任务字段以 J
+  test_activity_task_group_field_carrier_sig_j();  // D-INT-110：任务组字段以 J
   test_activity_field_empty_sig_td_i_105();  // D-INT-102：TD-I-105
   test_java_js_wrap_nested_td_i_102();
   test_java_chained_call_td_i_102();
