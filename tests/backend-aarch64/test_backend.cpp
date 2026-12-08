@@ -1985,11 +1985,12 @@ void test_stage2_native_wiring() {
     }
   }
 
-  // Java_* forwarders with a package: seventeen one-word B stubs
+  // Java_* forwarders with a package: twenty one-word B stubs
   // (3 stage-2 carriers + 11 stage-3 W6 template carriers + 3 stage-4
   // C13 nativeOnTaskEvent forwarders — one per task-event carrier
-  // class), each with a single JUMP26 reloc to its td_on_* helper,
-  // all exported.
+  // class — + 1 D-INT-104 onStop + 2 stage-4 CF-4 dispatch
+  // forwarders), each with a single JUMP26 reloc to its td_on_*
+  // helper, all exported.
   {
     IrModule mod3 = make_greeting_module();
     Diagnostics d3;
@@ -2000,13 +2001,19 @@ void test_stage2_native_wiring() {
     ElfFile e3;
     CHECK(e3.parse(o3.bytes));
     std::vector<ElfSymbolInfo> s3 = read_symbols(e3);
-    const char* kJava[18] = {
+    const char* kJava[20] = {
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnPermissionResult",
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnActivityResult",
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnTaskEvent",
+        // S4-CF-N4 (b)：dispatch 转发（原生载体 (b) 起声明；
+        // V-S7 PKG-448 核对依据）。
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnTouchEvent",
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnKeyEvent",
         "Java_com_example_permissiondemo_TieDirectReceiver_"
         "nativeOnBroadcast",
         "Java_com_example_permissiondemo_TieDirectWebViewClient_"
@@ -2038,16 +2045,17 @@ void test_stage2_native_wiring() {
         "nativeOnTaskEvent",
         "Java_com_example_permissiondemo_TieDirectOverlayListener_"
         "nativeOnOverlayTouch"};
-    const char* kHelpers[18] = {
+    const char* kHelpers[20] = {
         "td_on_permission_result", "td_on_activity_result",
-        "td_on_task_event", "td_on_broadcast", "td_on_page_finished",
+        "td_on_task_event", "td_on_touch_event", "td_on_key_event",
+        "td_on_broadcast", "td_on_page_finished",
         "td_on_received_error", "td_on_should_override_url_loading",
         "td_on_progress_changed", "td_on_js_alert", "td_on_js_confirm",
         "td_on_tts_init", "td_on_task_event", "td_on_tts_start",
         "td_on_tts_done", "td_on_tts_error", "td_on_tts_stop",
         "td_on_task_event",
         "td_on_overlay_touch"};
-    for (int i = 0; i < 18; ++i) {
+    for (int i = 0; i < 20; ++i) {
       CHECK(vec_contains(o3.exported_symbols, kJava[i]));
       const ElfSectionInfo* sec = e3.find(std::string(".text.") + kJava[i]);
       CHECK(sec != nullptr);

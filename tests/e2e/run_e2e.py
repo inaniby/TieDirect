@@ -359,6 +359,21 @@ def check_code_a_demo(work):
                     "D-INT-111 回归")
     print("code-a-demo DEX（D-INT-111）：takeSurface 引用与探针逐项"
           "一致，无 Window$Callback2 残留")
+    # S4-CF-N4 (b)：原生载体 onCreate 包装——DEX 方法表须含
+    # Window.takeInputQueue(InputQueue$Callback;)V 引用（新方法引用）
+    # 与 takeInputQueue 字符串；错误形态 Window$Callback 不得出现
+    # （负面对照：把参数写错时本处失败）。
+    if ("Landroid/view/Window;", "takeInputQueue",
+            "(Landroid/view/InputQueue$Callback;)V") not in triples:
+        return fail("code-a-demo DEX 缺 takeInputQueue 方法引用：原生 "
+                    "onCreate 包装未加 (b) 释放")
+    if "takeInputQueue" not in strs:
+        return fail("code-a-demo DEX 缺 takeInputQueue 字符串")
+    if any("Window$Callback" in s for s in strs):
+        return fail("code-a-demo DEX 含错误类型 Window$Callback："
+                    "takeInputQueue 参数写错")
+    print("code-a-demo DEX（CF-4）：含 takeInputQueue 方法引用，无 "
+          "Window$Callback 残留")
     # S4-CF-N3：onCreate$td 体内不得含 invoke-super（改名剥离；
     # 否则第二次 NativeActivity.onCreate 重注册 takeSurface(this)），
     # onCreate 包装体须含 takeSurface 与 onCreate$td 调用——须真实
@@ -395,9 +410,35 @@ def check_code_a_demo(work):
         return fail("code-a-demo onCreate 包装体不含 takeSurface 调用")
     if "onCreate$td" not in wrap:
         return fail("code-a-demo onCreate 包装体不含 onCreate$td 调用")
-    print("code-a-demo DEX（CF-1）：含 takeSurface 方法引用；"
-          "onCreate 包装体含 takeSurface + onCreate$td 调用；"
-          "onCreate$td 无 invoke-super")
+    if "takeInputQueue" not in wrap:
+        return fail("code-a-demo onCreate 包装体不含 takeInputQueue 调用")
+    # S4-CF-N4 (b)：dispatch 覆写须在原生载体上（体见
+    # build_dispatch_method：native → if-nez → super），super 目标
+    # 为 NativeActivity；两个 native 声明须为 0x0109。
+    for name, event, native in (
+            ("dispatchTouchEvent", "Landroid/view/MotionEvent;",
+             "nativeOnTouchEvent"),
+            ("dispatchKeyEvent", "Landroid/view/KeyEvent;",
+             "nativeOnKeyEvent")):
+        sec = dex_method_section(block, name)
+        if sec is None:
+            return fail(f"code-a-demo DEX 缺 {name} 方法：原生载体"
+                        "未加 (b) dispatch 覆写")
+        if "invoke-super" not in sec or "NativeActivity" not in sec:
+            return fail(f"code-a-demo {name} 体不含到 NativeActivity 的 "
+                        "invoke-super：super 目标不对")
+        if native not in sec:
+            return fail(f"code-a-demo {name} 体不调 {native}")
+        if not re.search(
+                r"name\s+: '" + native + r"'\n\s+type\s+: "
+                r"'\(J" + re.escape(event) + r"\)Z'\n\s+access\s+: 0x0109",
+                block):
+            return fail(f"code-a-demo DEX 缺 {native} native 声明 "
+                        "(0x0109)")
+    print("code-a-demo DEX（CF-4）：含 takeInputQueue 方法引用；"
+          "onCreate 包装体含 takeSurface + takeInputQueue + onCreate$td 调用；"
+          "onCreate$td 无 invoke-super；dispatch ×2（super → NativeActivity）"
+          "+ native 声明 ×2（0x0109）在")
     return 0
 
 
@@ -539,11 +580,12 @@ def check_webview_demo(work):
 
 
 def check_carrier_templates_only_d75_diff():
-    # E8 + D-75 H4 + S4-CF-N2/N3：载体模板相对桥设计基线 a8203f8 的
+    # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4：载体模板相对桥设计基线 a8203f8 的
     # 改动只允许 H4 的 D-75 唤醒接线与 CF-1 的原生 onCreate 包装 +
-    # 改名扩展——carrier_templates.cpp 净增 134 行、删 2 行
-    # （53/0 是 D-75，余 81/2 是 CF-1a 包装体），synth_classes.cpp
-    # 净增 12 行、删 3 行（CF-1b 改名），且 diff 里须含四处 D-75
+    # 改名扩展与 CF-4 的 (b) takeInputQueue + dispatch 覆写——
+    # carrier_templates.cpp 净增 190 行、删 4 行
+    # （53/0 是 D-75，余 81/2 是 CF-1a 包装体，余 56/2 是 CF-4 (b)），
+    # synth_classes.cpp 净增 12 行、删 3 行（CF-1b 改名），且 diff 里须含四处 D-75
     # 标识（Runnable / nativeOnUiResume / __td_ui_handler /
     # build_d75_run）与两处 CF-1 标识（takeSurface /
     # build_native_on_create）。桥本身仍是 DEX 零改动（其 native
@@ -556,13 +598,14 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = ("134\t2\tsrc/backend-dex/carrier_templates.cpp\n"
+    want = ("190\t4\tsrc/backend-dex/carrier_templates.cpp\n"
             "12\t3\tsrc/backend-dex/synth_classes.cpp")
     if p.stdout.strip() != want:
         return fail("载体模板相对桥设计基线 "
                     f"{BRIDGE_BASELINE_REF} 的改动不是 H4 的 D-75 接线"
-                    f" + CF-1 的原生 onCreate 包装与改名扩展"
-                    f"（应为 134 增 2 删 carrier_templates.cpp、12 增 "
+                    f" + CF-1 的原生 onCreate 包装与改名扩展 + CF-4 的 "
+                    f"(b) takeInputQueue + dispatch 覆写"
+                    f"（应为 190 增 4 删 carrier_templates.cpp、12 增 "
                     f"3 删 synth_classes.cpp）：\n{p.stdout}")
     p = subprocess.run(
         ["git", "-C", REPO, "diff", BRIDGE_BASELINE_REF + "..HEAD",
@@ -580,10 +623,15 @@ def check_carrier_templates_only_d75_diff():
         if marker not in p.stdout:
             return fail(f"载体模板 diff 缺 CF-1 标识 {marker}：不是 CF-1 "
                         f"原生 onCreate 包装改动")
+    for marker in ("takeInputQueue", "dispatchTouchEvent"):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 CF-4 标识 {marker}：不是 CF-4 "
+                        f"(b) takeInputQueue + dispatch 改动")
     print(f"载体模板：相对桥设计基线 {BRIDGE_BASELINE_REF} 仅 H4 的 "
           f"D-75 接线（53 增 0 删）+ CF-1 的原生 onCreate 包装与改名"
           f"扩展（carrier_templates.cpp 81 增 2 删、synth_classes.cpp "
-          f"12 增 3 删）")
+          f"12 增 3 删）+ CF-4 的 (b) takeInputQueue + dispatch 覆写"
+          f"（carrier_templates.cpp 56 增 2 删）")
     return 0
 
 
@@ -599,7 +647,8 @@ def check_bridge_demo(work):
     # native 方法集并集，见下基线对照注释）无新增；
     # nativeOnTaskEvent（C13 既有入口）须在场——证明 native 方法解析
     # 本身有效，非空集假过；载体模板相对设计基线 a8203f8 只有 H4 的
-    # D-75 接线（见 check_carrier_templates_only_d75_diff）。
+    # D-75 接线 + CF-1 包装 + CF-4 (b)（见
+    # check_carrier_templates_only_d75_diff）。
     print("=== 桥演示工程（DEX 零改动验证，E8）===")
     rc = check_carrier_templates_only_d75_diff()
     if rc != 0:

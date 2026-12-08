@@ -93,7 +93,7 @@ static void test_permission_event_builds_activity() {
   CHECK(cls.fields[0].name == "mNativeHandle");
   CHECK(cls.fields[0].type == "J");
   CHECK(cls.fields[0].access_flags == 0x2);  // ACC_PRIVATE
-  CHECK(cls.methods.size() == 7);  // 第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ onCreate 包装
+  CHECK(cls.methods.size() == 11);  // 第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ onCreate 包装；S4-CF-N4 (b)：+ 2 dispatch 覆写 + 2 native 声明
   const CarrierMethod* init = find_method(cls, "<init>");
   const CarrierMethod* perm = find_method(cls, "onRequestPermissionsResult");
   const CarrierMethod* result = find_method(cls, "onActivityResult");
@@ -393,8 +393,9 @@ static void test_line_map_entries() {
   CHECK(!diags.has_errors());
   std::vector<LineMapEntry> entries = carrier_line_map(ir, set);
   // 有 code 的方法：Activity <init>/perm/result + Receiver
-  // <init>/onReceive + 原生 onCreate 包装（S4-CF-N2 (a)，模板行）。
-  CHECK(entries.size() == 6);
+  // <init>/onReceive + 原生 onCreate 包装（S4-CF-N2 (a)，模板行）
+  // + 原生 dispatch ×2（S4-CF-N4 (b)，模板行）。
+  CHECK(entries.size() == 8);
   bool found_perm = false;
   bool found_init_template = false;
   for (const LineMapEntry& e : entries) {
@@ -1526,6 +1527,15 @@ static BindingTable make_platform_bindings() {
                       // 覆写，平台核对须在表里找得到（与真 android.jar
                       // 一致），否则整类被擦除。
                       parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
+                      // S4-CF-N4 (b)：原生载体亦有 dispatch 覆写，
+                      // 平台核对经 NativeActivity → Activity 链找
+                      // 它们（真 android.jar 的 Activity 即有此二法，
+                      // test_platform_verification_skips_td_renamed
+                      // 的表亦然）；缺失则整类被 BND-134 擦除。
+                      parsed_method("dispatchTouchEvent",
+                                    "(Landroid/view/MotionEvent;)Z"),
+                      parsed_method("dispatchKeyEvent",
+                                    "(Landroid/view/KeyEvent;)Z"),
                       parsed_method("onRequestPermissionsResult",
                                     "(I[Ljava/lang/String;[I)V"),
                       parsed_method("onActivityResult",
@@ -1676,6 +1686,12 @@ static void test_platform_missing_method_bnd_134_skips_class() {
   add_platform_class(partial, "android/app/Activity", "java/lang/Object", {},
                      {parsed_method("<init>", "()V"),
                       parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
+                      // S4-CF-N4 (b)：原生载体 dispatch 覆写须经链
+                      // 在 Activity 表里找得到（见 make_platform_bindings）。
+                      parsed_method("dispatchTouchEvent",
+                                    "(Landroid/view/MotionEvent;)Z"),
+                      parsed_method("dispatchKeyEvent",
+                                    "(Landroid/view/KeyEvent;)Z"),
                       parsed_method("onRequestPermissionsResult",
                                     "(I[Ljava/lang/String;[I)V"),
                       parsed_method("onActivityResult",
@@ -1713,6 +1729,12 @@ static void test_platform_signature_mismatch_td_d_117() {
   add_platform_class(wrong, "android/app/Activity", "java/lang/Object", {},
                      {parsed_method("<init>", "()V"),
                       parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
+                      // S4-CF-N4 (b)：原生载体 dispatch 覆写须经链
+                      // 在 Activity 表里找得到（见 make_platform_bindings）。
+                      parsed_method("dispatchTouchEvent",
+                                    "(Landroid/view/MotionEvent;)Z"),
+                      parsed_method("dispatchKeyEvent",
+                                    "(Landroid/view/KeyEvent;)Z"),
                       parsed_method("onRequestPermissionsResult",
                                     "(I[Ljava/lang/String;[I)V"),
                       parsed_method("onActivityResult",
@@ -1741,6 +1763,12 @@ static void test_platform_missing_super_td_d_111() {
                      {},
                      {parsed_method("<init>", "()V"),
                       parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
+                      // S4-CF-N4 (b)：原生载体 dispatch 覆写须经链
+                      // 在 Activity 表里找得到（见 make_platform_bindings）。
+                      parsed_method("dispatchTouchEvent",
+                                    "(Landroid/view/MotionEvent;)Z"),
+                      parsed_method("dispatchKeyEvent",
+                                    "(Landroid/view/KeyEvent;)Z"),
                       parsed_method("onRequestPermissionsResult",
                                     "(I[Ljava/lang/String;[I)V"),
                       parsed_method("onActivityResult",
@@ -2305,16 +2333,18 @@ static void test_activity_carrier_super_and_wrappers() {
   }
   // 原生模式对照：同一 IR 默认仍是 NativeActivity；S4-CF-N2 (a)
   // 起原生载体亦有 onCreate 包装（takeSurface），但无 Activity
-  // 模式的 native 声明与 dispatch 覆写。
+  // 模式的 native 声明；S4-CF-N4 (b) 起原生载体亦有 dispatch
+  // 覆写（takeInputQueue + dispatch ×2 + native ×2）。
   Diagnostics diags2;
   CarrierSet set2 = build_carriers(ir, ir.module_name, nullptr, diags2);
   CHECK(!diags2.has_errors());
   CHECK(set2.classes.size() == 1);
   CHECK(set2.classes[0].super_name == "android/app/NativeActivity");
-  CHECK(set2.classes[0].methods.size() == 7);  // 第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ onCreate 包装
+  CHECK(set2.classes[0].methods.size() == 11);  // 第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ onCreate 包装；S4-CF-N4 (b)：+ 2 dispatch 覆写 + 2 native 声明
   CHECK(find_method(set2.classes[0], "nativeOnActivityCreate") == nullptr);
   CHECK(find_method(set2.classes[0], "onCreate") != nullptr);
-  CHECK(find_method(set2.classes[0], "dispatchTouchEvent") == nullptr);
+  CHECK(find_method(set2.classes[0], "dispatchTouchEvent") != nullptr);
+  CHECK(find_method(set2.classes[0], "dispatchKeyEvent") != nullptr);
 }
 
 // D-INT-81：dispatch 覆写的寄存器布局须合 DEX 的 ins 规则——
@@ -2611,8 +2641,10 @@ static void test_platform_verification_skips_td_renamed() {
 // ---- S4-CF-N2/N3 (a)：原生窗口载体 onCreate 包装 + 仅 onCreate 改名 ----
 
 // 包装体指令序列逐项对照（有用户体）：super → getWindow →
-// takeSurface(null) → 用户体 → return。寄存器布局按 DEX ins 规则
-// （D-84）：v0=Window、v1=null 常量、v2=this(p0)、v3=Bundle(p1)。
+// takeSurface(null) → takeInputQueue(null) → 用户体 → return。
+// 寄存器布局按 DEX ins 规则（D-84）：v0=Window、v1=null 常量、
+// v2=this(p0)、v3=Bundle(p1)。S4-CF-N4 (b)：takeInputQueue 三码元
+// 在 takeSurface 之后（码元 11–13），用户体后移至 14–16。
 static void test_native_carrier_oncreate_wrapper_cf1() {
   Diagnostics diags;
   IrModule ir = make_synth_ir();  // 自带空体 onCreate 覆写 → 改名 onCreate$td
@@ -2631,8 +2663,8 @@ static void test_native_carrier_oncreate_wrapper_cf1() {
     CHECK(wrap->registers_size == 4);
     CHECK(wrap->ins_size == 2);
     CHECK(wrap->outs_size == 2);
-    CHECK(wrap->code.size() == 15);
-    if (wrap->code.size() == 15) {
+    CHECK(wrap->code.size() == 18);
+    if (wrap->code.size() == 18) {
       CHECK(wrap->code[0] == 0x206f);   // invoke-super {v2,v3} onCreate
       CHECK(wrap->code[2] == 0x0032);   // unit2 {v2,v3}
       CHECK(wrap->code[3] == 0x106e);   // invoke-virtual {v2} getWindow
@@ -2641,11 +2673,13 @@ static void test_native_carrier_oncreate_wrapper_cf1() {
       CHECK(wrap->code[7] == 0x0112);   // const/4 v1, 0
       CHECK(wrap->code[8] == 0x206e);   // invoke-virtual {v0,v1} takeSurface
       CHECK(wrap->code[10] == 0x0010);  // unit2 {v0,v1}
-      CHECK(wrap->code[11] == 0x206e);  // invoke-virtual {v2,v3} onCreate$td
-      CHECK(wrap->code[13] == 0x0032);  // unit2 {v2,v3}
-      CHECK(wrap->code[14] == 0x000e);  // return-void
+      CHECK(wrap->code[11] == 0x206e);  // invoke-virtual {v0,v1} takeInputQueue（S4-CF-N4 (b)）
+      CHECK(wrap->code[13] == 0x0010);  // unit2 {v0,v1}
+      CHECK(wrap->code[14] == 0x206e);  // invoke-virtual {v2,v3} onCreate$td
+      CHECK(wrap->code[16] == 0x0032);  // unit2 {v2,v3}
+      CHECK(wrap->code[17] == 0x000e);  // return-void
     }
-    CHECK(wrap->ref_fixups.size() == 4);
+    CHECK(wrap->ref_fixups.size() == 5);
     const DexRefFixup* f_sup = find_fixup(*wrap, 1);
     CHECK(f_sup != nullptr && f_sup->kind == DexRefFixup::Kind::Method &&
           f_sup->class_desc == "Landroid/app/NativeActivity;" &&
@@ -2661,7 +2695,12 @@ static void test_native_carrier_oncreate_wrapper_cf1() {
           f_take->class_desc == "Landroid/view/Window;" &&
           f_take->name == "takeSurface" &&
           f_take->proto == "(Landroid/view/SurfaceHolder$Callback2;)V");
-    const DexRefFixup* f_user = find_fixup(*wrap, 12);
+    const DexRefFixup* f_input = find_fixup(*wrap, 12);
+    CHECK(f_input != nullptr && f_input->kind == DexRefFixup::Kind::Method &&
+          f_input->class_desc == "Landroid/view/Window;" &&
+          f_input->name == "takeInputQueue" &&
+          f_input->proto == "(Landroid/view/InputQueue$Callback;)V");
+    const DexRefFixup* f_user = find_fixup(*wrap, 15);
     CHECK(f_user != nullptr && f_user->kind == DexRefFixup::Kind::Method &&
           f_user->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_user->name == "onCreate$td" &&
@@ -2706,8 +2745,8 @@ static void test_native_carrier_oncreate_wrapper_cf1() {
   }
 }
 
-// 无用户体时包装体 12 码元：super → getWindow → takeSurface(null)
-// → return（无 onCreate$td 调用、无该 fixup）。
+// 无用户体时包装体 15 码元：super → getWindow → takeSurface(null)
+// → takeInputQueue(null) → return（无 onCreate$td 调用、无该 fixup）。
 static void test_native_carrier_oncreate_wrapper_no_user_body_cf1() {
   Diagnostics diags;
   IrModule ir = make_ir({"申请权限完毕"});
@@ -2720,17 +2759,19 @@ static void test_native_carrier_oncreate_wrapper_no_user_body_cf1() {
   const CarrierMethod* wrap = find_method(*cls, "onCreate");
   CHECK(wrap != nullptr);
   if (wrap != nullptr) {
-    CHECK(wrap->code.size() == 12);
-    if (wrap->code.size() == 12) {
+    CHECK(wrap->code.size() == 15);
+    if (wrap->code.size() == 15) {
       CHECK(wrap->code[0] == 0x206f);   // invoke-super {v2,v3}
       CHECK(wrap->code[3] == 0x106e);   // invoke-virtual {v2} getWindow
       CHECK(wrap->code[6] == 0x000c);   // move-result-object v0
       CHECK(wrap->code[7] == 0x0112);   // const/4 v1, 0
       CHECK(wrap->code[8] == 0x206e);   // invoke-virtual {v0,v1} takeSurface
-      CHECK(wrap->code[11] == 0x000e);  // return-void
+      CHECK(wrap->code[11] == 0x206e);  // invoke-virtual {v0,v1} takeInputQueue（S4-CF-N4 (b)）
+      CHECK(wrap->code[13] == 0x0010);  // unit2 {v0,v1}
+      CHECK(wrap->code[14] == 0x000e);  // return-void
     }
-    CHECK(wrap->ref_fixups.size() == 3);
-    CHECK(find_fixup(*wrap, 12) == nullptr);
+    CHECK(wrap->ref_fixups.size() == 4);
+    CHECK(find_fixup(*wrap, 15) == nullptr);
   }
   CHECK(find_method(*cls, "onCreate$td") == nullptr);
 }
@@ -2899,6 +2940,94 @@ static void test_take_surface_ref_exact_dint111() {
   CHECK(tables.type_index("Landroid/view/Window$Callback2;") < 0);
 }
 
+// S4-CF-N4 (b)：takeInputQueue 方法引用须恰为
+// (Landroid/view/InputQueue$Callback;)V（探针 android.jar 经 javac 17
+// + D8 + dexdump 独立核对，与 D-INT-111 同款教训——不得凭方法名推测
+// 嵌套类归属）；原生载体须含 dispatchTouchEvent/dispatchKeyEvent
+// 覆写（super 目标为 NativeActivity）与两个 native 声明；(a) 的
+// takeSurface 引用保持在 takeInputQueue 之前。
+static void test_take_input_queue_ref_exact_cf4() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();  // 自带空体 onCreate 覆写 → 改名 onCreate$td
+  CarrierSet set = build_carriers(ir, ir.module_name, nullptr, diags);
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(set, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  CHECK(cls->super_name == "android/app/NativeActivity");
+  const CarrierMethod* wrap = find_method(*cls, "onCreate");
+  CHECK(wrap != nullptr);
+  if (wrap != nullptr) {
+    const DexRefFixup* f_in = find_fixup(*wrap, 12);
+    CHECK(f_in != nullptr);
+    if (f_in != nullptr) {
+      std::string ref = f_in->class_desc + "." + f_in->name + ":" +
+                        f_in->proto;
+      CHECK(ref == "Landroid/view/Window;.takeInputQueue:"
+                   "(Landroid/view/InputQueue$Callback;)V");
+    }
+    const DexRefFixup* f_take = find_fixup(*wrap, 9);
+    CHECK(f_take != nullptr && f_take->name == "takeSurface");
+  }
+  DexRefTables tables = build_ref_tables(set, diags);
+  CHECK(!diags.has_errors());
+  CHECK(tables.method_index("Landroid/view/Window;", "takeInputQueue",
+                            "(Landroid/view/InputQueue$Callback;)V") >= 0);
+  CHECK(tables.type_index("Landroid/view/InputQueue$Callback;") >= 0);
+  // 负面对照：错误形态须不存在（把参数改成 Window$Callback 时本处失败）。
+  CHECK(tables.method_index("Landroid/view/Window;", "takeInputQueue",
+                            "(Landroid/view/Window$Callback;)V") < 0);
+  CHECK(tables.type_index("Landroid/view/Window$Callback;") < 0);
+  // dispatch 覆写：与 Activity 载体同形（D-INT-81 寄存器布局），
+  // 但 super 目标是 NativeActivity（设计稿 §4.1）。
+  for (const char* name : {"dispatchTouchEvent", "dispatchKeyEvent"}) {
+    const CarrierMethod* d = find_method(*cls, name);
+    CHECK(d != nullptr);
+    if (d == nullptr) continue;
+    CHECK(d->descriptor ==
+          (std::string(name) == "dispatchTouchEvent"
+               ? "(Landroid/view/MotionEvent;)Z"
+               : "(Landroid/view/KeyEvent;)Z"));
+    CHECK(d->access_flags == 0x1);  // PUBLIC 覆写
+    CHECK(d->registers_size == 5 && d->ins_size == 2 && d->outs_size == 3);
+    CHECK(d->code.size() == 13);
+    const DexRefFixup* f_sup = find_fixup(*d, 9);
+    CHECK(f_sup != nullptr &&
+          f_sup->class_desc == "Landroid/app/NativeActivity;" &&
+          f_sup->name == name);
+  }
+  // native 声明：0x109（PUBLIC|STATIC|NATIVE），无 code。
+  const CarrierMethod* nt = find_method(*cls, "nativeOnTouchEvent");
+  const CarrierMethod* nk = find_method(*cls, "nativeOnKeyEvent");
+  CHECK(nt != nullptr && nk != nullptr);
+  if (nt != nullptr) {
+    CHECK(nt->descriptor == "(JLandroid/view/MotionEvent;)Z");
+    CHECK(nt->access_flags == 0x109);
+    CHECK(nt->code.empty());
+  }
+  if (nk != nullptr) {
+    CHECK(nk->descriptor == "(JLandroid/view/KeyEvent;)Z");
+    CHECK(nk->access_flags == 0x109);
+    CHECK(nk->code.empty());
+  }
+  // 全程出 DEX 且自验通过（dispatch 体与 (a) 的 takeSurface 包装共存）。
+  {
+    Diagnostics d2;
+    DexBackend backend(ir, nullptr, d2);
+    backend.set_package("com.example.demo");
+    backend.set_so_name("demo");
+    DexFile dex = backend.emit_dex();
+    CHECK(!d2.has_errors());
+    CHECK(!dex.bytes.empty());
+    if (!dex.bytes.empty()) {
+      Diagnostics vdiags;
+      CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
+                "原生 (b) 载体 DEX 须通过校验");
+    }
+  }
+}
+
 // CF-1 项 3：verify_carrier_platform 放行核实——原生 onCreate
 // 包装是 public 覆写（平台链 NativeActivity → Activity 有
 // onCreate），onCreate$td 已由既有 `$td` 规则跳过，takeSurface
@@ -2913,6 +3042,12 @@ static void test_platform_verification_native_oncreate_cf1() {
   add_platform_class(bindings, "android/app/Activity", "java/lang/Object", {},
                      {parsed_method("<init>", "()V"),
                       parsed_method("onCreate", "(Landroid/os/Bundle;)V"),
+                      // S4-CF-N4 (b)：原生载体 dispatch 覆写须经链
+                      // 在 Activity 表里找得到（见 make_platform_bindings）。
+                      parsed_method("dispatchTouchEvent",
+                                    "(Landroid/view/MotionEvent;)Z"),
+                      parsed_method("dispatchKeyEvent",
+                                    "(Landroid/view/KeyEvent;)Z"),
                       parsed_method("onRequestPermissionsResult",
                                     "(I[Ljava/lang/String;[I)V"),
                       parsed_method("onActivityResult",
@@ -3296,6 +3431,7 @@ int main() {
   test_native_carrier_td_super_call_stripped_cf1();  // S4-CF-N3
   test_take_surface_ref_native_only_cf1();  // S4-CF-N2 (a) 负面对照
   test_take_surface_ref_exact_dint111();  // D-INT-111：引用字符串钉死
+  test_take_input_queue_ref_exact_cf4();  // S4-CF-N4 (b)：takeInputQueue 引用钉死 + dispatch 在原生载体上
   test_platform_verification_native_oncreate_cf1();  // CF-1 项 3
   test_activity_carrier_dex_verifies();  // D-INT-80
   test_activity_carrier_td_dex_verifies();  // D-INT-80
