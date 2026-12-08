@@ -389,10 +389,17 @@ static void test_code_refs_survive_r_classes() {
       code0 = &m;
   CHECK_MSG(code0 != nullptr, "r54: $code$0 found");
   if (code0 == nullptr) return;
+  // S4-DBG：须按指令边界走——旧写法逐码元扫，const-string 的字符串
+  // 下标低字节恰为 0x54 时会被误认成 iget-object（S4-DBG 后字符串
+  // 表变大，"bridge" 的下标变为 0x54，旧扫描多计一个 phantom iget、
+  // 其“引用”0x29 又越出字段表）。本方法只含四种指令，逐条按长度走。
   int iget_count = 0, const_count = 0;
-  for (size_t i = 0; i + 1 < code0->code.size(); ++i) {
+  bool walk_ok = true;
+  for (size_t i = 0; i < code0->code.size();) {
     uint8_t op = static_cast<uint8_t>(code0->code[i] & 0xFF);
-    if (op == 0x54) {  // iget-object
+    size_t len = 0;
+    if (op == 0x54) {  // iget-object（22c，2 码元）
+      len = 2;
       ++iget_count;
       uint16_t ref = code0->code[i + 1];
       CHECK_MSG(ref < refs.fields.size(), "r54: field ref in range");
@@ -404,15 +411,25 @@ static void test_code_refs_survive_r_classes() {
         CHECK_MSG(refs.fields[ref].type == "Landroid/webkit/WebView;",
                   "r54: field type is WebView");
       }
-    } else if (op == 0x1a) {  // const-string
+    } else if (op == 0x1a) {  // const-string（21c，2 码元）
+      len = 2;
       ++const_count;
       uint16_t ref = code0->code[i + 1];
       CHECK_MSG(ref < refs.strings.size(), "r54: string ref in range");
       if (ref < refs.strings.size())
         CHECK_MSG(refs.strings[ref] == "bridge",
                   "r54: const-string is bridge");
+    } else if (op == 0x29) {  // goto/16（2 码元）
+      len = 2;
+    } else if (op == 0x0e) {  // return-void（1 码元）
+      len = 1;
+    } else {
+      walk_ok = false;
+      break;
     }
+    i += len;
   }
+  CHECK_MSG(walk_ok, "r54: $code$0 指令边界须走满");
   CHECK_MSG(iget_count == 1, "r54: exactly one iget-object");
   CHECK_MSG(const_count == 1, "r54: exactly one const-string");
 }
@@ -486,15 +503,21 @@ int main() {
       }
     }
     // 3. R 类字段进 field_ids（7 个 R 字段 + 活动锚点的 mNativeHandle
-    //    = 8，计入 §5.2 字段引用计数；活动锚点另有 20 个方法引用——
+    //    + S4-DBG 的 13 个 debug 字段 + setup 读的 3 个 DisplayMetrics
+    //    字段（density/widthPixels/heightPixels）= 24，计入 §5.2
+    //    字段引用计数；活动锚点另有 52 个方法引用——
     //    第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ 4，
     //    原生 onCreate 包装——自身 onCreate、super NativeActivity
     //    .onCreate、Activity.getWindow、Window.takeSurface；
     //    S4-CF-N4 (b)：+ 7——takeInputQueue、dispatch ×2 自身、
-    //    native 声明 ×2、super NativeActivity.dispatch ×2）。
-    CHECK_MSG(rc.field_ids_size == 8, "r-classes: field_ids == 8");
-    CHECK_MSG(dex.field_ref_count == 8, "r-classes: field_ref_count == 8");
-    CHECK_MSG(dex.method_ref_count == 20, "r-classes: method_ref_count == 20");
+    //    native 声明 ×2、super NativeActivity.dispatch ×2；
+    //    S4-DBG：+ 32——7 个 debug native 声明 + 6 个 debug 方法
+    //    （setup/onClick/doFrame/3 surface 回调）+ 19 个平台方法
+    //    引用（SurfaceView/SurfaceHolder/View/ViewGroup/
+    //    LayoutParams/Choreographer/DisplayMetrics/Window 等）。
+    CHECK_MSG(rc.field_ids_size == 24, "r-classes: field_ids == 24");
+    CHECK_MSG(dex.field_ref_count == 24, "r-classes: field_ref_count == 24");
+    CHECK_MSG(dex.method_ref_count == 52, "r-classes: method_ref_count == 52");
     // 4. 两次构建逐字节一致（确定性）。
     Diagnostics diags2;
     DexFile dex2 = emit_with_pool(make_pool(), diags2);

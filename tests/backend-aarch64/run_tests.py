@@ -82,6 +82,11 @@ ALLOWED_UNDEFINED = {
     "ANativeWindow_getFormat",
     "ANativeWindow_setBuffersGeometry",
     "ANativeWindow_lock", "ANativeWindow_unlockAndPost",
+    # S4-DBG：缎带 surface 转 ANativeWindow 用 fromSurface/release
+    # （__attribute__((weak))，host 构建无 libandroid 时为 NULL、
+    # badge 通路 fail-open；真机上 NDK 链接由 -landroid 解析，
+    # 与上列 ANativeWindow_* 同款）。
+    "ANativeWindow_fromSurface", "ANativeWindow_release",
     # 第 4 阶段 C6：调度器（pthread 在 glibc >= 2.34 与 bionic 里均在
     # libc 内，无须 -lpthread；eventfd/sysconf/read/write/errno 亦属
     # libc；ALooper_addFd/removeFd 是弱 libandroid 符号，NDK 链接时

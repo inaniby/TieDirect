@@ -570,11 +570,13 @@ static void test_debug_info_contiguity() {
     refix(bad);
     Diagnostics diags;
     CHECK_MSG(!verify_dex_bytes(bad, diags), "debug_info 项间插填充须被抓住");
+    // S4-DBG：只断言码 TD-D-115，不再断言具体分支文案——项间插 0
+    // 后顺序解析被带偏，pos 落点取决于项数/内容（S4-DBG 加 6 个
+    // debug 方法，项数变了），可能走 "Section overlap" 分支也
+    // 可能走“段尾非零字节”分支（D-INT-37），两分支同属校验项 115。
     CHECK_MSG(diags.has_errors() &&
-                  diags.first_error().message.find(
-                      "Section overlap or out-of-order map") !=
-                      std::string::npos,
-              "须由校验项 115 报 ART 的 overlap 文案");
+                  diags.first_error().code == "TD-D-115",
+              "须由校验项 115 抓住 debug_info 项间插填充");
   }
 }
 
@@ -2064,7 +2066,8 @@ static void test_dint95_direct_virtual_classification() {
     }
   }
   // 正向 2（发射器端到端）：Activity 载体 DEX 含私有实例方法
-  // addDebugBadge，修后须落在 direct 表、通过独立校验。旧发射器
+  // setupDebugSurface（S4-DBG：旧名 addDebugBadge），修后须落在
+  // direct 表、通过独立校验。旧发射器
   // 把它放进 virtual 表，emit_dex 内的独立校验即报 141、返回空。
   {
     Diagnostics diags;
@@ -2093,13 +2096,13 @@ static void test_dint95_direct_virtual_classification() {
     if (!dex.bytes.empty()) {
       Diagnostics vdiags;
       CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
-                "Activity 载体 DEX（含 addDebugBadge）须通过独立校验");
+                "Activity 载体 DEX（含 setupDebugSurface）须通过独立校验");
     }
   }
 }
 
 // Activity 载体 DEX（含生命周期 onCreate 覆写 → onCreate$td，
-// debug 构建默认含 addDebugBadge）。D-INT-96 校验项 142 用。
+// debug 构建默认含 setupDebugSurface）。D-INT-96 校验项 142 用。
 // 夹具照搬 tests/dex/test_carrier_templates.cpp 的 make_synth_ir
 //（空体 onCreate 覆写 + 一个 Runnable 合成类）。
 static std::vector<uint8_t> good_activity_synth_dex() {
@@ -2159,7 +2162,7 @@ static void test_dint96_invoke_call_site_assertions() {
   if (good.empty()) return;
   // 正向：修后 DEX 通过；且 onCreate 包装体须是 18 码元——[8]
   // invoke-super、[11] invoke-virtual（onCreate$td，公开虚方法）、
-  // [14] invoke-direct（addDebugBadge，私有方法）、[17] return。
+  // [14] invoke-direct（setupDebugSurface，私有方法）、[17] return。
   {
     Diagnostics diags;
     CHECK_MSG(verify_dex_bytes(good, diags), "修后 Activity 载体 DEX 须通过");
@@ -2180,20 +2183,20 @@ static void test_dint96_invoke_call_site_assertions() {
   CHECK_MSG(on_create->code[11] == 0x206e,
             "onCreate[11] 须为 invoke-virtual（onCreate$td）");
   CHECK_MSG(on_create->code[14] == 0x1070,
-            "onCreate[14] 须为 invoke-direct（addDebugBadge，D-INT-96 修复）");
+            "onCreate[14] 须为 invoke-direct（setupDebugSurface，D-INT-96 修复）");
   CHECK_MSG(on_create->code[17] == 0x000e, "onCreate[17] 须为 return-void");
   auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
     b[off] = static_cast<uint8_t>(v & 0xFF);
     b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
   };
-  // 负向 1：把 addDebugBadge 的 invoke-direct 改回 invoke-virtual
+  // 负向 1：把 setupDebugSurface 的 invoke-direct 改回 invoke-virtual
   //（D-INT-95 旧包的原样形态），须由 142 抓住。
   {
     std::vector<uint8_t> bad = good;
     put16(bad, on_create->code_off + 16 + 14 * 2, 0x106e);
     refix(bad);
     CHECK_MSG(verify_fails_item(bad, 142),
-              "invoke-virtual 调私有方法 addDebugBadge 须被校验项 142 抓住");
+              "invoke-virtual 调私有方法 setupDebugSurface 须被校验项 142 抓住");
   }
   // 负向 2：把 onCreate$td 的 invoke-virtual 改成 invoke-direct
   //（虚方法不得用 invoke-direct），须由 142 抓住。
@@ -2214,11 +2217,15 @@ static void test_dint96_invoke_call_site_assertions() {
 }
 
 static void test_dint98_reg_width_assertions() {
-  // D-INT-96：校验项 143——寄存器宽窄类型：宽值（J/D）的低半部不
+  // D-INT-98：校验项 143——寄存器宽窄类型：宽值（J/D）的低半部不
   // 得当作窄值（int/float/引用）用，反之亦然。旧包 addDebugBadge
   // 的字段初始化段：const-wide/16 v2, 0 置 v2-v3 为长整对后，多个
   // int 字段 iput 直接复用 v2，ART 认 v2 为 Low-half Constant 而
-  // 拒载整个类（真机 VerifyError [0x388]）。
+  // 拒载整个类（真机 VerifyError [0x388]）。S4-DBG：setupDebugSurface
+  // 体内已无任何 const-wide 指令（D-INT-98 的 wide 加载模式不复
+  // 存在），负向 1 改为正向断言；负向 2/3 仍锚在新 doFrame 上
+  // （采样数学保留，const-wide/16 v4, 1000 与 nativeOnDebugFrame
+  // 推送调用仍在）。
   std::vector<uint8_t> good = good_activity_synth_dex();
   CHECK(!good.empty());
   if (good.empty()) return;
@@ -2228,33 +2235,72 @@ static void test_dint98_reg_width_assertions() {
     CHECK_MSG(verify_dex_bytes(good, diags), "修后 Activity 载体 DEX 须通过");
   }
   std::vector<dextest::TestMethod> methods = dextest::parse_methods(good);
-  const dextest::TestMethod* badge = nullptr;
+  const dextest::TestMethod* setup = nullptr;
   const dextest::TestMethod* frame = nullptr;
   for (const auto& m : methods) {
-    if (m.name == "addDebugBadge") badge = &m;
+    if (m.name == "setupDebugSurface") setup = &m;
     if (m.name == "doFrame") frame = &m;
   }
-  CHECK_MSG(badge != nullptr, "须定位到 TieDirectActivity.addDebugBadge");
+  CHECK_MSG(setup != nullptr, "须定位到 TieDirectActivity.setupDebugSurface");
   CHECK_MSG(frame != nullptr, "须定位到 TieDirectActivity.doFrame");
-  if (badge == nullptr || frame == nullptr) return;
+  if (setup == nullptr || frame == nullptr) return;
   auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
     b[off] = static_cast<uint8_t>(v & 0xFF);
     b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
   };
-  // 负向 1：把 addDebugBadge 字段初始化段的重载 const/4 v2, 0 改
-  // 成 nop（D-INT-98 旧包的原样形态：wide 加载后未重载），其后
-  // 的 int 字段 iput 读到 wide 低半部，须由 143 抓住。
-  // D-INT-99：缎带/面板改走 Dialog 窗，badge 为 1056 码元，重载
-  // 移到 [1031]。
-  CHECK_MSG(badge->code.size() == 1056, "修后 addDebugBadge 须为 1056 码元");
-  if (badge->code.size() == 1056) {
-    CHECK_MSG(badge->code[1031] == 0x0212,
-              "addDebugBadge[1031] 须为 const/4 v2, 0（D-INT-98 重载）");
-    std::vector<uint8_t> bad = good;
-    put16(bad, badge->code_off + 16 + 1031 * 2, 0x0000);
-    refix(bad);
-    CHECK_MSG(verify_fails_item(bad, 143),
-              "wide 加载后未重载、int iput 读 wide 低半部须被校验项 143 抓住");
+  // 正向 1（代负向 1）：setupDebugSurface 157 码元，沿指令边界走
+  // 一遍，体内无任何 const-wide 族指令（0x16 const-wide/16、
+  // 0x17 const-wide/32、0x18 const-wide、0x19 const-wide/high16）
+  // ——D-INT-98 的 wide 加载后复用低半部模式在新体里无从发生。
+  // 注意：须按指令边界走，不能逐码元扫低字节——类型/方法引用下标
+  // （如 check-cast 的 0x16）与字面量低字节会撞上 0x16–0x19。
+  CHECK_MSG(setup->code.size() == 157, "修后 setupDebugSurface 须为 157 码元");
+  {
+    auto insn_len = [](uint8_t op) -> size_t {
+      if (op == 0x00 || (op >= 0x0a && op <= 0x0f)) return 1;
+      if (op == 0x01 || op == 0x04 || op == 0x07) return 1;
+      if (op == 0x02 || op == 0x05 || op == 0x08) return 2;
+      if (op == 0x03 || op == 0x06 || op == 0x09) return 3;
+      if (op == 0x10 || op == 0x12) return 1;
+      if (op == 0x11 || op == 0x13 || op == 0x15 || op == 0x19 ||
+          op == 0x1a || op == 0x1c || op == 0x1f || op == 0x20 ||
+          op == 0x22 || op == 0x23)
+        return 2;
+      if (op == 0x14 || op == 0x16 || op == 0x17 || op == 0x1b ||
+          op == 0x24 || op == 0x25 || op == 0x26 || op == 0x2a ||
+          op == 0x2b || op == 0x2c)
+        return 3;
+      if (op == 0x18) return 5;
+      if (op == 0x1d || op == 0x1e || op == 0x21 || op == 0x27 ||
+          op == 0x28)
+        return 1;
+      if (op == 0x29 || (op >= 0x2d && op <= 0x3d)) return 2;
+      if ((op >= 0x52 && op <= 0x6d)) return 2;
+      if (op >= 0x6e && op <= 0x78) return 3;
+      if ((op >= 0x7b && op <= 0x8f) || (op >= 0xa0 && op <= 0xaf))
+        return 1;
+      if ((op >= 0x90 && op <= 0x9f) || (op >= 0xb0 && op <= 0xcf) ||
+          (op >= 0xd0 && op <= 0xe2))
+        return 2;
+      return 0;  // 未知 opcode
+    };
+    size_t i = 0;
+    size_t wide_hits = 0;
+    bool walk_ok = true;
+    while (i < setup->code.size()) {
+      uint8_t op = static_cast<uint8_t>(setup->code[i] & 0xFF);
+      if (op >= 0x16 && op <= 0x19) ++wide_hits;
+      size_t len = insn_len(op);
+      if (len == 0 || i + len > setup->code.size()) {
+        walk_ok = false;
+        break;
+      }
+      i += len;
+    }
+    CHECK_MSG(walk_ok && i == setup->code.size(),
+              "setupDebugSurface 指令边界须恰好走满 157 码元");
+    CHECK_MSG(wide_hits == 0,
+              "setupDebugSurface 体内须无 const-wide 族指令（D-INT-98 模式已除）");
   }
   // 负向 2（反向）：把 doFrame 里 const-wide/16 v4, 1000 改成
   // const/16 v4, 1000，其后的 cmp-long 读到窄值当宽值，须由 143 抓住。
@@ -2276,26 +2322,29 @@ static void test_dint98_reg_width_assertions() {
                 "cmp-long 读窄值当宽值须被校验项 143 抓住");
     }
   }
-  // 负向 3（invoke 实参）：把 doFrame 里 Integer.toString 的实参
-  // 寄存器由 v4（int）改成 v2（该点线性扫描下是 wide 低半部，
-  // now - win_start 的 sub-long 结果），须由 143 抓住。
+  // 负向 3（invoke 实参）：把 doFrame 里 nativeOnDebugFrame 推送
+  // 调用的 fps 实参由 v4（int）改成 v0（该点线性扫描下是 wide 低
+  // 半部，uptimeMillis 的 move-result-wide 结果），须由 143 抓住。
+  // 新 doFrame 唯一 4 参 invoke-static 在 [70]（0x4071），unit2
+  // 在 [72]：0x5410（{v0,v1,v4,v5}，v4=fps、v5=frame_max_last）。
   {
     size_t hit = 0;
     size_t hit_idx = 0;
     for (size_t i = 0; i + 2 < frame->code.size(); ++i) {
-      if (frame->code[i] == 0x1071) {  // invoke-static，A=1
+      if ((frame->code[i] & 0xFF) == 0x71 &&
+          ((frame->code[i] >> 8) & 0xFF) == 0x40) {
         ++hit;
         hit_idx = i;
       }
     }
-    CHECK_MSG(hit == 1, "doFrame 里 1 参 invoke-static 须恰出现一次");
+    CHECK_MSG(hit == 1, "doFrame 里 4 参 invoke-static 须恰出现一次");
     if (hit == 1) {
-      CHECK_MSG((frame->code[hit_idx + 2] & 0xF) == 4,
-                "Integer.toString 的实参须为 v4");
+      CHECK_MSG(frame->code[hit_idx] == 0x4071,
+                "nativeOnDebugFrame 调用须在 [70]（0x4071）");
+      CHECK_MSG(frame->code[hit_idx + 2] == 0x5410,
+                "nativeOnDebugFrame 实参须为 {v0,v1,v4,v5}（0x5410）");
       std::vector<uint8_t> bad = good;
-      uint16_t unit2 = frame->code[hit_idx + 2];
-      put16(bad, frame->code_off + 16 + (hit_idx + 2) * 2,
-            static_cast<uint16_t>((unit2 & 0xFFF0) | 0x2));
+      put16(bad, frame->code_off + 16 + (hit_idx + 2) * 2, 0x5010);
       refix(bad);
       CHECK_MSG(verify_fails_item(bad, 143),
                 "invoke 实参传 wide 低半部须被校验项 143 抓住");

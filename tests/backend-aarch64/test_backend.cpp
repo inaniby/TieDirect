@@ -1985,12 +1985,12 @@ void test_stage2_native_wiring() {
     }
   }
 
-  // Java_* forwarders with a package: twenty one-word B stubs
+  // Java_* forwarders with a package: twenty-seven one-word B stubs
   // (3 stage-2 carriers + 11 stage-3 W6 template carriers + 3 stage-4
   // C13 nativeOnTaskEvent forwarders — one per task-event carrier
   // class — + 1 D-INT-104 onStop + 2 stage-4 CF-4 dispatch
-  // forwarders), each with a single JUMP26 reloc to its td_on_*
-  // helper, all exported.
+  // forwarders + 7 S4-DBG debug forwarders), each with a single
+  // JUMP26 reloc to its td_on_* helper, all exported.
   {
     IrModule mod3 = make_greeting_module();
     Diagnostics d3;
@@ -2001,7 +2001,7 @@ void test_stage2_native_wiring() {
     ElfFile e3;
     CHECK(e3.parse(o3.bytes));
     std::vector<ElfSymbolInfo> s3 = read_symbols(e3);
-    const char* kJava[20] = {
+    const char* kJava[27] = {
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnPermissionResult",
         "Java_com_example_permissiondemo_TieDirectActivity_"
@@ -2044,8 +2044,25 @@ void test_stage2_native_wiring() {
         "Java_com_example_permissiondemo_TieDirectTtsProgressListener_"
         "nativeOnTaskEvent",
         "Java_com_example_permissiondemo_TieDirectOverlayListener_"
-        "nativeOnOverlayTouch"};
-    const char* kHelpers[20] = {
+        "nativeOnOverlayTouch",
+        // S4-DBG：7 个 debug 转发桩（D-INT-112 教训：DEX 侧新增
+        // native 声明须同步补 kForwarders，否则原生模式自验
+        // V-S7 PKG-448 失败；均非 activity_only）。
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnDebugSetup",
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnDebugSurfaceCreated",
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnDebugSurfaceChanged",
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnDebugSurfaceDestroyed",
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnDebugFrame",
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnDebugToggle",
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnDebugIsExpanded"};
+    const char* kHelpers[27] = {
         "td_on_permission_result", "td_on_activity_result",
         "td_on_task_event", "td_on_touch_event", "td_on_key_event",
         "td_on_broadcast", "td_on_page_finished",
@@ -2054,8 +2071,11 @@ void test_stage2_native_wiring() {
         "td_on_tts_init", "td_on_task_event", "td_on_tts_start",
         "td_on_tts_done", "td_on_tts_error", "td_on_tts_stop",
         "td_on_task_event",
-        "td_on_overlay_touch"};
-    for (int i = 0; i < 20; ++i) {
+        "td_on_overlay_touch",
+        "td_on_debug_setup", "td_on_debug_surface_created",
+        "td_on_debug_surface_changed", "td_on_debug_surface_destroyed",
+        "td_on_debug_frame", "td_dbg_toggle", "td_dbg_is_expanded"};
+    for (int i = 0; i < 27; ++i) {
       CHECK(vec_contains(o3.exported_symbols, kJava[i]));
       const ElfSectionInfo* sec = e3.find(std::string(".text.") + kJava[i]);
       CHECK(sec != nullptr);

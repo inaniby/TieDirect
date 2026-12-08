@@ -580,17 +580,21 @@ def check_webview_demo(work):
 
 
 def check_carrier_templates_only_d75_diff():
-    # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4：载体模板相对桥设计基线 a8203f8 的
+    # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG：载体模板相对桥设计基线 a8203f8 的
     # 改动只允许 H4 的 D-75 唤醒接线与 CF-1 的原生 onCreate 包装 +
-    # 改名扩展与 CF-4 的 (b) takeInputQueue + dispatch 覆写——
-    # carrier_templates.cpp 净增 190 行、删 4 行
-    # （53/0 是 D-75，余 81/2 是 CF-1a 包装体，余 56/2 是 CF-4 (b)），
-    # synth_classes.cpp 净增 12 行、删 3 行（CF-1b 改名），且 diff 里须含四处 D-75
-    # 标识（Runnable / nativeOnUiResume / __td_ui_handler /
-    # build_d75_run）与两处 CF-1 标识（takeSurface /
-    # build_native_on_create）。桥本身仍是 DEX 零改动（其 native
-    # 方法集对照见 check_bridge_demo 的基线比较）；模板再有任何
-    # 改动都须先有意识地更新本 pin（只读 git diff，不改工作树）。
+    # 改名扩展与 CF-4 的 (b) takeInputQueue + dispatch 覆写与 S4-DBG
+    # 的统一 SurfaceView 缎带——carrier_templates.cpp 净增 633 行、
+    # 删 652 行（190/4 是 D-75 + CF-1 + CF-4，余 443/648 是 S4-DBG
+    # 的 Dialog 版改 SurfaceView 版），另 4 文件各 1–4 行注释改名
+    # （carrier_templates.h、dex_backend.h、dex_emit.cpp 各 1/1，
+    # dex_verify.cpp 4/3），synth_classes.cpp 净增 12 行、删 3 行
+    # （CF-1b 改名），且 diff 里须含四处 D-75 标识（Runnable /
+    # nativeOnUiResume / __td_ui_handler / build_d75_run）与两处
+    # CF-1 标识（takeSurface / build_native_on_create）与两处
+    # S4-DBG 标识（setupDebugSurface / SurfaceHolder$Callback）。
+    # 桥本身仍是 DEX 零改动（其 native 方法集对照见 check_bridge_demo
+    # 的基线比较）；模板再有任何改动都须先有意识地更新本 pin
+    # （只读 git diff，不改工作树）。
     p = subprocess.run(
         ["git", "-C", REPO, "diff", "--numstat",
          BRIDGE_BASELINE_REF + "..HEAD", "--", "src/backend-dex/"],
@@ -598,14 +602,21 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = ("190\t4\tsrc/backend-dex/carrier_templates.cpp\n"
+    want = ("633\t652\tsrc/backend-dex/carrier_templates.cpp\n"
+            "1\t1\tsrc/backend-dex/carrier_templates.h\n"
+            "1\t1\tsrc/backend-dex/dex_backend.h\n"
+            "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
+            "4\t3\tsrc/backend-dex/dex_verify.cpp\n"
             "12\t3\tsrc/backend-dex/synth_classes.cpp")
     if p.stdout.strip() != want:
         return fail("载体模板相对桥设计基线 "
                     f"{BRIDGE_BASELINE_REF} 的改动不是 H4 的 D-75 接线"
                     f" + CF-1 的原生 onCreate 包装与改名扩展 + CF-4 的 "
-                    f"(b) takeInputQueue + dispatch 覆写"
-                    f"（应为 190 增 4 删 carrier_templates.cpp、12 增 "
+                    f"(b) takeInputQueue + dispatch 覆写 + S4-DBG 的统一 "
+                    f"SurfaceView 缎带"
+                    f"（应为 633 增 652 删 carrier_templates.cpp、"
+                    f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
+                    f"dex_emit.cpp、4 增 3 删 dex_verify.cpp、12 增 "
                     f"3 删 synth_classes.cpp）：\n{p.stdout}")
     p = subprocess.run(
         ["git", "-C", REPO, "diff", BRIDGE_BASELINE_REF + "..HEAD",
@@ -627,11 +638,17 @@ def check_carrier_templates_only_d75_diff():
         if marker not in p.stdout:
             return fail(f"载体模板 diff 缺 CF-4 标识 {marker}：不是 CF-4 "
                         f"(b) takeInputQueue + dispatch 改动")
+    for marker in ("setupDebugSurface", "SurfaceHolder$Callback"):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 S4-DBG 标识 {marker}：不是 S4-DBG "
+                        f"统一 SurfaceView 缎带改动")
     print(f"载体模板：相对桥设计基线 {BRIDGE_BASELINE_REF} 仅 H4 的 "
           f"D-75 接线（53 增 0 删）+ CF-1 的原生 onCreate 包装与改名"
           f"扩展（carrier_templates.cpp 81 增 2 删、synth_classes.cpp "
           f"12 增 3 删）+ CF-4 的 (b) takeInputQueue + dispatch 覆写"
-          f"（carrier_templates.cpp 56 增 2 删）")
+          f"（carrier_templates.cpp 56 增 2 删）+ S4-DBG 的统一 "
+          f"SurfaceView 缎带（carrier_templates.cpp 443 增 648 删、"
+          f"另 4 文件注释改名）")
     return 0
 
 
@@ -647,7 +664,7 @@ def check_bridge_demo(work):
     # native 方法集并集，见下基线对照注释）无新增；
     # nativeOnTaskEvent（C13 既有入口）须在场——证明 native 方法解析
     # 本身有效，非空集假过；载体模板相对设计基线 a8203f8 只有 H4 的
-    # D-75 接线 + CF-1 包装 + CF-4 (b)（见
+    # D-75 接线 + CF-1 包装 + CF-4 (b) + S4-DBG 缎带（见
     # check_carrier_templates_only_d75_diff）。
     print("=== 桥演示工程（DEX 零改动验证，E8）===")
     rc = check_carrier_templates_only_d75_diff()
