@@ -3611,6 +3611,71 @@ void test_coro_hot_start_emits_task_new() {
         "coro_hot_start_callee_is_single_segment_state_machine", r.dump);
 }
 
+// D-55：同步静态调用的 IR 符号名只拼一次。`主窗口.取数()` 须降为
+// `call 示例.主窗口.取数`，不得出现 `示例.主窗口.取数.取数`；与热启动
+// 路径（lower_async_call）同款符号。对照：同一方法（取数）的热启动
+// 调用符号不变。
+void test_static_call_symbol_single_name_d55() {
+  // 1. 同步静态调用。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    MethodDecl* get = b.method("取数", {}, b.tref("整数"),
+                               b.block1(b.ret(b.lit(42))));
+    get->annotations.push_back(b.annotation("静态"));
+    c->members.push_back(get);
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("x", b.tref("整数"),
+                              b.call(b.ident("主窗口"), "取数")));
+    body.push_back(b.ret(b.ident("x")));
+    c->members.push_back(b.method("用数", {}, b.tref("整数"),
+                                  b.block(std::move(body))));
+    cu->classes.push_back(c);
+    BindingTable bindings;
+    IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+    check(r.ok && r.verified, "d55_static_call_pipeline", r.detail);
+    if (!r.ok) return;
+    const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.用数");
+    check(fn != nullptr, "d55_static_call_fn_exists", r.dump);
+    if (fn == nullptr) return;
+    check(coro_has_call(*fn, "示例.主窗口.取数"),
+          "d55_static_call_symbol_single", r.dump);
+    // 全模块不得出现拼两遍的符号。
+    bool doubled = false;
+    for (const IrFunction& f : r.module->functions)
+      for (const IrBasicBlock& bb : f.blocks)
+        for (const IrInstruction& in : bb.instructions)
+          if (in.symbol == "示例.主窗口.取数.取数") doubled = true;
+    check(!doubled, "d55_static_call_no_doubled_symbol", r.dump);
+  }
+  // 2. 对照：同一方法（取数）的热启动调用符号不变。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    c->members.push_back(
+        coro_async_method(b, "取数", b.tref("整数"),
+                          b.block1(b.ret(b.lit(1)))));
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("x", b.tref("整数"),
+                              coro_await(b, b.call(b.this_expr(), "取数"))));
+    body.push_back(b.ret());
+    c->members.push_back(
+        coro_async_method(b, "用数", b.tref("空"), b.block(std::move(body))));
+    cu->classes.push_back(c);
+    BindingTable bindings;
+    IrPipeline r = run_ir_pipeline(b, {{cu, "主.t"}}, bindings);
+    check(r.ok && r.verified, "d55_hot_start_control_pipeline", r.detail);
+    if (!r.ok) return;
+    const IrFunction* fn = coro_find_fn(*r.module, "示例.主窗口.用数");
+    check(fn != nullptr, "d55_hot_start_control_fn_exists", r.dump);
+    if (fn == nullptr) return;
+    check(coro_has_call(*fn, "示例.主窗口.取数"),
+          "d55_hot_start_control_symbol_unchanged", r.dump);
+  }
+}
+
 // D-53 定案（第 4 阶段 C5）：`td_task_await_register` 返回 T 的调用
 // 约定——非浮点 T 用 `td_task_await_register`（x0）；f32 用
 // `td_task_await_register_f32`（s0）；f64 用
@@ -4592,6 +4657,7 @@ int main() {
   test_coro_segment_lines();
   test_coro_frame_field_names_traceable();
   test_coro_hot_start_emits_task_new();
+  test_static_call_symbol_single_name_d55();  // D-55：同步静态调用符号只拼一次
   // 第 4 阶段 C5：D-53 调用约定（浮点 T 按宽度分符号）。
   test_coro_await_register_symbol_by_result_type();
   // 第 4 阶段 C6：D-58/D-59/D-61/D-62。
