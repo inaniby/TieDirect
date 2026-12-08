@@ -2051,7 +2051,7 @@ void test_permission_task_wrong_expected_301() {
 //
 // bridge_lib_unit：permission_task_lib_unit（活动 + Intent 替身 +
 // 任务<T> + 请求权限两形态）之上补两结果类 触摸结果/广播结果
-// （stdlib/桥接.t 同形：只含字段、无方法）与 6 个桥占位方法
+// （stdlib/桥接.t 同形：只含字段、无方法）与 7 个桥占位方法
 // （stdlib/活动.t 同形）。E1 只做声明：调用按普通占位方法决议、
 // 类型为 任务<T>；决议到 CallBuiltin td_bridge_next_* 是 E2 的事，
 // 由 test_bridge_next_builtin_names 断言 is_builtin_call /
@@ -2082,6 +2082,9 @@ AstCompilationUnit* bridge_lib_unit(Builder& b) {
         params_of(b.param("动作", b.tref("文本"))),
         task_tref(b, "广播结果"));
     add("下一次网页加载完毕", {}, task_tref(b, "文本"));
+    // 第 4 阶段 B1-3：语音朗读停止的桥方法（stdlib/活动.t 同形；
+    // 单字段事件直接返话语编号文本）。
+    add("下一次语音朗读停止", {}, task_tref(b, "文本"));
   }
   return cu_lib;
 }
@@ -2225,6 +2228,35 @@ void test_bridge_next_page_finished_await_ok() {
         "bridge_next_page_finished_await_type", "await did not produce 文本");
 }
 
+void test_bridge_next_tts_stop_await_ok() {
+  // 第 4 阶段 B1-3 正向：`等待 下一次语音朗读停止()` 产出 文本
+  // （话语编号）；调用本身类型为 任务<文本>（单字段事件直接返载荷
+  // 类型，设计稿 §4.1；S4-B1-2 (c)）。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  auto* call = b.call(nullptr, "下一次语音朗读停止", {});
+  auto* await_expr = b.mk<AwaitExpr>();
+  await_expr->operand = call;
+  body.push_back(b.var_decl("编号", b.tref("文本"), await_expr));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_next_tts_stop_await_ok",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  check(expr_type(call) != nullptr &&
+            expr_type(call)->to_string() == "任务<文本>",
+        "bridge_next_tts_stop_type",
+        "下一次语音朗读停止 not 任务<文本>");
+  check(expr_type(await_expr) != nullptr &&
+            expr_type(await_expr)->to_string() == "文本",
+        "bridge_next_tts_stop_await_type", "await did not produce 文本");
+}
+
 void test_bridge_next_typed_var_ok() {
   // E1 正向：任务<触摸结果> 变量初值取桥方法；存下任务再 `等待` 它
   // 产出 触摸结果（先存后等形态，与 请求权限 任务形态同款）。
@@ -2303,7 +2335,7 @@ void test_bridge_next_non_activity_301() {
 // 与 td_request_permission_task / td_tts_speak_task 同款）。---
 
 void test_bridge_next_builtin_names() {
-  // E2 正向：6 个桥方法调用决议为 CallBuiltin，is_builtin_call 为真
+  // E2 正向：7 个桥方法调用决议为 CallBuiltin，is_builtin_call 为真
   // 且 builtin_name 各为 td_bridge_next_*；调用类型仍为 任务<T>
   //（E1 的类型断言仍覆盖，此处只钉内置名）。
   Builder b;
@@ -2323,6 +2355,10 @@ void test_bridge_next_builtin_names() {
   body.push_back(b.var_decl("t5", task_tref(b, "广播结果"), broadcast));
   auto* page = b.call(nullptr, "下一次网页加载完毕", {});
   body.push_back(b.var_decl("t6", task_tref(b, "文本"), page));
+  // 第 4 阶段 B1-3：语音朗读停止的桥方法决议为 CallBuiltin
+  // td_bridge_next_tts_stop，类型为 任务<文本>。
+  auto* tts_stop = b.call(nullptr, "下一次语音朗读停止", {});
+  body.push_back(b.var_decl("t7", task_tref(b, "文本"), tts_stop));
   body.push_back(b.ret());
   c->members.push_back(
       async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
@@ -2350,6 +2386,9 @@ void test_bridge_next_builtin_names() {
             page->builtin_name == "td_bridge_next_page_finished",
         "bridge_next_page_finished_builtin",
         "not td_bridge_next_page_finished");
+  check(tts_stop->is_builtin_call &&
+            tts_stop->builtin_name == "td_bridge_next_tts_stop",
+        "bridge_next_tts_stop_builtin", "not td_bridge_next_tts_stop");
 }
 
 void test_bridge_next_broadcast_non_text_arg_302() {
@@ -5614,6 +5653,7 @@ int main() {
   test_bridge_next_touch_await_ok();
   test_bridge_next_broadcast_await_ok();
   test_bridge_next_page_finished_await_ok();
+  test_bridge_next_tts_stop_await_ok();  // 第 4 阶段 B1-3：语音朗读停止桥方法
   test_bridge_next_typed_var_ok();
   test_bridge_result_field_shape();
   test_bridge_next_non_activity_301();

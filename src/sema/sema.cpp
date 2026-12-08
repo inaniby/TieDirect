@@ -4735,6 +4735,9 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
           {"下一次触摸抬起", "td_bridge_next_touch_up"},
           {"下一次广播", "td_bridge_next_broadcast"},
           {"下一次网页加载完毕", "td_bridge_next_page_finished"},
+          // 第 4 阶段 B1-3：语音朗读停止的桥方法（设计稿 §4；D-83）
+          // → td_bridge_next_tts_stop（事件 19 号，结果即话语编号文本）。
+          {"下一次语音朗读停止", "td_bridge_next_tts_stop"},
       };
       for (const auto& kv : kBridgeBuiltins)
         if (method_name == kv.first) builtin = kv.second;

@@ -6805,7 +6805,7 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
   return completed;
 }
 
-// 6 个桥入口的公共登记段（设计稿 §5.2 步骤 1–2，与
+// 7 个桥入口的公共登记段（设计稿 §5.2 步骤 1–2，与
 // td_request_permission_task 同款顺序）：建占位任务（归属按 S4-C3
 // (a1) 以调用点当前线程为准，td_task_new_platform 同款）→ 登记进
 // 桥表。满表时任务立即以通用码 1 失败（C9 先例：登记失败 → 任务失
@@ -6872,6 +6872,17 @@ void* td_bridge_next_page_finished(void* handle) {
   return td_bridge_next_register(handle, TD_EVENT_PAGE_FINISHED, NULL,
                                  TD_BRIDGE_RESULT_TEXT,
                                  TD_EVENT_PAGE_ERROR);
+}
+
+void* td_bridge_next_tts_stop(void* handle) {
+  // 第 4 阶段 B1-3（S4-B1-2 (c)）：语音朗读停止的桥入口——以
+  // (handle, 19, filter=NULL) 登记，单字段事件直接返话语编号文本
+  // （TD_BRIDGE_RESULT_TEXT，复用 td_bridge_result_page 的位模式
+  // 直返）；无失败事件（fail_event = 0，只响应成功事件）；完成
+  // 路径是 E4 的事：本函数内不写完成逻辑（完成由 td_on_tts_stop
+  // 经 td_event_fire → td_bridge_complete 触发）。
+  return td_bridge_next_register(handle, TD_EVENT_TTS_STOPPED, NULL,
+                                 TD_BRIDGE_RESULT_TEXT, 0);
 }
 
 // ---------------------------------------------------------------------------

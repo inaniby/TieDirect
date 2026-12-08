@@ -4567,10 +4567,10 @@ void test_coro_notify_task_lowers_to_runtime() {
 // 与 td_request_permission_task 同款特殊分支形态，见
 // ir_builder.cpp；E2 只做了 sema 决议、未进特殊分支时桥调用走通用
 // 路径、只传显式实参，运行时入口拿不到 handle）。
-// stdlib 活动.t 形态：活动类含 6 个桥占位方法（= ...）；结果类
+// stdlib 活动.t 形态：活动类含 7 个桥占位方法（= ...）；结果类
 // 触摸结果（x, y）/ 广播结果（动作, 意图）与泛型类 任务<T>
-// （coro_task_class_decl）。演示类：异步方法 流程 内 6 个桥调用各
-// 存为任务变量，再 `等待` 按键按下任务——降为 6 个 CallBuiltin
+// （coro_task_class_decl）。演示类：异步方法 流程 内 7 个桥调用各
+// 存为任务变量，再 `等待` 按键按下任务——降为 7 个 CallBuiltin
 // td_bridge_next_*，操作数首个即接收者句柄。
 void test_bridge_next_lowering_passes_receiver() {
   Builder b;
@@ -4610,6 +4610,8 @@ void test_bridge_next_lowering_passes_receiver() {
              std::vector<Param>{b.param("动作", b.tref("文本"))},
              coro_task_tref(b, "广播结果"));
   add_bridge("下一次网页加载完毕", {}, coro_task_tref(b, "文本"));
+  // 第 4 阶段 B1-3：语音朗读停止的桥方法（结果即话语编号文本）。
+  add_bridge("下一次语音朗读停止", {}, coro_task_tref(b, "文本"));
   cu_lib->classes.push_back(act);
   ClassDecl* touch = b.klass("触摸结果");
   touch->members.push_back(b.var_decl("x", b.tref("整数")));
@@ -4643,6 +4645,8 @@ void test_bridge_next_lowering_passes_receiver() {
              {b.lit_str("com.example.bridge.PING")})));
   fbody.push_back(b.var_decl("t6", coro_task_tref(b, "文本"),
                              b.call(nullptr, "下一次网页加载完毕", {})));
+  fbody.push_back(b.var_decl("t7", coro_task_tref(b, "文本"),
+                             b.call(nullptr, "下一次语音朗读停止", {})));
   fbody.push_back(b.var_decl("码", b.tref("整数"),
                              coro_await(b, b.ident("t1"))));
   fbody.push_back(b.ret());
@@ -4655,7 +4659,7 @@ void test_bridge_next_lowering_passes_receiver() {
                                  bindings);
   check(r.ok && r.verified, "bridge_next_receiver_pipeline", r.detail);
   if (!r.ok) return;
-  // 6 个 CallBuiltin td_bridge_next_*：无参桥操作数恰为 [接收者]，
+  // 7 个 CallBuiltin td_bridge_next_*：无参桥操作数恰为 [接收者]，
   // 广播为 [接收者, 动作]（动作仍按文本传，sema 已做类型检查）；
   // 首个实参须为接收者句柄（类类型值，非整型常量/空/字面量），且
   // 不带事件号/请求码隐藏实参（入口即知事件号，设计稿 §3.3）。
@@ -4666,13 +4670,14 @@ void test_bridge_next_lowering_passes_receiver() {
       {"td_bridge_next_touch_up", 1},
       {"td_bridge_next_broadcast", 2},
       {"td_bridge_next_page_finished", 1},
+      {"td_bridge_next_tts_stop", 1},
   };
-  int seen[6] = {0, 0, 0, 0, 0, 0};
+  int seen[7] = {0, 0, 0, 0, 0, 0, 0};
   for (const IrFunction& fn : r.module->functions) {
     for (const IrBasicBlock& bb : fn.blocks) {
       for (const IrInstruction& in : bb.instructions) {
         if (in.op != IrOp::CallBuiltin) continue;
-        for (size_t i = 0; i < 6; ++i) {
+        for (size_t i = 0; i < 7; ++i) {
           if (in.symbol != kExpected[i].first) continue;
           ++seen[i];
           check(in.operands.size() == kExpected[i].second,
@@ -4707,7 +4712,7 @@ void test_bridge_next_lowering_passes_receiver() {
       }
     }
   }
-  for (size_t i = 0; i < 6; ++i) {
+  for (size_t i = 0; i < 7; ++i) {
     check(seen[i] == 1,
           std::string("bridge_next_") + kExpected[i].first + "_seen",
           "got " + std::to_string(seen[i]));

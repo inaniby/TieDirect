@@ -8118,6 +8118,135 @@ static void test_coro_tts_stop_event_b1_2(void) {
   td_test_reset_tasks();
 }
 
+// 第 4 阶段 B1-3：语音朗读停止事件的桥方法
+// `下一次语音朗读停止(): 任务<文本>`（设计稿 §4；S4-B1-2 (c)）。
+// 只测运行时入口与完成路径：桥等待者在 onStop 时完成、值为话语
+// 编号；事件块先跑、桥后完成；负面对照为修前形态（只走任务分发）。
+// 本测试复用后方 E4 节的夹具（e4_handler_consume /
+// e4_entry_wait_ptr / e4_suspend_ptr_waiter 与 g_e4_* 全局量），
+// 故先行前置声明（定义在 test_bridge_event_fire_hookup_e4 之前）。
+static int64_t e4_handler_consume(void* h, int64_t a0, int64_t a1,
+                                  int64_t a2, int64_t a3, int64_t a4,
+                                  int64_t a5, int64_t a6);
+static void e4_entry_wait_ptr(void* frame);
+static void* e4_suspend_ptr_waiter(void* awaited, void (*entry)(void*));
+static int g_e4_tick;
+static int g_e4_handler_tick;
+static int g_e4_waiter_tick;
+static int g_e4_wait_runs;
+static void* g_e4_wait_result;
+static void test_coro_tts_stop_bridge_b1_3(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_tts();
+  setup_fake_jni();
+  void* env = g_fake_jni_env_obj;
+  static char h_obj;
+  void* h = &h_obj;
+  static char h_other_obj;
+  void* h_other = &h_other_obj;
+  TdString cls = make_class_name("示例.演示");
+  td_set_activity_handle(h);
+  td_event_register(h, &cls, TD_EVENT_TTS_STOPPED,
+                    (void*)e4_handler_consume);
+
+  // A. 桥等待者在 onStop 时完成、值为话语编号；事件块先跑、桥后完成。
+  g_e4_tick = 0;
+  g_e4_handler_tick = 0;
+  void* bt = td_bridge_next_tts_stop(h);
+  CHECK(bt != NULL);
+  CHECK(td_task_state(bt) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h, TD_EVENT_TTS_STOPPED, NULL) == bt);
+  void* bw = e4_suspend_ptr_waiter(bt, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  char stop_id[32];
+  snprintf(stop_id, sizeof(stop_id), "td-tts-%lld",
+           (long long)(TD_TASK_HANDLE_TTS_BASE + 7001));
+  g_fake_tts_id_override = stop_id;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(g_e4_handler_tick == 1);  // 事件块先跑
+  CHECK(g_e4_waiter_tick == 2);   // 桥恢复段后跑
+  CHECK(td_task_state(bt) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  TdString want_id = make_td_string(stop_id);
+  CHECK(g_e4_wait_result != NULL &&
+        td_string_eq((const TdString*)g_e4_wait_result, &want_id) == 1);
+  CHECK(td_task_state(bw) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h, TD_EVENT_TTS_STOPPED, NULL) == NULL);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(bw);
+  g_fake_tts_id_override = NULL;
+
+  // B. 负面对照（修前形态）：只走任务分发时桥等待者不完成——旧
+  //    td_on_tts_stop 只调 td_task_dispatch_tts_stop、不发事件，
+  //    桥完成点在 td_event_fire 内，永不到达。
+  void* bt2 = td_bridge_next_tts_stop(h);
+  CHECK(bt2 != NULL);
+  void* bw2 = e4_suspend_ptr_waiter(bt2, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  td_task_dispatch_tts_stop(TD_TASK_HANDLE_TTS_BASE + 7001);
+  CHECK(td_task_state(bt2) == TD_TASK_STATE_PENDING);
+  CHECK(g_e4_wait_runs == 1);  // 等待者未恢复
+  CHECK(td_bridge_lookup(h, TD_EVENT_TTS_STOPPED, NULL) == bt2);
+  CHECK(td_task_cancel(bt2) == 1);  // 清理：取消即终态摘除
+  td_task_drain_ui_resumes();
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(td_task_state(bw2) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_bridge_lookup(h, TD_EVENT_TTS_STOPPED, NULL) == NULL);
+  td_task_finish(bw2);
+
+  // C. 句柄隔离：另一句柄的 onStop 不完成本句柄的桥等待者；回退
+  //    到活动句柄（handle 0）的 onStop 才完成。
+  void* bt3 = td_bridge_next_tts_stop(h);
+  void* bw3 = e4_suspend_ptr_waiter(bt3, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  g_fake_tts_id_override = stop_id;
+  td_on_tts_stop(env, NULL, (int64_t)(intptr_t)h_other, FAKE_TTS_ID_JSTR,
+                 1);
+  CHECK(td_task_state(bt3) == TD_TASK_STATE_PENDING);
+  CHECK(g_e4_wait_runs == 1);
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);  // 回退到 h
+  CHECK(td_task_state(bt3) == TD_TASK_STATE_OK);
+  CHECK(g_e4_wait_runs == 2);
+  CHECK(g_e4_wait_result != NULL &&
+        td_string_eq((const TdString*)g_e4_wait_result, &want_id) == 1);
+  td_task_finish(bw3);
+  g_fake_tts_id_override = NULL;
+
+  // D. 已取消的桥等待者不被 onStop 完成（E6 终态摘除是主路径）。
+  void* bt4 = td_bridge_next_tts_stop(h);
+  void* bw4 = e4_suspend_ptr_waiter(bt4, e4_entry_wait_ptr);
+  CHECK(td_task_cancel(bt4) == 1);
+  td_task_drain_ui_resumes();
+  CHECK(td_task_state(bw4) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_bridge_lookup(h, TD_EVENT_TTS_STOPPED, NULL) == NULL);
+  g_fake_tts_id_override = stop_id;
+  td_on_tts_stop(env, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(td_task_state(bt4) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_ui_queue_depth() == 0);
+  td_task_finish(bw4);
+  g_fake_tts_id_override = NULL;
+
+  // E. env 为 NULL：无操作，不崩溃，桥等待者仍挂起；NULL 句柄不建任务。
+  void* bt5 = td_bridge_next_tts_stop(h);
+  void* bw5 = e4_suspend_ptr_waiter(bt5, e4_entry_wait_ptr);
+  CHECK(g_e4_wait_runs == 1);
+  td_on_tts_stop(NULL, NULL, 0, FAKE_TTS_ID_JSTR, 1);
+  CHECK(td_task_state(bt5) == TD_TASK_STATE_PENDING);
+  CHECK(g_e4_wait_runs == 1);
+  CHECK(td_bridge_next_tts_stop(NULL) == NULL);
+  CHECK(td_task_cancel(bt5) == 1);  // 清理
+  td_task_drain_ui_resumes();
+  CHECK(td_task_state(bw5) == TD_TASK_STATE_CANCELLED);
+  td_task_finish(bw5);
+
+  g_fake_tts_id_override = NULL;
+  td_set_activity_handle(NULL);
+  td_test_reset_bridge();
+  td_test_reset_tts();
+  td_test_reset_tasks();
+}
+
 // 第 4 阶段 C13：任务事件通用转发 td_on_task_event（设计稿 §9.1；
 // D-73）。只测运行时 handler 本体（载体 Dalvik 体由 dex 套件逐码元
 // 断言；注册由 test_register_carrier_natives 断言）。
@@ -9077,6 +9206,7 @@ int main(void) {
   test_coro_tts_task_c10();  // 第 4 阶段 C10：TTS 任务形态
   test_coro_notify_task_b1_1();  // 第 4 阶段 B1-1：通知任务形态
   test_coro_tts_stop_event_b1_2();  // 第 4 阶段 B1-2：语音朗读停止事件（事件块，19 号）
+  test_coro_tts_stop_bridge_b1_3();  // 第 4 阶段 B1-3：语音朗读停止事件（桥方法）
   test_coro_task_registry_dint104();  // D-INT-104：登记表句柄命名空间 + TTS onStop
   test_coro_task_event_c13();  // 第 4 阶段 C13：任务事件通用转发
   test_bridge_waiter_table_e3();  // 第 4 阶段 E3：桥等待者表

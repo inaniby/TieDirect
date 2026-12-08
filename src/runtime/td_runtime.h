@@ -835,15 +835,15 @@ int32_t td_task_on_ui_thread(void);
 //     入队不执行段，排空由调用点（td_event_fire）条件触发——本函数
 //     内绝不排空（R-E2 两段分离）。
 //   td_bridge_next_key_down / _key_up / _touch_down / _touch_up /
-//     _broadcast / _page_finished：6 个桥入口（每桥方法一个 C 入口，
-//     入口即知事件号与结果种别；设计稿 §3.3，与
+//     _broadcast / _page_finished / _tts_stop：7 个桥入口（每桥方法
+//     一个 C 入口，入口即知事件号与结果种别；设计稿 §3.3，与
 //     td_request_permission_task 同款顺序）：建占位任务（归属按
 //     S4-C3 (a1) 以调用点当前线程为准）→ 登记进桥表（满 → 任务立即
 //     以通用码 1 失败，返回任务）→ 广播桥查动作是否已注册接收器
 //     （td_receiver_lookup；未注册 → 摘除条目、任务立即以通用码 1
 //     失败，返回任务）→ 返回任务。handle 为 NULL 时返回 NULL（不建
 //     任务；C9 同款）。下一次网页加载完毕 登记时 fail_event 置
-//     TD_EVENT_PAGE_ERROR（E7 成对事件），其余 5 个入口的 fail_event
+//     TD_EVENT_PAGE_ERROR（E7 成对事件），其余 6 个入口的 fail_event
 //     为空（0）。完成路径是 E4 的事：本项入口内不写完成逻辑。
 //   td_test_reset_bridge()：测试专用复位：清空桥表（并清各任务的
 //     bridge_registered 标志）；不碰 td_task_registry。
@@ -852,7 +852,8 @@ typedef enum {
   TD_BRIDGE_RESULT_INT = 1,       // 按键按下/抬起：结果即按键码（整数）
   TD_BRIDGE_RESULT_TOUCH = 2,     // 触摸按下/抬起：触摸结果（E5 构造）
   TD_BRIDGE_RESULT_BROADCAST = 3, // 获得广播：广播结果（E5 构造）
-  TD_BRIDGE_RESULT_TEXT = 4       // 网页加载完毕：结果即网址（文本）
+  TD_BRIDGE_RESULT_TEXT = 4       // 网页加载完毕：结果即网址（文本）；
+                                  // 语音朗读停止：结果即话语编号（文本）
 } TdBridgeResultKind;
 int td_bridge_register(void* handle, int32_t event_no,
                        const TdString* filter, void* task,
@@ -867,6 +868,7 @@ void* td_bridge_next_touch_down(void* handle);
 void* td_bridge_next_touch_up(void* handle);
 void* td_bridge_next_broadcast(void* handle, const TdString* action);
 void* td_bridge_next_page_finished(void* handle);
+void* td_bridge_next_tts_stop(void* handle);
 void td_test_reset_bridge(void);
 
 // 第 4 阶段 E5：事件 → 任务桥——结果构造（设计稿 §3.2/§5.3；决策

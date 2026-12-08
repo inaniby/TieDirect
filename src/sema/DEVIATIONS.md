@@ -1007,6 +1007,25 @@
     但代码里 done/error 是事件先行、任务随后；本项按任务指令取
     任务分发 → 事件分发（任务的失败先落袋，再跑事件块），与
     done/error 的顺序相反——不是笔误，是 B1-2 的既定挂接顺序。
+- **D-83** 语音朗读停止事件的桥方法（第 4 阶段 B1-3；设计稿 §4；
+  决策 S4-B1-2 (c)、S4-B1-3 (a)）：`活动` 上
+  `下一次语音朗读停止(): 任务<文本>`，sema 决议为 CallBuiltin
+  `td_bridge_next_tts_stop`，IR 操作数只 [接收者]（入口即知事件号，
+  与其余 6 个桥方法同款，见 `is_bridge_builtin`）；运行时以
+  (handle, 19, filter=NULL) 登记进桥等待者表，结果种别
+  TD_BRIDGE_RESULT_TEXT（单字段事件直接返话语编号文本，复用
+  `td_bridge_result_page` 的位模式直返，不另立结果类；无失败事件，
+  fail_event = 0）。完成走既有路径：`td_on_tts_stop` 经
+  `td_event_fire`（事件块先跑）→ `td_bridge_complete`（桥后完成，
+  两段分离 + D-75 Handler tick / 条件排空，与桥第一批同款）；取消
+  即同步摘除、销毁时挂起等待者以通用码 1 失败（E6 既有机制）。
+  DEX 零改动；不新增诊断码。单测
+  `test_coro_tts_stop_bridge_b1_3`（onStop 时桥等待者完成、值为话
+  语编号、事件块先跑桥后完成、只走任务分发的修前形态负面对照、
+  句柄隔离、已取消等待者不被完成、env NULL/句柄 NULL）；sema 单测
+  `test_bridge_next_tts_stop_await_ok` 与
+  `test_bridge_next_builtin_names`（t7 内置名）；IR 单测
+  `test_bridge_next_lowering_passes_receiver`（7 个桥入口）。
 
 ## 接口改动（相对设计草图）
 

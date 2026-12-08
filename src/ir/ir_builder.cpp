@@ -3887,7 +3887,9 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
       e.builtin_name == "td_bridge_next_touch_down" ||
       e.builtin_name == "td_bridge_next_touch_up" ||
       e.builtin_name == "td_bridge_next_broadcast" ||
-      e.builtin_name == "td_bridge_next_page_finished";
+      e.builtin_name == "td_bridge_next_page_finished" ||
+      // 第 4 阶段 B1-3（D-83）：语音朗读停止的桥入口，同款进本分支。
+      e.builtin_name == "td_bridge_next_tts_stop";
   if (e.is_builtin &&
       (e.builtin_name == "td_request_permission" ||
        // 第 4 阶段 C9：任务形态同款操作数 [接收者, 权限名, 事件号,
@@ -3935,7 +3937,7 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
       if (failed_) return IrValue{};
       call.operands.push_back(v);
     }
-    // td_tts_speak_task、6 个桥方法、td_broadcast_send 与
+    // td_tts_speak_task、7 个桥方法、td_broadcast_send 与
     // td_notify_post_task 不带事件号/请求码（TTS 见上；桥方法入口即知
     // 事件号，见设计稿 §3.3；发送广播无事件可等；通知无事件可等、
     // 固定渠道与固定通知 id，见 D-81）；其余四名带事件号，其中三名
