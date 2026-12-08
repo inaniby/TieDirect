@@ -2072,8 +2072,8 @@ static void test_activity_carrier_super_and_wrappers() {
       CHECK(badge->code[26] == 0x0922);  // new-instance v9, SurfaceView（缎带）
       CHECK(badge->code[28] == 0x2070);  // invoke-direct {v9,v15} <init>
       CHECK(badge->code[32] == 0x206e);  // invoke-virtual setZOrderOnTop
-      CHECK(badge->code[36] == 0x206e);  // invoke-virtual setFormat
-      CHECK(badge->code[39] == 0x106e);  // invoke-virtual {v9} getHolder
+      CHECK(badge->code[35] == 0x106e);  // invoke-virtual {v9} getHolder（D-INT-113：先 getHolder）
+      CHECK(badge->code[40] == 0x2072);  // invoke-interface {v0,v2} setFormat（SurfaceHolder，D-INT-113）
       CHECK(badge->code[43] == 0x2072);  // invoke-interface {v3,v15} addCallback（SurfaceHolder 是接口）
       CHECK(badge->code[48] == 0x206e);  // invoke-virtual setOnClickListener
       CHECK(badge->code[146] == 0x206e);  // invoke-virtual setVisibility（初态）
@@ -2098,9 +2098,18 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(f_z != nullptr && f_z->kind == DexRefFixup::Kind::Method &&
           f_z->class_desc == "Landroid/view/SurfaceView;" &&
           f_z->name == "setZOrderOnTop" && f_z->proto == "(Z)V");
-    const DexRefFixup* f_fmt = find_fixup(*badge, 37);
+    // D-INT-113：setFormat 在 SurfaceHolder 上（SurfaceView 无此方法，
+    // 旧版接收者写错致真机 NoSuchMethodError）。先 getHolder（码元 36）、
+    // 再对 holder 调 setFormat（码元 41）。
+    const DexRefFixup* f_holder = find_fixup(*badge, 36);
+    CHECK(f_holder != nullptr &&
+          f_holder->kind == DexRefFixup::Kind::Method &&
+          f_holder->class_desc == "Landroid/view/SurfaceView;" &&
+          f_holder->name == "getHolder" &&
+          f_holder->proto == "()Landroid/view/SurfaceHolder;");
+    const DexRefFixup* f_fmt = find_fixup(*badge, 41);
     CHECK(f_fmt != nullptr && f_fmt->kind == DexRefFixup::Kind::Method &&
-          f_fmt->class_desc == "Landroid/view/SurfaceView;" &&
+          f_fmt->class_desc == "Landroid/view/SurfaceHolder;" &&
           f_fmt->name == "setFormat" && f_fmt->proto == "(I)V");
     const DexRefFixup* f_cb = find_fixup(*badge, 44);
     CHECK(f_cb != nullptr && f_cb->kind == DexRefFixup::Kind::Method &&

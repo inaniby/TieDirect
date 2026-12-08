@@ -1361,12 +1361,14 @@ CarrierMethod build_debug_setup_surface(const std::string& activity_desc,
   e.const_int(2, 1);
   e.invoke(kOpInvokeVirtual, "Landroid/view/SurfaceView;",
            "setZOrderOnTop", "(Z)V", {9, 2});
-  e.const_int(2, -3);  // PixelFormat.TRANSLUCENT
-  e.invoke(kOpInvokeVirtual, "Landroid/view/SurfaceView;", "setFormat",
-           "(I)V", {9, 2});
+  // D-INT-113：setFormat 是 SurfaceHolder 的方法（SurfaceView 无此
+  // 方法），须先 getHolder、再对 holder 调（invoke-interface，接口方法）。
   e.invoke(kOpInvokeVirtual, "Landroid/view/SurfaceView;", "getHolder",
            "()Landroid/view/SurfaceHolder;", {9});
   e.move_result(kOpMoveResultObject, 0);
+  e.const_int(2, -3);  // PixelFormat.TRANSLUCENT
+  e.invoke(kOpInvokeInterface, "Landroid/view/SurfaceHolder;", "setFormat",
+           "(I)V", {0, 2});
   e.invoke(kOpInvokeInterface, "Landroid/view/SurfaceHolder;",
            "addCallback",
            "(Landroid/view/SurfaceHolder$Callback;)V", {0, 15});
@@ -1393,12 +1395,13 @@ CarrierMethod build_debug_setup_surface(const std::string& activity_desc,
   e.const_int(2, 1);
   e.invoke(kOpInvokeVirtual, "Landroid/view/SurfaceView;",
            "setZOrderOnTop", "(Z)V", {6, 2});
-  e.const_int(2, -3);  // PixelFormat.TRANSLUCENT
-  e.invoke(kOpInvokeVirtual, "Landroid/view/SurfaceView;", "setFormat",
-           "(I)V", {6, 2});
+  // D-INT-113：同缎带——setFormat 在 SurfaceHolder 上，先 getHolder。
   e.invoke(kOpInvokeVirtual, "Landroid/view/SurfaceView;", "getHolder",
            "()Landroid/view/SurfaceHolder;", {6});
   e.move_result(kOpMoveResultObject, 0);
+  e.const_int(2, -3);  // PixelFormat.TRANSLUCENT
+  e.invoke(kOpInvokeInterface, "Landroid/view/SurfaceHolder;", "setFormat",
+           "(I)V", {0, 2});
   e.invoke(kOpInvokeInterface, "Landroid/view/SurfaceHolder;",
            "addCallback",
            "(Landroid/view/SurfaceHolder$Callback;)V", {0, 15});
