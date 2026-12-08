@@ -1075,6 +1075,28 @@
   DEX 方法引用逐项比对一致，且 DEX 字符串表无
   `Window$Callback2` 残留。
 
+- **D-INT-112** CF-4 (b) 的 dispatch native 缺 .so 静态导出致 V-S7
+  PKG-448 失败（第 4 阶段 CF-4；2026-12-08）：原生载体 (b) 起
+  声明 `nativeOnTouchEvent` / `nativeOnKeyEvent`，DEX 侧齐全，但
+  .so 的 `Java_*` 转发桩表（`aarch64_backend.cpp` 的 kForwarders）
+  无此二项；build-apk 自验在 code-a-demo 报 `PKG-448: V-S7 自验
+  失败: DEX 引用的 native 方法在 .so 中缺失：
+  Java_com_example_codeademo_TieDirectActivity_nativeOnKeyEvent`。
+  根因：V-S7 的 PKG-448 核对只在 `lib_name` 非空（原生模式）时
+  跑——Activity 模式清单无 `lib_name`，该核对整段跳过
+  （`apk_verify.cpp` 的 `!manifest_lib_name.empty()` 门），故
+  Activity 载体一直缺这两个导出也未被拦住（实测：5d0ceeb 的
+  tiecc 打 webview-demo `--carrier activity` 自验通过，其 .so
+  的 DYNSYM 确无此二导出）。修法：kForwarders 补两项（非
+  `activity_only`；helper 即运行时已有的 `td_on_touch_event` /
+  `td_on_key_event`，与模板类同款“静态导出与 RegisterNatives
+  并存”）；后端单测转发桩表由 18 枚增至 20 枚；e2e E8 pin 由
+  134/2 更新为 190/4。附带：`takeInputQueue` 签名在 CF-4 已按探
+  针 android.jar 以 javac 17 + D8 + dexdump 独立再验（见 CF-4
+  实施报告），与 D-INT-111 的 AOSP 核对一致。教训：DEX 侧新增
+  native 声明时须同步核对 .so 转发桩表与 V-S7——Activity 载体
+  的“一直缺导出也过”不是导出齐全的证据，只是核对未覆盖。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；
