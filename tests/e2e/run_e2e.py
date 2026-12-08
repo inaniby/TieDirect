@@ -1207,6 +1207,21 @@ def check_taskgroup_demo(work):
                     f"1 处，实为 {n_calls} 处")
     print("taskgroup-demo DEX：含 TieDirectWebViewClient 类定义，"
           "WebView.setWebViewClient 调用恰 1 处")
+    # D-INT-110：载体字段 当前组 的类型须为 J（原生对象指针句柄）。
+    # 修前形态为悬空的 L结绳/安卓/任务组;（任务组是纯原生类，DEX 里
+    # 无 class_def），运行时 GetFieldID 查不到、V-G3 启动点按
+    # SIGABRT。负面对照是旧包 a95fdb2b 的 DEX：字段类型确为
+    # L结绳/安卓/任务组;（已实核），以下两断言在该 DEX 上均失败。
+    idx = dump.find("name          : '当前组'")
+    if idx == -1:
+        return fail("taskgroup-demo DEX 里找不到载体字段 当前组")
+    seg = dump[idx:idx + 300]
+    if "type          : 'J'" not in seg:
+        return fail("taskgroup-demo DEX 里载体字段 当前组 的类型应为 J")
+    if "L结绳/安卓/任务组;" in dump:
+        return fail("taskgroup-demo DEX 里仍有悬空的 L结绳/安卓/任务组; 引用")
+    print("taskgroup-demo DEX：载体字段 当前组 类型为 J，"
+          "无悬空任务组引用")
     return 0
 
 
