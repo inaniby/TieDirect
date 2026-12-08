@@ -425,6 +425,8 @@ void td_on_debug_frame(void* env, void* clazz, int64_t handle, int32_t fps,
                        int32_t frame_max_ms);
 unsigned char td_dbg_toggle(void* env, void* clazz, int64_t handle);
 unsigned char td_dbg_is_expanded(void* env, void* clazz, int64_t handle);
+void td_on_debug_dispatch_probe(void* env, void* clazz, void* activity,
+                                void* event, int32_t super_result);
 // Test-only: forget the badge state（密度/尺寸/展开标志/fps 与两窗
 // 口指针置 NULL，不 release——调用方须先走 surfaceDestroyed；
 // 只供黄金测试在同一进程里复位，应用代码永不调）。

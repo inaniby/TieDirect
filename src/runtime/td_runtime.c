@@ -244,6 +244,10 @@ enum {
   TD_JNI_IDX_NEW_OBJECT_ARRAY = 172,
   TD_JNI_IDX_GET_OBJECT_ARRAY_ELEMENT = 173,
   TD_JNI_IDX_SET_OBJECT_ARRAY_ELEMENT = 174,
+  // D-INT-115：NewIntArray 179（jni.h 顺序：NewBooleanArray 175、
+  // NewByteArray 176、NewCharArray 177、NewShortArray 178、NewIntArray
+  // 179；dispatch 探针读 View.getLocationOnScreen(int[2]) 用）。
+  TD_JNI_IDX_NEW_INT_ARRAY = 179,
   TD_JNI_IDX_GET_INT_ARRAY_ELEMENTS = 187,
   TD_JNI_IDX_RELEASE_INT_ARRAY_ELEMENTS = 195,
   TD_JNI_IDX_REGISTER_NATIVES = 215, /* jni.h: SetDoubleArrayRegion 214,
@@ -1022,6 +1026,14 @@ static unsigned char td_jni_call_boolean_method(void* env, void* obj,
   return f == NULL ? 0 : f(env, obj, method, arg);
 }
 
+// D-INT-115：无参形态（View.isClickable()/isPressed() 均无参）。
+static unsigned char td_jni_call_boolean_method0(void* env, void* obj,
+                                                 void* method) {
+  typedef unsigned char (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_CALL_BOOLEAN_METHOD, Fn);
+  return f == NULL ? 0 : f(env, obj, method);
+}
+
 static void td_jni_delete_local_ref(void* env, void* obj) {
   typedef void (*Fn)(void*, void*);
   Fn f = TD_JNI_FN(env, TD_JNI_IDX_DELETE_LOCAL_REF, Fn);
@@ -1036,6 +1048,13 @@ static void* td_jni_new_string_utf(void* env, const char* s) {
   typedef void* (*Fn)(void*, const char*);
   Fn f = TD_JNI_FN(env, TD_JNI_IDX_NEW_STRING_UTF, Fn);
   return f == NULL ? NULL : f(env, s);
+}
+
+// D-INT-115：NewIntArray（dispatch 探针读 getLocationOnScreen 用）。
+static void* td_jni_new_int_array(void* env, int32_t len) {
+  typedef void* (*Fn)(void*, int32_t);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_NEW_INT_ARRAY, Fn);
+  return f == NULL ? NULL : f(env, len);
 }
 
 static void* td_jni_new_object0(void* env, void* clazz, void* method) {
@@ -2220,9 +2239,14 @@ static void td_dbg_draw_text_rotated(TdDbgPixels* px, int32_t x, int32_t y,
 // 先整块填透明，再画旋转后的缎带 rect（104×16dp）与白字 DEBUG
 // （D-INT-114：11sp → 14sp，密度 3.0 时 scale 4→5，文字 200×40px，
 // 落在 312×48px 斜带内；同享渲染器侧加粗）。缎带 rect 中心在
-// surface 局部坐标 (34dp, 8dp)：
-// SurfaceView 在窗口内 TOP|RIGHT + translation (22dp, 22dp)，窗口
-// 坐标的缎带中心 (W-30dp, 30dp) 换算到局部即 (34dp, 8dp)。
+// surface 局部坐标 (43dp, 43dp)——surface 正中（D-INT-115）：
+// SurfaceView 框子以 (W-30dp, 30dp) 为中心（HuxerUI 同款，见
+// carrier_templates.cpp），框内中心即屏上中心；旧 (34dp, 8dp)
+// 离顶仅 8dp，104dp 带子斜伸 37dp、文字上端伸至约 -14dp，带顶与
+// 文字 "DE" 画到 surface 外被裁（真机只见 "BUG"）。新中心下带子
+// 纵伸 0.6–85.4dp、文字 16.8–69.2dp，全在 surface 内；屏上带子
+// 顶端 -12.4dp 由屏幕角裁（与 HuxerUI 一致），文字 y 3.8–56.2dp
+// 全文在屏内可认。
 void td_dbg_draw_ribbon_pixels(TdDbgPixels* px, float density) {
   int32_t cx, cy, rw, rh, u, v;
   int32_t scale, tw, th;
@@ -2234,8 +2258,8 @@ void td_dbg_draw_ribbon_pixels(TdDbgPixels* px, float density) {
     uint32_t* row = px->bits + (size_t)y * (size_t)px->stride;
     for (int32_t x = 0; x < px->width; ++x) row[x] = TD_DBG_TRANSPARENT;
   }
-  cx = (int32_t)(34.0f * density + 0.5f);
-  cy = (int32_t)(8.0f * density + 0.5f);
+  cx = (int32_t)(43.0f * density + 0.5f);
+  cy = (int32_t)(43.0f * density + 0.5f);
   rw = (int32_t)(104.0f * density + 0.5f);
   rh = (int32_t)(16.0f * density + 0.5f);
   for (v = -rh / 2; v <= rh / 2; ++v) {
@@ -2513,6 +2537,115 @@ unsigned char td_dbg_is_expanded(void* env, void* clazz, int64_t handle) {
   return (unsigned char)(g_td_dbg.expanded ? 1 : 0);
 }
 
+// D-INT-115：dispatch 探针——DEX dispatchTouchEvent 在调 super 后调本
+// 入口（仅触摸分发；按键分发不调），记 super 返回值与缎带 View 的屏上
+// 矩形/命中态，供真机判定点按与滑动的去向。只记 DOWN/UP（MOVE 不记，
+// 免刷 log）；ribbon 字段未写（旧 DEX）时只记 super。探针内任何 JNI
+// 失败都静默降级（记 ribbon=null 或 -1 缺省值），绝不向上传异常。
+// super 语义（设计稿 §4.3）：0 = super 未调（native 返 0）或 super
+// 返 false（View 树无人消费）；1 = 某 View 消费了此次点按。
+void td_on_debug_dispatch_probe(void* env, void* clazz, void* activity,
+                                void* event, int32_t super_result) {
+  void* mid;
+  int32_t action = -1;
+  float fx = 0.0f, fy = 0.0f;
+  void* ribbon_view = NULL;
+  (void)clazz;
+  if (env == NULL || activity == NULL || event == NULL) return;
+  mid = td_jni_cached_method(TD_JNI_CACHE_MOTION_EVENT_GET_ACTION);
+  if (mid == NULL) {
+    void* ev_cls = td_jni_get_object_class(env, event);
+    if (ev_cls != NULL) {
+      mid = td_jni_get_method_id(env, ev_cls, "getAction", "()I");
+      td_jni_delete_local_ref(env, ev_cls);
+    }
+  }
+  if (mid == NULL) return;
+  action = td_jni_call_int_method0(env, event, mid);
+  if (td_jni_check_exception(env)) return;
+  if (action != 0 && action != 1) return;  // 只记 DOWN/UP
+  {
+    void* ev_cls = td_jni_get_object_class(env, event);
+    if (ev_cls != NULL) {
+      void* get_x = td_jni_get_method_id(env, ev_cls, "getX", "()F");
+      void* get_y = td_jni_get_method_id(env, ev_cls, "getY", "()F");
+      if (get_x != NULL && get_y != NULL) {
+        fx = td_jni_call_float_method(env, event, get_x);
+        if (!td_jni_check_exception(env))
+          fy = td_jni_call_float_method(env, event, get_y);
+        td_jni_check_exception(env);
+      }
+      td_jni_delete_local_ref(env, ev_cls);
+    }
+  }
+  {
+    void* act_cls = td_jni_get_object_class(env, activity);
+    if (act_cls != NULL) {
+      void* fid = td_jni_get_field_id(env, act_cls, "__td_dbg_ribbon_sv",
+                                      "Landroid/view/SurfaceView;");
+      td_jni_clear_exception(env);  // 旧 DEX 无此字段：不报错，只记 null
+      if (fid != NULL)
+        ribbon_view = td_jni_get_object_field(env, activity, fid);
+      td_jni_delete_local_ref(env, act_cls);
+    }
+  }
+  if (ribbon_view == NULL) {
+    td_log(0, "dbg dispatch action=%d (%d, %d) super=%d ribbon=null",
+           (int)action, (int)fx, (int)fy, (int)super_result);
+    return;
+  }
+  {
+    int32_t sx = -1, sy = -1, w = -1, h = -1;
+    int32_t clickable = -1, pressed = -1, vis = -1;
+    void* view_cls = td_jni_get_object_class(env, ribbon_view);
+    if (view_cls != NULL) {
+      void* loc_mid = td_jni_get_method_id(env, view_cls,
+                                           "getLocationOnScreen", "([I)V");
+      void* w_mid = td_jni_get_method_id(env, view_cls, "getWidth", "()I");
+      void* h_mid = td_jni_get_method_id(env, view_cls, "getHeight", "()I");
+      void* c_mid =
+          td_jni_get_method_id(env, view_cls, "isClickable", "()Z");
+      void* p_mid = td_jni_get_method_id(env, view_cls, "isPressed", "()Z");
+      void* v_mid =
+          td_jni_get_method_id(env, view_cls, "getVisibility", "()I");
+      if (loc_mid != NULL) {
+        void* arr = td_jni_new_int_array(env, 2);
+        if (arr != NULL) {
+          td_jni_call_void_method1(env, ribbon_view, loc_mid, arr);
+          if (!td_jni_check_exception(env)) {
+            int32_t* elems = td_jni_get_int_array_elements(env, arr);
+            if (elems != NULL) {
+              sx = elems[0];
+              sy = elems[1];
+              td_jni_release_int_array_elements(env, arr, elems, 0);
+            }
+          }
+          td_jni_delete_local_ref(env, arr);
+        }
+      }
+      if (w_mid != NULL)
+        w = td_jni_call_int_method0(env, ribbon_view, w_mid);
+      if (h_mid != NULL)
+        h = td_jni_call_int_method0(env, ribbon_view, h_mid);
+      if (c_mid != NULL)
+        clickable = td_jni_call_boolean_method0(env, ribbon_view, c_mid);
+      if (p_mid != NULL)
+        pressed = td_jni_call_boolean_method0(env, ribbon_view, p_mid);
+      if (v_mid != NULL)
+        vis = td_jni_call_int_method0(env, ribbon_view, v_mid);
+      td_jni_check_exception(env);
+      td_jni_delete_local_ref(env, view_cls);
+    }
+    td_log(0,
+           "dbg dispatch action=%d (%d, %d) super=%d "
+           "ribbon=screen(%d,%d) %dx%d clickable=%d pressed=%d vis=%d",
+           (int)action, (int)fx, (int)fy, (int)super_result, (int)sx,
+           (int)sy, (int)w, (int)h, (int)clickable, (int)pressed, (int)vis);
+  }
+  td_jni_delete_local_ref(env, ribbon_view);
+  td_jni_check_exception(env);  // 收尾：清掉探针内残留异常，不向上传
+}
+
 // Register the carrier classes' native methods with the VM (D-INT-45).
 // The twenty-eight entries below are the complete set of native methods in
 // the emitted DEX, read from carrier_templates.cpp + the DEX method
@@ -2652,7 +2785,7 @@ void td_register_carrier_natives(void) {
       // 的既有契约）。
       {"nativeOnUiResume", "()V", (void*)td_on_ui_resume},
       // S4-DBG：debug 缎带 native（设计稿 §4.2；签名先定死）。
-      // 7 个入口对应 DEX 侧的 7 个 static native 声明；两载体
+      // 8 个入口对应 DEX 侧的 8 个 static native 声明；两载体
       // 共用（原生载体也调，探针 miss 即跳过）。
       {"nativeOnDebugSetup", "(JFII)V", (void*)td_on_debug_setup},
       {"nativeOnDebugSurfaceCreated",
@@ -2665,6 +2798,11 @@ void td_register_carrier_natives(void) {
       {"nativeOnDebugFrame", "(JII)V", (void*)td_on_debug_frame},
       {"nativeOnDebugToggle", "(J)Z", (void*)td_dbg_toggle},
       {"nativeOnDebugIsExpanded", "(J)Z", (void*)td_dbg_is_expanded},
+      // D-INT-115：dispatch 探针（仅 dispatchTouchEvent 在 super 后调；
+      // activity + event + super 返回值；不取句柄）。
+      {"nativeOnDebugDispatchProbe",
+       "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V",
+       (void*)td_on_debug_dispatch_probe},
   };
   for (size_t i = 0;
        i < sizeof(kActivityNatives) / sizeof(kActivityNatives[0]); ++i) {
