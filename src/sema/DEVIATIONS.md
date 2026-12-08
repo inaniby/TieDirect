@@ -910,6 +910,43 @@
     UI 空闲恢复”这一条路，工作池线程完成本身无单独演示页。V-D75-1/V-D75-3
     用 coro-demo（V-C3/V-C6 口径已收紧，见 D-75）。
 
+- **D-80** 任务组 类型活动字段的载体形态（D-INT-110；V-G3 崩溃根因，
+  D-INT-102/D-76 的同类问题，对象是任务组不是任务<T>）：`任务组` 是纯
+  原生标准库类（`stdlib/任务.t`，包名 `结绳.安卓`），DEX 后端从不给它
+  生成 class_def。`ir_carrier_field_descriptor()` 只把 `IrTypeKind::Task`
+  映为 `"J"`，`任务组` 的 IR 类型是普通 Class，于是落到
+  `ir_type_descriptor` 得 `"L结绳/安卓/任务组;"`——非空，所以 DEX 载体
+  字段物化（`carrier_templates.cpp:2842`）照常 emit，
+  `emit_carrier_field_get/set` 的 JNI 签名（`ir_builder.cpp:866/907`）
+  也是这个悬空描述符，TD-I-105 的非空检查拦不住。运行时
+  `td_activity_field_resolve`（`td_runtime.c:3549`）GetFieldID 查不到该
+  字段（类型类不存在），get 返 0、set 空操作；第 273 行读到空接收者调
+  `.启动` 即 CheckNull trap → `td_panic_null` → SIGABRT（真机 log：
+  两次 `activity field 当前组: no such field (L结绳/安卓/任务组;)`，
+  分别对应 272 行写与 273 行读；tombstone `panic: null dereference
+  at file 9:273`）。
+  - 修法（针对性，不改全局描述符；D-76 同款）：组值是原生对象指针
+    （8 字节，`type_size_bytes(Class) == 8`；`创建` lowers to
+    `IrOp::Alloc` via `td_alloc`；运行时组 API 取 `void*`、以该指针为
+    登记键 `td_task_group_find_or_create_locked`），载体字段以 `J` 存放
+    ——`ir_carrier_field_descriptor()` 对
+    `qualified_name == "结绳.安卓.任务组"` 的 Class 型返 `"J"`（按限定名
+    匹配，避免误伤同名用户类）；`emit_carrier_field_get/set` 与 DEX
+    载体字段物化均走它，运行时 `J` 走 GetLongField/SetLongField。
+    单测 `test_activity_task_group_field_carrier_sig_j`（照 D-INT-102
+    形态）；e2e `check_taskgroup_demo` 加 DEX 断言（字段 `当前组` 类型
+    为 `J`，且无 `L结绳/安卓/任务组;` 引用；负面对照是旧包
+    `a95fdb2b…` 的 DEX，已实核字段类型确为该悬空描述符）。
+  - 已知局限（D-76 同款）：$code 里读写 `任务组` 型活动字段仍走
+    `field_type_descriptor`（`ir_to_dalvik.cpp:363`），报“字段类型无
+    DEX 描述符”fail-closed（合成类捕获同款未改），另立项。
+  - 通用缺口（只记不扩）：其它纯原生类作活动字段类型时同样会得悬空
+    描述符——用户自定类亦然（DEX 里只有载体类与合成类，用户类无
+    class_def）；但通用规则须在描述符点区分“有 DEX 形态的类”（绑定
+    类须保持 L，合成类捕获须保持活动类重映射）与“纯原生类”，
+    `ir_carrier_field_descriptor` 现只取 `IrType`、无模块上下文，改签
+    名牵连三处调用点与校验器，故本轮只修任务组，通用规则另立项。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；
