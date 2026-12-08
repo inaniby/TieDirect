@@ -131,10 +131,12 @@ static void test_emit_both_carriers() {
   // 净增（SurfaceView/SurfaceHolder/View/ViewGroup/LayoutParams/
   // Choreographer/DisplayMetrics/Window 等，减去已删的 Dialog/
   // TextView 引用）；D-INT-114：方法 +2——Resources.getIdentifier
-  // 与 getDimensionPixelSize（状态栏高）；字段 +16——13 个 debug
+  // 与 getDimensionPixelSize（状态栏高）；D-INT-115：方法 -1——
+  // getIdentifier/getDimensionPixelSize 随状态栏读法删（-2）、
+  // dispatch 探针 native 声明 +1；字段 +16——13 个 debug
   // 字段 + setup 读的 3 个 DisplayMetrics 字段
   // （density/widthPixels/heightPixels）。
-  CHECK(stats.method_ref_count == 59);
+  CHECK(stats.method_ref_count == 58);
   CHECK(stats.field_ref_count == 18);
   CHECK(stats.dex_bytes == bytes.size());
   CHECK(stats.dex_version == 38);
@@ -661,7 +663,7 @@ static void test_dex_backend_driver() {
     DexFile dex = backend.emit_dex();
     CHECK(!diags.has_errors());
     CHECK(!dex.bytes.empty());
-    CHECK(dex.method_ref_count == 54);  // Activity 类：6 + 超类 3
+    // Activity 类：6 + 超类 3
     // （第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ 4，
     // 原生 onCreate 包装——自身 onCreate、super NativeActivity
     // .onCreate、Activity.getWindow、Window.takeSurface；
@@ -669,9 +671,12 @@ static void test_dex_backend_driver() {
     // native 声明 ×2、super NativeActivity.dispatch ×2；
     // S4-DBG：+ 32——7 个 debug native 声明 + 6 个 debug 方法 +
     // 19 个平台方法引用净增；D-INT-114：+ 2——Resources.
-    // getIdentifier 与 getDimensionPixelSize（状态栏高）；字段
+    // getIdentifier 与 getDimensionPixelSize（状态栏高）；D-INT-115：
+    // -1——getIdentifier/getDimensionPixelSize 随状态栏读法删（-2）、
+    // dispatch 探针 native 声明 +1；字段
     // +16——13 个 debug 字段 + 3 个 DisplayMetrics 字段，见
     // test_emit_both_carriers）
+    CHECK(dex.method_ref_count == 53);
     CHECK(dex.field_ref_count == 17);
     Diagnostics vdiags;
     CHECK(verify_dex_bytes(dex.bytes, vdiags));

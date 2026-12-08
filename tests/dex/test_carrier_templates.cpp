@@ -2,6 +2,7 @@
 // debug_line 来源、JNI 导出名。
 #include <algorithm>  // D-INT-97：std::find（接口断言）
 #include <cstdio>
+#include <cstring>  // D-INT-115：strcmp（dispatch 码元数按方法名分）
 #include <memory>
 #include <string>
 #include <vector>
@@ -93,7 +94,7 @@ static void test_permission_event_builds_activity() {
   CHECK(cls.fields[0].name == "mNativeHandle");
   CHECK(cls.fields[0].type == "J");
   CHECK(cls.fields[0].access_flags == 0x2);  // ACC_PRIVATE
-  CHECK(cls.methods.size() == 24);  // 第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ onCreate 包装；S4-CF-N4 (b)：+ 2 dispatch 覆写 + 2 native 声明；S4-DBG：+ 7 native 声明 + 6 debug 方法
+  CHECK(cls.methods.size() == 25);  // 第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ onCreate 包装；S4-CF-N4 (b)：+ 2 dispatch 覆写 + 2 native 声明；S4-DBG：+ 7 native 声明 + 6 debug 方法；D-INT-115：+ 1 dispatch 探针 native 声明
   const CarrierMethod* init = find_method(cls, "<init>");
   const CarrierMethod* perm = find_method(cls, "onRequestPermissionsResult");
   const CarrierMethod* result = find_method(cls, "onActivityResult");
@@ -1973,8 +1974,8 @@ static void test_activity_carrier_super_and_wrappers() {
   // （S4-DBG）+ 1 唤醒 native（nativeOnUiResume）+ 1 run 方法
   // （D-75 H4）= 31（S4-DBG：22 → 31，-1 dismissDebugDialogs
   // -1 addDebugBadge +1 setupDebugSurface +3 surface 回调
-  // +7 native 声明；D-INT-95/97/99 的 Dialog 版已废弃）。
-  CHECK(cls.methods.size() == 31);
+  // +7 native 声明；D-INT-95/97/99 的 Dialog 版已废弃；D-INT-115：31 → 32（+ 1 dispatch 探针 native 声明）。
+  CHECK(cls.methods.size() == 32);
   const CarrierMethod* nat_create = find_method(cls, "nativeOnActivityCreate");
   const CarrierMethod* nat_start = find_method(cls, "nativeOnStart");
   const CarrierMethod* nat_destroy = find_method(cls, "nativeOnDestroy");
@@ -2053,9 +2054,12 @@ static void test_activity_carrier_super_and_wrappers() {
   // 288×208dp），加进 decor view，setZOrderOnTop(true) +
   // PixelFormat.TRANSLUCENT，挂 SurfaceHolder 回调 + onClick +
   // doFrame；调 nativeOnDebugSetup / nativeOnDebugIsExpanded 设初态。
-  // D-INT-114：先读状态栏高（Resources.getIdentifier +
-  // getDimensionPixelSize，得 0 回退 24dp），缎带 translationY =
-  // 状态栏高 px + 34.4dp 换算 px，带顶恰落在状态栏下沿。
+  // D-INT-115：缎带框中心对准 (W-30dp, 30dp)——translation
+  // (+13dp, -13dp)，框 [W-73, W+13]×[-13, 73]；native 在框内正中
+  // (43dp, 43dp) 画带子与文字。D-INT-114 的状态栏高读法
+  // （getIdentifier + getDimensionPixelSize）已废：它只移动整个
+  // 框子，框内中心仍在 (34dp, 8dp)，带顶与文字 "DE" 照样画出
+  // surface 外被裁。
   const CarrierMethod* badge = find_method(cls, "setupDebugSurface");
   CHECK(badge != nullptr);
   if (badge != nullptr) {
@@ -2064,117 +2068,93 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(badge->registers_size == 16);
     CHECK(badge->ins_size == 1);
     CHECK(badge->outs_size == 5);
-    CHECK(badge->code.size() == 192);
-    if (badge->code.size() == 192) {
+    CHECK(badge->code.size() == 165);
+    if (badge->code.size() == 165) {
       CHECK(badge->code[0] == 0x106e);   // invoke-virtual {v15} getResources
       CHECK(badge->code[3] == 0x040c);   // move-result-object v4
       CHECK(badge->code[8] == 0x4552);   // iget v5, v4 density
-      CHECK(badge->code[43] == 0x106e);  // invoke-virtual {v15} getWindow
-      CHECK(badge->code[47] == 0x106e);  // invoke-virtual {v3} getDecorView
-      CHECK(badge->code[51] == 0x031f);  // check-cast v3, ViewGroup（getDecorView 声明返 View）
-      CHECK(badge->code[53] == 0x0922);  // new-instance v9, SurfaceView（缎带）
-      CHECK(badge->code[55] == 0x2070);  // invoke-direct {v9,v15} <init>
-      CHECK(badge->code[59] == 0x206e);  // invoke-virtual setZOrderOnTop
-      CHECK(badge->code[62] == 0x106e);  // invoke-virtual {v9} getHolder（D-INT-113：先 getHolder）
-      CHECK(badge->code[67] == 0x2072);  // invoke-interface {v0,v2} setFormat（SurfaceHolder，D-INT-113）
-      CHECK(badge->code[70] == 0x2072);  // invoke-interface {v3,v15} addCallback（SurfaceHolder 是接口）
-      CHECK(badge->code[75] == 0x206e);  // invoke-virtual setOnClickListener
-      CHECK(badge->code[181] == 0x206e);  // invoke-virtual setVisibility（初态）
-      CHECK(badge->code[188] == 0x206e);  // invoke-virtual postFrameCallback
-      CHECK(badge->code[191] == 0x000e);  // return-void（末尾，单出口）
+      CHECK(badge->code[16] == 0x106e);  // invoke-virtual {v15} getWindow
+      CHECK(badge->code[20] == 0x106e);  // invoke-virtual {v3} getDecorView
+      CHECK(badge->code[24] == 0x031f);  // check-cast v3, ViewGroup（getDecorView 声明返 View）
+      CHECK(badge->code[26] == 0x0922);  // new-instance v9, SurfaceView（缎带）
+      CHECK(badge->code[28] == 0x2070);  // invoke-direct {v9,v15} <init>
+      CHECK(badge->code[32] == 0x206e);  // invoke-virtual setZOrderOnTop
+      CHECK(badge->code[35] == 0x106e);  // invoke-virtual {v9} getHolder（D-INT-113：先 getHolder）
+      CHECK(badge->code[40] == 0x2072);  // invoke-interface {v0,v2} setFormat（SurfaceHolder，D-INT-113）
+      CHECK(badge->code[43] == 0x2072);  // invoke-interface {v3,v15} addCallback（SurfaceHolder 是接口）
+      CHECK(badge->code[48] == 0x206e);  // invoke-virtual setOnClickListener
+      CHECK(badge->code[85] == 0xF95b);  // iput-object v9, v15 __td_dbg_ribbon_sv（D-INT-115）
+      CHECK(badge->code[115] == 0x206e);  // invoke-virtual setVisibility（面板初态 GONE）
+      CHECK(badge->code[138] == 0xF65b);  // iput-object v6, v15 __td_dbg_panel_sv（D-INT-115）
+      CHECK(badge->code[154] == 0x206e);  // invoke-virtual setVisibility（展开态 VISIBLE）
+      CHECK(badge->code[161] == 0x206e);  // invoke-virtual postFrameCallback
+      CHECK(badge->code[164] == 0x000e);  // return-void（末尾，单出口）
     }
-    CHECK(badge->ref_fixups.size() == 47);
+    CHECK(badge->ref_fixups.size() == 43);
     // 密度与视口 + 密度字段。
     const DexRefFixup* f_den = find_fixup(*badge, 15);
     CHECK(f_den != nullptr && f_den->kind == DexRefFixup::Kind::Field &&
           f_den->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_den->name == "__td_dbg_density" && f_den->proto == "F");
-    // D-INT-114：状态栏高读法（Resources.getIdentifier +
-    // getDimensionPixelSize；签名已按 android.jar 类文件核对，
-    // 均为 Resources 的公开虚方法）。getIdentifier 的三串常量
-    // 与两方法引用是 setupDebugSurface 里仅有的字符串/新增引用。
-    const DexRefFixup* f_res2 = find_fixup(*badge, 17);
-    CHECK(f_res2 != nullptr && f_res2->kind == DexRefFixup::Kind::Method &&
-          f_res2->class_desc == "Landroid/content/Context;" &&
-          f_res2->name == "getResources" &&
-          f_res2->proto == "()Landroid/content/res/Resources;");
-    for (uint32_t off : {21u, 23u, 25u}) {
-      const DexRefFixup* f_s = find_fixup(*badge, off);
-      CHECK(f_s != nullptr && f_s->kind == DexRefFixup::Kind::String);
-    }
-    const DexRefFixup* f_sid = find_fixup(*badge, 21);
-    CHECK(f_sid != nullptr && f_sid->value == "status_bar_height");
-    const DexRefFixup* f_stype = find_fixup(*badge, 23);
-    CHECK(f_stype != nullptr && f_stype->value == "dimen");
-    const DexRefFixup* f_spkg = find_fixup(*badge, 25);
-    CHECK(f_spkg != nullptr && f_spkg->value == "android");
-    const DexRefFixup* f_gid = find_fixup(*badge, 27);
-    CHECK(f_gid != nullptr && f_gid->kind == DexRefFixup::Kind::Method &&
-          f_gid->class_desc == "Landroid/content/res/Resources;" &&
-          f_gid->name == "getIdentifier" &&
-          f_gid->proto == "(Ljava/lang/String;Ljava/lang/String;"
-                          "Ljava/lang/String;)I");
-    const DexRefFixup* f_dim = find_fixup(*badge, 33);
-    CHECK(f_dim != nullptr && f_dim->kind == DexRefFixup::Kind::Method &&
-          f_dim->class_desc == "Landroid/content/res/Resources;" &&
-          f_dim->name == "getDimensionPixelSize" &&
-          f_dim->proto == "(I)I");
+    // D-INT-115：状态栏高读法已废（getIdentifier +
+    // getDimensionPixelSize 与三串常量均已删）；setupDebugSurface
+    // 里不再有字符串引用（见下负面对照）。
     // getDecorView 后 check-cast 到 ViewGroup（类型引用）。
-    const DexRefFixup* f_vg = find_fixup(*badge, 52);
+    const DexRefFixup* f_vg = find_fixup(*badge, 25);
     CHECK(f_vg != nullptr && f_vg->kind == DexRefFixup::Kind::Type &&
           f_vg->value == "Landroid/view/ViewGroup;");
     // 缎带 SurfaceView：类型 + <init> + Z-order + 格式 + holder 回调。
-    const DexRefFixup* f_sv = find_fixup(*badge, 54);
+    const DexRefFixup* f_sv = find_fixup(*badge, 27);
     CHECK(f_sv != nullptr && f_sv->kind == DexRefFixup::Kind::Type &&
           f_sv->value == "Landroid/view/SurfaceView;");
-    const DexRefFixup* f_z = find_fixup(*badge, 60);
+    const DexRefFixup* f_z = find_fixup(*badge, 33);
     CHECK(f_z != nullptr && f_z->kind == DexRefFixup::Kind::Method &&
           f_z->class_desc == "Landroid/view/SurfaceView;" &&
           f_z->name == "setZOrderOnTop" && f_z->proto == "(Z)V");
     // D-INT-113：setFormat 在 SurfaceHolder 上（SurfaceView 无此方法，
     // 旧版接收者写错致真机 NoSuchMethodError）。先 getHolder（码元 62）、
     // 再对 holder 调 setFormat（码元 67）。
-    const DexRefFixup* f_holder = find_fixup(*badge, 63);
+    const DexRefFixup* f_holder = find_fixup(*badge, 36);
     CHECK(f_holder != nullptr &&
           f_holder->kind == DexRefFixup::Kind::Method &&
           f_holder->class_desc == "Landroid/view/SurfaceView;" &&
           f_holder->name == "getHolder" &&
           f_holder->proto == "()Landroid/view/SurfaceHolder;");
-    const DexRefFixup* f_fmt = find_fixup(*badge, 68);
+    const DexRefFixup* f_fmt = find_fixup(*badge, 41);
     CHECK(f_fmt != nullptr && f_fmt->kind == DexRefFixup::Kind::Method &&
           f_fmt->class_desc == "Landroid/view/SurfaceHolder;" &&
           f_fmt->name == "setFormat" && f_fmt->proto == "(I)V");
-    const DexRefFixup* f_cb = find_fixup(*badge, 71);
+    const DexRefFixup* f_cb = find_fixup(*badge, 44);
     CHECK(f_cb != nullptr && f_cb->kind == DexRefFixup::Kind::Method &&
           f_cb->class_desc == "Landroid/view/SurfaceHolder;" &&
           f_cb->name == "addCallback" &&
           f_cb->proto == "(Landroid/view/SurfaceHolder$Callback;)V");
-    const DexRefFixup* f_rh = find_fixup(*badge, 74);
+    const DexRefFixup* f_rh = find_fixup(*badge, 47);
     CHECK(f_rh != nullptr && f_rh->kind == DexRefFixup::Kind::Field &&
           f_rh->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_rh->name == "__td_dbg_ribbon_holder" &&
           f_rh->proto == "Landroid/view/SurfaceHolder;");
-    const DexRefFixup* f_click = find_fixup(*badge, 76);
+    const DexRefFixup* f_click = find_fixup(*badge, 49);
     CHECK(f_click != nullptr && f_click->kind == DexRefFixup::Kind::Method &&
           f_click->class_desc == "Landroid/view/View;" &&
           f_click->name == "setOnClickListener" &&
           f_click->proto == "(Landroid/view/View$OnClickListener;)V");
     // 面板 SurfaceView：同款 Z-order/格式/holder 回调 + 先 GONE 再 addView。
-    const DexRefFixup* f_z2 = find_fixup(*badge, 123);
+    const DexRefFixup* f_z2 = find_fixup(*badge, 94);
     CHECK(f_z2 != nullptr && f_z2->kind == DexRefFixup::Kind::Method &&
           f_z2->class_desc == "Landroid/view/SurfaceView;" &&
           f_z2->name == "setZOrderOnTop" && f_z2->proto == "(Z)V");
-    const DexRefFixup* f_ph = find_fixup(*badge, 137);
+    const DexRefFixup* f_ph = find_fixup(*badge, 108);
     CHECK(f_ph != nullptr && f_ph->kind == DexRefFixup::Kind::Field &&
           f_ph->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_ph->name == "__td_dbg_panel_holder" &&
           f_ph->proto == "Landroid/view/SurfaceHolder;");
-    const DexRefFixup* f_vis = find_fixup(*badge, 145);
+    const DexRefFixup* f_vis = find_fixup(*badge, 116);
     CHECK(f_vis != nullptr && f_vis->kind == DexRefFixup::Kind::Method &&
           f_vis->class_desc == "Landroid/view/View;" &&
           f_vis->name == "setVisibility" && f_vis->proto == "(I)V");
     // 两块 View 都经 ViewGroup.addView 加进 decor view。
-    for (uint32_t off : {114u, 165u}) {
+    for (uint32_t off : {83u, 136u}) {
       const DexRefFixup* f_add = find_fixup(*badge, off);
       CHECK(f_add != nullptr && f_add->kind == DexRefFixup::Kind::Method &&
             f_add->class_desc == "Landroid/view/ViewGroup;" &&
@@ -2183,27 +2163,37 @@ static void test_activity_carrier_super_and_wrappers() {
                              "Landroid/view/ViewGroup$LayoutParams;)V");
     }
     // native 接线：setup（密度/宽高）+ 初态 + 帧回调挂接。
-    const DexRefFixup* f_setup = find_fixup(*badge, 170);
+    const DexRefFixup* f_setup = find_fixup(*badge, 143);
     CHECK(f_setup != nullptr && f_setup->kind == DexRefFixup::Kind::Method &&
           f_setup->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_setup->name == "nativeOnDebugSetup" && f_setup->proto == "(JFII)V");
-    const DexRefFixup* f_exp = find_fixup(*badge, 175);
+    const DexRefFixup* f_exp = find_fixup(*badge, 148);
     CHECK(f_exp != nullptr && f_exp->kind == DexRefFixup::Kind::Method &&
           f_exp->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_exp->name == "nativeOnDebugIsExpanded" && f_exp->proto == "(J)Z");
-    const DexRefFixup* f_post = find_fixup(*badge, 189);
+    const DexRefFixup* f_post = find_fixup(*badge, 162);
     CHECK(f_post != nullptr && f_post->kind == DexRefFixup::Kind::Method &&
           f_post->class_desc == "Landroid/view/Choreographer;" &&
           f_post->name == "postFrameCallback" &&
           f_post->proto == "(Landroid/view/Choreographer$FrameCallback;)V");
-    // 负面对照（Dialog 版残留）：字符串引用只允许 D-INT-114 的
-    // 状态栏三串（DEBUG/标题/FPS 等文字仍在 native 位图字体里）、
-    // 无 Dialog/TextView 引用、无旧 8 字段引用。
+    // D-INT-115：两块 View 存字段（此前只声明未写，onClick 读
+    // panel_sv 得 null 即 NPE；探针读 ribbon_sv）。
+    const DexRefFixup* f_rsv = find_fixup(*badge, 86);
+    CHECK(f_rsv != nullptr && f_rsv->kind == DexRefFixup::Kind::Field &&
+          f_rsv->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_rsv->name == "__td_dbg_ribbon_sv" &&
+          f_rsv->proto == "Landroid/view/SurfaceView;");
+    const DexRefFixup* f_psv = find_fixup(*badge, 139);
+    CHECK(f_psv != nullptr && f_psv->kind == DexRefFixup::Kind::Field &&
+          f_psv->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
+          f_psv->name == "__td_dbg_panel_sv" &&
+          f_psv->proto == "Landroid/view/SurfaceView;");
+    // 负面对照（Dialog 版残留）：D-INT-115 起 setupDebugSurface
+    // 里无字符串引用（状态栏三串已随 getIdentifier 读法删掉；
+    // DEBUG/标题/FPS 等文字仍在 native 位图字体里）、无
+    // Dialog/TextView 引用、无旧 8 字段引用。
     for (const DexRefFixup& f : badge->ref_fixups) {
-      if (f.kind == DexRefFixup::Kind::String) {
-        CHECK(f.value == "status_bar_height" || f.value == "dimen" ||
-              f.value == "android");
-      }
+      CHECK(f.kind != DexRefFixup::Kind::String);
       CHECK(f.class_desc != "Landroid/app/Dialog;");
       CHECK(f.class_desc != "Landroid/widget/TextView;");
       CHECK(f.name != "__td_dbg_panel" && f.name != "__td_dbg_ribbon" &&
@@ -2212,16 +2202,29 @@ static void test_activity_carrier_super_and_wrappers() {
             f.name != "__td_dbg_tv_fps" && f.name != "__td_dbg_tv_frame" &&
             f.name != "__td_dbg_tv_framed" && f.name != "__td_dbg_expanded");
     }
-    // D-INT-114 截断算术负面对照（单位：十分 dp，整数算无浮点误差）：
-    // 斜带半高垂向 42.4dp（(104*sin45°+16*cos45°)/2），带中心局部
-    // y 8dp。旧 translationY 22dp 时带顶 = 22+8-42.4 = -12.4dp <
-    // 状态栏高 24dp（被盖）；新 translationY = 状态栏高+34.4dp
-    // 时带顶 = (24+34.4)+8-42.4 = 24dp，恰在状态栏下沿。
+    // D-INT-115 框内裁切算术负面对照（单位：十分 dp，整数算无浮点误差）：
+    // 斜带半高垂向 42.4dp（(104*sin45°+16*cos45°)/2），文字框
+    // （200×40px @密度 3.0 = 66.7×13.3dp）半高垂向 28.3dp
+    // （(66.7+13.3)*sin45°/2）。旧中心局部 (34,8)dp：文字框顶 =
+    // 8-28.3 = -20.3dp < 0（框内被裁，“DE”缺失）；新中心局部
+    // (43,43)dp：带顶 = 43-42.4 = 0.6dp ≥ 0、带底 = 85.4dp ≤ 86dp、
+    // 文字框顶 = 43-28.3 = 14.7dp ≥ 0、文字框底 = 71.3dp ≤ 86dp，
+    // 带子与文字全在 surface 内；屏上文字框顶 = 30-28.3 = 1.7dp ≥ 0
+    // （全文在屏内），带顶 = 30-42.4 = -12.4dp < 0（由屏幕角裁，
+    // 与 HuxerUI 一致）。
     {
-      int old_top_t = 220 + 80 - 424;        // -124（十分 dp）
-      int new_top_t = (240 + 344) + 80 - 424;  // 240（十分 dp）
-      CHECK(old_top_t < 240);
-      CHECK(new_top_t == 240);
+      int old_text_top_t = 80 - 283;       // -203（十分 dp，< 0 被裁）
+      int band_top_t = 430 - 424;          // 6（十分 dp，≥ 0）
+      int band_bottom_t = 430 + 424;       // 854（十分 dp，≤ 860）
+      int text_top_t = 430 - 283;          // 147（十分 dp，≥ 0）
+      int text_bottom_t = 430 + 283;       // 713（十分 dp，≤ 860）
+      int screen_text_top_t = 300 - 283;   // 17（十分 dp，≥ 0）
+      int screen_band_top_t = 300 - 424;   // -124（十分 dp，< 0 角裁）
+      CHECK(old_text_top_t < 0);
+      CHECK(band_top_t >= 0 && band_bottom_t <= 860);
+      CHECK(text_top_t >= 0 && text_bottom_t <= 860);
+      CHECK(screen_text_top_t >= 0);
+      CHECK(screen_band_top_t < 0);
     }
   }
   // S4-DBG：载体实现三 debug 接口（点按/帧回调/surface 回调），
@@ -2570,12 +2573,20 @@ static void test_activity_carrier_super_and_wrappers() {
           f_nat->proto == "(Landroid/app/Activity;)V");
   }
   // dispatchTouchEvent / dispatchKeyEvent（同形）：iget-wide →
-  // native → if-nez v2（native 返回 0——无 .t 处理块——跳 return；
+  // native → if-eqz v2（native 返回 0——无 .t 处理块——跳 return；
   // 非零——有处理块——落下调 super）→ return。
-  // D-INT-114 补轮：此处旧注释“已消费跳 return”把极性写反了
-  // （if-nez 的分支条件是 v2 == 0）；(c) 误判即由此误导。字节断言
-  // 本身一直是对的（code[6] = 0x0239 if-nez、code[7] = 6 →
-  // code[12] return），见 DEVIATIONS D-INT-114 补轮订正。
+  // D-INT-115：此前此处是 if-nez（0x39）——if-nez 在 v2 != 0 时
+  // 分支，与契约（0 跳 return、非零调 super）正好相反，shipped
+  // 代码实际是“非零跳 return、0 调 super”；D-INT-114 (c) 对代码
+  // 的读法是对的，补轮称“if-nez 的分支条件是 v2 == 0”才是错的
+  // （if-nez 在 v2 != 0 时分支，if-eqz 才在 v2 == 0 时分支；
+  // dexdump 自解 0x39 为 if-nez、目标 000c return）。修法：改用
+  // if-eqz（0x38），代码与设计稿 §4.3 / S4-CF-N5 / R7 的契约一致，
+  // 契约本身不动。字节断言：code[6] = 0x0238 if-eqz、code[7] = 6 →
+  // code[12] return（按键）/ 探针（触摸）。
+  // D-INT-115 触摸探针：dispatchTouchEvent 在 return 前调
+  // nativeOnDebugDispatchProbe(this, event, super 返回值)（[12]–
+  // [14]，[15] return；两路汇合于 [12]）；按键分发不调。
   // D-INT-81：寄存器须合 DEX 的 ins 规则（this = v3、事件 = v4、
   // 结果 = 局部 v2）；旧断言写的是错的 v2/v3/v4，ART 在 [0x0] 拒载。
   const CarrierMethod* dt = find_method(cls, "dispatchTouchEvent");
@@ -2587,23 +2598,37 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(dt->registers_size == 5 && dk->registers_size == 5);
     CHECK(dt->ins_size == 2 && dk->ins_size == 2);
     CHECK(dt->outs_size == 3 && dk->outs_size == 3);
-    CHECK(dt->code.size() == 13 && dk->code.size() == 13);
+    CHECK(dt->code.size() == 16 && dk->code.size() == 13);
     for (const CarrierMethod* d : {dt, dk}) {
       CHECK(d->code[0] == 0x3053);   // iget-wide v0, v3（this）
       CHECK(d->code[2] == 0x3071);   // invoke-static，3 个参数
       CHECK(d->code[4] == 0x0410);   // invoke-static {v0,v1,v4}
       CHECK(d->code[5] == 0x020a);   // move-result v2
-      CHECK(d->code[6] == 0x0239);   // if-nez v2
+      CHECK(d->code[6] == 0x0238);   // if-eqz v2（D-INT-115：0x39 if-nez 已废）
       CHECK(d->code[7] == 6);        // 偏移：code[6] → code[12]
       CHECK(d->code[8] == 0x206f);   // invoke-super，2 个参数
       CHECK(d->code[10] == 0x0043);  // invoke-super {v3,v4}
       CHECK(d->code[11] == 0x020a);  // move-result v2
-      CHECK(d->code[12] == 0x020f);  // return v2（唯一出口）
       const DexRefFixup* f_sup = find_fixup(*d, 9);
       CHECK(f_sup != nullptr &&
             f_sup->class_desc == "Landroid/app/Activity;" &&
             f_sup->name == d->name);
     }
+    // 触摸探针尾：[12] invoke-static、[13] 方法引用（回填后为方法
+    // 索引，不钉 0x0000）、[14] {v3,v4,v2}、[15] return v2（唯一出口）。
+    CHECK(dt->code[12] == 0x3071);  // invoke-static，3 个参数
+    CHECK(dt->code[14] == 0x0243);  // invoke-static {v3,v4,v2}
+    CHECK(dt->code[15] == 0x020f);  // return v2（唯一出口）
+    // 按键：[12] 即 return v2（唯一出口）。
+    CHECK(dk->code[12] == 0x020f);
+    const DexRefFixup* f_probe = find_fixup(*dt, 13);
+    CHECK(f_probe != nullptr &&
+          f_probe->kind == DexRefFixup::Kind::Method &&
+          f_probe->class_desc ==
+              "Lcom/example/demo/TieDirectActivity;" &&
+          f_probe->name == "nativeOnDebugDispatchProbe" &&
+          f_probe->proto ==
+              "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V");
   }
   // 原生模式对照：同一 IR 默认仍是 NativeActivity；S4-CF-N2 (a)
   // 起原生载体亦有 onCreate 包装（takeSurface），但无 Activity
@@ -2614,7 +2639,7 @@ static void test_activity_carrier_super_and_wrappers() {
   CHECK(!diags2.has_errors());
   CHECK(set2.classes.size() == 1);
   CHECK(set2.classes[0].super_name == "android/app/NativeActivity");
-  CHECK(set2.classes[0].methods.size() == 24);  // 第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ onCreate 包装；S4-CF-N4 (b)：+ 2 dispatch 覆写 + 2 native 声明；S4-DBG：+ 7 native 声明 + 6 debug 方法
+  CHECK(set2.classes[0].methods.size() == 25);  // 同上（原生载体；D-INT-115：+ 1 dispatch 探针 native 声明）
   CHECK(find_method(set2.classes[0], "nativeOnActivityCreate") == nullptr);
   CHECK(find_method(set2.classes[0], "onCreate") != nullptr);
   CHECK(find_method(set2.classes[0], "dispatchTouchEvent") != nullptr);
@@ -2643,16 +2668,22 @@ static void test_dispatch_method_ins_registers() {
     if (d == nullptr) continue;
     const int this_reg = d->registers_size - d->ins_size;
     const int event_reg = d->registers_size - 1;
-    CHECK(d->code.size() == 13);
-    if (d->code.size() != 13) continue;
+    // D-INT-115：触摸 16 码元（+ 探针 invoke/占位/regs/return），
+    // 按键 13 码元不变；return 在触摸 [15]、按键 [12]。
+    const size_t want_size =
+        strcmp(name, "dispatchTouchEvent") == 0 ? 16u : 13u;
+    const size_t ret_idx =
+        strcmp(name, "dispatchTouchEvent") == 0 ? 15u : 12u;
+    CHECK(d->code.size() == want_size);
+    if (d->code.size() != want_size) continue;
     // iget-wide v0, this（B 字段，bits 12-15）
     CHECK(((d->code[0] >> 12) & 0xF) == this_reg);
     // invoke-static {v0, v1, event}（unit2 的 E 字段，bits 8-11）
     CHECK(((d->code[4] >> 8) & 0xF) == event_reg);
-    // move-result / if-nez / return 的目标须是局部寄存器（< this_reg）
+    // move-result / if-eqz / return 的目标须是局部寄存器（< this_reg）
     CHECK(((d->code[5] >> 8) & 0xF) < this_reg);
     CHECK(((d->code[6] >> 8) & 0xF) < this_reg);
-    CHECK(((d->code[12] >> 8) & 0xF) < this_reg);
+    CHECK(((d->code[ret_idx] >> 8) & 0xF) < this_reg);
     // invoke-super {this, event}（unit2 的 C、D 字段）
     CHECK((d->code[10] & 0xF) == this_reg);
     CHECK(((d->code[10] >> 4) & 0xF) == event_reg);
@@ -3282,7 +3313,10 @@ static void test_take_input_queue_ref_exact_cf4() {
                : "(Landroid/view/KeyEvent;)Z"));
     CHECK(d->access_flags == 0x1);  // PUBLIC 覆写
     CHECK(d->registers_size == 5 && d->ins_size == 2 && d->outs_size == 3);
-    CHECK(d->code.size() == 13);
+    // D-INT-115：触摸 16 码元（+ 探针 invoke/占位/regs/return），
+    // 按键 13 码元不变。
+    CHECK(d->code.size() ==
+          (std::string(name) == "dispatchTouchEvent" ? 16u : 13u));
     const DexRefFixup* f_sup = find_fixup(*d, 9);
     CHECK(f_sup != nullptr &&
           f_sup->class_desc == "Landroid/app/NativeActivity;" &&
@@ -3630,7 +3664,7 @@ static void test_debug_badge_release_and_native() {
       CHECK(find_method(*cls, "nativeOnDebugSetup") != nullptr);
       CHECK(find_method(*cls, "nativeOnDebugToggle") != nullptr);
       CHECK(find_method(*cls, "onCreate") != nullptr);
-      CHECK(cls->methods.size() == 24);
+      CHECK(cls->methods.size() == 25);  // D-INT-115：24 → 25（+ 1 dispatch 探针 native 声明）
       CHECK(cls->fields.size() == 14);  // mNativeHandle + 13 debug 字段
       CHECK(cls->interfaces.size() == 3);  // 点按 + 帧回调 + surface 回调
       // D-75 H4：原生窗口载体反向断言——无 Runnable、无 run、无

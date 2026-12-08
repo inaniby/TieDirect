@@ -516,10 +516,12 @@ int main() {
     //    引用（SurfaceView/SurfaceHolder/View/ViewGroup/
     //    LayoutParams/Choreographer/DisplayMetrics/Window 等）；
     //    D-INT-114：+ 2——Resources.getIdentifier 与
-    //    getDimensionPixelSize（状态栏高）。
+    //    getDimensionPixelSize（状态栏高）；D-INT-115：-1——
+    //    getIdentifier/getDimensionPixelSize 随状态栏读法删（-2）、
+    //    dispatch 探针 native 声明 +1。
     CHECK_MSG(rc.field_ids_size == 24, "r-classes: field_ids == 24");
     CHECK_MSG(dex.field_ref_count == 24, "r-classes: field_ref_count == 24");
-    CHECK_MSG(dex.method_ref_count == 54, "r-classes: method_ref_count == 54");
+    CHECK_MSG(dex.method_ref_count == 53, "r-classes: method_ref_count == 53");
     // 4. 两次构建逐字节一致（确定性）。
     Diagnostics diags2;
     DexFile dex2 = emit_with_pool(make_pool(), diags2);

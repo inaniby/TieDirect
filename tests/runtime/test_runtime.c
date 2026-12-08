@@ -383,9 +383,9 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
     // D-75 H4：UI 恢复唤醒 tick（Activity 份；DEX 侧只在 Activity
     // 载体上声明，注册探针与 nativeOnTaskEvent 同款）。
     {FAKE_ACTIVITY_CLASS, "nativeOnUiResume", "()V"},
-    // S4-DBG：7 个缎带 native（设计稿 §4.2；两载体共用，探针与
+    // S4-DBG：8 个缎带 native（设计稿 §4.2；两载体共用，探针与
     // nativeOnTaskEvent 同款，miss 即 info 级跳过——fake 表里须有，
-    // 否则探针 miss 会多打 7 行 describe，见 3017 行附近的断言）。
+    // 否则探针 miss 会多打 8 行 describe，见 3017 行附近的断言）。
     {FAKE_ACTIVITY_CLASS, "nativeOnDebugSetup", "(JFII)V"},
     {FAKE_ACTIVITY_CLASS, "nativeOnDebugSurfaceCreated",
      "(JILandroid/view/Surface;)V"},
@@ -394,6 +394,8 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
     {FAKE_ACTIVITY_CLASS, "nativeOnDebugFrame", "(JII)V"},
     {FAKE_ACTIVITY_CLASS, "nativeOnDebugToggle", "(J)Z"},
     {FAKE_ACTIVITY_CLASS, "nativeOnDebugIsExpanded", "(J)Z"},
+    {FAKE_ACTIVITY_CLASS, "nativeOnDebugDispatchProbe",
+     "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V"},
     {FAKE_RECEIVER_CLASS, "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V"},
     // 第 3 段 W5：模板 5 类的 11 个 native 方法（设计 §4.2，签名与
     // carrier_templates.cpp 的 kTemplateClasses 逐行一致）。
@@ -2918,19 +2920,19 @@ static void test_input_init_vm(void) {
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 25 static probes are
-  // the D-75 H1 getMainLooper cache fill plus the 22 carrier probes
+  // static), so they no longer count here; the 33 static probes are
+  // the D-75 H1 getMainLooper cache fill plus the 30 carrier probes
   // plus the 2 JS-method probes (第 3 段 W6). GetMethodID is 34 =
   // 12 cache fills + 3 + 15 + 4 (the 13th cache fill is static).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
   // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
   // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
   // nativeOnTtsStop). D-75 H4: 21 -> 22 (activity 6 -> 7, +
-  // nativeOnUiResume). S4-DBG: 22 -> 29 (activity 7 -> 14, +
-  // 7 缎带 native)；static 探针总数 25 -> 32（1 getMainLooper
-  // + 29 carrier + 2 JS）。
+  // nativeOnUiResume). D-INT-115: 29 -> 30 (activity 14 -> 15, +
+  // 8 debug native)；static 探针总数 25 -> 33（1 getMainLooper
+  // + 30 carrier + 2 JS）。
   CHECK(g_get_method_count == method_before + 34);
-  CHECK(g_get_static_method_count == static_before + 32);
+  CHECK(g_get_static_method_count == static_before + 33);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -3083,19 +3085,19 @@ static void test_jni_env_deref(void) {
   // (getClassLoader/loadClass each, 第 3 段 W6 的 __td_js_methods
   // walk). D-INT-46: the 17 carrier native-method probes moved from
   // GetMethodID to GetStaticMethodID (the carrier natives are
-  // static), so they no longer count here; the 25 static probes are
-  // the D-75 H1 getMainLooper cache fill plus the 22 carrier probes
+  // static), so they no longer count here; the 33 static probes are
+  // the D-75 H1 getMainLooper cache fill plus the 30 carrier probes
   // plus the 2 JS-method probes (第 3 段 W6). GetMethodID is 34 =
   // 12 cache fills + 3 + 15 + 4 (the 13th cache fill is static).
   // D-INT-80: 14 -> 17 carrier probes (5 activity + 1 receiver +
   // 11 template). 第 4 阶段 C13: 17 -> 20 (6 activity + 1 receiver +
   // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
   // nativeOnTtsStop). D-75 H4: 21 -> 22 (activity 6 -> 7, +
-  // nativeOnUiResume). S4-DBG: 22 -> 29 (activity 7 -> 14, +
-  // 7 缎带 native)；static 探针总数 25 -> 32（1 getMainLooper
-  // + 29 carrier + 2 JS）。
+  // nativeOnUiResume). D-INT-115: 29 -> 30 (activity 14 -> 15, +
+  // 8 debug native)；static 探针总数 25 -> 33（1 getMainLooper
+  // + 30 carrier + 2 JS）。
   CHECK(g_get_method_count == method_before + 34);
-  CHECK(g_get_static_method_count == static_before + 32);
+  CHECK(g_get_static_method_count == static_before + 33);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -3284,7 +3286,7 @@ static void test_register_carrier_natives(void) {
   int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_register_natives_count == reg_before + 31);  // S4-DBG: 24 -> 31 (+7 缎带 native)
+  CHECK(g_register_natives_count == reg_before + 32);  // D-INT-115: 31 -> 32 (+1 dispatch 探针）
   CHECK(g_find_class_count == find_before + 13);
   // Activity natives, in table order.
   CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_ACTIVITY_CLASS);
@@ -3345,6 +3347,9 @@ static void test_register_carrier_natives(void) {
       {"nativeOnDebugFrame", "(JII)V", (void*)td_on_debug_frame},
       {"nativeOnDebugToggle", "(J)Z", (void*)td_dbg_toggle},
       {"nativeOnDebugIsExpanded", "(J)Z", (void*)td_dbg_is_expanded},
+      {"nativeOnDebugDispatchProbe",
+       "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V",
+       (void*)td_on_debug_dispatch_probe},
   };
   for (size_t i = 0;
        i < sizeof(kDebugNatives) / sizeof(kDebugNatives[0]); ++i) {
@@ -3355,12 +3360,12 @@ static void test_register_carrier_natives(void) {
     CHECK(g_reg_native_fns[k] == kDebugNatives[i].fn);
   }
   // Receiver native, resolved through the activity's class loader.
-  CHECK(g_reg_native_clazz[reg_before + 14] == FAKE_RECEIVER_CLASS);
-  CHECK(strcmp(g_reg_native_names[reg_before + 14], "nativeOnBroadcast") ==
+  CHECK(g_reg_native_clazz[reg_before + 15] == FAKE_RECEIVER_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 15], "nativeOnBroadcast") ==
         0);
-  CHECK(strcmp(g_reg_native_sigs[reg_before + 14],
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 15],
                "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
-  CHECK(g_reg_native_fns[reg_before + 14] == (void*)td_on_broadcast);
+  CHECK(g_reg_native_fns[reg_before + 15] == (void*)td_on_broadcast);
   // Stage-3 W5: the five template carrier classes, in registration
   // order (WebViewClient, WebChromeClient, TTS init, TTS progress,
   // overlay). This table is the sync check of design §4.4: it must
@@ -3414,10 +3419,11 @@ static void test_register_carrier_natives(void) {
   };
   for (size_t i = 0;
        i < sizeof(kTemplateNatives) / sizeof(kTemplateNatives[0]); ++i) {
-    int k = reg_before + 15 + (int)i;  // D-INT-80: 5 activity + 1 receiver
+    int k = reg_before + 16 + (int)i;  // D-INT-80: 5 activity + 1 receiver
                                        // （第 4 阶段 C13：activity 6 个；
                                        // D-75 H4：activity 7 个；
-                                       // S4-DBG：activity 14 个 + receiver）
+                                       // S4-DBG：activity 14 个 + receiver；
+                                       // D-INT-115：activity 15 个 + receiver）
     CHECK(g_reg_native_clazz[k] == kTemplateNatives[i].clazz);
     CHECK(strcmp(g_reg_native_names[k], kTemplateNatives[i].name) == 0);
     CHECK(strcmp(g_reg_native_sigs[k], kTemplateNatives[i].sig) == 0);
@@ -3452,6 +3458,9 @@ static void test_register_carrier_natives(void) {
                          "(J)Z") == (void*)td_dbg_toggle);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugIsExpanded",
                          "(J)Z") == (void*)td_dbg_is_expanded);
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugDispatchProbe",
+                         "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V") ==
+        (void*)td_on_debug_dispatch_probe);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                          "(JI[Ljava/lang/String;[I)V") ==
         (void*)td_on_permission_result);
@@ -3560,7 +3569,7 @@ static void test_register_carrier_natives(void) {
   // (5) A second init is idempotent: no further registrations
   // (the carrier once-guard and the JS once-guard, 第 3 段 W6).
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_before + 31);  // S4-DBG: 24 -> 31 (+7 缎带 native)
+  CHECK(g_register_natives_count == reg_before + 32);  // D-INT-115: 31 -> 32 (+1 dispatch 探针）
 
   // (6) Registration failure is loud: RegisterNatives returns -1, the
   // warn line is logged (asserted in main), and the failed pass binds
@@ -3576,7 +3585,7 @@ static void test_register_carrier_natives(void) {
   g_register_natives_ret = 0;
 
   // (7) Greeting-like app: the carrier declares none of the native
-  // methods, so all twenty-eight are skipped and nothing is registered;
+  // methods, so all thirty are skipped and nothing is registered;
   // the probe misses are expected, not JNI errors. The two JS
   // methods are in the null list too (第 3 段 W6): the app declares
   // no JS interface either, so the __td_js_methods walk binds nothing.
@@ -3586,11 +3595,12 @@ static void test_register_carrier_natives(void) {
       "nativeOnPermissionResult", "nativeOnActivityResult",
       "nativeOnDestroy", "nativeOnTouchEvent", "nativeOnKeyEvent",
       "nativeOnTaskEvent", "nativeOnUiResume",
-      // S4-DBG: 7 个缎带 native（carrier-less 应用一个都不声明）。
+      // S4-DBG: 8 个缎带 native（carrier-less 应用一个都不声明）。
       "nativeOnDebugSetup", "nativeOnDebugSurfaceCreated",
       "nativeOnDebugSurfaceChanged", "nativeOnDebugSurfaceDestroyed",
       "nativeOnDebugFrame", "nativeOnDebugToggle",
-      "nativeOnDebugIsExpanded", "nativeOnBroadcast",
+      "nativeOnDebugIsExpanded", "nativeOnDebugDispatchProbe",
+      "nativeOnBroadcast",
       "nativeOnPageFinished",
       "nativeOnReceivedError", "nativeShouldOverrideUrlLoading",
       "nativeOnProgressChanged", "nativeOnJsAlert", "nativeOnJsConfirm",
@@ -3600,7 +3610,7 @@ static void test_register_carrier_natives(void) {
       "nativeJs_add"};
   for (size_t i = 0; i < sizeof(kAllNatives) / sizeof(kAllNatives[0]); ++i)
     g_get_method_id_null_names[i] = kAllNatives[i];
-  g_get_method_id_null_count = 29;  // S4-DBG: 22 -> 29 (+7 缎带 native)
+  g_get_method_id_null_count = 30;  // D-INT-115: 29 -> 30 (+1 dispatch 探针）
   int reg_skip_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
   CHECK(g_register_natives_count == reg_skip_before);
@@ -3608,8 +3618,8 @@ static void test_register_carrier_natives(void) {
   g_get_method_id_null_count = 0;
 
   // (8) No receiver class in the DEX: loadClass fails, the broadcast
-  // native is skipped, but the fourteen activity natives still register.
-  // (S4-DBG: seven -> fourteen，+7 缎带 native。)
+  // native is skipped, but the fifteen activity natives still register.
+  // (D-INT-115: fourteen -> fifteen，+1 dispatch 探针。)
   // Scoped to this pass: the broadcast entry from (2) stays in the
   // table, so only the absence of a NEW broadcast entry proves the
   // skip. The receiver miss itself is quiet (D-INT-45); the JS
@@ -3621,7 +3631,7 @@ static void test_register_carrier_natives(void) {
   g_loadclass_fail = 1;
   int reg_norecv_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_norecv_before + 14);
+  CHECK(g_register_natives_count == reg_norecv_before + 15);
   CHECK(find_reg_entry(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                        "(JI[Ljava/lang/String;[I)V", reg_norecv_before) >=
         0);
@@ -3742,7 +3752,7 @@ static void test_register_carrier_natives(void) {
         strcmp(g_get_static_method_sigs[static_before + 7],
                "()V") == 0);
   CHECK(g_get_static_method_rets[static_before + 7] != NULL);
-  // S4-DBG：7 个缎带 native 探针（表内 UiResume 之后、Receiver 之前）。
+  // S4-DBG：8 个缎带 native 探针（表内 UiResume 之后、Receiver 之前）。
   static const struct {
     const char* name;
     const char* sig;
@@ -3754,6 +3764,8 @@ static void test_register_carrier_natives(void) {
       {"nativeOnDebugFrame", "(JII)V"},
       {"nativeOnDebugToggle", "(J)Z"},
       {"nativeOnDebugIsExpanded", "(J)Z"},
+      {"nativeOnDebugDispatchProbe",
+       "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V"},
   };
   for (size_t i = 0;
        i < sizeof(kDebugProbes) / sizeof(kDebugProbes[0]); ++i) {
@@ -3765,15 +3777,15 @@ static void test_register_carrier_natives(void) {
           strcmp(g_get_static_method_sigs[k], kDebugProbes[i].sig) == 0);
     CHECK(g_get_static_method_rets[k] != NULL);
   }
-  CHECK(g_get_static_method_clazzes[static_before + 15] ==
+  CHECK(g_get_static_method_clazzes[static_before + 16] ==
         FAKE_RECEIVER_CLASS);
-  CHECK(g_get_static_method_names[static_before + 15] != NULL &&
-        strcmp(g_get_static_method_names[static_before + 15],
+  CHECK(g_get_static_method_names[static_before + 16] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 16],
                "nativeOnBroadcast") == 0);
-  CHECK(g_get_static_method_sigs[static_before + 15] != NULL &&
-        strcmp(g_get_static_method_sigs[static_before + 15],
+  CHECK(g_get_static_method_sigs[static_before + 16] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 16],
                "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
-  CHECK(g_get_static_method_rets[static_before + 15] != NULL);
+  CHECK(g_get_static_method_rets[static_before + 16] != NULL);
 }
 
 // 第 3 段 W5：模板 5 类的 11 个转发桩。W5 的桩体只记日志（事件
@@ -9326,6 +9338,38 @@ static uint64_t dbg_fnv1a(const uint32_t* bits, int n) {
   return h;
 }
 
+// D-INT-115：五字母齐全断言——白像素按逆旋转映射回未旋转文字坐标，
+// 按字母分箱（每字 8*scale px 宽）；旧中心 (34dp,8dp) 下 "D" 的
+// 旋转后 y 全 < 0（画出 surface 外被裁），D 箱为 0，本断言在旧
+// 绘制上失败、在新绘制上通过。旋转用渲染器同款 Q16 常数 46341。
+static void dbg_letter_white(const uint32_t* bits, int w, int h, int cx,
+                             int cy, int tw, int th, int scale,
+                             int bins[5]) {
+  int i;
+  for (i = 0; i < 5; ++i) bins[i] = 0;
+  {
+    int x0 = cx - tw / 2;
+    int y0 = cy - th / 2;
+    int y, x;
+    for (y = 0; y < h; ++y) {
+      for (x = 0; x < w; ++x) {
+        int dx, dy, lx, ly, ux, uy, letter;
+        if (bits[(size_t)y * (size_t)w + (size_t)x] != 0xFFFFFFFFu)
+          continue;
+        dx = x - cx;
+        dy = y - cy;
+        lx = (dx * 46341 + dy * 46341) / 65536;
+        ly = (-dx * 46341 + dy * 46341) / 65536;
+        ux = cx + lx;
+        uy = cy + ly;
+        if (ux < x0 || ux >= x0 + tw || uy < y0 || uy >= y0 + th) continue;
+        letter = (ux - x0) / (8 * scale);
+        if (letter >= 0 && letter < 5) bins[letter]++;
+      }
+    }
+  }
+}
+
 // 黄金像素：离屏 buffer 画缎带帧（密度 3.0，258×258）与面板帧
 // （密度 3.0，864×624）。缎带红 > 100 px、面板暗像素 > 20000 px、
 // 红斜率与白字斜率均为正（下行 \）；两帧各冻一行 FNV-1a 64 位哈希
@@ -9352,18 +9396,36 @@ static void test_dbg_badge_golden(void) {
     // D-INT-114 负面对照：旧互换值计 0（互换重现时主机即失败）。
     int red_swapped = dbg_count_color(bits, w * h, 0xFF9B2634u);
     uint64_t hash = dbg_fnv1a(bits, w * h);
+    // D-INT-115：五字母分箱（中心/字号与渲染器同款公式：密度 3.0、
+    // 中心 43dp、14sp → scale 5、文字 200×40px）。
+    int letter_bins[5];
+    int tscale = (int)(14.0f * 3.0f / 8.0f + 0.5f);
+    int tcx = (int)(43.0f * 3.0f + 0.5f);
+    int tcy = (int)(43.0f * 3.0f + 0.5f);
+    dbg_letter_white(bits, w, h, tcx, tcy, 5 * 8 * tscale, 8 * tscale,
+                     tscale, letter_bins);
     printf("DBG GOLDEN ribbon red=%d white=%d red_slope=%.3f "
            "white_slope=%.3f red_swapped=%d fnv=%016llx\n",
            red, white, red_slope, white_slope, red_swapped,
            (unsigned long long)hash);
+    printf("DBG GOLDEN ribbon letters D=%d E=%d B=%d U=%d G=%d\n",
+           letter_bins[0], letter_bins[1], letter_bins[2], letter_bins[3],
+           letter_bins[4]);
     CHECK(red > 100);
     CHECK(white > 846);  // D-INT-114：加粗 + 14sp，白像素须高于旧 846
     CHECK(red_slope > 0);
     CHECK(white_slope > 0);
     CHECK(red_swapped == 0);
-    CHECK(hash == 0xce3d938a4bb2a059ULL);  // D-INT-114：密度 3.0 缎带帧
-    // （red=5699、white=1989、red_slope=0.805、white_slope=0.783、
-    // red_swapped=0；旧 6842/846/0.818/0.773）
+    CHECK(letter_bins[0] > 0);  // D-INT-115：五字母须各自非零
+    CHECK(letter_bins[1] > 0);
+    CHECK(letter_bins[2] > 0);
+    CHECK(letter_bins[3] > 0);
+    CHECK(letter_bins[4] > 0);
+    CHECK(hash == 0x3b63c7a0b9675861ULL);  // D-INT-115：密度 3.0 缎带帧
+    // （red=9422、white=3167、red_slope=0.954、white_slope=0.933、
+    // red_swapped=0、letters D/E/B/U/G=677/588/712/600/590；
+    // 旧 5699/1989/0.805/0.783；中心改 (43dp,43dp) 后带子全在
+    // surface 内，红/白均升、斜率仍为正）
     free(bits);
   }
   {
