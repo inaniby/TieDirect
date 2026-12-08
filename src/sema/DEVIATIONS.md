@@ -1044,6 +1044,36 @@
   (a) 后两演示屏幕仍是黑的（首帧黑），无画面回归，事件与 log
   照常。SurfaceView 待将来有原生绘制需求（游戏、自定义画布）时
   另立项。
+- **D-INT-111** takeSurface 方法引用参数类型写错致真机启动即崩
+  （第 4 阶段 CF-1；2026-12-08）：CF-1 初版把参数类型写成
+  `Window$Callback2`，webview-demo 与 coro-demo 两包在
+  `TieDirectActivity.onCreate` 启动即报 `NoSuchMethodError: No
+  virtual method takeSurface(Landroid/view/Window$Callback2;)V`，
+  V-A1/V-A4 阻塞（keytouch 包无 DEX、不受影响）。正确是
+  `SurfaceHolder$Callback2`——探针 DEX（javac 产出、真机已证）
+  即 `takeSurface(Landroid/view/SurfaceHolder$Callback2;)V`，AOSP
+  `PhoneWindow.java` 亦然（`import
+  android.view.SurfaceHolder.Callback2;`）。`javap android.jar`
+  查不到 takeSurface（@hide 方法不在公开 android.jar 里），主机
+  校验拦不住。修法：`carrier_templates.cpp` 的
+  `build_native_on_create` 方法引用改
+  `(Landroid/view/SurfaceHolder$Callback2;)V`，只改参数类型、不
+  改指令序列与寄存器编号（D-84 形态保持）；单测/e2e 断言同步；
+  设计稿 §3.1–§3.2 与决策 S4-CF-N2 同步订正。教训：手写框架
+  方法引用须以探针 DEX 为准（javac 产出、真机已证），不得凭
+  方法名推测嵌套类归属；@hide 方法不在公开 android.jar 里，
+  `javap` 与平台绑定表都查不到它。审计（同批）：DEX 发射侧
+  全部手写框架方法引用（`carrier_templates.cpp` 的 46 个
+  `e.invoke` 三元组 + fixup 方法引用 + 11 个模板回调签名）与
+  运行时 JNI 固定表（13 槽）及直接查表调用均为公开 API，且多
+  数已在真机演示上跑过，唯一 @hide 的是 takeSurface；CF-4
+  待用的 `takeInputQueue(Landroid/view/InputQueue$Callback;)V`
+  已按 AOSP（`PhoneWindow.takeInputQueue(InputQueue.Callback)`）
+  核对无误，无须纠正。回归检查
+  `test_take_surface_ref_exact_dint111` 钉住完整引用字符串并
+  断言错误形态不存在（改回即两处同失败）；e2e 与探针 APK 的
+  DEX 方法引用逐项比对一致，且 DEX 字符串表无
+  `Window$Callback2` 残留。
 
 ## 接口改动（相对设计草图）
 
