@@ -614,7 +614,7 @@ def check_webview_demo(work):
 def check_carrier_templates_only_d75_diff():
     # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG + D-INT-113 +
     # D-INT-114 + D-INT-115 + D-INT-116 + D-INT-117 + S4-B2-4 +
-    # S4-E10：载体模板
+    # S4-E10 + 面板圆角卡片：载体模板
     # 相对桥设计基线 a8203f8 的改动只允许 H4 的 D-75 唤醒接线与 CF-1
     # 的原生 onCreate 包装 + 改名扩展与 CF-4 的 (b) takeInputQueue +
     # dispatch 覆写与 S4-DBG 的统一 SurfaceView 缎带与 D-INT-113 的
@@ -622,7 +622,7 @@ def check_carrier_templates_only_d75_diff():
     # D-INT-114 补轮的 dispatch 极性注释订正（只改注释、不改码元）与
     # D-INT-115 的 dispatch 改 if-eqz + 缎带 translation/_sv +
     # dispatch 探针 + 探针 debug_build 门控补（正式版不调探针）
-    # ——carrier_templates.cpp 净增 1473 行、删 662 行（190/4 是 D-75
+    # ——carrier_templates.cpp 净增 1507 行、删 662 行（190/4 是 D-75
     # + CF-1 + CF-4，余 515/660 是 S4-DBG 的 Dialog 版改 SurfaceView
     # 版 443/648 + D-INT-113 4/1 + D-INT-114 43/2 + D-INT-114 补轮
     # 注释订正 7/3 + D-INT-115 18/6，另 S4-SF 的系统字体轮 731/-4
@@ -630,7 +630,11 @@ def check_carrier_templates_only_d75_diff():
     # 的 drawDebugPanel 标题段 float 临时值改走 v4（v3 恒为标题串）
     # 净增 5 行；D-INT-117 的 drawDebugPanel 5 处截断修法（单参
     # toString/valueOf 改 /range、脚注 idx_reg 24→8、const_int
-    # const/16 加固）净增 27 行、删 2 行，按基线 diff 口径），另 4
+    # const/16 加固）净增 27 行、删 2 行，按基线 diff 口径）；面板圆角
+    # 卡片 + 16dp 边距（2026-12-09 用户定：drawDebugPanel 面板底改
+    # drawRoundRect + setup 补 rightMargin/bottomMargin + outs_size
+    # 6→8）净增 39 行、删 0 行（修法提交 44 增 5 删，5 删皆为基线后
+    # 新增的旧行，抵增不计删），另 4
     # 文件各 1–4 行注释改名
     # （carrier_templates.h、dex_backend.h、dex_emit.cpp 各 1/1，
     # dex_verify.cpp 1651/3：4/3 是 S4-DBG 注释改名，余 811/0 是
@@ -657,7 +661,7 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = ("1473\t662\tsrc/backend-dex/carrier_templates.cpp\n"
+    want = ("1507\t662\tsrc/backend-dex/carrier_templates.cpp\n"
             "1\t1\tsrc/backend-dex/carrier_templates.h\n"
             "1\t1\tsrc/backend-dex/dex_backend.h\n"
             "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
@@ -677,8 +681,8 @@ def check_carrier_templates_only_d75_diff():
                     f" 标题段 float 临时值改走 v4 + 校验项 145 + D-INT-117"
                     f" 的 drawDebugPanel 5 处截断修法 + 校验项 146 + S4-B2-4"
                     f" 的 $code/合成类纯原生字段 fail-closed + S4-E10"
-                    f" 的组合发起触发"
-                    f"（应为 1473 增 662 删 carrier_templates.cpp、"
+                    f" 的组合发起触发 + 面板圆角卡片 + 16dp 边距"
+                    f"（应为 1507 增 662 删 carrier_templates.cpp、"
                     f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
                     f"dex_emit.cpp、1651 增 3 删 dex_verify.cpp、9 增 0 删 "
                     f"ir_to_dalvik.cpp、21 增 3 删 synth_classes.cpp）：\n{p.stdout}")
@@ -729,7 +733,8 @@ def check_carrier_templates_only_d75_diff():
           f"（carrier_templates.cpp 4 增 1 删）+ D-INT-114 的状态栏"
           f" translationY（carrier_templates.cpp 43 增 2 删）+ D-INT-116"
           f" 的 drawDebugPanel 标题段 float 临时值改走 v4（净增 5 行）"
-          f" + 校验项 145（dex_verify.cpp 811 增 0 删）")
+          f" + 校验项 145（dex_verify.cpp 811 增 0 删）+ 面板圆角卡片"
+          f" + 16dp 边距（carrier_templates.cpp 净增 39 行、删 0 行）")
     return 0
 
 
