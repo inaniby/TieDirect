@@ -1482,6 +1482,60 @@
   `SurfaceHolder.lockCanvas/unlockCanvasAndPost`、
   `Typeface.DEFAULT/DEFAULT_BOLD`、`TextUtils.ellipsize`、
   `TextPaint.<init>(Paint)`、`TextUtils$TruncateAt.END`）。
+- **D-INT-116** sf1 包启动即崩 `VerifyError [0xF8]`（第 4 阶段
+  S4-SF；2026-12-09）：用户真机两次启动同错（PID 28613/4201）：
+  `VerifyError: Verifier rejected class com.example.webviewdemo.
+  TieDirectActivity: void drawDebugPanel(int, int) failed to verify:
+  [0xF8] register v3 has type Conflict but expected Reference:
+  java.lang.String`，崩在类加载（`Class.newInstance`），应用起不
+  来；sf1 7 包随即作废。
+  根因：drawDebugPanel 标题段把 float（两次 sum 与 12sp 缩字临时
+  值）与标题 String 共用 v3——fit 路到 00e4 合并点时 v3 是 float
+  （00ad/00af 与 00c4/00c6 的 `add-float v3`、00b7/00b9 的
+  `const/high16 v3` + `mul-float v3`），截断路到 00e4 时 v3 是
+  String（00d9 `const-string`、00e3 `move-object v3, v6`），两路
+  合并成 Conflict，00f8 的 `drawText(String, F, F, Paint)` 要
+  String 即拒载整类。源注释“标题串常驻 v3（fit 路为原串）”是错
+  的——fit 路 v3 是 float 宽。主机 DEX 校验器漏过：线性扫描
+  （143/144）只按程序顺序取“最后一次写”的类型，不建 ART 那种
+  合并类型推导（与 D-INT-98 的 143、D-INT-101 的 144 同类缺口）。
+  修法：pad+dot、两次 sum、12sp 缩字临时值一律改走 v4（v4 在此
+  处已死；截断路 avail 也是 float，两路合并不冲突），v3 在到达
+  drawText 的全部路径上恒为 String；指令数不变，drawDebugPanel
+  仍为 715 码元。`drawDebugRibbon` 干净（唯一合并是 fit 分支，
+  v7=“DEBUG” 两路皆 String）；`format_string` 直线无分支。
+  校验项 145（主机校验器，`dex_verify.cpp`，接 143/144 之后）：
+  建模 ART 的寄存器合并类型推导——每条指令入口状态做定点数据流
+  （worklist），分支目标与 fall-through 均继承出口状态，try 覆
+  盖区内的指令另以处理块入口为后继；同一寄存器在合并点上既有原
+  始类型又有引用类型（或宽窄不一致）即 Conflict；只有 Conflict
+  （或类型错配）的寄存器被某条指令按特定类型使用时才报——合并后
+  先覆写再读的不报（如 drawDebugPanel 合并点的 v5/v6），不造假
+  阳性；Unknown 一律放过，只判已知错配；switch payload 解码失败
+  只留 fall-through（漏报、不误报）；invoke-polymorphic/custom
+  （0x79/0x7a）未建模。两处 ART 语义细节：(a) const 0 记 MT_Z
+  （ART 视 const 0 为 null，DEX 编译器以 `const/4 v, 0` 表 null；
+  retObject 夹具 `const/4 v0, 0; return-object v0` 即此形态；MT_Z
+  与原始/引用合并时向对方退让，与宽值合并成 Conflict）；(b)
+  const/4（11n）的寄存器取低 4 位（a4），143/144 的 `rw_def_n
+  (a8)` 在此误标另一寄存器（a8 是“字面量<<4|寄存器”），本项不
+  沿用——该误标只弱化 143/144（假阴性），未修，不属本轮范围。
+  测试（`test_dint116_merge_type_conflict`，10 断言）：正向修后
+  载体 DEX 通过；负向把标题段 6 处 v4 改回 v3（复现 sf1 旧形），
+  首错确为 `drawDebugPanel@248`（即真机崩溃的 0xF8 处，校验项
+  145）；只重算校验和的对照通过。初版 145 曾误报 48 项（两处真
+  假阳性：const/4 取 a8 错标寄存器；const 0 未作 null 兼容），修
+  后 dex_verify 267/267 全过，dex 全套 4390/4390（SF 轮 4380 +
+  本轮 10）。
+  另：本轮全量复跑发现 SF-1 遗留的后端测试过期——SF-1（b6b9169）
+  删了旧 7 个缎带 native、kForwarders 同步删 7 加 1，但后端测试
+  的 kJava/kHelpers 仍期望已删的 4 个 debug 转发桩（setup/
+  surfaceCreated/surfaceChanged/surfaceDestroyed），致
+  backend-aarch64 1224 通过、12 失败（4 符号 ×3 检查）。SF 轮
+  全量日志（ALL DONE 01:06:53）是实施前（00:48–01:06）的旧
+  日志，未能拦住此缺口。本轮只改测试期望：删 4 个已删桩、补
+  nativeOnDebugLog（SF-1 所留唯一 debug 转发），25 项 → 22 项，
+  不改任何实现行为；in-process 测试 1236 通过、0 失败。
 
 ## 接口改动（相对设计草图）
 
