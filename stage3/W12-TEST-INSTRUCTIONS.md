@@ -78,6 +78,11 @@
 | `bridge-demo-batch2-activity-3d7b0b9e.apk`（第二批小修补 bridge-demo 安卓窗口载体包；`~/workspace/batch2/bridge-demo-batch2-activity-3d7b0b9e.apk`；中文名副本 `~/workspace/batch2/bridge-activity/桥接演示.apk`，字节一致；点按屏幕 8 次一轮：1–7 同 V-E1–V-E7、8 等按键后退出 V-B2-2；与原生包同包名，须先卸载原生包再装） | 204,994 | `3d7b0b9e507671d1` | `com.example.bridgedemo` |
 | `taskgroup-demo.apk`（第 4 阶段任务组演示；`~/workspace/taskgroup-demo/任务组演示.apk`；点按屏幕 4 次一轮：1 全部完成 V-G1、2 首个失败 V-G2、3 取消全部 V-G3（两下点按：启动、再取消）、4 离开作用域 V-G4；旧包 `2751a9f5…` 已作废：V-G3 组员等网页加载，启动点按的步骤页加载会在订阅后先完成组员、取消落空，修后 V-G3 组员改等永不发送的广播；旧包 `a95fdb2b…` 已作废：D-INT-110，任务组型活动字段得悬空描述符、V-G3 启动点按 SIGABRT，修后字段类型为 J） | 177,001 | `7adf4d6f694f0c34` | `com.example.taskgroupdemo` |
 | `taskgroup-demo-batch2-30e853c8.apk`（第二批小修补 taskgroup-demo 安卓窗口重打，源码不动；`~/workspace/batch2/taskgroup-demo-batch2-30e853c8.apk`；中文名副本 `~/workspace/batch2/taskgroup-activity/任务组演示.apk`，字节一致；供 V-B2-4 回归 V-G1–V-G4；旧包 `7adf4d6f…` 已由本包取代——通用规则未改任务组行为，DEX 字段 `当前组` 仍为 `J`、无 `L结绳/安卓/任务组;` 引用） | 193,901 | `30e853c817ab7469` | `com.example.taskgroupdemo` |
+| `bridge-demo-dint118-native-ca8c4b38.apk`（D-INT-118 bridge-demo 安卓原生窗口重打，源码不动；`~/workspace/dint118/bridge-demo-dint118-native-ca8c4b38.apk`；中文名副本 `~/workspace/dint118/bridge-native/桥接演示.apk`，字节一致；点按 8 次一轮同 batch2 包；旧包 `3a64bcc2…` 已由本包取代——分发只看订阅，缎带点按出面板；与安卓窗口包同包名，须先卸载另一载体包再装） | 204,706 | `ca8c4b384ccd5fbd` | `com.example.bridgedemo` |
+| `bridge-demo-dint118-activity-b3fc0e82.apk`（D-INT-118 bridge-demo 安卓窗口重打，源码不动；`~/workspace/dint118/bridge-demo-dint118-activity-b3fc0e82.apk`；中文名副本 `~/workspace/dint118/bridge-activity/桥接演示.apk`，字节一致；点按 8 次一轮同 batch2 包；旧包 `3d7b0b9e…` 已由本包取代——分发只看订阅，缎带点按出面板；与原生包同包名，须先卸载原生包再装） | 205,634 | `b3fc0e827b0a62c1` | `com.example.bridgedemo` |
+| `taskgroup-demo-dint118-43c0d64a.apk`（D-INT-118 taskgroup-demo 安卓窗口重打，源码不动；`~/workspace/dint118/taskgroup-demo-dint118-43c0d64a.apk`；中文名副本 `~/workspace/dint118/taskgroup-activity/任务组演示.apk`，字节一致；旧包 `30e853c8…` 已由本包取代——分发只看订阅，缎带点按出面板） | 194,557 | `43c0d64a850ef841` | `com.example.taskgroupdemo` |
+| `webview-demo-dint118-native-3d66bd9b.apk`（D-INT-118 webview-demo 安卓原生窗口重打，源码不动；`~/workspace/dint118/webview-demo-dint118-native-3d66bd9b.apk`；中文名副本 `~/workspace/dint118/webview-native/网页演示.apk`，字节一致；供 V-D118-3 缎带点按与滑动回归；旧包 `e09dba87…` 已由本包取代——分发只看订阅；与安卓窗口包同包名，须先卸载安卓窗口包再装） | 182,013 | `3d66bd9b3ddd8e77` | `com.example.webviewdemo` |
+| `webview-demo-dint118-activity-20b7906f.apk`（D-INT-118 webview-demo 安卓窗口重打，源码不动；`~/workspace/dint118/webview-demo-dint118-activity-20b7906f.apk`；中文名副本 `~/workspace/dint118/webview-activity/网页演示.apk`，字节一致；供 V-D118-3 缎带点按与滑动回归；旧包 `b1d99065…` 已由本包取代——分发只看订阅；与原生包同包名，须先卸载原生包再装） | 182,913 | `20b7906f16b41d72` | `com.example.webviewdemo` |
 | `notify-demo-b1-701b44e3.apk`（第 4 阶段第一批 B1-4 通知演示；`~/workspace/notify-demo/notify-demo-b1-701b44e3.apk`；中文名副本 `通知演示.apk` 同目录，字节一致；点按屏幕 3 次一轮：1 无权限发送 V-N2、2 申请通知权限、3 发送通知 V-N1；V-N3 是 V-N1 通过后再发一次第 3 步） | 169,329 | `701b44e3155dd9c0` | `com.example.notifydemo` |
 | `ttsstop-demo-b1-d13b43bd.apk`（第 4 阶段第一批 B1-4 语音朗读停止演示；`~/workspace/ttsstop-demo/ttsstop-demo-b1-d13b43bd.apk`；中文名副本 `语音停止演示.apk` 同目录，字节一致；点按屏幕 3 次一轮：1 事件块接停止 V-T1、2 桥等停止 V-T2、3 取消不产生停止 V-T3；仅限有 TTS 引擎的手机） | 175,775 | `d13b43bdeecb15d5` | `com.example.ttsstopdemo` |
 | `coro-demo-native-cac1d793.apk`（第 4 阶段第一批 B1-4 V-C1 原生窗口搭车包；`~/workspace/coro-native/coro-demo-native-cac1d793.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；coro-demo 同一份源码、`--carrier native` 重打，源码不动；与安卓窗口包同包名，须先卸载安卓窗口包再装） | 166,244 | `cac1d7933045f5f1` | `com.example.corodemo` |
@@ -478,7 +483,7 @@
 
 ## 第 4 阶段第二批小修补真机验证 V-B2-1–V-B2-4（待测）
 
-测什么：第二批小修补（设计稿 `stage4/STAGE4-BATCH2-DESIGN.md` §6.2）：修补 1——销毁时桥等待者失败接线（`td_on_destroy` 改传清 NULL 前的活动 handle、经 `IsSameObject` 判当前实例；两载体同走）；修补 2——载体字段描述符通用规则（`任务组` 等纯原生类作活动字段仍以 `J` 存句柄，`@指代类` 绑定类保持 `L`）。**命名注意**：本批 V-B2-1–V-B2-4 的“B2”是“第二批”，与载体修法 (b) 的 V-B2（`.t` 事件仍到，见下 V-B1–V-B4 一节）不同名不同项，勿混淆。三包：bridge-demo 原生载体包（SHA `3a64bcc2…`，204,066 字节，`~/workspace/batch2/bridge-demo-batch2-native-3a64bcc2.apk`）、bridge-demo 安卓窗口载体包（SHA `3d7b0b9e…`，204,994 字节，`~/workspace/batch2/bridge-demo-batch2-activity-3d7b0b9e.apk`）、taskgroup-demo 安卓窗口重打（SHA `30e853c8…`，193,901 字节，`~/workspace/batch2/taskgroup-demo-batch2-30e853c8.apk`，源码不动）。**log 抓法**：`adb pull /data/data/com.example.bridgedemo/files/test-log.txt`（bridge-demo）与 `adb pull /data/data/com.example.taskgroupdemo/files/test-log.txt`（taskgroup-demo），每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳。**注意**：bridge-demo 新包点按屏幕 8 次一轮（1–7 同 V-E1–V-E7、8 等按键后退出）；V-E1–V-E7 的点按次数不变，在新包上仍按旧次数测；两载体包同包名，测前须先卸载另一载体包再装；每新实例启动都截断 test-log.txt（`td_activity_init` 重开），重进后读到的 log 只有新实例的内容。
+测什么：第二批小修补（设计稿 `stage4/STAGE4-BATCH2-DESIGN.md` §6.2）：修补 1——销毁时桥等待者失败接线（`td_on_destroy` 改传清 NULL 前的活动 handle、经 `IsSameObject` 判当前实例；两载体同走）；修补 2——载体字段描述符通用规则（`任务组` 等纯原生类作活动字段仍以 `J` 存句柄，`@指代类` 绑定类保持 `L`）。**命名注意**：本批 V-B2-1–V-B2-4 的“B2”是“第二批”，与载体修法 (b) 的 V-B2（`.t` 事件仍到，见下 V-B1–V-B4 一节）不同名不同项，勿混淆。三包：bridge-demo 原生载体包（SHA `3a64bcc2…`，204,066 字节，`~/workspace/batch2/bridge-demo-batch2-native-3a64bcc2.apk`）、bridge-demo 安卓窗口载体包（SHA `3d7b0b9e…`，204,994 字节，`~/workspace/batch2/bridge-demo-batch2-activity-3d7b0b9e.apk`）、taskgroup-demo 安卓窗口重打（SHA `30e853c8…`，193,901 字节，`~/workspace/batch2/taskgroup-demo-batch2-30e853c8.apk`，源码不动）。D-INT-118 重打后，三包另有新包（bridge 原生 `ca8c4b38…` 204,706 字节、bridge 安卓窗口 `b3fc0e82…` 205,634 字节、taskgroup `43c0d64a…` 194,557 字节，均在 `~/workspace/dint118/`，演示源码不动、含第二批修法与 D-INT-118 修法）：V-B2-1–V-B2-4 的销毁失败判据在新包上同样适用，缎带点按判据须用新包验（旧包缎带点按不出面板，见 D-INT-118 一节）。**log 抓法**：`adb pull /data/data/com.example.bridgedemo/files/test-log.txt`（bridge-demo）与 `adb pull /data/data/com.example.taskgroupdemo/files/test-log.txt`（taskgroup-demo），每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳。**注意**：bridge-demo 新包点按屏幕 8 次一轮（1–7 同 V-E1–V-E7、8 等按键后退出）；V-E1–V-E7 的点按次数不变，在新包上仍按旧次数测；两载体包同包名，测前须先卸载另一载体包再装；每新实例启动都截断 test-log.txt（`td_activity_init` 重开），重进后读到的 log 只有新实例的内容。
 
 ### V-B2-1 — 原生载体销毁桥等待者失败【待测】
 
@@ -489,7 +494,7 @@
 3. 按 BACK 退出（不要按音量键——按音量键会正常完成等待者，不走销毁失败路；BACK 不触发按键事件，两载体皆然，等待者不会被 BACK 先完成）。
 4. 重进应用，读 test-log.txt。
 
-过：log 有“bridge waiters failed on destroy: count=1 code=1”一行（等待者数 ≥1、码 1）；无崩溃；重进后缎带/面板正常（点缎带展开、面板有 FPS 行）。不过：无销毁失败行（等待者没失败、或失败没记 log），或重进崩溃、或出现“桥按键按下”行（等待者被 BACK 先完成了）。
+过：log 有“bridge waiters failed on destroy: count=1 code=1”一行（等待者数 ≥1、码 1）；无崩溃；重进后点缎带展开面板、面板有 FPS 行（D-INT-118 修后，缎带点按须出面板——点缎带面板不出即不过，见 D-INT-118 一节；点缎带时会同时推进演示步进，属预期行为）。不过：无销毁失败行（等待者没失败、或失败没记 log），或重进崩溃、或出现“桥按键按下”行（等待者被 BACK 先完成了），或点缎带面板不出。
 
 ### V-B2-2 — 安卓窗口载体销毁桥等待者失败【待测】
 
@@ -523,6 +528,41 @@
 2. 按 V-G1–V-G4 的步骤重跑（点按屏幕 4 次一轮：1 全部完成、2 首个失败、3 取消全部、4 离开作用域）。
 
 过：V-G1–V-G4 全过（各复查行与 V-G 一节一致）。不过：任一 V-G 项不过（先定位是通用规则误伤 `任务组` 还是其它问题，分开报）。
+
+## D-INT-118 真机验证：缎带点按出面板（待测）
+
+测什么：分发决策只看“是否订阅”（设计稿 `stage4/STAGE4-CARRIER-DESIGN.md` §4.3），不看处理块的 x0。旧代码下 bridge-demo/taskgroup-demo 的触摸处理块在步进路径上末尾留 x0=0 → native 返 0 → super 被跳过 → 缎带点按到不了 onClick、面板不出（2026-12-09 用户真机报“3 个 apk 都一样点击不显示”）。修后四路分发（dispatchTouchEvent / dispatchKeyEvent / 悬浮窗触摸 / 原生输入泵）皆以“有无已登记处理块”作返回值。**命名注意**：本项编号 D-INT-118 是缺陷号，与 V-B2-1–V-B2-4 的“B2”（第二批）不同；与载体修法 (b) 的 V-B2（`.t` 事件仍到）也不同名不同项，勿混淆。五包：bridge-demo 原生（SHA `ca8c4b38…`，204,706 字节）、bridge-demo 安卓窗口（SHA `b3fc0e82…`，205,634 字节）、taskgroup-demo 安卓窗口（SHA `43c0d64a…`，194,557 字节）、webview-demo 原生（SHA `3d66bd9b…`，182,013 字节）、webview-demo 安卓窗口（SHA `20b7906f…`，182,913 字节），均在 `~/workspace/dint118/`。**log 抓法**：同 V-B2 一节（bridge-demo `com.example.bridgedemo`、taskgroup-demo `com.example.taskgroupdemo`、webview-demo `com.example.webviewdemo` 的 `test-log.txt`）。**注意**：缎带在屏幕右上角，屏上矩形约 (979,-42) 279x279（以 log 的 `dbg dispatch … ribbon=screen(...)` 行为准），点按位置约屏上 (1140, 120) 附近；点缎带时会同时推进演示步进（触摸按下事件已分发），属预期行为，不影响面板展开判定；点缎带时 log 的 `dbg dispatch … super=` 行须为 1（修后 super=1 当且仅当有订阅、super=0 当且仅当无订阅；旧包上缎带区点按 super=0 是本缺陷的特征）。
+
+### V-D118-1 — bridge-demo 缎带点按出面板【待测】
+
+测什么：bridge-demo 两载体包上，点缎带展开面板、再点收起（D-INT-118 修后；V-DBG-3 的桥演示版——V-DBG-3 只在 webview-demo 上验过，从未在 bridge-demo 上验过）。
+
+1. 装 bridge-demo 任一载体包（先卸载另一载体包，同包名），启动应用。
+2. 点缎带（右上角红缎带，约屏上 (1140, 120) 附近；以缎带可见位置为准）→ 面板须展开（屏幕右下见 `TieDirect Performance` + `LIVE` + FPS/FRAME/BLIT/CMDS 四卡），log 见 `toggle expanded=1` 与 `dbg dispatch … super=1`。
+3. 再点缎带 → 面板须收起，log 见 `toggle expanded=0`。
+4. 两载体包各做一遍。
+
+过：两载体包点缎带均展开面板、再点均收起；log 有 toggle 行与 super=1 行；无崩溃。不过：点缎带面板不出（或 log 无 toggle 行），或 super=0。
+
+### V-D118-2 — taskgroup-demo 缎带点按出面板【待测】
+
+测什么：同 V-D118-1，taskgroup-demo 安卓窗口包。
+
+1. 装 taskgroup-demo 本批包，启动应用。
+2. 同 V-D118-1 第 2、3 步：点缎带展开、再点收起。
+
+过：同 V-D118-1（展开/收起、toggle 行、super=1；无崩溃）。
+
+### V-D118-3 — webview-demo 缎带点按与滑动回归【待测】
+
+测什么：webview-demo 两载体包上，缎带点按仍出面板（V-DBG-3 回归），页面上下滑动仍通（V-B1 回归；修法只改运行时分发决策，DEX 模板未动，`if-eqz v2` 两处仍在）。
+
+1. 装 webview-demo 任一载体包（先卸载另一载体包，同包名），启动应用。
+2. 点缎带 → 面板展开、再点收起（判据同 V-D118-1）。
+3. 上下滑动页面 → 页面滚动可见，log 见滚动Y 增大（判据同 V-B1）。
+4. 两载体包各做一遍。
+
+过：两载体包缎带点按均出面板且可收起、滑动均通；无崩溃。
 
 ## 第 4 阶段载体修法 (a) 真机验证 V-A1–V-A4（已过，(a) 轮）
 
