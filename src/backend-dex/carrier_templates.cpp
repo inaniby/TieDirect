@@ -2048,13 +2048,19 @@ CarrierMethod build_activity_on_destroy(const std::string& activity_desc,
 // 补轮称“if-nez 的分支条件是 v2 == 0”才是错的（if-nez 在 v2 != 0
 // 时分支，if-eqz 才在 v2 == 0 时分支）。修法：改用 if-eqz（0x38），
 // 代码与契约一致，契约本身不动；见 DEVIATIONS D-INT-115。
+// D-INT-115 补：dispatch 探针只在 debug 构建时加（debug_build
+// 门控，与 8 个 debug native 声明同款）。正式版（debug_build =
+// false）不调探针——否则 fixup 会在 DEX 方法表里建
+// nativeOnDebugDispatchProbe 引用、正式版 DEX 漏 1 条 debug 串
+// （V-DBG-8 要求 0 条；dint115 首版打包时实测漏出，已修）。
 CarrierMethod build_dispatch_method(const std::string& activity_desc,
                                     const std::string& super_desc,
                                     const std::string& name,
                                     const std::string& event_desc,
                                     const std::string& native_name,
                                     const std::string& native_desc,
-                                    uint32_t debug_line) {
+                                    uint32_t debug_line,
+                                    bool debug_build = true) {
   CarrierMethod m;
   m.name = name;
   m.descriptor = "(" + event_desc + ")Z";
@@ -2078,7 +2084,7 @@ CarrierMethod build_dispatch_method(const std::string& activity_desc,
                                      ""});
   m.ref_fixups.push_back(DexRefFixup{DexRefFixup::Kind::Method, 9,
                                      super_desc, name, m.descriptor, ""});
-  if (name == "dispatchTouchEvent") {
+  if (debug_build && name == "dispatchTouchEvent") {
     // D-INT-115：dispatch 探针——return 前调
     // nativeOnDebugDispatchProbe(this, event, super 返回值)，记 super
     // 返回值与缎带 View 屏上矩形/命中态（见 td_runtime.c）。[6] 的
@@ -3166,7 +3172,7 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                                   "Landroid/view/MotionEvent;",
                                   "nativeOnTouchEvent",
                                   "(JLandroid/view/MotionEvent;)Z",
-                                  m.debug_line);
+                                  m.debug_line, debug_build);
       } else if (m.name == "dispatchKeyEvent" &&
                  (cls.super_name == kActivityCarrierSuper ||
                   cls.super_name == kActivitySuper)) {
@@ -3175,7 +3181,7 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
                                   "Landroid/view/KeyEvent;",
                                   "nativeOnKeyEvent",
                                   "(JLandroid/view/KeyEvent;)Z",
-                                  m.debug_line);
+                                  m.debug_line, debug_build);
       }
     }
   }

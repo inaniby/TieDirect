@@ -2690,6 +2690,55 @@ static void test_dispatch_method_ins_registers() {
   }
 }
 
+// D-INT-115 补：dispatch 探针只在 debug 构建时加。正式版
+// （debug_build = false）的 dispatchTouchEvent 须回 13 码元、
+// [12] 即 return、无探针 fixup、无 nativeOnDebugDispatchProbe
+// 方法声明——否则 fixup 会在 DEX 方法表里建该引用、正式版 DEX
+// 漏 1 条 debug 串（V-DBG-8 要求 0 条；dint115 首版打包实测漏
+// 出：release 两包 strings 各 1 条 nativeOnDebugDispatchProbe，
+// dint114b 为 0）。负面对照：debug 构建仍为 16 码元（探针在）。
+static void test_dispatch_probe_debug_only_dint115() {
+  Diagnostics diags;
+  IrModule ir = make_synth_ir();
+  CarrierSet rel = build_carriers(ir, ir.module_name, nullptr, diags,
+                                  false, CarrierKind::kActivity, "demo",
+                                  false);
+  CHECK(!diags.has_errors());
+  const CarrierClass* cls =
+      find_class(rel, "com/example/demo/TieDirectActivity");
+  CHECK(cls != nullptr);
+  if (cls == nullptr) return;
+  CHECK(find_method(*cls, "nativeOnDebugDispatchProbe") == nullptr);
+  const CarrierMethod* dt = find_method(*cls, "dispatchTouchEvent");
+  const CarrierMethod* dk = find_method(*cls, "dispatchKeyEvent");
+  CHECK(dt != nullptr && dk != nullptr);
+  if (dt != nullptr && dk != nullptr) {
+    CHECK(dt->code.size() == 13 && dk->code.size() == 13);
+    CHECK(dt->code[6] == 0x0238);   // if-eqz 仍在（契约不变）
+    CHECK(dt->code[12] == 0x020f);  // [12] 即 return v2（唯一出口）
+    CHECK(dk->code[12] == 0x020f);
+    CHECK(find_fixup(*dt, 13) == nullptr);  // 无探针 fixup
+  }
+  // 原生载体正式版同款。
+  Diagnostics diags2;
+  CarrierSet rel2 = build_carriers(ir, ir.module_name, nullptr, diags2,
+                                   false, CarrierKind::kNative, "demo",
+                                   false);
+  CHECK(!diags2.has_errors());
+  const CarrierClass* cls2 =
+      find_class(rel2, "com/example/demo/TieDirectActivity");
+  CHECK(cls2 != nullptr);
+  if (cls2 == nullptr) return;
+  CHECK(find_method(*cls2, "nativeOnDebugDispatchProbe") == nullptr);
+  const CarrierMethod* dt2 = find_method(*cls2, "dispatchTouchEvent");
+  CHECK(dt2 != nullptr);
+  if (dt2 != nullptr) {
+    CHECK(dt2->code.size() == 13);
+    CHECK(dt2->code[12] == 0x020f);
+    CHECK(find_fixup(*dt2, 13) == nullptr);
+  }
+}
+
 // D-INT-80：Activity 模式下用户 onCreate 改名 onCreate$td，包装体
 // 经 invoke-virtual 调它（make_synth_ir 自带空体 onCreate 覆写）。
 static void test_activity_carrier_user_oncreate_renamed() {
@@ -3909,6 +3958,7 @@ int main() {
   test_platform_no_jar_skips_verification();
   test_activity_carrier_super_and_wrappers();  // D-INT-80
   test_dispatch_method_ins_registers();  // D-INT-81
+  test_dispatch_probe_debug_only_dint115();  // D-INT-115 补：探针只在 debug 构建
   test_activity_carrier_user_oncreate_renamed();  // D-INT-80
   test_activity_carrier_wrappers_call_super_with_user_body();  // D-INT-82
   test_platform_verification_skips_td_renamed();  // D-INT-80
