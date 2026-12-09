@@ -1707,6 +1707,53 @@
   `td_event_has_handler` + bridge native 方法表与 batch2 包一
   致、无新增）。
 
+- **D-INT-119** 缎带点按仍不出面板（D-INT-118 遗留缺口；2026-12-09）：
+  用户真机报“除了 WebView 的，其他的缎带点击都不显示面板”。
+  三份 log 定案：webview-demo（`WebView-test-log_184`，原生）V-D118-3
+  已过（toggle expanded=1/0/1/0、滚动Y 0→2346）；bridge-demo
+  （`test-log_186`，原生）与 taskgroup-demo（`___test-log_185`，
+  安卓窗口）每次缎带区点按 DOWN `super=1 pressed=1`、UP 却是
+  `super=0` + `no handler for event 9`，全程无 `toggle expanded`
+  行、无 kind=1 surface，且 pressed 粘在 1（后续 DOWN 行仍
+  pressed=1，因 UP 从未到 View 树、按下态从未清除）。
+  根因：点按要 DOWN+UP 都到 View 树才完成 onClick；两演示只订阅
+  触摸按下（DOWN，事件 7），触摸抬起（UP，事件 9）与触摸移动
+  （事件 8）均无订阅，UP 在 native 即返 0 跳过 super。D-INT-118
+  只修了分发决策，没补演示订阅——是 D-INT-118 的遗留缺口，不是
+  D-INT-118 修错了。第二批 diff 未动分发代码（命中 0），也不是
+  第二批回归。修法：给两演示补空的触摸移动 + 触摸抬起处理块，照抄
+  webview-demo `examples/webview-demo/src/main.t:425-435` 的 R7
+  形态（含注释，写明订阅本身即让 dispatch 透传）；空处理块不推进
+  演示步进、不印复查行、不改其它逻辑；bridge-demo 的 8 步轮换与
+  taskgroup-demo 的 4 步轮换仍只由 DOWN 驱动。UP/MOVE 此后透传到
+  View 树，与 webview-demo 现状一致，是 R7 的既定语义，不是副作用
+  扩散。另订正 bridge-demo 顶栏坐标分发旧注释：D-INT-118 后触摸已
+  按订阅透传到 WebView，但顶栏 div 无 onclick，故仍须坐标分发
+  （原注释称 WebView 收不到 DOWN，已过期）。
+  测试：新增 e2e 触摸三订阅检查（`tests/e2e/run_e2e.py` 的
+  `touch_subscription_issues` / `check_touch_subscriptions_dint119`，
+  D-INT-107 同款纯源码检查）：红——旧源码上报 bridge 缺移动/抬起
+  （CHECK RC=1）；绿——修后 CHECK RC=0，负面对照命中（抬起声明行
+  改注释即报缺抬起）。全量 10295/10295、0 失败（基线 10295，无数
+  值变化；本轮只加 e2e 检查，runtime 仍 2482；14 套件全 exit 0，
+  e2e PASS；日志 `~/workspace/dint119-suites.log`：首轮 13 套件
+  11:38–12:04 全过，VM 重启杀死 e2e，补跑 e2e 12:37:17 ALL DONE）。
+  3 个包在 `~/workspace/dint119/` 重打（bridge 原生 `21c3cf7e…`
+  205,506 字节、bridge activity `b7f9fac1…` 206,450 字节、
+  taskgroup activity `b94dbafb…` 195,405 字节），每包三重验证
+  （build-apk rc=0 + tiecc verify-apk rc=0 + apksigner v2/v3 均为
+  true + dexdump 核 dispatch `if-eqz v2` 000c（模板未动）+ .so 核
+  `td_event_register` 注册点：新 bridge 两包 1/7/8/9/5/11、新
+  taskgroup 包 1/7/8/9，dint118 旧 bridge 包只 1/7/5/11 无 8/9）。
+  webview-demo 不用重打（源码未动）；dint118 三包作废（bridge/
+  taskgroup），webview 两包仍用 dint118 包。
+  其余演示审计（只审计、不修）：coro-demo、d75-demo、notify-demo、
+  ttsstop-demo 只有触摸按下（UP 不到，onClick 不完成）；code-a-demo、
+  greeting、overlay-demo、permission-demo、tts-demo 无触摸订阅
+  （DOWN 也不到，缎带完全点不动；overlay-demo 的悬浮窗触摸事件 18
+  走另一路，不属 View 树分发）。全部演示的类都继承 `活动`，debug
+  包均有统一 SurfaceView 缎带。等用户定夺。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；
