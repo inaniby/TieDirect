@@ -137,6 +137,10 @@ enum TdActivityEvent {
 void td_event_register(void* handle, const TdString* class_name,
                        int32_t event_no, void* fn_ptr);
 int64_t td_event_fire(void* handle, int32_t event_no, void* args);
+// D-INT-118: 分发决策（消费/透传）只看订阅，不看 fire 的返回值
+// （void 处理块的 x0 未定义；设计 §4.3 的契约是“有处理块 → 调
+// super”）。td_event_fire 的返回值仍是处理块的 x0，原样保留。
+int td_event_has_handler(void* handle, int32_t event_no);
 
 // Event args pack builder (for Java->native forwarders): build a
 // TdString object from UTF-8 bytes (copied; len < 0 means NUL

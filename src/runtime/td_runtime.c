@@ -627,6 +627,23 @@ int64_t td_event_fire(void* handle, int32_t event_no, void* args) {
   return ret;
 }
 
+// D-INT-118: 分发决策只看“是否订阅”，不看处理块的 x0。void 处理
+// 块的 x0 未定义（后端不在 void return 时清零），以 fire 的返回值
+// 作分发决策会让留 0 的处理块误判为未订阅（设计 §4.3 的契约是“有
+// 处理块 → 调 super”，不是“处理块返回非零 → 调 super”）。本查询
+// 与 td_event_fire 用同一查找（handle, event_no），只答有无，不
+// 跑处理块、不碰桥完成。
+int td_event_has_handler(void* handle, int32_t event_no) {
+  if (handle == NULL) return 0;
+  for (uint32_t i = 0; i < g_td_event_count; ++i) {
+    if (g_td_events[i].handle == handle &&
+        g_td_events[i].event_no == event_no) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static void td_panic(const char* kind, int32_t file_id, int32_t line) {
 #ifdef __ANDROID__
   __android_log_print(ANDROID_LOG_FATAL, "TieDirect",
@@ -2765,15 +2782,17 @@ int32_t td_on_input(int32_t fd, int32_t events, void* data) {
         // 第 3 段 W6：按键分发（§7.1）。事件号按 活动.t 声明顺序
         // 硬编码（TD_EVENT_KEY_DOWN/UP，见 td_runtime.h）；handle
         // 是窗口句柄（g_td_activity_handle，未创建窗口时为 NULL，
-        // td_event_fire 直接返回 0）。handled 取处理块返回值
-        // （真 = 消费；无订阅时 td_event_fire 返回 0）。
+        // td_event_fire 直接返回 0）。handled 只看订阅
+        // （D-INT-118，设计 §4.3）：有处理块即消费；无订阅时为 0。
         int32_t event_no = (action == 0) ? TD_EVENT_KEY_DOWN
                                          : TD_EVENT_KEY_UP;
         TdArray* pack = td_make_pack(1);
         int64_t* slots = (int64_t*)pack->elems;
         slots[0] = code;
-        if (td_event_fire(g_td_activity_handle, event_no, pack) != 0)
-          handled = 1;
+        int subscribed =
+            td_event_has_handler(g_td_activity_handle, event_no);
+        td_event_fire(g_td_activity_handle, event_no, pack);
+        if (subscribed) handled = 1;
       }
       // Other key actions (e.g. ACTION_MULTIPLE): not consumed.
     } else if (ev_type == 2 /* AINPUT_EVENT_TYPE_MOTION */) {
@@ -2790,8 +2809,11 @@ int32_t td_on_input(int32_t fd, int32_t events, void* data) {
         int64_t* slots = (int64_t*)pack->elems;
         slots[0] = (int64_t)AMotionEvent_getX(ev, 0);
         slots[1] = (int64_t)AMotionEvent_getY(ev, 0);
-        if (td_event_fire(g_td_activity_handle, event_no, pack) != 0)
-          handled = 1;
+        // D-INT-118：handled 只看订阅，不看处理块的 x0。
+        int subscribed =
+            td_event_has_handler(g_td_activity_handle, event_no);
+        td_event_fire(g_td_activity_handle, event_no, pack);
+        if (subscribed) handled = 1;
       }
     }
     // Other event types: not consumed (S2-N24).
@@ -3591,9 +3613,11 @@ unsigned char td_on_overlay_touch(void* env, void* clazz, int64_t handle,
   slots[2] = (int64_t)fy;
   td_log(0, "overlay touch action %d (%d, %d)", (int)action, (int)fx,
          (int)fy);
-  int64_t answer =
-      td_event_fire(td_forwarder_handle(handle), TD_EVENT_OVERLAY_TOUCH, pack);
-  return answer != 0 ? 1 : 0;
+  // D-INT-118：返回只看订阅（设计 §4.3），不看处理块的 x0。
+  void* fh = td_forwarder_handle(handle);
+  int subscribed = td_event_has_handler(fh, TD_EVENT_OVERLAY_TOUCH);
+  td_event_fire(fh, TD_EVENT_OVERLAY_TOUCH, pack);
+  return subscribed ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -3666,9 +3690,11 @@ unsigned char td_on_touch_event(void* env, void* clazz, int64_t handle,
   slots[0] = (int64_t)fx;
   slots[1] = (int64_t)fy;
   td_log(0, "dispatch touch action %d (%d, %d)", act, (int)fx, (int)fy);
-  int64_t answer =
-      td_event_fire(td_forwarder_handle(handle), event_no, pack);
-  return answer != 0 ? 1 : 0;
+  // D-INT-118：返回只看订阅（设计 §4.3），不看处理块的 x0。
+  void* fh = td_forwarder_handle(handle);
+  int subscribed = td_event_has_handler(fh, event_no);
+  td_event_fire(fh, event_no, pack);
+  return subscribed ? 1 : 0;
 }
 
 unsigned char td_on_key_event(void* env, void* clazz, int64_t handle,
@@ -3711,9 +3737,11 @@ unsigned char td_on_key_event(void* env, void* clazz, int64_t handle,
   int64_t* slots = (int64_t*)pack->elems;
   slots[0] = code;
   td_log(0, "dispatch key code %d action %d", (int)code, (int)action);
-  int64_t answer =
-      td_event_fire(td_forwarder_handle(handle), event_no, pack);
-  return answer != 0 ? 1 : 0;
+  // D-INT-118：返回只看订阅（设计 §4.3），不看处理块的 x0。
+  void* fh = td_forwarder_handle(handle);
+  int subscribed = td_event_has_handler(fh, event_no);
+  td_event_fire(fh, event_no, pack);
+  return subscribed ? 1 : 0;
 }
 
 // D-INT-80: nativeOnDestroy runtime half (the backend's Java_*

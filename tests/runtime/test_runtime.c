@@ -5399,9 +5399,20 @@ static void test_dispatch_subscribed_dint118(void) {
   CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
   CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
   td_set_activity_handle(h1);
+
+  // td_event_has_handler：注册前无订阅为 0。
+  CHECK(td_event_has_handler(h1, TD_EVENT_TOUCH_DOWN) == 0);
+  CHECK(td_event_has_handler(NULL, TD_EVENT_TOUCH_DOWN) == 0);
   td_event_register(h1, &cls, TD_EVENT_TOUCH_DOWN, (void*)handler_zero);
   td_event_register(h1, &cls, TD_EVENT_KEY_DOWN, (void*)handler_zero);
   td_event_register(h1, &cls, TD_EVENT_OVERLAY_TOUCH, (void*)handler_zero);
+  // 注册后为 1；别事件号/别句柄/NULL 句柄仍为 0。
+  CHECK(td_event_has_handler(h1, TD_EVENT_TOUCH_DOWN) == 1);
+  CHECK(td_event_has_handler(h1, TD_EVENT_KEY_DOWN) == 1);
+  CHECK(td_event_has_handler(h1, TD_EVENT_OVERLAY_TOUCH) == 1);
+  CHECK(td_event_has_handler(h1, TD_EVENT_TOUCH_UP) == 0);
+  CHECK(td_event_has_handler(h2, TD_EVENT_TOUCH_DOWN) == 0);
+  CHECK(td_event_has_handler(NULL, TD_EVENT_TOUCH_DOWN) == 0);
 
   // fire 的返回值仍是处理块的 x0（0），与分发决策分离：分发看订
   // 阅，不看 fire 的返回值。
