@@ -607,14 +607,14 @@ def check_webview_demo(work):
 
 def check_carrier_templates_only_d75_diff():
     # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG + D-INT-113 +
-    # D-INT-114 + D-INT-115 + D-INT-116 + D-INT-117：载体模板相对桥设计基线 a8203f8 的
-    # 改动只允许 H4 的 D-75 唤醒接线与 CF-1 的原生 onCreate 包装 +
-    # 改名扩展与 CF-4 的 (b) takeInputQueue + dispatch 覆写与 S4-DBG
-    # 的统一 SurfaceView 缎带与 D-INT-113 的 setFormat 接收者订正
-    # 与 D-INT-114 的状态栏 translationY 与 D-INT-114 补轮的
-    # dispatch 极性注释订正（只改注释、不改码元）与 D-INT-115 的
-    # dispatch 改 if-eqz + 缎带 translation/_sv + dispatch 探针 +
-    # 探针 debug_build 门控补（正式版不调探针）
+    # D-INT-114 + D-INT-115 + D-INT-116 + D-INT-117 + S4-B2-4：载体模板
+    # 相对桥设计基线 a8203f8 的改动只允许 H4 的 D-75 唤醒接线与 CF-1
+    # 的原生 onCreate 包装 + 改名扩展与 CF-4 的 (b) takeInputQueue +
+    # dispatch 覆写与 S4-DBG 的统一 SurfaceView 缎带与 D-INT-113 的
+    # setFormat 接收者订正与 D-INT-114 的状态栏 translationY 与
+    # D-INT-114 补轮的 dispatch 极性注释订正（只改注释、不改码元）与
+    # D-INT-115 的 dispatch 改 if-eqz + 缎带 translation/_sv +
+    # dispatch 探针 + 探针 debug_build 门控补（正式版不调探针）
     # ——carrier_templates.cpp 净增 1468 行、删 662 行（190/4 是 D-75
     # + CF-1 + CF-4，余 515/660 是 S4-DBG 的 Dialog 版改 SurfaceView
     # 版 443/648 + D-INT-113 4/1 + D-INT-114 43/2 + D-INT-114 补轮
@@ -630,11 +630,15 @@ def check_carrier_templates_only_d75_diff():
     # D-INT-116 的校验项 145（寄存器合并类型推导），余 836/0 是
     # D-INT-117 的校验项 146（invoke 实参 int/float 类型推导）+
     # 最小堆工作表），
-    # synth_classes.cpp 净增 12 行、删 3 行
-    # （CF-1b 改名），且 diff 里须含四处 D-75 标识（Runnable /
+    # synth_classes.cpp 净增 21 行、删 3 行
+    # （CF-1b 改名 12/3 + S4-B2-4 的 carrier_type_descriptor 纯原生类
+    # fail-closed 9/0），另 ir_to_dalvik.cpp 净增 9 行、删 0 行
+    # （S4-B2-4 的 field_type_descriptor 纯原生类 fail-closed），
+    # 且 diff 里须含四处 D-75 标识（Runnable /
     # nativeOnUiResume / __td_ui_handler / build_d75_run）与两处
     # CF-1 标识（takeSurface / build_native_on_create）与两处
-    # S4-DBG 标识（setupDebugSurface / SurfaceHolder$Callback）。
+    # S4-DBG 标识（setupDebugSurface / SurfaceHolder$Callback）与一处
+    # S4-B2-4 标识（B2-4）。
     # 桥本身仍是 DEX 零改动（其 native 方法集对照见 check_bridge_demo
     # 的基线比较）；模板再有任何改动都须先有意识地更新本 pin
     # （只读 git diff，不改工作树）。
@@ -650,7 +654,8 @@ def check_carrier_templates_only_d75_diff():
             "1\t1\tsrc/backend-dex/dex_backend.h\n"
             "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
             "1651\t3\tsrc/backend-dex/dex_verify.cpp\n"
-            "12\t3\tsrc/backend-dex/synth_classes.cpp")
+            "9\t0\tsrc/backend-dex/ir_to_dalvik.cpp\n"
+            "21\t3\tsrc/backend-dex/synth_classes.cpp")
     if p.stdout.strip() != want:
         return fail("载体模板相对桥设计基线 "
                     f"{BRIDGE_BASELINE_REF} 的改动不是 H4 的 D-75 接线"
@@ -662,11 +667,12 @@ def check_carrier_templates_only_d75_diff():
                     f" if-eqz + 缎带 translation/_sv + dispatch 探针 + 探针"
                     f" debug_build 门控补 + D-INT-116 的 drawDebugPanel"
                     f" 标题段 float 临时值改走 v4 + 校验项 145 + D-INT-117"
-                    f" 的 drawDebugPanel 5 处截断修法 + 校验项 146"
+                    f" 的 drawDebugPanel 5 处截断修法 + 校验项 146 + S4-B2-4"
+                    f" 的 $code/合成类纯原生字段 fail-closed"
                     f"（应为 1468 增 662 删 carrier_templates.cpp、"
                     f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
-                    f"dex_emit.cpp、1651 增 3 删 dex_verify.cpp、12 增 "
-                    f"3 删 synth_classes.cpp）：\n{p.stdout}")
+                    f"dex_emit.cpp、1651 增 3 删 dex_verify.cpp、9 增 0 删 "
+                    f"ir_to_dalvik.cpp、21 增 3 删 synth_classes.cpp）：\n{p.stdout}")
     p = subprocess.run(
         ["git", "-C", REPO, "diff", BRIDGE_BASELINE_REF + "..HEAD",
          "--", "src/backend-dex/"],
@@ -695,10 +701,15 @@ def check_carrier_templates_only_d75_diff():
         if marker not in p.stdout:
             return fail(f"载体模板 diff 缺 D-INT-116 标识 {marker}：不是 "
                         f"D-INT-116 修法 + 校验项 145 改动")
+    for marker in ("B2-4",):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 S4-B2-4 标识 {marker}：不是 "
+                        f"S4-B2-4 $code/合成类纯原生字段 fail-closed 改动")
     print(f"载体模板：相对桥设计基线 {BRIDGE_BASELINE_REF} 仅 H4 的 "
           f"D-75 接线（53 增 0 删）+ CF-1 的原生 onCreate 包装与改名"
           f"扩展（carrier_templates.cpp 81 增 2 删、synth_classes.cpp "
-          f"12 增 3 删）+ CF-4 的 (b) takeInputQueue + dispatch 覆写"
+          f"21 增 3 删：CF-1b 改名 12/3 + S4-B2-4 fail-closed 9/0）+ CF-4 的 "
+          f"(b) takeInputQueue + dispatch 覆写"
           f"（carrier_templates.cpp 56 增 2 删）+ S4-DBG 的统一 "
           f"SurfaceView 缎带（carrier_templates.cpp 443 增 648 删、"
           f"另 4 文件注释改名）+ D-INT-113 的 setFormat 接收者订正"
@@ -894,15 +905,19 @@ def check_bridge_demo(work):
 
 
 def steps_page_url_issues(literals):
-    # 返回问题表（空表 = 通过）。每份步骤页 data: URL 只允许一个裸 #，
-    # 即末尾的 :target 锚点 #sN；文档部分的 #（CSS 选择器/颜色）必须
-    # 写 %23，否则第一个裸 # 即 fragment 起点，文档在该处截断、页面
-    # 白屏（D-INT-107）。
+    # 返回问题表（空表 = 通过）。前 7 份步骤页 data: URL 每份只允许
+    # 一个裸 #，即末尾的 :target 锚点 #sN；文档部分的 #（CSS 选择器/
+    # 颜色）必须写 %23，否则第一个裸 # 即 fragment 起点，文档在该处
+    # 截断、页面白屏（D-INT-107）。第 8 份是 V-B2 等按键后退出小页
+    # （第二批小修补）：无锚点、无 #、无 %23，须含“等按键后退出”与
+    # 销毁失败行原文——D-INT-107 的性质（文档无裸 # 截断）对它同样
+    # 成立，只是形态不同，故单独立断言，不放进 7 份的循环。
     issues = []
-    if len(literals) != 7:
-        issues.append(f"步骤页 data: URL 应为 7 份，实得 {len(literals)} 份")
+    if len(literals) != 8:
+        issues.append(f"步骤页 data: URL 应为 8 份（7 步骤页 + 1 销毁页），"
+                      f"实得 {len(literals)} 份")
         return issues
-    for i, lit in enumerate(literals, 1):
+    for i, lit in enumerate(literals[:7], 1):
         head, sep, frag = lit.rpartition("#")
         if not sep:
             issues.append(f"第 {i} 份无锚点 #s{i}")
@@ -920,14 +935,22 @@ def steps_page_url_issues(literals):
         if head.count("<div class=s id=s") != 7:
             issues.append(f"第 {i} 份文档部分步骤 div 应为 7 个，实为 "
                           f"{head.count('<div class=s id=s')} 个")
+    destroy = literals[7]
+    if "#" in destroy:
+        issues.append("第 8 份销毁页含裸 #（无锚点页不应有 #）")
+    if "等按键后退出" not in destroy:
+        issues.append("第 8 份销毁页缺“等按键后退出”")
+    if "bridge waiters failed on destroy: count=1 code=1" not in destroy:
+        issues.append("第 8 份销毁页缺销毁失败行原文")
     return issues
 
 
 def check_steps_page_data_urls():
     # D-INT-107：桥演示步骤页 data: URL 转义检查（纯源码检查，不构建）。
-    # 断言：main.t 里 7 份步骤页 data: URL 每份只含一个裸 #（末尾锚点
+    # 断言：main.t 里前 7 份步骤页 data: URL 每份只含一个裸 #（末尾锚点
     # #sN），文档部分的 7 个 # 全写 %23，且文档含顶栏 div 与 7 个步骤
-    # div；修前形态（裸 #）须被同一检查报出（负面对照）。
+    # div；第 8 份销毁页（V-B2）无 #、含“等按键后退出”与销毁失败行
+    # 原文；修前形态（裸 #）须被同一检查报出（负面对照）。
     print("=== 桥演示步骤页 data: URL 转义检查（D-INT-107）===")
     main_t = os.path.join(BRIDGE_DEMO, "src", "main.t")
     try:
@@ -948,8 +971,9 @@ def check_steps_page_data_urls():
         return fail("负面对照未触发：修前形态（裸 #）未被步骤页检查报出，"
                     "D-INT-107 检查不敏感")
     print(f"负面对照：修前形态命中 {neg}（预期命中，检查敏感）")
-    print("步骤页 data: URL：7 份，每份 1 个裸 #（末尾 #sN 锚点）+ "
-          "7 个 %23，含顶栏 div 与 7 个步骤 div")
+    print("步骤页 data: URL：8 份——前 7 份每份 1 个裸 #（末尾 #sN 锚点）+ "
+          "7 个 %23，含顶栏 div 与 7 个步骤 div；第 8 份销毁页无 #、"
+          "含“等按键后退出”与销毁失败行原文")
     return 0
 
 
