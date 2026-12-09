@@ -114,7 +114,7 @@
 | 元素 | 口径（来源：补充稿 §1.1 + D-INT-114/115 的实测修正） |
 |---|---|
 | 缎带 | 带子 104×16 dp，色 `0xFF9B2634`（RGB 155,38,52），+45° 顺时针，白字 `DEBUG` **14sp**，中心 surface 正中 (43dp, 43dp)（D-INT-115 回正）；容器 86×86 dp，框子 translation (+13dp, -13dp)，缎带中心落在窗口 (W-30dp, 30dp)，带顶由屏幕角裁 |
-| 面板 | 288×208 dp，右下 16dp 边距，暗底 `0xF711161F`（#11161F），内边距 12dp |
+| 面板 | 288×208 dp，右下 16dp 边距（设计稿原有口径，实装曾漏 margin、2026-12-09 补齐），暗底 `0xF711161F`（#11161F），内边距 12dp，外框圆角 12dp（圆角卡片；内侧四卡仍直角） |
 | 面板头 | 绿点 8×8 dp（`0xFF43D17D`）+ 标题 `TieDirect Performance` 14sp 白 + `LIVE` 9sp 绿（**本稿修重叠**：标题量宽、LIVE 右对齐、放不下缩字/截断，见 §5.3） |
 | 卡片 | 2×2：FPS（绿 `0xFF43D17D`，初值 `Idle`，说明 `Painted frames/s`）、FRAME（蓝 `0xFF5C9EFF`，初值 `--`，说明 `No painted frames` / `Max N ms`）、BLIT（橙 `0xFFFFB74D`，`--`，`blit frames`）、CMDS（紫 `0xFFBA84FF`，`--`，`draw commands`）；卡值 18sp 白、卡说明 10sp 次色 `0xFFA4AEBE`；行间距 8dp、列间距 8dp；卡内边距 6dp |
 | 脚注 | `Blit --% / <W> x <H>`，10sp 次色（`<W> x <H>` 为窗口像素尺寸） |
@@ -277,9 +277,11 @@
   增量只省一次全画的零头，却多一层图层生命周期与脏区 bookkeeping，
   且 Canvas 没有“只重绘文字”的廉价原语（文字下是卡底色，重画文字须先
   重画底色——等于全重绘）。
-- **绘制顺序**：清底（整块填面板底色；`lockCanvas` 给的 buffer 可能含旧内容，
-  与补充稿 §3.3 的“先填透明”同款道理——Canvas 路径下 `drawColor` 整块填）
-  → 头 → 卡片 → 脚注 → `unlockCanvasAndPost`。
+- **绘制顺序**：清透明（`drawColor(0, PorterDuff.Mode.CLEAR)` 整块清；
+  `lockCanvas` 给的 buffer 可能含旧内容，TRANSLUCENT surface 下四角须透
+  出下层内容；不清则旧帧直角底残留，圆角出不来）→ 面板底圆角矩形
+  （`drawRoundRect`，半径 12dp = 内边距，底色 `0xF711161F`）→ 头 → 卡片
+  → 脚注 → `unlockCanvasAndPost`。
 - **动态值文案不变**（与现在 `snprintf` 的文案逐字相同）：
   FPS：`fps <= 0` 时 `Idle`，否则十进制数；FRAME：无帧时值 `--` /
   说明 `No painted frames`，有帧时值 `N ms` / 说明 `Max N ms`；
@@ -412,6 +414,7 @@
 | H-5 | 诊断日志格式串逐字在 DEX 里（5 行的格式串常量）；`String.format` 调用存在 | 模板测试：字符串常量表扫描 |
 | H-6 | 正式版（`debug_build` 关）无 debug 方法/字段、无 `"debug"` / `"DEBUG"` 串（V-DBG-8 的主机部分，口径不变） | 既有正式版断言（沿用） |
 | H-7 | **负面对照**：dint115 的旧 DEX（位图字体版）跑新检查失败（无 draw 方法、有 7 个旧 native 方法）；新 DEX 通过 | D-INT-105 同款规则：新增检查须旧工件失败、新工件通过 |
+| H-9 | 面板外观（圆角卡片 + 16dp 边距，2026-12-09 用户定）：面板底是 `Canvas.drawRoundRect`（半径 12dp = 内边距；AsterUI `dbg_paint_panel` 用 `AUI_SHAPE_MEDIUM` = 12dp，内侧四卡仍直角）而非 `drawRect`；先 `drawColor(0, PorterDuff.Mode.CLEAR)` 清透明、再画圆角；面板 `LayoutParams` 右/下 margin 各 16dp（AsterUI `dbg_panel_geo` 同款，设计稿 §1.1 原有口径，实装补齐） | 模板测试：`drawRoundRect` 恰 1 次 + proto + 清在圆角之前 + `CLEAR` 字段引用 + `drawColor` 只剩 2 参清透明；`rightMargin`/`bottomMargin` 字段引用在 `addView` 之前；旧直角/贴边版失败（H-8 仍留给 §8.4 的 (b) 路线桩 metrics 单测） |
 
 ### §8.3 退役清单（明确写出，不留尾巴）
 
@@ -457,9 +460,9 @@
 | `onClick` | 调 `nativeOnDebugToggle` 取新值、设面板显隐 | 改为：翻转 `__td_dbg_expanded` 字段、设面板显隐、调 `nativeOnDebugLog` 打 `dbg onclick toggle expanded=<0\|1>` 行 |
 | `doFrame` | 1 秒窗口结束时推送 `nativeOnDebugFrame(handle, fps, frame_max_last)` | 改为：1 秒窗口结束时调 `drawDebugPanel(fps, frame_max_last)` + 调 `nativeOnDebugLog` 打 `dbg fps=<n> frame_max=<m> ms` 行（仅面板展开时打，与现在同款条件） |
 | 新方法 `drawDebugRibbon` | 无 | `lockCanvas` → save/rotate/drawRect/drawText/restore → `unlockCanvasAndPost`（§4）；`lockCanvas` 返回 null 时直接 return（surface 已失效，不崩、不打 log——与现在 `ANativeWindow_lock` 失败跳过同款） |
-| 新方法 `drawDebugPanel` | 无 | `lockCanvas` → `drawColor` 清底 → 头/卡/脚注（§5）→ `unlockCanvasAndPost`；参数 (fps, frame_max)；窗口宽高读字段 |
+| 新方法 `drawDebugPanel` | 无 | `lockCanvas` → `drawColor(0, CLEAR)` 清透明 → `drawRoundRect` 面板底（半径 12dp）→ 头/卡/脚注（§5）→ `unlockCanvasAndPost`；参数 (fps, frame_max)；窗口宽高读字段 |
 | `verify_carrier_platform` | 豁免 `setupDebugSurface`；surface 回调按接口查到 | 豁免加 `drawDebugRibbon` / `drawDebugPanel`（合成 private 方法，同款豁免）；其余不变 |
-| 新方法引用 | `SurfaceView` / `SurfaceHolder` / 7 个 native 方法 | 新增：`android/graphics/Canvas`（`save` / `restore` / `rotate` / `drawRect` / `drawText` / `drawColor`）、`android/graphics/Paint`（`<init>` / `setColor` / `setTextSize` / `setTypeface` / `setAntiAlias` / `measureText` / `getFontMetrics`）、`android/graphics/Typeface`（`DEFAULT` / `DEFAULT_BOLD`）、`android/text/TextUtils`（`ellipsize`，仅 fit 兜底用）、`android/util/DisplayMetrics`（`scaledDensity` 字段）、`java/lang/String`（`format`）、`android/view/SurfaceHolder`（`lockCanvas` / `unlockCanvasAndPost`）；删除：7 个旧 native 方法的声明 |
+| 新方法引用 | `SurfaceView` / `SurfaceHolder` / 7 个 native 方法 | 新增：`android/graphics/Canvas`（`save` / `restore` / `rotate` / `drawRect` / `drawText` / `drawColor` / `drawRoundRect`）、`android/graphics/PorterDuff$Mode`（`CLEAR`）、`android/graphics/Paint`（`<init>` / `setColor` / `setTextSize` / `setTypeface` / `setAntiAlias` / `measureText` / `getFontMetrics`）、`android/graphics/Typeface`（`DEFAULT` / `DEFAULT_BOLD`）、`android/text/TextUtils`（`ellipsize`，仅 fit 兜底用）、`android/util/DisplayMetrics`（`scaledDensity` 字段）、`java/lang/String`（`format`）、`android/view/SurfaceHolder`（`lockCanvas` / `unlockCanvasAndPost`）、`android/view/ViewGroup$MarginLayoutParams`（面板 `rightMargin` / `bottomMargin`）；删除：7 个旧 native 方法的声明 |
 | 正式版 | 不生成 debug 方法/字段 | 同款：新方法/字段/字符串常量一律在 `debug_build` 门控内 |
 
 ---
