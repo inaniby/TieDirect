@@ -9510,6 +9510,159 @@ static void test_bridge_batch2_table_e3(void) {
   CHECK(td_bridge_lookup(h4, TD_EVENT_PAGE_PROGRESS, NULL) == NULL);
 }
 
+// --- 桥第二批 B2-E4：4 个新桥入口（设计稿 §5）。组合的四种路径、
+// 悬浮窗直通登记、TTS 粘性立即完成与三种竞态中的两条可观测路径
+// （(b) 登记与复查之间到达由复查前的任务状态守卫覆盖，见函数内注）、
+// 进度越界即失败。结果构造值是 B2-E5 的事：此处只断言任务状态与
+// 条目去留（新种别在 B2-E3 的 default 分支下以 result_bits = 0 完成，
+// 状态为 OK）；TTS 的状态值走 INT 种别，可直接断言。---
+static void test_bridge_batch2_entries_e4(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  td_test_reset_tts();
+  // test_request_table 的满表残留（PERMISSION 200–215，16 槽占满）
+  // 是套件既定全局状态：组合发起须有空槽，故先清、末尾补回
+  // （与权限 G5 的“补回满表残留”同款）。
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    td_request_remove(TD_REQUEST_PERMISSION, 200 + i);
+  setup_fake_jni();
+  td_test_reset_jni();
+  g_exception_pending = 0;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+
+  // A. 组合——成功登记：fake JNI 就绪后发起成功，任务挂起，桥条目
+  //    与请求表条目都在；结果到达（td_on_activity_result）后任务
+  //    完成、两表条目都摘除。
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  CHECK(td_jni_cached_method(TD_JNI_CACHE_START_ACTIVITY_FOR_RESULT) !=
+        NULL);
+  void* t = td_bridge_next_activity_result(h1, FAKE_INTENT, 7, 0);
+  CHECK(t != NULL);
+  CHECK(td_task_state(t) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_ACTIVITY_RESULT, NULL) == t);
+  void* lookup_handle = NULL;
+  int32_t lookup_event = -1;
+  CHECK(td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, 7, &lookup_handle,
+                          &lookup_event) == 1);
+  CHECK(lookup_handle == h1 && lookup_event == TD_EVENT_ACTIVITY_RESULT);
+  td_on_activity_result(td_jni_env(), NULL, (int64_t)(intptr_t)h1, 7, -1,
+                        FAKE_INTENT);
+  CHECK(td_task_state(t) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_ACTIVITY_RESULT, NULL) == NULL);
+  CHECK(td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, 7, NULL, NULL) == 0);
+
+  // B. 组合——占用守卫：同一请求码已有等待者时，后到者立即通用码 1
+  //    失败、不发起、先到者的请求表条目不动、桥表无后到者条目。
+  CHECK(td_request_register(TD_REQUEST_ACTIVITY_RESULT, 7, h1,
+                            TD_EVENT_ACTIVITY_RESULT) == 1);
+  int call_void_before = g_call_void_count;
+  void* tb = td_bridge_next_activity_result(h1, FAKE_INTENT, 7, 0);
+  CHECK(tb != NULL);
+  CHECK(td_task_state(tb) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(tb) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_ACTIVITY_RESULT, NULL) == NULL);
+  CHECK(td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, 7, &lookup_handle,
+                          &lookup_event) == 1);
+  CHECK(lookup_handle == h1 && lookup_event == TD_EVENT_ACTIVITY_RESULT);
+  CHECK(g_call_void_count == call_void_before);  // 未发起
+  td_request_remove(TD_REQUEST_ACTIVITY_RESULT, 7);
+
+  // C. 组合——发起失败：无 JNI 环境时发起失败，任务立即通用码 1
+  //    失败、桥条目摘除（不发起、不留请求表条目）。
+  td_test_reset_jni();
+  void* tf = td_bridge_next_activity_result(h1, FAKE_INTENT, 8, 0);
+  CHECK(tf != NULL);
+  CHECK(td_task_state(tf) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(tf) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_ACTIVITY_RESULT, NULL) == NULL);
+  CHECK(td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, 8, NULL, NULL) == 0);
+
+  // D. 组合——桥表满：32 槽占满时任务立即通用码 1 失败、不发起、
+  //    不留请求表条目。
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    void* filler = td_task_new_platform();
+    CHECK(td_bridge_register(h1, TD_EVENT_KEY_DOWN, NULL, filler,
+                             TD_BRIDGE_RESULT_INT, 0, 0, 0) == 1);
+  }
+  void* tm = td_bridge_next_activity_result(h1, FAKE_INTENT, 9, 0);
+  CHECK(tm != NULL);
+  CHECK(td_task_state(tm) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(tm) == 1);
+  CHECK(td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, 9, NULL, NULL) == 0);
+  td_test_reset_bridge();
+
+  // E. 悬浮窗触摸：直通登记；事件到达完成、条目摘除。
+  void* to = td_bridge_next_overlay_touch(h1, 0);
+  CHECK(to != NULL);
+  CHECK(td_task_state(to) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_OVERLAY_TOUCH, NULL) == to);
+  int64_t ov[3] = {0, 100, 200};
+  CHECK(td_event_fire(h1, TD_EVENT_OVERLAY_TOUCH, make_pack(3, ov)) == 0);
+  CHECK(td_task_state(to) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_OVERLAY_TOUCH, NULL) == NULL);
+
+  // F. TTS 粘性 (a)：onInit 已在登记前到达 → 登记后复查即完成，
+  //    值为状态；状态非 0 也完成（状态即结果）。(b) 登记与复查之间
+  //    到达：分发路径已完成任务，复查前的任务状态守卫使复查不再
+  //    完成一次（td_task_complete_with_result 本身亦有 PENDING 守卫）。
+  //    注意 td_on_tts_init 在 env == NULL 时直接返回（不记 seen），
+  //    故此处传 fake env（g_fake_jni_env_obj）。
+  td_on_tts_init(g_fake_jni_env_obj, NULL, (int64_t)(intptr_t)h1, 0);
+  void* tr = td_bridge_next_tts_ready(h1, 0);
+  CHECK(tr != NULL);
+  CHECK(td_task_state(tr) == TD_TASK_STATE_OK);
+  void* w = td_task_new_platform();
+  CHECK(td_task_await_register(tr, w) == 0);  // S4-C10 快速路径回值
+  td_test_reset_tts();
+  td_on_tts_init(g_fake_jni_env_obj, NULL, (int64_t)(intptr_t)h1, -1);
+  void* tr2 = td_bridge_next_tts_ready(h1, 0);
+  CHECK(td_task_state(tr2) == TD_TASK_STATE_OK);
+  void* w2 = td_task_new_platform();
+  CHECK(td_task_await_register(tr2, w2) == -1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_TTS_READY, NULL) == NULL);
+
+  // G. TTS 粘性 (c)：登记时未到 → 挂起；事件到达完成、条目摘除。
+  td_test_reset_tts();
+  void* tr3 = td_bridge_next_tts_ready(h1, 0);
+  CHECK(tr3 != NULL);
+  CHECK(td_task_state(tr3) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_TTS_READY, NULL) == tr3);
+  int64_t st[1] = {0};
+  CHECK(td_event_fire(h1, TD_EVENT_TTS_READY, make_pack(1, st)) == 0);
+  CHECK(td_task_state(tr3) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_TTS_READY, NULL) == NULL);
+
+  // H. 进度：越界（-1 / 101）立即通用码 1 失败、不登记；边界
+  //    0 / 100 正常登记挂起。
+  void* pneg = td_bridge_next_page_progress(h1, -1, 0);
+  CHECK(pneg != NULL);
+  CHECK(td_task_state(pneg) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(pneg) == 1);
+  void* p101 = td_bridge_next_page_progress(h1, 101, 0);
+  CHECK(td_task_state(p101) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(p101) == 1);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_PROGRESS, NULL) == NULL);
+  void* p0 = td_bridge_next_page_progress(h1, 0, 0);
+  CHECK(p0 != NULL);
+  CHECK(td_task_state(p0) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_PROGRESS, NULL) == p0);
+  void* p100 = td_bridge_next_page_progress(h1, 100, 0);
+  CHECK(td_task_state(p100) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_PAGE_PROGRESS, NULL) == p0);
+  td_test_reset_bridge();
+  // 补回 test_request_table 的满表残留，恢复进入本测试前的全局状态。
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    CHECK(td_request_register(TD_REQUEST_PERMISSION, 200 + i, h1, 1) == 1);
+}
+
 // S4-SF：唯一剩下的 debug native 入口 nativeOnDebugLog——
 // 取 jstring → td_log 原样打行（DEX 侧诊断行的唯一日志出口，
 // 走 android.util.Log 会断掉用户上传 test-log.txt 的工作流）。
@@ -9608,6 +9761,7 @@ int main(void) {
   test_bridge_cancel_destroy_e6();  // 第 4 阶段 E6：桥取消摘除与销毁失败
   test_bridge_paired_events_e7();  // 第 4 阶段 E7：桥成对事件（网页加载失败 → 任务失败）
   test_bridge_batch2_table_e3();  // 桥第二批 B2-E3：桥表 filter_int/alt_success_event + 三类匹配
+  test_bridge_batch2_entries_e4();  // 桥第二批 B2-E4：4 个新桥入口
   test_dbg_log_native();  // S4-SF：nativeOnDebugLog 转发 td_log
   fflush(stderr);
   if (errfd >= 0) {

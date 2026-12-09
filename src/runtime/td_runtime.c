@@ -7182,6 +7182,108 @@ void* td_bridge_next_tts_stop(void* handle, int32_t deadline_ms) {
 }
 
 // ---------------------------------------------------------------------------
+// 桥第二批 B2-E4：4 个新桥入口（设计稿 §5）。组合形态（获得返回数据）
+// 须先登记桥表、再查占用守卫、最后发起：登记在先保证守卫/发起失败
+// 时总有条目可摘（终态转移亦摘）；占用查 + 登记只在 UI 线程发生，
+// 同一调用内连续发生，无交错（R-BB2-2）。
+// ---------------------------------------------------------------------------
+
+// 组合发起 + 等待（S4-E10）：建占位任务 → 登记桥表（事件 3，
+// filter_int = 请求码）→ 占用守卫 → 发起。占用守卫：
+// td_request_register 对重复 (kind, code) 是静默覆盖（后到者会
+// 偷走先到者的结果），故发起前先查 td_request_lookup，查到占用
+// 即摘除桥条目 + 任务立即通用码 1 失败（不发起）。发起失败
+// （td_start_activity_for_result 返 0：无 JNIEnv/无活动/请求表满/
+// JNI 抛异常）同样摘除桥条目 + 任务通用码 1 失败。事件 3 单消费者，
+// 不适用广播语义；取消只取消等待任务，不取消已发起的活动（结果
+// 到达时请求表条目仍在，fire 照常、桥完成时任务已终态即跳过并摘除）。
+void* td_bridge_next_activity_result(void* handle, void* intent,
+                                     int32_t request_code,
+                                     int32_t deadline_ms) {
+  if (handle == NULL) return NULL;
+  void* task = td_bridge_next_register(handle, TD_EVENT_ACTIVITY_RESULT,
+                                       NULL,
+                                       TD_BRIDGE_RESULT_ACTIVITY_RESULT, 0,
+                                       request_code, 0, deadline_ms);
+  if (task == NULL) return NULL;
+  if (td_task_state(task) != TD_TASK_STATE_PENDING) {
+    // 桥表满：登记段已使任务通用码 1 失败；不发起。
+    return task;
+  }
+  if (td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, request_code, NULL,
+                        NULL)) {
+    // 占用守卫：已有等待者在等同一请求码——后到者不得偷走其结果。
+    td_log(1, "activity result request code %d busy", (int)request_code);
+    td_bridge_remove_task(task);
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  if (!td_start_activity_for_result(handle, intent,
+                                    TD_EVENT_ACTIVITY_RESULT, request_code)) {
+    td_bridge_remove_task(task);
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  return task;
+}
+
+// 悬浮窗触摸（S4-E12）：无过滤的直通登记（一次点按 = 两次顺序等待，
+// 各自取动作/x/y）。完成路径是 E4 的事：本函数内不写完成逻辑（完成
+// 由 td_on_overlay_touch 经 td_event_fire → td_bridge_complete 触发）。
+void* td_bridge_next_overlay_touch(void* handle, int32_t deadline_ms) {
+  return td_bridge_next_register(handle, TD_EVENT_OVERLAY_TOUCH, NULL,
+                                 TD_BRIDGE_RESULT_OVERLAY_TOUCH, 0, 0, 0,
+                                 deadline_ms);
+}
+
+// 语音合成就绪（S4-E13）：粘性——登记后复查。三种竞态交错都不丢：
+// (a) onInit 在登记前到达：复查 catches（g_td_tts_init_seen 已置）；
+// (b) onInit 在登记与复查之间到达：分发路径已完成任务，复查前查
+//     任务状态、已终态即不再完成；
+// (c) onInit 在复查之后到达：分发路径照常完成。
+// 复查读法沿用 td_tts_speak_task 的无锁读先例（先读 seen、再读
+// status）。状态非 0 也完成（状态即结果）；完成值是状态的位模式
+// （TD_BRIDGE_RESULT_INT，td_bridge_result_key 直返）。等待已完成
+// 的任务时调用方走 S4-C10 快速路径（直接回值、不登记），故此处不排
+// 空恢复队列（与权限已授予同步完成同款）。
+void* td_bridge_next_tts_ready(void* handle, int32_t deadline_ms) {
+  void* task = td_bridge_next_register(handle, TD_EVENT_TTS_READY, NULL,
+                                       TD_BRIDGE_RESULT_INT, 0, 0, 0,
+                                       deadline_ms);
+  if (task == NULL) return NULL;
+  if (td_task_state(task) != TD_TASK_STATE_PENDING) {
+    // 桥表满：登记段已使任务通用码 1 失败；不复查。
+    return task;
+  }
+  if (g_td_tts_init_seen) {
+    td_task_complete_with_result(
+        task, td_bridge_result_key(g_td_tts_init_status));
+  }
+  return task;
+}
+
+// 网页加载进度（S4-E14/E15）：阈值登记 + 越界即失败。目标进度越界
+// （<0 或 >100）时建任务后立即通用码 1 失败（不登记）；登记时
+// filter_int = 目标进度、fail_event = 11（失败配对）、
+// alt_success_event = 10（完毕配对：以 100 完成）。完成路径是
+// E4/E5 的事：本函数内不写完成逻辑。
+void* td_bridge_next_page_progress(void* handle, int32_t target,
+                                   int32_t deadline_ms) {
+  if (handle == NULL) return NULL;
+  if (target < 0 || target > 100) {
+    // 越界即失败：建任务后立即通用码 1 失败（不登记）。
+    void* task = td_task_new_platform();
+    if (task == NULL) return NULL;
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  return td_bridge_next_register(handle, TD_EVENT_PAGE_PROGRESS, NULL,
+                                 TD_BRIDGE_RESULT_PROGRESS,
+                                 TD_EVENT_PAGE_ERROR, target,
+                                 TD_EVENT_PAGE_FINISHED, deadline_ms);
+}
+
+// ---------------------------------------------------------------------------
 // 第 4 阶段 E5：事件 → 任务桥——结果构造（设计稿 §3.2/§5.3；决策
 // S4-E1 (a)；布局冻结契约见 DEVIATIONS.md D-78）。
 //

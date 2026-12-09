@@ -895,6 +895,13 @@ void* td_bridge_next_broadcast(void* handle, const TdString* action,
                                int32_t deadline_ms);
 void* td_bridge_next_page_finished(void* handle, int32_t deadline_ms);
 void* td_bridge_next_tts_stop(void* handle, int32_t deadline_ms);
+void* td_bridge_next_activity_result(void* handle, void* intent,
+                                     int32_t request_code,
+                                     int32_t deadline_ms);
+void* td_bridge_next_overlay_touch(void* handle, int32_t deadline_ms);
+void* td_bridge_next_tts_ready(void* handle, int32_t deadline_ms);
+void* td_bridge_next_page_progress(void* handle, int32_t target,
+                                   int32_t deadline_ms);
 void td_test_reset_bridge(void);
 
 // 第 4 阶段 E5：事件 → 任务桥——结果构造（设计稿 §3.2/§5.3；决策
