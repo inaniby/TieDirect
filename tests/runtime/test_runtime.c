@@ -9663,6 +9663,69 @@ static void test_bridge_batch2_entries_e4(void) {
     CHECK(td_request_register(TD_REQUEST_PERMISSION, 200 + i, h1, 1) == 1);
 }
 
+// --- 桥第二批 B2-E6：超时计时器（设计稿 §9；S4-E16）。到时失败码
+// -3、到时前不失败、取消后到时跳过、事件先到则超时跳过、线程懒建。
+// 超时是下限保证，不早于 deadline 触发，测试不断言精确毫秒（只
+// 断言“到时后已失败”与“到时前仍挂起”，留足余量）。---
+static void test_bridge_batch2_timeout_e6(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_timer();
+  static char h1_obj;
+  void* h1 = &h1_obj;
+
+  // A. 线程懒建：首个超时等待前未建，登记后已建。
+  CHECK(td_test_timer_started() == 0);
+  void* t0 = td_bridge_next_key_down(h1, 5000);
+  CHECK(t0 != NULL);
+  CHECK(td_task_state(t0) == TD_TASK_STATE_PENDING);
+  CHECK(td_test_timer_started() == 1);
+  td_task_cancel(t0);
+
+  // B. 到时失败码 -3：100ms 超时，300ms 后任务以 TD_TASK_TIMEOUT
+  //    失败，桥条目摘除。
+  void* t1 = td_bridge_next_key_down(h1, 100);
+  CHECK(td_task_state(t1) == TD_TASK_STATE_PENDING);
+  usleep(300000);
+  CHECK(td_task_state(t1) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(t1) == TD_TASK_TIMEOUT);
+  CHECK(td_task_error_code(t1) == -3);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == NULL);
+
+  // C. 到时前不失败：2000ms 超时，100ms 后仍挂起、条目仍在。
+  void* t2 = td_bridge_next_key_down(h1, 2000);
+  usleep(100000);
+  CHECK(td_task_state(t2) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_KEY_DOWN, NULL) == t2);
+  td_task_cancel(t2);
+
+  // D. 取消后到时跳过：200ms 超时，立即取消，400ms 后仍是已取消
+  //    态、不得见 -3。
+  void* t3 = td_bridge_next_key_down(h1, 200);
+  td_task_cancel(t3);
+  CHECK(td_task_state(t3) == TD_TASK_STATE_CANCELLED);
+  usleep(400000);
+  CHECK(td_task_state(t3) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(t3) == TD_TASK_CANCELLED);
+
+  // E. 事件先到则超时跳过：500ms 超时，50ms 后按键到达完成；再过
+  //    600ms（已过 deadline）仍是完成态、不得见 -3。
+  void* t4 = td_bridge_next_key_down(h1, 500);
+  usleep(50000);
+  int64_t key25[1] = {25};
+  CHECK(td_event_fire(h1, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(t4) == TD_TASK_STATE_OK);
+  usleep(600000);
+  CHECK(td_task_state(t4) == TD_TASK_STATE_OK);
+
+  // F. ≤ 0 = 无超时：deadline 0 的等待 300ms 后仍挂起。
+  void* t5 = td_bridge_next_key_down(h1, 0);
+  usleep(300000);
+  CHECK(td_task_state(t5) == TD_TASK_STATE_PENDING);
+  td_task_cancel(t5);
+  td_test_reset_timer();
+}
+
 // --- 桥第二批 B2-E5：3 个新结果构造器 + switch 接线（设计稿 §3.2）。
 // 三种结果值正确；返回数据结果.意图 指针与事件载荷同一份；数据是
 // 分发调用内 eager 拷成的 TdString（此处经组合端到端验证：
@@ -9902,6 +9965,7 @@ int main(void) {
   test_bridge_batch2_table_e3();  // 桥第二批 B2-E3：桥表 filter_int/alt_success_event + 三类匹配
   test_bridge_batch2_entries_e4();  // 桥第二批 B2-E4：4 个新桥入口
   test_bridge_batch2_results_e5();  // 桥第二批 B2-E5：3 个新结果构造器 + switch 接线
+  test_bridge_batch2_timeout_e6();  // 桥第二批 B2-E6：超时计时器
   test_dbg_log_native();  // S4-SF：nativeOnDebugLog 转发 td_log
   fflush(stderr);
   if (errfd >= 0) {

@@ -681,6 +681,12 @@ int32_t td_start_activity_for_result(void* handle, void* intent,
 // 通用码 1 均不重叠。C7 单测断言其值满足约束。
 #define TD_TASK_CANCELLED (-1)
 
+// 超时码（桥第二批 S4-E16）：10 个桥方法的超时重载到时以该码失败
+// （超时 ≠ 取消）。任务错误码，不是诊断码（见 DEVIATIONS 桥第二批
+// 条目）。-1 已占（TD_TASK_CANCELLED；另 TTS 状态码 -1 作任务失败码
+// 是 D-72 既有用例），-2 已占（通知频道未建）。
+#define TD_TASK_TIMEOUT (-3)
+
 // 归属调度器编号（S4-C3 (a1)+(b1)；帧 __home_sched 字段）：0 = UI 线程
 // （主线程）；1..N = 工作池线程编号（1 起，N = 在线 CPU 数）；
 // > N = 独立线程编号（每 独立线程=真 的任务一个，单调分配）。
@@ -903,6 +909,8 @@ void* td_bridge_next_tts_ready(void* handle, int32_t deadline_ms);
 void* td_bridge_next_page_progress(void* handle, int32_t target,
                                    int32_t deadline_ms);
 void td_test_reset_bridge(void);
+int td_test_timer_started(void);
+void td_test_reset_timer(void);
 
 // 第 4 阶段 E5：事件 → 任务桥——结果构造（设计稿 §3.2/§5.3；决策
 // S4-E1 (a)；布局冻结契约见 DEVIATIONS.md D-78）。

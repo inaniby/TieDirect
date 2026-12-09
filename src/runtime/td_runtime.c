@@ -35,6 +35,10 @@
 // modelled as a pointer to the table pointer and the fake JNIEnv*
 // modelled as a fake JNIEnvExt object whose first field is the table,
 // exactly like the real ABI.
+// B2-E6：pthread_condattr_setclock 须 __USE_XOPEN2K（glibc 以
+// _POSIX_C_SOURCE >= 200112L 开启）；-std=c17 下无该宏时声明不可
+// 见（-Werror 即错），故在此定义。bionic 侧忽略该宏，无影响。
+#define _POSIX_C_SOURCE 200809L
 #include "td_runtime.h"
 #include "td_jni_cache.h"
 
@@ -7113,6 +7117,148 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
   return completed;
 }
 
+// ---------------------------------------------------------------------------
+// 桥第二批 B2-E6：超时计时器（设计稿 §9；S4-E16）。原生单计时器线程，
+// 懒建（首个超时等待时建，进程永生、不 join——与工作池线程同款生命
+// 周期）；CLOCK_MONOTONIC（:306 的 CLOCK_REALTIME 是日志时间戳用，
+// 不可作超时钟——条件变量须以 CLOCK_MONOTONIC 属性创建，否则
+// pthread_cond_timedwait 按 REALTIME 解释绝对时间）；条件变量到最
+// 早 deadline，新登记的更早 deadline 唤醒重算；条目数 ≤ 桥表容量
+// 32，线性扫即够；到时懒性跳过——查任务仍 PENDING 才以
+// TD_TASK_TIMEOUT 失败（td_task_fail 的终态转移摘除桥条目）；已终
+// 态则跳过；取消与销毁不主动删计时器条目（条目到时即摘，不积压）。
+// 超时是下限保证，不早于 deadline 触发，测试不断言精确毫秒。
+// 锁序：计时器锁与任务锁永不嵌套持有——线程内先在计时器锁下收集
+// 到期条目并摘除、解锁后再调 td_task_fail（只取任务锁）；登记路
+// 径先放开任务锁（td_bridge_register 内已释放）再取计时器锁。
+// ---------------------------------------------------------------------------
+
+typedef struct {
+  int in_use;
+  void* task;             // TdTask*（任务对象永生，不回收，裸指针安全）
+  struct timespec deadline;  // CLOCK_MONOTONIC 绝对时间
+} TdTimerEntry;
+
+static TdTimerEntry g_td_timer_entries[TD_BRIDGE_TABLE_MAX];
+static pthread_mutex_t g_td_timer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_td_timer_cond;
+static int g_td_timer_cond_ready = 0;
+static int g_td_timer_started = 0;
+
+static int td_timespec_cmp(struct timespec a, struct timespec b) {
+  if (a.tv_sec != b.tv_sec) return a.tv_sec < b.tv_sec ? -1 : 1;
+  if (a.tv_nsec != b.tv_nsec) return a.tv_nsec < b.tv_nsec ? -1 : 1;
+  return 0;
+}
+
+static void* td_timer_thread_fn(void* arg) {
+  (void)arg;
+  for (;;) {
+    pthread_mutex_lock(&g_td_timer_lock);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    // 到期条目先收集并摘除（锁内只做表操作，不调 td_task_fail）。
+    void* expired[TD_BRIDGE_TABLE_MAX];
+    int n_expired = 0;
+    for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+      if (g_td_timer_entries[i].in_use &&
+          td_timespec_cmp(g_td_timer_entries[i].deadline, now) <= 0) {
+        expired[n_expired++] = g_td_timer_entries[i].task;
+        g_td_timer_entries[i].in_use = 0;
+        g_td_timer_entries[i].task = NULL;
+      }
+    }
+    if (n_expired > 0) {
+      pthread_mutex_unlock(&g_td_timer_lock);
+      for (int i = 0; i < n_expired; ++i) {
+        // 懒性跳过：任务已终态（事件先到 / 已取消 / 已销毁）即跳过，
+        // 不以 -3 失败；仍 PENDING 才以 TD_TASK_TIMEOUT 失败。
+        if (td_task_state(expired[i]) == TD_TASK_STATE_PENDING)
+          td_task_fail(expired[i], TD_TASK_TIMEOUT, NULL);
+      }
+      continue;
+    }
+    // 无到期条目：等最早 deadline（无条目时无限等；新登记的更早
+    // deadline 由 td_timer_register 的 signal 唤醒重算）。
+    struct timespec* earliest = NULL;
+    for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+      if (g_td_timer_entries[i].in_use &&
+          (earliest == NULL ||
+           td_timespec_cmp(g_td_timer_entries[i].deadline, *earliest) < 0))
+        earliest = &g_td_timer_entries[i].deadline;
+    }
+    if (earliest == NULL) {
+      pthread_cond_wait(&g_td_timer_cond, &g_td_timer_lock);
+    } else {
+      pthread_cond_timedwait(&g_td_timer_cond, &g_td_timer_lock, earliest);
+    }
+    pthread_mutex_unlock(&g_td_timer_lock);
+  }
+  return NULL;
+}
+
+// 懒建计时器线程（首个超时等待时建；条件变量须以 CLOCK_MONOTONIC
+// 属性创建——默认属性按 REALTIME 解释绝对时间，会与 deadline 的
+// MONOTONIC 基准错位）。须持 g_td_timer_lock 调用。
+static void td_timer_ensure_started_locked(void) {
+  if (g_td_timer_started) return;
+  if (!g_td_timer_cond_ready) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_td_timer_cond, &attr);
+    pthread_condattr_destroy(&attr);
+    g_td_timer_cond_ready = 1;
+  }
+  pthread_t th;
+  if (pthread_create(&th, NULL, td_timer_thread_fn, NULL) == 0) {
+    pthread_detach(th);  // 进程永生、不 join（工作池线程同款）
+    g_td_timer_started = 1;
+  } else {
+    td_log(1, "timer thread create failed, timeout disabled");
+  }
+}
+
+// deadline_ms > 0 时才登记（≤ 0 = 无超时）。条目满时打日志并丢弃
+// （超时不触发、等待继续至事件到达；桥表容量即计时器容量，正常
+// 路径下登记成功必有空槽——每桥条目至多一个计时器条目）。
+static void td_timer_register(void* task, int32_t deadline_ms) {
+  if (task == NULL || deadline_ms <= 0) return;
+  struct timespec deadline;
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  deadline.tv_sec += deadline_ms / 1000;
+  deadline.tv_nsec += (long)(deadline_ms % 1000) * 1000000L;
+  if (deadline.tv_nsec >= 1000000000L) {
+    deadline.tv_sec += 1;
+    deadline.tv_nsec -= 1000000000L;
+  }
+  pthread_mutex_lock(&g_td_timer_lock);
+  td_timer_ensure_started_locked();
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (!g_td_timer_entries[i].in_use) {
+      g_td_timer_entries[i].in_use = 1;
+      g_td_timer_entries[i].task = task;
+      g_td_timer_entries[i].deadline = deadline;
+      pthread_cond_signal(&g_td_timer_cond);
+      pthread_mutex_unlock(&g_td_timer_lock);
+      return;
+    }
+  }
+  pthread_mutex_unlock(&g_td_timer_lock);
+  td_log(1, "timer table full, timeout not armed");
+}
+
+int td_test_timer_started(void) { return g_td_timer_started; }
+
+void td_test_reset_timer(void) {
+  pthread_mutex_lock(&g_td_timer_lock);
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    g_td_timer_entries[i].in_use = 0;
+    g_td_timer_entries[i].task = NULL;
+  }
+  pthread_mutex_unlock(&g_td_timer_lock);
+}
+
 // 7 个桥入口的公共登记段（设计稿 §5.2 步骤 1–2，与
 // td_request_permission_task 同款顺序）：建占位任务（归属按 S4-C3
 // (a1) 以调用点当前线程为准，td_task_new_platform 同款）→ 登记进
@@ -7139,8 +7285,8 @@ static void* td_bridge_next_register(void* handle, int32_t event_no,
     return task;
   }
   // B2-E6 接计时器：deadline_ms > 0 时登记超时（到时以 TD_TASK_TIMEOUT
-  // 失败）。本项未接线前忽略该参数（不改变等待语义）。
-  (void)deadline_ms;
+  // 失败）；≤ 0 = 无超时。
+  td_timer_register(task, deadline_ms);
   return task;
 }
 
