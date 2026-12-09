@@ -166,6 +166,13 @@ enum {
       DeleteGlobalRef 22, DeleteLocalRef 23 (D-INT-47: the destroy
       hook releases the receiver's global ref) */
   TD_JNI_IDX_DELETE_LOCAL_REF = 23,
+  // B2-1 (S4-B2-1 (a)): IsSameObject 24 (jni.h order: NewGlobalRef
+  // 21, DeleteGlobalRef 22, DeleteLocalRef 23, IsSameObject 24;
+  // cross-checked by the backend's {"IsSameObject", 192} == 24*8 in
+  // jni_calls.cpp). Local and global refs to one object are different
+  // pointers (different tables), so identity must go through this,
+  // never pointer equality.
+  TD_JNI_IDX_IS_SAME_OBJECT = 24,
   TD_JNI_IDX_NEW_OBJECT = 28,
   TD_JNI_IDX_GET_OBJECT_CLASS = 31,
   TD_JNI_IDX_GET_METHOD_ID = 33,
@@ -790,6 +797,18 @@ static void td_jni_delete_global_ref(void* env, void* obj) {
   typedef void (*Fn)(void*, void*);
   Fn f = TD_JNI_FN(env, TD_JNI_IDX_DELETE_GLOBAL_REF, Fn);
   if (f != NULL) f(env, obj);
+}
+
+// B2-1 (S4-B2-1 (a)): IsSameObject — the JNI-spec same-object test.
+// A local ref and a global ref to one object are different pointers
+// (different tables), so pointer equality cannot judge identity
+// (D-INT-106's comparison never holds on the Activity path; the host
+// fake JNI models this: NewGlobalRef returns input + 0x1000). No JNI
+// function (NULL fn) → 0 (fail-closed: not the same object).
+static int td_jni_is_same_object(void* env, void* obj1, void* obj2) {
+  typedef unsigned char (*Fn)(void*, void*, void*);
+  Fn f = TD_JNI_FN(env, TD_JNI_IDX_IS_SAME_OBJECT, Fn);
+  return f == NULL ? 0 : (f(env, obj1, obj2) != 0);
 }
 
 static void* td_jni_get_method_id(void* env, void* clazz, const char* name,
@@ -5795,6 +5814,22 @@ static void td_unregister_receiver(void* activity_obj) {
 // 前向声明（第 4 阶段 E6：桥等待者表定义在本文件后半；销毁时失败
 // 该 handle 的全部桥等待者，设计稿 §6.3）。
 static void td_bridge_fail_handle(void* handle);
+// B2-1 (S4-B2-1 (a)): is the destroyed jobject the current activity
+// instance? JNI-spec identity via IsSameObject: the destroy parameter
+// is a fresh local ref (Activity carrier `this`) or the framework
+// global ref (native carrier `clazz`), while the stored ref is the
+// NewGlobalRef built by td_activity_init — a local ref and a global
+// ref to one object are different pointers, so pointer equality never
+// holds on the Activity path (B2-0 probe). env comes from
+// td_jni_env(); without env, fall back to pointer equality (the old
+// test-only shape; on device env is always available at destroy).
+static int td_is_current_activity(void* activity_obj) {
+  void* env = td_jni_env();
+  void* current = td_activity_jobject();
+  if (env != NULL) return td_jni_is_same_object(env, activity_obj, current);
+  return activity_obj == current;
+}
+
 static void td_on_destroy(void* activity_obj) {
   // D-INT-64: only unregister the receiver when the instance being
   // destroyed owns the registration. A second entry in the same
@@ -5813,14 +5848,23 @@ static void td_on_destroy(void* activity_obj) {
   // 进入后按 BACK 回到第一实例，广播仍会发往已销毁的第二实例
   // （其事件表与桥等待者未清）。清空后 td_on_broadcast 回退到
   // 接收器表里的第一实例句柄，正好是回到前台的实例。只清当前的：
-  // 后台实例被系统销毁时（前台是另一实例）不动——比较用的都是
-  // jobject（td_activity_jobject 与销毁参数同域）。
-  if (activity_obj == td_activity_jobject()) g_td_activity_handle = NULL;
+  // 后台实例被系统销毁时（前台是另一实例）不动。
+  // B2-1 (S4-B2-1 (a))：同一对象判定走 IsSameObject（见
+  // td_is_current_activity）——旧指针比较在安卓窗口载体上恒假
+  // （B2-0 探针）。清 NULL 前取值传给桥失败，否则传进去的仍是
+  // NULL（td_bridge_fail_handle 对 NULL 无操作）。
+  void* handle_to_fail = NULL;
+  if (td_is_current_activity(activity_obj)) {
+    handle_to_fail = g_td_activity_handle;
+    g_td_activity_handle = NULL;
+  }
   td_js_interface_release_all();
   // 第 4 阶段 E6：销毁时该 handle 的全部桥等待者以通用码 1 失败并
   // 摘除（设计稿 §6.3；C9“永不静默挂起”——销毁也不例外）。只管桥
   // 表：权限/TTS 任务在销毁时的同样理论挂起不在本项范围。
-  td_bridge_fail_handle(activity_obj);
+  // B2-1：旧代码传 jobject（与表键 handle 不在同一域），等待者永
+  // 不失败；现传清 NULL 前取到的当前 handle。
+  td_bridge_fail_handle(handle_to_fail);
 }
 
 #ifdef __ANDROID__
@@ -6790,6 +6834,10 @@ static void td_bridge_fail_handle(void* handle) {
     if (!still) t->bridge_registered = 0;
   }
   pthread_mutex_unlock(&g_td_task_lock);
+  // B2-1 (S4-B2-N2): destroy-fail log line (failed waiter count +
+  // code) — the old code had none, so a device log could not prove
+  // the destroy failure ever happened.
+  if (n > 0) td_log(0, "bridge waiters failed on destroy: count=%d code=1", n);
   for (int j = 0; j < n; ++j) td_task_fail(tasks[j], 1, NULL);
 }
 

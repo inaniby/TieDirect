@@ -125,7 +125,8 @@ void* __td_jni_method_12 = NULL;
 // td_runtime.c reads. Indices verified against the host JDK jni.h
 // (struct JNINativeInterface_, counting reserved0..3 first):
 // FindClass 6, ExceptionOccurred 15, ExceptionDescribe 16,
-// ExceptionClear 17, NewGlobalRef 21, DeleteLocalRef 23, NewObject 28, GetObjectClass 31,
+// ExceptionClear 17, NewGlobalRef 21, DeleteGlobalRef 22,
+// DeleteLocalRef 23, IsSameObject 24 (B2-1), NewObject 28, GetObjectClass 31,
 // GetMethodID 33, CallObjectMethod 34 (the varargs form — the runtime
 // calls it with no varargs for the no-arg getData/toString methods,
 // with two varargs for registerReceiver, and with three varargs for
@@ -638,6 +639,22 @@ static void* fake_new_global_ref(void* env, void* obj) {
   (void)env;
   g_last_global_ref_input = obj;
   return (void*)((uintptr_t)obj + 0x1000);
+}
+
+// B2-1 (S4-B2-1 (a)): fake IsSameObject (slot 24). ART semantics: a
+// local ref and a global ref to one object are different pointers, so
+// identity is judged by object, not pointer. The fake models a global
+// ref as input + 0x1000 (fake_new_global_ref), so two refs are the
+// same object when they are equal or one is the other's +0x1000 form;
+// NULL equals NULL (JNI spec).
+static unsigned char fake_is_same_object(void* env, void* obj1,
+                                         void* obj2) {
+  (void)env;
+  if (obj1 == NULL || obj2 == NULL) return obj1 == obj2 ? 1 : 0;
+  if (obj1 == obj2) return 1;
+  uintptr_t a = (uintptr_t)obj1, b = (uintptr_t)obj2;
+  if (a == b + 0x1000 || b == a + 0x1000) return 1;
+  return 0;
 }
 
 static void* fake_get_method_id(void* env, void* clazz, const char* name,
@@ -1395,6 +1412,7 @@ static void setup_fake_jni(void) {
   g_env_table[21] = fake_new_global_ref;
   g_env_table[22] = fake_delete_global_ref;  // D-INT-47
   g_env_table[23] = fake_delete_local_ref;
+  g_env_table[24] = fake_is_same_object;  // B2-1 (S4-B2-1 (a))
   g_env_table[28] = fake_new_object;
   g_env_table[31] = fake_get_object_class;
   g_env_table[33] = fake_get_method_id;
@@ -9060,21 +9078,41 @@ static void test_bridge_cancel_destroy_e6(void) {
   CHECK(td_task_cancel(kw) == 0);  // 重复取消返假
   td_task_finish(kw);
 
-  // D. 销毁后等待者失败（§6.3）：td_on_destroy 路径（经公开的
-  //    td_activity_destroy，nativeOnDestroy 运行时一半）把该 handle
-  //    的全部等待者以通用码 1 失败并摘除；其它 handle 的等待者不
-  //    受影响（仍挂起、仍在表里）；重复销毁是无操作。
+  // D. 销毁后等待者失败（§6.3；B2-1/B2-2 (a)）：生产路径装配——
+  //    td_activity_init 装 fake jobject 为当前实例（存的是
+  //    NewGlobalRef 结果，输入 + 0x1000），td_set_activity_handle
+  //    装原生实例指针；销毁传 fake jobject（fresh local ref 同款），
+  //    与 handle 是两个不同的指针值。当前实例销毁 → 该 handle 的
+  //    全部等待者以通用码 1 失败并摘除（旧形态：jobject 直通
+  //    td_bridge_fail_handle，两域永不相等，等待者永不失败——
+  //    本节即其负面对照）；其它 handle 的等待者不受影响；重复销毁
+  //    无操作；非当前 jobject 销毁不误杀、不清 handle。
+  //    （B2-0 探针：旧代码下本节装配的等待者仍为 PENDING、handle
+  //    未清；见设计稿附录 C.2。）
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  td_test_reset_activity();
+  void* env = g_fake_jni_env_obj;
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(td_activity_jobject() ==
+        (void*)((uintptr_t)FAKE_ACTIVITY_OBJ + 0x1000));
   static char h2_obj;
   void* h2 = &h2_obj;
   static char h3_obj;
   void* h3 = &h3_obj;
+  td_set_activity_handle(h2);
   void* d1 = td_bridge_next_key_down(h2);
   void* d2 = td_bridge_next_key_up(h2);
   void* d3 = td_bridge_next_key_down(h3);
   CHECK(td_task_state(d1) == TD_TASK_STATE_PENDING);
   CHECK(td_task_state(d2) == TD_TASK_STATE_PENDING);
   CHECK(td_task_state(d3) == TD_TASK_STATE_PENDING);
-  td_activity_destroy(NULL, NULL, h2);
+  CHECK(td_activity_handle() == h2);
+  td_activity_destroy(NULL, NULL, FAKE_ACTIVITY_OBJ);
   CHECK(td_task_state(d1) == TD_TASK_STATE_FAILED);
   CHECK(td_task_error_code(d1) == 1);
   CHECK(td_task_state(d2) == TD_TASK_STATE_FAILED);
@@ -9083,11 +9121,20 @@ static void test_bridge_cancel_destroy_e6(void) {
   CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_UP, NULL) == NULL);
   CHECK(td_task_state(d3) == TD_TASK_STATE_PENDING);  // 其它 handle 不受影响
   CHECK(td_bridge_lookup(h3, TD_EVENT_KEY_DOWN, NULL) == d3);
-  td_activity_destroy(NULL, NULL, h2);  // 重复销毁无操作
+  CHECK(td_activity_handle() == NULL);  // 当前实例销毁清 handle
+  td_activity_destroy(NULL, NULL, FAKE_ACTIVITY_OBJ);  // 重复销毁无操作
   CHECK(td_task_state(d3) == TD_TASK_STATE_PENDING);
   CHECK(td_bridge_lookup(h3, TD_EVENT_KEY_DOWN, NULL) == d3);
+  // 非当前 jobject 销毁：不误杀、不清 handle。重装当前实例与 handle。
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  td_set_activity_handle(h2);
+  td_activity_destroy(NULL, NULL, FAKE_ACTIVITY_OBJ2);
+  CHECK(td_task_state(d3) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h3, TD_EVENT_KEY_DOWN, NULL) == d3);
+  CHECK(td_activity_handle() == h2);
   td_bridge_remove_task(d3);  // 清理
   CHECK(td_bridge_lookup(h3, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  td_test_reset_activity();
 
   // E. 裸调用不报错（§6.3）：桥方法调用后不 `等待`，事件到达时
   //    任务照常完成并摘除，无泄漏、无报错；再发一次同事件，无等
