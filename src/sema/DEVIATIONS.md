@@ -1369,6 +1369,120 @@
   声明须同步核对正式版门控——声明受门控、调用点不受门控时，fixup
   仍会把名字写进方法表。
 
+- **S4-SF** 缎带与面板文字改用系统字体（第 4 阶段 S4-SF；2026-12-09）：
+  用户 09:10 定“直接用系统字体就行了”，09:21 点“全按推荐批，开工”
+  （设计稿 `stage4/STAGE4-DBG-SYSTEMFONT-DESIGN.md`，决策清单
+  `DBG-SYSTEMFONT-DECISIONS.md`，S4-SF-1–S4-SF-11 全按推荐实施）。
+  附带已知缺陷：dint115 真机截图（09:09，`1000544109_175`）面板标题
+  `TieDirect Performance`（位图宽 1008px）压住 767px 起的绿色 `LIVE`，
+  换字体时一并修。实施三提交：SF-2 `6d44245`（运行时）、SF-1
+  `b6b9169`（DEX）、SF-3 `625ff6b`（主机测试）；DEX 全量 4380/4380、
+  运行时 2445/2445，0 失败；7 包重打于 `~/workspace/carrier-fix-b/sf1/`
+  （新 SHA 见测试说明包表，dint115 包已作废）。
+  (1) 渲染路径 (a)——DEX 侧 Canvas/Paint 直接画缎带与面板文字
+  （Typeface.DEFAULT），不走 native JNI 转发。删位图字形表（`td_dbg_font.c`
+  / `.h`，121 行）、像素绘制函数、badge 状态（`TdDbgState` / `g_td_dbg`，
+  483 行）、7 个旧 debug native 方法（Setup/SurfaceCreated/SurfaceChanged/
+  SurfaceDestroyed/Frame/Toggle/IsExpanded）、ANativeWindow 缎带引用；
+  新增 DEX 方法 `drawDebugRibbon`（118 码元）与 `drawDebugPanel`
+  （715 码元），字段 13 → 25 个（新增 `__td_dbg_scaled_density`(F)、
+  `__td_dbg_win_w` / `__td_dbg_win_h`(I)、`__td_dbg_expanded`(Z)、
+  8 支 Paint 字段）。字体与字重：Typeface.DEFAULT；DEBUG/标题/LIVE/
+  卡值加粗（DEFAULT_BOLD），卡标签/卡说明/脚注常规；全部抗锯齿。
+  字号单位：文字 sp 经 `scaledDensity`、几何 dp 经 `density`（setup
+  同读两值，新增 `__td_dbg_scaled_density` 字段）。缎带旋转：
+  `canvas.save()` → `rotate(45, cx, cy)` → `drawRect` → `drawText`
+  → `restore()`；x = cx − measureText("DEBUG")/2，基线 y =
+  cy − (ascent + descent)/2（FontMetrics 居中；`drawText` 的 y 是基线
+  不是左上角）；缎带字号 14sp → 12sp 两步规则（measureText 超带子长
+  即缩）。面板每秒全重绘，不做文字层增量。视觉口径不变：缎带
+  86×86dp、+45°、RGB (155,38,52)、白字 DEBUG 14sp；面板 288×208dp、
+  标题 + LIVE、四卡、脚注——尺寸、颜色、角度、文案、布局数值全不变。
+  (2) 只留一个 native 方法——`nativeOnDebugLog(String)` 转发 `td_log`
+  （`td_runtime.c:2045`：`td_jni_copy_string` 取 UTF-8 → 异常时
+  `td_jni_check_exception_logged`（Occurred → Describe → Clear，取串
+  失败即 return）→ `td_log(0, "%s", text)` → `free`）。5 行诊断行
+  格式串与 tag 逐字保留（DEX 侧今天没有任何日志入口，走
+  `android.util.Log` 会断掉用户上传 test-log.txt 的工作流）；.so
+  转发桩表 `kForwarders` 删 7 个 badge 映射、加 1 项
+  `nativeOnDebugLog` → `td_on_debug_log`（D-INT-112 教训：DEX 声明
+  与 .so 桩表须同步）。SF-2 偏差（已记）：`td_on_debug_log` 签名用
+  `void* msg` 而非 `jstring`（本 TU 不含 jni.h，全部 native 入口一律
+  用 `void*`）；`test_backend.cpp` 的 3 项按“配对”删——`kJava` 与
+  `kHelpers` 是并行数组、循环共用下标与界 `28`，只删 `kHelpers`
+  3 项会下标错位、尾部读 NULL，故同步删对应 3 个 `kJava` 项并改
+  `28 → 25`；`td_dbg_font_gen.py` 保留未删（构建/CMake/现行文档无
+  调用规则，历史文档有提及，现为孤儿脚本，待主代理决定去留）；
+  `td_on_destroy` 实际位置 :6314，非设计稿所写 :5633（行号过期，
+  内容无误）；`tests/backend-aarch64/run_tests.py:89` 的
+  `ALLOWED_UNDEFINED` 仍有 `ANativeWindow_fromSurface` / `release`
+  两项及缎带注释——允许列表，留着无害，仅注释过期。
+  (3) 标题/LIVE 不重叠——量宽 + 右对齐 + 缩字/截断硬规则：LIVE 恒
+  右对齐（liveX = panel_w − pad − liveW），永不移动；标题 14sp 量宽，
+  titleX + titleW + gap <= liveX 则画，否则缩 12sp 重测，仍放不下则
+  `TextUtils.ellipsize` + `TextPaint` 拷贝 + `TruncateAt.END` 截断；
+  规则须使重叠在任何密度与字号下都不可能发生（系统字体下标题约
+  477px，位图时 1008px 压住 767px 起的 LIVE）。
+  (4) 展开标志回 DEX 字段——`__td_dbg_expanded`(Z)，setup 不再读
+  native 初态，面板初态恒 GONE；旋转后 activity 重建、面板收起（回
+  Dialog 版原行为，已记为风险；V-DBG-6 判据说明同步改——D-INT-115
+  前的“面板仍是展开态”口径作废）。
+  (5) 主机黄金测试退役——主机没有 Roboto，任何主机画像素 golden
+  都是假 golden。改为结构断言 + 绘制调用断言（H-1–H-7，含负面对照：
+  dint115 旧包 classes.dex（13,996 字节）含 7 个旧 native 方法 +
+  dispatch 探针，无 drawDebugRibbon/drawDebugPanel、无
+  nativeOnDebugLog，跑新检查失败；新 DEX 通过）。字形正确性只由
+  真机截图判定——此验证降级已在设计稿 §8.1 明写，不要在主机上硬造
+  字体断言。H-1–H-7：drawDebugRibbon 118 码元（45.0f 常量在 [55]
+  `0x4234`；save→rotate→drawRect→drawText→restore 调用序；两次
+  measureText 均在 rotate 前；`"DEBUG"` 串 2 次；getFontMetrics/
+  ascent/descent 在）；drawDebugPanel 715 码元（LIVE measureText
+  在 LIVE drawText 前；fit 规则分支指令存在；TextUtils.ellipsize
+  在；drawRect 5 次、drawText 15 次、drawColor 1 次；卡标签串逐字；
+  脚注串 `Blit --%% / %d x %d`；win_w/win_h 字段在；无
+  save/rotate/restore）；H-5 汇总：5 行诊断格式串逐字 + 每方法
+  String.format 与 nativeOnDebugLog 在；7 个旧 native 缺失 +
+  nativeOnDebugLog 在；setup 165 → 373 码元、fixup 43 → 103；
+  onClick 24 → 44 码元；surface 回调 24/20/20 → 52/66/34 码元；
+  doFrame 87 → 115 码元；e2e pin 705/664 → 1436/660；方法数活动
+  32 → 28、原生 25 → 21；字段数活动 15 → 27、原生 14 → 26。
+  (6) SF-1 实施中发现并修复的两处校验器问题（教训）：
+  (a) drawDebugPanel 的 `this` 寄存器超限（D-INT-101 同款，校验项
+  144）——字段访问（22c 格式）的对象与目标寄存器位域均为 4 位
+  （v0–v15），`this`=v29（registers 32，ins 3）被截断成 v13。
+  修法：方法开头 `move_reg(0, 29, true)` 把 `this` 搬进 v0，全方法
+  字段访问一律以 v0 为对象寄存器；holder 不常驻，首尾各读一次进
+  调用窗口 v2。其余 4 位位域指令已核对无高位寄存器：invoke 35c
+  参数全在 v1–v6 调用窗口；invoke-range 首寄存器可任意；binop
+  （23x）、new_array 外的 22c、branch21t（21t，8 位）均可。
+  (b) doFrame 的 log_format 复用宽值寄存器（D-INT-98，校验项
+  143）——校验器是**线性扫描**（定义支配使用；发射器从不跨宽窄
+  复用寄存器），`log_format` 原用 v0/v1 作临时（fmt/arr），把宽值
+  `now`（v0–v1，长整对）写成窄值；线性扫描随后在首帧块的
+  `iput-wide v0, v7`（offset 103，`0x705a`）处判错——即使该块控制
+  流上只经 `first_off` 到达。修法：doFrame 的 log_format 临时改为
+  fmt=v2、arr=v3、box=v6、idx=v8、res=v9（v2/v3 为已死的 elapsed
+  宽值、v6 为已死的 cmp 结果、v8–v9 为从未读的入参 frameTimeNanos；
+  参数 v4/v5 不动）。教训：宽值寄存器即使在某分支上已死，只要线性
+  顺序上后方仍有宽值使用，就绝不能复作窄值临时。
+  另两项实施教训：(c) `Paint.setTypeface` 返回 Typeface（非 void），
+  调用后须接 `move-result-object`，漏即校验失败；(d) `aput-object`
+  是 0x4d 不是 0x4b（0x4b 是 aput），操作码取值须以
+  `dex_emit.cpp` / `dex_verify.cpp` 两表为准、与 `ir_to_dalvik.cpp`
+  交叉核对，不可凭记忆写；(e) fixup 偏移指向引用单元（操作码 +1），
+  码元锚点断言须用操作码位置（setup 的 setVisibility 在 [123]、
+  postFrameCallback 在 [369]，不是 fixup 偏移 124/370）；(f)
+  `find_method_access_off` 这类“首个静态方法”定位须跳过私有方法——
+  SF-1 后 draw 方法（私有）method_idx 排在首个静态 native 之前。
+  另：Android 方法签名核对——JDK 21 为 JRE-only，`javap` 不可用，
+  改用 Python 解析 android.jar 内 .class 文件的方法/字段表核对，
+  全部确认（`Canvas.save/rotate/drawRect/drawText/drawColor/restore`、
+  `Paint.setAntiAlias/setColor/setTypeface/setTextSize/measureText/
+  getFontMetrics`、`Paint$FontMetrics.ascent/descent`、
+  `SurfaceHolder.lockCanvas/unlockCanvasAndPost`、
+  `Typeface.DEFAULT/DEFAULT_BOLD`、`TextUtils.ellipsize`、
+  `TextPaint.<init>(Paint)`、`TextUtils$TruncateAt.END`）。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；

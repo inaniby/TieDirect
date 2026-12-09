@@ -33,6 +33,7 @@
 > D-INT-114 缎带三修 + 点按路径判定 (c)（2026-12-09）：(1) 字体——渲染器侧假粗体 + 缎带 `DEBUG` 11sp → 14sp，字形表未动，真机截图字可认为准；(2) 截断——缎带 translationY 改为状态栏高 + 34.4dp，带顶恰落状态栏下沿，整条斜带 + `DEBUG` 全文落在状态栏下方可见区；(3) 颜色——`TD_DBG_RGBA` 按小端 RGBA_8888 缓冲字节序组值，缎带在真机上呈暗红 (155,38,52)，主机黄金测试改按 SurfaceFlinger 读法断言通道顺序并加互换负面对照；7 包已在 `~/workspace/carrier-fix-b/dint114/` 重打（新 SHA 见下表），dint113 包 `8ee5b6e5…` / `172af963…` / `522777cc…` / `f8573a6b…` / `24336eb3…` / `c3b69b49…` 已作废，勿再测；keytouch 包本轮 SHA 变了（`442a08b6…`，字节数同为 155,765——`td_runtime.c` 缎带改动被链接进了无 DEX 的 .so，致后续代码移位，见 DEVIATIONS D-INT-114），以 dint114 目录新包为准。(4) 点按路径——D-INT-114 轮的判定 (c) 有误，补轮已订正（见 DEVIATIONS D-INT-114 补轮订正）：修法轮把 `dispatchTouchEvent` 的 `if-nez` 分支极性读反了；主代理复核 dint113 / dint114 两包 dexdump，真实语义仍是原设计 §4.3——native 返回 0（无 .t 处理块）→ 跳过 super，非零（有处理块）→ 调 super，(c) 所称“三种点按永不进 View 树”不成立；此前 D-INT-107 摘要口径与 R7 推理本来就是对的，不用改。点缎带不展板的原因仍未决（接线与 toggle 已证无误），补轮已加诊断打点（`dbg onclick` / `dbg surface created|changed|destroyed` 行，见 V-DBG-3），一次点按即可判定是 onClick 未触发还是面板 surface 未绘制；V-B1 的“页面响应”部分与 V-DBG-3 均可达。**注意**：dispatch 行只证 .t 收到了事件，不证 View 收到了点按，不得以 dispatch 行代判页面响应（log 169/170 的“点链接切静态页”实为 D-INT-87 的 5 秒定时器，见 V-B1）。(5) 演示主页加 80 行编号行（滚动行 1–80），文档高目标 ≥ 2000px，滑动可见；度量上报行数值会变（只作信息、不作判定口径），V8/V9 判定不受影响。V-DBG-1 的“缎带红 > 100 px、方向下行”判定口径保留；V-B1 的 MOVE 仍须一次滑动才算过。
 > D-INT-114 补轮（2026-12-09）：(c) 判定有误已订正（见 DEVIATIONS D-INT-114 补轮订正；真实语义仍是原设计 §4.3——native 返回 0 → 跳过 super，非零 → 调 super）；诊断打点——`td_dbg_toggle` 打 `dbg onclick toggle expanded=<0|1>` 行、面板/缎带 surface 创建/改变/销毁打 `dbg surface created|changed|destroyed kind=<0 缎带|1 面板>` 行，一次缎带区点按即可判定是 onClick 未触发还是面板 surface 未绘制（见 V-DBG-3）；7 包已在 `~/workspace/carrier-fix-b/dint114b/` 重打（新 SHA 见下表），dint114 旧包 `8cf939d5…` / `442a08b6…` / `9356952d…` / `b0e0cc62…` / `319bfa77…` / `eee0cd32…` / `4df82470…` 已作废，勿再测；全量 9393/9393、0 失败。
 > D-INT-115（2026-12-09）：**订正——D-INT-114 补轮的推翻是错的，(c) 是对的**。补轮称“`if-nez` 的分支条件是 v2 == 0”，该前提为假：DEX 规则是 `if-nez`（0x39）在 v2 != 0 时分支、`if-eqz`（0x38）才在 v2 == 0 时分支；dint114b 包 dexdump 自解 `0006: if-nez v2, 000c`、目标 000c 是 return——shipped 代码真实语义是 native 返回非零（有 .t 处理块）→ 跳过 super、直接返回 1，返回 0（无处理块）→ 落下调 super，与设计稿 §4.3 / S4-CF-N5 / R7 的契约（0 → 跳过 super，非零 → 调 super）正好相反。**这就是点按不到 onClick 与滑动失效的真正原因**：webview-demo 按 R7 同时订阅 DOWN/MOVE/UP 时，三种点按全被拦在 View 树之外，缎带收不到点按、WebView 也收不到点按（log 172 的缎带点按、log 173 的滑动均属此）；设计稿 §4.3 的语义表述本来就是对的，错的是代码里的操作码。本轮修法只改代码合契约（`if-nez` → `if-eqz`），契约本身不动；设计稿 §4.3 的代码引用与 `CARRIER-DECISIONS.md` S4-CF-4 括号注随之订正（只改操作码引用）。其余修法：(1) 缎带全文被裁——带子+文字中心定在 surface 局部 (34dp, 8dp)，离顶仅 8dp，104dp 带子斜伸 37dp、“DE”上端伸至约 -14dp，超出 surface 顶被裁；修法为中心放回 surface 正中 (43dp, 43dp)、框子 translation 改为 (+13dp, -13dp) 对准既定缎带中心 (W-30dp, 30dp)，带顶 -12.4dp 由屏幕角裁（与 HuxerUI 一致）、文字全文在屏内；主机黄金测试加五字母分箱断言（D/E/B/U/G 均须 > 0，“DE”被裁即失败），新黄金数红 9422、白 3167、FNV `3b63c7a0b9675861`；(2) 潜伏 `_sv` NPE——`__td_dbg_ribbon_sv` / `__td_dbg_panel_sv` 只声明未写，onClick 读 panel_sv 得 null 即 NPE，修法为 setup 时存两字段；(3) 探针——`dispatchTouchEvent` 在 return 前调 `nativeOnDebugDispatchProbe`，只记 DOWN/UP，日志行 `dbg dispatch action=%d (%d, %d) super=%d ribbon=screen(%d,%d) %dx%d clickable=%d pressed=%d vis=%d`（见 V-DBG-3）；主页 JS 加 `滚动Y=` / `轮询滚动Y=` 上报（见 V-B1）；(4) 探针正式版泄漏补——首版打包实测正式版 DEX 漏 1 条 `nativeOnDebugDispatchProbe`（V-DBG-8 要求 0 条），修法为探针只在 debug 构建时加，正式版 dispatch 回 13 码元、strings 回 0 条。7 包已在 `~/workspace/carrier-fix-b/dint115/` 重打（新 SHA 见下表），dint114b 旧包 `2988cc04…` / `37091431…` / `ed27ce55…` / `45bd23e0…` / `8b892bfc…` / `a18ee0c3…` / `0393043c…` 已作废，勿再测；debug 5 包与首版 dint115 打包逐字节同（探针门控补只改正式版），正式版 2 包新 SHA `55d513f8…` / `72cedcd7…`；全量 9449/9449、0 失败（干净重跑，e2e pin 687/658 → 705/664）。
+> S4-SF 系统字体轮（2026-12-09）：缎带与面板文字改用系统字体（Typeface.DEFAULT），不用像素（位图）字体——DEX 侧 Canvas/Paint 直接画（设计稿 `stage4/STAGE4-DBG-SYSTEMFONT-DESIGN.md`）；位图字形表、像素绘制、badge 状态、7 个旧 debug native 方法、ANativeWindow 缎带引用全删，只留一个 native 方法 `nativeOnDebugLog(String)` 转发 `td_log`（5 行诊断行格式串与 tag 逐字不变）；主机位图黄金测试退役（主机无 Roboto，像素 golden 是假 golden），改结构断言 + 绘制调用断言（H-1–H-7，含负面对照：dint115 旧 DEX 跑新检查失败）；视觉口径不变（缎带 86×86dp、+45°、RGB (155,38,52)、白字 DEBUG 14sp；面板 288×208dp、标题 + LIVE、四卡、脚注）；附带修面板标题与 LIVE 重叠（量宽 + 右对齐 + 缩字/截断硬规则，任何密度与字号下都不重叠）；展开标志回 DEX 字段 `__td_dbg_expanded`——**旋转后 activity 重建、面板收起**（回 Dialog 版原行为，V-DBG-6 判据已改）；字形正确性只由真机截图判定。7 包已在 `~/workspace/carrier-fix-b/sf1/` 重打（新 SHA 见下表），dint115 旧包 `66aced0a…` / `f34e6fca…` / `b98323bb…` / `9fbb1978…` / `e3fabef3…` / `55d513f8…` / `72cedcd7…` 已作废，勿再测；DEX 全量 4380/4380、运行时 2445/2445，0 失败；dexdump 实核：dispatch `if-eqz v2`（0x38）未动、`SurfaceHolder.setFormat` 2 处、`SurfaceView.setFormat` 0 处、正式版 DEX 含 debug 的串 0 条；H-7 负面对照：dint115 旧 DEX 有 7 个旧 native、无 draw 方法，新 DEX 有 drawDebugRibbon/drawDebugPanel + nativeOnDebugLog、无旧 native。
 
 ## 通用做法（每次测试都一样）
 
@@ -107,6 +108,13 @@
 | `coro-demo-activity-e3fabef3.apk`（载体修法 (b) + 缎带 activity 侧回归包，D-INT-115 重打；`~/workspace/carrier-fix-b/dint115/activity/coro-demo-activity-e3fabef3.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；源码不动；dint114b 包 `8b892bfc…` 已作废：D-INT-115，勿再测；debug 包与首版 dint115 打包逐字节同） | 184,699 | `e3fabef34083ca9f` | `com.example.corodemo` |
 | `webview-demo-native-release-55d513f8.apk`（载体修法 (b) + 缎带 V-DBG-8 正式版包（原生载体），D-INT-115 重打；`~/workspace/carrier-fix-b/dint115/release-native/webview-demo-native-release-55d513f8.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用；dint114b 包 `a18ee0c3…` 已作废：D-INT-115，勿再测；正式版 DEX 含 debug 的串 0 条（探针 debug_build 门控补后重打）） | 182,604 | `55d513f848f7a3fa` | `com.example.webviewdemo` |
 | `webview-demo-activity-release-72cedcd7.apk`（载体修法 (b) + 缎带 V-DBG-8 正式版包（安卓窗口载体），D-INT-115 重打；`~/workspace/carrier-fix-b/dint115/release-activity/webview-demo-activity-release-72cedcd7.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用；dint114b 包 `0393043c…` 已作废：D-INT-115，勿再测；正式版 DEX 含 debug 的串 0 条（探针 debug_build 门控补后重打）） | 183,440 | `72cedcd750b8b4ae` | `com.example.webviewdemo` |
+| `webview-demo-native-7cdc9902.apk`（S4-SF 系统字体轮 V-B1/V-B3/V-DBG-1/V-DBG-3 包，原生载体 debug；`~/workspace/carrier-fix-b/sf1/native/webview-demo-native-7cdc9902.apk`；中文名副本 `网页演示.apk` 同目录，逐字节一致；dint115 包 `66aced0a…` 已作废，勿再测） | 181,224 | `7cdc99021f71af46` | `com.example.webviewdemo` |
+| `keytouch-demo-native-db130864.apk`（S4-SF 系统字体轮 V-B2/V-B3/V-B4 包，原生载体 debug；`~/workspace/carrier-fix-b/sf1/native/keytouch-demo-native-db130864.apk`；另有原名 `greeting.apk` 与中文名 `按键触摸.apk` 同目录，逐字节一致；dint115 包 `f34e6fca…` 已作废，勿再测） | 150,709 | `db13086413c9e601` | `com.example.keytouch` |
+| `coro-demo-native-90ecd6e0.apk`（S4-SF 系统字体轮 V-B/V-DBG 回归包，原生载体 debug；`~/workspace/carrier-fix-b/sf1/native/coro-demo-native-90ecd6e0.apk`；中文名副本 `协程演示.apk` 同目录，逐字节一致；dint115 包 `b98323bb…` 已作废，勿再测） | 179,167 | `90ecd6e052f096b5` | `com.example.corodemo` |
+| `webview-demo-activity-9c35d7f6.apk`（S4-SF 系统字体轮 activity 侧 V-DBG-2/V-DBG-10 包，安卓窗口载体 debug；`~/workspace/carrier-fix-b/sf1/activity/webview-demo-activity-9c35d7f6.apk`；中文名副本 `网页演示.apk` 同目录，逐字节一致；dint115 包 `9fbb1978…` 已作废，勿再测） | 182,124 | `9c35d7f619542231` | `com.example.webviewdemo` |
+| `coro-demo-activity-f4b2a76b.apk`（S4-SF 系统字体轮 activity 侧回归包，安卓窗口载体 debug；`~/workspace/carrier-fix-b/sf1/activity/coro-demo-activity-f4b2a76b.apk`；中文名副本 `协程演示.apk` 同目录，逐字节一致；dint115 包 `e3fabef3…` 已作废，勿再测） | 180,067 | `f4b2a76beb2e9d45` | `com.example.corodemo` |
+| `webview-demo-native-67b90f29.apk`（S4-SF 系统字体轮 V-DBG-8 正式版包（原生载体）；`~/workspace/carrier-fix-b/sf1/release-native/webview-demo-native-67b90f29.apk`；中文名副本 `网页演示.apk` 同目录，逐字节一致；dint115 包 `55d513f8…` 已作废，勿再测） | 173,820 | `67b90f299d8e807a` | `com.example.webviewdemo` |
+| `webview-demo-activity-dc8761c7.apk`（S4-SF 系统字体轮 V-DBG-8 正式版包（安卓窗口载体）；`~/workspace/carrier-fix-b/sf1/release-activity/webview-demo-activity-dc8761c7.apk`；中文名副本 `网页演示.apk` 同目录，逐字节一致；dint115 包 `72cedcd7…` 已作废，勿再测） | 174,656 | `dc8761c777fe1723` | `com.example.webviewdemo` |
 | `tampered-v2.apk`（V18 篡改包） | 91,309 | `541861d50c8877d5` | `com.example.webviewdemo` |
 
 ## D-INT-99 debug 缎带改到最顶层：Dialog 窗（待测）
@@ -561,35 +569,35 @@
 
 ## 第 4 阶段统一 SurfaceView debug 标识真机验证 V-DBG-1–V-DBG-10（待测）
 
-测什么：debug 标识改走统一 SurfaceView（设计补充稿 `stage4/STAGE4-DBG-SURFACE-DESIGN.md` §12；DBG-1–DBG-3：两块小 SurfaceView——缎带 86×86dp + 面板 288×208dp，`setZOrderOnTop` + TRANSLUCENT；载体类实现 `SurfaceHolder.Callback`；7 个新 native 方法；内嵌手绘 ASCII 位图字体；FPS 采样复用 DEX `doFrame`，1 秒窗口结束时推一次 native；Dialog 缎带已删——`addDebugBadge` 改名 `setupDebugSurface`，`dismissDebugDialogs` 与 2 个 Dialog 字段已删）。**判定各自独立**：V-DBG 某一项不过不拖 V-B 下水，反之亦然；定位时分开报（(b) 的问题看 dispatch log，缎带的问题看 surface log）。**截图判据**：缎带红像素 > 100 px（AsterUI B 项口径）、面板暗像素 > 20000 px（AsterUI C 项口径），方向下行 `\`（红斜率与白字斜率均为正，画反成 `/` 即错）。**log 行**：面板展开时每秒一行 `dbg fps=<n> frame_max=<m> ms`，收起时不打。**原生侧缎带点不开的排查顺序**（补充稿 §13 第 2 条）：先看 log 有无 `dispatch touch` 行（无 → (b) 问题），再看演示是否订阅 DOWN（无 → 演示问题，本轮 webview-demo 已按 R7 订阅），最后看 SurfaceView 层级（有 dispatch 行、无 onClick → 层级问题）。（D-INT-115 订正：D-INT-114 轮的 (c)（“订阅即进不了 View 树”）对代码的读法是对的，补轮称“if-nez 的分支条件是 v2 == 0”才是错的——shipped 代码用 if-nez，实际是“非零 → 跳过 super”，与契约相反；本轮已改成 if-eqz，代码与契约一致，见 DEVIATIONS D-INT-115。本排查顺序本身不变。）**诊断打点（D-INT-114 补轮 + D-INT-115，见 V-DBG-3）**：log 里新增 `dbg onclick toggle expanded=<0|1>`（onClick 已触发的证据）、`dbg surface created|changed|destroyed kind=<0 缎带|1 面板>` 行与 `dbg dispatch action=%d (%d, %d) super=%d ribbon=screen(%d,%d) %dx%d clickable=%d pressed=%d vis=%d` 行（D-INT-115 dispatch 探针，只记 DOWN/UP），一次点按即可判定是 onClick 未触发还是面板 surface 未绘制。**三包（D-INT-115 重打，dint114b 包 `2988cc04…` / `45bd23e0…` 已作废，勿再测）**：webview-demo 原生载体 debug 包（SHA `66aced0a…`，185,936 字节，`~/workspace/carrier-fix-b/dint115/native/webview-demo-native-66aced0a.apk`）、webview-demo 安卓窗口载体 debug 包（SHA `9fbb1978…`，186,828 字节，`~/workspace/carrier-fix-b/dint115/activity/webview-demo-activity-9fbb1978.apk`）、正式版两包见 V-DBG-8（原生 `55d513f8…`、安卓窗口 `72cedcd7…`）。每包另有中文名副本同目录（`网页演示.apk`，与 ASCII 名包逐字节一致）。**log 抓法**：`adb pull /data/data/com.example.webviewdemo/files/test-log.txt`，每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳；截图另加 `adb shell dumpsys gfxinfo com.example.webviewdemo`。**注意**：两载体包同包名，测前须先卸载另一载体包再装；缎带在状态栏下方、标题栏之上（Dialog 版盖在标题栏之上、坐在屏幕最顶端；SurfaceView 版 `setZOrderOnTop` 的 surface 在窗口内容之上、状态栏之下，位置与 Dialog 版不完全相同，以截图为准；D-INT-115 起带子+文字中心回正（surface 正中）、带顶 -12.4dp 由屏幕角裁、`DEBUG` 全文在屏内可认，`DEBUG` 字已加粗加大）。
+测什么：debug 标识改走统一 SurfaceView（设计补充稿 `stage4/STAGE4-DBG-SURFACE-DESIGN.md` §12；DBG-1–DBG-3：两块小 SurfaceView——缎带 86×86dp + 面板 288×208dp，`setZOrderOnTop` + TRANSLUCENT；载体类实现 `SurfaceHolder.Callback`；7 个新 native 方法；S4-SF 起缎带与面板文字改走 DEX 侧 Canvas/Paint 系统字体（Typeface.DEFAULT），位图字形表已删，见 `stage4/STAGE4-DBG-SYSTEMFONT-DESIGN.md`；FPS 采样复用 DEX `doFrame`，1 秒窗口结束时推一次 native；Dialog 缎带已删——`addDebugBadge` 改名 `setupDebugSurface`，`dismissDebugDialogs` 与 2 个 Dialog 字段已删）。**判定各自独立**：V-DBG 某一项不过不拖 V-B 下水，反之亦然；定位时分开报（(b) 的问题看 dispatch log，缎带的问题看 surface log）。**截图判据**：缎带红像素 > 100 px（AsterUI B 项口径）、面板暗像素 > 20000 px（AsterUI C 项口径），方向下行 `\`（红斜率与白字斜率均为正，画反成 `/` 即错）；**缎带与面板文字须为系统字体**（Roboto，笔画清晰、无位图锯齿；`DEBUG` 全文可认、标题 `TieDirect Performance` 与绿色 `LIVE` 不重叠，见 V-DBG-1/V-DBG-3）。**log 行**：面板展开时每秒一行 `dbg fps=<n> frame_max=<m> ms`，收起时不打。**原生侧缎带点不开的排查顺序**（补充稿 §13 第 2 条）：先看 log 有无 `dispatch touch` 行（无 → (b) 问题），再看演示是否订阅 DOWN（无 → 演示问题，本轮 webview-demo 已按 R7 订阅），最后看 SurfaceView 层级（有 dispatch 行、无 onClick → 层级问题）。（D-INT-115 订正：D-INT-114 轮的 (c)（“订阅即进不了 View 树”）对代码的读法是对的，补轮称“if-nez 的分支条件是 v2 == 0”才是错的——shipped 代码用 if-nez，实际是“非零 → 跳过 super”，与契约相反；本轮已改成 if-eqz，代码与契约一致，见 DEVIATIONS D-INT-115。本排查顺序本身不变。）**诊断打点（D-INT-114 补轮 + D-INT-115，见 V-DBG-3）**：log 里新增 `dbg onclick toggle expanded=<0|1>`（onClick 已触发的证据）、`dbg surface created|changed|destroyed kind=<0 缎带|1 面板>` 行与 `dbg dispatch action=%d (%d, %d) super=%d ribbon=screen(%d,%d) %dx%d clickable=%d pressed=%d vis=%d` 行（D-INT-115 dispatch 探针，只记 DOWN/UP），一次点按即可判定是 onClick 未触发还是面板 surface 未绘制。**三包（S4-SF 系统字体轮重打，dint115 包 `66aced0a…` / `9fbb1978…` 已作废，勿再测）**：webview-demo 原生载体 debug 包（SHA `7cdc9902…`，181,224 字节，`~/workspace/carrier-fix-b/sf1/native/webview-demo-native-7cdc9902.apk`）、webview-demo 安卓窗口载体 debug 包（SHA `9c35d7f6…`，182,124 字节，`~/workspace/carrier-fix-b/sf1/activity/webview-demo-activity-9c35d7f6.apk`）、正式版两包见 V-DBG-8（原生 `67b90f29…`、安卓窗口 `dc8761c7…`）。每包另有中文名副本同目录（`网页演示.apk`，与 ASCII 名包逐字节一致）。**log 抓法**：`adb pull /data/data/com.example.webviewdemo/files/test-log.txt`，每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳；截图另加 `adb shell dumpsys gfxinfo com.example.webviewdemo`。**注意**：两载体包同包名，测前须先卸载另一载体包再装；缎带在状态栏下方、标题栏之上（Dialog 版盖在标题栏之上、坐在屏幕最顶端；SurfaceView 版 `setZOrderOnTop` 的 surface 在窗口内容之上、状态栏之下，位置与 Dialog 版不完全相同，以截图为准；D-INT-115 起带子+文字中心回正（surface 正中）、带顶 -12.4dp 由屏幕角裁、`DEBUG` 全文在屏内可认，`DEBUG` 字已加粗加大；S4-SF 起文字改系统字体）。
 
 ### V-DBG-1 — 缎带在原生载体可见【待测】
 
 测什么：原生载体 debug 包右上角见斜向红缎带 + 白字 `DEBUG`（补充稿 §12；(a) 回归：`Total frames rendered > 0`）。
 
-1. 先卸载安卓窗口包（同包名 `com.example.webviewdemo`）：`adb uninstall com.example.webviewdemo`；再装原生载体 debug 包：`adb install -r ~/workspace/carrier-fix-b/dint115/native/webview-demo-native-66aced0a.apk`（SHA 以包表为准）；启动应用（网页演示），等 2–3 秒。
+1. 先卸载安卓窗口包（同包名 `com.example.webviewdemo`）：`adb uninstall com.example.webviewdemo`；再装原生载体 debug 包：`adb install -r ~/workspace/carrier-fix-b/sf1/native/webview-demo-native-7cdc9902.apk`（SHA 以包表为准）；启动应用（网页演示），等 2–3 秒。
 2. 截图；再跑 `adb shell dumpsys gfxinfo com.example.webviewdemo`，看 `Total frames rendered` 与 `Contexts`。
 
-过：截图右上角见斜向红缎带 + 白字 `DEBUG`（缎带红像素 > 100 px，方向下行 `\`，红斜率 > 0；缎带须呈暗红 (155,38,52)——若呈蓝色即通道互换未修好；**`DEBUG` 全文可认——五个字母 D/E/B/U/G 齐全，缺任一字母即不过**（dint114b 轮只见“BUG”，“DE”被裁；带顶可由屏幕角裁，文字须全文在屏内）；`Total frames rendered > 0`（(a) 回归）；缎带在状态栏下方、标题栏之上。不过：3 秒后仍无缎带（先查 surface 回调是否到——见 §13 第 4 条；缎带比应用内容晚出现一瞬是预期，surfaceCreated 可能晚于 onCreate 返回一到两帧）；或缎带方向画反成 `/`（旋转方向错）；或帧数为 0（(a) 回归失败，先报 V-A1）。
+过：截图右上角见斜向红缎带 + 白字 `DEBUG`（缎带红像素 > 100 px，方向下行 `\`，红斜率 > 0；缎带须呈暗红 (155,38,52)——若呈蓝色即通道互换未修好；**`DEBUG` 全文可认——五个字母 D/E/B/U/G 齐全，缺任一字母即不过**（dint114b 轮只见“BUG”，“DE”被裁；带顶可由屏幕角裁，文字须全文在屏内）；**字形为系统字体**（Roboto，笔画清晰、无位图锯齿——S4-SF 起不用像素字体，若字形仍是旧位图字（笔画方块感、锯齿）即不过）；`Total frames rendered > 0`（(a) 回归）；缎带在状态栏下方、标题栏之上。不过：3 秒后仍无缎带（先查 surface 回调是否到——见 §13 第 4 条；缎带比应用内容晚出现一瞬是预期，surfaceCreated 可能晚于 onCreate 返回一到两帧）；或缎带方向画反成 `/`（旋转方向错）；或帧数为 0（(a) 回归失败，先报 V-A1）。
 
 ### V-DBG-2 — 缎带在 activity 载体可见（Dialog 已换）【待测】
 
 测什么：安卓窗口载体 debug 包右上角见斜向红缎带 + 白字 `DEBUG`（补充稿 §12；Dialog 代码已删，主机核对为主）。
 
-1. 先卸载原生载体包（同包名 `com.example.webviewdemo`）；再装安卓窗口载体 debug 包：`adb install -r ~/workspace/carrier-fix-b/dint115/activity/webview-demo-activity-9fbb1978.apk`；启动应用，等 2–3 秒。
-2. 截图；主机核对：DEX 无 `dismissDebugDialogs`、无 `__td_dbg_*_dlg` 字段、无 Dialog 缎带方法引用（主机已验，见包表注）；`dumpsys window windows` 无缎带/面板 Dialog 窗。
+1. 先卸载原生载体包（同包名 `com.example.webviewdemo`）；再装安卓窗口载体 debug 包：`adb install -r ~/workspace/carrier-fix-b/sf1/activity/webview-demo-activity-9c35d7f6.apk`；启动应用，等 2–3 秒。
+2. 截图；主机核对：DEX 无 `dismissDebugDialogs`、无 `__td_dbg_*_dlg` 字段、无 Dialog 缎带方法引用、无 7 个旧 debug native 方法（`nativeOnDebugSetup`/`SurfaceCreated`/`SurfaceChanged`/`SurfaceDestroyed`/`Frame`/`Toggle`/`IsExpanded`），有 `drawDebugRibbon`/`drawDebugPanel` 与 `nativeOnDebugLog`（主机已验，见包表注）；`dumpsys window windows` 无缎带/面板 Dialog 窗。
 
-过：同 V-DBG-1 的截图口径（缎带红 > 100 px、方向下行 `\`、状态栏下方、标题栏之上）；主机核对三项全过。不过：截图无缎带（SurfaceView 替换失败）；或 DEX 仍含 Dialog 缎带引用（删除不彻底）；或仍有缎带/面板 Dialog 窗（旧实现残留）。
+过：同 V-DBG-1 的截图口径（缎带红 > 100 px、方向下行 `\`、状态栏下方、标题栏之上，字形为系统字体）；主机核对三项全过。不过：截图无缎带（SurfaceView 替换失败）；或 DEX 仍含 Dialog 缎带引用（删除不彻底）；或仍有缎带/面板 Dialog 窗（旧实现残留）。
 
 ### V-DBG-3 — 点缎带展开/收起 + 穿透【待测】
 
 测什么：点缎带展开/收起指标面板，缎带/面板之外的点按穿透到底层（补充稿 §12；AsterUI C/E 项口径）。
 
-1. 两载体各一轮（原生包 `66aced0a…`、安卓窗口包 `9fbb1978…`，各先卸载另一载体包再装）：启动，等 2–3 秒。
+1. 两载体各一轮（原生包 `7cdc9902…`、安卓窗口包 `9c35d7f6…`，各先卸载另一载体包再装）：启动，等 2–3 秒。
 2. 点缎带斜带中段（缎带中心约 W-30dp、30dp，本机约 (1119, 97) px；D-INT-115 起缎带中心回正，D-INT-114 的下移点（状态栏下沿往下约 42dp、约 y=66dp）已作废，点那里不算数）→ 截图；再点一次 → 截图；点空白处与底层按钮各一次。
 3. 抓 log：`adb pull /data/data/com.example.webviewdemo/files/test-log.txt`；找 `dbg onclick toggle expanded=<0|1>`、`dbg surface created|changed|destroyed kind=<0 缎带|1 面板>` 与 `dbg dispatch action=%d (%d, %d) super=%d ribbon=screen(%d,%d) %dx%d clickable=%d pressed=%d vis=%d` 行（D-INT-115 dispatch 探针，只记 DOWN/UP），按下「不过」段的判定树定位。
 
-过：展开后见面板（288×208dp、暗底、头 + 4 卡 + 脚注，面板暗像素 > 20000 px）；再点收起（缎带红仍在）；点空白处 overlay 状态不变、底层按钮仍能点到（AsterUI E 项口径）。不过：点缎带无反应——**先对口径，再判缎带**：原生侧演示须订阅 `触摸按下`（补充稿 §8.2 的依赖；未订阅则缎带点不开，不得判缎带没过——本轮 webview-demo 已按 R7 订阅三型，若仍点不开，按排查顺序定位：先看 log 有无 `dispatch touch` 行（无 → (b) 问题），再看演示是否订阅 DOWN（无 → 演示问题），最后看 SurfaceView 层级（有 dispatch 行、无 onClick → 层级问题）。**诊断打点（D-INT-114 补轮 + D-INT-115）**：点一次缎带、抓 log，对照——无 `dbg onclick` 行 → (a) 点按没到 onClick，先看 `dbg dispatch` 行：有 `dbg dispatch … super=1` 且 ribbon 矩形含点按坐标 → 点按到了 dispatch、super 消费了，但 onClick 未触发（命中框/层级问题）；有 `dbg dispatch … super=0` → View 树没消费（分发/订阅问题）；无 `dbg dispatch` 行 → 点按没到 dispatch（(b) 问题）；有 `dbg onclick`、无 `dbg surface created kind=1` → 面板 surface 未创建；有 `dbg onclick` + `kind=1` created、有 `dbg fps` 行、屏幕仍无面板 → 面板绘制内容问题；有 `dbg onclick` + `kind=1` created、无 `dbg fps` 行 → frame 回调未到。
+过：展开后见面板（288×208dp、暗底、头 + 4 卡 + 脚注，面板暗像素 > 20000 px）；**面板标题 `TieDirect Performance` 与绿色 `LIVE` 不重叠**（S4-SF 起量宽 + 右对齐 + 缩字/截断硬规则，dint115 轮截图标题压住 LIVE；标题与 LIVE 间须有空隙，任一字母压住即不过）；再点收起（缎带红仍在）；点空白处 overlay 状态不变、底层按钮仍能点到（AsterUI E 项口径）。不过：点缎带无反应——**先对口径，再判缎带**：原生侧演示须订阅 `触摸按下`（补充稿 §8.2 的依赖；未订阅则缎带点不开，不得判缎带没过——本轮 webview-demo 已按 R7 订阅三型，若仍点不开，按排查顺序定位：先看 log 有无 `dispatch touch` 行（无 → (b) 问题），再看演示是否订阅 DOWN（无 → 演示问题），最后看 SurfaceView 层级（有 dispatch 行、无 onClick → 层级问题）。**诊断打点（D-INT-114 补轮 + D-INT-115）**：点一次缎带、抓 log，对照——无 `dbg onclick` 行 → (a) 点按没到 onClick，先看 `dbg dispatch` 行：有 `dbg dispatch … super=1` 且 ribbon 矩形含点按坐标 → 点按到了 dispatch、super 消费了，但 onClick 未触发（命中框/层级问题）；有 `dbg dispatch … super=0` → View 树没消费（分发/订阅问题）；无 `dbg dispatch` 行 → 点按没到 dispatch（(b) 问题）；有 `dbg onclick`、无 `dbg surface created kind=1` → 面板 surface 未创建；有 `dbg onclick` + `kind=1` created、有 `dbg fps` 行、屏幕仍无面板 → 面板绘制内容问题；有 `dbg onclick` + `kind=1` created、无 `dbg fps` 行 → frame 回调未到。
 
 ### V-DBG-4 — FPS 更新【待测】
 
@@ -610,11 +618,11 @@
 
 ### V-DBG-6 — Surface 重建【待测】
 
-测什么：旋转/切后台再回前台后缎带重现、面板仍是展开态（补充稿 §12；native 状态跨重建，§5.1）。
+测什么：旋转/切后台再回前台后缎带重现、面板收起（S4-SF 起展开标志回 DEX 字段，旋转重建 activity 后面板收起，回 Dialog 版原行为；D-INT-115 前的“面板仍是展开态”口径已作废）。
 
 1. 同 V-DBG-3 的包；面板展开态下旋转屏幕（或切后台再回前台）；截图。
 
-过：缎带重现、面板仍是展开态（native 状态跨重建，与 Dialog 版重建即收起不同，是有意行为）；无崩溃、无缎带丢失、无旧残影（旋转后截图缎带红仍 > 100 px、面板暗像素仍 > 20000 px）。不过：旋转后面板收起了（状态未跨重建）；或缎带丢失；或旧残影（上一帧内容漏出来，首画未清透明）。
+过：缎带重现、**面板收起**（旋转后展开标志丢了，是有意行为——展开标志在 DEX 字段里，activity 重建即回初态收起；与 Dialog 版重建即收起一致）；无崩溃、无缎带丢失、无旧残影（旋转后截图缎带红仍 > 100 px）。不过：旋转后面板仍展开（状态未按设计回落）；或缎带丢失；或旧残影（上一帧内容漏出来，首画未清透明）。
 
 ### V-DBG-7 — 销毁无泄漏【待测】
 
@@ -628,7 +636,7 @@
 
 测什么：`--release` 构建的 DEX 不含 `"debug"` / `"DEBUG"` 字符串、不含缎带方法与字段、屏幕无缎带（补充稿 §12；任务外增补两包，仅供本项用）。
 
-1. 主机核对：`strings` / `dexdump` 查两正式版包（原生 `~/workspace/carrier-fix-b/dint115/release-native/webview-demo-native-release-55d513f8.apk`、安卓窗口 `~/workspace/carrier-fix-b/dint115/release-activity/webview-demo-activity-release-72cedcd7.apk`；中文名拷 ASCII 路径再验）。
+1. 主机核对：`strings` / `dexdump` 查两正式版包（原生 `~/workspace/carrier-fix-b/sf1/release-native/webview-demo-native-67b90f29.apk`、安卓窗口 `~/workspace/carrier-fix-b/sf1/release-activity/webview-demo-activity-dc8761c7.apk`；中文名拷 ASCII 路径再验）。
 2. 各装包、启动，等 2–3 秒，截图。
 
 过：DEX 不含 `"debug"` / `"DEBUG"` 字符串（`strings classes.dex | grep -i debug` 为空）；DEX 无缎带方法与字段；屏幕无缎带（截图右上角干净）。不过：DEX 仍含任一 `debug`/`DEBUG` 串（正式版门控漏了）；或屏幕见缎带（正式版生成了标识）。
@@ -637,7 +645,7 @@
 
 测什么：同一批包（带 (b) + 缎带）重跑 V-A1–V-A4 与 V-B1–V-B4，缎带不改变任一 V-A/V-B 的判定（补充稿 §12）。
 
-1. 同一批包（原生 `66aced0a…`、keytouch `f34e6fca…`、coro `b98323bb…`）重跑 V-A1–V-A4 与 V-B1–V-B4（判定各自独立，见本节首）。
+1. 同一批包（原生 `7cdc9902…`、keytouch `db130864…`、coro `90ecd6e0…`）重跑 V-A1–V-A4 与 V-B1–V-B4（判定各自独立，见本节首）。
 
 过：V-A 与 V-B 各自全过；缎带的存在不改变任一 V-A/V-B 的 log 行（`native window:` 行数、dispatch 行、tick 行均与无缎带轮一致）。不过：任一 V-A/V-B 项不过（先定位是 (a)/(b) 的问题还是缎带引入的回归，分开报）。
 
@@ -645,7 +653,7 @@
 
 测什么：Activity 载体 debug 包（Dialog 已换 SurfaceView）重跑 V-DBG-1–V-DBG-5（补充稿 §12；用户 19:20 定的“须重验”）。
 
-1. Activity 载体 debug 包（`~/workspace/carrier-fix-b/dint115/activity/webview-demo-activity-9fbb1978.apk`）重跑 V-DBG-1–V-DBG-5。
+1. Activity 载体 debug 包（`~/workspace/carrier-fix-b/sf1/activity/webview-demo-activity-9c35d7f6.apk`）重跑 V-DBG-1–V-DBG-5。
 
 过：V-DBG-1–V-DBG-5 在 activity 侧全过。**旧 Dialog 包（SHA `cb499bcd…`）的结论不继承**——新实现须重新拿证据，不得以旧结论代新实现。不过：任一 V-DBG-1–V-DBG-5 在 activity 侧不过（Dialog 换 SurfaceView 的回归，分开报）。
 
