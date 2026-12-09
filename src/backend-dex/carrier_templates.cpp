@@ -2165,10 +2165,14 @@ CarrierMethod build_debug_draw_panel(const std::string& activity_desc,
   e.invoke_range(kOpInvokeVirtualRange, "Landroid/graphics/Canvas;",
                  "drawRect", "(FFFFLandroid/graphics/Paint;)V", 1, 6);
   // ---- 头部：标题 + LIVE（量宽 + 右对齐 + 缩字/截断硬规则） ----
-  // titleX = pad + dot + gap → v27；标题串常驻 v3（fit 路为原串，
-  // 截断路被搬为截断串）。
-  e.binop(kOpAddFloat, 3, 7, 26);   // pad + dot
-  e.binop(kOpAddFloat, 27, 3, 9);   // titleX
+  // titleX = pad + dot + gap → v27；标题串常驻 v3：v3 在到达
+  // drawText 的全部路径上恒为 String（D-INT-116：旧写法用 v3 算
+  // sum（float），fit 路在合并点带 float、截断路带 String，v3 成
+  // Conflict，ART 在 drawText 处报 VerifyError）。sum、缩字临时
+  // 与 pad+dot 临时一律走 v4（v4 在此处已死；截断路的 avail 也是
+  // float，两路合并不冲突）。
+  e.binop(kOpAddFloat, 4, 7, 26);   // pad + dot
+  e.binop(kOpAddFloat, 27, 4, 9);   // titleX
   // liveW = measureText(LIVE 画笔, "LIVE") → v4
   e.field_get(kOpIgetObject, 2, 0, ad, "__td_dbg_paint_live",
               "Landroid/graphics/Paint;");
@@ -2187,24 +2191,25 @@ CarrierMethod build_debug_draw_panel(const std::string& activity_desc,
            "(Ljava/lang/String;)F", {2, 3});
   e.move_result(kOpMoveResult, 6);
   // sum = titleX + titleW + gap；sum <= liveX → 画标题（14sp）
-  e.binop(kOpAddFloat, 3, 27, 6);
-  e.binop(kOpAddFloat, 3, 3, 9);
-  e.binop(kOpCmplFloat, 2, 3, 28);  // v2 = cmp(sum, liveX)
+  // D-INT-116：sum 走 v4（见上，v3 恒为标题串）。
+  e.binop(kOpAddFloat, 4, 27, 6);
+  e.binop(kOpAddFloat, 4, 4, 9);
+  e.binop(kOpCmplFloat, 2, 4, 28);  // v2 = cmp(sum, liveX)
   uint32_t title_fit_off = e.branch21t(kOpIfLez, 2);
   // 缩字到 12sp，重测
   e.field_get(kOpIgetObject, 2, 0, ad, "__td_dbg_paint_title",
               "Landroid/graphics/Paint;");
-  e.const_float(3, 12.0f);
-  e.binop(kOpMulFloat, 3, 3, 8);  // 12 * scaledDensity
+  e.const_float(4, 12.0f);
+  e.binop(kOpMulFloat, 4, 4, 8);  // 12 * scaledDensity
   e.invoke(kOpInvokeVirtual, "Landroid/graphics/Paint;", "setTextSize",
-           "(F)V", {2, 3});
+           "(F)V", {2, 4});
   e.const_string(3, "TieDirect Performance");
   e.invoke(kOpInvokeVirtual, "Landroid/graphics/Paint;", "measureText",
            "(Ljava/lang/String;)F", {2, 3});
   e.move_result(kOpMoveResult, 6);
-  e.binop(kOpAddFloat, 3, 27, 6);
-  e.binop(kOpAddFloat, 3, 3, 9);
-  e.binop(kOpCmplFloat, 2, 3, 28);
+  e.binop(kOpAddFloat, 4, 27, 6);
+  e.binop(kOpAddFloat, 4, 4, 9);
+  e.binop(kOpCmplFloat, 2, 4, 28);
   uint32_t title_fit2_off = e.branch21t(kOpIfLez, 2);
   // 仍放不下：截断标题（ellipsize，avail = liveX - gap - titleX）
   e.binop(kOpSubFloat, 4, 28, 9);   // liveX - gap
