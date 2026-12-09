@@ -15,6 +15,8 @@ add_library(tiedirect_packaging STATIC
   gc.cpp
   apk_verify.cpp
   packaging.cpp
+  png_encode.cpp
+  icon_gen.cpp
 )
 target_include_directories(tiedirect_packaging PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(tiedirect_packaging PUBLIC cxx_std_17)

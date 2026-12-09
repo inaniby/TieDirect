@@ -33,10 +33,12 @@
 #include "packaging/elf_reader.h"
 #include "packaging/gc.h"
 #include "packaging/hash_util.h"
+#include "packaging/icon_gen.h"
 #include "packaging/self_linker.h"
 #include "packaging/so_writer.h"
 #include "packaging/linker.h"
 #include "packaging/packaging.h"
+#include "packaging/png_encode.h"
 #include "packaging/signer.h"
 #include "packaging/zip_writer.h"
 
@@ -8073,6 +8075,113 @@ int main(int argc, char** argv) {
                 sec_size(so2, ".data.rel.ro") == 8,
             "d5: .data.rel.ro created (8 bytes) with only the dso "
             "RELATIVE");
+    }
+  }
+
+  // 27. 最小 PNG 编码器 + 默认图标（第 4 阶段图标修法 D-INT-121）。
+  {
+    auto read_be32 = [](const std::vector<uint8_t>& b, size_t off) {
+      return (static_cast<uint32_t>(b[off]) << 24) |
+             (static_cast<uint32_t>(b[off + 1]) << 16) |
+             (static_cast<uint32_t>(b[off + 2]) << 8) |
+             static_cast<uint32_t>(b[off + 3]);
+    };
+    // 走查全部 chunk：CRC 逐个重算，收集 IDAT，须以 IEND 收尾。
+    auto walk_chunks = [&](const std::vector<uint8_t>& png,
+                           std::vector<uint8_t>* idat) {
+      if (png.size() < 8) return false;
+      static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G',
+                                      0x0D, 0x0A, 0x1A, 0x0A};
+      if (memcmp(png.data(), kSig, 8) != 0) return false;
+      size_t pos = 8;
+      bool saw_iend = false;
+      while (pos + 12 <= png.size()) {
+        uint32_t len = read_be32(png, pos);
+        if (pos + 12 + len > png.size()) return false;
+        std::string type(reinterpret_cast<const char*>(png.data() + pos + 4),
+                         4);
+        uint32_t crc = read_be32(png, pos + 8 + len);
+        std::vector<uint8_t> crc_data(png.begin() + pos + 4,
+                                      png.begin() + pos + 8 + len);
+        if (Crc32Ieee(crc_data) != crc) return false;
+        if (type == "IDAT")
+          idat->insert(idat->end(), png.begin() + pos + 8,
+                       png.begin() + pos + 8 + len);
+        if (type == "IEND") saw_iend = true;
+        pos += 12 + len;
+      }
+      return saw_iend && pos == png.size();
+    };
+    auto adler32 = [](const uint8_t* data, size_t len) {
+      uint32_t a = 1, b = 0;
+      for (size_t i = 0; i < len; ++i) {
+        a = (a + data[i]) % 65521;
+        b = (b + a) % 65521;
+      }
+      return (b << 16) | a;
+    };
+    // 2x2 四色：签名 + IHDR 字段 + chunk CRC + zlib 头 + Adler-32。
+    {
+      uint8_t px[16] = {255, 0, 0, 255, 0, 255, 0, 255,
+                        0, 0, 255, 255, 255, 255, 255, 255};
+      std::vector<uint8_t> png = EncodePngRgba(px, 2, 2);
+      Check(!png.empty() && png.size() > 8 + 25 + 12, "png: 2x2 encodes");
+      Check(read_be32(png, 16) == 2 && read_be32(png, 20) == 2 &&
+                png[24] == 8 && png[25] == 6,
+            "png: IHDR 2x2 / bitdepth 8 / colortype 6");
+      std::vector<uint8_t> idat;
+      Check(walk_chunks(png, &idat), "png: all chunk CRCs valid, ends IEND");
+      Check(idat.size() > 6 && idat[0] == 0x78 && idat[1] == 0x01,
+            "png: IDAT zlib header 0x78 0x01");
+      uint8_t raw[18] = {0, 255, 0, 0, 255, 0, 255, 0, 255,
+                         0, 0, 0, 255, 255, 255, 255, 255, 255};
+      Check(read_be32(idat, idat.size() - 4) == adler32(raw, 18),
+            "png: IDAT Adler-32 matches the raw scanlines");
+    }
+    // 空输入 → 空输出。
+    Check(EncodePngRgba(nullptr, 0, 0).empty() &&
+              EncodePngRgba(nullptr, 4, 4).empty(),
+          "png: empty input -> empty output");
+    // flat 64x64：全字面量约 4.6KB；LZ77 生效须 < 1KB。
+    {
+      std::vector<uint8_t> flat(64 * 64 * 4);
+      for (size_t i = 0; i < flat.size(); i += 4) {
+        flat[i] = 155;
+        flat[i + 1] = 38;
+        flat[i + 2] = 52;
+        flat[i + 3] = 255;
+      }
+      std::vector<uint8_t> png = EncodePngRgba(flat.data(), 64, 64);
+      Check(!png.empty() && png.size() < 1024,
+            "png: flat 64x64 compresses below 1KB (LZ77 works)");
+    }
+    // 默认图标：五密度、路径、IHDR 尺寸、合计 < 10KB、两次调用逐字节同。
+    {
+      std::vector<IconFile> icons = GenerateDefaultIcon();
+      const char* kPaths[5] = {"mipmap-mdpi/ic_launcher.png",
+                               "mipmap-hdpi/ic_launcher.png",
+                               "mipmap-xhdpi/ic_launcher.png",
+                               "mipmap-xxhdpi/ic_launcher.png",
+                               "mipmap-xxxhdpi/ic_launcher.png"};
+      const int kSizes[5] = {48, 72, 96, 144, 192};
+      Check(icons.size() == 5, "icon: 5 densities generated");
+      size_t total = 0;
+      bool ok = icons.size() == 5;
+      for (size_t i = 0; i < icons.size(); ++i) {
+        total += icons[i].png.size();
+        std::vector<uint8_t> idat;
+        ok = ok && icons[i].path == kPaths[i] && !icons[i].png.empty() &&
+             walk_chunks(icons[i].png, &idat) &&
+             static_cast<int>(read_be32(icons[i].png, 16)) == kSizes[i] &&
+             static_cast<int>(read_be32(icons[i].png, 20)) == kSizes[i];
+      }
+      Check(ok, "icon: paths + IHDR sizes match the 5 densities");
+      Check(total < 10 * 1024, "icon: 5 PNGs total below 10KB");
+      std::vector<IconFile> again = GenerateDefaultIcon();
+      bool same = again.size() == icons.size();
+      for (size_t i = 0; same && i < icons.size(); ++i)
+        same = again[i].png == icons[i].png;
+      Check(same, "icon: deterministic across calls");
     }
   }
 
