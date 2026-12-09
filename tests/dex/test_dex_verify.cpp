@@ -2492,6 +2492,183 @@ static void test_dint116_merge_type_conflict() {
   }
 }
 
+static void test_dint117_invoke_int_float() {
+  // D-INT-117，校验项 146——invoke 实参 int/float 类型。drawDebugPanel
+  // 有 5 处 4 位位域静默截断（dint116 旧 DEX，715 码元，审计全文见
+  // carrier-fix-b/dint117-audit-D-INT-117.md）：
+  //   0x116  FPS 卡 Integer.toString({30}) 被发成 v14（float）——真机
+  //          首崩点；修法：单参 toString 改走 /range（首寄存器 16 位
+  //          位域），与 35c 同为 3 码元。
+  //   0x17d/0x18d  FRAME 卡 valueOf({31}) 两次被发成 v15（float）——
+  //          修法：单参 valueOf 改走 /range。目标 int v31 已由发射器
+  //          源码定：doFrame 只传 (fps, frame_max_last)，FRAME 卡的
+  //          值按设计即 1 秒窗口的 frame_max_last（doFrame 注释），
+  //          值与 "Max %d ms" detail 回显；每帧间隔只存
+  //          __td_dbg_frame_last 字段，不作参数传入，调用点签名不动。
+  //   0x297/0x29e  脚注 aput 下标读 float v24——修法：format_string
+  //          的 idx_reg 由 24 改 8（v8=scaledDensity 在脚注处已死；
+  //          const/4 目标寄存器是 4 位位域，24 被截断成 v8，且高位
+  //          漏进字面量位域，0296 第一格索引实发 1、应为 0；idx_reg=8
+  //          后 const/4 目标与字面量皆正）。const_int 在 reg≥16 时改
+  //          走 const/16，属根因加固（本次无调用方触发，防后患）。
+  // 五处修法皆等码元，panel 仍为 715 码元，审计地址不变。
+  // 负对照：由修后 DEX 等码元重建 dint116 旧 DEX（5 处改回旧形态），
+  // 首错须为 0x116；再逐处恢复修法，首错须依次推进 0x17d → 0x18d →
+  // 0x297 → 0x29e → 通过。另断言脚注第一格索引值为 0（值错误，非
+  // 类型错，146 不判，须单独钉）。
+  std::vector<uint8_t> good = good_carrier_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  // 正向：修后 DEX 通过。
+  {
+    Diagnostics d2;
+    CHECK_MSG(verify_dex_bytes(good, d2), "修后载体 DEX 须通过");
+  }
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(good);
+  const dextest::TestMethod* panel = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "drawDebugPanel") panel = &m;
+  }
+  CHECK_MSG(panel != nullptr, "须定位到 drawDebugPanel");
+  if (panel == nullptr) return;
+  CHECK_MSG(panel->code.size() == 715, "修后 drawDebugPanel 须为 715 码元");
+  // 定位 5 处修法点（按码元值扫描，与具体偏移解耦）：
+  //   toString：invoke-static/range（0x0177）首寄存器 v30，恰 1 处；
+  //   valueOf：invoke-static/range（0x0177）首寄存器 v31，恰 2 处；
+  //   脚注 aput：aput-object v6, v5, v8（0x064d, 0x0805），恰 2 处；
+  //   脚注第一格 const：紧邻第一处 aput 之前，须为 const/4 v8, #int 0
+  //   （0x0812）。
+  std::vector<size_t> tostring, valueof, footer_aput;
+  for (size_t i = 0; i + 2 < panel->code.size(); ++i) {
+    if (panel->code[i] == 0x0177 && panel->code[i + 2] == 30)
+      tostring.push_back(i);
+    if (panel->code[i] == 0x0177 && panel->code[i + 2] == 31)
+      valueof.push_back(i);
+    if (panel->code[i] == 0x064d && panel->code[i + 1] == 0x0805)
+      footer_aput.push_back(i);
+  }
+  CHECK_MSG(tostring.size() == 1, "toString /range {v30} 须恰出现一次");
+  CHECK_MSG(valueof.size() == 2, "valueOf /range {v31} 须恰出现两次");
+  CHECK_MSG(footer_aput.size() == 2, "脚注 aput-object 下标 v8 须恰出现两次");
+  if (tostring.size() != 1 || valueof.size() != 2 ||
+      footer_aput.size() != 2)
+    return;
+  // 脚注第一格索引值须为 0（0x0812 = const/4 v8, #int 0）。
+  CHECK_MSG(panel->code[footer_aput[0] - 1] == 0x0812,
+            "脚注第一格索引须为 const/4 v8, #int 0");
+  auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  };
+  auto first_error_msg = [](const std::vector<uint8_t>& b) {
+    Diagnostics d;
+    verify_dex_bytes(b, d);
+    if (!d.has_errors()) return std::string();
+    return d.first_error().message;
+  };
+  // 旧 DEX 重建：把 5 处类型修法点 + 脚注第一格索引值改回 dint116
+  // 旧形态（均等码元，panel 仍 715）。35c 旧形态按发射器 invoke_unit0/
+  // invoke_unit2 打包：unit0=0x1071（A=1，G=0），unit2 低 16 位为参数
+  // 寄存器（toString {v14}=0x001e，valueOf {v15}=0x001f——D 槽的 1
+  // 为发射器残留，ART 只读前 A 个参数，不影响）。
+  std::vector<uint8_t> old = good;
+  put16(old, panel->code_off + 16 + tostring[0] * 2, 0x1071);
+  put16(old, panel->code_off + 16 + (tostring[0] + 2) * 2, 0x001e);
+  put16(old, panel->code_off + 16 + valueof[0] * 2, 0x1071);
+  put16(old, panel->code_off + 16 + (valueof[0] + 2) * 2, 0x001f);
+  put16(old, panel->code_off + 16 + valueof[1] * 2, 0x1071);
+  put16(old, panel->code_off + 16 + (valueof[1] + 2) * 2, 0x001f);
+  put16(old, panel->code_off + 16 + (footer_aput[0] - 1) * 2, 0x1812);
+  put16(old, panel->code_off + 16 + (footer_aput[0] + 1) * 2, 0x1805);
+  put16(old, panel->code_off + 16 + (footer_aput[1] + 1) * 2, 0x1805);
+  refix(old);
+  // 旧 DEX 首错须为 0x116（真机首崩点）。
+  CHECK_MSG(verify_fails_item(old, 146),
+            "dint116 旧 DEX 须被校验项 146 抓住");
+  {
+    std::string msg = first_error_msg(old);
+    CHECK_MSG(msg.find("drawDebugPanel@278") != std::string::npos,
+              "旧 DEX 首错须正指 0x116（278）");
+    CHECK_MSG(msg.find("v14") != std::string::npos,
+              "旧 DEX 首错须点名 v14");
+  }
+  // 逐处恢复修法，首错须依次推进（每步只恢复一处，其余仍为旧形态）。
+  // 恢复 toString → 首错 0x17d。
+  {
+    std::vector<uint8_t> s1 = old;
+    put16(s1, panel->code_off + 16 + tostring[0] * 2, 0x0177);
+    put16(s1, panel->code_off + 16 + (tostring[0] + 2) * 2, 30);
+    refix(s1);
+    CHECK_MSG(verify_fails_item(s1, 146),
+              "只修 toString 后仍须被 146 抓住");
+    std::string msg = first_error_msg(s1);
+    CHECK_MSG(msg.find("drawDebugPanel@381") != std::string::npos,
+              "只修 toString 后首错须正指 0x17d（381）");
+    CHECK_MSG(msg.find("v15") != std::string::npos,
+              "只修 toString 后首错须点名 v15");
+  }
+  // 再恢复第一处 valueOf → 首错 0x18d。
+  {
+    std::vector<uint8_t> s2 = old;
+    put16(s2, panel->code_off + 16 + tostring[0] * 2, 0x0177);
+    put16(s2, panel->code_off + 16 + (tostring[0] + 2) * 2, 30);
+    put16(s2, panel->code_off + 16 + valueof[0] * 2, 0x0177);
+    put16(s2, panel->code_off + 16 + (valueof[0] + 2) * 2, 31);
+    refix(s2);
+    CHECK_MSG(verify_fails_item(s2, 146),
+              "修 toString+第一处 valueOf 后仍须被 146 抓住");
+    std::string msg = first_error_msg(s2);
+    CHECK_MSG(msg.find("drawDebugPanel@397") != std::string::npos,
+              "修两处后首错须正指 0x18d（397）");
+    CHECK_MSG(msg.find("v15") != std::string::npos,
+              "修两处后首错须点名 v15");
+  }
+  // 再恢复第二处 valueOf → 首错 0x297（第一处脚注 aput）。
+  {
+    std::vector<uint8_t> s3 = old;
+    put16(s3, panel->code_off + 16 + tostring[0] * 2, 0x0177);
+    put16(s3, panel->code_off + 16 + (tostring[0] + 2) * 2, 30);
+    put16(s3, panel->code_off + 16 + valueof[0] * 2, 0x0177);
+    put16(s3, panel->code_off + 16 + (valueof[0] + 2) * 2, 31);
+    put16(s3, panel->code_off + 16 + valueof[1] * 2, 0x0177);
+    put16(s3, panel->code_off + 16 + (valueof[1] + 2) * 2, 31);
+    refix(s3);
+    CHECK_MSG(verify_fails_item(s3, 146),
+              "修 toString+两处 valueOf 后仍须被 146 抓住");
+    std::string msg = first_error_msg(s3);
+    CHECK_MSG(msg.find("drawDebugPanel@663") != std::string::npos,
+              "修三处后首错须正指 0x297（663）");
+    CHECK_MSG(msg.find("v24") != std::string::npos,
+              "修三处后首错须点名 v24");
+  }
+  // 再恢复第一处脚注 aput → 首错 0x29e（第二处脚注 aput）。
+  {
+    std::vector<uint8_t> s4 = old;
+    put16(s4, panel->code_off + 16 + tostring[0] * 2, 0x0177);
+    put16(s4, panel->code_off + 16 + (tostring[0] + 2) * 2, 30);
+    put16(s4, panel->code_off + 16 + valueof[0] * 2, 0x0177);
+    put16(s4, panel->code_off + 16 + (valueof[0] + 2) * 2, 31);
+    put16(s4, panel->code_off + 16 + valueof[1] * 2, 0x0177);
+    put16(s4, panel->code_off + 16 + (valueof[1] + 2) * 2, 31);
+    put16(s4, panel->code_off + 16 + (footer_aput[0] + 1) * 2, 0x0805);
+    refix(s4);
+    CHECK_MSG(verify_fails_item(s4, 146),
+              "修四处后仍须被 146 抓住");
+    std::string msg = first_error_msg(s4);
+    CHECK_MSG(msg.find("drawDebugPanel@670") != std::string::npos,
+              "修四处后首错须正指 0x29e（670）");
+    CHECK_MSG(msg.find("v24") != std::string::npos,
+              "修四处后首错须点名 v24");
+  }
+  // 正向对照：只重算校验和的 DEX 须通过。
+  {
+    std::vector<uint8_t> same = good;
+    refix(same);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(same, diags), "只重算校验和的 DEX 须通过");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_move_from16_round_trip();  // 第 3 段 W11：0x02/0x05/0x08
@@ -2527,6 +2704,7 @@ int main() {
   test_dint98_reg_width_assertions();  // D-INT-98：校验项 143。
   test_dint101_undefined_object_register();  // D-INT-101：校验项 144。
   test_dint116_merge_type_conflict();  // D-INT-116：校验项 145。
+  test_dint117_invoke_int_float();  // D-INT-117：校验项 146。
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
