@@ -1173,9 +1173,16 @@ struct DbgEmitter {
     code.push_back(0x0000);
   }
   // int 字面量：[-8,7] 用 const/4，[-32768,32767] 用 const/16，
-  // 其余用 const（31i，全 32 位）。
+  // 其余用 const（31i，全 32 位）。D-INT-117：const/4 的目标寄存
+  // 器是 11n 的 4 位位域（A<<8），≥16 的寄存器会被静默截断成低
+  // 4 位，且高位会漏进字面量位域（脚注 idx_reg=24 曾被写成 v8、
+  // 字面量 0 被改成 1，aput 下标读到 float v24，ART 在 0x297/
+  // 0x29e 拒载）；故 reg≥16 时不用 const/4，改走 const/16（21s，
+  // 寄存器 8 位位域，值域已覆盖 [-8,7]）。脚注已改用 idx_reg=8
+  // （v8 在脚注处已死），本分支现为防后患：调用方再传 ≥16 的寄存
+  // 器也不会静默产坏 DEX。
   void const_int(int reg, int32_t v) {
-    if (v >= -8 && v <= 7) {
+    if (v >= -8 && v <= 7 && reg < 16) {
       code.push_back(const4_unit0(reg, v));
     } else if (v >= -32768 && v <= 32767) {
       code.push_back(const16_unit0(reg));
@@ -1281,8 +1288,16 @@ struct DbgEmitter {
     const_int(arr_reg, static_cast<int>(args.size()));
     new_array(arr_reg, arr_reg, "[Ljava/lang/Object;");
     for (size_t i = 0; i < args.size(); ++i) {
-      invoke(kOpInvokeStatic, "Ljava/lang/Integer;", "valueOf",
-             "(I)Ljava/lang/Integer;", {args[i]});
+      // D-INT-117：35c 的参数寄存器是 4 位位域，≥16 的寄存器会被
+      // 静默截断成低 4 位——FRAME 卡的 valueOf({31}) 曾被发成 v15
+      //（float 临时寄存器），ART 拒载；单参 valueOf 用 /range 形式
+      //（首寄存器 16 位位域），与 35c 同为 3 码元，码元数不变。
+      if (args[i] >= 16)
+        invoke_range(kOpInvokeStaticRange, "Ljava/lang/Integer;",
+                     "valueOf", "(I)Ljava/lang/Integer;", args[i], 1);
+      else
+        invoke(kOpInvokeStatic, "Ljava/lang/Integer;", "valueOf",
+               "(I)Ljava/lang/Integer;", {args[i]});
       move_result(kOpMoveResultObject, box_reg);
       const_int(idx_reg, static_cast<int>(i));
       aput_object(box_reg, arr_reg, idx_reg);
@@ -1960,8 +1975,12 @@ CarrierMethod build_debug_draw_panel(const std::string& activity_desc,
     // ---- 值/说明串（v21/v22）----
     if (kind == 0) {  // FPS：fps<=0 → "Idle"，否则十进制
       uint32_t idle_off = e.branch21t(kOpIfLez, 30);  // fps=v30
-      e.invoke(kOpInvokeStatic, "Ljava/lang/Integer;", "toString",
-               "(I)Ljava/lang/String;", {30});
+      // D-INT-117：35c 的参数寄存器是 4 位位域，{30} 会被静默截断
+      // 成 v14（float 临时寄存器），ART 在 0x116 拒载（真机
+      // VerifyError，dint116 包启动即崩）；单参 toString 用 /range
+      // 形式（首寄存器 16 位位域），与 35c 同为 3 码元，码元数不变。
+      e.invoke_range(kOpInvokeStaticRange, "Ljava/lang/Integer;",
+                     "toString", "(I)Ljava/lang/String;", 30, 1);
       e.move_result(kOpMoveResultObject, 21);
       uint32_t fps_done_off = e.goto16();
       uint32_t idle_pc = static_cast<uint32_t>(e.code.size());
@@ -2280,9 +2299,15 @@ CarrierMethod build_debug_draw_panel(const std::string& activity_desc,
   draw_card(7, 13, "BLIT", static_cast<int32_t>(0xFFFFB74Du), 2);
   draw_card(11, 13, "CMDS", static_cast<int32_t>(0xFFBA84FFu), 3);
   // ---- 脚注："Blit --% / <W> x <H>"（窗口像素宽高）----
+  // D-INT-117：idx_reg 须 < 16——const/4 的目标寄存器是 11n 的 4 位
+  // 位域，≥16 会被静默截断（且高位漏进字面量位域）。旧 idx_reg=24
+  // 被写成 v8、字面量 0 被改成 1，aput 下标读到 float v24，ART 在
+  // 0x297/0x29e 拒载；0296 第一格索引实发 1（应为 0），footer 会是
+  // "null x <H>"。现 idx_reg=8：v8=scaledDensity 在脚注处已死
+  // （其后只读 v1/v2/v3/v4/v5/v6/v21），const/4 目标与字面量皆正。
   e.field_get(kOpIget, 2, 0, ad, "__td_dbg_win_w", "I");
   e.field_get(kOpIget, 3, 0, ad, "__td_dbg_win_h", "I");
-  e.format_string("Blit --%% / %d x %d", {2, 3}, 4, 5, 6, 24, 21);
+  e.format_string("Blit --%% / %d x %d", {2, 3}, 4, 5, 6, 8, 21);
   // 脚注基线 = footerCenterY - (ascent+descent)/2（footer 画笔）；
   // footerCenterY = footer_y + 7*density，7*density = pad * 7/12。
   e.const_float(2, 0.58333333f);
