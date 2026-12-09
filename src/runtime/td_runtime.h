@@ -928,10 +928,33 @@ void td_test_reset_bridge(void);
 #define TD_BROADCAST_RESULT_SIZE 24
 #define TD_BROADCAST_RESULT_ACTION_OFF 8
 #define TD_BROADCAST_RESULT_INTENT_OFF 16
+// 桥第二批 B2-E5：3 个新结果类的冻结布局（设计稿 §3.2；与 stdlib/桥接.t
+// 的类声明一一对应。虚表 @0 留 NULL；整数 是 I32；指针字段 8 字节对齐。
+// 注意：设计表写的大小是字段末端（紧排）；后端 layout_for 按 8 字节对齐
+// 算出的 object_size 对两类 20 字节的类是 24（见 DEVIATIONS 桥第二批条目）。
+// 两类大小共存安全：字段访问不越过 20，运行时构造的对象永不由编译器
+// 分配/拷贝，故 TD_*_SIZE 按设计表取 20/20/32）。
+#define TD_ACTIVITY_RESULT_SIZE 32
+#define TD_ACTIVITY_RESULT_REQUEST_CODE_OFF 8
+#define TD_ACTIVITY_RESULT_RESULT_CODE_OFF 12
+#define TD_ACTIVITY_RESULT_DATA_OFF 16
+#define TD_ACTIVITY_RESULT_INTENT_OFF 24
+#define TD_OVERLAY_TOUCH_RESULT_SIZE 20
+#define TD_OVERLAY_TOUCH_RESULT_ACTION_OFF 8
+#define TD_OVERLAY_TOUCH_RESULT_X_OFF 12
+#define TD_OVERLAY_TOUCH_RESULT_Y_OFF 16
+#define TD_PROGRESS_RESULT_SIZE 20
+#define TD_PROGRESS_RESULT_URL_OFF 8
+#define TD_PROGRESS_RESULT_PROGRESS_OFF 16
 int64_t td_bridge_result_key(int64_t code);
 void* td_bridge_result_touch(int64_t x, int64_t y);
 void* td_bridge_result_broadcast(const TdString* action, void* intent);
 int64_t td_bridge_result_page(const TdString* url);
+void* td_bridge_result_activity_result(int32_t request_code,
+                                       int32_t result_code,
+                                       const TdString* data, void* intent);
+void* td_bridge_result_overlay_touch(int32_t action, int32_t x, int32_t y);
+void* td_bridge_result_progress(const TdString* url, int32_t progress);
 
 // 权限结果 对象布局（stdlib/权限.t 的类 权限结果；§4.4 对象布局：
 // 虚表指针 @0、字段按声明顺序顺排、大小补齐到 8）：

@@ -7071,10 +7071,37 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
         result_bits = td_bridge_result_page(
             (const TdString*)(intptr_t)slots[0]);
         break;
+      case TD_BRIDGE_RESULT_ACTIVITY_RESULT: {
+        // 获得返回数据（事件 3）：pack = {请求码, 结果码, 数据文本,
+        // 意图}（td_on_activity_result）；请求码是过滤回显（与
+        // filter_int 相等，B2-E3 已验匹配）。
+        void* obj = td_bridge_result_activity_result(
+            (int32_t)slots[0], (int32_t)slots[1],
+            (const TdString*)(intptr_t)slots[2], (void*)(intptr_t)slots[3]);
+        result_bits = (int64_t)(intptr_t)obj;
+        break;
+      }
+      case TD_BRIDGE_RESULT_OVERLAY_TOUCH: {
+        // 悬浮窗触摸（事件 18）：pack = {动作, x, y}
+        // （td_on_overlay_touch，int 截断）。
+        void* obj = td_bridge_result_overlay_touch(
+            (int32_t)slots[0], (int32_t)slots[1], (int32_t)slots[2]);
+        result_bits = (int64_t)(intptr_t)obj;
+        break;
+      }
+      case TD_BRIDGE_RESULT_PROGRESS: {
+        // 网页加载进度（事件 12）：pack = {网址, 进度}
+        // （td_on_progress_changed）；完毕配对（alt_success）时进度填
+        // 100（网址取完毕事件 pack[0]），否则取进度事件 pack[1] 的
+        // 真实进度。
+        int32_t progress =
+            snap[i].is_alt_success ? 100 : (int32_t)slots[1];
+        void* obj = td_bridge_result_progress(
+            (const TdString*)(intptr_t)slots[0], progress);
+        result_bits = (int64_t)(intptr_t)obj;
+        break;
+      }
       default:
-        // 桥第二批新种别 5/6/7 的构造器与接线是 B2-E5 的事；B2-E3 的
-        // 匹配测试用既有种别（INT）验证匹配本身，此处不提前引用未
-        // 定义的构造器。
         break;
     }
     td_task_complete_with_result(t, result_bits);
@@ -7328,6 +7355,51 @@ void* td_bridge_result_broadcast(const TdString* action, void* intent) {
 // 网页加载完毕：单字段事件，不构造对象——结果位模式即网址（文本）指针。
 int64_t td_bridge_result_page(const TdString* url) {
   return (int64_t)(intptr_t)url;
+}
+
+// 桥第二批 B2-E5：3 个新结果构造器（设计稿 §3.2 冻结布局；照
+// td_bridge_result_touch 先例：td_alloc + 按布局常量填字段，对象永生、
+// 虚表 NULL——结果类无方法，字段访问不读虚表；整数 是 I32，按 int32 写）。
+void* td_bridge_result_activity_result(int32_t request_code,
+                                       int32_t result_code,
+                                       const TdString* data, void* intent) {
+  // 数据：td_on_activity_result 在分发调用内经 td_text_from_jstr eager
+  // 拷成 TdString（与第一批广播结果同款），此处只存指针；意图：分发时
+  // JNI 局部引用原样进槽（帧内有效，R-E4；池归属等待者不得读意图，
+  // 见 DEVIATIONS 桥第二批条目）。
+  char* obj = (char*)td_alloc(TD_ACTIVITY_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_ACTIVITY_RESULT_SIZE);
+  memcpy(obj + TD_ACTIVITY_RESULT_REQUEST_CODE_OFF, &request_code,
+         sizeof(request_code));
+  memcpy(obj + TD_ACTIVITY_RESULT_RESULT_CODE_OFF, &result_code,
+         sizeof(result_code));
+  memcpy(obj + TD_ACTIVITY_RESULT_DATA_OFF, &data, sizeof(data));
+  memcpy(obj + TD_ACTIVITY_RESULT_INTENT_OFF, &intent, sizeof(intent));
+  return obj;
+}
+
+void* td_bridge_result_overlay_touch(int32_t action, int32_t x, int32_t y) {
+  char* obj = (char*)td_alloc(TD_OVERLAY_TOUCH_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_OVERLAY_TOUCH_RESULT_SIZE);
+  memcpy(obj + TD_OVERLAY_TOUCH_RESULT_ACTION_OFF, &action, sizeof(action));
+  memcpy(obj + TD_OVERLAY_TOUCH_RESULT_X_OFF, &x, sizeof(x));
+  memcpy(obj + TD_OVERLAY_TOUCH_RESULT_Y_OFF, &y, sizeof(y));
+  // V-E9 精确坐标的判定依据：等待者将收到的坐标（与 overlay touch 行
+  // 交叉核对，±20px 内算一致；与 td_bridge_result_touch 同款）。
+  td_log(0, "bridge overlay touch result action=%d x=%d y=%d", (int)action,
+         (int)x, (int)y);
+  return obj;
+}
+
+void* td_bridge_result_progress(const TdString* url, int32_t progress) {
+  char* obj = (char*)td_alloc(TD_PROGRESS_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_PROGRESS_RESULT_SIZE);
+  memcpy(obj + TD_PROGRESS_RESULT_URL_OFF, &url, sizeof(url));
+  memcpy(obj + TD_PROGRESS_RESULT_PROGRESS_OFF, &progress, sizeof(progress));
+  return obj;
 }
 
 // ---------------------------------------------------------------------------

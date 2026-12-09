@@ -9663,6 +9663,145 @@ static void test_bridge_batch2_entries_e4(void) {
     CHECK(td_request_register(TD_REQUEST_PERMISSION, 200 + i, h1, 1) == 1);
 }
 
+// --- 桥第二批 B2-E5：3 个新结果构造器 + switch 接线（设计稿 §3.2）。
+// 三种结果值正确；返回数据结果.意图 指针与事件载荷同一份；数据是
+// 分发调用内 eager 拷成的 TdString（此处经组合端到端验证：
+// td_on_activity_result 的 getData/toString 拷出内容为
+// "content://x/y" 的新串，不是 raw jobject）。---
+static void test_bridge_batch2_results_e5(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  TdString* url = td_string_from_cstr("https://example.com/bridge2", -1);
+  TdString* data = td_string_from_cstr("content://x/y", -1);
+  static char intent_obj;
+  void* intent = &intent_obj;
+
+  // A. 直接构造：字段值与传入一致；互换传入时字段跟着互换（构造器
+  //    写反字段即失败）；虚表 NULL。
+  void* aobj = td_bridge_result_activity_result(7, -1, data, intent);
+  CHECK(aobj != NULL);
+  CHECK(*(void**)aobj == NULL);
+  CHECK(e5_result_i32(aobj, TD_ACTIVITY_RESULT_REQUEST_CODE_OFF) == 7);
+  CHECK(e5_result_i32(aobj, TD_ACTIVITY_RESULT_RESULT_CODE_OFF) == -1);
+  CHECK(e5_result_ptr(aobj, TD_ACTIVITY_RESULT_DATA_OFF) == data);
+  CHECK(e5_result_ptr(aobj, TD_ACTIVITY_RESULT_INTENT_OFF) == intent);
+  void* aobj_swapped = td_bridge_result_activity_result(-1, 7, data, intent);
+  CHECK(e5_result_i32(aobj_swapped, TD_ACTIVITY_RESULT_REQUEST_CODE_OFF) ==
+        -1);
+  CHECK(e5_result_i32(aobj_swapped, TD_ACTIVITY_RESULT_RESULT_CODE_OFF) == 7);
+  void* oobj = td_bridge_result_overlay_touch(0, 100, 200);
+  CHECK(oobj != NULL);
+  CHECK(*(void**)oobj == NULL);
+  CHECK(e5_result_i32(oobj, TD_OVERLAY_TOUCH_RESULT_ACTION_OFF) == 0);
+  CHECK(e5_result_i32(oobj, TD_OVERLAY_TOUCH_RESULT_X_OFF) == 100);
+  CHECK(e5_result_i32(oobj, TD_OVERLAY_TOUCH_RESULT_Y_OFF) == 200);
+  void* oobj_swapped = td_bridge_result_overlay_touch(1, 200, 100);
+  CHECK(e5_result_i32(oobj_swapped, TD_OVERLAY_TOUCH_RESULT_ACTION_OFF) == 1);
+  CHECK(e5_result_i32(oobj_swapped, TD_OVERLAY_TOUCH_RESULT_X_OFF) == 200);
+  CHECK(e5_result_i32(oobj_swapped, TD_OVERLAY_TOUCH_RESULT_Y_OFF) == 100);
+  void* pobj = td_bridge_result_progress(url, 75);
+  CHECK(pobj != NULL);
+  CHECK(*(void**)pobj == NULL);
+  CHECK(e5_result_ptr(pobj, TD_PROGRESS_RESULT_URL_OFF) == url);
+  CHECK(e5_result_i32(pobj, TD_PROGRESS_RESULT_PROGRESS_OFF) == 75);
+
+  // B. 经事件分发接线：登记种别 5/6/7 的条目、发火、任务完成、等待
+  //    者读到的结果对象字段正确（S4-C10 快速路径回对象指针）。
+  void* ta = td_task_new_platform();
+  CHECK(td_bridge_register(h1, TD_EVENT_ACTIVITY_RESULT, NULL, ta,
+                           TD_BRIDGE_RESULT_ACTIVITY_RESULT, 0, 7, 0) == 1);
+  int64_t avals[4] = {7, -1, (int64_t)(intptr_t)data,
+                      (int64_t)(intptr_t)intent};
+  CHECK(td_event_fire(h1, TD_EVENT_ACTIVITY_RESULT,
+                      make_pack(4, avals)) == 0);
+  CHECK(td_task_state(ta) == TD_TASK_STATE_OK);
+  void* wa = td_task_new_platform();
+  void* aobj2 = (void*)(intptr_t)td_task_await_register(ta, wa);
+  CHECK(aobj2 != NULL);
+  CHECK(e5_result_i32(aobj2, TD_ACTIVITY_RESULT_REQUEST_CODE_OFF) == 7);
+  CHECK(e5_result_i32(aobj2, TD_ACTIVITY_RESULT_RESULT_CODE_OFF) == -1);
+  CHECK(e5_result_ptr(aobj2, TD_ACTIVITY_RESULT_DATA_OFF) == data);
+  CHECK(e5_result_ptr(aobj2, TD_ACTIVITY_RESULT_INTENT_OFF) == intent);
+
+  void* to = td_task_new_platform();
+  CHECK(td_bridge_register(h1, TD_EVENT_OVERLAY_TOUCH, NULL, to,
+                           TD_BRIDGE_RESULT_OVERLAY_TOUCH, 0, 0, 0) == 1);
+  int64_t ovals[3] = {1, 300, 400};
+  CHECK(td_event_fire(h1, TD_EVENT_OVERLAY_TOUCH,
+                      make_pack(3, ovals)) == 0);
+  CHECK(td_task_state(to) == TD_TASK_STATE_OK);
+  void* wo = td_task_new_platform();
+  void* oobj2 = (void*)(intptr_t)td_task_await_register(to, wo);
+  CHECK(e5_result_i32(oobj2, TD_OVERLAY_TOUCH_RESULT_ACTION_OFF) == 1);
+  CHECK(e5_result_i32(oobj2, TD_OVERLAY_TOUCH_RESULT_X_OFF) == 300);
+  CHECK(e5_result_i32(oobj2, TD_OVERLAY_TOUCH_RESULT_Y_OFF) == 400);
+
+  void* tp = td_task_new_platform();
+  CHECK(td_bridge_register(h1, TD_EVENT_PAGE_PROGRESS, NULL, tp,
+                           TD_BRIDGE_RESULT_PROGRESS, TD_EVENT_PAGE_ERROR,
+                           50, TD_EVENT_PAGE_FINISHED) == 1);
+  int64_t pvals[2] = {(int64_t)(intptr_t)url, 75};
+  CHECK(td_event_fire(h1, TD_EVENT_PAGE_PROGRESS,
+                      make_pack(2, pvals)) == 0);
+  CHECK(td_task_state(tp) == TD_TASK_STATE_OK);
+  void* wp = td_task_new_platform();
+  void* pobj2 = (void*)(intptr_t)td_task_await_register(tp, wp);
+  CHECK(e5_result_ptr(pobj2, TD_PROGRESS_RESULT_URL_OFF) == url);
+  CHECK(e5_result_i32(pobj2, TD_PROGRESS_RESULT_PROGRESS_OFF) == 75);
+
+  // C. 完毕配对经接线：alt_success（事件 10）到达时进度填 100
+  //    （网址取完毕事件 pack[0]）。
+  void* tc = td_task_new_platform();
+  CHECK(td_bridge_register(h1, TD_EVENT_PAGE_PROGRESS, NULL, tc,
+                           TD_BRIDGE_RESULT_PROGRESS, TD_EVENT_PAGE_ERROR,
+                           50, TD_EVENT_PAGE_FINISHED) == 1);
+  int64_t fvals[1] = {(int64_t)(intptr_t)url};
+  CHECK(td_event_fire(h1, TD_EVENT_PAGE_FINISHED,
+                      make_pack(1, fvals)) == 0);
+  CHECK(td_task_state(tc) == TD_TASK_STATE_OK);
+  void* wc = td_task_new_platform();
+  void* pobj3 = (void*)(intptr_t)td_task_await_register(tc, wc);
+  CHECK(e5_result_ptr(pobj3, TD_PROGRESS_RESULT_URL_OFF) == url);
+  CHECK(e5_result_i32(pobj3, TD_PROGRESS_RESULT_PROGRESS_OFF) == 100);
+
+  // D. 组合端到端：fake JNI 下发起 + 结果到达；数据是分发时 eager
+  //    拷成的 TdString（内容 "content://x/y"，不是 raw jobject），
+  //    意图指针与发起时传入的同一份。
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    td_request_remove(TD_REQUEST_PERMISSION, 200 + i);
+  setup_fake_jni();
+  td_test_reset_jni();
+  g_exception_pending = 0;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  void* te = td_bridge_next_activity_result(h1, FAKE_INTENT, 7, 0);
+  CHECK(te != NULL);
+  CHECK(td_task_state(te) == TD_TASK_STATE_PENDING);
+  td_on_activity_result(td_jni_env(), NULL, (int64_t)(intptr_t)h1, 7, -1,
+                        FAKE_INTENT);
+  CHECK(td_task_state(te) == TD_TASK_STATE_OK);
+  void* we = td_task_new_platform();
+  void* aobj3 = (void*)(intptr_t)td_task_await_register(te, we);
+  CHECK(aobj3 != NULL);
+  CHECK(e5_result_i32(aobj3, TD_ACTIVITY_RESULT_REQUEST_CODE_OFF) == 7);
+  CHECK(e5_result_i32(aobj3, TD_ACTIVITY_RESULT_RESULT_CODE_OFF) == -1);
+  const TdString* data3 =
+      (const TdString*)e5_result_ptr(aobj3, TD_ACTIVITY_RESULT_DATA_OFF);
+  CHECK(data3 != NULL && data3 != (const TdString*)FAKE_INTENT);
+  CHECK(data3->data != NULL && strcmp(data3->data, "content://x/y") == 0);
+  CHECK(e5_result_ptr(aobj3, TD_ACTIVITY_RESULT_INTENT_OFF) == FAKE_INTENT);
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    CHECK(td_request_register(TD_REQUEST_PERMISSION, 200 + i, h1, 1) == 1);
+}
+
 // S4-SF：唯一剩下的 debug native 入口 nativeOnDebugLog——
 // 取 jstring → td_log 原样打行（DEX 侧诊断行的唯一日志出口，
 // 走 android.util.Log 会断掉用户上传 test-log.txt 的工作流）。
@@ -9762,6 +9901,7 @@ int main(void) {
   test_bridge_paired_events_e7();  // 第 4 阶段 E7：桥成对事件（网页加载失败 → 任务失败）
   test_bridge_batch2_table_e3();  // 桥第二批 B2-E3：桥表 filter_int/alt_success_event + 三类匹配
   test_bridge_batch2_entries_e4();  // 桥第二批 B2-E4：4 个新桥入口
+  test_bridge_batch2_results_e5();  // 桥第二批 B2-E5：3 个新结果构造器 + switch 接线
   test_dbg_log_native();  // S4-SF：nativeOnDebugLog 转发 td_log
   fflush(stderr);
   if (errfd >= 0) {
