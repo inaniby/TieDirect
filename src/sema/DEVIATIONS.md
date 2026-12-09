@@ -1753,6 +1753,47 @@
   （DOWN 也不到，缎带完全点不动；overlay-demo 的悬浮窗触摸事件 18
   走另一路，不属 View 树分发）。全部演示的类都继承 `活动`，debug
   包均有统一 SurfaceView 缎带。等用户定夺。
+- **D-INT-119 补修** 其余 9 个演示补 R7 触摸订阅（2026-12-09，用户
+  20:44 点“一起补”）：D-INT-119 条目末尾审计的 9 个演示全部补齐，
+  无遗留、无不补的演示。coro-demo、d75-demo、notify-demo、
+  ttsstop-demo 补空的触摸移动 + 触摸抬起处理块（插在触摸按下处理块
+  之后，照抄 bridge-demo 的 R7 注释形态）；code-a-demo、greeting、
+  overlay-demo、permission-demo、tts-demo 补三订阅（按下+移动+
+  抬起，空处理块，插在类尾 `结束 类` 之前，无订阅版 R7 注释形态；
+  overlay-demo 另注“只补 View 树三订阅，与悬浮窗触摸事件 18
+  无关”）。空处理块一律不推进步进、不印复查行、不改其它逻辑；
+  9 个演示逐个核对过：类均继承 `活动`，debug 包均有统一
+  SurfaceView 缎带，无冲突。修前 e2e 检查红（修前 CHECK RC=1，
+  首报 coro-demo 缺移动/抬起）；修后 e2e 触摸三订阅检查扩展到
+  11 个演示（bridge、taskgroup、coro、d75、notify、ttsstop、
+  code-a、greeting、overlay、permission、tts；webview-demo 不在
+  检查内，其三订阅在 S4-CF-5 (a) 已订正，由 V-D118-3 另验），
+  11 个演示均三订阅齐全（各恰 1 行），负面对照 1（桥演示抬起改
+  注释）与负面对照 2（无订阅形态报三项全缺）均命中。全量
+  10295/10295、0 失败（与 D-INT-119 基线同数同口径；本轮只加
+  e2e 检查与演示源码，基线无数值变化；14 套件全 exit 0，e2e
+  PASS；日志 `~/workspace/dint119b-suites.log`，驱动
+  `~/workspace/dint119b-run-suites.sh`）。10 个包在
+  `~/workspace/dint119b/` 重打（coro 原生 `c1c49e9e…` 180,756
+  字节、coro activity `fa7e88e8…` 181,672 字节、d75 activity
+  `8155c85f…` 181,859 字节、notify activity `17a6eb57…` 177,057
+  字节、ttsstop activity `ce0e2d4d…` 183,615 字节、code-a 原生
+  `531b9dd5…` 166,181 字节、greeting 原生 `8957b03a…` 151,713
+  字节、overlay activity `dcd7ddd7…` 165,175 字节、permission
+  activity `5784f76b…` 164,741 字节、tts activity `e88c5fa2…`
+  167,611 字节），每包三重验证（build-apk 自验通过 + tiecc
+  verify-apk rc=0 PASS + apksigner v2/v3 均为 true + dexdump 核
+  dispatch `if-eqz v2` 000c（模板未动，7 个 activity 包触摸 ×1、
+  按键 ×2、if-nez ×0）+ .so 核 `td_event_register` 注册点：10
+  包全含 7/8/9；coro 两包 1/2/7/8/9/14/15/16/17、d75 包
+  1/7/8/9/11/14/15/16/17、notify 包 1/7/8/9、ttsstop 包
+  1/7/8/9/14/15/16/17/19、code-a 与 greeting 包 1/7/8/9、
+  overlay 包 1/7/8/9/18、permission 包 1/2/4/7/8/9、tts 包
+  1/7/8/9/14/15/16/17）。测试说明加 V-D119B-1–V-D119B-9（每演示
+  缎带点按判据：点缎带展开、log 见 `toggle expanded=1` 与
+  DOWN/UP 两行 `super=1`；再点收起、log 见 `toggle expanded=0`）。
+  真机复验待用户定夺；D-INT-119 的三包用户已定不测，本轮十包
+  同样未发真机。
 
 ## 接口改动（相对设计草图）
 
