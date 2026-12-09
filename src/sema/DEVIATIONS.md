@@ -1536,6 +1536,110 @@
   日志，未能拦住此缺口。本轮只改测试期望：删 4 个已删桩、补
   nativeOnDebugLog（SF-1 所留唯一 debug 转发），25 项 → 22 项，
   不改任何实现行为；in-process 测试 1236 通过、0 失败。
+- **D-INT-117** dint116 包启动仍崩 `VerifyError [0x116]`（第 4
+  阶段 S4-SF；2026-12-09）：用户真机两次启动同错（PID 3078/
+  11167）：`VerifyError: Verifier rejected class
+  com.example.webviewdemo.TieDirectActivity: void
+  drawDebugPanel(int, int) failed to verify: [0x116] register v14
+  has type Float but expected Integer`，崩在类加载；dint116 4
+  个 debug 包随即作废。
+  根因（与 D-INT-116 不同类）：不是合并冲突，是发射器把错误的
+  寄存器传给了 invoke 实参——0116 的 `Integer.toString(v14)` 要
+  int，但 v14 在全方法只被写成 float（0044/0046 的 `add-float
+  v14`，某 Y 位置浮点临时值）；FPS 整数是第一个 int 参数 v30
+  （0114 `if-lez v30, 011c` 守的就是这处 toString）。全方法审
+  计（drawDebugPanel 62 处 invoke + drawDebugRibbon 12 处
+  invoke，逐条核对实参寄存器类型与被调签名）又发现 4 处潜伏
+  点：017d/018d 的 `Integer.valueOf(v15)`（v15 是 float，
+  FontMetrics.ascent；守卫 016e/0170：fps>0 或 frame_max_last>0
+  即进分支，真机 fps=120 可达，必崩）与 0297/029e 的
+  `aput-object v6, v5, v24`（索引 v24 是 float）；另有一处值错
+  误（非类型错）：0296 脚注第一格索引应为 0、实发 `const/4 v8,
+  #int 1`（029d 的 1 是对的），只改寄存器不改此值，footer 会成
+  `"Blit --% / null x <H>"`。017d 的目标 int 定为 v31：
+  `carrier_templates.cpp:1997` 写 `format_string("%d ms", {31},
+  ...)`；doFrame 注释（:2346）“FRAME 卡的值是 1 秒窗口的
+  frame_max_last”；doFrame 调用点只传 `(fps, frame_max_last)`，
+  每帧间隔只存 `__td_dbg_frame_last` 字段、不作参数传入，调用点
+  签名不动（红线）；值与 `"Max %d ms"` detail 回显是本意。已核
+  无问题：0x0f8（D-INT-116 修点）、0292/0299 的
+  `Integer.valueOf(v2/v3)`（刚 `iget win_w/win_h:I`）、0182/
+  0192 的 aput（索引 v5=`const/4 #int 0`）、0198–0289 及 02a0
+  之后全部 invoke。
+  深层根因：4 位位域静默截断——35c invoke 参数、`const/4` 目
+  标、`move/convert` 两端等均为 4 位位域，≥16 的寄存器被静默截
+  断成低 4 位（30→v14、31→v15、24→v8）；`const4_unit0` 不掩码
+  reg_a：reg 24 的高位（0x18）漏进字面量位域，致 i=0 与 i=1 都
+  发成 `const/4 v8, #int 1`（0296 的 1 是漏入值、应为 0；029d
+  的 1 是字面量本值、恰对）。35c 编码：unit0 = op | (G<<8) |
+  (A<<12)，A=参数个数、G=第 5 参数寄存器；unit2 = C|D<<4|E<<8|
+  F<<12。旧 toString 码元 `0x1071/0x001e`，旧 valueOf `0x1071/
+  0x001f`（D 槽的 1 为发射器残留，ART 只读前 A 个参数）。
+  修法（等码元，drawDebugPanel 仍 715 码元）：(1) 0116 的
+  toString 实参改 v30（fps）；(2) 017d/018d 的 valueOf 实参改
+  v31（frame_max_last）；(3) 脚注 `format_string` 的 idx_reg
+  由 24 改 8（v8=scaledDensity 在脚注处已死，其后只读 v1/v2/
+  v3/v4/v5/v6/v21，且 idx_reg=8 与 args {2,3}、临时寄存器
+  {4,5,6}、res_reg 21 均不冲突）；(4) 0296 的 `const/4 v8` 值
+  改 0。单参 toString/valueOf 改走 `/range`（首寄存器 16 位位
+  域，与 35c 同为 3 码元，码元数不变）。脚注原拟策略 A
+  （`const_int` 在 reg≥16 时改走 const/16，idx_reg 仍 24，panel
+  715→717），后改策略 B（idx_reg 24→8，panel 回到 715 码元，
+  审计地址不变）：索引改 v8 使旧 DEX 可由修后 DEX 等码元重建
+  （负对照所需）；`const_int` 的 const/16 分支保留作根因加固
+  （本次无调用方触发——改后无任何调用方传 reg≥16，防后患），
+  注释已同步说明。
+  校验项 146（主机校验器，`dex_verify.cpp`，接 145 之后）：145
+  只分原始/引用/宽三类（MT_P 含 int 与 float），0x116 的 float→
+  int 错配看不见。本项沿 145 的定点数据流（worklist、分支/
+  switch/try 后继、入口状态），把原始类型细分为 int（FT_I）与
+  float（FT_F），格 FT {U,I,F,R,W,H,C,Z}；int 上下文只接受 I/Z，
+  float 上下文接受 F/I/Z（ART 接受 Integer 作 float——float 常
+  量只能经 const 装入，const 位模式无法区分 int/float；dint115
+  包的 const→float 运算在真机上已通过即为证），引用上下文只接
+  受 R/Z，宽值只接受 W；I 与 F 合并成 Conflict；只在寄存器被按
+  特定类型使用时才报，合并后先覆写再读的不报（145 同款策略）；
+  Unknown 一律放过，只判已知错配；switch payload 解码失败只留
+  fall-through；invoke-polymorphic/custom（0x79/0x7a）未建模。
+  检查范围：invoke 实参（含 this，按签名逐参核对 int/float/
+  引用/宽值）与 aput/new-array/array-length 的 int 操作数。
+  aget（0x44）兼管 int/float 数组，统一记为 I（float 数组值被记
+  成 I 时作 float 用仍通过，作 int 用会被漏过——载体方法中无此
+  形态，已写进块首注释）。22c 字段访问的目标寄存器取 a8（8
+  位）——但 iget/array-length 的目标寄存器是 4 位 A，必须取
+  a4：146 初版误用 a8 致好 DEX 在 0xEE 误报（`add-float v5` 的
+  v5 在 00ea 的 iget 后未被重定义为 float，因 a8=0x42 越界致
+  ft_def 空操作），已修为 a4（0x21 array-length、0x52–0x58
+  iget）。教训：12x/22c 的目标寄存器是 4 位 A（a4），21c/23x/
+  11x 才是 8 位（a8）；145 用 a4 是对的。工作表用最小堆
+  （`std::priority_queue`，按 pc 升序；新增 `#include <queue>`）：
+  145/146 原栈是深度优先、fall-through 优先，会先探到 "--" 路
+  直抵脚注、再回头处理分支目标里的 FRAME 卡，首错会是 0x297
+  而不是更早的 0x17d（实测：stage1 首错曾为 @663 而非 @381）。
+  最小堆保证首错即最低地址的缺陷，与审计地址顺序一致。只改了
+  146，145 仍用栈。
+  测试（`test_dint117_invoke_int_float`，24 断言；dex_verify
+  267→291）：由修后 DEX 等码元重建 dint116 旧 DEX（5 处改回旧
+  形态），首错须为 0x116（278）；再逐处恢复修法，首错须依次推
+  进 0x17d（381）→ 0x18d（397）→ 0x297（663）→ 0x29e（670）
+  → 通过；另断言脚注第一格索引值为 0（`0x0812` = const/4 v8,
+  #int 0，值错误、146 不判、须单独钉）。定位按码元值扫描：
+  toString /range {v30} 恰 1 处、valueOf /range {v31} 恰 2 处、
+  脚注 aput (0x064d, 0x0805) 恰 2 处。
+  全量：14 套件全 exit 0（dex 4414/4414；e2e pin 同步后单跑亦
+  过，见下）。4 个 debug 包在 `~/workspace/carrier-fix-b/
+  dint117/` 重打（webview 原生 `e09dba87…` 181,224 字节、activity
+  `b1d99065…` 182,124 字节、coro 原生 `80ebbc59…` 179,167 字节、
+  activity `02620466…` 180,067 字节；字节数与 dint116 包同），
+  每包三重验证（tiecc verify-apk 通过、apksigner v2/v3 均为
+  true、dexdump 逐包核 5 处地址 + dispatch `if-eqz v2` ×2 +
+  `SurfaceHolder.setFormat` 2 处 + `SurfaceView.setFormat` 0
+  处 + 旧 7 native 0 处）。e2e 载体模板 pin 同步（`tests/e2e/
+  run_e2e.py`，单独提交）：carrier_templates.cpp 1441/660 →
+  1468/662、dex_verify.cpp 815/3 → 1651/3（+836 与 146 提交一
+  致）；初版编辑失败是 old_text 用了双反斜杠 `\\t`/`\\n`，文
+  件里是单反斜杠 `\t`/`\n` 的 Python 转义，已用 Python 脚本重
+  做并单跑 e2e 确认通过。
 
 ## 接口改动（相对设计草图）
 
