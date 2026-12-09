@@ -74,7 +74,10 @@
 | `bridge-demo-stepsfix-225088ff.apk`（第 4 阶段事件 → 任务桥演示，D-INT-107 修后包：步骤页 data: URL 里文档部分的 # 全改 %23（末尾 #sN 锚点不动），修白屏；`~/workspace/bridge-steps-fix/bridge-demo-stepsfix-225088ff.apk`；其余同三件改进包；V-E1/V-E2/V-E4/V-E5 已过、V-E3/V-E6/V-E7 待测；已作废——蓝条被标题栏盖住致无字，见 D-INT-108） | 180,342 | `225088ffa09dded39` | `com.example.bridgedemo` |
 | `bridge-demo-barfix-df54f146.apk`（第 4 阶段事件 → 任务桥演示，D-INT-108 修后包：创建完毕挂 webview-demo D-INT-94 同款 insets 监听（statusBars + captionBar → setTranslationY），WebView 下移、蓝条白字完整可见；顶栏命中区改为 顶移 <= y < 顶移 + 屏高 16%（MotionEvent y 是窗口坐标，不随下移变）；`~/workspace/bridge-barfix/bridge-demo-barfix-df54f146.apk`；其余同 D-INT-107 包；V-E1/V-E2/V-E4/V-E5 已过、V-E3/V-E6/V-E7 待测） | 181,346 | `df54f146e51c87fa` | `com.example.bridgedemo` |
 | `bridge-demo-d75-1710e20f.apk`（第 4 阶段事件 → 任务桥演示，D-75 重打：源码与 D-INT-108 包一致，只换 D-75 新运行时（Handler 唤醒接线 + `task ui resume tick`）；`~/workspace/bridge-d75/bridge-demo-d75-1710e20f.apk`；供 V-E1–V-E7 在新运行时上回归；旧包 `df54f146…` 的 V-E 结论是旧运行时下的，勿再以旧包判新运行时；须先卸载旧包再装新包） | 186,018 | `1710e20fda8425d5` | `com.example.bridgedemo` |
+| `bridge-demo-batch2-native-ad9834b8.apk`（第二批小修补 bridge-demo 安卓原生窗口载体包；`~/workspace/batch2/bridge-demo-batch2-native-ad9834b8.apk`；中文名副本 `~/workspace/batch2/bridge-native/桥接演示.apk`，字节一致；点按屏幕 8 次一轮：1–7 同 V-E1–V-E7、8 等按键后退出 V-B2-1；旧包 `1710e20f…` 的 V-E 结论是旧运行时下的，V-B2 只用本包） | 204,070 | `ad9834b8b781859f` | `com.example.bridgedemo` |
+| `bridge-demo-batch2-activity-fb11f4f3.apk`（第二批小修补 bridge-demo 安卓窗口载体包；`~/workspace/batch2/bridge-demo-batch2-activity-fb11f4f3.apk`；中文名副本 `~/workspace/batch2/bridge-activity/桥接演示.apk`，字节一致；点按屏幕 8 次一轮：1–7 同 V-E1–V-E7、8 等按键后退出 V-B2-2；与原生包同包名，须先卸载原生包再装） | 204,998 | `fb11f4f30c5028f1` | `com.example.bridgedemo` |
 | `taskgroup-demo.apk`（第 4 阶段任务组演示；`~/workspace/taskgroup-demo/任务组演示.apk`；点按屏幕 4 次一轮：1 全部完成 V-G1、2 首个失败 V-G2、3 取消全部 V-G3（两下点按：启动、再取消）、4 离开作用域 V-G4；旧包 `2751a9f5…` 已作废：V-G3 组员等网页加载，启动点按的步骤页加载会在订阅后先完成组员、取消落空，修后 V-G3 组员改等永不发送的广播；旧包 `a95fdb2b…` 已作废：D-INT-110，任务组型活动字段得悬空描述符、V-G3 启动点按 SIGABRT，修后字段类型为 J） | 177,001 | `7adf4d6f694f0c34` | `com.example.taskgroupdemo` |
+| `taskgroup-demo-batch2-30e853c8.apk`（第二批小修补 taskgroup-demo 安卓窗口重打，源码不动；`~/workspace/batch2/taskgroup-demo-batch2-30e853c8.apk`；中文名副本 `~/workspace/batch2/taskgroup-activity/任务组演示.apk`，字节一致；供 V-B2-4 回归 V-G1–V-G4；旧包 `7adf4d6f…` 已由本包取代——通用规则未改任务组行为，DEX 字段 `当前组` 仍为 `J`、无 `L结绳/安卓/任务组;` 引用） | 193,901 | `30e853c817ab7469` | `com.example.taskgroupdemo` |
 | `notify-demo-b1-701b44e3.apk`（第 4 阶段第一批 B1-4 通知演示；`~/workspace/notify-demo/notify-demo-b1-701b44e3.apk`；中文名副本 `通知演示.apk` 同目录，字节一致；点按屏幕 3 次一轮：1 无权限发送 V-N2、2 申请通知权限、3 发送通知 V-N1；V-N3 是 V-N1 通过后再发一次第 3 步） | 169,329 | `701b44e3155dd9c0` | `com.example.notifydemo` |
 | `ttsstop-demo-b1-d13b43bd.apk`（第 4 阶段第一批 B1-4 语音朗读停止演示；`~/workspace/ttsstop-demo/ttsstop-demo-b1-d13b43bd.apk`；中文名副本 `语音停止演示.apk` 同目录，字节一致；点按屏幕 3 次一轮：1 事件块接停止 V-T1、2 桥等停止 V-T2、3 取消不产生停止 V-T3；仅限有 TTS 引擎的手机） | 175,775 | `d13b43bdeecb15d5` | `com.example.ttsstopdemo` |
 | `coro-demo-native-cac1d793.apk`（第 4 阶段第一批 B1-4 V-C1 原生窗口搭车包；`~/workspace/coro-native/coro-demo-native-cac1d793.apk`；中文名副本 `协程演示.apk` 同目录，字节一致；coro-demo 同一份源码、`--carrier native` 重打，源码不动；与安卓窗口包同包名，须先卸载安卓窗口包再装） | 166,244 | `cac1d7933045f5f1` | `com.example.corodemo` |
@@ -472,6 +475,54 @@
 5. 误点恢复：黑屏盲点按，若点错步数（log 出现非预期的轮换行），回到第 1 步：BACK 退出重进，或按轮换数补点（6 次一轮，设计稿 §10 风险 4）。
 
 过：系统权限弹窗出现；允许轮 log 见“权限已授予”（+ 事件侧行），拒绝轮见“权限已拒绝”。不过：弹窗不出现——是发现，不是“过”：记为 V-C1 原生窗口的待修项，另立项（本批不修，设计稿 §5.2）。
+
+## 第 4 阶段第二批小修补真机验证 V-B2-1–V-B2-4（待测）
+
+测什么：第二批小修补（设计稿 `stage4/STAGE4-BATCH2-DESIGN.md` §6.2）：修补 1——销毁时桥等待者失败接线（`td_on_destroy` 改传清 NULL 前的活动 handle、经 `IsSameObject` 判当前实例；两载体同走）；修补 2——载体字段描述符通用规则（`任务组` 等纯原生类作活动字段仍以 `J` 存句柄，`@指代类` 绑定类保持 `L`）。**命名注意**：本批 V-B2-1–V-B2-4 的“B2”是“第二批”，与载体修法 (b) 的 V-B2（`.t` 事件仍到，见下 V-B1–V-B4 一节）不同名不同项，勿混淆。三包：bridge-demo 原生载体包（SHA `ad9834b8…`，204,070 字节，`~/workspace/batch2/bridge-demo-batch2-native-ad9834b8.apk`）、bridge-demo 安卓窗口载体包（SHA `fb11f4f3…`，204,998 字节，`~/workspace/batch2/bridge-demo-batch2-activity-fb11f4f3.apk`）、taskgroup-demo 安卓窗口重打（SHA `30e853c8…`，193,901 字节，`~/workspace/batch2/taskgroup-demo-batch2-30e853c8.apk`，源码不动）。**log 抓法**：`adb pull /data/data/com.example.bridgedemo/files/test-log.txt`（bridge-demo）与 `adb pull /data/data/com.example.taskgroupdemo/files/test-log.txt`（taskgroup-demo），每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳。**注意**：bridge-demo 新包点按屏幕 8 次一轮（1–7 同 V-E1–V-E7、8 等按键后退出）；V-E1–V-E7 的点按次数不变，在新包上仍按旧次数测；两载体包同包名，测前须先卸载另一载体包再装；每新实例启动都截断 test-log.txt（`td_activity_init` 重开），重进后读到的 log 只有新实例的内容。
+
+### V-B2-1 — 原生载体销毁桥等待者失败【待测】
+
+测什么：安卓原生窗口载体上，挂起的桥等待者在 activity 销毁时以通用码 1 失败（修补 1），log 出销毁失败行。
+
+1. 先卸载安卓窗口包（同包名 `com.example.bridgedemo`）：`adb uninstall com.example.bridgedemo`；再装原生载体包：`adb install -r ~/workspace/batch2/bridge-demo-batch2-native-ad9834b8.apk`（SHA 以包表为准）；启动应用。
+2. 点按屏幕到第 8 次（轮换到等按键后退出；若从头数，第 8 次点按）→ 屏幕见小页“等按键后退出”，log 见“桥等按键后退出 按 BACK 退出，重进读 log”。（若小页未出现但 log 行已出，继续做第 3 步：V-E4 的加载失败等待者未决时切页被守卫拦住，小页只是提示、log 行为准。）
+3. 按 BACK 退出（不要按音量键——按音量键会正常完成等待者，不走销毁失败路；BACK 不触发按键事件，两载体皆然，等待者不会被 BACK 先完成）。
+4. 重进应用，读 test-log.txt。
+
+过：log 有“bridge waiters failed on destroy: count=1 code=1”一行（等待者数 ≥1、码 1）；无崩溃；重进后缎带/面板正常（点缎带展开、面板有 FPS 行）。不过：无销毁失败行（等待者没失败、或失败没记 log），或重进崩溃、或出现“桥按键按下”行（等待者被 BACK 先完成了）。
+
+### V-B2-2 — 安卓窗口载体销毁桥等待者失败【待测】
+
+测什么：同 V-B2-1，安卓窗口载体。
+
+1. 先卸载原生载体包：`adb uninstall com.example.bridgedemo`；再装安卓窗口载体包：`adb install -r ~/workspace/batch2/bridge-demo-batch2-activity-fb11f4f3.apk`（SHA 以包表为准）；启动应用。
+2. 同 V-B2-1 第 2 步：点按屏幕到第 8 次 → 屏幕见小页“等按键后退出”，log 见“桥等按键后退出 按 BACK 退出，重进读 log”。
+3. 同 V-B2-1 第 3 步：按 BACK 退出。
+4. 重进应用，读 test-log.txt。
+
+过：同 V-B2-1（销毁失败行、等待者数 ≥1、码 1；无崩溃；重进后缎带/面板正常）。
+
+### V-B2-3 — 二次进入销毁隔离【待测】
+
+测什么：第二实例销毁只失败其等待者，第一实例的等待者仍挂起（修补 1 只覆盖当前实例；后台实例等待者挂起泄漏是已知局限 D-B2-1，不在本批修）。
+
+1. 装 bridge-demo 任一载体包（建议安卓窗口包 `fb11f4f3…`），启动（第一实例），点按屏幕到第 8 次 → log 见“桥等按键后退出 按 BACK 退出，重进读 log”。
+2. 按 HOME 键回桌面（不要按 BACK——BACK 会销毁第一实例），从启动器重进应用。
+3. 若重进直接恢复到第一实例（log 无新的创建完毕、步骤页仍停在第 8 步），本项记不可测（V18 同款口径），停在这里、报不可测；若 log 见新的创建完毕（第二实例已建），继续。
+4. 在第二实例上点按屏幕到第 8 次 → log 见“桥等按键后退出 按 BACK 退出，重进读 log”（注意：第二实例启动已截断 test-log.txt，第一实例的该行已不在 log 里，勿找它）。
+5. 按 BACK（销毁第二实例）→ 读 test-log.txt：须恰好 1 行“bridge waiters failed on destroy: count=1 code=1”（第二实例的等待者已失败）。
+6. 再按 BACK（销毁第一实例）→ 读 test-log.txt：须再多 1 行同样的失败行（共 2 行，第一实例的等待者此时才失败）。
+
+过：第 5 步后恰好 1 行失败行，第 6 步后共 2 行；无崩溃。不过：第 5 步后已有 2 行（第二实例销毁误杀了第一实例的等待者），或第 6 步后仍只有 1 行（第一实例的等待者没失败、泄漏了）。
+
+### V-B2-4 — taskgroup V-G1–V-G4 回归【待测】
+
+测什么：通用规则未改 `任务组` 行为——taskgroup-demo 重打后 V-G1–V-G4 仍全过（步骤与判定见上 V-G1–V-G4 一节，包换成本批 `30e853c8…`）。
+
+1. 装 taskgroup-demo 本批包：`adb install -r ~/workspace/batch2/taskgroup-demo-batch2-30e853c8.apk`（SHA 以包表为准）；启动应用。
+2. 按 V-G1–V-G4 的步骤重跑（点按屏幕 4 次一轮：1 全部完成、2 首个失败、3 取消全部、4 离开作用域）。
+
+过：V-G1–V-G4 全过（各复查行与 V-G 一节一致）。不过：任一 V-G 项不过（先定位是通用规则误伤 `任务组` 还是其它问题，分开报）。
 
 ## 第 4 阶段载体修法 (a) 真机验证 V-A1–V-A4（已过，(a) 轮）
 
