@@ -5355,6 +5355,120 @@ static void test_activity_carrier_dispatch(void) {
   td_test_reset_activity();
 }
 
+// D-INT-118: 分发决策只看“是否订阅”，不看处理块的 x0。void 处理
+// 块的 x0 未定义（后端不在 void return 时清零），bridge-demo 的触
+// 摸处理块在步进路径上末尾留 x0=0 → 旧代码 native 返 0 → super 被
+// 跳过 → 缎带 onClick 永不触发。handler_zero 模拟 void 处理块留 0：
+// 处理块跑过，但 x0 为 0。
+static int g_zero_calls;
+static int64_t handler_zero(void* h, int64_t a0, int64_t a1, int64_t a2,
+                            int64_t a3, int64_t a4, int64_t a5, int64_t a6) {
+  (void)h;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  ++g_zero_calls;
+  return 0;
+}
+
+static void test_dispatch_subscribed_dint118(void) {
+  setup_fake_jni();
+  td_test_reset_jni();
+  td_test_reset_receiver();
+  td_test_reset_activity();
+  g_exception_pending = 0;
+  g_find_class_fail_app_classes = 1;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  void* env = g_fake_jni_env_obj;
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  static char h2_obj;
+  void* h2 = &h2_obj;  // 无订阅句柄
+  TdString cls = make_class_name("示例.应用.主窗口");
+  int64_t h1i = (int64_t)(intptr_t)h1;
+  int64_t h2i = (int64_t)(intptr_t)h2;
+
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  td_set_activity_handle(h1);
+  td_event_register(h1, &cls, TD_EVENT_TOUCH_DOWN, (void*)handler_zero);
+  td_event_register(h1, &cls, TD_EVENT_KEY_DOWN, (void*)handler_zero);
+  td_event_register(h1, &cls, TD_EVENT_OVERLAY_TOUCH, (void*)handler_zero);
+
+  // fire 的返回值仍是处理块的 x0（0），与分发决策分离：分发看订
+  // 阅，不看 fire 的返回值。
+  g_zero_calls = 0;
+  CHECK(td_event_fire(h1, TD_EVENT_TOUCH_DOWN, NULL) == 0);
+  CHECK(g_zero_calls == 1);
+
+  // 触摸 DOWN：零返回值处理块仍跑过，且 dispatch 返回 1（透传到
+  // View 树）。旧代码返 0。
+  g_zero_calls = 0;
+  g_call_int_ret = 0;  // ACTION_DOWN
+  g_float_x = 120.7f;
+  g_float_y = 80.2f;
+  CHECK(td_on_touch_event(env, NULL, h1i, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_zero_calls == 1);
+
+  // 按键 DOWN：同款。
+  g_zero_calls = 0;
+  g_call_int_ret = 0;  // ACTION_DOWN
+  g_key_code_ret = 66;
+  CHECK(td_on_key_event(env, NULL, h1i, FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_zero_calls == 1);
+
+  // 悬浮窗触摸：同款。
+  g_zero_calls = 0;
+  g_call_int_ret = 0;  // ACTION_DOWN
+  g_float_x = 120.7f;
+  g_float_y = 80.2f;
+  CHECK(td_on_overlay_touch(env, NULL, h1i, FAKE_ACTIVITY_OBJ,
+                            FAKE_ACTIVITY_OBJ) == 1);
+  CHECK(g_zero_calls == 1);
+
+  // 输入泵：零返回值处理块仍记 handled=1（finishEvent 消费）。
+  td_on_input_queue_created(&g_fake_activity, FAKE_QUEUE);
+  g_predispatch_ret = 0;
+  static FakeEvent touch_down = {2, 0, 0, 120.7f, 80.9f};
+  g_event_script[0] = &touch_down;
+  g_event_script_len = 1;
+  g_event_script_pos = 0;
+  g_finish_event_count = 0;
+  g_zero_calls = 0;
+  CHECK(td_on_input(1, 0, NULL) == 1);
+  CHECK(g_zero_calls == 1);
+  CHECK(g_finish_event_count == 1);
+  CHECK(g_finish_event_handled == 1);
+  td_on_input_queue_destroyed(&g_fake_activity, FAKE_QUEUE);
+
+  // 无订阅：四路皆 0（行为不变）。
+  g_zero_calls = 0;
+  g_call_int_ret = 0;  // ACTION_DOWN
+  g_float_x = 120.7f;
+  g_float_y = 80.2f;
+  CHECK(td_on_touch_event(env, NULL, h2i, FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(g_zero_calls == 0);
+  g_key_code_ret = 66;
+  CHECK(td_on_key_event(env, NULL, h2i, FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(g_zero_calls == 0);
+  CHECK(td_on_overlay_touch(env, NULL, h2i, FAKE_ACTIVITY_OBJ,
+                            FAKE_ACTIVITY_OBJ) == 0);
+  CHECK(g_zero_calls == 0);
+
+  g_call_int_ret = -1;
+  g_key_code_ret = -1;
+  g_find_class_fail_app_classes = 0;
+  td_test_reset_activity();
+}
+
 // D-INT-80: nativeOnDestroy runtime half (td_activity_destroy).
 // Registers a receiver on the Activity path (owner = the activity
 // jobject), then destroys: exactly one unregisterReceiver on the
@@ -9367,6 +9481,7 @@ int main(void) {
   test_ui_wake_d75_h2();  // D-75 H2: 唤醒分发（Handler.post / eventfd 回退）
   test_ui_wake_merge_d75_h3();  // D-75 H3: 合并协议 + tick 日志
   test_activity_carrier_dispatch();  // D-INT-80: dispatch 触摸/按键
+  test_dispatch_subscribed_dint118();  // D-INT-118: 分发只看订阅，不看处理块 x0
   test_activity_carrier_destroy();  // D-INT-80: nativeOnDestroy
   test_activity_carrier_js_w83();  // D-INT-83: Activity 载体 JS 桥 + $code 类加载
   test_task_scheduler_c6();  // 第 4 阶段 C6：运行时调度器
