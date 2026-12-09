@@ -1985,11 +1985,12 @@ void test_stage2_native_wiring() {
     }
   }
 
-  // Java_* forwarders with a package: seventeen one-word B stubs
+  // Java_* forwarders with a package: twenty-seven one-word B stubs
   // (3 stage-2 carriers + 11 stage-3 W6 template carriers + 3 stage-4
   // C13 nativeOnTaskEvent forwarders — one per task-event carrier
-  // class), each with a single JUMP26 reloc to its td_on_* helper,
-  // all exported.
+  // class — + 1 D-INT-104 onStop + 2 stage-4 CF-4 dispatch
+  // forwarders + 7 S4-DBG debug forwarders), each with a single
+  // JUMP26 reloc to its td_on_* helper, all exported.
   {
     IrModule mod3 = make_greeting_module();
     Diagnostics d3;
@@ -2000,13 +2001,19 @@ void test_stage2_native_wiring() {
     ElfFile e3;
     CHECK(e3.parse(o3.bytes));
     std::vector<ElfSymbolInfo> s3 = read_symbols(e3);
-    const char* kJava[18] = {
+    const char* kJava[22] = {
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnPermissionResult",
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnActivityResult",
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnTaskEvent",
+        // S4-CF-N4 (b)：dispatch 转发（原生载体 (b) 起声明；
+        // V-S7 PKG-448 核对依据）。
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnTouchEvent",
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnKeyEvent",
         "Java_com_example_permissiondemo_TieDirectReceiver_"
         "nativeOnBroadcast",
         "Java_com_example_permissiondemo_TieDirectWebViewClient_"
@@ -2037,17 +2044,32 @@ void test_stage2_native_wiring() {
         "Java_com_example_permissiondemo_TieDirectTtsProgressListener_"
         "nativeOnTaskEvent",
         "Java_com_example_permissiondemo_TieDirectOverlayListener_"
-        "nativeOnOverlayTouch"};
-    const char* kHelpers[18] = {
+        "nativeOnOverlayTouch",
+        // S4-SF-1：旧 7 个缎带 native 已删，debug 转发只留
+        // nativeOnDebugLog（日志转发）与 nativeOnDebugDispatchProbe
+        //（D-INT-115 探针）。setup/surfaceCreated/surfaceChanged/
+        // surfaceDestroyed 4 桩随 SF-1 从 kForwarders 删除，本表
+        // 同步去掉（D-INT-116 全量复跑发现旧表仍期望此 4 导出）。
+        // D-INT-112 教训：DEX 声明与 .so 转发桩表须同步，否则原
+        // 生模式自验报 PKG-448；均非 activity_only。
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnDebugLog",
+        // D-INT-115：dispatch 探针的静态导出（DEX 声明 + .so
+        // 转发桩须同步，D-INT-112 同款）。
+        "Java_com_example_permissiondemo_TieDirectActivity_"
+        "nativeOnDebugDispatchProbe"};
+    const char* kHelpers[22] = {
         "td_on_permission_result", "td_on_activity_result",
-        "td_on_task_event", "td_on_broadcast", "td_on_page_finished",
+        "td_on_task_event", "td_on_touch_event", "td_on_key_event",
+        "td_on_broadcast", "td_on_page_finished",
         "td_on_received_error", "td_on_should_override_url_loading",
         "td_on_progress_changed", "td_on_js_alert", "td_on_js_confirm",
         "td_on_tts_init", "td_on_task_event", "td_on_tts_start",
         "td_on_tts_done", "td_on_tts_error", "td_on_tts_stop",
         "td_on_task_event",
-        "td_on_overlay_touch"};
-    for (int i = 0; i < 18; ++i) {
+        "td_on_overlay_touch",
+        "td_on_debug_log", "td_on_debug_dispatch_probe"};
+    for (int i = 0; i < 22; ++i) {
       CHECK(vec_contains(o3.exported_symbols, kJava[i]));
       const ElfSectionInfo* sec = e3.find(std::string(".text.") + kJava[i]);
       CHECK(sec != nullptr);

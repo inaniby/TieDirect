@@ -191,7 +191,8 @@
             // 为 0 = 渲染器布局从未跑。
             // D-INT-89：loadUrl 前置 #探针加载已调（见字段注释）。
             #探针加载已调 = 1;
-            wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}bridge.报告(document.body.innerHTML);setTimeout(function(){bridge.报告(\"度量体高=\" + document.body.offsetHeight + \" 文档高=\" + document.documentElement.scrollHeight + \" 窗口高=\" + window.innerHeight);},1000);</script>");
+            // D-INT-114：主页追加 80 行编号行（滚动行 1–80），使文档高远大于窗口高、滑动可见；静态对照页不动。
+            wv.loadUrl("data:text/html,<h1>你好TieDirect</h1><script>document.body.innerHTML=bridge.问候(\"世界\");try{bridge.普通方法(\"x\");document.body.innerHTML+=\"|普通方法可达\";}catch(e){document.body.innerHTML+=\"|普通方法不可达\";}bridge.报告(document.body.innerHTML);for(var i=1;i<=80;i++){document.body.innerHTML+=\"<p>滚动行 \"+i+\"</p>\";}setTimeout(function(){bridge.报告(\"度量体高=\" + document.body.offsetHeight + \" 文档高=\" + document.documentElement.scrollHeight + \" 窗口高=\" + window.innerHeight);},1000);window.addEventListener('scroll',function(){bridge.报告('滚动Y='+window.scrollY);});setInterval(function(){bridge.报告('轮询滚动Y='+window.scrollY);},1000);</script>");
             // D-INT-87：延时 5 秒重读内容高 + 加载静态对照页。
             // Runnable 里只读 #字段、不拷 Java 局部（run 里现读
             // #网页，与 D-INT-79 只写字段同款机制）；5 秒是给用户
@@ -418,5 +419,19 @@
     事件 网页演示:网页脚本弹窗(网址: 文本, 消息: 文本): 逻辑型
         文本.输出("网页脚本弹窗 " + 网址)
         返回 真
+    结束 事件
+
+    // R7（S4-CF-5 (a) 订正，载体修法 (b) V-B1 / 缎带 V-DBG-3 验证演示改动）：
+    // 同时订阅触摸按下 + 触摸移动 + 触摸抬起——(b) 的分发语义是“只订阅的
+    // 事件型透传”（设计稿 §4.3）：没有 DOWN 订阅点按进不了 View 树，WebView
+    // 的手势起不来、缎带也点不开。空处理块放行：不印复查行、不推进轮换、
+    // 不改其它逻辑；订阅本身即让 dispatch 返回非零、调 super 透传。
+    事件 网页演示:触摸按下(x: 整数, y: 整数)
+    结束 事件
+
+    事件 网页演示:触摸移动(x: 整数, y: 整数)
+    结束 事件
+
+    事件 网页演示:触摸抬起(x: 整数, y: 整数)
     结束 事件
 结束 类

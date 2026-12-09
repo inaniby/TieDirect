@@ -394,6 +394,13 @@ unsigned char td_on_touch_event(void* env, void* clazz, int64_t handle,
                                 void* event);
 unsigned char td_on_key_event(void* env, void* clazz, int64_t handle,
                               void* event);
+void td_on_debug_dispatch_probe(void* env, void* clazz, void* activity,
+                                void* event, int32_t super_result);
+// S4-SF：唯一剩下的 debug native 入口——DEX 侧诊断行经此转发进
+// td_log（DEX 侧无日志入口；走 android.util.Log 会断掉用户上传
+// test-log.txt 的工作流）。NULL env / NULL msg 早退；取串后异常
+// 待处理时先 Describe 再 Clear、不打行。
+void td_on_debug_log(void* env, void* clazz, void* msg);
 // Stage-3 W5 forwarders (design §4.2/§4.3): the five template carrier
 // classes' native methods. Same shape as the three above; W6 bodies
 // dispatch the matching 活动 event (event numbers TD_EVENT_* above);

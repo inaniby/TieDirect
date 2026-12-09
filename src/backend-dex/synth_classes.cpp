@@ -328,11 +328,18 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
     // super.<名>，故去掉是语义保持的。在编译前从函数副本的 IR 里
     // 删 void CallSuper（只删 symbol == <名> 的；其余 super 调用
     // 保留；块 id 与 try 区不受影响）。
+    // S4-CF-N3：原生模式下仅 onCreate 改名（设计稿 §3.3）——原生
+    // onCreate 包装体（CF-1a）同样恰好调一次 super.onCreate，
+    // 用户体若再调会重注册 takeSurface(this)、抵消修复，故同样
+    // 剥离；onStart/onDestroy 在原生模式下不动（无包装体，改名
+    // 即丢用户体，设计稿 §10 风险 3）。
     const IrFunction* fn_to_compile = &fn;
     IrFunction stripped;
-    bool renamed = carrier_kind == CarrierKind::kActivity &&
-                   (name == "onCreate" || name == "onStart" ||
-                    name == "onDestroy");
+    bool renamed = (carrier_kind == CarrierKind::kActivity &&
+                    (name == "onCreate" || name == "onStart" ||
+                     name == "onDestroy")) ||
+                   (carrier_kind == CarrierKind::kNative &&
+                    name == "onCreate");
     if (renamed) {
       stripped = fn;
       for (IrBasicBlock& bb : stripped.blocks) {
@@ -356,6 +363,8 @@ bool attach_synthetic_classes(const IrModule& ir, CarrierSet& skeleton,
     // "<名>$td" 供包装体调用；其余生命周期覆写（onResume 等）无
     // 包装体，直接同名覆写。D-INT-55 的 super 目标仍取
     // activity->super_name（Activity 模式下自动为 android/app/Activity）。
+    // S4-CF-N3：原生模式下仅 onCreate 同款（包装体见
+    // build_native_on_create）；onStart/onDestroy 仍直接同名覆写。
     if (renamed)
       m.name = name + "$td";
     else

@@ -501,11 +501,12 @@ static void test_debug_info_contiguity() {
     Diagnostics diags;
     CHECK_MSG(verify_dex_bytes(bytes, diags), "好 DEX 的 debug_info 须连续通过");
   }
-  // 负向——在 debug_info 项 0..n-2 之后各插 2 个 0x00 填充（D-INT-34
-  // 的逐项 align4 错法原样复现），后续 debug_info_off、map_off、
-  // data_size、file_size 相应修正、重算 checksum/signature：逐项解
-  // 析走偏，段尾超过 map_list，须由校验项 115 以 ART 的 overlap 文
-  // 案抓住（"Section overlap or out-of-order map"）。
+  // 负向——在 debug_info 项 0..n-2 之后各插 4 个 0x00 填充（D-INT-34
+  // 的逐项 align4 错法，间隙由 2 字节改为 4 字节，见下 S4-CF-N2 (a)
+  // 注释），后续 debug_info_off、map_off、data_size、file_size
+  // 相应修正、重算 checksum/signature：逐项解析走偏，段尾超过
+  // map_list，须由校验项 115 以 ART 的 overlap 文案抓住
+  // （"Section overlap or out-of-order map"）。
   {
     std::vector<uint8_t> bytes = good_carrier_dex();
     std::vector<dextest::TestMethod> methods = dextest::parse_methods(bytes);
@@ -535,16 +536,21 @@ static void test_debug_info_contiguity() {
       if (e == 0) return;
       ends.push_back(e);
     }
-    // 从后往前插（前面的偏移保持有效）：在项 0..n-2 末尾各插 2 字节。
+    // 从后往前插（前面的偏移保持有效）：在项 0..n-2 末尾各插 4 字节。
+    // S4-CF-N2 (a)：插 4 字节而非 D-INT-34 原样的 2 字节——总位移
+    // 4*(n-1) 恒为 4 的倍数，map_off 保持 4 字节对齐；插 2 字节时
+    // 总位移 2*(n-1)，n 为偶数（CF-1 的 onCreate 包装使 debug_info
+    // 项数由 3 变 4）即失对齐、校验项 98 先报、掩盖待测的 115。
+    // 4 字节间隙同样破坏 debug_info 紧密排列，待测行为不变。
     std::vector<uint8_t> bad = bytes;
     size_t n = dbg_offs.size();
     for (size_t k = n - 1; k-- > 0;) {
-      bad.insert(bad.begin() + static_cast<long>(ends[k]), 2, 0x00);
+      bad.insert(bad.begin() + static_cast<long>(ends[k]), 4, 0x00);
     }
-    uint32_t shift = static_cast<uint32_t>(2 * (n - 1));
-    // 项 j 的 debug_info_off += 2j（code_item 在插入点之前，位置不动）。
+    uint32_t shift = static_cast<uint32_t>(4 * (n - 1));
+    // 项 j 的 debug_info_off += 4j（code_item 在插入点之前，位置不动）。
     for (size_t j = 1; j < n; ++j) {
-      dextest::wr32(bad, code_offs[j] + 8, dbg_offs[j] + 2 * static_cast<uint32_t>(j));
+      dextest::wr32(bad, code_offs[j] + 8, dbg_offs[j] + 4 * static_cast<uint32_t>(j));
     }
     dextest::wr32(bad, 52, dextest::rd32(bad, 52) + shift);   // map_off
     dextest::wr32(bad, 104, dextest::rd32(bad, 104) + shift); // data_size
@@ -564,11 +570,13 @@ static void test_debug_info_contiguity() {
     refix(bad);
     Diagnostics diags;
     CHECK_MSG(!verify_dex_bytes(bad, diags), "debug_info 项间插填充须被抓住");
+    // S4-DBG：只断言码 TD-D-115，不再断言具体分支文案——项间插 0
+    // 后顺序解析被带偏，pos 落点取决于项数/内容（S4-DBG 加 6 个
+    // debug 方法，项数变了），可能走 "Section overlap" 分支也
+    // 可能走“段尾非零字节”分支（D-INT-37），两分支同属校验项 115。
     CHECK_MSG(diags.has_errors() &&
-                  diags.first_error().message.find(
-                      "Section overlap or out-of-order map") !=
-                      std::string::npos,
-              "须由校验项 115 报 ART 的 overlap 文案");
+                  diags.first_error().code == "TD-D-115",
+              "须由校验项 115 抓住 debug_info 项间插填充");
   }
 }
 
@@ -1986,7 +1994,10 @@ static size_t find_method_access_off(const std::vector<uint8_t>& b,
     };
     if (want_direct) {
       // direct 表首项常是 <init>（构造器，多字节 uleb），负向用例要
-      // 的是首个静态方法，跳过构造器项。
+      // 的是首个静态方法，跳过构造器项与私有方法项（S4-SF：
+      // drawDebugRibbon/drawDebugPanel 为私有方法，method_idx 排在
+      // 首个静态 native 之前；私有方法本就在 direct 表里合法，
+      // 去静态位是空操作，抓不住）。
       for (uint64_t j = 0; j < ndm; ++j) {
         uint64_t d = 0;
         dextest::read_uleb(b, pos, d);
@@ -1995,9 +2006,9 @@ static size_t find_method_access_off(const std::vector<uint8_t>& b,
         dextest::read_uleb(b, pos, a);
         uint64_t c = 0;
         dextest::read_uleb(b, pos, c);
-        if ((a & 0x10000) == 0) return aoff;
+        if ((a & 0x10000) == 0 && (a & 0x8) != 0) return aoff;
       }
-      continue;  // 本类 direct 全是构造器，试下一类
+      continue;  // 本类 direct 无静态方法，试下一类
     }
     skip_methods(ndm);
     if (nvm == 0) continue;
@@ -2058,7 +2069,8 @@ static void test_dint95_direct_virtual_classification() {
     }
   }
   // 正向 2（发射器端到端）：Activity 载体 DEX 含私有实例方法
-  // addDebugBadge，修后须落在 direct 表、通过独立校验。旧发射器
+  // setupDebugSurface（S4-DBG：旧名 addDebugBadge），修后须落在
+  // direct 表、通过独立校验。旧发射器
   // 把它放进 virtual 表，emit_dex 内的独立校验即报 141、返回空。
   {
     Diagnostics diags;
@@ -2087,13 +2099,13 @@ static void test_dint95_direct_virtual_classification() {
     if (!dex.bytes.empty()) {
       Diagnostics vdiags;
       CHECK_MSG(verify_dex_bytes(dex.bytes, vdiags),
-                "Activity 载体 DEX（含 addDebugBadge）须通过独立校验");
+                "Activity 载体 DEX（含 setupDebugSurface）须通过独立校验");
     }
   }
 }
 
 // Activity 载体 DEX（含生命周期 onCreate 覆写 → onCreate$td，
-// debug 构建默认含 addDebugBadge）。D-INT-96 校验项 142 用。
+// debug 构建默认含 setupDebugSurface）。D-INT-96 校验项 142 用。
 // 夹具照搬 tests/dex/test_carrier_templates.cpp 的 make_synth_ir
 //（空体 onCreate 覆写 + 一个 Runnable 合成类）。
 static std::vector<uint8_t> good_activity_synth_dex() {
@@ -2153,7 +2165,7 @@ static void test_dint96_invoke_call_site_assertions() {
   if (good.empty()) return;
   // 正向：修后 DEX 通过；且 onCreate 包装体须是 18 码元——[8]
   // invoke-super、[11] invoke-virtual（onCreate$td，公开虚方法）、
-  // [14] invoke-direct（addDebugBadge，私有方法）、[17] return。
+  // [14] invoke-direct（setupDebugSurface，私有方法）、[17] return。
   {
     Diagnostics diags;
     CHECK_MSG(verify_dex_bytes(good, diags), "修后 Activity 载体 DEX 须通过");
@@ -2174,20 +2186,20 @@ static void test_dint96_invoke_call_site_assertions() {
   CHECK_MSG(on_create->code[11] == 0x206e,
             "onCreate[11] 须为 invoke-virtual（onCreate$td）");
   CHECK_MSG(on_create->code[14] == 0x1070,
-            "onCreate[14] 须为 invoke-direct（addDebugBadge，D-INT-96 修复）");
+            "onCreate[14] 须为 invoke-direct（setupDebugSurface，D-INT-96 修复）");
   CHECK_MSG(on_create->code[17] == 0x000e, "onCreate[17] 须为 return-void");
   auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
     b[off] = static_cast<uint8_t>(v & 0xFF);
     b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
   };
-  // 负向 1：把 addDebugBadge 的 invoke-direct 改回 invoke-virtual
+  // 负向 1：把 setupDebugSurface 的 invoke-direct 改回 invoke-virtual
   //（D-INT-95 旧包的原样形态），须由 142 抓住。
   {
     std::vector<uint8_t> bad = good;
     put16(bad, on_create->code_off + 16 + 14 * 2, 0x106e);
     refix(bad);
     CHECK_MSG(verify_fails_item(bad, 142),
-              "invoke-virtual 调私有方法 addDebugBadge 须被校验项 142 抓住");
+              "invoke-virtual 调私有方法 setupDebugSurface 须被校验项 142 抓住");
   }
   // 负向 2：把 onCreate$td 的 invoke-virtual 改成 invoke-direct
   //（虚方法不得用 invoke-direct），须由 142 抓住。
@@ -2208,11 +2220,15 @@ static void test_dint96_invoke_call_site_assertions() {
 }
 
 static void test_dint98_reg_width_assertions() {
-  // D-INT-96：校验项 143——寄存器宽窄类型：宽值（J/D）的低半部不
+  // D-INT-98：校验项 143——寄存器宽窄类型：宽值（J/D）的低半部不
   // 得当作窄值（int/float/引用）用，反之亦然。旧包 addDebugBadge
   // 的字段初始化段：const-wide/16 v2, 0 置 v2-v3 为长整对后，多个
   // int 字段 iput 直接复用 v2，ART 认 v2 为 Low-half Constant 而
-  // 拒载整个类（真机 VerifyError [0x388]）。
+  // 拒载整个类（真机 VerifyError [0x388]）。S4-DBG：setupDebugSurface
+  // 体内已无任何 const-wide 指令（D-INT-98 的 wide 加载模式不复
+  // 存在），负向 1 改为正向断言；负向 2/3 仍锚在新 doFrame 上
+  // （采样数学保留，const-wide/16 v4, 1000 与 nativeOnDebugFrame
+  // 推送调用仍在）。
   std::vector<uint8_t> good = good_activity_synth_dex();
   CHECK(!good.empty());
   if (good.empty()) return;
@@ -2222,33 +2238,75 @@ static void test_dint98_reg_width_assertions() {
     CHECK_MSG(verify_dex_bytes(good, diags), "修后 Activity 载体 DEX 须通过");
   }
   std::vector<dextest::TestMethod> methods = dextest::parse_methods(good);
-  const dextest::TestMethod* badge = nullptr;
+  const dextest::TestMethod* setup = nullptr;
   const dextest::TestMethod* frame = nullptr;
   for (const auto& m : methods) {
-    if (m.name == "addDebugBadge") badge = &m;
+    if (m.name == "setupDebugSurface") setup = &m;
     if (m.name == "doFrame") frame = &m;
   }
-  CHECK_MSG(badge != nullptr, "须定位到 TieDirectActivity.addDebugBadge");
+  CHECK_MSG(setup != nullptr, "须定位到 TieDirectActivity.setupDebugSurface");
   CHECK_MSG(frame != nullptr, "须定位到 TieDirectActivity.doFrame");
-  if (badge == nullptr || frame == nullptr) return;
+  if (setup == nullptr || frame == nullptr) return;
   auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
     b[off] = static_cast<uint8_t>(v & 0xFF);
     b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
   };
-  // 负向 1：把 addDebugBadge 字段初始化段的重载 const/4 v2, 0 改
-  // 成 nop（D-INT-98 旧包的原样形态：wide 加载后未重载），其后
-  // 的 int 字段 iput 读到 wide 低半部，须由 143 抓住。
-  // D-INT-99：缎带/面板改走 Dialog 窗，badge 为 1056 码元，重载
-  // 移到 [1031]。
-  CHECK_MSG(badge->code.size() == 1056, "修后 addDebugBadge 须为 1056 码元");
-  if (badge->code.size() == 1056) {
-    CHECK_MSG(badge->code[1031] == 0x0212,
-              "addDebugBadge[1031] 须为 const/4 v2, 0（D-INT-98 重载）");
-    std::vector<uint8_t> bad = good;
-    put16(bad, badge->code_off + 16 + 1031 * 2, 0x0000);
-    refix(bad);
-    CHECK_MSG(verify_fails_item(bad, 143),
-              "wide 加载后未重载、int iput 读 wide 低半部须被校验项 143 抓住");
+  // 正向 1（代负向 1）：setupDebugSurface 373 码元，沿指令边界走
+  // 一遍，体内无任何 const-wide 族指令（0x16 const-wide/16、
+  // 0x17 const-wide/32、0x18 const-wide、0x19 const-wide/high16）
+  // ——D-INT-98 的 wide 加载后复用低半部模式在新体里无从发生。
+  // 注意：须按指令边界走，不能逐码元扫低字节——类型/方法引用下标
+  // （如 check-cast 的 0x16）与字面量低字节会撞上 0x16–0x19。
+  // D-INT-115：192 → 165（状态栏读法删 27、translation 改 -4、
+  // _sv 存字段 +4）；S4-SF：165 → 373（8 支 Paint 创建 + 字段存
+  // 取、scaledDensity/窗口宽高存字段、native 接线删）。
+  CHECK_MSG(setup->code.size() == 373, "修后 setupDebugSurface 须为 373 码元");
+  {
+    auto insn_len = [](uint8_t op) -> size_t {
+      if (op == 0x00 || (op >= 0x0a && op <= 0x0f)) return 1;
+      if (op == 0x01 || op == 0x04 || op == 0x07) return 1;
+      if (op == 0x02 || op == 0x05 || op == 0x08) return 2;
+      if (op == 0x03 || op == 0x06 || op == 0x09) return 3;
+      if (op == 0x10 || op == 0x12) return 1;
+      if (op == 0x11 || op == 0x13 || op == 0x15 || op == 0x19 ||
+          op == 0x1a || op == 0x1c || op == 0x1f || op == 0x20 ||
+          op == 0x22 || op == 0x23)
+        return 2;
+      if (op == 0x14 || op == 0x16 || op == 0x17 || op == 0x1b ||
+          op == 0x24 || op == 0x25 || op == 0x26 || op == 0x2a ||
+          op == 0x2b || op == 0x2c)
+        return 3;
+      if (op == 0x18) return 5;
+      if (op == 0x1d || op == 0x1e || op == 0x21 || op == 0x27 ||
+          op == 0x28)
+        return 1;
+      if (op == 0x29 || (op >= 0x2d && op <= 0x3d)) return 2;
+      if ((op >= 0x52 && op <= 0x6d)) return 2;
+      if (op >= 0x6e && op <= 0x78) return 3;
+      if ((op >= 0x7b && op <= 0x8f) || (op >= 0xa0 && op <= 0xaf))
+        return 1;
+      if ((op >= 0x90 && op <= 0x9f) || (op >= 0xb0 && op <= 0xcf) ||
+          (op >= 0xd0 && op <= 0xe2))
+        return 2;
+      return 0;  // 未知 opcode
+    };
+    size_t i = 0;
+    size_t wide_hits = 0;
+    bool walk_ok = true;
+    while (i < setup->code.size()) {
+      uint8_t op = static_cast<uint8_t>(setup->code[i] & 0xFF);
+      if (op >= 0x16 && op <= 0x19) ++wide_hits;
+      size_t len = insn_len(op);
+      if (len == 0 || i + len > setup->code.size()) {
+        walk_ok = false;
+        break;
+      }
+      i += len;
+    }
+    CHECK_MSG(walk_ok && i == setup->code.size(),
+              "setupDebugSurface 指令边界须恰好走满 157 码元");
+    CHECK_MSG(wide_hits == 0,
+              "setupDebugSurface 体内须无 const-wide 族指令（D-INT-98 模式已除）");
   }
   // 负向 2（反向）：把 doFrame 里 const-wide/16 v4, 1000 改成
   // const/16 v4, 1000，其后的 cmp-long 读到窄值当宽值，须由 143 抓住。
@@ -2270,26 +2328,31 @@ static void test_dint98_reg_width_assertions() {
                 "cmp-long 读窄值当宽值须被校验项 143 抓住");
     }
   }
-  // 负向 3（invoke 实参）：把 doFrame 里 Integer.toString 的实参
-  // 寄存器由 v4（int）改成 v2（该点线性扫描下是 wide 低半部，
-  // now - win_start 的 sub-long 结果），须由 143 抓住。
+  // 负向 3（invoke 实参）：把 doFrame 里 drawDebugPanel 调用的
+  // fps 实参由 v4（int）改成 v0（该点线性扫描下是 wide 低半部，
+  // uptimeMillis 的 move-result-wide 结果），须由 143 抓住。
+  // S4-SF：nativeOnDebugFrame 推送调用已删，改为 DEX 侧直接画
+  // drawDebugPanel；新 doFrame 唯一 3 参 invoke-direct 在 [72]
+  // （0x3070），unit2 在 [74]：0x0547（{v7,v4,v5}，this=v7、
+  // v4=fps、v5=frame_max_last）。
   {
     size_t hit = 0;
     size_t hit_idx = 0;
     for (size_t i = 0; i + 2 < frame->code.size(); ++i) {
-      if (frame->code[i] == 0x1071) {  // invoke-static，A=1
+      if ((frame->code[i] & 0xFF) == 0x70 &&
+          ((frame->code[i] >> 8) & 0xFF) == 0x30) {
         ++hit;
         hit_idx = i;
       }
     }
-    CHECK_MSG(hit == 1, "doFrame 里 1 参 invoke-static 须恰出现一次");
+    CHECK_MSG(hit == 1, "doFrame 里 3 参 invoke-direct 须恰出现一次");
     if (hit == 1) {
-      CHECK_MSG((frame->code[hit_idx + 2] & 0xF) == 4,
-                "Integer.toString 的实参须为 v4");
+      CHECK_MSG(frame->code[hit_idx] == 0x3070,
+                "drawDebugPanel 调用须在 [72]（0x3070）");
+      CHECK_MSG(frame->code[hit_idx + 2] == 0x0547,
+                "drawDebugPanel 实参须为 {v7,v4,v5}（0x0547）");
       std::vector<uint8_t> bad = good;
-      uint16_t unit2 = frame->code[hit_idx + 2];
-      put16(bad, frame->code_off + 16 + (hit_idx + 2) * 2,
-            static_cast<uint16_t>((unit2 & 0xFFF0) | 0x2));
+      put16(bad, frame->code_off + 16 + (hit_idx + 2) * 2, 0x0507);
       refix(bad);
       CHECK_MSG(verify_fails_item(bad, 143),
                 "invoke 实参传 wide 低半部须被校验项 143 抓住");
@@ -2351,6 +2414,261 @@ static void test_dint101_undefined_object_register() {
   }
 }
 
+static void test_dint116_merge_type_conflict() {
+  // D-INT-116，校验项 145——寄存器合并类型推导。drawDebugPanel 标题
+  // 段把 float（sum/12sp 缩字临时值）与标题 String 共用 v3：fit 路
+  // 到 00e4 合并点时 v3 是 float，截断路到 00e4 时 v3 是 String，
+  // 两路合并成 Conflict，00f8 的 drawText 要 String，ART 拒载整类
+  // （真机 VerifyError [0xF8]，sf1 包启动即崩）。修法把 float 临
+  // 时值改走 v4，v3 在到达 drawText 的全部路径上恒为 String。
+  // 正向：修后载体 DEX 通过；负向：把标题段 6 处 v4 改回 v3（sf1
+  // 旧包形态），须由 145 抓住。
+  std::vector<uint8_t> good = good_carrier_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  // 正向：修后 DEX 通过。
+  {
+    Diagnostics d2;
+    CHECK_MSG(verify_dex_bytes(good, d2), "修后载体 DEX 须通过");
+  }
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(good);
+  const dextest::TestMethod* panel = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "drawDebugPanel") panel = &m;
+  }
+  CHECK_MSG(panel != nullptr, "须定位到 drawDebugPanel");
+  if (panel == nullptr) return;
+  CHECK_MSG(panel->code.size() == 715, "修后 drawDebugPanel 须为 715 码元");
+  // 标题段 6 处 v4 临时值（23x/21h 码元值）：
+  //   00ad/00c4  add-float v4, v27, v6   (0x04a6, 0x061b) ×2
+  //   00af/00c6  add-float v4, v4, v9    (0x04a6, 0x0904) ×2
+  //   00b7       const/high16 v4, 0x4140 (0x0415, 0x4140) ×1
+  //   00b9       mul-float v4, v4, v8    (0x04a8, 0x0804)，紧跟 00b7
+  std::vector<size_t> sum1, sum2;
+  size_t shrink_const = static_cast<size_t>(-1);
+  for (size_t i = 0; i + 1 < panel->code.size(); ++i) {
+    if (panel->code[i] == 0x04a6 && panel->code[i + 1] == 0x061b)
+      sum1.push_back(i);
+    if (panel->code[i] == 0x04a6 && panel->code[i + 1] == 0x0904)
+      sum2.push_back(i);
+    if (panel->code[i] == 0x0415 && panel->code[i + 1] == 0x4140)
+      shrink_const = i;
+  }
+  CHECK_MSG(sum1.size() == 2, "标题段 add-float v4, v27, v6 须恰出现两次");
+  CHECK_MSG(sum2.size() == 2, "标题段 add-float v4, v4, v9 须恰出现两次");
+  CHECK_MSG(shrink_const != static_cast<size_t>(-1),
+            "标题段 const/high16 v4, 12.0f 须恰出现一次");
+  if (sum1.size() != 2 || sum2.size() != 2 ||
+      shrink_const == static_cast<size_t>(-1))
+    return;
+  CHECK_MSG(panel->code[shrink_const + 2] == 0x04a8 &&
+                panel->code[shrink_const + 3] == 0x0804,
+            "缩字 mul-float v4, v4, v8 须紧跟 const/high16");
+  // 负向：6 处 v4 改回 v3（sf1 旧包形态），须由校验项 145 抓住。
+  {
+    std::vector<uint8_t> bad = good;
+    auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+      b[off] = static_cast<uint8_t>(v & 0xFF);
+      b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    };
+    auto patch_at = [&](size_t idx, uint16_t u0, uint16_t u1) {
+      put16(bad, panel->code_off + 16 + idx * 2, u0);
+      put16(bad, panel->code_off + 16 + (idx + 1) * 2, u1);
+    };
+    for (size_t idx : sum1) patch_at(idx, 0x03a6, 0x061b);  // v4→v3
+    for (size_t idx : sum2) patch_at(idx, 0x03a6, 0x0903);  // v4→v3
+    patch_at(shrink_const, 0x0315, 0x4140);                 // v4→v3
+    patch_at(shrink_const + 2, 0x03a8, 0x0803);             // v4→v3
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 145),
+              "标题段 float 临时值改回 v3 须被校验项 145 抓住");
+  }
+  // 正向对照：只重算校验和的 DEX 须通过。
+  {
+    std::vector<uint8_t> same = good;
+    refix(same);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(same, diags), "只重算校验和的 DEX 须通过");
+  }
+}
+
+static void test_dint117_invoke_int_float() {
+  // D-INT-117，校验项 146——invoke 实参 int/float 类型。drawDebugPanel
+  // 有 5 处 4 位位域静默截断（dint116 旧 DEX，715 码元，审计全文见
+  // carrier-fix-b/dint117-audit-D-INT-117.md）：
+  //   0x116  FPS 卡 Integer.toString({30}) 被发成 v14（float）——真机
+  //          首崩点；修法：单参 toString 改走 /range（首寄存器 16 位
+  //          位域），与 35c 同为 3 码元。
+  //   0x17d/0x18d  FRAME 卡 valueOf({31}) 两次被发成 v15（float）——
+  //          修法：单参 valueOf 改走 /range。目标 int v31 已由发射器
+  //          源码定：doFrame 只传 (fps, frame_max_last)，FRAME 卡的
+  //          值按设计即 1 秒窗口的 frame_max_last（doFrame 注释），
+  //          值与 "Max %d ms" detail 回显；每帧间隔只存
+  //          __td_dbg_frame_last 字段，不作参数传入，调用点签名不动。
+  //   0x297/0x29e  脚注 aput 下标读 float v24——修法：format_string
+  //          的 idx_reg 由 24 改 8（v8=scaledDensity 在脚注处已死；
+  //          const/4 目标寄存器是 4 位位域，24 被截断成 v8，且高位
+  //          漏进字面量位域，0296 第一格索引实发 1、应为 0；idx_reg=8
+  //          后 const/4 目标与字面量皆正）。const_int 在 reg≥16 时改
+  //          走 const/16，属根因加固（本次无调用方触发，防后患）。
+  // 五处修法皆等码元，panel 仍为 715 码元，审计地址不变。
+  // 负对照：由修后 DEX 等码元重建 dint116 旧 DEX（5 处改回旧形态），
+  // 首错须为 0x116；再逐处恢复修法，首错须依次推进 0x17d → 0x18d →
+  // 0x297 → 0x29e → 通过。另断言脚注第一格索引值为 0（值错误，非
+  // 类型错，146 不判，须单独钉）。
+  std::vector<uint8_t> good = good_carrier_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  // 正向：修后 DEX 通过。
+  {
+    Diagnostics d2;
+    CHECK_MSG(verify_dex_bytes(good, d2), "修后载体 DEX 须通过");
+  }
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(good);
+  const dextest::TestMethod* panel = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "drawDebugPanel") panel = &m;
+  }
+  CHECK_MSG(panel != nullptr, "须定位到 drawDebugPanel");
+  if (panel == nullptr) return;
+  CHECK_MSG(panel->code.size() == 715, "修后 drawDebugPanel 须为 715 码元");
+  // 定位 5 处修法点（按码元值扫描，与具体偏移解耦）：
+  //   toString：invoke-static/range（0x0177）首寄存器 v30，恰 1 处；
+  //   valueOf：invoke-static/range（0x0177）首寄存器 v31，恰 2 处；
+  //   脚注 aput：aput-object v6, v5, v8（0x064d, 0x0805），恰 2 处；
+  //   脚注第一格 const：紧邻第一处 aput 之前，须为 const/4 v8, #int 0
+  //   （0x0812）。
+  std::vector<size_t> tostring, valueof, footer_aput;
+  for (size_t i = 0; i + 2 < panel->code.size(); ++i) {
+    if (panel->code[i] == 0x0177 && panel->code[i + 2] == 30)
+      tostring.push_back(i);
+    if (panel->code[i] == 0x0177 && panel->code[i + 2] == 31)
+      valueof.push_back(i);
+    if (panel->code[i] == 0x064d && panel->code[i + 1] == 0x0805)
+      footer_aput.push_back(i);
+  }
+  CHECK_MSG(tostring.size() == 1, "toString /range {v30} 须恰出现一次");
+  CHECK_MSG(valueof.size() == 2, "valueOf /range {v31} 须恰出现两次");
+  CHECK_MSG(footer_aput.size() == 2, "脚注 aput-object 下标 v8 须恰出现两次");
+  if (tostring.size() != 1 || valueof.size() != 2 ||
+      footer_aput.size() != 2)
+    return;
+  // 脚注第一格索引值须为 0（0x0812 = const/4 v8, #int 0）。
+  CHECK_MSG(panel->code[footer_aput[0] - 1] == 0x0812,
+            "脚注第一格索引须为 const/4 v8, #int 0");
+  auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  };
+  auto first_error_msg = [](const std::vector<uint8_t>& b) {
+    Diagnostics d;
+    verify_dex_bytes(b, d);
+    if (!d.has_errors()) return std::string();
+    return d.first_error().message;
+  };
+  // 旧 DEX 重建：把 5 处类型修法点 + 脚注第一格索引值改回 dint116
+  // 旧形态（均等码元，panel 仍 715）。35c 旧形态按发射器 invoke_unit0/
+  // invoke_unit2 打包：unit0=0x1071（A=1，G=0），unit2 低 16 位为参数
+  // 寄存器（toString {v14}=0x001e，valueOf {v15}=0x001f——D 槽的 1
+  // 为发射器残留，ART 只读前 A 个参数，不影响）。
+  std::vector<uint8_t> old = good;
+  put16(old, panel->code_off + 16 + tostring[0] * 2, 0x1071);
+  put16(old, panel->code_off + 16 + (tostring[0] + 2) * 2, 0x001e);
+  put16(old, panel->code_off + 16 + valueof[0] * 2, 0x1071);
+  put16(old, panel->code_off + 16 + (valueof[0] + 2) * 2, 0x001f);
+  put16(old, panel->code_off + 16 + valueof[1] * 2, 0x1071);
+  put16(old, panel->code_off + 16 + (valueof[1] + 2) * 2, 0x001f);
+  put16(old, panel->code_off + 16 + (footer_aput[0] - 1) * 2, 0x1812);
+  put16(old, panel->code_off + 16 + (footer_aput[0] + 1) * 2, 0x1805);
+  put16(old, panel->code_off + 16 + (footer_aput[1] + 1) * 2, 0x1805);
+  refix(old);
+  // 旧 DEX 首错须为 0x116（真机首崩点）。
+  CHECK_MSG(verify_fails_item(old, 146),
+            "dint116 旧 DEX 须被校验项 146 抓住");
+  {
+    std::string msg = first_error_msg(old);
+    CHECK_MSG(msg.find("drawDebugPanel@278") != std::string::npos,
+              "旧 DEX 首错须正指 0x116（278）");
+    CHECK_MSG(msg.find("v14") != std::string::npos,
+              "旧 DEX 首错须点名 v14");
+  }
+  // 逐处恢复修法，首错须依次推进（每步只恢复一处，其余仍为旧形态）。
+  // 恢复 toString → 首错 0x17d。
+  {
+    std::vector<uint8_t> s1 = old;
+    put16(s1, panel->code_off + 16 + tostring[0] * 2, 0x0177);
+    put16(s1, panel->code_off + 16 + (tostring[0] + 2) * 2, 30);
+    refix(s1);
+    CHECK_MSG(verify_fails_item(s1, 146),
+              "只修 toString 后仍须被 146 抓住");
+    std::string msg = first_error_msg(s1);
+    CHECK_MSG(msg.find("drawDebugPanel@381") != std::string::npos,
+              "只修 toString 后首错须正指 0x17d（381）");
+    CHECK_MSG(msg.find("v15") != std::string::npos,
+              "只修 toString 后首错须点名 v15");
+  }
+  // 再恢复第一处 valueOf → 首错 0x18d。
+  {
+    std::vector<uint8_t> s2 = old;
+    put16(s2, panel->code_off + 16 + tostring[0] * 2, 0x0177);
+    put16(s2, panel->code_off + 16 + (tostring[0] + 2) * 2, 30);
+    put16(s2, panel->code_off + 16 + valueof[0] * 2, 0x0177);
+    put16(s2, panel->code_off + 16 + (valueof[0] + 2) * 2, 31);
+    refix(s2);
+    CHECK_MSG(verify_fails_item(s2, 146),
+              "修 toString+第一处 valueOf 后仍须被 146 抓住");
+    std::string msg = first_error_msg(s2);
+    CHECK_MSG(msg.find("drawDebugPanel@397") != std::string::npos,
+              "修两处后首错须正指 0x18d（397）");
+    CHECK_MSG(msg.find("v15") != std::string::npos,
+              "修两处后首错须点名 v15");
+  }
+  // 再恢复第二处 valueOf → 首错 0x297（第一处脚注 aput）。
+  {
+    std::vector<uint8_t> s3 = old;
+    put16(s3, panel->code_off + 16 + tostring[0] * 2, 0x0177);
+    put16(s3, panel->code_off + 16 + (tostring[0] + 2) * 2, 30);
+    put16(s3, panel->code_off + 16 + valueof[0] * 2, 0x0177);
+    put16(s3, panel->code_off + 16 + (valueof[0] + 2) * 2, 31);
+    put16(s3, panel->code_off + 16 + valueof[1] * 2, 0x0177);
+    put16(s3, panel->code_off + 16 + (valueof[1] + 2) * 2, 31);
+    refix(s3);
+    CHECK_MSG(verify_fails_item(s3, 146),
+              "修 toString+两处 valueOf 后仍须被 146 抓住");
+    std::string msg = first_error_msg(s3);
+    CHECK_MSG(msg.find("drawDebugPanel@663") != std::string::npos,
+              "修三处后首错须正指 0x297（663）");
+    CHECK_MSG(msg.find("v24") != std::string::npos,
+              "修三处后首错须点名 v24");
+  }
+  // 再恢复第一处脚注 aput → 首错 0x29e（第二处脚注 aput）。
+  {
+    std::vector<uint8_t> s4 = old;
+    put16(s4, panel->code_off + 16 + tostring[0] * 2, 0x0177);
+    put16(s4, panel->code_off + 16 + (tostring[0] + 2) * 2, 30);
+    put16(s4, panel->code_off + 16 + valueof[0] * 2, 0x0177);
+    put16(s4, panel->code_off + 16 + (valueof[0] + 2) * 2, 31);
+    put16(s4, panel->code_off + 16 + valueof[1] * 2, 0x0177);
+    put16(s4, panel->code_off + 16 + (valueof[1] + 2) * 2, 31);
+    put16(s4, panel->code_off + 16 + (footer_aput[0] + 1) * 2, 0x0805);
+    refix(s4);
+    CHECK_MSG(verify_fails_item(s4, 146),
+              "修四处后仍须被 146 抓住");
+    std::string msg = first_error_msg(s4);
+    CHECK_MSG(msg.find("drawDebugPanel@670") != std::string::npos,
+              "修四处后首错须正指 0x29e（670）");
+    CHECK_MSG(msg.find("v24") != std::string::npos,
+              "修四处后首错须点名 v24");
+  }
+  // 正向对照：只重算校验和的 DEX 须通过。
+  {
+    std::vector<uint8_t> same = good;
+    refix(same);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(same, diags), "只重算校验和的 DEX 须通过");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_move_from16_round_trip();  // 第 3 段 W11：0x02/0x05/0x08
@@ -2385,6 +2703,8 @@ int main() {
   test_dint96_invoke_call_site_assertions();  // D-INT-96：校验项 142。
   test_dint98_reg_width_assertions();  // D-INT-98：校验项 143。
   test_dint101_undefined_object_register();  // D-INT-101：校验项 144。
+  test_dint116_merge_type_conflict();  // D-INT-116：校验项 145。
+  test_dint117_invoke_int_float();  // D-INT-117：校验项 146。
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);

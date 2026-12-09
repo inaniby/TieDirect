@@ -318,6 +318,127 @@ def check_code_a_demo(work):
             return fail(f"code-a-demo DEX 缺标识 {want}")
     print(f"code-a-demo DEX：{len(strs)} 个字符串，含 $code$0/$code$1、"
           f"onCreate、setTitle、run；.so：{so}")
+    # S4-CF-N2 (a)：原生载体 onCreate 包装——DEX 方法表须含
+    # Window.takeSurface(SurfaceHolder$Callback2;)V 引用（新方法引用，
+    # 修前全仓 0 次）与 takeSurface 字符串。
+    triples = {(c, n, pr)
+               for (c, n, pr, _f) in dex_method_table(dex_bytes)}
+    if ("Landroid/view/Window;", "takeSurface",
+            "(Landroid/view/SurfaceHolder$Callback2;)V") not in triples:
+        return fail("code-a-demo DEX 缺 takeSurface 方法引用：原生 "
+                    "onCreate 包装未生成")
+    if "takeSurface" not in strs:
+        return fail("code-a-demo DEX 缺 takeSurface 字符串")
+    # D-INT-111：与探针 APK 的 DEX 方法引用逐项比对——探针 DEX
+    # （javac 产出、真机已证能画）是框架方法签名的权威；CF-1 初版
+    # 写成 Window$Callback2，启动即 NoSuchMethodError。另断言错误
+    # 类型在 DEX 字符串表里不存在。
+    probe = os.path.expanduser(
+        "~/workspace/takesurface-probe/takesurface-probe.apk")
+    if not os.path.exists(probe):
+        print("E2E BLOCKED：找不到探针 APK "
+              "~/workspace/takesurface-probe/takesurface-probe.apk，"
+              "takeSurface 探针比对未执行。")
+        return 2
+    try:
+        pz = zipfile.ZipFile(probe)
+        probe_triples = {(c, n, pr)
+                         for (c, n, pr, _f) in
+                         dex_method_table(pz.read("classes.dex"))}
+    except Exception as e:
+        return fail(f"探针 APK 读失败：{e}")
+    want = ("Landroid/view/Window;", "takeSurface",
+            "(Landroid/view/SurfaceHolder$Callback2;)V")
+    if want not in probe_triples:
+        return fail("探针 DEX 缺 takeSurface(SurfaceHolder$Callback2) "
+                    "引用：探针包异常，先核对探针")
+    if want not in triples:
+        return fail("code-a-demo DEX 的 takeSurface 引用与探针不一致")
+    if any("Window$Callback2" in s for s in strs):
+        return fail("code-a-demo DEX 含错误类型 Window$Callback2："
+                    "D-INT-111 回归")
+    print("code-a-demo DEX（D-INT-111）：takeSurface 引用与探针逐项"
+          "一致，无 Window$Callback2 残留")
+    # S4-CF-N4 (b)：原生载体 onCreate 包装——DEX 方法表须含
+    # Window.takeInputQueue(InputQueue$Callback;)V 引用（新方法引用）
+    # 与 takeInputQueue 字符串；错误形态 Window$Callback 不得出现
+    # （负面对照：把参数写错时本处失败）。
+    if ("Landroid/view/Window;", "takeInputQueue",
+            "(Landroid/view/InputQueue$Callback;)V") not in triples:
+        return fail("code-a-demo DEX 缺 takeInputQueue 方法引用：原生 "
+                    "onCreate 包装未加 (b) 释放")
+    if "takeInputQueue" not in strs:
+        return fail("code-a-demo DEX 缺 takeInputQueue 字符串")
+    if any("Window$Callback" in s for s in strs):
+        return fail("code-a-demo DEX 含错误类型 Window$Callback："
+                    "takeInputQueue 参数写错")
+    print("code-a-demo DEX（CF-4）：含 takeInputQueue 方法引用，无 "
+          "Window$Callback 残留")
+    # S4-CF-N3：onCreate$td 体内不得含 invoke-super（改名剥离；
+    # 否则第二次 NativeActivity.onCreate 重注册 takeSurface(this)），
+    # onCreate 包装体须含 takeSurface 与 onCreate$td 调用——须真实
+    # dexdump -d 核对（D-75 同款，不只信字符串表）。
+    dexdump = find_dexdump()
+    if not dexdump:
+        print("E2E BLOCKED：找不到 dexdump（TIECC_DEXDUMP / 内置回退 / "
+              "PATH 均无），code-a-demo onCreate$td invoke-super 核对"
+              "未执行。")
+        return 2
+    with open(os.path.join(work, "code-a.dex"), "wb") as f:
+        f.write(dex_bytes)
+    p = subprocess.run([dexdump, "-d", os.path.join(work, "code-a.dex")],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    if p.returncode != 0:
+        return fail(f"code-a-demo dexdump 退出码 {p.returncode}："
+                    f"{p.stderr[:500]}")
+    block = d75_activity_block(p.stdout)
+    if block is None:
+        return fail("code-a-demo DEX 里找不到 TieDirectActivity 类")
+    td = dex_method_section(block, "onCreate$td")
+    if td is None:
+        return fail("code-a-demo DEX 缺 onCreate$td 方法：原生用户体"
+                    "未改名")
+    if "invoke-super" in td:
+        return fail("code-a-demo onCreate$td 仍含 invoke-super：改名剥离"
+                    "未生效，第二次 NativeActivity.onCreate 会重注册 "
+                    "takeSurface(this)")
+    wrap = dex_method_section(block, "onCreate")
+    if wrap is None:
+        return fail("code-a-demo DEX 缺 onCreate 包装方法")
+    if "takeSurface" not in wrap:
+        return fail("code-a-demo onCreate 包装体不含 takeSurface 调用")
+    if "onCreate$td" not in wrap:
+        return fail("code-a-demo onCreate 包装体不含 onCreate$td 调用")
+    if "takeInputQueue" not in wrap:
+        return fail("code-a-demo onCreate 包装体不含 takeInputQueue 调用")
+    # S4-CF-N4 (b)：dispatch 覆写须在原生载体上（体见
+    # build_dispatch_method：native → if-nez → super），super 目标
+    # 为 NativeActivity；两个 native 声明须为 0x0109。
+    for name, event, native in (
+            ("dispatchTouchEvent", "Landroid/view/MotionEvent;",
+             "nativeOnTouchEvent"),
+            ("dispatchKeyEvent", "Landroid/view/KeyEvent;",
+             "nativeOnKeyEvent")):
+        sec = dex_method_section(block, name)
+        if sec is None:
+            return fail(f"code-a-demo DEX 缺 {name} 方法：原生载体"
+                        "未加 (b) dispatch 覆写")
+        if "invoke-super" not in sec or "NativeActivity" not in sec:
+            return fail(f"code-a-demo {name} 体不含到 NativeActivity 的 "
+                        "invoke-super：super 目标不对")
+        if native not in sec:
+            return fail(f"code-a-demo {name} 体不调 {native}")
+        if not re.search(
+                r"name\s+: '" + native + r"'\n\s+type\s+: "
+                r"'\(J" + re.escape(event) + r"\)Z'\n\s+access\s+: 0x0109",
+                block):
+            return fail(f"code-a-demo DEX 缺 {native} native 声明 "
+                        "(0x0109)")
+    print("code-a-demo DEX（CF-4）：含 takeInputQueue 方法引用；"
+          "onCreate 包装体含 takeSurface + takeInputQueue + onCreate$td 调用；"
+          "onCreate$td 无 invoke-super；dispatch ×2（super → NativeActivity）"
+          "+ native 声明 ×2（0x0109）在")
     return 0
 
 
@@ -388,20 +509,28 @@ def check_webview_demo(work):
                  # 监听器方法；getInsets/setTranslationY/requestApplyInsets/
                  # setOnApplyWindowInsetsListener 是调用链；statusBars/
                  # captionBar 是掩码（`|` 位运算）。
-                 # D-INT-95：debug 标识——debug 构建的 DEX 含
-                 # addDebugBadge 方法与 "DEBUG" 字符串（右上角缎带）。
-                 # D-INT-97：缎带重做为斜向红缎带 + 点按展开指标面板：
-                 # onClick（点缎带切换面板）与 doFrame（Choreographer
-                 # 帧采样）是三回调的另两项，setRotation 画 +45° 缎带，
-                 # "TieDirect Performance" 是面板标题。
-                 # D-INT-99：缎带/面板改走两个透明 Dialog 窗（盖在
-                 # 标题栏之上）：requestWindowFeature（去标题）、
-                 # setDimAmount（不压暗底层）、setBackgroundDrawable
-                 # （透明背景）、dismiss（点缎带收起面板窗、
-                 # onDestroy dismiss 两窗）、dismissDebugDialogs
-                 # （onDestroy 调的防漏窗 helper）。onApplyWindowInsets
-                 # 等 insets 串仍由 D-INT-94 的 WebView 自身监听器
-                 # （网页演示$3）提供，debug 缎带已不再用 insets。
+                 # S4-DBG：debug 标识改走统一 SurfaceView（设计稿
+                 # stage4/STAGE4-DBG-SURFACE-DESIGN.md §10/§12.1）：
+                 # setupDebugSurface（取代 addDebugBadge）建两块
+                 # SurfaceView（缎带 86×86dp + 面板 288×208dp），
+                 # setZOrderOnTop + TRANSLUCENT；载体类实现
+                 # SurfaceHolder$Callback（surfaceCreated/Changed/
+                 # Destroyed 是载体类的回调方法，不再转发 native）；
+                 # onClick 调 DEX 侧 drawDebugPanel 切换面板展开，
+                 # doFrame 每秒推 nativeOnDebugLog 诊断行；缎带文字
+                 # 与面板文字由 DEX 侧 Canvas/Paint 系统字体画（S4-SF），
+                 # 故 DEX 里有 "DEBUG" / "TieDirect Performance" 串
+                 # （系统字体轮起又回 DEX 字符串表）与展开标志字段
+                 # __td_dbg_expanded，不再有 Dialog 相关串
+                 # （requestWindowFeature/ setDimAmount/
+                 # setBackgroundDrawable/dismiss/ dismissDebugDialogs）
+                 # 与 setRotation（旋转改 DEX 整数数学）。7 个旧 debug
+                 # native（nativeOnDebugSetup / SurfaceCreated /
+                 # SurfaceChanged / SurfaceDestroyed / Frame / Toggle /
+                 # IsExpanded）S4-SF 已全删，只留 nativeOnDebugLog
+                 # 一个日志转发，见下 gone 表。onApplyWindowInsets 等
+                 # insets 串仍由 D-INT-94 的 WebView 自身监听器
+                 # （网页演示$3）提供。
                  # D-75 H4：UI 恢复唤醒接线（Activity 载体）：
                  # nativeOnUiResume（native 方法）与 __td_ui_handler
                  # （Handler 字段）；Runnable 接口与 run()V 的形态
@@ -410,14 +539,31 @@ def check_webview_demo(work):
                  # 全表搜会串味）。
                  "onApplyWindowInsets", "getInsets", "setTranslationY",
                  "requestApplyInsets", "setOnApplyWindowInsetsListener",
-                 "statusBars", "captionBar", "addDebugBadge", "DEBUG",
-                 "onClick", "doFrame", "setRotation",
-                 "TieDirect Performance", "requestWindowFeature",
-                 "setDimAmount", "setBackgroundDrawable", "dismiss",
-                 "dismissDebugDialogs", "nativeOnUiResume",
-                 "__td_ui_handler"):
+                 "statusBars", "captionBar", "setupDebugSurface",
+                 "onClick", "doFrame", "surfaceCreated", "surfaceChanged",
+                 "surfaceDestroyed", "nativeOnDebugLog",
+                 "setZOrderOnTop", "Landroid/view/SurfaceView;",
+                 "Landroid/view/SurfaceHolder$Callback;",
+                 "__td_dbg_ribbon_sv", "__td_dbg_panel_sv",
+                 "nativeOnUiResume", "__td_ui_handler"):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
+    # S4-DBG：Dialog 缎带残留不得回来（设计稿 §10/§12.1：DEX 里须无
+    # Dialog 缎带引用）。S4-SF 起 "DEBUG" / "TieDirect Performance" /
+    # __td_dbg_expanded 已回 DEX（DEX 侧 Canvas/Paint 绘制 + 展开标志
+    # 回 DEX 字段），故不再列入 gone；7 个旧 debug native（S4-SF 已删）
+    # 须一个都不在（负面对照：dint115 旧 DEX 跑本检查失败）。
+    for gone in ("addDebugBadge", "dismissDebugDialogs",
+                 "requestWindowFeature",
+                 "setDimAmount", "setBackgroundDrawable", "dismiss",
+                 "setRotation", "Landroid/app/Dialog;",
+                 "__td_dbg_ribbon_dlg", "__td_dbg_panel_dlg",
+                 "nativeOnDebugSetup", "nativeOnDebugSurfaceCreated",
+                 "nativeOnDebugSurfaceChanged",
+                 "nativeOnDebugSurfaceDestroyed", "nativeOnDebugFrame",
+                 "nativeOnDebugToggle", "nativeOnDebugIsExpanded"):
+        if gone in strs:
+            return fail(f"webview-demo DEX 仍含 Dialog 缎带残留 {gone}")
     # D-INT-88：清单 theme 必须是 TYPE_REFERENCE 0x01030007
     # （NoTitleBar.Fullscreen），字符串形式会被系统忽略、标题栏
     # 盖住 WebView 内容。
@@ -435,30 +581,61 @@ def check_webview_demo(work):
     if "setLayerType" in strs:
         return fail("webview-demo DEX 仍含 setLayerType：D-INT-84 去掉的"
                     "软件渲染层不得回来")
-    # D-INT-99：debug 缎带/面板改走 Dialog 窗，不再 addContentView。
+    # S4-DBG：debug 缎带/面板改走 SurfaceView（decor view 的 addView
+    # 挂两块小 SurfaceView），不再 addContentView。
     if "addContentView" in strs:
-        return fail("webview-demo DEX 仍含 addContentView：D-INT-99 的"
-                    "debug 缎带/面板已改走 Dialog 窗，不得再用"
+        return fail("webview-demo DEX 仍含 addContentView：S4-DBG 的"
+                    "debug 缎带/面板已改走 SurfaceView，不得再用"
                     "addContentView 挂进 Activity")
+    # S4-CF-N2 (a) 负面对照：Activity 载体不调 takeSurface——
+    # 同一检查在旧形态 DEX 上须为假（D-INT-105 同款敏感性）。
+    if "takeSurface" in strs:
+        return fail("webview-demo DEX 不应含 takeSurface：Activity 载体"
+                    "无原生 onCreate 包装")
     print(f"webview-demo DEX：{len(strs)} 个字符串，含 $code$0、"
           f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告、"
           f"postDelayed、getLocationOnScreen、静态对照、度量体高、"
-          f"addDebugBadge、DEBUG、onClick、doFrame、setRotation、"
-          f"TieDirect Performance、requestWindowFeature、setDimAmount、"
-          f"setBackgroundDrawable、dismiss、dismissDebugDialogs"
-          f"（D-INT-95/97/99 debug 标识），"
-          f"无 setLayerType、无 addContentView；"
+          f"setupDebugSurface、surfaceCreated/Changed/Destroyed、"
+          f"nativeOnDebugLog、"
+          f"setZOrderOnTop、SurfaceView、SurfaceHolder$Callback、"
+          f"onClick、doFrame（S4-DBG 统一 SurfaceView 缎带），"
+          f"无 setLayerType、无 addContentView、无 Dialog 缎带残留；"
           f"清单 theme=TYPE_REFERENCE 0x01030007；"
           f".so：{so}")
     return 0
 
 
 def check_carrier_templates_only_d75_diff():
-    # E8 + D-75 H4：载体模板相对桥设计基线 a8203f8 的改动只允许
-    # H4 的 D-75 唤醒接线——carrier_templates.cpp 净增 53 行、0 行
-    # 删除，且 diff 里须含四处 D-75 标识（Runnable /
-    # nativeOnUiResume / __td_ui_handler / build_d75_run）。桥本身
-    # 仍是 DEX 零改动（其 native 方法集对照见 check_bridge_demo
+    # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG + D-INT-113 +
+    # D-INT-114 + D-INT-115 + D-INT-116 + D-INT-117：载体模板相对桥设计基线 a8203f8 的
+    # 改动只允许 H4 的 D-75 唤醒接线与 CF-1 的原生 onCreate 包装 +
+    # 改名扩展与 CF-4 的 (b) takeInputQueue + dispatch 覆写与 S4-DBG
+    # 的统一 SurfaceView 缎带与 D-INT-113 的 setFormat 接收者订正
+    # 与 D-INT-114 的状态栏 translationY 与 D-INT-114 补轮的
+    # dispatch 极性注释订正（只改注释、不改码元）与 D-INT-115 的
+    # dispatch 改 if-eqz + 缎带 translation/_sv + dispatch 探针 +
+    # 探针 debug_build 门控补（正式版不调探针）
+    # ——carrier_templates.cpp 净增 1468 行、删 662 行（190/4 是 D-75
+    # + CF-1 + CF-4，余 515/660 是 S4-DBG 的 Dialog 版改 SurfaceView
+    # 版 443/648 + D-INT-113 4/1 + D-INT-114 43/2 + D-INT-114 补轮
+    # 注释订正 7/3 + D-INT-115 18/6，另 S4-SF 的系统字体轮 731/-4
+    # 是 DEX 侧 Canvas/Paint 绘制 + 只留 nativeOnDebugLog；D-INT-116
+    # 的 drawDebugPanel 标题段 float 临时值改走 v4（v3 恒为标题串）
+    # 净增 5 行；D-INT-117 的 drawDebugPanel 5 处截断修法（单参
+    # toString/valueOf 改 /range、脚注 idx_reg 24→8、const_int
+    # const/16 加固）净增 27 行、删 2 行，按基线 diff 口径），另 4
+    # 文件各 1–4 行注释改名
+    # （carrier_templates.h、dex_backend.h、dex_emit.cpp 各 1/1，
+    # dex_verify.cpp 1651/3：4/3 是 S4-DBG 注释改名，余 811/0 是
+    # D-INT-116 的校验项 145（寄存器合并类型推导），余 836/0 是
+    # D-INT-117 的校验项 146（invoke 实参 int/float 类型推导）+
+    # 最小堆工作表），
+    # synth_classes.cpp 净增 12 行、删 3 行
+    # （CF-1b 改名），且 diff 里须含四处 D-75 标识（Runnable /
+    # nativeOnUiResume / __td_ui_handler / build_d75_run）与两处
+    # CF-1 标识（takeSurface / build_native_on_create）与两处
+    # S4-DBG 标识（setupDebugSurface / SurfaceHolder$Callback）。
+    # 桥本身仍是 DEX 零改动（其 native 方法集对照见 check_bridge_demo
     # 的基线比较）；模板再有任何改动都须先有意识地更新本 pin
     # （只读 git diff，不改工作树）。
     p = subprocess.run(
@@ -468,12 +645,28 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = "53\t0\tsrc/backend-dex/carrier_templates.cpp"
+    want = ("1468\t662\tsrc/backend-dex/carrier_templates.cpp\n"
+            "1\t1\tsrc/backend-dex/carrier_templates.h\n"
+            "1\t1\tsrc/backend-dex/dex_backend.h\n"
+            "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
+            "1651\t3\tsrc/backend-dex/dex_verify.cpp\n"
+            "12\t3\tsrc/backend-dex/synth_classes.cpp")
     if p.stdout.strip() != want:
         return fail("载体模板相对桥设计基线 "
                     f"{BRIDGE_BASELINE_REF} 的改动不是 H4 的 D-75 接线"
-                    f"（应为 53 增 0 删，仅 carrier_templates.cpp）："
-                    f"\n{p.stdout}")
+                    f" + CF-1 的原生 onCreate 包装与改名扩展 + CF-4 的 "
+                    f"(b) takeInputQueue + dispatch 覆写 + S4-DBG 的统一 "
+                    f"SurfaceView 缎带 + D-INT-113 的 setFormat 接收者订正"
+                    f" + D-INT-114 的状态栏 translationY + D-INT-114 补轮"
+                    f"的 dispatch 极性注释订正 + D-INT-115 的 dispatch 改"
+                    f" if-eqz + 缎带 translation/_sv + dispatch 探针 + 探针"
+                    f" debug_build 门控补 + D-INT-116 的 drawDebugPanel"
+                    f" 标题段 float 临时值改走 v4 + 校验项 145 + D-INT-117"
+                    f" 的 drawDebugPanel 5 处截断修法 + 校验项 146"
+                    f"（应为 1468 增 662 删 carrier_templates.cpp、"
+                    f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
+                    f"dex_emit.cpp、1651 增 3 删 dex_verify.cpp、12 增 "
+                    f"3 删 synth_classes.cpp）：\n{p.stdout}")
     p = subprocess.run(
         ["git", "-C", REPO, "diff", BRIDGE_BASELINE_REF + "..HEAD",
          "--", "src/backend-dex/"],
@@ -486,8 +679,33 @@ def check_carrier_templates_only_d75_diff():
         if marker not in p.stdout:
             return fail(f"载体模板 diff 缺 D-75 标识 {marker}：不是 D-75 "
                         f"接线改动")
+    for marker in ("takeSurface", "build_native_on_create"):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 CF-1 标识 {marker}：不是 CF-1 "
+                        f"原生 onCreate 包装改动")
+    for marker in ("takeInputQueue", "dispatchTouchEvent"):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 CF-4 标识 {marker}：不是 CF-4 "
+                        f"(b) takeInputQueue + dispatch 改动")
+    for marker in ("setupDebugSurface", "SurfaceHolder$Callback"):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 S4-DBG 标识 {marker}：不是 S4-DBG "
+                        f"统一 SurfaceView 缎带改动")
+    for marker in ("D-INT-116",):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 D-INT-116 标识 {marker}：不是 "
+                        f"D-INT-116 修法 + 校验项 145 改动")
     print(f"载体模板：相对桥设计基线 {BRIDGE_BASELINE_REF} 仅 H4 的 "
-          f"D-75 接线（53 增 0 删，carrier_templates.cpp）")
+          f"D-75 接线（53 增 0 删）+ CF-1 的原生 onCreate 包装与改名"
+          f"扩展（carrier_templates.cpp 81 增 2 删、synth_classes.cpp "
+          f"12 增 3 删）+ CF-4 的 (b) takeInputQueue + dispatch 覆写"
+          f"（carrier_templates.cpp 56 增 2 删）+ S4-DBG 的统一 "
+          f"SurfaceView 缎带（carrier_templates.cpp 443 增 648 删、"
+          f"另 4 文件注释改名）+ D-INT-113 的 setFormat 接收者订正"
+          f"（carrier_templates.cpp 4 增 1 删）+ D-INT-114 的状态栏"
+          f" translationY（carrier_templates.cpp 43 增 2 删）+ D-INT-116"
+          f" 的 drawDebugPanel 标题段 float 临时值改走 v4（净增 5 行）"
+          f" + 校验项 145（dex_verify.cpp 811 增 0 删）")
     return 0
 
 
@@ -503,7 +721,8 @@ def check_bridge_demo(work):
     # native 方法集并集，见下基线对照注释）无新增；
     # nativeOnTaskEvent（C13 既有入口）须在场——证明 native 方法解析
     # 本身有效，非空集假过；载体模板相对设计基线 a8203f8 只有 H4 的
-    # D-75 接线（见 check_carrier_templates_only_d75_diff）。
+    # D-75 接线 + CF-1 包装 + CF-4 (b) + S4-DBG 缎带（见
+    # check_carrier_templates_only_d75_diff）。
     print("=== 桥演示工程（DEX 零改动验证，E8）===")
     rc = check_carrier_templates_only_d75_diff()
     if rc != 0:
@@ -837,6 +1056,21 @@ def d75_activity_block(dexdump_text):
     return dexdump_text[start:nxt if nxt != -1 else len(dexdump_text)]
 
 
+def dex_method_section(block, name):
+    # 返回 dexdump -d 块内名为 name 的方法的节（从其 name 行起到
+    # 下一个 name 行止；无此方法返回 None）。节内含反汇编，可断言
+    # invoke-super / takeSurface 等指令的有无（S4-CF-N2 (a) 用）。
+    starts = [m.start() for m in re.finditer(r"name\s+: '([^']+)'",
+                                             block)]
+    names = re.findall(r"name\s+: '([^']+)'", block)
+    for i, n in enumerate(names):
+        if n != name:
+            continue
+        end = starts[i + 1] if i + 1 < len(starts) else len(block)
+        return block[starts[i]:end]
+    return None
+
+
 def d75_wiring_issues(block, mode):
     # 返回问题表（空表 = 通过）。mode：debug（Activity 调试版：
     # 接线 + debug 标识两接口共存）、release（Activity 正式版：
@@ -889,13 +1123,22 @@ def d75_wiring_issues(block, mode):
             issues.append("debug 版载体缺 OnClickListener 接口")
         if "Landroid/view/Choreographer$FrameCallback;" not in ifaces:
             issues.append("debug 版载体缺 FrameCallback 接口")
-        for name in ("onClick", "doFrame", "addDebugBadge"):
+        # S4-DBG：统一 SurfaceView 缎带——载体类实现
+        # SurfaceHolder$Callback，setup 方法取代 addDebugBadge，
+        # 另有三个 surface 回调方法。
+        if "Landroid/view/SurfaceHolder$Callback;" not in ifaces:
+            issues.append("debug 版载体缺 SurfaceHolder$Callback 接口")
+        for name in ("onClick", "doFrame", "setupDebugSurface",
+                     "surfaceCreated", "surfaceChanged",
+                     "surfaceDestroyed"):
             if name not in names:
                 issues.append(f"debug 版载体缺 {name} 方法")
     elif mode == "release":
         if len(ifaces) != 1:
             issues.append(f"正式版载体接口应只有 Runnable，实为 {ifaces}")
-        for name in ("onClick", "doFrame", "addDebugBadge",
+        for name in ("onClick", "doFrame", "setupDebugSurface",
+                     "surfaceCreated", "surfaceChanged",
+                     "surfaceDestroyed", "addDebugBadge",
                      "dismissDebugDialogs"):
             if name in names:
                 issues.append(f"正式版载体不应有 {name} 方法")

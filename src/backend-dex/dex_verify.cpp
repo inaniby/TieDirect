@@ -7,6 +7,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <queue>
 #include <set>
 
 #include "common/crypto.h"
@@ -729,7 +730,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
         // D-INT-95，校验项 141：direct/virtual 分类须合 DEX 规范——
         // direct 只含构造器、静态方法、私有方法；virtual 不含这三
         // 类。旧实现以 (void)is_direct 忽略分类，错放的私有方法
-        // （如 debug 标识 addDebugBadge）漏网，libdexfile 拒载
+        // （如 debug 标识 setupDebugSurface）漏网，libdexfile 拒载
         // （dexdump：Direct/virtual method ... not in expected list）。
         bool must_be_direct = method_name[prev] == "<init>" ||
                               (access & 0x8) != 0 ||
@@ -779,7 +780,7 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
   // 不得调私有方法，invoke-direct（0x70、/range 0x76）不得调虚方
   // 法（非构造器/静态/私有）。只核本 DEX 内定义的方法（目标不在
   // 本 DEX 时标志未知、放行，如平台方法）。旧包（onCreate 用
-  // invoke-virtual 调私有方法 addDebugBadge）即此形态，ART 在类加
+  // invoke-virtual 调私有方法 setupDebugSurface）即此形态，ART 在类加
   // 载时报 VerifyError、应用启动即崩；校验项 141 只管 direct/
   // virtual 分表，不管调用点 opcode，故本轮之前漏网。
   auto check_invoke_kind = [&](uint8_t op, uint16_t ref,
@@ -946,7 +947,8 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     // 寄存器（低半部 + 高半部）；窄值（int/float/引用）占一个。要
     // 求窄值的操作数（iput、invoke 实参、return、if-*、cmp 的窄侧
     // 等）不得是 wide 值的低半部/高半部，反之宽值操作数不得是窄值。
-    // 旧包 addDebugBadge 的字段初始化段：const-wide/16 v2, 0 置
+    // 旧包 setupDebugSurface 的前身 addDebugBadge 的字段初始化段：
+    // const-wide/16 v2, 0 置
     // v2-v3 为长整对后，多个 int 字段 iput 直接复用 v2，ART 认 v2
     // 为 Low-half Constant 而拒载整个类（真机 VerifyError [0x388]）。
     // 线性扫描（定义支配使用；发射器从不跨宽窄复用寄存器）；未写
@@ -1682,6 +1684,1652 @@ bool verify_dex_bytes(const std::vector<uint8_t>& bytes, Diagnostics& diags) {
     }
     if (!saw_return) return fail(70, "方法无 return 出口");
     if (insns_size == 0) return fail(71, "code_item 为空");
+    // D-INT-116，校验项 145：寄存器合并类型推导（ART 式数据流）。
+    // 线性扫描（143/144）只按程序顺序取“最后一次写”的类型，分支
+    // 合并处两种类型进同一寄存器时看不见：drawDebugPanel 的 v3 在
+    // fit 路是 float（sum）、截断路是 String，两路在 00e4 合并成
+    // Conflict，00f8 的 drawText 要 String，ART 拒载整类（真机
+    // VerifyError [0xF8]）。本项对每条指令的入口状态做定点数据流
+    // （worklist）：分支目标与 fall-through 均继承出口状态，try
+    // 覆盖区内的指令另以处理块入口为后继；同一寄存器在合并点上既
+    // 有原始类型又有引用类型（或宽窄不一致）即 Conflict；只有
+    // Conflict（或类型错配）的寄存器被某条指令按特定类型使用时才
+    // 报——合并后先覆写再读的不报（如 drawDebugPanel 合并点的
+    // v5/v6），不造假阳性。Unknown（未建模/未写入）一律放过，只判
+    // 已知错配。switch payload 解码失败时只留 fall-through（漏报、
+    // 不误报）。invoke-polymorphic/custom（0x79/0x7a）未建模。
+    {
+      enum MT : uint8_t { MT_U = 0, MT_P, MT_R, MT_W, MT_H, MT_C, MT_Z };
+      // MT_Z：const 0（11n/21s/31i/21h 字面量为 0）。ART 把 const 0
+      // 当 null 接受（DEX 编译器以 const/4 v, 0 表 null；retObject
+      // 夹具即 `const/4 v0, 0; return-object v0`），故 MT_Z 在窄值
+      // 与引用两处皆可；与宽值合并则冲突。合并时 MT_Z 向另一侧
+      // 退让（Z+P=P、Z+R=R），只与宽值/冲突合并成 Conflict。
+      auto mt_merge = [](MT a, MT b) -> MT {
+        if (a == MT_U) return b;
+        if (b == MT_U) return a;
+        if (a == b) return a;
+        if (a == MT_Z) {
+          if (b == MT_P || b == MT_R) return b;
+          return MT_C;
+        }
+        if (b == MT_Z) {
+          if (a == MT_P || a == MT_R) return a;
+          return MT_C;
+        }
+        return MT_C;
+      };
+      struct MInsn {
+        uint32_t pc = 0;
+        uint8_t op = 0;
+        int units = 0;
+        uint16_t unit0 = 0, unit1 = 0, unit2 = 0;
+      };
+      std::vector<MInsn> mt_insns;
+      std::vector<int> mt_pc_to_idx(insns_size, -1);
+      {
+        size_t pc = 0;
+        while (pc < insns_size) {
+          uint16_t unit0 = rd16(b, base + 16 + pc * 2);
+          uint8_t op = static_cast<uint8_t>(unit0 & 0xFF);
+          int units = verify_opcode_units(op);
+          if (units < 0) break;  // 未知 opcode 已由 60 判
+          if (pc + static_cast<size_t>(units) > insns_size) break;  // 已由 61 判
+          MInsn in;
+          in.pc = static_cast<uint32_t>(pc);
+          in.op = op;
+          in.units = units;
+          in.unit0 = unit0;
+          in.unit1 = units >= 2 ? rd16(b, base + 16 + (pc + 1) * 2) : 0;
+          in.unit2 = units >= 3 ? rd16(b, base + 16 + (pc + 2) * 2) : 0;
+          mt_pc_to_idx[pc] = static_cast<int>(mt_insns.size());
+          mt_insns.push_back(in);
+          pc += static_cast<size_t>(units);
+        }
+      }
+      auto mt_field_char = [&](uint16_t ref) -> char {
+        if (ref >= field_ids_size) return '?';
+        uint16_t ftype_idx = rd16(b, field_ids_off + ref * 8 + 2);
+        std::string ftype = type_desc(ftype_idx);
+        return ftype.empty() ? '?' : ftype[0];
+      };
+      auto mt_ret_char = [&](const MInsn& in) -> char {
+        if (!((in.op >= 0x6e && in.op <= 0x72) ||
+              (in.op >= 0x74 && in.op <= 0x78)))
+          return '?';
+        if (in.unit1 >= method_ids_size) return '?';
+        std::string ret = proto_ret[method_proto[in.unit1]];
+        return ret.empty() ? '?' : ret[0];
+      };
+      auto mt_get = [&](const std::vector<MT>& st, uint16_t r) -> MT {
+        return r < st.size() ? st[r] : MT_U;
+      };
+      auto mt_invalidate = [&](std::vector<MT>& st, uint16_t r, uint16_t w) {
+        if (r > 0 && mt_get(st, static_cast<uint16_t>(r - 1)) == MT_W)
+          st[r - 1] = MT_U;
+        if (static_cast<size_t>(r) + w < st.size() &&
+            mt_get(st, static_cast<uint16_t>(r + w)) == MT_H)
+          st[r + w] = MT_U;
+      };
+      auto mt_def_p = [&](std::vector<MT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        mt_invalidate(st, r, 1);
+        st[r] = MT_P;
+      };
+      auto mt_def_r = [&](std::vector<MT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        mt_invalidate(st, r, 1);
+        st[r] = MT_R;
+      };
+      auto mt_def_w = [&](std::vector<MT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        mt_invalidate(st, r, 2);
+        st[r] = MT_W;
+        if (static_cast<size_t>(r) + 1 < st.size()) st[r + 1] = MT_H;
+      };
+      auto mt_def_u = [&](std::vector<MT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        mt_invalidate(st, r, 1);
+        st[r] = MT_U;
+      };
+      auto mt_def_z = [&](std::vector<MT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        mt_invalidate(st, r, 1);
+        st[r] = MT_Z;
+      };
+      auto mt_def_kind = [&](std::vector<MT>& st, uint16_t r, char c0) {
+        if (c0 == 'J' || c0 == 'D') mt_def_w(st, r);
+        else if (c0 == 'L' || c0 == '[') mt_def_r(st, r);
+        else if (c0 == '?') mt_def_u(st, r);
+        else mt_def_p(st, r);
+      };
+      auto mt_need_p = [&](const std::vector<MT>& st, uint16_t r,
+                          const char* what, std::string& detail) -> bool {
+        MT t = mt_get(st, r);
+        if (t == MT_C) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 合并类型冲突 (D-INT-116)";
+          return false;
+        }
+        if (t == MT_R || t == MT_W || t == MT_H) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（须为原始类型） (D-INT-116)";
+          return false;
+        }
+        return true;
+      };
+      auto mt_need_r = [&](const std::vector<MT>& st, uint16_t r,
+                          const char* what, std::string& detail) -> bool {
+        MT t = mt_get(st, r);
+        if (t == MT_C) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 合并类型冲突 (D-INT-116)";
+          return false;
+        }
+        if (t == MT_P || t == MT_W || t == MT_H) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（须为引用类型） (D-INT-116)";
+          return false;
+        }
+        return true;
+      };
+      auto mt_need_w = [&](const std::vector<MT>& st, uint16_t r,
+                          const char* what, std::string& detail) -> bool {
+        MT t = mt_get(st, r);
+        if (t == MT_C) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 合并类型冲突 (D-INT-116)";
+          return false;
+        }
+        if (t == MT_P || t == MT_R || t == MT_H || t == MT_Z) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（须为宽值） (D-INT-116)";
+          return false;
+        }
+        return true;
+      };
+      auto mt_need_narrow = [&](const std::vector<MT>& st, uint16_t r,
+                                const char* what,
+                                std::string& detail) -> bool {
+        MT t = mt_get(st, r);
+        if (t == MT_C) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 合并类型冲突 (D-INT-116)";
+          return false;
+        }
+        if (t == MT_W || t == MT_H) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（须为窄值） (D-INT-116)";
+          return false;
+        }
+        return true;
+      };
+      auto mt_need_not_wide = [&](const std::vector<MT>& st, uint16_t r,
+                                  const char* what,
+                                  std::string& detail) -> bool {
+        // 分支/判等：原始与引用皆可（判空、引用判等），只拒宽值与冲突。
+        MT t = mt_get(st, r);
+        if (t == MT_C) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 合并类型冲突 (D-INT-116)";
+          return false;
+        }
+        if (t == MT_W || t == MT_H) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（分支操作数须为窄值） (D-INT-116)";
+          return false;
+        }
+        return true;
+      };
+      auto mt_need_field = [&](const std::vector<MT>& st, uint16_t r, char c0,
+                              const char* what,
+                              std::string& detail) -> bool {
+        if (c0 == 'J' || c0 == 'D') return mt_need_w(st, r, what, detail);
+        if (c0 == 'L' || c0 == '[') return mt_need_r(st, r, what, detail);
+        if (c0 == '?') return mt_need_narrow(st, r, what, detail);
+        return mt_need_p(st, r, what, detail);
+      };
+      auto mt_check_invoke_args = [&](const std::vector<MT>& st,
+                                      const uint16_t* arg_regs, int arg_count,
+                                      uint32_t proto_idx, bool is_static,
+                                      std::string& detail) -> bool {
+        int idx = 0;
+        if (!is_static) {
+          if (idx >= arg_count) return true;
+          if (!mt_need_r(st, arg_regs[idx], "invoke this", detail))
+            return false;
+          ++idx;
+        }
+        if (proto_idx >= proto_params.size()) return true;
+        for (uint16_t p : proto_params[proto_idx]) {
+          if (idx >= arg_count) break;
+          std::string pd = type_desc(p);
+          char c0 = pd.empty() ? '?' : pd[0];
+          if (c0 == 'J' || c0 == 'D') {
+            if (!mt_need_w(st, arg_regs[idx], "invoke 实参", detail))
+              return false;
+            idx += 2;
+          } else if (c0 == 'L' || c0 == '[') {
+            if (!mt_need_r(st, arg_regs[idx], "invoke 实参", detail))
+              return false;
+            idx += 1;
+          } else {
+            if (!mt_need_p(st, arg_regs[idx], "invoke 实参", detail))
+              return false;
+            idx += 1;
+          }
+        }
+        return true;
+      };
+      // 单步：检查本指令的操作数类型、更新定义。返回 false 时 detail
+      // 为失败原因（校验项 145）。move-result 的返回值类型取其紧前
+      // 的 invoke（62 已强制 move-result 紧跟 invoke）。
+      auto mt_step = [&](const MInsn& in, std::vector<MT>& st,
+                         std::string& detail, int idx) -> bool {
+        uint8_t op = in.op;
+        uint16_t unit0 = in.unit0, u1 = in.unit1, u2 = in.unit2;
+        uint16_t a8 = static_cast<uint16_t>((unit0 >> 8) & 0xFF);
+        uint16_t a4 = static_cast<uint16_t>((unit0 >> 8) & 0xF);
+        uint16_t b4 = static_cast<uint16_t>((unit0 >> 12) & 0xF);
+        uint16_t b8 = static_cast<uint16_t>(u1 & 0xFF);
+        uint16_t c8 = static_cast<uint16_t>((u1 >> 8) & 0xFF);
+        auto need_p = [&](uint16_t r, const char* what) -> bool {
+          return mt_need_p(st, r, what, detail);
+        };
+        auto need_r = [&](uint16_t r, const char* what) -> bool {
+          return mt_need_r(st, r, what, detail);
+        };
+        auto need_w = [&](uint16_t r, const char* what) -> bool {
+          return mt_need_w(st, r, what, detail);
+        };
+        auto need_narrow = [&](uint16_t r, const char* what) -> bool {
+          return mt_need_narrow(st, r, what, detail);
+        };
+        auto need_not_wide = [&](uint16_t r, const char* what) -> bool {
+          return mt_need_not_wide(st, r, what, detail);
+        };
+        auto need_field = [&](uint16_t r, char c0, const char* what) -> bool {
+          return mt_need_field(st, r, c0, what, detail);
+        };
+        auto propagate = [&](uint16_t dst, uint16_t src) {
+          MT t = mt_get(st, src);
+          if (t == MT_R) mt_def_r(st, dst);
+          else if (t == MT_P) mt_def_p(st, dst);
+          else if (t == MT_W) mt_def_w(st, dst);
+          else if (t == MT_Z) mt_def_z(st, dst);
+          else mt_def_u(st, dst);
+        };
+        switch (op) {
+          case 0x00: case 0x0e: case 0x28: case 0x29: case 0x2a:
+            return true;  // nop / return-void / goto
+          case 0x01:  // move
+            if (!need_narrow(b4, "move")) return false;
+            propagate(a4, b4);
+            return true;
+          case 0x02:  // move/from16
+            if (!need_narrow(u1, "move/from16")) return false;
+            propagate(a8, u1);
+            return true;
+          case 0x03:  // move/16
+            if (!need_narrow(u2, "move/16")) return false;
+            propagate(u1, u2);
+            return true;
+          case 0x04:  // move-wide
+            if (!need_w(b4, "move-wide")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0x05:  // move-wide/from16
+            if (!need_w(u1, "move-wide/from16")) return false;
+            mt_def_w(st, a8);
+            return true;
+          case 0x06:  // move-wide/16
+            if (!need_w(u2, "move-wide/16")) return false;
+            mt_def_w(st, u1);
+            return true;
+          case 0x07:  // move-object
+            if (!need_r(b4, "move-object")) return false;
+            propagate(a4, b4);
+            return true;
+          case 0x08:  // move-object/from16
+            if (!need_r(u1, "move-object/from16")) return false;
+            propagate(a8, u1);
+            return true;
+          case 0x09:  // move-object/16
+            if (!need_r(u2, "move-object/16")) return false;
+            propagate(u1, u2);
+            return true;
+          case 0x0a: {  // move-result
+            char rc = '?';
+            if (idx > 0) rc = mt_ret_char(mt_insns[static_cast<size_t>(idx - 1)]);
+            if (rc == 'L' || rc == '[') mt_def_r(st, a8);
+            else if (rc == 'J' || rc == 'D') mt_def_w(st, a8);
+            else if (rc == '?') mt_def_u(st, a8);
+            else mt_def_p(st, a8);
+            return true;
+          }
+          case 0x0b:  // move-result-wide
+            mt_def_w(st, a8);
+            return true;
+          case 0x0c:  // move-result-object
+            mt_def_r(st, a8);
+            return true;
+          case 0x0d:  // move-exception
+            mt_def_r(st, a8);
+            return true;
+          case 0x0f:  // return
+            return need_p(a8, "return");
+          case 0x10:  // return-wide
+            return need_w(a8, "return-wide");
+          case 0x11:  // return-object
+            return need_r(a8, "return-object");
+          case 0x12:  // const/4 (11n)：寄存器为低 4 位（a4），字面量
+            // 为高 4 位（b4）。与 143/144 的 rw_def_n(a8) 不同：a8
+            // 在此是 (字面量<<4)|寄存器，误标另一寄存器；本项取 a4。
+            // 字面量 0 记 MT_Z（ART 视 const 0 为 null）。
+            if (b4 == 0) mt_def_z(st, a4);
+            else mt_def_p(st, a4);
+            return true;
+          case 0x13:  // const/16 (21s)：字面量 0 记 MT_Z
+            if (u1 == 0) mt_def_z(st, a8);
+            else mt_def_p(st, a8);
+            return true;
+          case 0x14:  // const (31i)：字面量 0 记 MT_Z
+            if (u1 == 0 && u2 == 0) mt_def_z(st, a8);
+            else mt_def_p(st, a8);
+            return true;
+          case 0x15:  // const/high16 (21h)：字面量 0 记 MT_Z
+            if (u1 == 0) mt_def_z(st, a8);
+            else mt_def_p(st, a8);
+            return true;
+          case 0x16: case 0x17: case 0x18: case 0x19:  // const-wide*
+            mt_def_w(st, a8);
+            return true;
+          case 0x1a: case 0x1b: case 0x1c:  // const-string/jumbo/class
+            mt_def_r(st, a8);
+            return true;
+          case 0x1d: case 0x1e:  // monitor-enter/exit
+            return need_r(a8, "monitor");
+          case 0x1f:  // check-cast
+            if (!need_r(a8, "check-cast")) return false;
+            mt_def_r(st, a8);
+            return true;
+          case 0x20:  // instance-of
+            if (!need_r(b4, "instance-of")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x21:  // array-length
+            if (!need_r(b4, "array-length")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x22:  // new-instance
+            mt_def_r(st, a8);
+            return true;
+          case 0x23:  // new-array
+            if (!need_p(b4, "new-array")) return false;
+            mt_def_r(st, a4);
+            return true;
+          case 0x24: {  // filled-new-array (35c)：元素须为窄值
+            int arg_count = (unit0 >> 12) & 0xF;
+            uint16_t regs35[5] = {
+                static_cast<uint16_t>(u2 & 0xF),
+                static_cast<uint16_t>((u2 >> 4) & 0xF),
+                static_cast<uint16_t>((u2 >> 8) & 0xF),
+                static_cast<uint16_t>((u2 >> 12) & 0xF),
+                static_cast<uint16_t>((unit0 >> 8) & 0xF)};
+            for (int i = 0; i < arg_count; ++i)
+              if (!need_narrow(regs35[i], "filled-new-array")) return false;
+            return true;
+          }
+          case 0x25: {  // filled-new-array/range
+            int arg_count = a8;
+            for (int i = 0; i < arg_count; ++i)
+              if (!need_narrow(static_cast<uint16_t>(u2 + i),
+                               "filled-new-array/range"))
+                return false;
+            return true;
+          }
+          case 0x26:  // fill-array-data
+            return need_r(a8, "fill-array-data");
+          case 0x27:  // throw
+            return need_r(a8, "throw");
+          case 0x2b: case 0x2c:  // packed/sparse-switch
+            return need_p(a8, "switch");
+          case 0x2d: case 0x2e:  // cmpl/cmpg-float
+            if (!need_p(b8, "cmp-float")) return false;
+            if (!need_p(c8, "cmp-float")) return false;
+            mt_def_p(st, a8);
+            return true;
+          case 0x2f: case 0x30:  // cmpl/cmpg-double
+            if (!need_w(b8, "cmp-double")) return false;
+            if (!need_w(c8, "cmp-double")) return false;
+            mt_def_p(st, a8);
+            return true;
+          case 0x31:  // cmp-long
+            if (!need_w(b8, "cmp-long")) return false;
+            if (!need_w(c8, "cmp-long")) return false;
+            mt_def_p(st, a8);
+            return true;
+          case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
+            if (!need_not_wide(a4, "if-*")) return false;
+            return need_not_wide(b4, "if-*");
+          case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d:
+            return need_not_wide(a8, "if*-z");
+          case 0x44:  // aget
+            if (!need_r(b8, "aget")) return false;
+            if (!need_p(c8, "aget")) return false;
+            mt_def_p(st, a8);
+            return true;
+          case 0x45:  // aget-wide
+            if (!need_r(b8, "aget-wide")) return false;
+            if (!need_p(c8, "aget-wide")) return false;
+            mt_def_w(st, a8);
+            return true;
+          case 0x46:  // aget-object
+            if (!need_r(b8, "aget-object")) return false;
+            if (!need_p(c8, "aget-object")) return false;
+            mt_def_r(st, a8);
+            return true;
+          case 0x47: case 0x48: case 0x49: case 0x4a:  // aget-*
+            if (!need_r(b8, "aget")) return false;
+            if (!need_p(c8, "aget")) return false;
+            mt_def_p(st, a8);
+            return true;
+          case 0x4b:  // aput
+            if (!need_p(a8, "aput")) return false;
+            if (!need_r(b8, "aput")) return false;
+            return need_p(c8, "aput");
+          case 0x4c:  // aput-wide
+            if (!need_w(a8, "aput-wide")) return false;
+            if (!need_r(b8, "aput-wide")) return false;
+            return need_p(c8, "aput-wide");
+          case 0x4d:  // aput-object
+            if (!need_r(a8, "aput-object")) return false;
+            if (!need_r(b8, "aput-object")) return false;
+            return need_p(c8, "aput-object");
+          case 0x4e: case 0x4f: case 0x50: case 0x51:  // aput-*
+            if (!need_p(a8, "aput")) return false;
+            if (!need_r(b8, "aput")) return false;
+            return need_p(c8, "aput");
+          case 0x52:  // iget
+            if (!need_r(b4, "iget")) return false;
+            mt_def_kind(st, a4, mt_field_char(u1));
+            return true;
+          case 0x53:  // iget-wide
+            if (!need_r(b4, "iget-wide")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0x54:  // iget-object
+            if (!need_r(b4, "iget-object")) return false;
+            mt_def_r(st, a4);
+            return true;
+          case 0x55: case 0x56: case 0x57: case 0x58:  // iget-*
+            if (!need_r(b4, "iget")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x59:  // iput
+            if (!need_field(a4, mt_field_char(u1), "iput")) return false;
+            return need_r(b4, "iput");
+          case 0x5a:  // iput-wide
+            if (!need_w(a4, "iput-wide")) return false;
+            return need_r(b4, "iput-wide");
+          case 0x5b:  // iput-object
+            if (!need_r(a4, "iput-object")) return false;
+            return need_r(b4, "iput-object");
+          case 0x5c: case 0x5d: case 0x5e: case 0x5f:  // iput-*
+            if (!need_p(a4, "iput")) return false;
+            return need_r(b4, "iput");
+          case 0x60:  // sget
+            mt_def_kind(st, a8, mt_field_char(u1));
+            return true;
+          case 0x61:  // sget-wide
+            mt_def_w(st, a8);
+            return true;
+          case 0x62:  // sget-object
+            mt_def_r(st, a8);
+            return true;
+          case 0x63: case 0x64: case 0x65: case 0x66:  // sget-*
+            mt_def_p(st, a8);
+            return true;
+          case 0x67:  // sput
+            return need_field(a8, mt_field_char(u1), "sput");
+          case 0x68:  // sput-wide
+            return need_w(a8, "sput-wide");
+          case 0x69:  // sput-object
+            return need_r(a8, "sput-object");
+          case 0x6a: case 0x6b: case 0x6c: case 0x6d:  // sput-*
+            return need_p(a8, "sput");
+          case 0x6e: case 0x6f: case 0x70: case 0x71: case 0x72: {  // invoke 35c
+            if (u1 >= method_ids_size) return true;  // 引用越界另有 65 判
+            int arg_count = (unit0 >> 12) & 0xF;
+            uint16_t regs35[5] = {
+                static_cast<uint16_t>(u2 & 0xF),
+                static_cast<uint16_t>((u2 >> 4) & 0xF),
+                static_cast<uint16_t>((u2 >> 8) & 0xF),
+                static_cast<uint16_t>((u2 >> 12) & 0xF),
+                static_cast<uint16_t>((unit0 >> 8) & 0xF)};
+            if (!mt_check_invoke_args(st, regs35, arg_count,
+                                      method_proto[u1], op == 0x71, detail))
+              return false;
+            return true;
+          }
+          case 0x74: case 0x75: case 0x76: case 0x77: case 0x78: {  // invoke /range
+            if (u1 >= method_ids_size) return true;  // 引用越界另有 65 判
+            int arg_count = a8;
+            std::vector<uint16_t> arg_regs;
+            for (int i = 0; i < arg_count; ++i)
+              arg_regs.push_back(static_cast<uint16_t>(u2 + i));
+            if (!mt_check_invoke_args(st, arg_regs.data(), arg_count,
+                                      method_proto[u1], op == 0x77, detail))
+              return false;
+            return true;
+          }
+          case 0x7b: case 0x7c:  // neg-int/not-int
+            if (!need_p(b4, "neg/not-int")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x7d: case 0x7e:  // neg-long/not-long
+            if (!need_w(b4, "neg/not-long")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0x7f:  // neg-float
+            if (!need_p(b4, "neg-float")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x80:  // neg-double
+            if (!need_w(b4, "neg-double")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0x81:  // int-to-long
+            if (!need_p(b4, "int-to-long")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0x82:  // int-to-float
+            if (!need_p(b4, "int-to-float")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x83:  // int-to-double
+            if (!need_p(b4, "int-to-double")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0x84:  // long-to-int
+            if (!need_w(b4, "long-to-int")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x85:  // long-to-float
+            if (!need_w(b4, "long-to-float")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x86:  // long-to-double
+            if (!need_w(b4, "long-to-double")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0x87:  // float-to-int
+            if (!need_p(b4, "float-to-int")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x88:  // float-to-long
+            if (!need_p(b4, "float-to-long")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0x89:  // float-to-double
+            if (!need_p(b4, "float-to-double")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0x8a:  // double-to-int
+            if (!need_w(b4, "double-to-int")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x8b:  // double-to-long
+            if (!need_w(b4, "double-to-long")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0x8c:  // double-to-float
+            if (!need_w(b4, "double-to-float")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x8d: case 0x8e: case 0x8f:  // int-to-byte/char/short
+            if (!need_p(b4, "int-to-*")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95:
+          case 0x96: case 0x97: case 0x98: case 0x99: case 0x9a:  // *-int
+            if (!need_p(b8, "binop-int")) return false;
+            if (!need_p(c8, "binop-int")) return false;
+            mt_def_p(st, a8);
+            return true;
+          case 0x9b: case 0x9c: case 0x9d: case 0x9e: case 0x9f: case 0xa0:
+          case 0xa1: case 0xa2: case 0xa3: case 0xa4: case 0xa5:  // *-long
+            if (!need_w(b8, "binop-long")) return false;
+            if (!need_w(c8, "binop-long")) return false;
+            mt_def_w(st, a8);
+            return true;
+          case 0xa6: case 0xa7: case 0xa8: case 0xa9: case 0xaa:  // *-float
+            if (!need_p(b8, "binop-float")) return false;
+            if (!need_p(c8, "binop-float")) return false;
+            mt_def_p(st, a8);
+            return true;
+          case 0xab: case 0xac: case 0xad: case 0xae: case 0xaf:  // *-double
+            if (!need_w(b8, "binop-double")) return false;
+            if (!need_w(c8, "binop-double")) return false;
+            mt_def_w(st, a8);
+            return true;
+          case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb4: case 0xb5:
+          case 0xb6: case 0xb7: case 0xb8: case 0xb9:  // *-int/2addr
+            if (!need_p(a4, "binop-int/2addr")) return false;
+            if (!need_p(b4, "binop-int/2addr")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0xba: case 0xbb: case 0xbc: case 0xbd: case 0xbe: case 0xbf:
+          case 0xc0: case 0xc1: case 0xc2: case 0xc3:  // *-long/2addr
+            if (!need_w(a4, "binop-long/2addr")) return false;
+            if (!need_w(b4, "binop-long/2addr")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0xc4: case 0xc5: case 0xc6: case 0xc7: case 0xc8:  // *-float/2addr
+            if (!need_p(a4, "binop-float/2addr")) return false;
+            if (!need_p(b4, "binop-float/2addr")) return false;
+            mt_def_p(st, a4);
+            return true;
+          case 0xce: case 0xcf: case 0xd0: case 0xd1: case 0xd2:  // *-double/2addr
+            if (!need_w(a4, "binop-double/2addr")) return false;
+            if (!need_w(b4, "binop-double/2addr")) return false;
+            mt_def_w(st, a4);
+            return true;
+          case 0xd3: case 0xd4: case 0xd5: case 0xd6: case 0xd7: case 0xd8:
+          case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde:
+          case 0xdf: case 0xe0: case 0xe1: case 0xe2:  // *-int/lit
+            if (!need_p(b4, "binop-int/lit")) return false;
+            mt_def_p(st, a4);
+            return true;
+          default:
+            return true;  // 未建模（0x79/0x7a 等）：不判、不改状态
+        }
+      };
+      auto mt_successors = [&](const MInsn& in) -> std::vector<uint32_t> {
+        std::vector<uint32_t> out;
+        uint32_t fall = in.pc + static_cast<uint32_t>(in.units);
+        auto add_target = [&](int64_t t) {
+          if (t >= 0 && t < static_cast<int64_t>(insns_size))
+            out.push_back(static_cast<uint32_t>(t));
+        };
+        switch (in.op) {
+          case 0x0e: case 0x0f: case 0x10: case 0x11:
+            break;  // return：无后继
+          case 0x27:
+            break;  // throw：无 fall-through，只走处理块边（下）
+          case 0x28: case 0x29: case 0x2a: {
+            int64_t off = 0;
+            if (in.op == 0x28)
+              off = static_cast<int8_t>((in.unit0 >> 8) & 0xFF);
+            else if (in.op == 0x29)
+              off = static_cast<int16_t>(in.unit1);
+            else
+              off = static_cast<int32_t>(in.unit1) |
+                    (static_cast<int32_t>(in.unit2) << 16);
+            add_target(static_cast<int64_t>(in.pc) + off);
+            break;
+          }
+          case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
+          case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d:
+            add_target(static_cast<int64_t>(in.pc) +
+                       static_cast<int16_t>(in.unit1));
+            if (fall < insns_size) out.push_back(fall);
+            break;
+          case 0x2b: case 0x2c: {
+            int64_t payload_pc =
+                static_cast<int64_t>(in.pc) + static_cast<int16_t>(in.unit1);
+            if (payload_pc >= 0 &&
+                payload_pc + 4 <= static_cast<int64_t>(insns_size)) {
+              uint16_t sig = rd16(b, base + 16 +
+                                         static_cast<size_t>(payload_pc) * 2);
+              uint16_t size = rd16(b, base + 16 +
+                                          (static_cast<size_t>(payload_pc) + 1) * 2);
+              auto read_tgt = [&](size_t tp, int32_t& tgt) -> bool {
+                if (tp + 2 > insns_size) return false;
+                tgt = static_cast<int32_t>(rd16(b, base + 16 + tp * 2)) |
+                      (static_cast<int32_t>(
+                           rd16(b, base + 16 + (tp + 1) * 2))
+                       << 16);
+                return true;
+              };
+              if (in.op == 0x2b && sig == 0x0100) {  // packed
+                for (uint16_t i = 0; i < size; ++i) {
+                  int32_t tgt = 0;
+                  if (!read_tgt(static_cast<size_t>(payload_pc) + 4 + i * 2,
+                                tgt))
+                    break;
+                  add_target(static_cast<int64_t>(in.pc) + tgt);
+                }
+              } else if (in.op == 0x2c && sig == 0x0200) {  // sparse
+                size_t tp0 =
+                    static_cast<size_t>(payload_pc) + 2 + size * 2;
+                for (uint16_t i = 0; i < size; ++i) {
+                  int32_t tgt = 0;
+                  if (!read_tgt(tp0 + i * 2, tgt)) break;
+                  add_target(static_cast<int64_t>(in.pc) + tgt);
+                }
+              }
+            }
+            if (fall < insns_size) out.push_back(fall);
+            break;
+          }
+          default:
+            if (fall < insns_size) out.push_back(fall);
+            break;
+        }
+        // try 覆盖区内的指令另以处理块入口为后继（ART 异常边）。
+        for (const TryRange& t : try_ranges) {
+          if (in.pc >= t.start && in.pc < t.start + t.count) {
+            for (uint32_t h : handler_entries) out.push_back(h);
+            break;
+          }
+        }
+        return out;
+      };
+      // 入口状态（proto，与 143/144 的 reg_w 初始化同款）。
+      std::vector<MT> mt_entry(registers, MT_U);
+      {
+        uint32_t r = (registers >= ins)
+                         ? static_cast<uint32_t>(registers - ins)
+                         : 0;
+        if (!info.is_static) {
+          if (r < registers) mt_entry[r] = MT_R;
+          ++r;
+        }
+        if (info.caller_proto < proto_params.size()) {
+          for (uint16_t p : proto_params[info.caller_proto]) {
+            std::string d = type_desc(p);
+            char c0 = d.empty() ? '?' : d[0];
+            if (c0 == 'J' || c0 == 'D') {
+              if (r < registers) mt_entry[r] = MT_W;
+              if (r + 1 < registers) mt_entry[r + 1] = MT_H;
+              r += 2;
+            } else if (c0 == 'L' || c0 == '[') {
+              if (r < registers) mt_entry[r] = MT_R;
+              r += 1;
+            } else {
+              if (r < registers) mt_entry[r] = MT_P;
+              r += 1;
+            }
+          }
+        }
+      }
+      std::vector<std::vector<MT>> mt_in(insns_size);
+      std::vector<char> mt_visited(insns_size, 0);
+      std::vector<uint32_t> mt_work;
+      if (!mt_insns.empty()) {
+        mt_in[0] = mt_entry;
+        mt_visited[0] = 1;
+        mt_work.push_back(0);
+      }
+      while (!mt_work.empty()) {
+        uint32_t pc = mt_work.back();
+        mt_work.pop_back();
+        int idx = mt_pc_to_idx[pc];
+        if (idx < 0) continue;
+        const MInsn& in = mt_insns[static_cast<size_t>(idx)];
+        std::vector<MT> st = mt_in[pc];
+        std::string detail;
+        if (!mt_step(in, st, detail, idx)) {
+          return fail(145, info.caller_name + "@" + std::to_string(pc) +
+                           ": " + detail);
+        }
+        for (uint32_t succ : mt_successors(in)) {
+          if (succ >= insns_size) continue;
+          if (mt_pc_to_idx[succ] < 0) continue;
+          bool changed = false;
+          if (!mt_visited[succ]) {
+            mt_in[succ] = st;
+            mt_visited[succ] = 1;
+            changed = true;
+          } else {
+            for (size_t r = 0; r < st.size() && r < mt_in[succ].size(); ++r) {
+              MT m = mt_merge(mt_in[succ][r], st[r]);
+              if (m != mt_in[succ][r]) {
+                mt_in[succ][r] = m;
+                changed = true;
+              }
+            }
+          }
+          if (changed) mt_work.push_back(succ);
+        }
+      }
+    }
+    // D-INT-117，校验项 146：invoke 实参 int/float 类型（ART 式数据流）。
+    // 校验项 145 只分原始/引用/宽三类，不分 int 与 float：drawDebugPanel
+    // 的 v14 是 float（add-float 临时值），却被当作 Integer.toString
+    // 的 int 实参传入（35c 的 4 位位域把 {30} 截断成 v14），145 看不
+    // 出错，ART 在 0x116 拒载整类（真机 VerifyError，dint116 包启动即
+    // 崩）。同款还有 FRAME 卡 valueOf({31})→v15（float）与脚注
+    // aput 下标 v24（float，const/4 把 idx_reg=24 截断成 v8）。
+    // 本项沿用 145 的定点数据流，但把原始类型细分为 int（I）与
+    // float（F）：int 上下文只接受 I/Z，float 上下文接受 F/I/Z
+    //（ART 接受 Integer 作 float——float 常量只能经 const 装入，
+    // const 的位模式无法区分 int/float；dint115 包的 const→float
+    // 运算在真机上已通过即为证），引用上下文只接受 R/Z，宽值只接
+    // 受 W。I 与 F 合并成 Conflict（ART 同款）。只在寄存器被按特
+    // 定类型使用时才报，合并后先覆写再读的不报（145 同款策略）。
+    // 检查范围：invoke 实参（含 this）与 aput/new-array/
+    // array-length 的 int 操作数。未建模指令不判、不改状态
+    // （漏报、不误报）。aget（0x44）兼管 int/float 数组，统一
+    // 记为 I（float 数组值被记成 I 时，作 float 用仍通过，作 int
+    // 用会被漏过——载体方法中无此形态）。
+    {
+      enum FT : uint8_t { FT_U = 0, FT_I, FT_F, FT_R, FT_W, FT_H, FT_C, FT_Z };
+      auto ft_merge = [](FT a, FT b) -> FT {
+        if (a == FT_U) return b;
+        if (b == FT_U) return a;
+        if (a == b) return a;
+        if (a == FT_Z) {
+          if (b == FT_I || b == FT_F || b == FT_R) return b;
+          return FT_C;
+        }
+        if (b == FT_Z) {
+          if (a == FT_I || a == FT_F || a == FT_R) return a;
+          return FT_C;
+        }
+        return FT_C;
+      };
+      struct FTInsn {
+        uint32_t pc = 0;
+        uint8_t op = 0;
+        int units = 0;
+        uint16_t unit0 = 0, unit1 = 0, unit2 = 0;
+      };
+      std::vector<FTInsn> ft_insns;
+      std::vector<int> ft_pc_to_idx(insns_size, -1);
+      {
+        size_t pc = 0;
+        while (pc < insns_size) {
+          uint16_t unit0 = rd16(b, base + 16 + pc * 2);
+          uint8_t op = static_cast<uint8_t>(unit0 & 0xFF);
+          int units = verify_opcode_units(op);
+          if (units < 0) break;  // 未知 opcode 已由 60 判
+          if (pc + static_cast<size_t>(units) > insns_size) break;  // 已由 61 判
+          FTInsn in;
+          in.pc = static_cast<uint32_t>(pc);
+          in.op = op;
+          in.units = units;
+          in.unit0 = unit0;
+          in.unit1 = units >= 2 ? rd16(b, base + 16 + (pc + 1) * 2) : 0;
+          in.unit2 = units >= 3 ? rd16(b, base + 16 + (pc + 2) * 2) : 0;
+          ft_pc_to_idx[pc] = static_cast<int>(ft_insns.size());
+          ft_insns.push_back(in);
+          pc += static_cast<size_t>(units);
+        }
+      }
+      auto ft_field_char = [&](uint16_t ref) -> char {
+        if (ref >= field_ids_size) return '?';
+        uint16_t ftype_idx = rd16(b, field_ids_off + ref * 8 + 2);
+        std::string ftype = type_desc(ftype_idx);
+        return ftype.empty() ? '?' : ftype[0];
+      };
+      auto ft_ret_char = [&](const FTInsn& in) -> char {
+        if (!((in.op >= 0x6e && in.op <= 0x72) ||
+              (in.op >= 0x74 && in.op <= 0x78)))
+          return '?';
+        if (in.unit1 >= method_ids_size) return '?';
+        std::string ret = proto_ret[method_proto[in.unit1]];
+        return ret.empty() ? '?' : ret[0];
+      };
+      auto ft_get = [&](const std::vector<FT>& st, uint16_t r) -> FT {
+        return r < st.size() ? st[r] : FT_U;
+      };
+      auto ft_invalidate = [&](std::vector<FT>& st, uint16_t r, uint16_t w) {
+        if (r > 0 && ft_get(st, static_cast<uint16_t>(r - 1)) == FT_W)
+          st[r - 1] = FT_U;
+        if (static_cast<size_t>(r) + w < st.size() &&
+            ft_get(st, static_cast<uint16_t>(r + w)) == FT_H)
+          st[r + w] = FT_U;
+      };
+      auto ft_def_i = [&](std::vector<FT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        ft_invalidate(st, r, 1);
+        st[r] = FT_I;
+      };
+      auto ft_def_f = [&](std::vector<FT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        ft_invalidate(st, r, 1);
+        st[r] = FT_F;
+      };
+      auto ft_def_r = [&](std::vector<FT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        ft_invalidate(st, r, 1);
+        st[r] = FT_R;
+      };
+      auto ft_def_w = [&](std::vector<FT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        ft_invalidate(st, r, 2);
+        st[r] = FT_W;
+        if (static_cast<size_t>(r) + 1 < st.size()) st[r + 1] = FT_H;
+      };
+      auto ft_def_u = [&](std::vector<FT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        ft_invalidate(st, r, 1);
+        st[r] = FT_U;
+      };
+      auto ft_def_z = [&](std::vector<FT>& st, uint16_t r) {
+        if (r >= st.size()) return;
+        ft_invalidate(st, r, 1);
+        st[r] = FT_Z;
+      };
+      auto ft_def_kind = [&](std::vector<FT>& st, uint16_t r, char c0) {
+        if (c0 == 'J' || c0 == 'D') ft_def_w(st, r);
+        else if (c0 == 'L' || c0 == '[') ft_def_r(st, r);
+        else if (c0 == 'F') ft_def_f(st, r);
+        else if (c0 == '?') ft_def_u(st, r);
+        else ft_def_i(st, r);
+      };
+      auto ft_need_i = [&](const std::vector<FT>& st, uint16_t r,
+                           const char* what, std::string& detail) -> bool {
+        FT t = ft_get(st, r);
+        if (t == FT_C) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 合并类型冲突 (D-INT-117)";
+          return false;
+        }
+        if (t == FT_F) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（须为 int，实为 float） (D-INT-117)";
+          return false;
+        }
+        if (t == FT_R || t == FT_W || t == FT_H) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（须为 int） (D-INT-117)";
+          return false;
+        }
+        return true;
+      };
+      auto ft_need_f = [&](const std::vector<FT>& st, uint16_t r,
+                           const char* what, std::string& detail) -> bool {
+        FT t = ft_get(st, r);
+        if (t == FT_C) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 合并类型冲突 (D-INT-117)";
+          return false;
+        }
+        if (t == FT_R || t == FT_W || t == FT_H) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（须为 float） (D-INT-117)";
+          return false;
+        }
+        return true;
+      };
+      auto ft_need_r = [&](const std::vector<FT>& st, uint16_t r,
+                           const char* what, std::string& detail) -> bool {
+        FT t = ft_get(st, r);
+        if (t == FT_C) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 合并类型冲突 (D-INT-117)";
+          return false;
+        }
+        if (t == FT_I || t == FT_F || t == FT_W || t == FT_H) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（须为引用类型） (D-INT-117)";
+          return false;
+        }
+        return true;
+      };
+      auto ft_need_w = [&](const std::vector<FT>& st, uint16_t r,
+                           const char* what, std::string& detail) -> bool {
+        FT t = ft_get(st, r);
+        if (t == FT_C) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 合并类型冲突 (D-INT-117)";
+          return false;
+        }
+        if (t == FT_I || t == FT_F || t == FT_R || t == FT_H || t == FT_Z) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（须为宽值） (D-INT-117)";
+          return false;
+        }
+        return true;
+      };
+      auto ft_need_narrow = [&](const std::vector<FT>& st, uint16_t r,
+                                const char* what,
+                                std::string& detail) -> bool {
+        FT t = ft_get(st, r);
+        if (t == FT_C) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 合并类型冲突 (D-INT-117)";
+          return false;
+        }
+        if (t == FT_W || t == FT_H) {
+          detail = std::string(what) + "：寄存器 v" + std::to_string(r) +
+                   " 类型错配（须为窄值） (D-INT-117)";
+          return false;
+        }
+        return true;
+      };
+      auto ft_need_field = [&](const std::vector<FT>& st, uint16_t r, char c0,
+                              const char* what,
+                              std::string& detail) -> bool {
+        if (c0 == 'J' || c0 == 'D') return ft_need_w(st, r, what, detail);
+        if (c0 == 'L' || c0 == '[') return ft_need_r(st, r, what, detail);
+        if (c0 == 'F') return ft_need_f(st, r, what, detail);
+        if (c0 == '?') return ft_need_narrow(st, r, what, detail);
+        return ft_need_i(st, r, what, detail);
+      };
+      auto ft_check_invoke_args = [&](const std::vector<FT>& st,
+                                      const uint16_t* arg_regs, int arg_count,
+                                      uint32_t proto_idx, bool is_static,
+                                      std::string& detail) -> bool {
+        int idx = 0;
+        if (!is_static) {
+          if (idx >= arg_count) return true;
+          if (!ft_need_r(st, arg_regs[idx], "invoke this", detail))
+            return false;
+          ++idx;
+        }
+        if (proto_idx >= proto_params.size()) return true;
+        for (uint16_t p : proto_params[proto_idx]) {
+          if (idx >= arg_count) break;
+          std::string pd = type_desc(p);
+          char c0 = pd.empty() ? '?' : pd[0];
+          if (c0 == 'J' || c0 == 'D') {
+            if (!ft_need_w(st, arg_regs[idx], "invoke 实参", detail))
+              return false;
+            idx += 2;
+          } else if (c0 == 'L' || c0 == '[') {
+            if (!ft_need_r(st, arg_regs[idx], "invoke 实参", detail))
+              return false;
+            idx += 1;
+          } else if (c0 == 'F') {
+            if (!ft_need_f(st, arg_regs[idx], "invoke 实参", detail))
+              return false;
+            idx += 1;
+          } else {
+            if (!ft_need_i(st, arg_regs[idx], "invoke 实参", detail))
+              return false;
+            idx += 1;
+          }
+        }
+        return true;
+      };
+      // 单步：检查 invoke 实参与 aput/new-array/array-length 的 int
+      // 操作数、更新定义。返回 false 时 detail 为失败原因（校验项
+      // 146）。move-result 的返回值类型取其紧前的 invoke。
+      auto ft_step = [&](const FTInsn& in, std::vector<FT>& st,
+                         std::string& detail, int idx) -> bool {
+        uint8_t op = in.op;
+        uint16_t unit0 = in.unit0, u1 = in.unit1, u2 = in.unit2;
+        uint16_t a8 = static_cast<uint16_t>((unit0 >> 8) & 0xFF);
+        uint16_t a4 = static_cast<uint16_t>((unit0 >> 8) & 0xF);
+        uint16_t b4 = static_cast<uint16_t>((unit0 >> 12) & 0xF);
+        uint16_t b8 = static_cast<uint16_t>(u1 & 0xFF);
+        uint16_t c8 = static_cast<uint16_t>((u1 >> 8) & 0xFF);
+        auto need_i = [&](uint16_t r, const char* what) -> bool {
+          return ft_need_i(st, r, what, detail);
+        };
+        auto need_f = [&](uint16_t r, const char* what) -> bool {
+          return ft_need_f(st, r, what, detail);
+        };
+        auto need_r = [&](uint16_t r, const char* what) -> bool {
+          return ft_need_r(st, r, what, detail);
+        };
+        auto need_w = [&](uint16_t r, const char* what) -> bool {
+          return ft_need_w(st, r, what, detail);
+        };
+        auto need_narrow = [&](uint16_t r, const char* what) -> bool {
+          return ft_need_narrow(st, r, what, detail);
+        };
+        auto need_field = [&](uint16_t r, char c0, const char* what) -> bool {
+          return ft_need_field(st, r, c0, what, detail);
+        };
+        auto propagate = [&](uint16_t dst, uint16_t src) {
+          FT t = ft_get(st, src);
+          if (t == FT_R) ft_def_r(st, dst);
+          else if (t == FT_I) ft_def_i(st, dst);
+          else if (t == FT_F) ft_def_f(st, dst);
+          else if (t == FT_W) ft_def_w(st, dst);
+          else if (t == FT_Z) ft_def_z(st, dst);
+          else ft_def_u(st, dst);
+        };
+        switch (op) {
+          case 0x00: case 0x0e: case 0x28: case 0x29: case 0x2a:
+            return true;  // nop / return-void / goto
+          case 0x01:  // move
+            if (!need_narrow(b4, "move")) return false;
+            propagate(a4, b4);
+            return true;
+          case 0x02:  // move/from16
+            if (!need_narrow(u1, "move/from16")) return false;
+            propagate(a8, u1);
+            return true;
+          case 0x03:  // move/16
+            if (!need_narrow(u2, "move/16")) return false;
+            propagate(u1, u2);
+            return true;
+          case 0x04:  // move-wide
+            if (!need_w(b4, "move-wide")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0x05:  // move-wide/from16
+            if (!need_w(u1, "move-wide/from16")) return false;
+            ft_def_w(st, a8);
+            return true;
+          case 0x06:  // move-wide/16
+            if (!need_w(u2, "move-wide/16")) return false;
+            ft_def_w(st, u1);
+            return true;
+          case 0x07:  // move-object
+            if (!need_r(b4, "move-object")) return false;
+            propagate(a4, b4);
+            return true;
+          case 0x08:  // move-object/from16
+            if (!need_r(u1, "move-object/from16")) return false;
+            propagate(a8, u1);
+            return true;
+          case 0x09:  // move-object/16
+            if (!need_r(u2, "move-object/16")) return false;
+            propagate(u1, u2);
+            return true;
+          case 0x0a: {  // move-result
+            char rc = '?';
+            if (idx > 0) rc = ft_ret_char(ft_insns[static_cast<size_t>(idx - 1)]);
+            if (rc == 'L' || rc == '[') ft_def_r(st, a8);
+            else if (rc == 'J' || rc == 'D') ft_def_w(st, a8);
+            else if (rc == 'F') ft_def_f(st, a8);
+            else if (rc == '?') ft_def_u(st, a8);
+            else ft_def_i(st, a8);
+            return true;
+          }
+          case 0x0b:  // move-result-wide
+            ft_def_w(st, a8);
+            return true;
+          case 0x0c:  // move-result-object
+            ft_def_r(st, a8);
+            return true;
+          case 0x0d:  // move-exception
+            ft_def_r(st, a8);
+            return true;
+          case 0x0f:  // return
+            return need_narrow(a8, "return");
+          case 0x10:  // return-wide
+            return need_w(a8, "return-wide");
+          case 0x11:  // return-object
+            return need_r(a8, "return-object");
+          case 0x12:  // const/4 (11n)：字面量 0 记 FT_Z
+            if (b4 == 0) ft_def_z(st, a4);
+            else ft_def_i(st, a4);
+            return true;
+          case 0x13:  // const/16 (21s)：字面量 0 记 FT_Z
+            if (u1 == 0) ft_def_z(st, a8);
+            else ft_def_i(st, a8);
+            return true;
+          case 0x14:  // const (31i)：字面量 0 记 FT_Z
+            if (u1 == 0 && u2 == 0) ft_def_z(st, a8);
+            else ft_def_i(st, a8);
+            return true;
+          case 0x15:  // const/high16 (21h)：字面量 0 记 FT_Z；const
+            // 的位模式无法区分 int/float，一律记 int（ART 同款：const
+            // 产 Integer，Integer 可作 float 用）。
+            if (u1 == 0) ft_def_z(st, a8);
+            else ft_def_i(st, a8);
+            return true;
+          case 0x16: case 0x17: case 0x18: case 0x19:  // const-wide*
+            ft_def_w(st, a8);
+            return true;
+          case 0x1a: case 0x1b: case 0x1c:  // const-string/jumbo/class
+            ft_def_r(st, a8);
+            return true;
+          case 0x1d: case 0x1e:  // monitor-enter/exit
+            return need_r(a8, "monitor");
+          case 0x1f:  // check-cast
+            if (!need_r(a8, "check-cast")) return false;
+            ft_def_r(st, a8);
+            return true;
+          case 0x20:  // instance-of
+            if (!need_r(b4, "instance-of")) return false;
+            ft_def_i(st, a4);
+            return true;
+          case 0x21:  // array-length（12x：目标寄存器为 4 位 A）
+            if (!need_r(b4, "array-length")) return false;
+            ft_def_i(st, a4);
+            return true;
+          case 0x22:  // new-instance
+            ft_def_r(st, a8);
+            return true;
+          case 0x23:  // new-array
+            if (!need_i(b4, "new-array")) return false;
+            ft_def_r(st, a4);
+            return true;
+          case 0x24: {  // filled-new-array (35c)：元素须为窄值
+            int arg_count = (unit0 >> 12) & 0xF;
+            uint16_t regs35[5] = {
+                static_cast<uint16_t>(u2 & 0xF),
+                static_cast<uint16_t>((u2 >> 4) & 0xF),
+                static_cast<uint16_t>((u2 >> 8) & 0xF),
+                static_cast<uint16_t>((u2 >> 12) & 0xF),
+                static_cast<uint16_t>((unit0 >> 8) & 0xF)};
+            for (int i = 0; i < arg_count; ++i)
+              if (!need_narrow(regs35[i], "filled-new-array")) return false;
+            return true;
+          }
+          case 0x25: {  // filled-new-array/range
+            int arg_count = a8;
+            for (int i = 0; i < arg_count; ++i)
+              if (!need_narrow(static_cast<uint16_t>(u2 + i),
+                               "filled-new-array/range"))
+                return false;
+            return true;
+          }
+          case 0x26:  // fill-array-data
+            return need_r(a8, "fill-array-data");
+          case 0x27:  // throw
+            return need_r(a8, "throw");
+          case 0x2b: case 0x2c:  // packed/sparse-switch
+            return need_narrow(a8, "switch");
+          case 0x2d: case 0x2e:  // cmpl/cmpg-float
+            if (!need_f(b8, "cmp-float")) return false;
+            if (!need_f(c8, "cmp-float")) return false;
+            ft_def_i(st, a8);
+            return true;
+          case 0x2f: case 0x30:  // cmpl/cmpg-double
+            if (!need_w(b8, "cmp-double")) return false;
+            if (!need_w(c8, "cmp-double")) return false;
+            ft_def_i(st, a8);
+            return true;
+          case 0x31:  // cmp-long
+            if (!need_w(b8, "cmp-long")) return false;
+            if (!need_w(c8, "cmp-long")) return false;
+            ft_def_i(st, a8);
+            return true;
+          case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
+          case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d:
+            return true;  // 分支操作数由 145 覆盖；本项不判
+          case 0x44:  // aget（int/float 数组共用，见块首注释）
+            if (!need_r(b8, "aget")) return false;
+            if (!need_i(c8, "aget")) return false;
+            ft_def_i(st, a8);
+            return true;
+          case 0x45:  // aget-wide
+            if (!need_r(b8, "aget-wide")) return false;
+            if (!need_i(c8, "aget-wide")) return false;
+            ft_def_w(st, a8);
+            return true;
+          case 0x46:  // aget-object
+            if (!need_r(b8, "aget-object")) return false;
+            if (!need_i(c8, "aget-object")) return false;
+            ft_def_r(st, a8);
+            return true;
+          case 0x47: case 0x48: case 0x49: case 0x4a:  // aget-*
+            if (!need_r(b8, "aget")) return false;
+            if (!need_i(c8, "aget")) return false;
+            ft_def_i(st, a8);
+            return true;
+          case 0x4b:  // aput（int/float 数组共用）：值须为窄值
+            if (!need_narrow(a8, "aput")) return false;
+            if (!need_r(b8, "aput")) return false;
+            return need_i(c8, "aput");
+          case 0x4c:  // aput-wide
+            if (!need_w(a8, "aput-wide")) return false;
+            if (!need_r(b8, "aput-wide")) return false;
+            return need_i(c8, "aput-wide");
+          case 0x4d:  // aput-object
+            if (!need_r(a8, "aput-object")) return false;
+            if (!need_r(b8, "aput-object")) return false;
+            return need_i(c8, "aput-object");
+          case 0x4e: case 0x4f: case 0x50: case 0x51:  // aput-*
+            if (!need_i(a8, "aput")) return false;
+            if (!need_r(b8, "aput")) return false;
+            return need_i(c8, "aput");
+          case 0x52:  // iget（22c：目标寄存器为 4 位 A，对象为 4 位 B）
+            if (!need_r(b4, "iget")) return false;
+            ft_def_kind(st, a4, ft_field_char(u1));
+            return true;
+          case 0x53:  // iget-wide
+            if (!need_r(b4, "iget-wide")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0x54:  // iget-object
+            if (!need_r(b4, "iget-object")) return false;
+            ft_def_r(st, a4);
+            return true;
+          case 0x55: case 0x56: case 0x57: case 0x58:  // iget-*
+            if (!need_r(b4, "iget")) return false;
+            ft_def_i(st, a4);
+            return true;
+          case 0x59:  // iput
+            if (!need_field(a4, ft_field_char(u1), "iput")) return false;
+            return need_r(b4, "iput");
+          case 0x5a:  // iput-wide
+            if (!need_w(a4, "iput-wide")) return false;
+            return need_r(b4, "iput-wide");
+          case 0x5b:  // iput-object
+            if (!need_r(a4, "iput-object")) return false;
+            return need_r(b4, "iput-object");
+          case 0x5c: case 0x5d: case 0x5e: case 0x5f:  // iput-*
+            if (!need_i(a4, "iput")) return false;
+            return need_r(b4, "iput");
+          case 0x60:  // sget
+            ft_def_kind(st, a8, ft_field_char(u1));
+            return true;
+          case 0x61:  // sget-wide
+            ft_def_w(st, a8);
+            return true;
+          case 0x62:  // sget-object
+            ft_def_r(st, a8);
+            return true;
+          case 0x63: case 0x64: case 0x65: case 0x66:  // sget-*
+            ft_def_i(st, a8);
+            return true;
+          case 0x67:  // sput
+            return need_field(a8, ft_field_char(u1), "sput");
+          case 0x68:  // sput-wide
+            return need_w(a8, "sput-wide");
+          case 0x69:  // sput-object
+            return need_r(a8, "sput-object");
+          case 0x6a: case 0x6b: case 0x6c: case 0x6d:  // sput-*
+            return need_i(a8, "sput");
+          case 0x6e: case 0x6f: case 0x70: case 0x71: case 0x72: {  // invoke 35c
+            if (u1 >= method_ids_size) return true;  // 引用越界另有 65 判
+            int arg_count = (unit0 >> 12) & 0xF;
+            uint16_t regs35[5] = {
+                static_cast<uint16_t>(u2 & 0xF),
+                static_cast<uint16_t>((u2 >> 4) & 0xF),
+                static_cast<uint16_t>((u2 >> 8) & 0xF),
+                static_cast<uint16_t>((u2 >> 12) & 0xF),
+                static_cast<uint16_t>((unit0 >> 8) & 0xF)};
+            if (!ft_check_invoke_args(st, regs35, arg_count,
+                                      method_proto[u1], op == 0x71, detail))
+              return false;
+            return true;
+          }
+          case 0x74: case 0x75: case 0x76: case 0x77: case 0x78: {  // invoke /range
+            if (u1 >= method_ids_size) return true;  // 引用越界另有 65 判
+            int arg_count = a8;
+            std::vector<uint16_t> arg_regs;
+            for (int i = 0; i < arg_count; ++i)
+              arg_regs.push_back(static_cast<uint16_t>(u2 + i));
+            if (!ft_check_invoke_args(st, arg_regs.data(), arg_count,
+                                      method_proto[u1], op == 0x77, detail))
+              return false;
+            return true;
+          }
+          case 0x7b: case 0x7c:  // neg-int/not-int
+            if (!need_i(b4, "neg/not-int")) return false;
+            ft_def_i(st, a4);
+            return true;
+          case 0x7d: case 0x7e:  // neg-long/not-long
+            if (!need_w(b4, "neg/not-long")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0x7f:  // neg-float
+            if (!need_f(b4, "neg-float")) return false;
+            ft_def_f(st, a4);
+            return true;
+          case 0x80:  // neg-double
+            if (!need_w(b4, "neg-double")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0x81:  // int-to-long
+            if (!need_i(b4, "int-to-long")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0x82:  // int-to-float
+            if (!need_i(b4, "int-to-float")) return false;
+            ft_def_f(st, a4);
+            return true;
+          case 0x83:  // int-to-double
+            if (!need_i(b4, "int-to-double")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0x84:  // long-to-int
+            if (!need_w(b4, "long-to-int")) return false;
+            ft_def_i(st, a4);
+            return true;
+          case 0x85:  // long-to-float
+            if (!need_w(b4, "long-to-float")) return false;
+            ft_def_f(st, a4);
+            return true;
+          case 0x86:  // long-to-double
+            if (!need_w(b4, "long-to-double")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0x87:  // float-to-int
+            if (!need_f(b4, "float-to-int")) return false;
+            ft_def_i(st, a4);
+            return true;
+          case 0x88:  // float-to-long
+            if (!need_f(b4, "float-to-long")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0x89:  // float-to-double
+            if (!need_f(b4, "float-to-double")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0x8a:  // double-to-int
+            if (!need_w(b4, "double-to-int")) return false;
+            ft_def_i(st, a4);
+            return true;
+          case 0x8b:  // double-to-long
+            if (!need_w(b4, "double-to-long")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0x8c:  // double-to-float
+            if (!need_w(b4, "double-to-float")) return false;
+            ft_def_f(st, a4);
+            return true;
+          case 0x8d: case 0x8e: case 0x8f:  // int-to-byte/char/short
+            if (!need_i(b4, "int-to-*")) return false;
+            ft_def_i(st, a4);
+            return true;
+          case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95:
+          case 0x96: case 0x97: case 0x98: case 0x99: case 0x9a:  // *-int
+            if (!need_i(b8, "binop-int")) return false;
+            if (!need_i(c8, "binop-int")) return false;
+            ft_def_i(st, a8);
+            return true;
+          case 0x9b: case 0x9c: case 0x9d: case 0x9e: case 0x9f: case 0xa0:
+          case 0xa1: case 0xa2: case 0xa3: case 0xa4: case 0xa5:  // *-long
+            if (!need_w(b8, "binop-long")) return false;
+            if (!need_w(c8, "binop-long")) return false;
+            ft_def_w(st, a8);
+            return true;
+          case 0xa6: case 0xa7: case 0xa8: case 0xa9: case 0xaa:  // *-float
+            if (!need_f(b8, "binop-float")) return false;
+            if (!need_f(c8, "binop-float")) return false;
+            ft_def_f(st, a8);
+            return true;
+          case 0xab: case 0xac: case 0xad: case 0xae: case 0xaf:  // *-double
+            if (!need_w(b8, "binop-double")) return false;
+            if (!need_w(c8, "binop-double")) return false;
+            ft_def_w(st, a8);
+            return true;
+          case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb4: case 0xb5:
+          case 0xb6: case 0xb7: case 0xb8: case 0xb9:  // *-int/2addr
+            if (!need_i(a4, "binop-int/2addr")) return false;
+            if (!need_i(b4, "binop-int/2addr")) return false;
+            ft_def_i(st, a4);
+            return true;
+          case 0xba: case 0xbb: case 0xbc: case 0xbd: case 0xbe: case 0xbf:
+          case 0xc0: case 0xc1: case 0xc2: case 0xc3:  // *-long/2addr
+            if (!need_w(a4, "binop-long/2addr")) return false;
+            if (!need_w(b4, "binop-long/2addr")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0xc4: case 0xc5: case 0xc6: case 0xc7: case 0xc8:  // *-float/2addr
+            if (!need_f(a4, "binop-float/2addr")) return false;
+            if (!need_f(b4, "binop-float/2addr")) return false;
+            ft_def_f(st, a4);
+            return true;
+          case 0xce: case 0xcf: case 0xd0: case 0xd1: case 0xd2:  // *-double/2addr
+            if (!need_w(a4, "binop-double/2addr")) return false;
+            if (!need_w(b4, "binop-double/2addr")) return false;
+            ft_def_w(st, a4);
+            return true;
+          case 0xd3: case 0xd4: case 0xd5: case 0xd6: case 0xd7: case 0xd8:
+          case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde:
+          case 0xdf: case 0xe0: case 0xe1: case 0xe2:  // *-int/lit
+            if (!need_i(b4, "binop-int/lit")) return false;
+            ft_def_i(st, a4);
+            return true;
+          default:
+            return true;  // 未建模（0x79/0x7a 等）：不判、不改状态
+        }
+      };
+      auto ft_successors = [&](const FTInsn& in) -> std::vector<uint32_t> {
+        std::vector<uint32_t> out;
+        uint32_t fall = in.pc + static_cast<uint32_t>(in.units);
+        auto add_target = [&](int64_t t) {
+          if (t >= 0 && t < static_cast<int64_t>(insns_size))
+            out.push_back(static_cast<uint32_t>(t));
+        };
+        switch (in.op) {
+          case 0x0e: case 0x0f: case 0x10: case 0x11:
+            break;  // return：无后继
+          case 0x27:
+            break;  // throw：无 fall-through，只走处理块边（下）
+          case 0x28: case 0x29: case 0x2a: {
+            int64_t off = 0;
+            if (in.op == 0x28)
+              off = static_cast<int8_t>((in.unit0 >> 8) & 0xFF);
+            else if (in.op == 0x29)
+              off = static_cast<int16_t>(in.unit1);
+            else
+              off = static_cast<int32_t>(in.unit1) |
+                    (static_cast<int32_t>(in.unit2) << 16);
+            add_target(static_cast<int64_t>(in.pc) + off);
+            break;
+          }
+          case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
+          case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d:
+            add_target(static_cast<int64_t>(in.pc) +
+                       static_cast<int16_t>(in.unit1));
+            if (fall < insns_size) out.push_back(fall);
+            break;
+          case 0x2b: case 0x2c: {
+            int64_t payload_pc =
+                static_cast<int64_t>(in.pc) + static_cast<int16_t>(in.unit1);
+            if (payload_pc >= 0 &&
+                payload_pc + 4 <= static_cast<int64_t>(insns_size)) {
+              uint16_t sig = rd16(b, base + 16 +
+                                         static_cast<size_t>(payload_pc) * 2);
+              uint16_t size = rd16(b, base + 16 +
+                                          (static_cast<size_t>(payload_pc) + 1) * 2);
+              auto read_tgt = [&](size_t tp, int32_t& tgt) -> bool {
+                if (tp + 2 > insns_size) return false;
+                tgt = static_cast<int32_t>(rd16(b, base + 16 + tp * 2)) |
+                      (static_cast<int32_t>(
+                           rd16(b, base + 16 + (tp + 1) * 2))
+                       << 16);
+                return true;
+              };
+              if (in.op == 0x2b && sig == 0x0100) {  // packed
+                for (uint16_t i = 0; i < size; ++i) {
+                  int32_t tgt = 0;
+                  if (!read_tgt(static_cast<size_t>(payload_pc) + 4 + i * 2,
+                                tgt))
+                    break;
+                  add_target(static_cast<int64_t>(in.pc) + tgt);
+                }
+              } else if (in.op == 0x2c && sig == 0x0200) {  // sparse
+                size_t tp0 =
+                    static_cast<size_t>(payload_pc) + 2 + size * 2;
+                for (uint16_t i = 0; i < size; ++i) {
+                  int32_t tgt = 0;
+                  if (!read_tgt(tp0 + i * 2, tgt)) break;
+                  add_target(static_cast<int64_t>(in.pc) + tgt);
+                }
+              }
+            }
+            if (fall < insns_size) out.push_back(fall);
+            break;
+          }
+          default:
+            if (fall < insns_size) out.push_back(fall);
+            break;
+        }
+        // try 覆盖区内的指令另以处理块入口为后继（ART 异常边）。
+        for (const TryRange& t : try_ranges) {
+          if (in.pc >= t.start && in.pc < t.start + t.count) {
+            for (uint32_t h : handler_entries) out.push_back(h);
+            break;
+          }
+        }
+        return out;
+      };
+      // 入口状态（proto，与 143/144 的 reg_w 初始化同款；int/float
+      // 按参数描述符细分）。
+      std::vector<FT> ft_entry(registers, FT_U);
+      {
+        uint32_t r = (registers >= ins)
+                         ? static_cast<uint32_t>(registers - ins)
+                         : 0;
+        if (!info.is_static) {
+          if (r < registers) ft_entry[r] = FT_R;
+          ++r;
+        }
+        if (info.caller_proto < proto_params.size()) {
+          for (uint16_t p : proto_params[info.caller_proto]) {
+            std::string d = type_desc(p);
+            char c0 = d.empty() ? '?' : d[0];
+            if (c0 == 'J' || c0 == 'D') {
+              if (r < registers) ft_entry[r] = FT_W;
+              if (r + 1 < registers) ft_entry[r + 1] = FT_H;
+              r += 2;
+            } else if (c0 == 'L' || c0 == '[') {
+              if (r < registers) ft_entry[r] = FT_R;
+              r += 1;
+            } else if (c0 == 'F') {
+              if (r < registers) ft_entry[r] = FT_F;
+              r += 1;
+            } else {
+              if (r < registers) ft_entry[r] = FT_I;
+              r += 1;
+            }
+          }
+        }
+      }
+      std::vector<std::vector<FT>> ft_in(insns_size);
+      std::vector<char> ft_visited(insns_size, 0);
+      // D-INT-117：工作表用最小堆（按 pc 升序），而不用 145 的栈——
+      // 栈是深度优先、fall-through 优先，会先探到 "--" 路直抵脚注，
+      // 再回头处理分支目标里的 FRAME 卡，首错会是 0x297 而不是更早
+      // 的 0x17d；最小堆保证首错即最低地址的缺陷，与审计地址顺序与
+      // ART 的首错口径一致，逐处修复时首错依次推进。
+      std::priority_queue<uint32_t, std::vector<uint32_t>,
+                          std::greater<uint32_t>>
+          ft_work;
+      if (!ft_insns.empty()) {
+        ft_in[0] = ft_entry;
+        ft_visited[0] = 1;
+        ft_work.push(0);
+      }
+      while (!ft_work.empty()) {
+        uint32_t pc = ft_work.top();
+        ft_work.pop();
+        int idx = ft_pc_to_idx[pc];
+        if (idx < 0) continue;
+        const FTInsn& in = ft_insns[static_cast<size_t>(idx)];
+        std::vector<FT> st = ft_in[pc];
+        std::string detail;
+        if (!ft_step(in, st, detail, idx)) {
+          return fail(146, info.caller_name + "@" + std::to_string(pc) +
+                           ": " + detail);
+        }
+        for (uint32_t succ : ft_successors(in)) {
+          if (succ >= insns_size) continue;
+          if (ft_pc_to_idx[succ] < 0) continue;
+          bool changed = false;
+          if (!ft_visited[succ]) {
+            ft_in[succ] = st;
+            ft_visited[succ] = 1;
+            changed = true;
+          } else {
+            for (size_t r = 0; r < st.size() && r < ft_in[succ].size(); ++r) {
+              FT m = ft_merge(ft_in[succ][r], st[r]);
+              if (m != ft_in[succ][r]) {
+                ft_in[succ][r] = m;
+                changed = true;
+              }
+            }
+          }
+          if (changed) ft_work.push(succ);
+        }
+      }
+    }
   }
   // -- debug_info：状态机完整解码 --
   for (uint32_t doff : debug_offs) {

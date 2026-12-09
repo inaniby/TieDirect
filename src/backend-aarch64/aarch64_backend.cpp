@@ -686,7 +686,7 @@ ObjectFile AArch64Backend::emit_object() {
       // D-INT-80: true = only emitted in Activity mode (the
       // Activity-carrier natives; the native DEX carrier does not
       // declare them, and the forwarder count test pins the
-      // native table exactly — 18 in native mode, + 3 Activity-only
+      // native table exactly — 27 in native mode, + 3 Activity-only
       // in Activity mode).
       bool activity_only = false;
     };
@@ -699,6 +699,31 @@ ObjectFile AArch64Backend::emit_object() {
         // TTS 双监听器份见下）。非 activity_only：Activity 载体在
         // 两种载体模式下都有 onRequestPermissionsResult 转发。
         {"TieDirectActivity", "nativeOnTaskEvent", "td_on_task_event"},
+        // S4-CF-N4 (b)：dispatch 转发。原生载体 (b) 起声明
+        // nativeOnTouchEvent/nativeOnKeyEvent（Activity 载体一直
+        // 声明）；须有静态导出作 V-S7 核对依据，否则任何原生载体
+        // 应用都在 PKG-448 失败——V-S7 的该核对只在 lib_name 非空
+        // （原生模式）时跑，Activity 模式因无 lib_name 不跑
+        // （见 apk_verify.cpp 的注释与 D-INT-80 的载体接线注释），
+        // 故 Activity 载体一直缺这两个导出也未被拦住。helper 即
+        // 运行时已有的 td_on_touch_event/td_on_key_event
+        // （kActivityNatives 表同款入口；ART 优先走注册表，静态
+        // 导出是备用解析路径与 V-S7 核对依据，与模板类同款）。
+        {"TieDirectActivity", "nativeOnTouchEvent", "td_on_touch_event"},
+        {"TieDirectActivity", "nativeOnKeyEvent", "td_on_key_event"},
+        // S4-SF-1：debug 缎带只留 1 个 native（nativeOnDebugLog，
+        // 日志转发）。旧 7 个缎带 native（setup/surfaceCreated/
+        // surfaceChanged/surfaceDestroyed/frame/toggle/isExpanded）
+        // 已随运行时 SF-2 与 DEX SF-1 一并删除（D-INT-112 教训：
+        // DEX 声明与 .so 转发桩表须同步，否则原生模式自验报
+        // PKG-448）。helper 即运行时新增的 td_on_debug_log
+        // （kActivityNatives 表同款入口）。
+        {"TieDirectActivity", "nativeOnDebugLog", "td_on_debug_log"},
+        // D-INT-115：dispatch 探针的静态导出（D-INT-112 同款缺口：
+        // DEX 声明了 nativeOnDebugDispatchProbe，.so 缺此项即
+        // V-S7 PKG-448；非 activity_only，两载体都调 dispatch）。
+        {"TieDirectActivity", "nativeOnDebugDispatchProbe",
+         "td_on_debug_dispatch_probe"},
         // D-INT-80: Activity-carrier natives. nativeOnStart branches
         // to the backend-generated td_on_start_dispatch_created (the
         // D-INT-59 onStart dispatch, emitted for both carriers);

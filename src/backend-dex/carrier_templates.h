@@ -135,7 +135,7 @@ class BindingTable;  // 前置声明（见 dex_backend.h，D-BE-5）
 // so_name 是 System.loadLibrary 要的 ASCII 名（Activity 模式下生成的
 // onCreate 用 const-string 载入；驱动层由 deriveAsciiSoName 算出）。
 // D-INT-95：debug_build 决定是否生成 debug 标识（Activity 载体的
-// addDebugBadge 合成方法 + onCreate 里的调用）。默认 true（与 Sema
+// setupDebugSurface 合成方法 + onCreate 里的调用）。默认 true（与 Sema
 // 的 debug_build_ 默认一致、与 CLI 默认 debug 构建一致）；正式版
 // 构建（--release）传 false，DEX 里不含 "debug" 字符串。
 CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,

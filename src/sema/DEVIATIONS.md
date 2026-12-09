@@ -1026,6 +1026,620 @@
   `test_bridge_next_tts_stop_await_ok` 与
   `test_bridge_next_builtin_names`（t7 内置名）；IR 单测
   `test_bridge_next_lowering_passes_receiver`（7 个桥入口）。
+- **D-84** 原生窗口载体 onCreate 包装的寄存器布局（第 4 阶段 CF-1a；
+  设计稿 §3.1；决策 S4-CF-N2）：设计稿写 `v0=Window、v1=this
+  (p0)、v2=Bundle (p1)、v3=null`，但 DEX ins 规则是 ins 占最高的
+  `ins_size` 个寄存器（D-INT-81 同款：`this = registers_size -
+  ins_size`），`registers_size=4、ins_size=2` 时 `p0=v2、p1=v3`，
+  设计稿的编号按此规则不成立。实装纠正为 `v0=Window
+  （move-result-object）、v1=null 常量、v2=this (p0)、v3=Bundle
+  (p1)`，指令序列与设计一致（super → getWindow → takeSurface(null)
+  → 用户体 → return），只改寄存器编号、不改语义。单测
+  `test_native_carrier_oncreate_wrapper_cf1` 逐码元对照纠正后的
+  布局；设计口径不改（设计稿 §3.1 的编号以本条为准）。
+- **CF-2（SurfaceView）本轮不做**（设计稿 §3.5–§3.6、决策
+  S4-CF-2 推荐 (a)）：现有演示无原生绘制——greeting 只有 `文本框`
+  字段声明 + 创建完毕打 log，keytouch 同款 + 两事件，全仓无生产
+  代码调 `td_native_window()`、无 .t 绘制 builtin 经原生窗口；
+  (a) 后两演示屏幕仍是黑的（首帧黑），无画面回归，事件与 log
+  照常。SurfaceView 待将来有原生绘制需求（游戏、自定义画布）时
+  另立项。
+- **D-INT-111** takeSurface 方法引用参数类型写错致真机启动即崩
+  （第 4 阶段 CF-1；2026-12-08）：CF-1 初版把参数类型写成
+  `Window$Callback2`，webview-demo 与 coro-demo 两包在
+  `TieDirectActivity.onCreate` 启动即报 `NoSuchMethodError: No
+  virtual method takeSurface(Landroid/view/Window$Callback2;)V`，
+  V-A1/V-A4 阻塞（keytouch 包无 DEX、不受影响）。正确是
+  `SurfaceHolder$Callback2`——探针 DEX（javac 产出、真机已证）
+  即 `takeSurface(Landroid/view/SurfaceHolder$Callback2;)V`，AOSP
+  `PhoneWindow.java` 亦然（`import
+  android.view.SurfaceHolder.Callback2;`）。`javap android.jar`
+  查不到 takeSurface（@hide 方法不在公开 android.jar 里），主机
+  校验拦不住。修法：`carrier_templates.cpp` 的
+  `build_native_on_create` 方法引用改
+  `(Landroid/view/SurfaceHolder$Callback2;)V`，只改参数类型、不
+  改指令序列与寄存器编号（D-84 形态保持）；单测/e2e 断言同步；
+  设计稿 §3.1–§3.2 与决策 S4-CF-N2 同步订正。教训：手写框架
+  方法引用须以探针 DEX 为准（javac 产出、真机已证），不得凭
+  方法名推测嵌套类归属；@hide 方法不在公开 android.jar 里，
+  `javap` 与平台绑定表都查不到它。审计（同批）：DEX 发射侧
+  全部手写框架方法引用（`carrier_templates.cpp` 的 46 个
+  `e.invoke` 三元组 + fixup 方法引用 + 11 个模板回调签名）与
+  运行时 JNI 固定表（13 槽）及直接查表调用均为公开 API，且多
+  数已在真机演示上跑过，唯一 @hide 的是 takeSurface；CF-4
+  待用的 `takeInputQueue(Landroid/view/InputQueue$Callback;)V`
+  已按 AOSP（`PhoneWindow.takeInputQueue(InputQueue.Callback)`）
+  核对无误，无须纠正。回归检查
+  `test_take_surface_ref_exact_dint111` 钉住完整引用字符串并
+  断言错误形态不存在（改回即两处同失败）；e2e 与探针 APK 的
+  DEX 方法引用逐项比对一致，且 DEX 字符串表无
+  `Window$Callback2` 残留。
+
+- **D-INT-112** CF-4 (b) 的 dispatch native 缺 .so 静态导出致 V-S7
+  PKG-448 失败（第 4 阶段 CF-4；2026-12-08）：原生载体 (b) 起
+  声明 `nativeOnTouchEvent` / `nativeOnKeyEvent`，DEX 侧齐全，但
+  .so 的 `Java_*` 转发桩表（`aarch64_backend.cpp` 的 kForwarders）
+  无此二项；build-apk 自验在 code-a-demo 报 `PKG-448: V-S7 自验
+  失败: DEX 引用的 native 方法在 .so 中缺失：
+  Java_com_example_codeademo_TieDirectActivity_nativeOnKeyEvent`。
+  根因：V-S7 的 PKG-448 核对只在 `lib_name` 非空（原生模式）时
+  跑——Activity 模式清单无 `lib_name`，该核对整段跳过
+  （`apk_verify.cpp` 的 `!manifest_lib_name.empty()` 门），故
+  Activity 载体一直缺这两个导出也未被拦住（实测：5d0ceeb 的
+  tiecc 打 webview-demo `--carrier activity` 自验通过，其 .so
+  的 DYNSYM 确无此二导出）。修法：kForwarders 补两项（非
+  `activity_only`；helper 即运行时已有的 `td_on_touch_event` /
+  `td_on_key_event`，与模板类同款“静态导出与 RegisterNatives
+  并存”）；后端单测转发桩表由 18 枚增至 20 枚；e2e E8 pin 由
+  134/2 更新为 190/4。附带：`takeInputQueue` 签名在 CF-4 已按探
+  针 android.jar 以 javac 17 + D8 + dexdump 独立再验（见 CF-4
+  实施报告），与 D-INT-111 的 AOSP 核对一致。教训：DEX 侧新增
+  native 声明时须同步核对 .so 转发桩表与 V-S7——Activity 载体
+  的“一直缺导出也过”不是导出齐全的证据，只是核对未覆盖。
+
+- **D-INT-113** setupDebugSurface 的 setFormat 接收者写错致真机启动
+  即崩（第 4 阶段 S4-DBG；2026-12-08）：缎带实施在
+  `build_debug_setup_surface` 里两处（缎带/面板）把 `setFormat(I)V`
+  的接收者写成 `SurfaceView`，用户真机启动即报
+  `NoSuchMethodError: No virtual method setFormat(I)V in class
+  Landroid/view/SurfaceView`，栈顶 `setupDebugSurface` →
+  `onCreate`，两次（PID 21685、30823），(b) 包与 activity 包都崩
+  （setupDebugSurface 两载体共用），V-B1/V-DBG 全部阻塞。正确是
+  `SurfaceHolder.setFormat(int)`——`javap android.jar` 实证：
+  `SurfaceView` 有 `getHolder()`、`setZOrderOnTop(boolean)`，无
+  `setFormat`；`SurfaceHolder` 有 `public abstract void
+  setFormat(int)`。修法：两处均先 `getHolder`、再对 holder 以
+  invoke-interface 调 `SurfaceHolder.setFormat(I)V`，指令总数不
+  变，setupDebugSurface 仍为 157 码元；单测码元/fixup 钉点同步订
+  正（码元 35/40、fixup 36/41）。教训：与 D-INT-111 同类——手写
+  方法引用接收者类写错；主机校验不查方法引用、拦不住；javap 能
+  查到的须以 javap 为准，不得凭“方法名属于哪个类”的直觉写接收
+  者。审计（本轮新增全部手写方法引用，javap android.jar API 35 /
+  AOSP）：缎带——`setZOrderOnTop` / `getHolder` /
+  `SurfaceView(Context)` / `addCallback` / `setOnClickListener` /
+  `setTranslationX/Y` / `setClickable` / `setVisibility` /
+  `getResources` / `getDisplayMetrics` / `getWindow` /
+  `getDecorView` / `addView` / `FrameLayout$LayoutParams(III)` /
+  `postFrameCallback` 均已核对无误；CF-4——`takeSurface` /
+  `takeInputQueue`（D-INT-111/AOSP 已核）、
+  `dispatchTouchEvent` / `dispatchKeyEvent`（Activity 有此二方法；
+  super 目标 NativeActivity/Activity 由 CF-4 单测钉住）；7 个新
+  native 方法已由 D-INT-112 的转发桩覆盖。回归检查
+  `test_set_format_holder_ref_dint113` 扫描缎带/面板两处引用
+  （`SurfaceHolder.setFormat` 恰 2 处、`SurfaceView.setFormat` 0
+  处）并在排表层断言错误形态不存在（接收者改回即失败）；旧 (b)
+  包 DEX（`1afe9d56…` / `3f938744…`）含 `SurfaceView.setFormat`，
+  跑新检查失败；新包 DEX 含 `SurfaceHolder.setFormat`、无
+  `SurfaceView.setFormat` 残留（dexdump 实核）。
+
+- **D-INT-114** 缎带字体/截断/通道互换 + 点按路径判定 (c)（第 4 阶段
+  S4-DBG；2026-12-09）：用户真机报字体不行、靠状态栏处被截断；
+  主代理实测颜色也不对。三项修法（提交 `a5243d4` / `7d17ca5` /
+  `dc3f9c2` / `2e1bb75` / `ed9a8be` / `93cafe1`，另演示加高
+  `e9cd1a4`；全量 9393/9393、0 失败；e2e pin 637/653 → 680/655）：
+  (1) 字体——8x8 手绘字形（`td_dbg_font.h/.c`，`td_dbg_font_gen.py`
+  生成，字形表未动）；缎带 `DEBUG` 用 11sp，密度 3.0 时 scale 4，
+  每字 32×32 设备 px、4px 细笔画，+45° 最近邻旋转后锯齿发虚，
+  且一半文字被状态栏盖住，致细小难认。修法：渲染器侧假粗体
+  （`td_dbg_draw_text` / `td_dbg_draw_text_rotated` 里
+  `bold_row = row | (row >> 1)`，bit7 最左列，向右多画一列；不改
+  字形表，字形抽查继续过）+ 缎带 `DEBUG` 11sp → 14sp（scale 4→5，
+  文字 200×40px，落在 312×48px 斜带内）；面板 sp 不变，同享加粗。
+  黄金测试白像素 846 → 1989。(2) 截断——实测几何：缎带
+  SurfaceView 86×86dp、TOP|RIGHT + translation (22,22)dp；斜带
+  104×16dp、中心局部 (34,8)dp，半高垂向 42.4dp → 带顶在窗口 y =
+  −12.4dp；`DEBUG` 文块垂向半幅约 23dp → 文字跨窗口 y 7–53dp；
+  状态栏盖住屏幕 y 0–约 71 设备 px ≈ 24dp（截图 y 0–54，926×2048
+  图、比例 0.7615）→ 带顶与文字上部（7–24dp）被盖。修法：DEX 侧
+  `build_debug_setup_surface` 里缎带 translationY 改为状态栏高 px
+  + 34.4dp 换算 px（34.4 = 42.4 − 8），带顶恰落状态栏下沿；
+  translationX 保持 22dp；状态栏高用
+  `Resources.getIdentifier("status_bar_height","dimen","android")`
+  + `getDimensionPixelSize` 读（android.jar 类文件解析核对，均为
+  Resources 公开虚方法：`(Ljava/lang/String;Ljava/lang/String;
+  Ljava/lang/String;)I`、`(I)I`；本机无 javap 二进制），得 0 回退
+  24dp；86×86dp、+45°、中心 x (W-30dp) 不变，面板不动。Dialog 版
+  (W-30,30) 的屏幕相对几何不能直接搬用（SurfaceView 的窗口从状态
+  栏下方才开始）。(3) 颜色——代码往 RGBA_8888 缓冲（format 1，
+  `ANativeWindow_setBuffersGeometry(win,0,0,1)` 钉死；`td_dbg_draw_
+  window` 拒非 1 格式）里直接写 AARRGGBB 形态的 uint32 常量
+  `0xFF9B2634`；小端内存字节为 [0x34,0x26,0x9B,0xFF]，SurfaceFlinger
+  按 RGBA_8888 读 byte0=R → 显示 (52,38,155) 蓝色，与截图采样逐字节
+  吻合。修法：新增 `TD_DBG_RGBA(r,g,b,a)` 宏，按小端 RGBA_8888 缓冲
+  字节序组值 `((a)<<24)|((b)<<16)|((g)<<8)|(r)`，全部 8 个
+  `TD_DBG_*` 颜色常量改走它（缎带 `0xFF34269B`、面板底
+  `0xF71F1611`、卡片底 `0xF72E2621`、绿 `0xFF7DD143`、蓝
+  `0xFFFF9E5C`、橙 `0xFF4DB7FF`、紫 `0xFFFF84BA`、次色
+  `0xFFBEAEA4`；白/透明不受影响；首帧黑 `0xFF000000` 是碰巧对的，
+  R=G=B=0）。黄金测试改按 SurfaceFlinger 的读法取通道（byte0=R），
+  并加互换负面对照（旧值 `0xFF9B2634` / `0xFF43D17D` 各计 0；互换
+  缓冲跑新检查失败，见 `test_dbg_color_swapped_buffer`）；新黄金数：
+  缎带红 5699、白 1989、红斜率 0.805、白斜率 0.783、FNV
+  `ce3d938a4bb2a059`（旧 6842/846/0.818/0.773/
+  `bc5329c96e2a3275`；红+白恒 7688，文字多盖 1143 红像素），面板暗
+  492432、白 17748、绿 2620、FNV `cb17842cebae91f8`（旧 509487/
+  11423/1914/`8909b90558806521`）。教训：主机黄金测试须按合成器
+  解释缓冲区的字节序断言通道顺序，不得按代码自身字节序读数——
+  “主机数红、真机显蓝”即由此漏检。回归检查：旧 dint113 DEX
+  （setupDebugSurface 157 码元、`getIdentifier` /
+  `getDimensionPixelSize` 引用 0 处）跑新检查失败；新包 192 码元、
+  两方法引用各 1 处（dexdump 实核）。
+  点按路径判定 (c)（本轮新定性，修法待用户拍板、本轮未改契约）：
+  log 169/170 里 11 次缎带区点按一次没展开面板。dexdump 实证两包
+  （原生 `8ee5b6e5…`、activity `522777cc…`）的
+  `dispatchTouchEvent` 完全同形：`if-nez v2, +6`——native 返回非零
+  → 跳过 super、直接返回 1，返回 0 → 调 super；与
+  `build_dispatch_method` 注释一致，与 git 历史一致（if-nez 分发由
+  `ffd64e8` D-INT-80 (B) 引入，仅经 `32acabf` D-INT-81 修寄存器错位，
+  分支方向从未改过）。`td_event_fire` 返回处理块的 x0；后端不对
+  void 返回清零 x0（`td_event_fire` 注释原文）；空处理块返回时
+  x0 = handle（首参、非零指针）→ `td_on_touch_event` 返 1 → super
+  被跳过。结论：(a) 命中框与绘制位置错位——已排除（点按
+  (1188,136)/(1149,116) 采样为实色带色 (54,44,131)/(51,41,128)，
+  落在可见斜带上且在 View 命中框内）；(b) onClick 已触发但
+  toggle/显隐未生效——不可达，非原因（dexdump 已证接线正确：
+  `setOnClickListener`、`onClick` 调 `nativeOnDebugToggle` 后按
+  返回值切面板显隐；但 onClick 从未被触发，无 `dbg fps` 行）；
+  (c) 真正原因：dispatch 契约把已订阅的点按拦在 View 树之外——
+  webview-demo 同时订阅 DOWN/MOVE/UP（空处理块，R7）时，三种点按
+  都被 native 消费、永不进 View 树：缎带 SurfaceView 永远收不到
+  点按，WebView 也收不到点按。佐证：log 169 里所谓“点链接切到
+  静态页”实际是 D-INT-87 的 5 秒定时器（`main.t` 第 195–211 行，
+  主页加载 00:46:20.287、静态页加载 00:46:25.173，相隔 4.9 秒），
+  不是点按所致。影响：V-B1 的“页面响应”判定（链接点按/滚动可见）
+  与 V-DBG-3（点缎带展开）在演示订阅触摸事件的前提下不可达，须
+  用户拍板修法方向后才可验，不得以 log dispatch 行代判。候选方向
+  （待用户定）：(A) void/空处理块返回 0 使 super 被调（改后端 void
+  返回清零 x0 或事件分发返回值口径，属编译器改动）；(B) dispatch
+  改为 native 与 super 都走（改“已消费”语义）；(C) native 侧缎带
+  命中判定（`td_on_touch_event` 内按缎带几何判断点按是否落带上、
+  落带则直接 toggle 面板并返回 1，缎带级修法、不改契约）；(D) 接受
+  缎带在订阅触摸事件的演示里点不开，改在不订阅的演示里验
+  V-DBG-3。**订正**：此前 D-INT-107 摘要口径（“native 返回 0 才
+  跳过 super，非零时调 super”）与 shipped DEX 相反，以 dexdump
+  为准；D-INT-107 的症状本身仍可用真实语义解释（DOWN 有处理块 →
+  native 非零 → super 被跳过 → WebView 收不到 DOWN，UP 无处理块
+  → native 0 → 调 super → WebView 只收到 UP，按钮缺 DOWN 故不可
+  用）；R7 的推理同样倒置——订阅 DOWN 并不会让点按“进 View 树”，
+  反而使其进不了 View 树；不订阅时 native 返回 0 才会调 super、
+  点按才进 View 树。设计稿 §4.3 与测试说明里的相关表述随本条
+  订正。
+  演示主页加高（`e9cd1a4`）：用户报“无法滑动”，log 170 已证分发
+  全通（MOVE 242 条、事件 8 分发），原因是演示页无溢出（度量体高
+  811、文档高 827、窗口高 827，内容高 = 窗口高）；只改主页
+  data: URL，追加 80 行编号行（滚动行 1–80），文档高目标 ≥2000px；
+  静态对照页不动；度量上报行数值会变（只作信息、不作判定口径），
+  V8/V9 判定不受影响。
+  附带实测（两处预期被推翻）：keytouch 包 SHA 在 dint114 变了
+  （`442a08b6…`，旧 `8e953a12…`，字节数同为 155765）——同一树重打
+  一次 SHA 逐字节同（构建确定性得证）；新旧 .so 同长 144744 字节，
+  差异呈 +0/+4 字节移位形态（旧 .text 片段在新 .so 里以 +4 偏移
+  重现），首个 .text 差异在偏移 0xde2c——即 `td_runtime.c` 缎带改动
+  （加粗/14sp/颜色）被链接进了无 DEX 的 keytouch .so（未被 GC 掉），
+  致后续代码移位；keytouch 输入里只有 `td_runtime.c` 变过，归因
+  成立；本轮未动链接/GC（超出范围），只报现象。正式版 SHA 也变了
+  （原生 178396→178544、activity 179248→179392）：演示含 e9cd1a4
+  加高内容（.so 含“滚动行”），变化在预期内；DEX 侧正式版仍 0
+  debug 串。
+
+- **D-INT-114 补轮订正：点按路径判定 (c) 有误**（2026-12-09，主代理
+  复核推翻；提交 `d0f12d6` / `ecc43cf`）：本条 (c) 把
+  `dispatchTouchEvent` 的 `if-nez` 分支极性读反了——称“native 返回
+  非零 → 跳过 super、返回 0 → 调 super”，并据此把 D-INT-107 摘要
+  口径、R7 推理、测试说明里的分发语义与 V-DBG-3 排查顺序全写反，
+  还称“设计稿 §4.3 随本条订正”。实证（主代理，dint113 activity
+  包 `522777cc…` 与 dint114 原生包 `8cf939d5…` 两包 dexdump 同形）：
+  `0006: if-nez v2, 000c`（opcode `0x39`）——native 返回 0 → 跳到
+  `000c: return v2`（跳过 super），非零 → `0008: invoke-super`
+  （调 super）；`td_on_touch_event`（`td_runtime.c:3952`）有处理块
+  时返 1（`answer != 0 ? 1 : 0`），`td_runtime.h` 注明“Boolean
+  forwarders return 1 when the event was consumed”。所以真实语义仍
+  是原设计 §4.3——0 → 跳过 super，非零 → 调 super；(c) 所称“三
+  种点按永不进 View 树”不成立，候选修法 A/B/C/D 的前提随之作废
+  （不再由用户拍板）。误判根源：`carrier_templates.cpp` 里
+  `build_dispatch_method` 的头注释与 `test_carrier_templates.cpp`
+  的 dispatch 断言注释都写着“已消费（非零）跳 return”，把极性写
+  反了——if-nez 的分支条件是 v2 == 0；字节断言本身一直是对的
+  （code[6]=0x0239、code[7]=6 → code[12] return），两处注释已在
+  `ecc43cf` 订正。另：本条称“设计稿 §4.3 随本条订正”不实——git
+  log 证实 D-INT-114 轮没有任何提交动过设计稿，§4.3 从未被改错，
+  补轮只回滚了测试说明（`d0f12d6`）。本条其余内容仍有效：字体/
+  截断/颜色三修、演示加高、keytouch 与正式版 SHA 变化归因、以及
+  “log 169 的‘点链接切静态页’实为 D-INT-87 的 5 秒定时器”——后
+  者另行订正了 V-B1（静态页导航是 `postDelayed 5000L` 所致，链接
+  点按响应仍待证，须点按后 1 秒内立即变化才算）。点按路径现状：
+  接线（`setOnClickListener`、`onClick` 调 `nativeOnDebugToggle`
+  后按返回值切显隐）与 toggle（翻转 `expanded` 返回新值）均已证
+  无误，原因仍未决——(a) 命中框错位或 (d) 面板 surface 未绘制；
+  补轮在 `ecc43cf` 加诊断打点（`dbg onclick toggle expanded=` /
+  `dbg surface created|changed|destroyed kind=`），一次缎带区点按
+  即可判定，见测试说明 V-DBG-3。
+
+- **D-INT-115** 缎带全文被裁 + 点按不到 onClick + 滑动失效（第 4 阶段
+  S4-DBG；2026-12-09）：用户真机复验 dint114b 原生 webview 包
+  （`2988cc04…`，log `test-log_172` / 截图 `1000543915_171`）：缎带
+  只见“BUG”，“DE”被裁；两次缎带区点按 (1168,298)/(1148,288) 均落
+  可见带上，log 有 dispatch + 事件 7/9、全程无 `dbg onclick` 行；
+  随后 log `test-log_173` 多次滑动 DOWN/MOVE/UP 全到、事件 7/8/9
+  全分发、文档高 3173，页面不动。三项根因 + 一项潜伏缺陷 + 一项
+  探针缺口（提交见下；全量与包见测试说明）：
+  (1) 框内裁切——`td_dbg_draw_ribbon_pixels`（`td_runtime.c:2226`）
+  把带子 rect（104×16dp）与文字 “DEBUG” 14sp（scale 5、
+  200×40px）的中心都定在 surface 局部 (34dp, 8dp)；45° 旋转后带
+  子竖向半伸 37dp、文字框竖向半伸 28.3dp，中心离顶仅 8dp → 带子
+  上半与文字 “DE”（上端伸至约 -14dp）画到 surface 外被裁。
+  dint114 的 translationY（状态栏高 + 34.4dp）只移动整个框子，
+  改不了框内裁切。修法：带子+文字中心放回 surface 正中
+  (43dp, 43dp)，SurfaceView 框子 translation 改为 (+13dp, -13dp)
+  对准既定缎带中心 (W-30dp, 30dp)，框 [W-73, W+13]×[-13, 73]；
+  状态栏高读法（`getIdentifier` + `getDimensionPixelSize` 与三串
+  常量）随之删除，`setupDebugSurface` 192 码元 → 165 码元、
+  fixup 47 → 43。带子顶 -12.4dp 由屏幕角裁（与 HuxerUI 一致），文
+  字框顶屏上 1.7dp、全文在屏内。主机黄金测试同步加五字母分箱断言
+  （白像素按逆旋转映射回未旋转文字坐标，按字母分箱；密度 3.0、
+  中心 43dp）：新黄金数缎带红 9422、白 3167、红斜率 0.954、白斜率
+  0.933、FNV `3b63c7a0b9675861`（旧 5699/1989/0.805/0.783/
+  `ce3d938a4bb2a059`），五字母 D/E/B/U/G = 677/588/712/600/590
+  （全部 > 0）；负面对照：中心临时回 (34,8) 时红/白/FNV 恰回旧数、
+  五字母分箱全为 0、6 项失败，恢复 (43,43) 后 0 失败。教训：主机
+  黄金测试只数红/白像素总量与斜率、不查五个字母是否齐全，放过了
+  “DE”被裁。
+  (2) dispatch 分支极性倒置——**点按 (a) 与滑动失效的真正原因，
+  同一根因**。`build_dispatch_method` 用的是 `if-nez`（0x39）：
+  dexdump 自解 dint114b 原生 webview 包
+  `0006: if-nez v2, 000c // +0006`，`000c` 是 return——if-nez 在
+  v2 != 0 时分支，故 native 返回非零（有 .t 处理块，`td_on_touch_
+  event` / `td_on_key_event` 均 `answer != 0 ? 1 : 0`）→ 跳过
+  super、直接返回 1；返回 0（无处理块）→ 落下调 super。与设计稿
+  §4.3 / S4-CF-N5 / R7 的契约（0 → 跳过 super，非零 → 调 super）
+  正好相反。后果：webview-demo 同时订阅 DOWN/MOVE/UP（R7 空处理
+  块）时，三种点按全被拦在 View 树之外——缎带 SurfaceView 永远
+  收不到点按（onClick 永不触发），WebView 也收不到点按（滑动、
+  链接点按全不通）；反之不订阅时 native 返 0 才会调 super、点按
+  才进 View 树。D-INT-114 (c) 对代码的读法是对的（“三种点按永不
+  进 View 树”），补轮称“if-nez 的分支条件是 v2 == 0”才是错的
+  （if-nez 在 v2 != 0 时分支，if-eqz 才在 v2 == 0 时分支；补轮引
+  用的 dexdump 行本身 `if-nez v2, 000c` 即是证据——目标 000c 是
+  return，不是 super）。修法：builder 改用 `if-eqz`（0x38），
+  代码与契约一致，契约本身不动；设计稿 §4.3 的代码引用与
+  `CARRIER-DECISIONS.md` S4-CF-4 的括号注随之订正（语义表述本
+  来就是对的，只改操作码引用）。dex 测试钉死新操作码
+  （`code[6] = 0x0238` if-eqz）与分发尾形。
+  (3) 潜伏 `_sv` NPE——`__td_dbg_ribbon_sv` 与 `__td_dbg_panel_sv`
+  字段在 `carrier_templates.cpp:2903-2904` 声明，但全仓无任何写
+  入；dexdump 证实旧包 `setupDebugSurface` 里无此二字段的 iput，
+  `onClick` 两处 iget `__td_dbg_panel_sv`。首次点缎带成功触发
+  onClick 时，`setVisibility` 调在 null 上即 NPE。修法：
+  `setupDebugSurface` 里缎带 addView 后存 `__td_dbg_ribbon_sv`
+  （v9）、面板 addView 后存 `__td_dbg_panel_sv`（v6）；dex 测试
+  钉死两处 iput（码元 85 `0xF95b`、138 `0xF65b`）与 fixup（86、
+  139）。
+  (4) dispatch 探针缺口（本轮新加，D-INT-112 同款）——探针
+  `nativeOnDebugDispatchProbe` 已在运行时注册表（`kActivityNatives`
+  8 项）与 DEX 声明，但 .so 转发桩表 `kForwarders` 缺此项，原生
+  模式自验 V-S7 会报 PKG-448。修法：补转发桩（helper
+  `td_on_debug_dispatch_probe`），后端测试导出表 27 → 28 项。
+  另：探针 fixup 偏移初版写错（12，应为引用字 13；`patch_compiled_
+  refs` 按 `code_offset` 写表索引，写 12 会覆盖 invoke 操作码），
+  已纠正为 13，dex 测试钉死 `find_fixup(*dt, 13)`。
+  探针与滚动打点（本轮新加，供真机判定）：`nativeOnDebugDispatchProbe`
+  只记 DOWN/UP（MOVE 跳过），日志行 `dbg dispatch action=%d
+  (%d, %d) super=%d ribbon=screen(%d,%d) %dx%d clickable=%d pressed=%d
+  vis=%d`（字段为空时 `ribbon=null`；super 语义：0 = super 未调或
+  super 返 false，1 = 某 View 消费了此次点按）；`dispatchTouchEvent`
+  16 码元（探针 [12]–[14]、[15] return，两路汇合于 [12]），
+  `dispatchKeyEvent` 保持 13 码元、不调探针；方法数原生 24 → 25、
+  活动 31 → 32。演示主页 JS 加 scroll 监听 + 每秒轮询，上报
+  `滚动Y=` / `轮询滚动Y=`（`window.scrollY`）。判定树（见测试说明
+  V-B / V-DBG-3）：super 真 + scrollY 变 → WebView 滚了但屏上没动
+  （渲染/合成问题）；super 真 + scrollY 恒 0 → WebView 收到点按但
+  不滚；super 假 → View 树没消费。
+  (5) 探针正式版泄漏（打包时发现，D-INT-115 补）——`build_dispatch_
+  method` 无条件给 `dispatchTouchEvent` 加探针 invoke，fixup 在
+  DEX 方法表里建 `nativeOnDebugDispatchProbe` 引用；而 8 个 debug
+  native 声明本身受 `debug_build` 门控（正式版不发射）。dint115
+  首版打包实测：正式版两包 strings 各 1 条
+  `nativeOnDebugDispatchProbe`（dint114b 为 0 条），V-DBG-8
+  （正式版 DEX 含 debug 的串 0 条）不成立。修法：`build_dispatch_
+  method` 加 `debug_build` 参数（默认 true），探针只在 debug 构
+  建时加；正式版 `dispatchTouchEvent` 回 13 码元、[12] 即 return。
+  回归检查 `test_dispatch_probe_debug_only_dint115`：两载体正式版
+  均 13 码元、无探针 fixup、无该方法声明；重打后正式版两包
+  strings 回 0 条（新 SHA 见测试说明包表）。教训：DEX 新增 native
+  声明须同步核对正式版门控——声明受门控、调用点不受门控时，fixup
+  仍会把名字写进方法表。
+
+- **S4-SF** 缎带与面板文字改用系统字体（第 4 阶段 S4-SF；2026-12-09）：
+  用户 09:10 定“直接用系统字体就行了”，09:21 点“全按推荐批，开工”
+  （设计稿 `stage4/STAGE4-DBG-SYSTEMFONT-DESIGN.md`，决策清单
+  `DBG-SYSTEMFONT-DECISIONS.md`，S4-SF-1–S4-SF-11 全按推荐实施）。
+  附带已知缺陷：dint115 真机截图（09:09，`1000544109_175`）面板标题
+  `TieDirect Performance`（位图宽 1008px）压住 767px 起的绿色 `LIVE`，
+  换字体时一并修。实施三提交：SF-2 `6d44245`（运行时）、SF-1
+  `b6b9169`（DEX）、SF-3 `625ff6b`（主机测试）；DEX 全量 4380/4380、
+  运行时 2445/2445，0 失败；7 包重打于 `~/workspace/carrier-fix-b/sf1/`
+  （新 SHA 见测试说明包表，dint115 包已作废）。
+  (1) 渲染路径 (a)——DEX 侧 Canvas/Paint 直接画缎带与面板文字
+  （Typeface.DEFAULT），不走 native JNI 转发。删位图字形表（`td_dbg_font.c`
+  / `.h`，121 行）、像素绘制函数、badge 状态（`TdDbgState` / `g_td_dbg`，
+  483 行）、7 个旧 debug native 方法（Setup/SurfaceCreated/SurfaceChanged/
+  SurfaceDestroyed/Frame/Toggle/IsExpanded）、ANativeWindow 缎带引用；
+  新增 DEX 方法 `drawDebugRibbon`（118 码元）与 `drawDebugPanel`
+  （715 码元），字段 13 → 25 个（新增 `__td_dbg_scaled_density`(F)、
+  `__td_dbg_win_w` / `__td_dbg_win_h`(I)、`__td_dbg_expanded`(Z)、
+  8 支 Paint 字段）。字体与字重：Typeface.DEFAULT；DEBUG/标题/LIVE/
+  卡值加粗（DEFAULT_BOLD），卡标签/卡说明/脚注常规；全部抗锯齿。
+  字号单位：文字 sp 经 `scaledDensity`、几何 dp 经 `density`（setup
+  同读两值，新增 `__td_dbg_scaled_density` 字段）。缎带旋转：
+  `canvas.save()` → `rotate(45, cx, cy)` → `drawRect` → `drawText`
+  → `restore()`；x = cx − measureText("DEBUG")/2，基线 y =
+  cy − (ascent + descent)/2（FontMetrics 居中；`drawText` 的 y 是基线
+  不是左上角）；缎带字号 14sp → 12sp 两步规则（measureText 超带子长
+  即缩）。面板每秒全重绘，不做文字层增量。视觉口径不变：缎带
+  86×86dp、+45°、RGB (155,38,52)、白字 DEBUG 14sp；面板 288×208dp、
+  标题 + LIVE、四卡、脚注——尺寸、颜色、角度、文案、布局数值全不变。
+  (2) 只留一个 native 方法——`nativeOnDebugLog(String)` 转发 `td_log`
+  （`td_runtime.c:2045`：`td_jni_copy_string` 取 UTF-8 → 异常时
+  `td_jni_check_exception_logged`（Occurred → Describe → Clear，取串
+  失败即 return）→ `td_log(0, "%s", text)` → `free`）。5 行诊断行
+  格式串与 tag 逐字保留（DEX 侧今天没有任何日志入口，走
+  `android.util.Log` 会断掉用户上传 test-log.txt 的工作流）；.so
+  转发桩表 `kForwarders` 删 7 个 badge 映射、加 1 项
+  `nativeOnDebugLog` → `td_on_debug_log`（D-INT-112 教训：DEX 声明
+  与 .so 桩表须同步）。SF-2 偏差（已记）：`td_on_debug_log` 签名用
+  `void* msg` 而非 `jstring`（本 TU 不含 jni.h，全部 native 入口一律
+  用 `void*`）；`test_backend.cpp` 的 3 项按“配对”删——`kJava` 与
+  `kHelpers` 是并行数组、循环共用下标与界 `28`，只删 `kHelpers`
+  3 项会下标错位、尾部读 NULL，故同步删对应 3 个 `kJava` 项并改
+  `28 → 25`；`td_dbg_font_gen.py` 保留未删（构建/CMake/现行文档无
+  调用规则，历史文档有提及，现为孤儿脚本，待主代理决定去留）；
+  `td_on_destroy` 实际位置 :6314，非设计稿所写 :5633（行号过期，
+  内容无误）；`tests/backend-aarch64/run_tests.py:89` 的
+  `ALLOWED_UNDEFINED` 仍有 `ANativeWindow_fromSurface` / `release`
+  两项及缎带注释——允许列表，留着无害，仅注释过期。
+  (3) 标题/LIVE 不重叠——量宽 + 右对齐 + 缩字/截断硬规则：LIVE 恒
+  右对齐（liveX = panel_w − pad − liveW），永不移动；标题 14sp 量宽，
+  titleX + titleW + gap <= liveX 则画，否则缩 12sp 重测，仍放不下则
+  `TextUtils.ellipsize` + `TextPaint` 拷贝 + `TruncateAt.END` 截断；
+  规则须使重叠在任何密度与字号下都不可能发生（系统字体下标题约
+  477px，位图时 1008px 压住 767px 起的 LIVE）。
+  (4) 展开标志回 DEX 字段——`__td_dbg_expanded`(Z)，setup 不再读
+  native 初态，面板初态恒 GONE；旋转后 activity 重建、面板收起（回
+  Dialog 版原行为，已记为风险；V-DBG-6 判据说明同步改——D-INT-115
+  前的“面板仍是展开态”口径作废）。
+  (5) 主机黄金测试退役——主机没有 Roboto，任何主机画像素 golden
+  都是假 golden。改为结构断言 + 绘制调用断言（H-1–H-7，含负面对照：
+  dint115 旧包 classes.dex（13,996 字节）含 7 个旧 native 方法 +
+  dispatch 探针，无 drawDebugRibbon/drawDebugPanel、无
+  nativeOnDebugLog，跑新检查失败；新 DEX 通过）。字形正确性只由
+  真机截图判定——此验证降级已在设计稿 §8.1 明写，不要在主机上硬造
+  字体断言。H-1–H-7：drawDebugRibbon 118 码元（45.0f 常量在 [55]
+  `0x4234`；save→rotate→drawRect→drawText→restore 调用序；两次
+  measureText 均在 rotate 前；`"DEBUG"` 串 2 次；getFontMetrics/
+  ascent/descent 在）；drawDebugPanel 715 码元（LIVE measureText
+  在 LIVE drawText 前；fit 规则分支指令存在；TextUtils.ellipsize
+  在；drawRect 5 次、drawText 15 次、drawColor 1 次；卡标签串逐字；
+  脚注串 `Blit --%% / %d x %d`；win_w/win_h 字段在；无
+  save/rotate/restore）；H-5 汇总：5 行诊断格式串逐字 + 每方法
+  String.format 与 nativeOnDebugLog 在；7 个旧 native 缺失 +
+  nativeOnDebugLog 在；setup 165 → 373 码元、fixup 43 → 103；
+  onClick 24 → 44 码元；surface 回调 24/20/20 → 52/66/34 码元；
+  doFrame 87 → 115 码元；e2e pin 705/664 → 1436/660；方法数活动
+  32 → 28、原生 25 → 21；字段数活动 15 → 27、原生 14 → 26。
+  (6) SF-1 实施中发现并修复的两处校验器问题（教训）：
+  (a) drawDebugPanel 的 `this` 寄存器超限（D-INT-101 同款，校验项
+  144）——字段访问（22c 格式）的对象与目标寄存器位域均为 4 位
+  （v0–v15），`this`=v29（registers 32，ins 3）被截断成 v13。
+  修法：方法开头 `move_reg(0, 29, true)` 把 `this` 搬进 v0，全方法
+  字段访问一律以 v0 为对象寄存器；holder 不常驻，首尾各读一次进
+  调用窗口 v2。其余 4 位位域指令已核对无高位寄存器：invoke 35c
+  参数全在 v1–v6 调用窗口；invoke-range 首寄存器可任意；binop
+  （23x）、new_array 外的 22c、branch21t（21t，8 位）均可。
+  (b) doFrame 的 log_format 复用宽值寄存器（D-INT-98，校验项
+  143）——校验器是**线性扫描**（定义支配使用；发射器从不跨宽窄
+  复用寄存器），`log_format` 原用 v0/v1 作临时（fmt/arr），把宽值
+  `now`（v0–v1，长整对）写成窄值；线性扫描随后在首帧块的
+  `iput-wide v0, v7`（offset 103，`0x705a`）处判错——即使该块控制
+  流上只经 `first_off` 到达。修法：doFrame 的 log_format 临时改为
+  fmt=v2、arr=v3、box=v6、idx=v8、res=v9（v2/v3 为已死的 elapsed
+  宽值、v6 为已死的 cmp 结果、v8–v9 为从未读的入参 frameTimeNanos；
+  参数 v4/v5 不动）。教训：宽值寄存器即使在某分支上已死，只要线性
+  顺序上后方仍有宽值使用，就绝不能复作窄值临时。
+  另两项实施教训：(c) `Paint.setTypeface` 返回 Typeface（非 void），
+  调用后须接 `move-result-object`，漏即校验失败；(d) `aput-object`
+  是 0x4d 不是 0x4b（0x4b 是 aput），操作码取值须以
+  `dex_emit.cpp` / `dex_verify.cpp` 两表为准、与 `ir_to_dalvik.cpp`
+  交叉核对，不可凭记忆写；(e) fixup 偏移指向引用单元（操作码 +1），
+  码元锚点断言须用操作码位置（setup 的 setVisibility 在 [123]、
+  postFrameCallback 在 [369]，不是 fixup 偏移 124/370）；(f)
+  `find_method_access_off` 这类“首个静态方法”定位须跳过私有方法——
+  SF-1 后 draw 方法（私有）method_idx 排在首个静态 native 之前。
+  另：Android 方法签名核对——JDK 21 为 JRE-only，`javap` 不可用，
+  改用 Python 解析 android.jar 内 .class 文件的方法/字段表核对，
+  全部确认（`Canvas.save/rotate/drawRect/drawText/drawColor/restore`、
+  `Paint.setAntiAlias/setColor/setTypeface/setTextSize/measureText/
+  getFontMetrics`、`Paint$FontMetrics.ascent/descent`、
+  `SurfaceHolder.lockCanvas/unlockCanvasAndPost`、
+  `Typeface.DEFAULT/DEFAULT_BOLD`、`TextUtils.ellipsize`、
+  `TextPaint.<init>(Paint)`、`TextUtils$TruncateAt.END`）。
+- **D-INT-116** sf1 包启动即崩 `VerifyError [0xF8]`（第 4 阶段
+  S4-SF；2026-12-09）：用户真机两次启动同错（PID 28613/4201）：
+  `VerifyError: Verifier rejected class com.example.webviewdemo.
+  TieDirectActivity: void drawDebugPanel(int, int) failed to verify:
+  [0xF8] register v3 has type Conflict but expected Reference:
+  java.lang.String`，崩在类加载（`Class.newInstance`），应用起不
+  来；sf1 7 包随即作废。
+  根因：drawDebugPanel 标题段把 float（两次 sum 与 12sp 缩字临时
+  值）与标题 String 共用 v3——fit 路到 00e4 合并点时 v3 是 float
+  （00ad/00af 与 00c4/00c6 的 `add-float v3`、00b7/00b9 的
+  `const/high16 v3` + `mul-float v3`），截断路到 00e4 时 v3 是
+  String（00d9 `const-string`、00e3 `move-object v3, v6`），两路
+  合并成 Conflict，00f8 的 `drawText(String, F, F, Paint)` 要
+  String 即拒载整类。源注释“标题串常驻 v3（fit 路为原串）”是错
+  的——fit 路 v3 是 float 宽。主机 DEX 校验器漏过：线性扫描
+  （143/144）只按程序顺序取“最后一次写”的类型，不建 ART 那种
+  合并类型推导（与 D-INT-98 的 143、D-INT-101 的 144 同类缺口）。
+  修法：pad+dot、两次 sum、12sp 缩字临时值一律改走 v4（v4 在此
+  处已死；截断路 avail 也是 float，两路合并不冲突），v3 在到达
+  drawText 的全部路径上恒为 String；指令数不变，drawDebugPanel
+  仍为 715 码元。`drawDebugRibbon` 干净（唯一合并是 fit 分支，
+  v7=“DEBUG” 两路皆 String）；`format_string` 直线无分支。
+  校验项 145（主机校验器，`dex_verify.cpp`，接 143/144 之后）：
+  建模 ART 的寄存器合并类型推导——每条指令入口状态做定点数据流
+  （worklist），分支目标与 fall-through 均继承出口状态，try 覆
+  盖区内的指令另以处理块入口为后继；同一寄存器在合并点上既有原
+  始类型又有引用类型（或宽窄不一致）即 Conflict；只有 Conflict
+  （或类型错配）的寄存器被某条指令按特定类型使用时才报——合并后
+  先覆写再读的不报（如 drawDebugPanel 合并点的 v5/v6），不造假
+  阳性；Unknown 一律放过，只判已知错配；switch payload 解码失败
+  只留 fall-through（漏报、不误报）；invoke-polymorphic/custom
+  （0x79/0x7a）未建模。两处 ART 语义细节：(a) const 0 记 MT_Z
+  （ART 视 const 0 为 null，DEX 编译器以 `const/4 v, 0` 表 null；
+  retObject 夹具 `const/4 v0, 0; return-object v0` 即此形态；MT_Z
+  与原始/引用合并时向对方退让，与宽值合并成 Conflict）；(b)
+  const/4（11n）的寄存器取低 4 位（a4），143/144 的 `rw_def_n
+  (a8)` 在此误标另一寄存器（a8 是“字面量<<4|寄存器”），本项不
+  沿用——该误标只弱化 143/144（假阴性），未修，不属本轮范围。
+  测试（`test_dint116_merge_type_conflict`，10 断言）：正向修后
+  载体 DEX 通过；负向把标题段 6 处 v4 改回 v3（复现 sf1 旧形），
+  首错确为 `drawDebugPanel@248`（即真机崩溃的 0xF8 处，校验项
+  145）；只重算校验和的对照通过。初版 145 曾误报 48 项（两处真
+  假阳性：const/4 取 a8 错标寄存器；const 0 未作 null 兼容），修
+  后 dex_verify 267/267 全过，dex 全套 4390/4390（SF 轮 4380 +
+  本轮 10）。
+  另：本轮全量复跑发现 SF-1 遗留的后端测试过期——SF-1（b6b9169）
+  删了旧 7 个缎带 native、kForwarders 同步删 7 加 1，但后端测试
+  的 kJava/kHelpers 仍期望已删的 4 个 debug 转发桩（setup/
+  surfaceCreated/surfaceChanged/surfaceDestroyed），致
+  backend-aarch64 1224 通过、12 失败（4 符号 ×3 检查）。SF 轮
+  全量日志（ALL DONE 01:06:53）是实施前（00:48–01:06）的旧
+  日志，未能拦住此缺口。本轮只改测试期望：删 4 个已删桩、补
+  nativeOnDebugLog（SF-1 所留唯一 debug 转发），25 项 → 22 项，
+  不改任何实现行为；in-process 测试 1236 通过、0 失败。
+- **D-INT-117** dint116 包启动仍崩 `VerifyError [0x116]`（第 4
+  阶段 S4-SF；2026-12-09）：用户真机两次启动同错（PID 3078/
+  11167）：`VerifyError: Verifier rejected class
+  com.example.webviewdemo.TieDirectActivity: void
+  drawDebugPanel(int, int) failed to verify: [0x116] register v14
+  has type Float but expected Integer`，崩在类加载；dint116 4
+  个 debug 包随即作废。
+  根因（与 D-INT-116 不同类）：不是合并冲突，是发射器把错误的
+  寄存器传给了 invoke 实参——0116 的 `Integer.toString(v14)` 要
+  int，但 v14 在全方法只被写成 float（0044/0046 的 `add-float
+  v14`，某 Y 位置浮点临时值）；FPS 整数是第一个 int 参数 v30
+  （0114 `if-lez v30, 011c` 守的就是这处 toString）。全方法审
+  计（drawDebugPanel 62 处 invoke + drawDebugRibbon 12 处
+  invoke，逐条核对实参寄存器类型与被调签名）又发现 4 处潜伏
+  点：017d/018d 的 `Integer.valueOf(v15)`（v15 是 float，
+  FontMetrics.ascent；守卫 016e/0170：fps>0 或 frame_max_last>0
+  即进分支，真机 fps=120 可达，必崩）与 0297/029e 的
+  `aput-object v6, v5, v24`（索引 v24 是 float）；另有一处值错
+  误（非类型错）：0296 脚注第一格索引应为 0、实发 `const/4 v8,
+  #int 1`（029d 的 1 是对的），只改寄存器不改此值，footer 会成
+  `"Blit --% / null x <H>"`。017d 的目标 int 定为 v31：
+  `carrier_templates.cpp:1997` 写 `format_string("%d ms", {31},
+  ...)`；doFrame 注释（:2346）“FRAME 卡的值是 1 秒窗口的
+  frame_max_last”；doFrame 调用点只传 `(fps, frame_max_last)`，
+  每帧间隔只存 `__td_dbg_frame_last` 字段、不作参数传入，调用点
+  签名不动（红线）；值与 `"Max %d ms"` detail 回显是本意。已核
+  无问题：0x0f8（D-INT-116 修点）、0292/0299 的
+  `Integer.valueOf(v2/v3)`（刚 `iget win_w/win_h:I`）、0182/
+  0192 的 aput（索引 v5=`const/4 #int 0`）、0198–0289 及 02a0
+  之后全部 invoke。
+  深层根因：4 位位域静默截断——35c invoke 参数、`const/4` 目
+  标、`move/convert` 两端等均为 4 位位域，≥16 的寄存器被静默截
+  断成低 4 位（30→v14、31→v15、24→v8）；`const4_unit0` 不掩码
+  reg_a：reg 24 的高位（0x18）漏进字面量位域，致 i=0 与 i=1 都
+  发成 `const/4 v8, #int 1`（0296 的 1 是漏入值、应为 0；029d
+  的 1 是字面量本值、恰对）。35c 编码：unit0 = op | (G<<8) |
+  (A<<12)，A=参数个数、G=第 5 参数寄存器；unit2 = C|D<<4|E<<8|
+  F<<12。旧 toString 码元 `0x1071/0x001e`，旧 valueOf `0x1071/
+  0x001f`（D 槽的 1 为发射器残留，ART 只读前 A 个参数）。
+  修法（等码元，drawDebugPanel 仍 715 码元）：(1) 0116 的
+  toString 实参改 v30（fps）；(2) 017d/018d 的 valueOf 实参改
+  v31（frame_max_last）；(3) 脚注 `format_string` 的 idx_reg
+  由 24 改 8（v8=scaledDensity 在脚注处已死，其后只读 v1/v2/
+  v3/v4/v5/v6/v21，且 idx_reg=8 与 args {2,3}、临时寄存器
+  {4,5,6}、res_reg 21 均不冲突）；(4) 0296 的 `const/4 v8` 值
+  改 0。单参 toString/valueOf 改走 `/range`（首寄存器 16 位位
+  域，与 35c 同为 3 码元，码元数不变）。脚注原拟策略 A
+  （`const_int` 在 reg≥16 时改走 const/16，idx_reg 仍 24，panel
+  715→717），后改策略 B（idx_reg 24→8，panel 回到 715 码元，
+  审计地址不变）：索引改 v8 使旧 DEX 可由修后 DEX 等码元重建
+  （负对照所需）；`const_int` 的 const/16 分支保留作根因加固
+  （本次无调用方触发——改后无任何调用方传 reg≥16，防后患），
+  注释已同步说明。
+  校验项 146（主机校验器，`dex_verify.cpp`，接 145 之后）：145
+  只分原始/引用/宽三类（MT_P 含 int 与 float），0x116 的 float→
+  int 错配看不见。本项沿 145 的定点数据流（worklist、分支/
+  switch/try 后继、入口状态），把原始类型细分为 int（FT_I）与
+  float（FT_F），格 FT {U,I,F,R,W,H,C,Z}；int 上下文只接受 I/Z，
+  float 上下文接受 F/I/Z（ART 接受 Integer 作 float——float 常
+  量只能经 const 装入，const 位模式无法区分 int/float；dint115
+  包的 const→float 运算在真机上已通过即为证），引用上下文只接
+  受 R/Z，宽值只接受 W；I 与 F 合并成 Conflict；只在寄存器被按
+  特定类型使用时才报，合并后先覆写再读的不报（145 同款策略）；
+  Unknown 一律放过，只判已知错配；switch payload 解码失败只留
+  fall-through；invoke-polymorphic/custom（0x79/0x7a）未建模。
+  检查范围：invoke 实参（含 this，按签名逐参核对 int/float/
+  引用/宽值）与 aput/new-array/array-length 的 int 操作数。
+  aget（0x44）兼管 int/float 数组，统一记为 I（float 数组值被记
+  成 I 时作 float 用仍通过，作 int 用会被漏过——载体方法中无此
+  形态，已写进块首注释）。22c 字段访问的目标寄存器取 a8（8
+  位）——但 iget/array-length 的目标寄存器是 4 位 A，必须取
+  a4：146 初版误用 a8 致好 DEX 在 0xEE 误报（`add-float v5` 的
+  v5 在 00ea 的 iget 后未被重定义为 float，因 a8=0x42 越界致
+  ft_def 空操作），已修为 a4（0x21 array-length、0x52–0x58
+  iget）。教训：12x/22c 的目标寄存器是 4 位 A（a4），21c/23x/
+  11x 才是 8 位（a8）；145 用 a4 是对的。工作表用最小堆
+  （`std::priority_queue`，按 pc 升序；新增 `#include <queue>`）：
+  145/146 原栈是深度优先、fall-through 优先，会先探到 "--" 路
+  直抵脚注、再回头处理分支目标里的 FRAME 卡，首错会是 0x297
+  而不是更早的 0x17d（实测：stage1 首错曾为 @663 而非 @381）。
+  最小堆保证首错即最低地址的缺陷，与审计地址顺序一致。只改了
+  146，145 仍用栈。
+  测试（`test_dint117_invoke_int_float`，24 断言；dex_verify
+  267→291）：由修后 DEX 等码元重建 dint116 旧 DEX（5 处改回旧
+  形态），首错须为 0x116（278）；再逐处恢复修法，首错须依次推
+  进 0x17d（381）→ 0x18d（397）→ 0x297（663）→ 0x29e（670）
+  → 通过；另断言脚注第一格索引值为 0（`0x0812` = const/4 v8,
+  #int 0，值错误、146 不判、须单独钉）。定位按码元值扫描：
+  toString /range {v30} 恰 1 处、valueOf /range {v31} 恰 2 处、
+  脚注 aput (0x064d, 0x0805) 恰 2 处。
+  全量：14 套件全 exit 0（dex 4414/4414；e2e pin 同步后单跑亦
+  过，见下）。4 个 debug 包在 `~/workspace/carrier-fix-b/
+  dint117/` 重打（webview 原生 `e09dba87…` 181,224 字节、activity
+  `b1d99065…` 182,124 字节、coro 原生 `80ebbc59…` 179,167 字节、
+  activity `02620466…` 180,067 字节；字节数与 dint116 包同），
+  每包三重验证（tiecc verify-apk 通过、apksigner v2/v3 均为
+  true、dexdump 逐包核 5 处地址 + dispatch `if-eqz v2` ×2 +
+  `SurfaceHolder.setFormat` 2 处 + `SurfaceView.setFormat` 0
+  处 + 旧 7 native 0 处）。e2e 载体模板 pin 同步（`tests/e2e/
+  run_e2e.py`，单独提交）：carrier_templates.cpp 1441/660 →
+  1468/662、dex_verify.cpp 815/3 → 1651/3（+836 与 146 提交一
+  致）；初版编辑失败是 old_text 用了双反斜杠 `\\t`/`\\n`，文
+  件里是单反斜杠 `\t`/`\n` 的 Python 转义，已用 Python 脚本重
+  做并单跑 e2e 确认通过。
 
 ## 接口改动（相对设计草图）
 
