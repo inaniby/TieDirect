@@ -84,6 +84,16 @@
 | `bridge-demo-dint119-native-21c3cf7e.apk`（D-INT-119 bridge-demo 安卓原生窗口重打，演示源码补 R7 触摸移动/抬起空处理块；`~/workspace/dint119/bridge-demo-dint119-native-21c3cf7e.apk`；中文名副本 `~/workspace/dint119/bridge-native/桥接演示.apk`，字节一致；点按 8 次一轮同 batch2 包；旧包 `ca8c4b38…` 已由本包取代——UP 行 super=1、缎带点按出面板；与安卓窗口包同包名，须先卸载另一载体包再装） | 205,506 | `21c3cf7e64ca22c8` | `com.example.bridgedemo` |
 | `bridge-demo-dint119-activity-b7f9fac1.apk`（D-INT-119 bridge-demo 安卓窗口重打，演示源码补 R7 触摸移动/抬起空处理块；`~/workspace/dint119/bridge-demo-dint119-activity-b7f9fac1.apk`；中文名副本 `~/workspace/dint119/bridge-activity/桥接演示.apk`，字节一致；点按 8 次一轮同 batch2 包；旧包 `b3fc0e82…` 已由本包取代——UP 行 super=1、缎带点按出面板；与原生包同包名，须先卸载原生包再装） | 206,450 | `b7f9fac10a7f5978` | `com.example.bridgedemo` |
 | `taskgroup-demo-dint119-b94dbafb.apk`（D-INT-119 taskgroup-demo 安卓窗口重打，演示源码补 R7 触摸移动/抬起空处理块；`~/workspace/dint119/taskgroup-demo-dint119-b94dbafb.apk`；中文名副本 `~/workspace/dint119/taskgroup-activity/任务组演示.apk`，字节一致；旧包 `43c0d64a…` 已由本包取代——UP 行 super=1、缎带点按出面板） | 195,405 | `b94dbafb5e365854` | `com.example.taskgroupdemo` |
+| `coro-demo-dint119b-native-c1c49e9e.apk`（D-INT-119 补修 coro-demo 安卓原生窗口重打，演示源码补 R7 空的触摸移动/抬起处理块；`~/workspace/dint119b/coro-demo-dint119b-native-c1c49e9e.apk`；中文名副本 `~/workspace/dint119b/coro-native/协程演示.apk`，字节一致；点按 6 次一轮同 D-INT-104 包；旧包 `80ebbc59…` 已由本包取代——UP 行 super=1、缎带点按出面板；与安卓窗口包同包名，须先卸载另一载体包再装） | 180,756 | `c1c49e9e0ca57b4e` | `com.example.corodemo` |
+| `coro-demo-dint119b-activity-fa7e88e8.apk`（D-INT-119 补修 coro-demo 安卓窗口重打，演示源码补 R7 空的触摸移动/抬起处理块；`~/workspace/dint119b/coro-demo-dint119b-activity-fa7e88e8.apk`；中文名副本 `~/workspace/dint119b/coro-activity/协程演示.apk`，字节一致；点按 6 次一轮同 D-INT-104 包；旧包 `02620466…` 已由本包取代——UP 行 super=1、缎带点按出面板；与原生包同包名，须先卸载另一载体包再装） | 181,672 | `fa7e88e842b64d95` | `com.example.corodemo` |
+| `d75-demo-dint119b-8155c85f.apk`（D-INT-119 补修 d75-demo 安卓窗口重打，演示源码补 R7 空的触摸移动/抬起处理块；`~/workspace/dint119b/d75-demo-dint119b-8155c85f.apk`；中文名副本 `~/workspace/dint119b/d75-activity/D75演示.apk`，字节一致；点按 2 次一轮同 D-INT-109 包；旧包 `a0f002a7…` 已由本包取代——UP 行 super=1、缎带点按出面板） | 181,859 | `8155c85f2c3004d4` | `com.example.d75demo` |
+| `notify-demo-dint119b-17a6eb57.apk`（D-INT-119 补修 notify-demo 安卓窗口重打，演示源码补 R7 空的触摸移动/抬起处理块；`~/workspace/dint119b/notify-demo-dint119b-17a6eb57.apk`；中文名副本 `~/workspace/dint119b/notify-activity/通知演示.apk`，字节一致；点按 3 次一轮同 B1-4 包；旧包 `701b44e3…` 已由本包取代——UP 行 super=1、缎带点按出面板） | 177,057 | `17a6eb57f4462fbb` | `com.example.notifydemo` |
+| `ttsstop-demo-dint119b-ce0e2d4d.apk`（D-INT-119 补修 ttsstop-demo 安卓窗口重打，演示源码补 R7 空的触摸移动/抬起处理块；`~/workspace/dint119b/ttsstop-demo-dint119b-ce0e2d4d.apk`；中文名副本 `~/workspace/dint119b/ttsstop-activity/语音停止演示.apk`，字节一致；点按 3 次一轮同 B1-4 包；仅限有 TTS 引擎的手机；旧包 `d13b43bd…` 已由本包取代——UP 行 super=1、缎带点按出面板） | 183,615 | `ce0e2d4d5d4fc5c4` | `com.example.ttsstopdemo` |
+| `code-a-demo-dint119b-531b9dd5.apk`（D-INT-119 补修 code-a-demo 安卓原生窗口重打，演示源码补 R7 三订阅（按下+移动+抬起，空处理块）；`~/workspace/dint119b/code-a-demo-dint119b-531b9dd5.apk`；中文名副本 `~/workspace/dint119b/codea-native/代码演示.apk`，字节一致；旧包 `a2f20734…`（CF-1 验收包，151,513 字节）已由本包取代——缎带点按出面板） | 166,181 | `531b9dd5454a4f34` | `com.example.codeademo` |
+| `greeting-dint119b-8957b03a.apk`（D-INT-119 补修 greeting 安卓原生窗口重打，演示源码补 R7 三订阅（按下+移动+抬起，空处理块）；`~/workspace/dint119b/greeting-dint119b-8957b03a.apk`；中文名副本 `~/workspace/dint119b/greeting-native/greeting.apk`，字节一致；e2e 触摸三订阅检查现打同款包逐字节一致；本包为 greeting 首次入包表——旧形态无触摸订阅，缎带点不开） | 151,713 | `8957b03a3506e140` | `com.example.greeting` |
+| `overlay-demo-dint119b-dcd7ddd7.apk`（D-INT-119 补修 overlay-demo 安卓窗口重打，演示源码补 R7 三订阅（按下+移动+抬起，空处理块；只补 View 树三订阅，与悬浮窗触摸事件 18 无关）；`~/workspace/dint119b/overlay-demo-dint119b-dcd7ddd7.apk`；中文名副本 `~/workspace/dint119b/overlay-activity/悬浮演示.apk`，字节一致；旧包 `7d2563a3…` 已由本包取代——缎带点按出面板） | 165,175 | `dcd7ddd703e1fab2` | `com.example.overlaydemo` |
+| `permission-demo-dint119b-5784f76b.apk`（D-INT-119 补修 permission-demo 安卓窗口重打，演示源码补 R7 三订阅（按下+移动+抬起，空处理块）；`~/workspace/dint119b/permission-demo-dint119b-5784f76b.apk`；中文名副本 `~/workspace/dint119b/permission-activity/权限演示.apk`，字节一致；旧包 `eca7f0d9…` 已由本包取代——缎带点按出面板） | 164,741 | `5784f76bcc0636ea` | `com.example.permissiondemo` |
+| `tts-demo-dint119b-e88c5fa2.apk`（D-INT-119 补修 tts-demo 安卓窗口重打，演示源码补 R7 三订阅（按下+移动+抬起，空处理块）；`~/workspace/dint119b/tts-demo-dint119b-e88c5fa2.apk`；中文名副本 `~/workspace/dint119b/tts-activity/语音演示.apk`，字节一致；旧包 `bb7abe63…` 已由本包取代——缎带点按出面板） | 167,611 | `e88c5fa281f2a287` | `com.example.ttsdemo` |
 | `webview-demo-dint118-native-3d66bd9b.apk`（D-INT-118 webview-demo 安卓原生窗口重打，源码不动；`~/workspace/dint118/webview-demo-dint118-native-3d66bd9b.apk`；中文名副本 `~/workspace/dint118/webview-native/网页演示.apk`，字节一致；供 V-D118-3 缎带点按与滑动回归；旧包 `e09dba87…` 已由本包取代——分发只看订阅；与安卓窗口包同包名，须先卸载安卓窗口包再装） | 182,013 | `3d66bd9b3ddd8e77` | `com.example.webviewdemo` |
 | `webview-demo-dint118-activity-20b7906f.apk`（D-INT-118 webview-demo 安卓窗口重打，源码不动；`~/workspace/dint118/webview-demo-dint118-activity-20b7906f.apk`；中文名副本 `~/workspace/dint118/webview-activity/网页演示.apk`，字节一致；供 V-D118-3 缎带点按与滑动回归；旧包 `b1d99065…` 已由本包取代——分发只看订阅；与原生包同包名，须先卸载原生包再装） | 182,913 | `20b7906f16b41d72` | `com.example.webviewdemo` |
 | `notify-demo-b1-701b44e3.apk`（第 4 阶段第一批 B1-4 通知演示；`~/workspace/notify-demo/notify-demo-b1-701b44e3.apk`；中文名副本 `通知演示.apk` 同目录，字节一致；点按屏幕 3 次一轮：1 无权限发送 V-N2、2 申请通知权限、3 发送通知 V-N1；V-N3 是 V-N1 通过后再发一次第 3 步） | 169,329 | `701b44e3155dd9c0` | `com.example.notifydemo` |
@@ -566,6 +576,53 @@
 4. 两载体包各做一遍。
 
 过：两载体包缎带点按均出面板且可收起、滑动均通；无崩溃。
+
+## D-INT-119 补修真机验证：其余 9 个演示缎带点按出面板（待测）
+
+测什么：D-INT-119 审计出的其余 9 个演示（coro-demo、d75-demo、notify-demo、ttsstop-demo 只订阅触摸按下，缺移动/抬起；code-a-demo、greeting、overlay-demo、permission-demo、tts-demo 无触摸订阅），按 R7 补齐触摸三订阅（按下+移动+抬起，空处理块）后，缎带点按出面板、再点收起。修法只改演示源码订阅，不改运行时分发、不改 DEX 模板（`if-eqz v2` 仍在）；空处理块不推进演示步进、不印复查行，演示原有步骤的点按次数不变。十包：coro-demo 原生（SHA `c1c49e9e…`，180,756 字节）、coro-demo 安卓窗口（SHA `fa7e88e8…`，181,672 字节）、d75-demo 安卓窗口（SHA `8155c85f…`，181,859 字节）、notify-demo 安卓窗口（SHA `17a6eb57…`，177,057 字节）、ttsstop-demo 安卓窗口（SHA `ce0e2d4d…`，183,615 字节）、code-a-demo 原生（SHA `531b9dd5…`，166,181 字节）、greeting 原生（SHA `8957b03a…`，151,713 字节）、overlay-demo 安卓窗口（SHA `dcd7ddd7…`，165,175 字节）、permission-demo 安卓窗口（SHA `5784f76b…`，164,741 字节）、tts-demo 安卓窗口（SHA `e88c5fa2…`，167,611 字节），均在 `~/workspace/dint119b/`。**log 抓法**：`adb pull /data/data/<包名>/files/test-log.txt`（coro-demo `com.example.corodemo`、d75-demo `com.example.d75demo`、notify-demo `com.example.notifydemo`、ttsstop-demo `com.example.ttsstopdemo`、code-a-demo `com.example.codeademo`、greeting `com.example.greeting`、overlay-demo `com.example.overlaydemo`、permission-demo `com.example.permissiondemo`、tts-demo `com.example.ttsdemo`），每次启动清空重写；每行带 `HH:MM:SS.mmm` 时间戳。**注意**：缎带在屏幕右上角，点按位置约屏上 (1140, 120) 附近（以缎带可见位置为准）；点缎带时会同时推进演示步进（触摸按下事件已分发），属预期行为，不影响面板展开判定；点缎带时 log 的 DOWN/UP 两行 `dbg dispatch … super=` 均须为 1（UP super=0 或无 UP 行即本轮修法未生效——旧形态特征）；coro-demo 两载体包同包名，测前须先卸载另一载体包再装；ttsstop-demo 仅限有 TTS 引擎的手机；overlay-demo 补的是 View 树三订阅，与悬浮窗触摸事件 18 无关（事件 18 仍走原路）。
+
+### V-D119B-1 — coro-demo 缎带点按出面板【待测】
+
+测什么：coro-demo 两载体包上，点缎带展开面板、再点收起。
+
+1. 装 coro-demo 任一载体包（先卸载另一载体包，同包名），启动应用。
+2. 点缎带 → 面板须展开（屏幕右下见 `TieDirect Performance` + `LIVE` + FPS/FRAME/BLIT/CMDS 四卡），log 见 `toggle expanded=1` 与 DOWN/UP 两行 `dbg dispatch … super=1`。
+3. 再点缎带 → 面板须收起，log 见 `toggle expanded=0`。
+4. 两载体包各做一遍。
+
+过：两载体包点缎带均展开面板、再点均收起；log 有 toggle 行与 DOWN/UP super=1 行；无崩溃。不过：点缎带面板不出（或 log 无 toggle 行），或 DOWN/UP 任一 super=0。
+
+### V-D119B-2 — d75-demo 缎带点按出面板【待测】
+
+测什么：同 V-D119B-1，d75-demo 安卓窗口包。步骤与判据同 V-D119B-1（装包、点缎带展开、再点收起；toggle 行 + DOWN/UP super=1；无崩溃）。
+
+### V-D119B-3 — notify-demo 缎带点按出面板【待测】
+
+测什么：同 V-D119B-1，notify-demo 安卓窗口包。步骤与判据同 V-D119B-1。
+
+### V-D119B-4 — ttsstop-demo 缎带点按出面板【待测】
+
+测什么：同 V-D119B-1，ttsstop-demo 安卓窗口包（仅限有 TTS 引擎的手机）。步骤与判据同 V-D119B-1。
+
+### V-D119B-5 — code-a-demo 缎带点按出面板【待测】
+
+测什么：同 V-D119B-1，code-a-demo 原生载体包。步骤与判据同 V-D119B-1。
+
+### V-D119B-6 — greeting 缎带点按出面板【待测】
+
+测什么：同 V-D119B-1，greeting 原生载体包。步骤与判据同 V-D119B-1。
+
+### V-D119B-7 — overlay-demo 缎带点按出面板【待测】
+
+测什么：同 V-D119B-1，overlay-demo 安卓窗口包。步骤与判据同 V-D119B-1（补的是 View 树三订阅，与悬浮窗触摸事件 18 无关）。
+
+### V-D119B-8 — permission-demo 缎带点按出面板【待测】
+
+测什么：同 V-D119B-1，permission-demo 安卓窗口包。步骤与判据同 V-D119B-1。
+
+### V-D119B-9 — tts-demo 缎带点按出面板【待测】
+
+测什么：同 V-D119B-1，tts-demo 安卓窗口包。步骤与判据同 V-D119B-1。
 
 ## 第 4 阶段载体修法 (a) 真机验证 V-A1–V-A4（已过，(a) 轮）
 
