@@ -141,9 +141,13 @@ static void test_emit_both_carriers() {
   // String.format/Integer 等平台方法引用净增 +20；字段 +18——
   // debug 字段 13 → 25（+12）、DisplayMetrics.scaledDensity +
   // Paint$FontMetrics.ascent/descent + Typeface.DEFAULT/
-  // DEFAULT_BOLD + TextUtils$TruncateAt.END（+6）。
-  CHECK(stats.method_ref_count == 74);
-  CHECK(stats.field_ref_count == 36);
+  // DEFAULT_BOLD + TextUtils$TruncateAt.END（+6）；面板圆角卡片
+  // （2026-12-09）：方法 +1——drawRoundRect +1、drawColor 2 参
+  // （PorterDuff$Mode）+1、1 参旧版 -1；字段 +3——
+  // PorterDuff$Mode.CLEAR + ViewGroup$MarginLayoutParams
+  // .rightMargin/.bottomMargin。
+  CHECK(stats.method_ref_count == 75);
+  CHECK(stats.field_ref_count == 39);
   CHECK(stats.dex_bytes == bytes.size());
   CHECK(stats.dex_version == 38);
   // 独立校验通过。
@@ -681,9 +685,10 @@ static void test_dex_backend_driver() {
     // -1——getIdentifier/getDimensionPixelSize 随状态栏读法删（-2）、
     // dispatch 探针 native 声明 +1；字段
     // +16——13 个 debug 字段 + 3 个 DisplayMetrics 字段，见
-    // test_emit_both_carriers；S4-SF：方法 +16、字段 +18（同上）。
-    CHECK(dex.method_ref_count == 69);
-    CHECK(dex.field_ref_count == 35);
+    // test_emit_both_carriers；S4-SF：方法 +16、字段 +18（同上）；
+    // 面板圆角卡片：方法 +1、字段 +3（同上）。
+    CHECK(dex.method_ref_count == 70);
+    CHECK(dex.field_ref_count == 38);
     Diagnostics vdiags;
     CHECK(verify_dex_bytes(dex.bytes, vdiags));
   }

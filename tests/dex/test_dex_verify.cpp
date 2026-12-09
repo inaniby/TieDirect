@@ -2251,7 +2251,7 @@ static void test_dint98_reg_width_assertions() {
     b[off] = static_cast<uint8_t>(v & 0xFF);
     b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
   };
-  // 正向 1（代负向 1）：setupDebugSurface 373 码元，沿指令边界走
+  // 正向 1（代负向 1）：setupDebugSurface 382 码元，沿指令边界走
   // 一遍，体内无任何 const-wide 族指令（0x16 const-wide/16、
   // 0x17 const-wide/32、0x18 const-wide、0x19 const-wide/high16）
   // ——D-INT-98 的 wide 加载后复用低半部模式在新体里无从发生。
@@ -2259,8 +2259,10 @@ static void test_dint98_reg_width_assertions() {
   // （如 check-cast 的 0x16）与字面量低字节会撞上 0x16–0x19。
   // D-INT-115：192 → 165（状态栏读法删 27、translation 改 -4、
   // _sv 存字段 +4）；S4-SF：165 → 373（8 支 Paint 创建 + 字段存
-  // 取、scaledDensity/窗口宽高存字段、native 接线删）。
-  CHECK_MSG(setup->code.size() == 373, "修后 setupDebugSurface 须为 373 码元");
+  // 取、scaledDensity/窗口宽高存字段、native 接线删）；面板圆角
+  // 卡片：373 → 382（LayoutParams 补 16dp margin：dp_px 5 +
+  // 2 × iput 4）。
+  CHECK_MSG(setup->code.size() == 382, "修后 setupDebugSurface 须为 382 码元");
   {
     auto insn_len = [](uint8_t op) -> size_t {
       if (op == 0x00 || (op >= 0x0a && op <= 0x0f)) return 1;
@@ -2417,8 +2419,8 @@ static void test_dint101_undefined_object_register() {
 static void test_dint116_merge_type_conflict() {
   // D-INT-116，校验项 145——寄存器合并类型推导。drawDebugPanel 标题
   // 段把 float（sum/12sp 缩字临时值）与标题 String 共用 v3：fit 路
-  // 到 00e4 合并点时 v3 是 float，截断路到 00e4 时 v3 是 String，
-  // 两路合并成 Conflict，00f8 的 drawText 要 String，ART 拒载整类
+  // 到 0109 合并点时 v3 是 float，截断路到 0109 时 v3 是 String，
+  // 两路合并成 Conflict，011d 的 drawText 要 String，ART 拒载整类
   // （真机 VerifyError [0xF8]，sf1 包启动即崩）。修法把 float 临
   // 时值改走 v4，v3 在到达 drawText 的全部路径上恒为 String。
   // 正向：修后载体 DEX 通过；负向：把标题段 6 处 v4 改回 v3（sf1
@@ -2438,12 +2440,13 @@ static void test_dint116_merge_type_conflict() {
   }
   CHECK_MSG(panel != nullptr, "须定位到 drawDebugPanel");
   if (panel == nullptr) return;
-  CHECK_MSG(panel->code.size() == 715, "修后 drawDebugPanel 须为 715 码元");
-  // 标题段 6 处 v4 临时值（23x/21h 码元值）：
-  //   00ad/00c4  add-float v4, v27, v6   (0x04a6, 0x061b) ×2
-  //   00af/00c6  add-float v4, v4, v9    (0x04a6, 0x0904) ×2
-  //   00b7       const/high16 v4, 0x4140 (0x0415, 0x4140) ×1
-  //   00b9       mul-float v4, v4, v8    (0x04a8, 0x0804)，紧跟 00b7
+  CHECK_MSG(panel->code.size() == 752, "修后 drawDebugPanel 须为 752 码元");
+  // 标题段 6 处 v4 临时值（23x/21h 码元值；面板底改圆角卡片后
+  // 全段 +37 码元，dexdump 实测）：
+  //   00d2/00e9  add-float v4, v27, v6   (0x04a6, 0x061b) ×2
+  //   00d4/00eb  add-float v4, v4, v9    (0x04a6, 0x0904) ×2
+  //   00dc       const/high16 v4, 0x4140 (0x0415, 0x4140) ×1
+  //   00de       mul-float v4, v4, v8    (0x04a8, 0x0804)，紧跟 00dc
   std::vector<size_t> sum1, sum2;
   size_t shrink_const = static_cast<size_t>(-1);
   for (size_t i = 0; i + 1 < panel->code.size(); ++i) {
@@ -2494,27 +2497,28 @@ static void test_dint116_merge_type_conflict() {
 
 static void test_dint117_invoke_int_float() {
   // D-INT-117，校验项 146——invoke 实参 int/float 类型。drawDebugPanel
-  // 有 5 处 4 位位域静默截断（dint116 旧 DEX，715 码元，审计全文见
+  // 有 5 处 4 位位域静默截断（dint116 旧 DEX，752 码元，审计全文见
   // carrier-fix-b/dint117-audit-D-INT-117.md）：
-  //   0x116  FPS 卡 Integer.toString({30}) 被发成 v14（float）——真机
+  //   0x13b  FPS 卡 Integer.toString({30}) 被发成 v14（float）——真机
   //          首崩点；修法：单参 toString 改走 /range（首寄存器 16 位
   //          位域），与 35c 同为 3 码元。
-  //   0x17d/0x18d  FRAME 卡 valueOf({31}) 两次被发成 v15（float）——
+  //   0x1a2/0x1b2  FRAME 卡 valueOf({31}) 两次被发成 v15（float）——
   //          修法：单参 valueOf 改走 /range。目标 int v31 已由发射器
   //          源码定：doFrame 只传 (fps, frame_max_last)，FRAME 卡的
   //          值按设计即 1 秒窗口的 frame_max_last（doFrame 注释），
   //          值与 "Max %d ms" detail 回显；每帧间隔只存
   //          __td_dbg_frame_last 字段，不作参数传入，调用点签名不动。
-  //   0x297/0x29e  脚注 aput 下标读 float v24——修法：format_string
+  //   0x2bc/0x2c3  脚注 aput 下标读 float v24——修法：format_string
   //          的 idx_reg 由 24 改 8（v8=scaledDensity 在脚注处已死；
   //          const/4 目标寄存器是 4 位位域，24 被截断成 v8，且高位
   //          漏进字面量位域，0296 第一格索引实发 1、应为 0；idx_reg=8
   //          后 const/4 目标与字面量皆正）。const_int 在 reg≥16 时改
   //          走 const/16，属根因加固（本次无调用方触发，防后患）。
-  // 五处修法皆等码元，panel 仍为 715 码元，审计地址不变。
+  // 五处修法皆等码元，panel 现为 752 码元（面板底改圆角卡片 +37，
+  // 审计地址全段 +37）。
   // 负对照：由修后 DEX 等码元重建 dint116 旧 DEX（5 处改回旧形态），
-  // 首错须为 0x116；再逐处恢复修法，首错须依次推进 0x17d → 0x18d →
-  // 0x297 → 0x29e → 通过。另断言脚注第一格索引值为 0（值错误，非
+  // 首错须为 0x13b；再逐处恢复修法，首错须依次推进 0x1a2 → 0x1b2 →
+  // 0x2bc → 0x2c3 → 通过。另断言脚注第一格索引值为 0（值错误，非
   // 类型错，146 不判，须单独钉）。
   std::vector<uint8_t> good = good_carrier_dex();
   CHECK(!good.empty());
@@ -2531,7 +2535,7 @@ static void test_dint117_invoke_int_float() {
   }
   CHECK_MSG(panel != nullptr, "须定位到 drawDebugPanel");
   if (panel == nullptr) return;
-  CHECK_MSG(panel->code.size() == 715, "修后 drawDebugPanel 须为 715 码元");
+  CHECK_MSG(panel->code.size() == 752, "修后 drawDebugPanel 须为 752 码元");
   // 定位 5 处修法点（按码元值扫描，与具体偏移解耦）：
   //   toString：invoke-static/range（0x0177）首寄存器 v30，恰 1 处；
   //   valueOf：invoke-static/range（0x0177）首寄存器 v31，恰 2 处；
@@ -2567,7 +2571,7 @@ static void test_dint117_invoke_int_float() {
     return d.first_error().message;
   };
   // 旧 DEX 重建：把 5 处类型修法点 + 脚注第一格索引值改回 dint116
-  // 旧形态（均等码元，panel 仍 715）。35c 旧形态按发射器 invoke_unit0/
+  // 旧形态（均等码元，panel 仍 752）。35c 旧形态按发射器 invoke_unit0/
   // invoke_unit2 打包：unit0=0x1071（A=1，G=0），unit2 低 16 位为参数
   // 寄存器（toString {v14}=0x001e，valueOf {v15}=0x001f——D 槽的 1
   // 为发射器残留，ART 只读前 A 个参数，不影响）。
@@ -2582,18 +2586,18 @@ static void test_dint117_invoke_int_float() {
   put16(old, panel->code_off + 16 + (footer_aput[0] + 1) * 2, 0x1805);
   put16(old, panel->code_off + 16 + (footer_aput[1] + 1) * 2, 0x1805);
   refix(old);
-  // 旧 DEX 首错须为 0x116（真机首崩点）。
+  // 旧 DEX 首错须为 0x13b（真机首崩点）。
   CHECK_MSG(verify_fails_item(old, 146),
             "dint116 旧 DEX 须被校验项 146 抓住");
   {
     std::string msg = first_error_msg(old);
-    CHECK_MSG(msg.find("drawDebugPanel@278") != std::string::npos,
-              "旧 DEX 首错须正指 0x116（278）");
+    CHECK_MSG(msg.find("drawDebugPanel@315") != std::string::npos,
+              "旧 DEX 首错须正指 0x13b（315）");
     CHECK_MSG(msg.find("v14") != std::string::npos,
               "旧 DEX 首错须点名 v14");
   }
   // 逐处恢复修法，首错须依次推进（每步只恢复一处，其余仍为旧形态）。
-  // 恢复 toString → 首错 0x17d。
+  // 恢复 toString → 首错 0x1a2。
   {
     std::vector<uint8_t> s1 = old;
     put16(s1, panel->code_off + 16 + tostring[0] * 2, 0x0177);
@@ -2602,12 +2606,12 @@ static void test_dint117_invoke_int_float() {
     CHECK_MSG(verify_fails_item(s1, 146),
               "只修 toString 后仍须被 146 抓住");
     std::string msg = first_error_msg(s1);
-    CHECK_MSG(msg.find("drawDebugPanel@381") != std::string::npos,
-              "只修 toString 后首错须正指 0x17d（381）");
+    CHECK_MSG(msg.find("drawDebugPanel@418") != std::string::npos,
+              "只修 toString 后首错须正指 0x1a2（418）");
     CHECK_MSG(msg.find("v15") != std::string::npos,
               "只修 toString 后首错须点名 v15");
   }
-  // 再恢复第一处 valueOf → 首错 0x18d。
+  // 再恢复第一处 valueOf → 首错 0x1b2。
   {
     std::vector<uint8_t> s2 = old;
     put16(s2, panel->code_off + 16 + tostring[0] * 2, 0x0177);
@@ -2618,12 +2622,12 @@ static void test_dint117_invoke_int_float() {
     CHECK_MSG(verify_fails_item(s2, 146),
               "修 toString+第一处 valueOf 后仍须被 146 抓住");
     std::string msg = first_error_msg(s2);
-    CHECK_MSG(msg.find("drawDebugPanel@397") != std::string::npos,
-              "修两处后首错须正指 0x18d（397）");
+    CHECK_MSG(msg.find("drawDebugPanel@434") != std::string::npos,
+              "修两处后首错须正指 0x1b2（434）");
     CHECK_MSG(msg.find("v15") != std::string::npos,
               "修两处后首错须点名 v15");
   }
-  // 再恢复第二处 valueOf → 首错 0x297（第一处脚注 aput）。
+  // 再恢复第二处 valueOf → 首错 0x2bc（第一处脚注 aput）。
   {
     std::vector<uint8_t> s3 = old;
     put16(s3, panel->code_off + 16 + tostring[0] * 2, 0x0177);
@@ -2636,12 +2640,12 @@ static void test_dint117_invoke_int_float() {
     CHECK_MSG(verify_fails_item(s3, 146),
               "修 toString+两处 valueOf 后仍须被 146 抓住");
     std::string msg = first_error_msg(s3);
-    CHECK_MSG(msg.find("drawDebugPanel@663") != std::string::npos,
-              "修三处后首错须正指 0x297（663）");
+    CHECK_MSG(msg.find("drawDebugPanel@700") != std::string::npos,
+              "修三处后首错须正指 0x2bc（700）");
     CHECK_MSG(msg.find("v24") != std::string::npos,
               "修三处后首错须点名 v24");
   }
-  // 再恢复第一处脚注 aput → 首错 0x29e（第二处脚注 aput）。
+  // 再恢复第一处脚注 aput → 首错 0x2c3（第二处脚注 aput）。
   {
     std::vector<uint8_t> s4 = old;
     put16(s4, panel->code_off + 16 + tostring[0] * 2, 0x0177);
@@ -2655,8 +2659,8 @@ static void test_dint117_invoke_int_float() {
     CHECK_MSG(verify_fails_item(s4, 146),
               "修四处后仍须被 146 抓住");
     std::string msg = first_error_msg(s4);
-    CHECK_MSG(msg.find("drawDebugPanel@670") != std::string::npos,
-              "修四处后首错须正指 0x29e（670）");
+    CHECK_MSG(msg.find("drawDebugPanel@707") != std::string::npos,
+              "修四处后首错须正指 0x2c3（707）");
     CHECK_MSG(msg.find("v24") != std::string::npos,
               "修四处后首错须点名 v24");
   }
