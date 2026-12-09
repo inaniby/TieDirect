@@ -399,3 +399,79 @@ B2-6 是合入。约当 1 个 D-INT 轮次的量级，实际以实施为准。
 |---|---|---|
 | D-B2-1 | 修补 1 只覆盖当前实例销毁；后台实例等待者挂起泄漏（已知局限，S4-B2-1 (b) 备选） | §3.1、S4-B2-1 |
 | D-B2-2 | `$code` 纯原生字段 fail-closed（明确诊断），不是 `J` opaque 路径；`$code` 状态交待一般问题仍开放 | §4.3、S4-B2-4；2026-12-03 备忘 |
+
+## 附录 C B2-0 探针结论（实施前已确证，2026-12-09）
+
+### C.1 `$code` 读写纯原生字段的当前行为（探针 a）
+
+方法：IR→Dalvik 级探针（`tests/dex/test_ir_to_dalvik.cpp` 临时探针
+`b2_0_probe_code_field`，仿 `make_code_field_load_fn` 形态），载体
+上下文齐全（activity 类 + carrier_binary）。结果（dex 套件
+`test_ir_to_dalvik` 实测）：
+
+```
+B2-0-PROBE load 任务组: ok=1 errors=0 field_fixup proto=L结绳/安卓/任务组;
+B2-0-PROBE store 任务组: ok=1 errors=0 field_fixup proto=L结绳/安卓/任务组;
+B2-0-PROBE load 权限结果: ok=1 errors=0 field_fixup proto=L结绳/安卓/权限结果;
+B2-0-PROBE load Task: ok=0 errors=1 first_code=TD-I-102 first_msg=字段类型无 DEX 描述符
+```
+
+结论：**D-80 的 fail-closed 表述对 `任务组` 不成立**——`$code`
+读写 `任务组` 字段编译通过（load/store 皆然），发出悬空描述符
+`L结绳/安卓/任务组;` 直通；同款适用于其它纯原生类（`权限结果`
+已证）。只有 `Task` 种才 fail-closed（空描述符 → `:1289` 报错，
+TD-I-102）。D-INT-110 的 e2e 负面对照（旧包 DEX 含该悬空字段类型）
+与本探针一致：悬空引用确能到达最终 DEX。修法细节随之定：
+B2-4 (a) fail-closed + 明确诊断不变；B2-5 关闭 D-80 时须把该
+表述订正为“`Task` 种 fail-closed，`任务组` 等纯原生 Class 直通
+悬空引用”，不是照抄原文。
+
+### C.2 D-INT-106 指针比较与销毁接线（探针 b）
+
+方法：运行时探针（`tests/runtime/test_runtime.c` 临时探针
+`b2_0_probe_destroy_mismatch`），生产路径装配：fake JNI +
+`JNI_OnLoad` 存 VM → `td_activity_init(env, FAKE_ACTIVITY_OBJ)` 装
+全局引用 → `td_set_activity_handle(h_native)` 装 handle →
+`td_bridge_next_key_down(h_native)` 挂等待者 →
+`td_activity_destroy(NULL, NULL, FAKE_ACTIVITY_OBJ)`（fresh local
+ref，安卓窗口载体 `this` 同款）。结果（运行时套件实测，
+2448 passed）：
+
+```
+B2-0-PROBE stored_jobject=0x...2533 local_ref=0x...1533 same_ptr=0
+B2-0-PROBE after destroy: handle_cleared=0 waiter_state=0 waiter_code=0
+```
+
+结论两条：
+
+1. **指针比较在安卓窗口载体上不成立**。存的是 `NewGlobalRef`
+   结果（fake 返输入 + 0x1000，模拟 ART 的全局引用与局部引用
+   不同表、不同指针值），销毁参数是 fresh local ref；
+   `activity_obj == td_activity_jobject()` 恒假，销毁后 handle
+   未清（`handle_cleared=0`）。D-INT-106 的清 handle 在该载体上
+   从未触发——与桥失败同款掩盖（host 旧单测 §D 以同指针兼作两域）。
+2. **桥等待者销毁失败在两载体上皆不触发**。探针里等待者仍为
+   PENDING（`waiter_state=0`，即 `TD_TASK_STATE_PENDING`，码 0）：
+   `td_bridge_fail_handle` 收到的是 jobject，表键是 handle，两域
+   永不相等。原生载体同理：销毁传 `activity->clazz`（jobject），
+   与 handle 仍不在同一域；指针比较在原生载体上虽成立（存取走
+   同一框架全局引用 `g_td_activity->clazz`，`td_input_init` 不设
+   `g_td_activity_jobject`，`td_activity_jobject()` 回退到它），
+   但那只让清 handle 成立，桥失败仍不触发。
+
+修法细节随之定：B2-1 (a) 不变——`td_on_destroy` 内经
+`td_jni_env()` 取 env、以 `IsSameObject` 判销毁的 jobject 是否
+当前实例，是则取清 NULL 前的 `g_td_activity_handle` 传给
+`td_bridge_fail_handle`；host 单测须在 fake JNI 补 24 号槽
+`IsSameObject`（现为空），其语义须按对象身份判（全局引用与局
+部引用指同一对象即真，fake 以 +0x1000 偏移建模）。
+
+### C.3 探针顺带观察（不在本批范围，不修，只记录）
+
+`td_on_destroy` 的接收器归属比较（`g_td_receiver_owner ==
+activity_obj`，`:5807`）与 D-INT-106 同款形状：
+`g_td_receiver_owner` 存的是 `td_activity_jobject()`（全局引用，
+见 `:5504` 注释），销毁参数是 fresh local ref——安卓窗口载体上
+该比较同样恒假，非 NULL 归属时走"跳过注销"分支。行为是保守的
+（漏注销而非错注销），且 V19 第二进入场景依赖"跳过"分支正确；
+是否改、怎么改须另立决策，本批不动。
