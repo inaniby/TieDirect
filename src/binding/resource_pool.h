@@ -151,6 +151,12 @@ class ResourcePool {
   const std::vector<AppResource>& app_resources() const {
     return app_resources_;
   }
+  // 取 (type, name) 最终条目的 res/ 文件（供 ARSC writer 复用池的
+  // (type, name, id, 文件) 映射）：app 条目取 app_resources_ 的文件；
+  // 库条目取胜出库中声明出该 (type, name) 的文件（与 1:1 检查同款
+  // 抽取口径）。条目不存在或无文件返回空。
+  std::vector<ResFileEntry> FilesForResource(const std::string& type,
+                                             const std::string& name) const;
 
   bool BuildTables(const std::vector<AarResources>& libs, Diagnostics& diags);
   bool CheckCorrespondence(Diagnostics& diags);

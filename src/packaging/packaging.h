@@ -61,6 +61,12 @@ class Packaging {
   void set_dex_files(std::vector<std::vector<uint8_t>> dex_files) {
     dex_files_ = std::move(dex_files);
   }
+  // 第 4 阶段图标修法（D-INT-121）：resources.arsc 字节（STORED，
+  // 排在 Manifest 之后）。未设置（空）时不写 arsc 条目（旧行为，
+  // 供不走图标管线的单测；驱动在 I-4 接线后恒设置）。
+  void set_resources_arsc(std::vector<uint8_t> arsc) {
+    resources_arsc_ = std::move(arsc);
+  }
   // Stage 2 (W7 integration): inputs for manifest self-checks C4/C5.
   // dex_classes are the binary names (slash form) actually present in
   // classes.dex class_defs; the list is authoritative (it comes from
@@ -100,6 +106,8 @@ class Packaging {
   size_t page_size_ = 4096;
   // W7: dex files in ZIP order (dex_files_[0] = classes.dex).
   std::vector<std::vector<uint8_t>> dex_files_;
+  // D-INT-121: resources.arsc bytes (empty = no entry, legacy).
+  std::vector<uint8_t> resources_arsc_;
   // Stage 2 (W7 integration): C4/C5 inputs, see the setters above.
   std::vector<std::string> dex_classes_;
   bool dex_classes_known_ = false;

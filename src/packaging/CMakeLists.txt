@@ -17,6 +17,7 @@ add_library(tiedirect_packaging STATIC
   packaging.cpp
   png_encode.cpp
   icon_gen.cpp
+  arsc_writer.cpp
 )
 target_include_directories(tiedirect_packaging PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(tiedirect_packaging PUBLIC cxx_std_17)

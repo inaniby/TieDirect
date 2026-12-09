@@ -436,6 +436,26 @@ void ResourcePool::AddAppResource(const std::string& type,
   app_resources_.push_back(std::move(a));
 }
 
+std::vector<ResFileEntry> ResourcePool::FilesForResource(
+    const std::string& type, const std::string& name) const {
+  const FinalResource* f = Find(type, name);
+  if (f == nullptr) return {};
+  if (f->is_app) {
+    for (const AppResource& a : app_resources_)
+      if (a.type == type && a.name == name) return a.files;
+    return {};
+  }
+  if (f->winner_library >= libs_.size()) return {};
+  std::vector<ResFileEntry> out;
+  for (const ResFileEntry& rf : libs_[f->winner_library].res_files) {
+    ResourceDeclarations d = ExtractResourceDeclarations(rf.path, rf.bytes);
+    if (std::find(d.declared.begin(), d.declared.end(),
+                  std::make_pair(type, name)) != d.declared.end())
+      out.push_back(rf);
+  }
+  return out;
+}
+
 bool ResourcePool::BuildTables(const std::vector<AarResources>& libs,
                                Diagnostics& /*diags*/) {
   libs_ = libs;

@@ -30,6 +30,7 @@
 #include "packaging/apk_verify.h"
 #include "packaging/artifact.h"
 #include "packaging/bignum.h"
+#include "packaging/arsc_writer.h"
 #include "packaging/elf_reader.h"
 #include "packaging/gc.h"
 #include "packaging/hash_util.h"
@@ -8182,6 +8183,129 @@ int main(int argc, char** argv) {
       for (size_t i = 0; same && i < icons.size(); ++i)
         same = again[i].png == icons[i].png;
       Check(same, "icon: deterministic across calls");
+    }
+  }
+
+  // 28. resources.arsc 最小 writer + 打包（第 4 阶段图标修法 D-INT-121）。
+  {
+    // 池：默认图标进 app 资源。
+    auto icon_pool = std::make_shared<ResourcePool>();
+    std::vector<ResFileEntry> icon_files;
+    for (const IconFile& f : GenerateDefaultIcon())
+      icon_files.push_back(ResFileEntry{f.path, f.png});
+    icon_pool->AddAppResource("mipmap", "ic_launcher", icon_files);
+    Diagnostics pd;
+    Check(icon_pool->Build({}, pd) && !pd.has_errors(),
+          "arsc: icon pool builds");
+    const FinalResource* icon_final =
+        icon_pool->Find("mipmap", "ic_launcher");
+    Check(icon_final != nullptr && icon_final->final_id == 0x7f010000u,
+          "arsc: icon final id is 0x7f010000");
+    std::vector<ResFileEntry> back =
+        icon_pool->FilesForResource("mipmap", "ic_launcher");
+    Check(back.size() == 5,
+          "arsc: FilesForResource returns the 5 icon files");
+    // writer + 自读：1 entry id × 5 densities。
+    Diagnostics wd;
+    std::vector<uint8_t> arsc =
+        BuildResourcesArsc("com.example.test", *icon_pool, wd);
+    Check(!arsc.empty() && !wd.has_errors(), "arsc: writer succeeds");
+    Check(arsc.size() == 1160, "arsc: total size 1160 bytes (5 densities)");
+    std::string parsed_pkg;
+    std::vector<ArscEntry> parsed;
+    Check(ParseResourcesArsc(arsc, &parsed_pkg, &parsed) &&
+              parsed_pkg == "com.example.test",
+          "arsc: parses back with the right package");
+    const uint16_t kDens[5] = {160, 240, 320, 480, 640};
+    const char* kFiles[5] = {"res/mipmap-mdpi/ic_launcher.png",
+                             "res/mipmap-hdpi/ic_launcher.png",
+                             "res/mipmap-xhdpi/ic_launcher.png",
+                             "res/mipmap-xxhdpi/ic_launcher.png",
+                             "res/mipmap-xxxhdpi/ic_launcher.png"};
+    bool rows_ok = parsed.size() == 5;
+    for (size_t i = 0; rows_ok && i < parsed.size(); ++i)
+      rows_ok = parsed[i].id == 0x7f010000u && parsed[i].type == "mipmap" &&
+                parsed[i].name == "ic_launcher" &&
+                parsed[i].density == kDens[i] && parsed[i].file == kFiles[i];
+    Check(rows_ok, "arsc: 1 entry id x 5 densities, files match");
+    // 负向：空池 → MFT-353，不出 arsc。
+    {
+      ResourcePool empty_pool;
+      Diagnostics ed;
+      Check(BuildResourcesArsc("com.example.test", empty_pool, ed).empty() &&
+                HasCode(ed, "MFT-353"),
+            "arsc: empty pool -> MFT-353, no bytes");
+    }
+    // 打包：build_apk + set_resources_arsc，走真实路径。
+    {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      Check(!axml.empty() && !db.has_errors(), "arsc: manifest generates");
+      SharedLibrary so;
+      so.bytes = seam_so;
+      Diagnostics dp;
+      Packaging packaging(so, decl, axml, dp);
+      SigningConfig signing;
+      signing.project_dir = tmp.string();
+      signing.key_bits = 1024;
+      packaging.set_signing_config(signing);
+      packaging.set_resources_arsc(arsc);
+      BindingTable icon_bindings;
+      icon_bindings.set_resource_pool(icon_pool);
+      packaging.set_bindings(&icon_bindings);
+      ApkFile apk = packaging.build_apk();
+      Check(!apk.bytes.empty() && !dp.has_errors(),
+            "arsc: build_apk with arsc succeeds");
+      if (!apk.bytes.empty()) {
+        Diagnostics dg;
+        ZipCentralDirectory cd;
+        Check(parse_zip_central(apk.bytes, &cd, dg), "arsc: apk parses");
+        std::vector<std::string> names;
+        for (const auto& e : cd.entries) names.push_back(e.name);
+        auto pos = [&](const std::string& n) {
+          for (size_t i = 0; i < names.size(); ++i)
+            if (names[i] == n) return static_cast<int>(i);
+          return -1;
+        };
+        Check(pos("AndroidManifest.xml") == 0 &&
+                  pos("resources.arsc") == 1 &&
+                  pos("res/mipmap-hdpi/ic_launcher.png") == 2 &&
+                  pos("res/mipmap-mdpi/ic_launcher.png") == 3 &&
+                  pos("res/mipmap-xhdpi/ic_launcher.png") == 4 &&
+                  pos("res/mipmap-xxhdpi/ic_launcher.png") == 5 &&
+                  pos("res/mipmap-xxxhdpi/ic_launcher.png") == 6,
+              "arsc: zip order manifest, arsc, res/ in path order");
+        bool methods_ok = true;
+        for (const auto& e : cd.entries) {
+          if (e.name == "resources.arsc" && e.method != 0)
+            methods_ok = false;
+          if (e.name.rfind("res/mipmap-", 0) == 0 && e.method != 0)
+            methods_ok = false;
+        }
+        Check(methods_ok, "arsc: arsc + icon PNGs are STORED");
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
+        const VerifyItem* vs9 = nullptr;
+        for (const auto& item : vr.items)
+          if (item.id == "V-S9") vs9 = &item;
+        Check(vr.ok && vr.items.size() == 10,
+              "arsc: self-verify V-S1..V-S10 pass");
+        Check(vs9 != nullptr && vs9->passed && !vs9->skipped,
+              "arsc: V-S9 passes with mipmap-only res/ (mipmap skipped)");
+      }
     }
   }
 

@@ -68,11 +68,17 @@ ApkFile Packaging::build_apk() {
   std::string so_name = decl_.effective_so_name();
   std::vector<ZipEntrySpec> entries;
   entries.push_back(ZipEntrySpec{"AndroidManifest.xml", manifest_axml_, 8, 1});
+  // D-INT-121（设计 §5.3）：resources.arsc（STORED；ZIP 顺序
+  // Manifest 之后、res/ 之前）。未设置时不写（旧行为）。
+  if (!resources_arsc_.empty())
+    entries.push_back(
+        ZipEntrySpec{"resources.arsc", resources_arsc_, 0, 1});
   // W8（设计 §6.3）：res/ 条目（仅已打包库，按 res/ 内路径字典序，
-  // DEFLATED；zip_writer 的 DOS 时间恒为 1980-01-01；条目名须
-  // ASCII、XML 形态须为二进制 AXML 或源码文本 XML，否则 PKG-451）。
-  // ZIP 顺序由 assemble_zip 按名排（Manifest 0、res/ 1、assets/ 2、
-  // lib/ 3、dex 4、META-INF 5），此处插入位置与最终顺序一致。
+  // DEFLATED——PNG 除外，见下；zip_writer 的 DOS 时间恒为 1980-01-01；
+  // 条目名须 ASCII、XML 形态须为二进制 AXML 或源码文本 XML，
+  // 否则 PKG-451）。
+  // ZIP 顺序由 assemble_zip 按名排（Manifest 0、arsc 1、res/ 2、
+  // assets/ 3、lib/ 4、dex 5、META-INF 6），此处插入位置与最终顺序一致。
   // 注：DEFLATED 用 shipped zip 编码器（stored 块的 DEFLATE 格式，
   // 与 Manifest 一致，见 D-C8 同款偏差）。
   if (bindings_ != nullptr && bindings_->resource_pool() != nullptr) {
@@ -113,7 +119,14 @@ ApkFile Packaging::build_apk() {
           return empty;
         }
       }
-      entries.push_back(ZipEntrySpec{entry_name, f.bytes, 8, 1});
+      // D-INT-121（设计 §5.3）：PNG 用 STORED（已是熵编码，再
+      // DEFLATE 无收益；与 aapt 对照包一致）；其余 res/ 条目沿用
+      // DEFLATED 口径，不动。
+      uint16_t method = 8;
+      if (f.path.size() > 4 &&
+          f.path.compare(f.path.size() - 4, 4, ".png") == 0)
+        method = 0;
+      entries.push_back(ZipEntrySpec{entry_name, f.bytes, method, 1});
     }
   }
   entries.push_back(ZipEntrySpec{"lib/" + abi_ + "/lib" + so_name + ".so",

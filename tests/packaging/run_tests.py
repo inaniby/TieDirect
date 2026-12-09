@@ -45,6 +45,7 @@ PACKAGING = [
     "packaging.cpp",
     "png_encode.cpp",
     "icon_gen.cpp",
+    "arsc_writer.cpp",
 ]
 # S4-L-1: the round-trip test builds a backend-shaped .o with the
 # backend's own ELF writer (self-contained: elf_writer.cpp + header).

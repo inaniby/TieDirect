@@ -1989,6 +1989,9 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     } else {
       // Check 1: res/ declarations -> R fields.
       for (const auto& kv : declared) {
+        // D-INT-121（设计 §11）：mipmap 不生成 R 类字段（app 图标
+        // 只走 arsc，不走 R 类），故 V-S9 跳过 mipmap 声明。
+        if (kv.first == "mipmap") continue;
         if (kv.first == "styleable") {
           if (r_arrays.count(kv) == 0) {
             pass = false;

@@ -41,12 +41,14 @@ bool StartsWith(const std::string& s, const std::string& prefix) {
 
 int zip_entry_order_rank(const std::string& name) {
   if (name == "AndroidManifest.xml") return 0;
-  if (StartsWith(name, "res/")) return 1;
-  if (StartsWith(name, "assets/")) return 2;
-  if (StartsWith(name, "lib/")) return 3;
-  if (name == "classes.dex") return 4;
+  // D-INT-121（设计 §5.3）：resources.arsc 紧跟 Manifest。
+  if (name == "resources.arsc") return 1;
+  if (StartsWith(name, "res/")) return 2;
+  if (StartsWith(name, "assets/")) return 3;
+  if (StartsWith(name, "lib/")) return 4;
+  if (name == "classes.dex") return 5;
   // W7 multidex: classes2.dex, classes3.dex, ... rank with the main
-  // dex (4); numeric order is handled by the sort comparator below
+  // dex (5); numeric order is handled by the sort comparator below
   // (lexical order would put classes10.dex before classes2.dex).
   if (StartsWith(name, "classes") &&
       name.size() > 7 + 4 &&
@@ -54,10 +56,10 @@ int zip_entry_order_rank(const std::string& name) {
     bool digits = true;
     for (size_t i = 7; i + 4 < name.size(); ++i)
       if (name[i] < '0' || name[i] > '9') digits = false;
-    if (digits) return 4;
+    if (digits) return 5;
   }
-  if (StartsWith(name, "META-INF/")) return 5;
-  return 6;
+  if (StartsWith(name, "META-INF/")) return 6;
+  return 7;
 }
 
 // DEX 编号：classes.dex → 1，classesN.dex → N，其余 → -1。

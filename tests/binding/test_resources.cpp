@@ -309,6 +309,32 @@ static void TestAppResources() {
               pool.Find("raw", "data") == nullptr,
           "app: non-whitelist app type is skipped, build still passes");
   }
+  // FilesForResource：app 条目取回文件；库条目取胜出库中声明出
+  // 该 (type, name) 的文件；不存在的条目返回空。
+  {
+    ResourcePool pool;
+    pool.AddAppResource("mipmap", "ic_launcher",
+                        {ResFile("mipmap-hdpi/ic_launcher.png", "PNG")});
+    Diagnostics d;
+    Check(pool.Build({}, d) &&
+              pool.FilesForResource("mipmap", "ic_launcher").size() == 1 &&
+              pool.FilesForResource("mipmap", "missing").empty() &&
+              pool.FilesForResource("drawable", "ic_launcher").empty(),
+          "app: FilesForResource returns app files, empty for missing");
+  }
+  {
+    AarResources lib = MakeLib(
+        "libM.aar", "com.example.libm",
+        "int mipmap ic_launcher 0x0\n",
+        {ResFile("mipmap-hdpi/ic_launcher.png", "LIB")});
+    ResourcePool pool;
+    Diagnostics d;
+    Check(pool.Build({lib}, d) &&
+              pool.FilesForResource("mipmap", "ic_launcher").size() == 1 &&
+              pool.FilesForResource("mipmap", "ic_launcher")[0].bytes.size() ==
+                  3,
+          "app: FilesForResource returns the winning library file");
+  }
 }
 
 static void TestSyntheticCrossRules() {
