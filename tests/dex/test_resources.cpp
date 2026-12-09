@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -252,10 +253,14 @@ static DexFile emit_with_pool(const std::shared_ptr<ResourcePool>& pool,
 
 // --- D-INT-54 回归夹具：手写 IR（与 test_ir_to_dalvik 同款辅助） ------
 static IrType r54_void_type() { return IrType{}; }
-static IrType r54_class_type(const std::string& name) {
+static IrType r54_class_type(const std::string& name,
+                             std::optional<bool> has_dex_form = std::nullopt) {
   IrType t;
   t.kind = IrTypeKind::Class;
   t.qualified_name = name;
+  // B2-3: the DEX-form flag rides the type; field-value types must
+  // pass it (a Java class has a DEX form, a .t class does not).
+  t.has_dex_form = has_dex_form;
   return t;
 }
 static IrType r54_text_type() {
@@ -354,7 +359,10 @@ static void test_code_refs_survive_r_classes() {
   bb.id = 0;
   IrInstruction ld;
   ld.op = IrOp::LoadField;
-  ld.result = r54_temp_val(1, r54_class_type("android.webkit.WebView"));
+  // B2-4: WebView is a real Java class (DEX form) — the flag must be
+  // set, or the $code field access fails closed (TD-I-102).
+  ld.result = r54_temp_val(1, r54_class_type("android.webkit.WebView",
+                                             true));
   ld.operands = {r54_param_val(0, r54_class_type("示例.主窗口"))};
   ld.field_name = "网页";
   ld.class_name = "示例.主窗口";

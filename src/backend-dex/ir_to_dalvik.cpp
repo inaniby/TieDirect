@@ -360,6 +360,13 @@ class Compiler {
   // name the carrier, matching the field definition emitted by
   // attach_synthetic_classes (same remap). Non-activity types are
   // unchanged; no context = no rewrite (fail-closed).
+  // B2-4 (S4-B2-4 (a)): a pure-native Class (no DEX form — the
+  // IrType flag is false) returns "" (fail-closed): $code cannot
+  // hand a native object to the DEX side (no class_def, no method
+  // table — the 2026-12-03 memo), so the emitter reports "字段类型无
+  // DEX 描述符" (TD-I-102) instead of passing a dangling L reference
+  // through to ART. A binding Class (flag true) keeps its L
+  // descriptor. An unresolved flag (nullopt) also fails closed.
   std::string field_type_descriptor(const IrType& t) const {
     if (context_ != nullptr && t.kind == IrTypeKind::Class &&
         !context_->carrier_binary.empty()) {
@@ -367,6 +374,8 @@ class Compiler {
         if (a == t.qualified_name)
           return "L" + context_->carrier_binary + ";";
     }
+    if (t.kind == IrTypeKind::Class && t.has_dex_form != true)
+      return "";
     return ir_type_descriptor(t);
   }
 

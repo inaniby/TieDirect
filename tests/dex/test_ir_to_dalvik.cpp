@@ -6,6 +6,7 @@
 // opcode 的长度认定不一致，必有一方失败。
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -46,10 +47,14 @@ static IrType i32_type() {
   return t;
 }
 static IrType void_type() { return IrType{}; }
-static IrType class_type(const std::string& name) {
+static IrType class_type(const std::string& name,
+                         std::optional<bool> has_dex_form = std::nullopt) {
   IrType t;
   t.kind = IrTypeKind::Class;
   t.qualified_name = name;
+  // B2-3: the DEX-form flag rides the type; field-value types must
+  // pass it (a Java class has a DEX form, a .t class does not).
+  t.has_dex_form = has_dex_form;
   return t;
 }
 
@@ -862,7 +867,10 @@ static IrFunction make_code_field_load_fn() {
   bb.id = 0;
   IrInstruction ld;
   ld.op = IrOp::LoadField;
-  ld.result = temp_val(0, class_type("android.speech.tts.TextToSpeech"));
+  // B2-4: TextToSpeech is a real Java class (DEX form) — the flag
+  // must be set, or the $code field access fails closed (TD-I-102).
+  ld.result = temp_val(0, class_type("android.speech.tts.TextToSpeech",
+                                     true));
   ld.operands = {param_val(0, class_type("示例.语音演示.语音演示"))};
   ld.field_name = "语音";
   ld.class_name = "示例.语音演示.语音演示";
@@ -1314,6 +1322,124 @@ static void test_dint92_new_array_type() {
   }
 }
 
+// B2-4 (S4-B2-4 (a)): $code 读写纯原生类活动字段 fail-closed。
+// 旧行为（B2-0 探针确证）：load/store 任务组编译通过、发出悬空
+// L结绳/安卓/任务组; 引用（D-80 称 fail-closed 是误记）；现纯原生类
+// 字段在 $code 内读写报 TD-I-102“字段类型无 DEX 描述符”，不发悬空
+// 引用。绑定类（有 DEX 形态）仍直通其实 L 描述符；Task 种仍
+// fail-closed（D-76 同款）；未决议标志同样 fail-closed。
+static IrFunction make_code_field_fn(bool is_load,
+                                     const std::string& type_name,
+                                     IrTypeKind kind,
+                                     std::optional<bool> has_dex_form) {
+  IrFunction fn;
+  fn.qualified_name = "示例.任务组演示.任务组演示$Code.$code$0";
+  fn.class_name = "示例.任务组演示.任务组演示$Code";
+  fn.signature.return_type = void_type();
+  fn.signature.is_static = true;
+  fn.signature.has_this = false;
+  fn.signature.params = {
+      class_type("示例.任务组演示.任务组演示", false)};
+  fn.signature.name = "$code$0";
+  fn.signature.qualified_name = fn.qualified_name;
+  fn.params = {IrParam{"接收者",
+                       class_type("示例.任务组演示.任务组演示", false), 0}};
+  fn.range = make_range(0, 10, 1);
+  IrType field_type;
+  field_type.kind = kind;
+  field_type.qualified_name = type_name;
+  field_type.has_dex_form = has_dex_form;
+  IrBasicBlock bb;
+  bb.id = 0;
+  IrInstruction fa;
+  fa.op = is_load ? IrOp::LoadField : IrOp::StoreField;
+  if (is_load) {
+    fa.result = temp_val(0, field_type);
+    fa.operands = {
+        param_val(0, class_type("示例.任务组演示.任务组演示", false))};
+  } else {
+    fa.operands = {
+        param_val(0, class_type("示例.任务组演示.任务组演示", false)),
+        temp_val(1, field_type)};
+  }
+  fa.field_name = "当前组";
+  fa.class_name = "示例.任务组演示.任务组演示";
+  fa.range = make_range(0, 10, 1);
+  bb.instructions.push_back(fa);
+  bb.instructions.push_back(insn(IrOp::Return, IrValue{}, {}));
+  fn.blocks.push_back(bb);
+  return fn;
+}
+
+static void test_code_field_pure_native_fails_closed() {
+  IrModule module;
+  module.module_name = "com.example.taskgroupdemo";
+  IrClass cls;
+  cls.qualified_name = "示例.任务组演示.任务组演示";
+  cls.base_name = "结绳.安卓.活动";
+  module.classes.push_back(cls);
+  DexCodeContext ctx;
+  ctx.activity_classes = {"示例.任务组演示.任务组演示"};
+  ctx.carrier_binary = "com/example/taskgroupdemo/TieDirectActivity";
+  struct Case {
+    const char* label;
+    bool is_load;
+    const char* type_name;
+    IrTypeKind kind;
+    std::optional<bool> has_dex_form;
+    bool expect_ok;
+    const char* expect_proto;  // null when no field fixup is expected
+  };
+  static const Case cases[] = {
+      {"load 任务组", true, "结绳.安卓.任务组", IrTypeKind::Class, false,
+       false, nullptr},
+      {"store 任务组", false, "结绳.安卓.任务组", IrTypeKind::Class,
+       false, false, nullptr},
+      {"load 权限结果", true, "结绳.安卓.权限结果", IrTypeKind::Class,
+       false, false, nullptr},
+      {"load 用户类", true, "示例.用户数据", IrTypeKind::Class, false,
+       false, nullptr},
+      {"load Intent", true, "android.content.Intent", IrTypeKind::Class,
+       true, true, "Landroid/content/Intent;"},
+      {"load Task", true, "", IrTypeKind::Task, std::nullopt, false,
+       nullptr},
+      // 未决议标志（nullopt）同样 fail-closed：B2-0 探针的旧装配
+      // （无标志）即此形态，旧代码下编译通过发悬空 L。
+      {"load 任务组 未决议", true, "结绳.安卓.任务组", IrTypeKind::Class,
+       std::nullopt, false, nullptr},
+  };
+  for (const Case& c : cases) {
+    Diagnostics diags;
+    CompiledMethod m = compile_ir_to_dalvik(
+        make_code_field_fn(c.is_load, c.type_name, c.kind,
+                           c.has_dex_form),
+        module, nullptr, diags, &ctx);
+    if (c.expect_ok) {
+      CHECK_MSG(m.ok, c.label);
+      CHECK_MSG(!diags.has_errors(), c.label);
+      bool found_proto = false;
+      for (const auto& f : m.ref_fixups) {
+        if (f.kind == DexRefFixup::Kind::Field && c.expect_proto != nullptr)
+          found_proto = found_proto || f.proto == c.expect_proto;
+      }
+      CHECK_MSG(found_proto, c.label);
+    } else {
+      CHECK_MSG(!m.ok, c.label);
+      CHECK_MSG(diags.has_errors(), c.label);
+      if (diags.has_errors()) {
+        CHECK_MSG(diags.first_error().code == "TD-I-102", c.label);
+        CHECK_MSG(diags.first_error().message.find(
+                      "字段类型无 DEX 描述符") != std::string::npos,
+                  c.label);
+      }
+      bool has_field_fixup = false;
+      for (const auto& f : m.ref_fixups)
+        if (f.kind == DexRefFixup::Kind::Field) has_field_fixup = true;
+      CHECK_MSG(!has_field_fixup, c.label);
+    }
+  }
+}
+
 int main() {
   test_compile_add();
   test_compile_branch();
@@ -1334,6 +1460,7 @@ int main() {
   test_dint61_synth_new_outs_size();
   test_dint89_compare_polarity();
   test_dint92_new_array_type();
+  test_code_field_pure_native_fails_closed();  // B2-4：$code 纯原生字段 fail-closed
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

@@ -51,12 +51,21 @@ constexpr uint32_t kAccConstructor = 0x10000;
 // 值给载体类型构造器形参时，ART 对未解析类型无法证伪即放行、
 // 运行期实查）。非活动链类原样返回；无载体上下文时不改写
 // （fail-closed）。
+// B2-4 (S4-B2-4 (a))：纯原生类（IrType 标志为 false）与 Task 种
+// 同款处理——返 ""，由调用点报 TD-D-107（"合成字段类型无 DEX
+// 描述符"），不发悬空引用。J 在此路行不通：捕获字段由 DEX 代码
+// 以对象操作码（iput-object，ir_type_width(Class) == 1）读写，
+// J 描述符配对象操作码即 ART VerifyError；J opaque 路径须 is_wide
+// 与寄存器分配联动（D-76 同款量级），是另立设计。捕获的纯原生值
+// 本就是 $code 状态交待的开放问题（2026-12-03 备忘，D-B2-2）。
+// 未决议标志（nullopt）同样 fail-closed。
 std::string carrier_type_descriptor(const IrType& t,
                                     const DexCodeContext& ctx) {
   if (t.kind == IrTypeKind::Class && !ctx.carrier_binary.empty()) {
     for (const std::string& a : ctx.activity_classes)
       if (a == t.qualified_name) return "L" + ctx.carrier_binary + ";";
   }
+  if (t.kind == IrTypeKind::Class && t.has_dex_form != true) return "";
   return ir_type_descriptor(t);
 }
 
