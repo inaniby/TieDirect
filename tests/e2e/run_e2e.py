@@ -35,6 +35,9 @@ TASKGROUP_DEMO = os.path.join(REPO, "examples", "taskgroup-demo")
 NOTIFY_DEMO = os.path.join(REPO, "examples", "notify-demo")
 TTSSTOP_DEMO = os.path.join(REPO, "examples", "ttsstop-demo")
 PERMISSION_DEMO = os.path.join(REPO, "examples", "permission-demo")
+CORO_DEMO = os.path.join(REPO, "examples", "coro-demo")
+OVERLAY_DEMO = os.path.join(REPO, "examples", "overlay-demo")
+TTS_DEMO = os.path.join(REPO, "examples", "tts-demo")
 # E8：事件桥设计基线（设计稿提交）；载体模板相对它零改动。
 BRIDGE_BASELINE_REF = "a8203f8"
 # E8：桥相关 DEX 名——CallBuiltin 名（td_bridge_next_*，设计 §3.3）
@@ -995,10 +998,19 @@ def touch_subscription_issues(src, cls):
 
 def check_touch_subscriptions_dint119():
     # D-INT-119：bridge-demo 与 taskgroup-demo 的 R7 三订阅检查（纯
-    # 源码检查，不构建）。断言两演示均同时订阅触摸按下 + 触摸移动 +
-    # 触摸抬起；修前形态（缺抬起/移动声明）须被同一检查报出（负面对照）。
+    # 源码检查，不构建）。D-INT-119 补修扩展到其余 9 个演示：coro、
+    # d75、notify、ttsstop 四演示原只有触摸按下，code-a、greeting、
+    # overlay、permission、tts 五演示原无触摸订阅。断言 11 个演示
+    # 均同时订阅触摸按下 + 触摸移动 + 触摸抬起；修前形态（缺抬起/
+    # 移动声明、无订阅）须被同一检查报出（负面对照）。webview-demo
+    # 不在本检查内——其三订阅在 S4-CF-5 (a) 已订正，由 V-D118-3 另验。
     print("=== 触摸三订阅检查（D-INT-119）===")
-    demos = ((BRIDGE_DEMO, "桥接演示"), (TASKGROUP_DEMO, "任务组演示"))
+    demos = ((BRIDGE_DEMO, "桥接演示"), (TASKGROUP_DEMO, "任务组演示"),
+             (CORO_DEMO, "协程演示"), (D75_DEMO, "D75演示"),
+             (NOTIFY_DEMO, "通知演示"), (TTSSTOP_DEMO, "语音停止演示"),
+             (CODE_A_DEMO, "代码演示"), (GREETING, "主窗口"),
+             (OVERLAY_DEMO, "悬浮演示"), (PERMISSION_DEMO, "权限演示"),
+             (TTS_DEMO, "语音演示"))
     for demo, cls in demos:
         main_t = os.path.join(demo, "src", "main.t")
         try:
@@ -1008,8 +1020,8 @@ def check_touch_subscriptions_dint119():
         issues = touch_subscription_issues(src, cls)
         if issues:
             return fail(f"{cls} 触摸订阅检查未通过：\n" + "\n".join(issues))
-    # 负面对照：把桥演示的触摸抬起声明行改成注释（即修前形态），同一
-    # 检查必须报出缺抬起——证明该检查真实敏感；随后丢弃副本。
+    # 负面对照 1：把桥演示的触摸抬起声明行改成注释（即修前形态），
+    # 同一检查必须报出缺抬起——证明该检查真实敏感；随后丢弃副本。
     src = open(os.path.join(BRIDGE_DEMO, "src", "main.t"),
                encoding="utf-8").read()
     bad = src.replace("事件 桥接演示:触摸抬起(", "// 事件 桥接演示:触摸抬起(", 1)
@@ -1017,8 +1029,15 @@ def check_touch_subscriptions_dint119():
     if not any("触摸抬起" in s for s in neg):
         return fail("负面对照未触发：修前形态（缺触摸抬起）未被触摸订阅"
                     "检查报出，D-INT-119 检查不敏感")
-    print(f"负面对照：修前形态命中 {neg}（预期命中，检查敏感）")
-    print("触摸三订阅：桥演示与任务组演示均同时订阅触摸按下 + 触摸移动 "
+    print(f"负面对照 1：修前形态命中 {neg}（预期命中，检查敏感）")
+    # 负面对照 2：无订阅形态（code-a/greeting/overlay/permission/
+    # tts 修前形态）——空源码须报三项全缺。
+    neg2 = touch_subscription_issues("", "主窗口")
+    if len(neg2) != 3:
+        return fail("负面对照 2 未触发：无订阅形态应报三项全缺，"
+                    f"实得 {neg2}")
+    print(f"负面对照 2：无订阅形态命中 {neg2}（预期命中，检查敏感）")
+    print("触摸三订阅：11 个演示均同时订阅触摸按下 + 触摸移动 "
           "+ 触摸抬起（各恰 1 行事件声明）")
     return 0
 
