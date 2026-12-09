@@ -9726,6 +9726,86 @@ static void test_bridge_batch2_timeout_e6(void) {
   td_test_reset_timer();
 }
 
+// --- 桥第二批 B2-E7：取消与销毁（设计稿 §10）。复用 E6（终态摘除、
+// 发火时跳过已终态、td_on_destroy 修后路径）：事件 3 取消后结果到达
+// 的懒性跳过；销毁后超时等待者的计时器条目到时跳过（不以 -3 失败）；
+// 销毁后重订阅仍能正常工作。---
+static void test_bridge_batch2_cancel_destroy_e7(void) {
+  td_test_reset_tasks();
+  td_test_reset_bridge();
+  td_test_reset_receiver();
+  td_test_reset_timer();
+  td_test_reset_activity();
+  static char h1_obj;
+  void* h1 = &h1_obj;
+  static char h2_obj;
+  void* h2 = &h2_obj;
+
+  // A. 事件 3 取消后结果到达：取消只取消等待任务，不取消已发起的
+  //    活动——结果到达时请求表条目仍在，fire 照常、桥完成时任务已
+  //    终态即跳过并摘除（此处取消时已摘除），任务仍为已取消，请求
+  //    表条目由分发器摘除，不泄漏。
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    td_request_remove(TD_REQUEST_PERMISSION, 200 + i);
+  setup_fake_jni();
+  td_test_reset_jni();
+  g_exception_pending = 0;
+  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
+  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
+  g_fake_activity.callbacks = &g_fake_callbacks;
+  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
+  g_fake_activity.vm = &g_vm_obj;
+  td_input_init(&g_fake_activity);
+  CHECK(td_jni_env() != NULL);
+  void* ta = td_bridge_next_activity_result(h1, FAKE_INTENT, 7, 0);
+  CHECK(ta != NULL);
+  CHECK(td_task_state(ta) == TD_TASK_STATE_PENDING);
+  CHECK(td_task_cancel(ta) == 1);
+  CHECK(td_task_state(ta) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_ACTIVITY_RESULT, NULL) == NULL);
+  CHECK(td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, 7, NULL, NULL) == 1);
+  td_on_activity_result(td_jni_env(), NULL, (int64_t)(intptr_t)h1, 7, -1,
+                        FAKE_INTENT);
+  CHECK(td_task_state(ta) == TD_TASK_STATE_CANCELLED);
+  CHECK(td_task_error_code(ta) == TD_TASK_CANCELLED);
+  CHECK(td_bridge_lookup(h1, TD_EVENT_ACTIVITY_RESULT, NULL) == NULL);
+  CHECK(td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, 7, NULL, NULL) == 0);
+  for (int i = 0; i < TD_REQUEST_MAX; ++i)
+    CHECK(td_request_register(TD_REQUEST_PERMISSION, 200 + i, h1, 1) == 1);
+
+  // B. 销毁后超时等待者：销毁即以通用码 1 失败、条目摘除；计时器
+  //    条目不主动删，到时懒性跳过——400ms 后（已过 200ms deadline）
+  //    仍是通用码 1 失败，不得见 -3。
+  setup_fake_jni();
+  td_test_reset_jni();
+  void* env = g_fake_jni_env_obj;
+  CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
+  CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
+  td_set_activity_handle(h2);
+  void* tb = td_bridge_next_key_down(h2, 200);
+  CHECK(tb != NULL);
+  CHECK(td_task_state(tb) == TD_TASK_STATE_PENDING);
+  td_activity_destroy(NULL, NULL, FAKE_ACTIVITY_OBJ);
+  CHECK(td_task_state(tb) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(tb) == 1);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  usleep(400000);
+  CHECK(td_task_state(tb) == TD_TASK_STATE_FAILED);
+  CHECK(td_task_error_code(tb) == 1);
+  td_test_reset_timer();
+
+  // C. 销毁后重订阅：槽位已释放，同一事件重新订阅仍能正常完成。
+  void* tc = td_bridge_next_key_down(h2, 0);
+  CHECK(tc != NULL);
+  CHECK(td_task_state(tc) == TD_TASK_STATE_PENDING);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == tc);
+  int64_t key25[1] = {25};
+  CHECK(td_event_fire(h2, TD_EVENT_KEY_DOWN, make_pack(1, key25)) == 0);
+  CHECK(td_task_state(tc) == TD_TASK_STATE_OK);
+  CHECK(td_bridge_lookup(h2, TD_EVENT_KEY_DOWN, NULL) == NULL);
+  td_test_reset_activity();
+}
+
 // --- 桥第二批 B2-E5：3 个新结果构造器 + switch 接线（设计稿 §3.2）。
 // 三种结果值正确；返回数据结果.意图 指针与事件载荷同一份；数据是
 // 分发调用内 eager 拷成的 TdString（此处经组合端到端验证：
@@ -9966,6 +10046,7 @@ int main(void) {
   test_bridge_batch2_entries_e4();  // 桥第二批 B2-E4：4 个新桥入口
   test_bridge_batch2_results_e5();  // 桥第二批 B2-E5：3 个新结果构造器 + switch 接线
   test_bridge_batch2_timeout_e6();  // 桥第二批 B2-E6：超时计时器
+  test_bridge_batch2_cancel_destroy_e7();  // 桥第二批 B2-E7：取消与销毁
   test_dbg_log_native();  // S4-SF：nativeOnDebugLog 转发 td_log
   fflush(stderr);
   if (errfd >= 0) {
