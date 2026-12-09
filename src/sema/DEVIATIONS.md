@@ -1354,6 +1354,20 @@
   V-B / V-DBG-3）：super 真 + scrollY 变 → WebView 滚了但屏上没动
   （渲染/合成问题）；super 真 + scrollY 恒 0 → WebView 收到点按但
   不滚；super 假 → View 树没消费。
+  (5) 探针正式版泄漏（打包时发现，D-INT-115 补）——`build_dispatch_
+  method` 无条件给 `dispatchTouchEvent` 加探针 invoke，fixup 在
+  DEX 方法表里建 `nativeOnDebugDispatchProbe` 引用；而 8 个 debug
+  native 声明本身受 `debug_build` 门控（正式版不发射）。dint115
+  首版打包实测：正式版两包 strings 各 1 条
+  `nativeOnDebugDispatchProbe`（dint114b 为 0 条），V-DBG-8
+  （正式版 DEX 含 debug 的串 0 条）不成立。修法：`build_dispatch_
+  method` 加 `debug_build` 参数（默认 true），探针只在 debug 构
+  建时加；正式版 `dispatchTouchEvent` 回 13 码元、[12] 即 return。
+  回归检查 `test_dispatch_probe_debug_only_dint115`：两载体正式版
+  均 13 码元、无探针 fixup、无该方法声明；重打后正式版两包
+  strings 回 0 条（新 SHA 见测试说明包表）。教训：DEX 新增 native
+  声明须同步核对正式版门控——声明受门控、调用点不受门控时，fixup
+  仍会把名字写进方法表。
 
 ## 接口改动（相对设计草图）
 
