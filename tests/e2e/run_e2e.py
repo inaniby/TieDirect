@@ -607,7 +607,7 @@ def check_webview_demo(work):
 
 def check_carrier_templates_only_d75_diff():
     # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG + D-INT-113 +
-    # D-INT-114 + D-INT-115 + D-INT-116：载体模板相对桥设计基线 a8203f8 的
+    # D-INT-114 + D-INT-115 + D-INT-116 + D-INT-117：载体模板相对桥设计基线 a8203f8 的
     # 改动只允许 H4 的 D-75 唤醒接线与 CF-1 的原生 onCreate 包装 +
     # 改名扩展与 CF-4 的 (b) takeInputQueue + dispatch 覆写与 S4-DBG
     # 的统一 SurfaceView 缎带与 D-INT-113 的 setFormat 接收者订正
@@ -615,16 +615,21 @@ def check_carrier_templates_only_d75_diff():
     # dispatch 极性注释订正（只改注释、不改码元）与 D-INT-115 的
     # dispatch 改 if-eqz + 缎带 translation/_sv + dispatch 探针 +
     # 探针 debug_build 门控补（正式版不调探针）
-    # ——carrier_templates.cpp 净增 1441 行、删 660 行（190/4 是 D-75
+    # ——carrier_templates.cpp 净增 1468 行、删 662 行（190/4 是 D-75
     # + CF-1 + CF-4，余 515/660 是 S4-DBG 的 Dialog 版改 SurfaceView
     # 版 443/648 + D-INT-113 4/1 + D-INT-114 43/2 + D-INT-114 补轮
     # 注释订正 7/3 + D-INT-115 18/6，另 S4-SF 的系统字体轮 731/-4
     # 是 DEX 侧 Canvas/Paint 绘制 + 只留 nativeOnDebugLog；D-INT-116
     # 的 drawDebugPanel 标题段 float 临时值改走 v4（v3 恒为标题串）
-    # 净增 5 行），另 4 文件各 1–4 行注释改名
+    # 净增 5 行；D-INT-117 的 drawDebugPanel 5 处截断修法（单参
+    # toString/valueOf 改 /range、脚注 idx_reg 24→8、const_int
+    # const/16 加固）净增 27 行、删 2 行，按基线 diff 口径），另 4
+    # 文件各 1–4 行注释改名
     # （carrier_templates.h、dex_backend.h、dex_emit.cpp 各 1/1，
-    # dex_verify.cpp 815/3：4/3 是 S4-DBG 注释改名，余 811/0 是
-    # D-INT-116 的校验项 145（寄存器合并类型推导）），
+    # dex_verify.cpp 1651/3：4/3 是 S4-DBG 注释改名，余 811/0 是
+    # D-INT-116 的校验项 145（寄存器合并类型推导），余 836/0 是
+    # D-INT-117 的校验项 146（invoke 实参 int/float 类型推导）+
+    # 最小堆工作表），
     # synth_classes.cpp 净增 12 行、删 3 行
     # （CF-1b 改名），且 diff 里须含四处 D-75 标识（Runnable /
     # nativeOnUiResume / __td_ui_handler / build_d75_run）与两处
@@ -640,11 +645,11 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = ("1441\t660\tsrc/backend-dex/carrier_templates.cpp\n"
+    want = ("1468\t662\tsrc/backend-dex/carrier_templates.cpp\n"
             "1\t1\tsrc/backend-dex/carrier_templates.h\n"
             "1\t1\tsrc/backend-dex/dex_backend.h\n"
             "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
-            "815\t3\tsrc/backend-dex/dex_verify.cpp\n"
+            "1651\t3\tsrc/backend-dex/dex_verify.cpp\n"
             "12\t3\tsrc/backend-dex/synth_classes.cpp")
     if p.stdout.strip() != want:
         return fail("载体模板相对桥设计基线 "
@@ -656,10 +661,11 @@ def check_carrier_templates_only_d75_diff():
                     f"的 dispatch 极性注释订正 + D-INT-115 的 dispatch 改"
                     f" if-eqz + 缎带 translation/_sv + dispatch 探针 + 探针"
                     f" debug_build 门控补 + D-INT-116 的 drawDebugPanel"
-                    f" 标题段 float 临时值改走 v4 + 校验项 145"
-                    f"（应为 1441 增 660 删 carrier_templates.cpp、"
+                    f" 标题段 float 临时值改走 v4 + 校验项 145 + D-INT-117"
+                    f" 的 drawDebugPanel 5 处截断修法 + 校验项 146"
+                    f"（应为 1468 增 662 删 carrier_templates.cpp、"
                     f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
-                    f"dex_emit.cpp、815 增 3 删 dex_verify.cpp、12 增 "
+                    f"dex_emit.cpp、1651 增 3 删 dex_verify.cpp、12 增 "
                     f"3 删 synth_classes.cpp）：\n{p.stdout}")
     p = subprocess.run(
         ["git", "-C", REPO, "diff", BRIDGE_BASELINE_REF + "..HEAD",
