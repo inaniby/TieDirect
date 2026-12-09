@@ -1654,6 +1654,59 @@
   件里是单反斜杠 `\t`/`\n` 的 Python 转义，已用 Python 脚本重
   做并单跑 e2e 确认通过。
 
+- **D-INT-118** 缎带点按到不了 onClick（第 4 阶段第二批小修补；
+  2026-12-09）：用户真机报“3 个 apk 都一样点击不显示”——
+  bridge-demo 原生/安卓窗口、taskgroup-demo 安卓窗口三包缎带点
+  按均不出面板。log 为证：bridge-2 日志 18:46:23–18:46:32 九次
+  缎带区点按（(1130,108)…(1148,126)，均在缎带屏上矩形
+  (979,-42) 279x279 内）全部 `super=0`、无 `toggle expanded`
+  行，且每次都把演示步进了（event 7 已分发）；而顶栏点按
+  （(608,301) 等）因广播发送分支末尾 x0 非零而 `super=1`。同一
+  处理块按路径返 0/1，证明返回值是残留值，不是“已订阅”信号。
+  根因：分发决策用了处理块的 x0。`td_event_fire`
+  （`td_runtime.c:566`）返回处理块的 x0，注释明写 void 处理块
+  的 x0 未定义（后端不在 void return 时清零），调用方须忽略 void
+  事件的返回值；但 `td_on_touch_event`（`:3631`）、
+  `td_on_key_event`（`:3674`）、`td_on_overlay_touch`、原生输入
+  泵（`:2768` 附近）四处却用 `answer != 0 ? 1 : 0` 作分发决策。
+  空处理块（webview-demo）返回时 x0 恰为 handle（非零）→ 误打
+  误撞透传，dint117 轮 V-DBG-3/V-B1 才过的；有实体的处理块
+  （bridge-demo、taskgroup-demo）在演示步进路径上末尾留 x0=0
+  → native 返 0 → super 被跳过 → 点按永不到 View 树。设计
+  §4.3 的契约本就是“有处理块 → 调 super”，不是“处理块返回非零
+  → 调 super”；webview-demo 源码注释（`main.t:425-435`）“订阅
+  本身即让 dispatch 返回非零”写的是设计假设，实现没做到。第二
+  批 diff 未动分发代码（`git diff main...stage4-batch2` 中
+  `td_on_touch_event|td_event_fire|build_dispatch_method|
+  dispatchTouchEvent` 命中 0），不是第二批回归，是潜伏缺陷首次
+  在 bridge/taskgroup 演示上被验出来——V-DBG 只在 webview-demo
+  上验过，从未在 bridge/taskgroup-demo 上验过缎带点按。
+  修法：新增 `td_event_has_handler`（与 fire 同一查找，只答有
+  无，不跑处理块、不碰桥完成），四处分发点先查订阅再 fire、返
+  回订阅与否；`td_event_fire` 的返回值（处理块 x0）与桥完成原
+  样不动；BACK 显式 `return 1` 路径不动；JS 弹窗两处
+  `answer != 0` 是值返回事件（`: 逻辑型`），不在本缺陷内。其余
+  `td_event_fire` 调用方（权限结果、返回数据、广播、页面加载/
+  失败/进度、JS 弹窗、TTS、生成代码的 TriggerEvent）均忽略返回
+  值，不受影响。探针 `nativeOnDebugDispatchProbe` 记的即 native
+  返回值，修后 super=0 当且仅当无订阅、super=1 当且仅当有订
+  阅，原混淆由构造消除，探针不动。
+  测试：新增 `test_dispatch_subscribed_dint118`
+  （`handler_zero` 模拟 void 处理块留 0）：旧代码下 4 项失败
+  （2470 passed / 4 failed）；修后运行时 2482 passed、0 failed
+  （基线 2454，+28）。全量 10295/10295、0 失败（基线 10267，
+  +28 runtime；14 套件全 exit 0，e2e PASS；日志
+  `~/workspace/dint118-suites.log`，ALL DONE 11:18:02）。
+  5 个包在 `~/workspace/dint118/` 重打（bridge 原生
+  `ca8c4b38…` 204,706 字节、bridge activity `b3fc0e82…`
+  205,634 字节、taskgroup activity `43c0d64a…` 194,557 字节、
+  webview 原生 `3d66bd9b…` 182,013 字节、webview activity
+  `20b7906f…` 182,913 字节），每包三重验证（build-apk 自验 +
+  tiecc verify-apk PASS + apksigner v2/v3 均为 true + dexdump
+  核 dispatch `if-eqz v2` ×2（两 webview 载体）+ .so 动态符号含
+  `td_event_has_handler` + bridge native 方法表与 batch2 包一
+  致、无新增）。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；
