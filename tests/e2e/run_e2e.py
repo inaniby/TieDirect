@@ -515,16 +515,22 @@ def check_webview_demo(work):
                  # SurfaceView（缎带 86×86dp + 面板 288×208dp），
                  # setZOrderOnTop + TRANSLUCENT；载体类实现
                  # SurfaceHolder$Callback（surfaceCreated/Changed/
-                 # Destroyed 转发 native）；onClick 调
-                 # nativeOnDebugToggle 切换面板，doFrame 每秒推
-                 # nativeOnDebugFrame；缎带文字与面板文字由 native
-                 # 位图字体画进独立 surface，故 DEX 里不再有 "DEBUG" /
-                 # "TieDirect Performance" 字符串（改在 .so 里），
-                 # 也不再有 Dialog 相关串（requestWindowFeature/
-                 # setDimAmount/setBackgroundDrawable/dismiss/
-                 # dismissDebugDialogs）与 setRotation（旋转改 native
-                 # 整数数学）。onApplyWindowInsets 等 insets 串仍由
-                 # D-INT-94 的 WebView 自身监听器（网页演示$3）提供。
+                 # Destroyed 是载体类的回调方法，不再转发 native）；
+                 # onClick 调 DEX 侧 drawDebugPanel 切换面板展开，
+                 # doFrame 每秒推 nativeOnDebugLog 诊断行；缎带文字
+                 # 与面板文字由 DEX 侧 Canvas/Paint 系统字体画（S4-SF），
+                 # 故 DEX 里有 "DEBUG" / "TieDirect Performance" 串
+                 # （系统字体轮起又回 DEX 字符串表）与展开标志字段
+                 # __td_dbg_expanded，不再有 Dialog 相关串
+                 # （requestWindowFeature/ setDimAmount/
+                 # setBackgroundDrawable/dismiss/ dismissDebugDialogs）
+                 # 与 setRotation（旋转改 DEX 整数数学）。7 个旧 debug
+                 # native（nativeOnDebugSetup / SurfaceCreated /
+                 # SurfaceChanged / SurfaceDestroyed / Frame / Toggle /
+                 # IsExpanded）S4-SF 已全删，只留 nativeOnDebugLog
+                 # 一个日志转发，见下 gone 表。onApplyWindowInsets 等
+                 # insets 串仍由 D-INT-94 的 WebView 自身监听器
+                 # （网页演示$3）提供。
                  # D-75 H4：UI 恢复唤醒接线（Activity 载体）：
                  # nativeOnUiResume（native 方法）与 __td_ui_handler
                  # （Handler 字段）；Runnable 接口与 run()V 的形态
@@ -535,9 +541,7 @@ def check_webview_demo(work):
                  "requestApplyInsets", "setOnApplyWindowInsetsListener",
                  "statusBars", "captionBar", "setupDebugSurface",
                  "onClick", "doFrame", "surfaceCreated", "surfaceChanged",
-                 "surfaceDestroyed", "nativeOnDebugSetup",
-                 "nativeOnDebugSurfaceCreated", "nativeOnDebugFrame",
-                 "nativeOnDebugToggle", "nativeOnDebugIsExpanded",
+                 "surfaceDestroyed", "nativeOnDebugLog",
                  "setZOrderOnTop", "Landroid/view/SurfaceView;",
                  "Landroid/view/SurfaceHolder$Callback;",
                  "__td_dbg_ribbon_sv", "__td_dbg_panel_sv",
@@ -545,14 +549,19 @@ def check_webview_demo(work):
         if want not in strs:
             return fail(f"webview-demo DEX 缺标识 {want}")
     # S4-DBG：Dialog 缎带残留不得回来（设计稿 §10/§12.1：DEX 里须无
-    # Dialog 缎带引用；"DEBUG"/"TieDirect Performance" 改由 native
-    # 位图字体画，DEX 字符串表里也不应再有）。
-    for gone in ("addDebugBadge", "dismissDebugDialogs", "DEBUG",
-                 "TieDirect Performance", "requestWindowFeature",
+    # Dialog 缎带引用）。S4-SF 起 "DEBUG" / "TieDirect Performance" /
+    # __td_dbg_expanded 已回 DEX（DEX 侧 Canvas/Paint 绘制 + 展开标志
+    # 回 DEX 字段），故不再列入 gone；7 个旧 debug native（S4-SF 已删）
+    # 须一个都不在（负面对照：dint115 旧 DEX 跑本检查失败）。
+    for gone in ("addDebugBadge", "dismissDebugDialogs",
+                 "requestWindowFeature",
                  "setDimAmount", "setBackgroundDrawable", "dismiss",
                  "setRotation", "Landroid/app/Dialog;",
                  "__td_dbg_ribbon_dlg", "__td_dbg_panel_dlg",
-                 "__td_dbg_expanded"):
+                 "nativeOnDebugSetup", "nativeOnDebugSurfaceCreated",
+                 "nativeOnDebugSurfaceChanged",
+                 "nativeOnDebugSurfaceDestroyed", "nativeOnDebugFrame",
+                 "nativeOnDebugToggle", "nativeOnDebugIsExpanded"):
         if gone in strs:
             return fail(f"webview-demo DEX 仍含 Dialog 缎带残留 {gone}")
     # D-INT-88：清单 theme 必须是 TYPE_REFERENCE 0x01030007
@@ -587,7 +596,7 @@ def check_webview_demo(work):
           f"onCreate$td、getContentHeight、getLayerType、nativeJs_报告、"
           f"postDelayed、getLocationOnScreen、静态对照、度量体高、"
           f"setupDebugSurface、surfaceCreated/Changed/Destroyed、"
-          f"nativeOnDebugSetup/SurfaceCreated/Frame/Toggle/IsExpanded、"
+          f"nativeOnDebugLog、"
           f"setZOrderOnTop、SurfaceView、SurfaceHolder$Callback、"
           f"onClick、doFrame（S4-DBG 统一 SurfaceView 缎带），"
           f"无 setLayerType、无 addContentView、无 Dialog 缎带残留；"
@@ -598,7 +607,7 @@ def check_webview_demo(work):
 
 def check_carrier_templates_only_d75_diff():
     # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG + D-INT-113 +
-    # D-INT-114 + D-INT-115：载体模板相对桥设计基线 a8203f8 的
+    # D-INT-114 + D-INT-115 + D-INT-116：载体模板相对桥设计基线 a8203f8 的
     # 改动只允许 H4 的 D-75 唤醒接线与 CF-1 的原生 onCreate 包装 +
     # 改名扩展与 CF-4 的 (b) takeInputQueue + dispatch 覆写与 S4-DBG
     # 的统一 SurfaceView 缎带与 D-INT-113 的 setFormat 接收者订正
@@ -606,13 +615,17 @@ def check_carrier_templates_only_d75_diff():
     # dispatch 极性注释订正（只改注释、不改码元）与 D-INT-115 的
     # dispatch 改 if-eqz + 缎带 translation/_sv + dispatch 探针 +
     # 探针 debug_build 门控补（正式版不调探针）
-    # ——carrier_templates.cpp 净增 1436 行、删 660 行（190/4 是 D-75
+    # ——carrier_templates.cpp 净增 1441 行、删 660 行（190/4 是 D-75
     # + CF-1 + CF-4，余 515/660 是 S4-DBG 的 Dialog 版改 SurfaceView
     # 版 443/648 + D-INT-113 4/1 + D-INT-114 43/2 + D-INT-114 补轮
     # 注释订正 7/3 + D-INT-115 18/6，另 S4-SF 的系统字体轮 731/-4
-    # 是 DEX 侧 Canvas/Paint 绘制 + 只留 nativeOnDebugLog），另 4 文件各 1–4 行注释改名
+    # 是 DEX 侧 Canvas/Paint 绘制 + 只留 nativeOnDebugLog；D-INT-116
+    # 的 drawDebugPanel 标题段 float 临时值改走 v4（v3 恒为标题串）
+    # 净增 5 行），另 4 文件各 1–4 行注释改名
     # （carrier_templates.h、dex_backend.h、dex_emit.cpp 各 1/1，
-    # dex_verify.cpp 4/3），synth_classes.cpp 净增 12 行、删 3 行
+    # dex_verify.cpp 815/3：4/3 是 S4-DBG 注释改名，余 811/0 是
+    # D-INT-116 的校验项 145（寄存器合并类型推导）），
+    # synth_classes.cpp 净增 12 行、删 3 行
     # （CF-1b 改名），且 diff 里须含四处 D-75 标识（Runnable /
     # nativeOnUiResume / __td_ui_handler / build_d75_run）与两处
     # CF-1 标识（takeSurface / build_native_on_create）与两处
@@ -627,11 +640,11 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = ("1436\t660\tsrc/backend-dex/carrier_templates.cpp\n"
+    want = ("1441\t660\tsrc/backend-dex/carrier_templates.cpp\n"
             "1\t1\tsrc/backend-dex/carrier_templates.h\n"
             "1\t1\tsrc/backend-dex/dex_backend.h\n"
             "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
-            "4\t3\tsrc/backend-dex/dex_verify.cpp\n"
+            "815\t3\tsrc/backend-dex/dex_verify.cpp\n"
             "12\t3\tsrc/backend-dex/synth_classes.cpp")
     if p.stdout.strip() != want:
         return fail("载体模板相对桥设计基线 "
@@ -642,10 +655,11 @@ def check_carrier_templates_only_d75_diff():
                     f" + D-INT-114 的状态栏 translationY + D-INT-114 补轮"
                     f"的 dispatch 极性注释订正 + D-INT-115 的 dispatch 改"
                     f" if-eqz + 缎带 translation/_sv + dispatch 探针 + 探针"
-                    f" debug_build 门控补"
-                    f"（应为 1436 增 660 删 carrier_templates.cpp、"
+                    f" debug_build 门控补 + D-INT-116 的 drawDebugPanel"
+                    f" 标题段 float 临时值改走 v4 + 校验项 145"
+                    f"（应为 1441 增 660 删 carrier_templates.cpp、"
                     f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
-                    f"dex_emit.cpp、4 增 3 删 dex_verify.cpp、12 增 "
+                    f"dex_emit.cpp、815 增 3 删 dex_verify.cpp、12 增 "
                     f"3 删 synth_classes.cpp）：\n{p.stdout}")
     p = subprocess.run(
         ["git", "-C", REPO, "diff", BRIDGE_BASELINE_REF + "..HEAD",
@@ -671,6 +685,10 @@ def check_carrier_templates_only_d75_diff():
         if marker not in p.stdout:
             return fail(f"载体模板 diff 缺 S4-DBG 标识 {marker}：不是 S4-DBG "
                         f"统一 SurfaceView 缎带改动")
+    for marker in ("D-INT-116",):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 D-INT-116 标识 {marker}：不是 "
+                        f"D-INT-116 修法 + 校验项 145 改动")
     print(f"载体模板：相对桥设计基线 {BRIDGE_BASELINE_REF} 仅 H4 的 "
           f"D-75 接线（53 增 0 删）+ CF-1 的原生 onCreate 包装与改名"
           f"扩展（carrier_templates.cpp 81 增 2 删、synth_classes.cpp "
@@ -679,7 +697,9 @@ def check_carrier_templates_only_d75_diff():
           f"SurfaceView 缎带（carrier_templates.cpp 443 增 648 删、"
           f"另 4 文件注释改名）+ D-INT-113 的 setFormat 接收者订正"
           f"（carrier_templates.cpp 4 增 1 删）+ D-INT-114 的状态栏"
-          f" translationY（carrier_templates.cpp 43 增 2 删）")
+          f" translationY（carrier_templates.cpp 43 增 2 删）+ D-INT-116"
+          f" 的 drawDebugPanel 标题段 float 临时值改走 v4（净增 5 行）"
+          f" + 校验项 145（dex_verify.cpp 811 增 0 删）")
     return 0
 
 
