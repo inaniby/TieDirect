@@ -946,15 +946,28 @@
     形态）；e2e `check_taskgroup_demo` 加 DEX 断言（字段 `当前组` 类型
     为 `J`，且无 `L结绳/安卓/任务组;` 引用；负面对照是旧包
     `a95fdb2b…` 的 DEX，已实核字段类型确为该悬空描述符）。
-  - 已知局限（D-76 同款）：$code 里读写 `任务组` 型活动字段仍走
-    `field_type_descriptor`（`ir_to_dalvik.cpp:363`），报“字段类型无
-    DEX 描述符”fail-closed（合成类捕获同款未改），另立项。
-  - 通用缺口（只记不扩）：其它纯原生类作活动字段类型时同样会得悬空
-    描述符——用户自定类亦然（DEX 里只有载体类与合成类，用户类无
-    class_def）；但通用规则须在描述符点区分“有 DEX 形态的类”（绑定
-    类须保持 L，合成类捕获须保持活动类重映射）与“纯原生类”，
-    `ir_carrier_field_descriptor` 现只取 `IrType`、无模块上下文，改签
-    名牵连三处调用点与校验器，故本轮只修任务组，通用规则另立项。
+  - 已关闭（第二批小修补 B2-3/B2-4/B2-6，S4-B2-3 (a)/S4-B2-4 (a)/
+    S4-B2-5 (a)/S4-B2-6 (a)）：限定名分支由通用规则取代——`IrType`
+    携 DEX 形态标志（sema 决议类符号时写入；`@指代类` 绑定类为真，
+    纯原生类为假；`ir_type_from` 携带；未决议标志由 verify_ir 以
+    TD-I-105 fail-closed），`ir_carrier_field_descriptor()` 按标志
+    判定：有 DEX 形态 → `L`，纯原生类 → `J`，`Task` 种分支不动。
+    D-INT-110 单测转为通用规则断言（任务组/用户自定类/权限结果
+    → `J`，`@指代类` Intent → `Landroid/content/Intent;`）。
+  - 订正（B2-0 探针，设计稿附录 C.1）：上条“已知局限”称 $code 里
+    读写 `任务组` 型字段“报‘字段类型无 DEX 描述符’fail-closed”是
+    误记——探针实测 load/store 均编译通过，发出悬空
+    `L结绳/安卓/任务组;` 直通（`权限结果` 同款）；只有 `Task` 种
+    才 fail-closed。B2-4 之后才是真正的编译期 fail-closed：
+    `field_type_descriptor` 对纯原生类返 `""`，
+    `emit_field_access` 报 TD-I-102“字段类型无 DEX 描述符”（回归
+    单测 `test_code_field_pure_native_fails_closed`；合成类捕获
+    同款，`carrier_type_descriptor` 返 `""`，由调用点报 TD-D-107）。
+  - 已记录的明确限制（不是缺口）：$code 内无法读写纯原生类字段
+    （fail-closed + 明确诊断）；`$code` 状态交待的一般问题仍开放
+    （2026-12-03 备忘，设计稿 D-B2-2），须另立设计——`J` opaque
+    路径须 `is_wide` 与 DEX 寄存器分配联动（D-76 同款量级），不塞
+    进小修补。
 - **D-81** 通知任务形态（第 4 阶段 B1-1；设计稿 §3；决策 S4-B1-1 (a)、
   S4-B1-4 (a)、S4-B1-5 (a)、S4-B1-8 (a)）：`活动.发送通知(标题: 文本,
   正文: 文本): 任务<空>`，sema 决议为 CallBuiltin
