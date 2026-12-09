@@ -1554,6 +1554,14 @@ CarrierMethod build_debug_setup_surface(const std::string& activity_desc,
   dp_px(13, 288.0f);
   dp_px(14, 208.0f);
   new_fl_lp(13, 14, 0x55);  // BOTTOM|RIGHT
+  // 面板右、下各留 16dp 边距（设计稿 §1.1 几何表 + AsterUI
+  // DebugPanel 参照：右下角 16dp 边距；之前 LayoutParams 的
+  // margin 全 0，面板贴右、下边缘）。
+  dp_px(2, 16.0f);  // v2 = 16 * density（int）
+  e.field_put(kOpIput, 2, 1, "Landroid/view/ViewGroup$MarginLayoutParams;",
+              "rightMargin", "I");
+  e.field_put(kOpIput, 2, 1, "Landroid/view/ViewGroup$MarginLayoutParams;",
+              "bottomMargin", "I");
   add_view(3, 6);
   // D-INT-115：面板 View 存字段——之前只声明未写，onClick 读
   // __td_dbg_panel_sv 得 null、首次点缎带即 NPE（dexdump 实证：
@@ -1962,7 +1970,7 @@ CarrierMethod build_debug_draw_panel(const std::string& activity_desc,
   m.access_flags = kAccPrivate;
   m.registers_size = 32;
   m.ins_size = 3;
-  m.outs_size = 6;
+  m.outs_size = 8;  // drawRoundRect 为 8 参 range 调用（面板底圆角卡片）
   m.debug_line = debug_line;
   DbgEmitter e(m);
   const std::string& ad = activity_desc;
@@ -2166,10 +2174,41 @@ CarrierMethod build_debug_draw_panel(const std::string& activity_desc,
   e.field_get(kOpIget, 4, 3, "Landroid/graphics/Paint$FontMetrics;",
               "ascent", "F");
   e.move_reg(17, 4, false);
-  // ---- 面板底 ----
-  e.const_int(2, static_cast<int32_t>(0xF711161Fu));
+  // ---- 面板底：圆角卡片 ----
+  // 先整画布清透明（TRANSLUCENT surface；不清则旧帧直角底残留在
+  // 四角，圆角出不来），再画圆角矩形。半径 12dp（= 内边距 12dp：
+  // 内容起于距边 12dp 内，圆角曲线永不裁文字；AsterUI/HuxerUI 的
+  // debug 面板本身是直角，无参照值）。底色 0xF711161F 不变。
+  // drawColor(int, PorterDuff$Mode)：v2=0（透明），v3=CLEAR。
+  e.const_int(2, 0);
+  e.sget_object(3, "Landroid/graphics/PorterDuff$Mode;", "CLEAR",
+                "Landroid/graphics/PorterDuff$Mode;");
   e.invoke(kOpInvokeVirtual, "Landroid/graphics/Canvas;", "drawColor",
-           "(I)V", {1, 2});
+           "(ILandroid/graphics/PorterDuff$Mode;)V", {1, 2, 3});
+  // 圆角矩形调用窗口 v1..v8 须连续：v7=pad、v8=scaledDensity 是持久
+  // 值，先溢到 v21/v22（draw_card 之前未用），画完恢复。画笔复用
+  // card_detail（每次用前都 setColor，复用安全；抗锯齿已开）。
+  e.move_reg(21, 7, false);   // 溢出 pad
+  e.move_reg(22, 8, false);   // 溢出 scaledDensity
+  e.field_get(kOpIget, 2, 0, ad, "__td_dbg_density", "F");  // v2=密度
+  e.const_float(5, 208.0f);
+  e.binop(kOpMulFloat, 5, 5, 2);   // v5 = 下 = 208 * density
+  e.const_float(6, 12.0f);
+  e.binop(kOpMulFloat, 6, 6, 2);   // v6 = rx = 12 * density
+  e.field_get(kOpIgetObject, 3, 0, ad, "__td_dbg_paint_card_detail",
+              "Landroid/graphics/Paint;");
+  e.const_int(4, static_cast<int32_t>(0xF711161Fu));
+  e.invoke(kOpInvokeVirtual, "Landroid/graphics/Paint;", "setColor",
+           "(I)V", {3, 4});
+  e.move_reg(8, 3, true);    // v8 = 面板底画笔
+  e.const_float(2, 0.0f);     // v2 = 左
+  e.const_float(3, 0.0f);     // v3 = 上
+  e.move_reg(4, 20, false);   // v4 = 右 = panel_w
+  e.move_reg(7, 6, false);    // v7 = ry = rx
+  e.invoke_range(kOpInvokeVirtualRange, "Landroid/graphics/Canvas;",
+                 "drawRoundRect", "(FFFFFFLandroid/graphics/Paint;)V", 1, 8);
+  e.move_reg(7, 21, false);   // 恢复 pad
+  e.move_reg(8, 22, false);   // 恢复 scaledDensity
   // ---- 头部：绿点 ----
   // dot rect：左=pad，上=centerY-dot/2，右=pad+dot，下=centerY+dot/2；
   // 画笔复用 LIVE 画笔（同为绿色 0xFF43D17D）。
@@ -3756,7 +3795,7 @@ CarrierSet build_carriers(const IrModule& ir, const std::string& package_name,
       // 持久值 14 个 + 值/说明串暂存 + 卡内边距/行距 + 头部中心/点/
       // 标题 x/LIVE x；this=v29，fps=v30，frame_max=v31）。
       debug_draw_panel.ins_size = 3;
-      debug_draw_panel.outs_size = 6;  // drawRect 为 6 参 range 调用
+      debug_draw_panel.outs_size = 8;  // drawRoundRect 为 8 参 range 调用
       debug_draw_panel.debug_line = 1;
       cls.methods.push_back(debug_draw_panel);
     }
