@@ -977,6 +977,52 @@ def check_steps_page_data_urls():
     return 0
 
 
+def touch_subscription_issues(src, cls):
+    # 返回问题表（空表 = 通过）。D-INT-119：(b) 分发语义是“只订阅的
+    # 事件型透传”——点按要 DOWN+UP 都到 View 树才完成 onClick；只订
+    # 阅触摸按下、缺触摸移动/抬起时，UP 在 native 即返 0 跳过 super，
+    # 缎带按下态粘住、面板永不出（2026-12-09 真机：bridge/taskgroup
+    # 两演示 DOWN super=1 pressed=1、UP super=0 + no handler for
+    # event 9）。断言三订阅齐全：事件声明行须各出现一次。
+    issues = []
+    for ev in ("触摸按下", "触摸移动", "触摸抬起"):
+        pat = re.compile(rf"^\s*事件\s+{cls}:{ev}\(", re.M)
+        n = len(pat.findall(src))
+        if n != 1:
+            issues.append(f"{cls} 缺 {ev} 事件声明（应恰 1 行，实得 {n} 行）")
+    return issues
+
+
+def check_touch_subscriptions_dint119():
+    # D-INT-119：bridge-demo 与 taskgroup-demo 的 R7 三订阅检查（纯
+    # 源码检查，不构建）。断言两演示均同时订阅触摸按下 + 触摸移动 +
+    # 触摸抬起；修前形态（缺抬起/移动声明）须被同一检查报出（负面对照）。
+    print("=== 触摸三订阅检查（D-INT-119）===")
+    demos = ((BRIDGE_DEMO, "桥接演示"), (TASKGROUP_DEMO, "任务组演示"))
+    for demo, cls in demos:
+        main_t = os.path.join(demo, "src", "main.t")
+        try:
+            src = open(main_t, encoding="utf-8").read()
+        except Exception as e:
+            return fail(f"{cls} main.t 读失败：{e}")
+        issues = touch_subscription_issues(src, cls)
+        if issues:
+            return fail(f"{cls} 触摸订阅检查未通过：\n" + "\n".join(issues))
+    # 负面对照：把桥演示的触摸抬起声明行改成注释（即修前形态），同一
+    # 检查必须报出缺抬起——证明该检查真实敏感；随后丢弃副本。
+    src = open(os.path.join(BRIDGE_DEMO, "src", "main.t"),
+               encoding="utf-8").read()
+    bad = src.replace("事件 桥接演示:触摸抬起(", "// 事件 桥接演示:触摸抬起(", 1)
+    neg = touch_subscription_issues(bad, "桥接演示")
+    if not any("触摸抬起" in s for s in neg):
+        return fail("负面对照未触发：修前形态（缺触摸抬起）未被触摸订阅"
+                    "检查报出，D-INT-119 检查不敏感")
+    print(f"负面对照：修前形态命中 {neg}（预期命中，检查敏感）")
+    print("触摸三订阅：桥演示与任务组演示均同时订阅触摸按下 + 触摸移动 "
+          "+ 触摸抬起（各恰 1 行事件声明）")
+    return 0
+
+
 def bridge_top_bar_issues(src):
     # 返回问题表（空表 = 通过）。D-INT-108：桥演示步骤页蓝条被系统
     # 标题栏盖住致无字——创建完毕 须有 webview-demo D-INT-94 同款
@@ -1922,6 +1968,9 @@ def main():
     if rc != 0:
         return rc
     rc = check_steps_page_data_urls()
+    if rc != 0:
+        return rc
+    rc = check_touch_subscriptions_dint119()
     if rc != 0:
         return rc
     rc = check_bridge_top_bar_insets()
