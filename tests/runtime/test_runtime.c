@@ -68,7 +68,6 @@
 
 #include "runtime/td_jni_cache.h"
 #include "runtime/td_runtime.h"
-#include "runtime/td_dbg_font.h"  // S4-DBG-5：手绘字形
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -172,6 +171,7 @@ static char g_fake_uri_str;
 static char g_fake_action_jstr;
 static char g_fake_ping_jstr;  // 第 3 段 W6：多动作分发测试用
 static char g_fake_pong_jstr;
+static char g_fake_dbg_log_jstr;  // S4-SF：nativeOnDebugLog 的诊断行
 static char g_fake_pkg_jstr;  // 第 3 件：getPackageName 返回的包名字符串
 static char g_fake_tts_id_jstr;  // 第 4 阶段 C10：话语编号测试用
 static char g_fake_activity_obj;
@@ -205,6 +205,7 @@ static char g_fake_java_lang_class_obj;  // C7：java/lang/Class 的 fake 类对
 #define FAKE_PKG_JSTR ((void*)&g_fake_pkg_jstr)  // 第 3 件：包名字符串
 #define FAKE_PONG_JSTR ((void*)&g_fake_pong_jstr)
 #define FAKE_TTS_ID_JSTR ((void*)&g_fake_tts_id_jstr)  // 第 4 阶段 C10
+#define FAKE_DBG_LOG_JSTR ((void*)&g_fake_dbg_log_jstr)  // S4-SF：诊断行
 #define FAKE_ACTIVITY_OBJ ((void*)&g_fake_activity_obj)
 #define FAKE_ACTIVITY_OBJ2 ((void*)&g_fake_activity_obj2)
 #define FAKE_ACTIVITY_CLASS ((void*)&g_fake_activity_class)
@@ -356,9 +357,10 @@ static int32_t g_register_natives_ret;  // 0 = success (JNI_OK)
 // declare the method (a plain NativeActivity app has no DEX carrier).
 // D-INT-46: the same list gates fake_get_static_method_id -- a
 // carrier-less app declares none of the three static natives either.
-// D-INT-80: sized 32 (was 16): the null list now holds all 27
+// D-INT-80: sized 32 (was 16): the null list now holds all 21
 // natives + 2 JS methods (S4-DBG: 20 -> 27，+7 缎带 native；
-// 29 <= 32，容量不动）。
+// S4-SF：27 -> 21，− 7 旧 debug native + 1 nativeOnDebugLog；
+// 23 <= 32，容量不动）。
 static const char* g_get_method_id_null_names[32];
 static int g_get_method_id_null_count;
 // D-INT-46: ART's static/instance split, modelled. The carrier native
@@ -383,17 +385,11 @@ static const FakeStaticMethod kFakeStaticMethods[] = {
     // D-75 H4：UI 恢复唤醒 tick（Activity 份；DEX 侧只在 Activity
     // 载体上声明，注册探针与 nativeOnTaskEvent 同款）。
     {FAKE_ACTIVITY_CLASS, "nativeOnUiResume", "()V"},
-    // S4-DBG：8 个缎带 native（设计稿 §4.2；两载体共用，探针与
-    // nativeOnTaskEvent 同款，miss 即 info 级跳过——fake 表里须有，
-    // 否则探针 miss 会多打 8 行 describe，见 3017 行附近的断言）。
-    {FAKE_ACTIVITY_CLASS, "nativeOnDebugSetup", "(JFII)V"},
-    {FAKE_ACTIVITY_CLASS, "nativeOnDebugSurfaceCreated",
-     "(JILandroid/view/Surface;)V"},
-    {FAKE_ACTIVITY_CLASS, "nativeOnDebugSurfaceChanged", "(JIII)V"},
-    {FAKE_ACTIVITY_CLASS, "nativeOnDebugSurfaceDestroyed", "(JI)V"},
-    {FAKE_ACTIVITY_CLASS, "nativeOnDebugFrame", "(JII)V"},
-    {FAKE_ACTIVITY_CLASS, "nativeOnDebugToggle", "(J)Z"},
-    {FAKE_ACTIVITY_CLASS, "nativeOnDebugIsExpanded", "(J)Z"},
+    // S4-SF：只剩 1 个 debug native（nativeOnDebugLog）+ dispatch
+    // 探针（设计稿 §4.2；两载体共用，探针与 nativeOnTaskEvent 同款，
+    // miss 即 info 级跳过——fake 表里须有，否则探针 miss 会多打
+    // describe，见 3017 行附近的断言）。
+    {FAKE_ACTIVITY_CLASS, "nativeOnDebugLog", "(Ljava/lang/String;)V"},
     {FAKE_ACTIVITY_CLASS, "nativeOnDebugDispatchProbe",
      "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V"},
     {FAKE_RECEIVER_CLASS, "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V"},
@@ -592,6 +588,8 @@ static const char* fake_string_for(void* jstr) {
       return g_fake_class_name_override;
     return "com.example.demo.TieDirectActivity";
   }
+  // S4-SF：nativeOnDebugLog 的诊断行（5 行格式串之一的实例化）。
+  if (jstr == FAKE_DBG_LOG_JSTR) return "dbg fps=60 frame_max=16 ms";
   return "";
 }
 
@@ -2929,10 +2927,10 @@ static void test_input_init_vm(void) {
   // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
   // nativeOnTtsStop). D-75 H4: 21 -> 22 (activity 6 -> 7, +
   // nativeOnUiResume). D-INT-115: 29 -> 30 (activity 14 -> 15, +
-  // 8 debug native)；static 探针总数 25 -> 33（1 getMainLooper
-  // + 30 carrier + 2 JS）。
+  // 8 debug native)；S4-SF：30 -> 24（activity 15 -> 9，− 7 + 1）；
+  // static 探针总数 33 -> 27（1 getMainLooper + 24 carrier + 2 JS）。
   CHECK(g_get_method_count == method_before + 34);
-  CHECK(g_get_static_method_count == static_before + 33);
+  CHECK(g_get_static_method_count == static_before + 27);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
@@ -3094,10 +3092,10 @@ static void test_jni_env_deref(void) {
   // 13 template). D-INT-104: 20 -> 21 (template 13 -> 14, +
   // nativeOnTtsStop). D-75 H4: 21 -> 22 (activity 6 -> 7, +
   // nativeOnUiResume). D-INT-115: 29 -> 30 (activity 14 -> 15, +
-  // 8 debug native)；static 探针总数 25 -> 33（1 getMainLooper
-  // + 30 carrier + 2 JS）。
+  // 8 debug native)；S4-SF：30 -> 24（activity 15 -> 9，− 7 + 1）；
+  // static 探针总数 33 -> 27（1 getMainLooper + 24 carrier + 2 JS）。
   CHECK(g_get_method_count == method_before + 34);
-  CHECK(g_get_static_method_count == static_before + 33);
+  CHECK(g_get_static_method_count == static_before + 27);
   CHECK(td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS) != NULL);
   g_call_int_ret = -1;  // not granted -> dialog path
   g_call_void_count = 0;
@@ -3275,7 +3273,7 @@ static void test_register_carrier_natives(void) {
   CHECK(fake_art_resolve(FAKE_RECEIVER_CLASS, "nativeOnBroadcast",
                          "(JLjava/lang/String;Landroid/content/Intent;)V") == NULL);
 
-  // (2) The device sequence: td_input_init registers all twenty-eight
+  // (2) The device sequence: td_input_init registers all twenty-six
   // carrier natives, with the exact DEX names/signatures and the C
   // function pointers, plus the two JS methods from the
   // __td_js_methods table (第 3 段 W6) -- twenty-three in all -- and
@@ -3286,7 +3284,7 @@ static void test_register_carrier_natives(void) {
   int static_before = g_get_static_method_count;
   td_input_init(&g_fake_activity);
   CHECK(td_jni_env() != NULL);
-  CHECK(g_register_natives_count == reg_before + 32);  // D-INT-115: 31 -> 32 (+1 dispatch 探针）
+  CHECK(g_register_natives_count == reg_before + 26);  // D-INT-115: 31 -> 32 (+1 dispatch 探针）；S4-SF：32 -> 26（− 7 旧 debug native + 1 nativeOnDebugLog）
   CHECK(g_find_class_count == find_before + 13);
   // Activity natives, in table order.
   CHECK(g_reg_native_clazz[reg_before + 0] == FAKE_ACTIVITY_CLASS);
@@ -3331,22 +3329,15 @@ static void test_register_carrier_natives(void) {
         0);
   CHECK(strcmp(g_reg_native_sigs[reg_before + 6], "()V") == 0);
   CHECK(g_reg_native_fns[reg_before + 6] == (void*)td_on_ui_resume);
-  // S4-DBG：7 个缎带 native（表内 UiResume 之后、Receiver 之前）。
+  // S4-SF：只剩 1 个 debug native（nativeOnDebugLog，表内 UiResume
+  // 之后、Receiver 之前）+ dispatch 探针。
   static const struct {
     const char* name;
     const char* sig;
     void* fn;
   } kDebugNatives[] = {
-      {"nativeOnDebugSetup", "(JFII)V", (void*)td_on_debug_setup},
-      {"nativeOnDebugSurfaceCreated", "(JILandroid/view/Surface;)V",
-       (void*)td_on_debug_surface_created},
-      {"nativeOnDebugSurfaceChanged", "(JIII)V",
-       (void*)td_on_debug_surface_changed},
-      {"nativeOnDebugSurfaceDestroyed", "(JI)V",
-       (void*)td_on_debug_surface_destroyed},
-      {"nativeOnDebugFrame", "(JII)V", (void*)td_on_debug_frame},
-      {"nativeOnDebugToggle", "(J)Z", (void*)td_dbg_toggle},
-      {"nativeOnDebugIsExpanded", "(J)Z", (void*)td_dbg_is_expanded},
+      {"nativeOnDebugLog", "(Ljava/lang/String;)V",
+       (void*)td_on_debug_log},
       {"nativeOnDebugDispatchProbe",
        "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V",
        (void*)td_on_debug_dispatch_probe},
@@ -3360,12 +3351,12 @@ static void test_register_carrier_natives(void) {
     CHECK(g_reg_native_fns[k] == kDebugNatives[i].fn);
   }
   // Receiver native, resolved through the activity's class loader.
-  CHECK(g_reg_native_clazz[reg_before + 15] == FAKE_RECEIVER_CLASS);
-  CHECK(strcmp(g_reg_native_names[reg_before + 15], "nativeOnBroadcast") ==
+  CHECK(g_reg_native_clazz[reg_before + 9] == FAKE_RECEIVER_CLASS);
+  CHECK(strcmp(g_reg_native_names[reg_before + 9], "nativeOnBroadcast") ==
         0);
-  CHECK(strcmp(g_reg_native_sigs[reg_before + 15],
+  CHECK(strcmp(g_reg_native_sigs[reg_before + 9],
                "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
-  CHECK(g_reg_native_fns[reg_before + 15] == (void*)td_on_broadcast);
+  CHECK(g_reg_native_fns[reg_before + 9] == (void*)td_on_broadcast);
   // Stage-3 W5: the five template carrier classes, in registration
   // order (WebViewClient, WebChromeClient, TTS init, TTS progress,
   // overlay). This table is the sync check of design §4.4: it must
@@ -3419,11 +3410,12 @@ static void test_register_carrier_natives(void) {
   };
   for (size_t i = 0;
        i < sizeof(kTemplateNatives) / sizeof(kTemplateNatives[0]); ++i) {
-    int k = reg_before + 16 + (int)i;  // D-INT-80: 5 activity + 1 receiver
+    int k = reg_before + 10 + (int)i;  // D-INT-80: 5 activity + 1 receiver
                                        // （第 4 阶段 C13：activity 6 个；
                                        // D-75 H4：activity 7 个；
                                        // S4-DBG：activity 14 个 + receiver；
-                                       // D-INT-115：activity 15 个 + receiver）
+                                       // D-INT-115：activity 15 个 + receiver；
+                                       // S4-SF：activity 9 个 + receiver）
     CHECK(g_reg_native_clazz[k] == kTemplateNatives[i].clazz);
     CHECK(strcmp(g_reg_native_names[k], kTemplateNatives[i].name) == 0);
     CHECK(strcmp(g_reg_native_sigs[k], kTemplateNatives[i].sig) == 0);
@@ -3441,23 +3433,25 @@ static void test_register_carrier_natives(void) {
   // overlay listener.
   CHECK(strcmp(g_loadclass_name, "com.example.demo.JsBridge") == 0);
 
-  // (3) After registration, ART resolves all twenty-eight to the C functions.
-  // S4-DBG：7 个缎带 native 各自解析到新增的 C 入口。
+  // (3) After registration, ART resolves all twenty-six to the C functions.
+  // S4-SF：只剩 1 个 debug native（nativeOnDebugLog）解析到新增的
+  // C 入口；7 个旧名解析不到（未注册）。
+  CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugLog",
+                         "(Ljava/lang/String;)V") == (void*)td_on_debug_log);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugSetup",
-                         "(JFII)V") == (void*)td_on_debug_setup);
+                         "(JFII)V") == NULL);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugSurfaceCreated",
-                         "(JILandroid/view/Surface;)V") ==
-        (void*)td_on_debug_surface_created);
+                         "(JILandroid/view/Surface;)V") == NULL);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugSurfaceChanged",
-                         "(JIII)V") == (void*)td_on_debug_surface_changed);
+                         "(JIII)V") == NULL);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugSurfaceDestroyed",
-                         "(JI)V") == (void*)td_on_debug_surface_destroyed);
+                         "(JI)V") == NULL);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugFrame",
-                         "(JII)V") == (void*)td_on_debug_frame);
+                         "(JII)V") == NULL);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugToggle",
-                         "(J)Z") == (void*)td_dbg_toggle);
+                         "(J)Z") == NULL);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugIsExpanded",
-                         "(J)Z") == (void*)td_dbg_is_expanded);
+                         "(J)Z") == NULL);
   CHECK(fake_art_resolve(FAKE_ACTIVITY_CLASS, "nativeOnDebugDispatchProbe",
                          "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V") ==
         (void*)td_on_debug_dispatch_probe);
@@ -3569,7 +3563,7 @@ static void test_register_carrier_natives(void) {
   // (5) A second init is idempotent: no further registrations
   // (the carrier once-guard and the JS once-guard, 第 3 段 W6).
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_before + 32);  // D-INT-115: 31 -> 32 (+1 dispatch 探针）
+  CHECK(g_register_natives_count == reg_before + 26);  // D-INT-115: 31 -> 32 (+1 dispatch 探针）；S4-SF：32 -> 26
 
   // (6) Registration failure is loud: RegisterNatives returns -1, the
   // warn line is logged (asserted in main), and the failed pass binds
@@ -3595,11 +3589,9 @@ static void test_register_carrier_natives(void) {
       "nativeOnPermissionResult", "nativeOnActivityResult",
       "nativeOnDestroy", "nativeOnTouchEvent", "nativeOnKeyEvent",
       "nativeOnTaskEvent", "nativeOnUiResume",
-      // S4-DBG: 8 个缎带 native（carrier-less 应用一个都不声明）。
-      "nativeOnDebugSetup", "nativeOnDebugSurfaceCreated",
-      "nativeOnDebugSurfaceChanged", "nativeOnDebugSurfaceDestroyed",
-      "nativeOnDebugFrame", "nativeOnDebugToggle",
-      "nativeOnDebugIsExpanded", "nativeOnDebugDispatchProbe",
+      // S4-SF: 2 个 debug native（nativeOnDebugLog + dispatch 探针；
+      // carrier-less 应用一个都不声明）。
+      "nativeOnDebugLog", "nativeOnDebugDispatchProbe",
       "nativeOnBroadcast",
       "nativeOnPageFinished",
       "nativeOnReceivedError", "nativeShouldOverrideUrlLoading",
@@ -3610,7 +3602,7 @@ static void test_register_carrier_natives(void) {
       "nativeJs_add"};
   for (size_t i = 0; i < sizeof(kAllNatives) / sizeof(kAllNatives[0]); ++i)
     g_get_method_id_null_names[i] = kAllNatives[i];
-  g_get_method_id_null_count = 30;  // D-INT-115: 29 -> 30 (+1 dispatch 探针）
+  g_get_method_id_null_count = 24;  // D-INT-115: 29 -> 30 (+1 dispatch 探针）；S4-SF：30 -> 24（− 7 旧 debug native + 1 nativeOnDebugLog）
   int reg_skip_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
   CHECK(g_register_natives_count == reg_skip_before);
@@ -3631,7 +3623,7 @@ static void test_register_carrier_natives(void) {
   g_loadclass_fail = 1;
   int reg_norecv_before = g_register_natives_count;
   td_input_init(&g_fake_activity);
-  CHECK(g_register_natives_count == reg_norecv_before + 15);
+  CHECK(g_register_natives_count == reg_norecv_before + 9);  // S4-SF：15 -> 9（7 base + 2 debug）
   CHECK(find_reg_entry(FAKE_ACTIVITY_CLASS, "nativeOnPermissionResult",
                        "(JI[Ljava/lang/String;[I)V", reg_norecv_before) >=
         0);
@@ -3752,18 +3744,12 @@ static void test_register_carrier_natives(void) {
         strcmp(g_get_static_method_sigs[static_before + 7],
                "()V") == 0);
   CHECK(g_get_static_method_rets[static_before + 7] != NULL);
-  // S4-DBG：8 个缎带 native 探针（表内 UiResume 之后、Receiver 之前）。
+  // S4-SF：2 个 debug native 探针（表内 UiResume 之后、Receiver 之前）。
   static const struct {
     const char* name;
     const char* sig;
   } kDebugProbes[] = {
-      {"nativeOnDebugSetup", "(JFII)V"},
-      {"nativeOnDebugSurfaceCreated", "(JILandroid/view/Surface;)V"},
-      {"nativeOnDebugSurfaceChanged", "(JIII)V"},
-      {"nativeOnDebugSurfaceDestroyed", "(JI)V"},
-      {"nativeOnDebugFrame", "(JII)V"},
-      {"nativeOnDebugToggle", "(J)Z"},
-      {"nativeOnDebugIsExpanded", "(J)Z"},
+      {"nativeOnDebugLog", "(Ljava/lang/String;)V"},
       {"nativeOnDebugDispatchProbe",
        "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V"},
   };
@@ -3777,15 +3763,15 @@ static void test_register_carrier_natives(void) {
           strcmp(g_get_static_method_sigs[k], kDebugProbes[i].sig) == 0);
     CHECK(g_get_static_method_rets[k] != NULL);
   }
-  CHECK(g_get_static_method_clazzes[static_before + 16] ==
+  CHECK(g_get_static_method_clazzes[static_before + 10] ==
         FAKE_RECEIVER_CLASS);
-  CHECK(g_get_static_method_names[static_before + 16] != NULL &&
-        strcmp(g_get_static_method_names[static_before + 16],
+  CHECK(g_get_static_method_names[static_before + 10] != NULL &&
+        strcmp(g_get_static_method_names[static_before + 10],
                "nativeOnBroadcast") == 0);
-  CHECK(g_get_static_method_sigs[static_before + 16] != NULL &&
-        strcmp(g_get_static_method_sigs[static_before + 16],
+  CHECK(g_get_static_method_sigs[static_before + 10] != NULL &&
+        strcmp(g_get_static_method_sigs[static_before + 10],
                "(JLjava/lang/String;Landroid/content/Intent;)V") == 0);
-  CHECK(g_get_static_method_rets[static_before + 16] != NULL);
+  CHECK(g_get_static_method_rets[static_before + 10] != NULL);
 }
 
 // 第 3 段 W5：模板 5 类的 11 个转发桩。W5 的桩体只记日志（事件
@@ -9257,389 +9243,38 @@ static void test_bridge_paired_events_e7(void) {
   td_test_reset_tasks();
 }
 
-// ---------------------------------------------------------------------------
-// S4-DBG：统一 SurfaceView debug 缎带（黄金像素测试 + native 入口）。
-// ---------------------------------------------------------------------------
-// ANativeWindow_fromSurface / ANativeWindow_release 的强桩（运行时
-// 侧是弱符号；测试提供强定义，记录调用，返回同一 FakeWindow）。
-static int g_dbg_from_surface_count;
-static int g_dbg_release_count;
-static void* g_dbg_from_surface_ret;  // 非 NULL 时返回该指针（测 NULL 路）
-
-ANativeWindow* ANativeWindow_fromSurface(void* env, void* surface) {
-  (void)env;
-  (void)surface;
-  ++g_dbg_from_surface_count;
-  if (g_dbg_from_surface_ret != NULL)
-    return (ANativeWindow*)g_dbg_from_surface_ret;
-  return (ANativeWindow*)&g_fake_window;
-}
-
-void ANativeWindow_release(ANativeWindow* window) {
-  (void)window;
-  ++g_dbg_release_count;
-}
-
-static int dbg_count_color(const uint32_t* bits, int n, uint32_t color) {
-  int c = 0;
-  for (int i = 0; i < n; ++i)
-    if (bits[i] == color) ++c;
-  return c;
-}
-
-static int dbg_count_dark(const uint32_t* bits, int n) {
-  int c = 0;
-  for (int i = 0; i < n; ++i) {
-    uint32_t v = bits[i];
-    // D-INT-114：按 SurfaceFlinger 的读法取通道（byte0=R）：
-    // R=v&0xff、G=(v>>8)&0xff、B=(v>>16)&0xff。
-    if ((v & 0xff) < 64 && ((v >> 8) & 0xff) < 64 &&
-        ((v >> 16) & 0xff) < 64)
-      ++c;
-  }
-  return c;
-}
-
-static int dbg_all_zero(const uint32_t* bits, int n) {
-  for (int i = 0; i < n; ++i)
-    if (bits[i] != 0) return 0;
-  return 1;
-}
-
-// 某颜色像素的最小二乘斜率（dy/dx；缎带红与白字均为下行 \，斜率
-// 为正；画反成 / 即斜率为负，错）。x 为列、y 为行。
-static double dbg_slope(const uint32_t* bits, int w, int h, int stride,
-                        uint32_t color) {
-  double n = 0, sx = 0, sy = 0, sxy = 0, sxx = 0;
-  for (int y = 0; y < h; ++y) {
-    for (int x = 0; x < w; ++x) {
-      if (bits[(size_t)y * (size_t)stride + (size_t)x] != color) continue;
-      n += 1;
-      sx += x;
-      sy += y;
-      sxy += (double)x * (double)y;
-      sxx += (double)x * (double)x;
-    }
-  }
-  if (n < 2) return 0;
-  double denom = n * sxx - sx * sx;
-  if (denom == 0) return 0;
-  return (n * sxy - sx * sy) / denom;
-}
-
-// FNV-1a 64 位（golden 冻结用；绘制是确定性的，同输入同哈希）。
-static uint64_t dbg_fnv1a(const uint32_t* bits, int n) {
-  uint64_t h = 14695981039346656037ULL;
-  const unsigned char* bytes = (const unsigned char*)bits;
-  for (int i = 0; i < n * 4; ++i) {
-    h ^= (uint64_t)bytes[i];
-    h *= 1099511628211ULL;
-  }
-  return h;
-}
-
-// D-INT-115：五字母齐全断言——白像素按逆旋转映射回未旋转文字坐标，
-// 按字母分箱（每字 8*scale px 宽）；旧中心 (34dp,8dp) 下 "D" 的
-// 旋转后 y 全 < 0（画出 surface 外被裁），D 箱为 0，本断言在旧
-// 绘制上失败、在新绘制上通过。旋转用渲染器同款 Q16 常数 46341。
-static void dbg_letter_white(const uint32_t* bits, int w, int h, int cx,
-                             int cy, int tw, int th, int scale,
-                             int bins[5]) {
-  int i;
-  for (i = 0; i < 5; ++i) bins[i] = 0;
-  {
-    int x0 = cx - tw / 2;
-    int y0 = cy - th / 2;
-    int y, x;
-    for (y = 0; y < h; ++y) {
-      for (x = 0; x < w; ++x) {
-        int dx, dy, lx, ly, ux, uy, letter;
-        if (bits[(size_t)y * (size_t)w + (size_t)x] != 0xFFFFFFFFu)
-          continue;
-        dx = x - cx;
-        dy = y - cy;
-        lx = (dx * 46341 + dy * 46341) / 65536;
-        ly = (-dx * 46341 + dy * 46341) / 65536;
-        ux = cx + lx;
-        uy = cy + ly;
-        if (ux < x0 || ux >= x0 + tw || uy < y0 || uy >= y0 + th) continue;
-        letter = (ux - x0) / (8 * scale);
-        if (letter >= 0 && letter < 5) bins[letter]++;
-      }
-    }
-  }
-}
-
-// 黄金像素：离屏 buffer 画缎带帧（密度 3.0，258×258）与面板帧
-// （密度 3.0，864×624）。缎带红 > 100 px、面板暗像素 > 20000 px、
-// 红斜率与白字斜率均为正（下行 \）；两帧各冻一行 FNV-1a 64 位哈希
-// 进 golden（S4-DBG-3；哈希由本测试首次运行取数后钉住）。
-// D-INT-114：颜色按 SurfaceFlinger 的读法取通道（byte0=R），
-// “红”计 (R,G,B,A)=(155,38,52,255) 的像素（uint32 0xFF34269B），
-// 旧互换值 0xFF9B2634 计 0（互换重现时主机即失败）；绿同理
-// （新值 0xFF7DD143，旧 0xFF43D17D 计 0）。缎带 DEBUG 白像素须
-// 高于旧 846（加粗 + 14sp 的回归线）。
-static void test_dbg_badge_golden(void) {
-  td_dbg_test_reset();
-  td_on_debug_setup(NULL, NULL, 0, 3.0f, 1080, 2400);
-  {
-    int w = 258, h = 258;
-    uint32_t* bits = (uint32_t*)malloc((size_t)w * (size_t)h * 4);
-    CHECK(bits != NULL);
-    if (bits == NULL) return;
-    TdDbgPixels px = {bits, w, h, w};
-    td_dbg_draw_ribbon_pixels(&px, 3.0f);
-    int red = dbg_count_color(bits, w * h, 0xFF34269Bu);
-    int white = dbg_count_color(bits, w * h, 0xFFFFFFFFu);
-    double red_slope = dbg_slope(bits, w, h, w, 0xFF34269Bu);
-    double white_slope = dbg_slope(bits, w, h, w, 0xFFFFFFFFu);
-    // D-INT-114 负面对照：旧互换值计 0（互换重现时主机即失败）。
-    int red_swapped = dbg_count_color(bits, w * h, 0xFF9B2634u);
-    uint64_t hash = dbg_fnv1a(bits, w * h);
-    // D-INT-115：五字母分箱（中心/字号与渲染器同款公式：密度 3.0、
-    // 中心 43dp、14sp → scale 5、文字 200×40px）。
-    int letter_bins[5];
-    int tscale = (int)(14.0f * 3.0f / 8.0f + 0.5f);
-    int tcx = (int)(43.0f * 3.0f + 0.5f);
-    int tcy = (int)(43.0f * 3.0f + 0.5f);
-    dbg_letter_white(bits, w, h, tcx, tcy, 5 * 8 * tscale, 8 * tscale,
-                     tscale, letter_bins);
-    printf("DBG GOLDEN ribbon red=%d white=%d red_slope=%.3f "
-           "white_slope=%.3f red_swapped=%d fnv=%016llx\n",
-           red, white, red_slope, white_slope, red_swapped,
-           (unsigned long long)hash);
-    printf("DBG GOLDEN ribbon letters D=%d E=%d B=%d U=%d G=%d\n",
-           letter_bins[0], letter_bins[1], letter_bins[2], letter_bins[3],
-           letter_bins[4]);
-    CHECK(red > 100);
-    CHECK(white > 846);  // D-INT-114：加粗 + 14sp，白像素须高于旧 846
-    CHECK(red_slope > 0);
-    CHECK(white_slope > 0);
-    CHECK(red_swapped == 0);
-    CHECK(letter_bins[0] > 0);  // D-INT-115：五字母须各自非零
-    CHECK(letter_bins[1] > 0);
-    CHECK(letter_bins[2] > 0);
-    CHECK(letter_bins[3] > 0);
-    CHECK(letter_bins[4] > 0);
-    CHECK(hash == 0x3b63c7a0b9675861ULL);  // D-INT-115：密度 3.0 缎带帧
-    // （red=9422、white=3167、red_slope=0.954、white_slope=0.933、
-    // red_swapped=0、letters D/E/B/U/G=677/588/712/600/590；
-    // 旧 5699/1989/0.805/0.783；中心改 (43dp,43dp) 后带子全在
-    // surface 内，红/白均升、斜率仍为正）
-    free(bits);
-  }
-  {
-    int w = 864, h = 624;
-    uint32_t* bits = (uint32_t*)malloc((size_t)w * (size_t)h * 4);
-    CHECK(bits != NULL);
-    if (bits == NULL) return;
-    TdDbgPixels px = {bits, w, h, w};
-    td_dbg_draw_panel_pixels(&px, 3.0f, 60, 16, 1080, 2400);
-    int dark = dbg_count_dark(bits, w * h);
-    int white = dbg_count_color(bits, w * h, 0xFFFFFFFFu);
-    int green = dbg_count_color(bits, w * h, 0xFF7DD143u);
-    int green_swapped = dbg_count_color(bits, w * h, 0xFF43D17Du);
-    uint64_t hash = dbg_fnv1a(bits, w * h);
-    printf("DBG GOLDEN panel dark=%d white=%d green=%d green_swapped=%d "
-           "fnv=%016llx\n",
-           dark, white, green, green_swapped, (unsigned long long)hash);
-    CHECK(dark > 20000);
-    CHECK(white > 100);
-    CHECK(green > 10);
-    CHECK(green_swapped == 0);
-    CHECK(hash == 0xcb17842cebae91f8ULL);  // D-INT-114：密度 3.0 面板帧
-    // （dark=492432、white=17748、green=2620、green_swapped=0；
-    // 旧 509487/11423/1914）
-    free(bits);
-  }
-  td_dbg_test_reset();
-}
-
-// D-INT-114 字体加粗回归：面板标题 "TieDirect Performance" 里
-// 'D'（第 4 字）的左竖笔画在字形表里是 1 字形像素宽（行 0x84，
-// 仅 gx0 置位）；渲染器侧加粗后 bold_row=0x84|0x42=0xC6，gx1 同
-// 行亦置位，竖笔画渲染后为 2 字形像素宽。密度 3.0 时标题
-// scale=5、标题左上角 (84,46)：'D' 原点 x=84+3*8*5=204，
-// gy=3 行 y∈[61,66)，gx0 列 x∈[204,209)、gx1 列 x∈[209,214)。
-// 未加粗时 (211,63) 为面板底色（行 0x84 的 gx1 为 0）；加粗后
-// 为白。对照点 (206,63)（gx0）两版均为白，(221,63)（gx3，两版
-// 皆 0）为面板底色。
-static void test_dbg_font_bold_stroke(void) {
-  td_dbg_test_reset();
-  td_on_debug_setup(NULL, NULL, 0, 3.0f, 1080, 2400);
-  {
-    int w = 864, h = 624;
-    uint32_t* bits = (uint32_t*)malloc((size_t)w * (size_t)h * 4);
-    CHECK(bits != NULL);
-    if (bits == NULL) return;
-    TdDbgPixels px = {bits, w, h, w};
-    td_dbg_draw_panel_pixels(&px, 3.0f, 60, 16, 1080, 2400);
-    CHECK(bits[(size_t)63 * (size_t)w + 211] == 0xFFFFFFFFu);
-    CHECK(bits[(size_t)63 * (size_t)w + 206] == 0xFFFFFFFFu);
-    CHECK(bits[(size_t)63 * (size_t)w + 221] == 0xF71F1611u);
-    free(bits);
-  }
-  td_dbg_test_reset();
-}
-
-// D-INT-114 颜色负面对照：填旧互换常量的缓冲跑新通道断言即失败
-// （新红/新绿计 0、旧值计满）——证明黄金测试的通道断言能抓住
-// 互换重现，而不是对任何红/绿都放行。
-static void test_dbg_color_swapped_buffer(void) {
-  uint32_t bits[16];
-  int i;
-  for (i = 0; i < 16; ++i) bits[i] = 0xFF9B2634u;  // 旧互换缎带色
-  CHECK(dbg_count_color(bits, 16, 0xFF34269Bu) == 0);
-  CHECK(dbg_count_color(bits, 16, 0xFF9B2634u) == 16);
-  for (i = 0; i < 16; ++i) bits[i] = 0xFF43D17Du;  // 旧互换绿
-  CHECK(dbg_count_color(bits, 16, 0xFF7DD143u) == 0);
-  CHECK(dbg_count_color(bits, 16, 0xFF43D17Du) == 16);
-}
-
-// 正式版（未 setup / enabled=0）：绘制入口直接 return、buffer 全零。
-static void test_dbg_badge_release_mode(void) {
-  td_dbg_test_reset();
-  {
-    int w = 258, h = 258;
-    uint32_t* bits = (uint32_t*)malloc((size_t)w * (size_t)h * 4);
-    CHECK(bits != NULL);
-    if (bits == NULL) return;
-    memset(bits, 0, (size_t)w * (size_t)h * 4);
-    TdDbgPixels px = {bits, w, h, w};
-    td_dbg_draw_ribbon_pixels(&px, 3.0f);
-    CHECK(dbg_all_zero(bits, w * h));
-    td_dbg_draw_panel_pixels(&px, 3.0f, 60, 16, 1080, 2400);
-    CHECK(dbg_all_zero(bits, w * h));
-    free(bits);
-  }
-  td_dbg_test_reset();
-}
-
-// 字体：手绘字形抽查（D 字形首行 0xF8、空格全零、表外字符返空心
-// 方框 0x7E/0x81…）。
-static void test_dbg_font_glyphs(void) {
-  const uint8_t* d = td_dbg_glyph((unsigned char)'D');
-  CHECK(d[0] == 0xF8);
-  CHECK(d[1] == 0x84);
-  CHECK(d[6] == 0xF8);
-  const uint8_t* sp = td_dbg_glyph((unsigned char)' ');
-  for (int i = 0; i < 8; ++i) CHECK(sp[i] == 0x00);
-  const uint8_t* box = td_dbg_glyph((unsigned char)'~');
-  CHECK(box[0] == 0x7E);
-  CHECK(box[1] == 0x81);
-  CHECK(box[6] == 0x7E);
-  CHECK(box[7] == 0x00);
-  const uint8_t* pct = td_dbg_glyph((unsigned char)'%');
-  CHECK(pct[0] == 0xC6);
-  CHECK(pct[2] == 0x08);
-}
-
-// native 入口：setup/created/changed/destroyed/frame/toggle/
-// is_expanded 的窗口级接线（FakeWindow 4×4 强桩；绘制代码裁剪到
-// 缓冲边界内）+ td_on_destroy 兜底释放。
-static void test_dbg_badge_natives(void) {
+// S4-SF：唯一剩下的 debug native 入口 nativeOnDebugLog——
+// 取 jstring → td_log 原样打行（DEX 侧诊断行的唯一日志出口，
+// 走 android.util.Log 会断掉用户上传 test-log.txt 的工作流）。
+// NULL env / NULL msg 早退不崩；取串后异常待处理时先 Describe
+// 再 Clear、不打行（本仓铁律）。
+static void test_dbg_log_native(void) {
   void* env;
-  td_dbg_test_reset();
   setup_fake_jni();
   td_test_reset_jni();
-  td_test_reset_receiver();
-  td_test_reset_activity();
   g_exception_pending = 0;
-  memset(&g_fake_callbacks, 0, sizeof(g_fake_callbacks));
-  memset(&g_fake_activity, 0, sizeof(g_fake_activity));
-  g_fake_activity.callbacks = &g_fake_callbacks;
-  g_fake_activity.clazz = FAKE_ACTIVITY_OBJ;
-  g_fake_activity.vm = &g_vm_obj;
   env = g_fake_jni_env_obj;
   CHECK(JNI_OnLoad(&g_vm_obj, NULL) == 0x00010006);
   CHECK(td_activity_init(env, FAKE_ACTIVITY_OBJ) == 1);
-  memset(&g_fake_window, 0, sizeof(g_fake_window));
-  g_fake_window.width = 4;
-  g_fake_window.height = 4;
-  g_fake_window.stride = 4;
-  g_fake_window.format = 4;  // RGB_565：created 须把它设成 RGBA_8888
-  g_fake_window.lock_ret = 0;
-  g_dbg_from_surface_count = 0;
-  g_dbg_release_count = 0;
-  g_dbg_from_surface_ret = NULL;
-  int lock_before = g_window_lock_count;
-  int unlock_before = g_window_unlock_count;
-  int geom_before = g_window_set_geometry_count;
 
-  // 未 setup：created 不画（enabled=0，绘制入口直接 return）。
-  td_on_debug_surface_created(env, NULL, 0, 0, (void*)0x1234);
-  CHECK(g_dbg_from_surface_count == 1);
-  CHECK(g_window_lock_count == lock_before);
-  CHECK(g_window_unlock_count == unlock_before);
-  // setup 后初态收起。
-  td_on_debug_setup(env, NULL, 0, 3.0f, 1080, 2400);
-  CHECK(td_dbg_is_expanded(env, NULL, 0) == 0);
-  // 缎带 created：转 surface、设几何 RGBA_8888、lock 画一帧。
-  td_on_debug_surface_created(env, NULL, 0, 0, (void*)0x1234);
-  CHECK(g_dbg_from_surface_count == 2);
-  CHECK(g_window_set_geometry_count == geom_before + 2);
-  CHECK(g_window_set_geometry_format == 1);
-  CHECK(g_fake_window.format == 1);
-  CHECK(g_window_lock_count == lock_before + 1);
-  CHECK(g_window_unlock_count == unlock_before + 1);
-  // 收起时 frame 不打、不画（面板 surface 不存在）。
-  td_on_debug_frame(env, NULL, 0, 60, 16);
-  CHECK(g_window_lock_count == lock_before + 1);
-  // 面板 created：同款再画一帧。
-  td_on_debug_surface_created(env, NULL, 0, 1, (void*)0x5678);
-  CHECK(g_dbg_from_surface_count == 3);
-  CHECK(g_window_lock_count == lock_before + 2);
-  // 展开后 frame 重画面板。
-  CHECK(td_dbg_toggle(env, NULL, 0) == 1);
-  CHECK(td_dbg_is_expanded(env, NULL, 0) == 1);
-  td_on_debug_frame(env, NULL, 0, 60, 16);
-  CHECK(g_window_lock_count == lock_before + 3);
-  CHECK(td_dbg_toggle(env, NULL, 0) == 0);
-  td_on_debug_frame(env, NULL, 0, 60, 16);
-  CHECK(g_window_lock_count == lock_before + 3);
-  // changed 重画。
-  td_on_debug_surface_changed(env, NULL, 0, 0, 4, 4);
-  CHECK(g_window_lock_count == lock_before + 4);
-  // 未知 kind：不存、立即释放、不画。（注：pre-setup 的 created 已存
-  // 缎带窗，post-setup 的 ribbon created 是重建、先释旧窗，故此
-  // 前 release 已为 1，未知 kind 再 +1 到 2。）
-  td_on_debug_surface_created(env, NULL, 0, 7, (void*)0x9abc);
-  CHECK(g_dbg_from_surface_count == 4);
-  CHECK(g_dbg_release_count == 2);
-  CHECK(g_window_lock_count == lock_before + 4);
-  // destroyed 幂等：重复调只释放一次。
-  td_on_debug_surface_destroyed(env, NULL, 0, 0);
-  CHECK(g_dbg_release_count == 3);
-  td_on_debug_surface_destroyed(env, NULL, 0, 0);
-  CHECK(g_dbg_release_count == 3);
-  // lock 失败：跳过本帧（不 unlock）。
-  g_fake_window.lock_ret = 1;
-  td_on_debug_surface_created(env, NULL, 0, 0, (void*)0x1234);
-  CHECK(g_dbg_from_surface_count == 5);
-  CHECK(g_window_lock_count == lock_before + 5);
-  CHECK(g_window_unlock_count == unlock_before + 4);
-  g_fake_window.lock_ret = 0;
-  // surface 为 NULL：早退，不转、不画、不崩。
-  td_on_debug_surface_created(env, NULL, 0, 0, NULL);
-  CHECK(g_dbg_from_surface_count == 5);
-  CHECK(g_window_lock_count == lock_before + 5);
-  // kind 1 的重复 created 验重建先释旧窗口：release +1、lock +1。
-  td_on_debug_surface_created(env, NULL, 0, 1, (void*)0x5678);
-  CHECK(g_dbg_release_count == 4);
-  CHECK(g_window_lock_count == lock_before + 6);
-
-  // td_on_destroy 兜底：仍持有的两路指针一律 release + 置 NULL。
+  // 正常路：诊断行原样进 log（main 末尾在 /tmp/td_runtime_test.log
+  // 里断言 "dbg fps=60 frame_max=16 ms" 在场）。
+  td_on_debug_log(env, NULL, FAKE_DBG_LOG_JSTR);
+  CHECK(g_exception_pending == 0);
+  // NULL 路：早退，不崩、不打行。
+  td_on_debug_log(NULL, NULL, FAKE_DBG_LOG_JSTR);
+  td_on_debug_log(env, NULL, NULL);
+  CHECK(g_exception_pending == 0);
+  // 异常路：取串后异常待处理 → Describe + Clear，不打行。
   {
-    int rel_before = g_dbg_release_count;
-    void* activity_ref = td_activity_jobject();
-    CHECK(activity_ref != NULL);
-    td_activity_destroy(env, NULL, activity_ref);
-    CHECK(g_dbg_release_count == rel_before + 2);
-    // 幂等：再销毁一次不重复释放。
-    td_activity_destroy(env, NULL, activity_ref);
-    CHECK(g_dbg_release_count == rel_before + 2);
+    int describe_before = g_exception_describe_count;
+    int clear_before = g_exception_clear_count;
+    g_exception_pending = 1;
+    td_on_debug_log(env, NULL, FAKE_DBG_LOG_JSTR);
+    CHECK(g_exception_pending == 0);
+    CHECK(g_exception_describe_count == describe_before + 1);
+    CHECK(g_exception_clear_count == clear_before + 1);
   }
-  td_dbg_test_reset();
 }
 
 int main(void) {
@@ -9704,12 +9339,7 @@ int main(void) {
   test_bridge_touch_result_compiler_layout_dint105();  // D-INT-105：触摸结果按编译器布局（x @8、y @12、大小 16）
   test_bridge_cancel_destroy_e6();  // 第 4 阶段 E6：桥取消摘除与销毁失败
   test_bridge_paired_events_e7();  // 第 4 阶段 E7：桥成对事件（网页加载失败 → 任务失败）
-  test_dbg_badge_golden();  // S4-DBG-3：缎带/面板黄金像素
-  test_dbg_font_bold_stroke();  // D-INT-114：加粗后竖笔画 2 字形像素宽
-  test_dbg_color_swapped_buffer();  // D-INT-114：旧互换缓冲跑新通道断言即失败
-  test_dbg_badge_release_mode();  // S4-DBG-3：正式版绘制入口直接 return
-  test_dbg_font_glyphs();  // S4-DBG-5：手绘字形抽查
-  test_dbg_badge_natives();  // S4-DBG-3：7 个 native 入口窗口级接线
+  test_dbg_log_native();  // S4-SF：nativeOnDebugLog 转发 td_log
   fflush(stderr);
   if (errfd >= 0) {
     dup2(errfd, STDERR_FILENO);
@@ -9778,6 +9408,11 @@ int main(void) {
                "registerReceiver 3-arg (flags=2)") != NULL);
   CHECK(strstr(logbuf, "broadcast registerReceiver failed") != NULL);
   CHECK(strstr(logbuf, "jni exception in registerReceiver:") != NULL);
+  // S4-SF：nativeOnDebugLog 把 DEX 诊断行原样打进 td_log；异常路
+  // 先 Describe 再 Clear、不打行。
+  CHECK(strstr(logbuf, "dbg fps=60 frame_max=16 ms") != NULL);
+  CHECK(strstr(logbuf,
+               "jni exception in GetStringUTFChars (debug log):") != NULL);
   CHECK(strstr(logbuf,
                "broadcast receiver unregistered com.example.demo.PING") !=
         NULL);

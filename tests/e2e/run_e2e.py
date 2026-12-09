@@ -606,10 +606,11 @@ def check_carrier_templates_only_d75_diff():
     # dispatch 极性注释订正（只改注释、不改码元）与 D-INT-115 的
     # dispatch 改 if-eqz + 缎带 translation/_sv + dispatch 探针 +
     # 探针 debug_build 门控补（正式版不调探针）
-    # ——carrier_templates.cpp 净增 705 行、删 664 行（190/4 是 D-75
+    # ——carrier_templates.cpp 净增 1436 行、删 660 行（190/4 是 D-75
     # + CF-1 + CF-4，余 515/660 是 S4-DBG 的 Dialog 版改 SurfaceView
     # 版 443/648 + D-INT-113 4/1 + D-INT-114 43/2 + D-INT-114 补轮
-    # 注释订正 7/3 + D-INT-115 18/6），另 4 文件各 1–4 行注释改名
+    # 注释订正 7/3 + D-INT-115 18/6，另 S4-SF 的系统字体轮 731/-4
+    # 是 DEX 侧 Canvas/Paint 绘制 + 只留 nativeOnDebugLog），另 4 文件各 1–4 行注释改名
     # （carrier_templates.h、dex_backend.h、dex_emit.cpp 各 1/1，
     # dex_verify.cpp 4/3），synth_classes.cpp 净增 12 行、删 3 行
     # （CF-1b 改名），且 diff 里须含四处 D-75 标识（Runnable /
@@ -626,7 +627,7 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = ("705\t664\tsrc/backend-dex/carrier_templates.cpp\n"
+    want = ("1436\t660\tsrc/backend-dex/carrier_templates.cpp\n"
             "1\t1\tsrc/backend-dex/carrier_templates.h\n"
             "1\t1\tsrc/backend-dex/dex_backend.h\n"
             "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
@@ -642,7 +643,7 @@ def check_carrier_templates_only_d75_diff():
                     f"的 dispatch 极性注释订正 + D-INT-115 的 dispatch 改"
                     f" if-eqz + 缎带 translation/_sv + dispatch 探针 + 探针"
                     f" debug_build 门控补"
-                    f"（应为 705 增 664 删 carrier_templates.cpp、"
+                    f"（应为 1436 增 660 删 carrier_templates.cpp、"
                     f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
                     f"dex_emit.cpp、4 增 3 删 dex_verify.cpp、12 增 "
                     f"3 删 synth_classes.cpp）：\n{p.stdout}")

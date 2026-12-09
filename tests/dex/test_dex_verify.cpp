@@ -1994,7 +1994,10 @@ static size_t find_method_access_off(const std::vector<uint8_t>& b,
     };
     if (want_direct) {
       // direct 表首项常是 <init>（构造器，多字节 uleb），负向用例要
-      // 的是首个静态方法，跳过构造器项。
+      // 的是首个静态方法，跳过构造器项与私有方法项（S4-SF：
+      // drawDebugRibbon/drawDebugPanel 为私有方法，method_idx 排在
+      // 首个静态 native 之前；私有方法本就在 direct 表里合法，
+      // 去静态位是空操作，抓不住）。
       for (uint64_t j = 0; j < ndm; ++j) {
         uint64_t d = 0;
         dextest::read_uleb(b, pos, d);
@@ -2003,9 +2006,9 @@ static size_t find_method_access_off(const std::vector<uint8_t>& b,
         dextest::read_uleb(b, pos, a);
         uint64_t c = 0;
         dextest::read_uleb(b, pos, c);
-        if ((a & 0x10000) == 0) return aoff;
+        if ((a & 0x10000) == 0 && (a & 0x8) != 0) return aoff;
       }
-      continue;  // 本类 direct 全是构造器，试下一类
+      continue;  // 本类 direct 无静态方法，试下一类
     }
     skip_methods(ndm);
     if (nvm == 0) continue;
@@ -2248,15 +2251,16 @@ static void test_dint98_reg_width_assertions() {
     b[off] = static_cast<uint8_t>(v & 0xFF);
     b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
   };
-  // 正向 1（代负向 1）：setupDebugSurface 165 码元，沿指令边界走
+  // 正向 1（代负向 1）：setupDebugSurface 373 码元，沿指令边界走
   // 一遍，体内无任何 const-wide 族指令（0x16 const-wide/16、
   // 0x17 const-wide/32、0x18 const-wide、0x19 const-wide/high16）
   // ——D-INT-98 的 wide 加载后复用低半部模式在新体里无从发生。
   // 注意：须按指令边界走，不能逐码元扫低字节——类型/方法引用下标
   // （如 check-cast 的 0x16）与字面量低字节会撞上 0x16–0x19。
   // D-INT-115：192 → 165（状态栏读法删 27、translation 改 -4、
-  // _sv 存字段 +4）。
-  CHECK_MSG(setup->code.size() == 165, "修后 setupDebugSurface 须为 165 码元");
+  // _sv 存字段 +4）；S4-SF：165 → 373（8 支 Paint 创建 + 字段存
+  // 取、scaledDensity/窗口宽高存字段、native 接线删）。
+  CHECK_MSG(setup->code.size() == 373, "修后 setupDebugSurface 须为 373 码元");
   {
     auto insn_len = [](uint8_t op) -> size_t {
       if (op == 0x00 || (op >= 0x0a && op <= 0x0f)) return 1;
@@ -2324,29 +2328,31 @@ static void test_dint98_reg_width_assertions() {
                 "cmp-long 读窄值当宽值须被校验项 143 抓住");
     }
   }
-  // 负向 3（invoke 实参）：把 doFrame 里 nativeOnDebugFrame 推送
-  // 调用的 fps 实参由 v4（int）改成 v0（该点线性扫描下是 wide 低
-  // 半部，uptimeMillis 的 move-result-wide 结果），须由 143 抓住。
-  // 新 doFrame 唯一 4 参 invoke-static 在 [70]（0x4071），unit2
-  // 在 [72]：0x5410（{v0,v1,v4,v5}，v4=fps、v5=frame_max_last）。
+  // 负向 3（invoke 实参）：把 doFrame 里 drawDebugPanel 调用的
+  // fps 实参由 v4（int）改成 v0（该点线性扫描下是 wide 低半部，
+  // uptimeMillis 的 move-result-wide 结果），须由 143 抓住。
+  // S4-SF：nativeOnDebugFrame 推送调用已删，改为 DEX 侧直接画
+  // drawDebugPanel；新 doFrame 唯一 3 参 invoke-direct 在 [72]
+  // （0x3070），unit2 在 [74]：0x0547（{v7,v4,v5}，this=v7、
+  // v4=fps、v5=frame_max_last）。
   {
     size_t hit = 0;
     size_t hit_idx = 0;
     for (size_t i = 0; i + 2 < frame->code.size(); ++i) {
-      if ((frame->code[i] & 0xFF) == 0x71 &&
-          ((frame->code[i] >> 8) & 0xFF) == 0x40) {
+      if ((frame->code[i] & 0xFF) == 0x70 &&
+          ((frame->code[i] >> 8) & 0xFF) == 0x30) {
         ++hit;
         hit_idx = i;
       }
     }
-    CHECK_MSG(hit == 1, "doFrame 里 4 参 invoke-static 须恰出现一次");
+    CHECK_MSG(hit == 1, "doFrame 里 3 参 invoke-direct 须恰出现一次");
     if (hit == 1) {
-      CHECK_MSG(frame->code[hit_idx] == 0x4071,
-                "nativeOnDebugFrame 调用须在 [70]（0x4071）");
-      CHECK_MSG(frame->code[hit_idx + 2] == 0x5410,
-                "nativeOnDebugFrame 实参须为 {v0,v1,v4,v5}（0x5410）");
+      CHECK_MSG(frame->code[hit_idx] == 0x3070,
+                "drawDebugPanel 调用须在 [72]（0x3070）");
+      CHECK_MSG(frame->code[hit_idx + 2] == 0x0547,
+                "drawDebugPanel 实参须为 {v7,v4,v5}（0x0547）");
       std::vector<uint8_t> bad = good;
-      put16(bad, frame->code_off + 16 + (hit_idx + 2) * 2, 0x5010);
+      put16(bad, frame->code_off + 16 + (hit_idx + 2) * 2, 0x0507);
       refix(bad);
       CHECK_MSG(verify_fails_item(bad, 143),
                 "invoke 实参传 wide 低半部须被校验项 143 抓住");

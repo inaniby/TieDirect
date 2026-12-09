@@ -119,7 +119,7 @@ static void test_emit_both_carriers() {
   CHECK(!diags.has_errors());
   CHECK(!bytes.empty());
   CHECK(std::memcmp(bytes.data(), "dex\n038\0", 8) == 0);
-  // 引用计数：方法 59、字段 18（第 4 阶段 C13：Activity 载体多一个
+  // 引用计数：方法 74、字段 36（第 4 阶段 C13：Activity 载体多一个
   // nativeOnTaskEvent 方法引用；见 NOTES.md 的推导；S4-CF-N2 (a)：
   // 原生 onCreate 包装新增 4 个方法引用——包装体自身 onCreate、
   // super NativeActivity.onCreate、Activity.getWindow、
@@ -135,9 +135,15 @@ static void test_emit_both_carriers() {
   // getIdentifier/getDimensionPixelSize 随状态栏读法删（-2）、
   // dispatch 探针 native 声明 +1；字段 +16——13 个 debug
   // 字段 + setup 读的 3 个 DisplayMetrics 字段
-  // （density/widthPixels/heightPixels）。
-  CHECK(stats.method_ref_count == 58);
-  CHECK(stats.field_ref_count == 18);
+  // （density/widthPixels/heightPixels）；S4-SF：方法 +16——
+  // 7 个旧 debug native 删（-7）、nativeOnDebugLog +1、2 个绘制
+  // 方法 +2、Canvas/Paint/Typeface/TextUtils/TextPaint/
+  // String.format/Integer 等平台方法引用净增 +20；字段 +18——
+  // debug 字段 13 → 25（+12）、DisplayMetrics.scaledDensity +
+  // Paint$FontMetrics.ascent/descent + Typeface.DEFAULT/
+  // DEFAULT_BOLD + TextUtils$TruncateAt.END（+6）。
+  CHECK(stats.method_ref_count == 74);
+  CHECK(stats.field_ref_count == 36);
   CHECK(stats.dex_bytes == bytes.size());
   CHECK(stats.dex_version == 38);
   // 独立校验通过。
@@ -675,9 +681,9 @@ static void test_dex_backend_driver() {
     // -1——getIdentifier/getDimensionPixelSize 随状态栏读法删（-2）、
     // dispatch 探针 native 声明 +1；字段
     // +16——13 个 debug 字段 + 3 个 DisplayMetrics 字段，见
-    // test_emit_both_carriers）
-    CHECK(dex.method_ref_count == 53);
-    CHECK(dex.field_ref_count == 17);
+    // test_emit_both_carriers；S4-SF：方法 +16、字段 +18（同上）。
+    CHECK(dex.method_ref_count == 69);
+    CHECK(dex.field_ref_count == 35);
     Diagnostics vdiags;
     CHECK(verify_dex_bytes(dex.bytes, vdiags));
   }
