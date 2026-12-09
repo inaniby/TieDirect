@@ -7,10 +7,11 @@
 //     style 2,230、id 1,930、dimen 1,327、color 930、drawable 666、
 //     layout 357、string 237、anim 107、integer 86、animator 38、
 //     interpolator 25、bool 12、xml 5、plurals 1。
-//   - 白名单 16 种：anim、animator、attr、bool、color、dimen、drawable、
-//     id、integer、interpolator、layout、plurals、string、style、
-//     styleable、xml。语料中无 mipmap/raw/font 类型，故不进白名单；
-//     未来含这些类型的 AAR 须扩白名单（已知缺口）。
+//   - 白名单 17 种：anim、animator、attr、bool、color、dimen、drawable、
+//     id、integer、interpolator、layout、mipmap、plurals、string、style、
+//     styleable、xml。语料中无 raw/font 类型，故不进白名单；
+//     未来含这些类型的 AAR 须扩白名单（已知缺口）。mipmap 于第 4 阶段
+//     图标修法（D-INT-121）入白名单：应用图标以 app 自有资源进池。
 //   - R.txt 值语义：0x0 值行 9,838 行（65%）为“打包期才编号”的占位
 //     值；0x7f 值行为库构建时已编号的引用符号旧值，重编号时一律
 //     忽略旧值、统一重编；styleable `int` 行为小十进制索引（非 ID）；
@@ -48,8 +49,9 @@
 
 namespace tiedirect {
 
-// 资源类型白名单（第 3 段 W8 定稿，16 种；见文件头实测依据）。
-// 白名单外类型报 TD-F-517（附可用类型列表）。
+// 资源类型白名单（第 3 段 W8 定稿 16 种；第 4 阶段图标修法 D-INT-121
+// 加 mipmap 为 17 种，见文件头实测依据）。白名单外类型报 TD-F-517
+//（附可用类型列表）。
 extern const char* kResourceTypeWhitelist[];
 extern const size_t kResourceTypeWhitelistCount;
 
@@ -60,6 +62,15 @@ bool IsResourceType(const std::string& type);
 struct ResFileEntry {
   std::string path;              // res/ 内相对路径，如 layout/main.xml
   std::vector<uint8_t> bytes;    // 原始字节（原样打包）
+};
+
+// 应用自有资源（第 4 阶段图标修法 D-INT-121）：编译器生成的默认图标
+// 或项目配置的自定义图标，以 app 输入进池，排首位（app 优先）。
+// 不伪造 R.txt 行：(type, name) 本身即充当 R.txt 行的键。
+struct AppResource {
+  std::string type;               // 资源类型（白名单内，如 "mipmap"）
+  std::string name;               // 符号名（如 "ic_launcher"）
+  std::vector<ResFileEntry> files;  // res/ 内条目（路径 + 字节）
 };
 
 // 一个 AAR 的资源输入：R 表 + res/ 文件清单 + 是否打包。
@@ -85,6 +96,8 @@ struct FinalResource {
   std::vector<uint32_t> array_values;  // int[] 行的成员最终 ID
   size_t winner_library = 0;     // 优胜库在输入列表中的下标
   std::string winner_aar;        // 优胜库 AAR 路径
+  bool is_app = false;           // true = 应用自有资源（D-INT-121 图标）
+                                 // 优胜，无对应库；winner_library 无意义
 };
 
 // 每库摘要（--verbose 资源重编号行用）。
@@ -128,6 +141,17 @@ class ResourcePool {
   };
   CorrespondenceMisses ComputeMisses() const;
 
+  // ---- 应用自有资源（D-INT-121 图标）----
+  // AddAppResource 须在 Build 之前调：同 (type, name) 的 app 输入唯一，
+  // 后调的覆盖先调的（不并存）；非白名单类型在建表时跳过（与 R.txt 行
+  // 同款口径）。BuildTables 先以 app 输入播种 finals_（排首位、app
+  // 优先），再处理各库 R.txt 行。
+  void AddAppResource(const std::string& type, const std::string& name,
+                      std::vector<ResFileEntry> files);
+  const std::vector<AppResource>& app_resources() const {
+    return app_resources_;
+  }
+
   bool BuildTables(const std::vector<AarResources>& libs, Diagnostics& diags);
   bool CheckCorrespondence(Diagnostics& diags);
   bool Build(const std::vector<AarResources>& libs, Diagnostics& diags);
@@ -148,11 +172,15 @@ class ResourcePool {
     return summaries_;
   }
   // 已打包库的 res/ 文件清单（按 res/ 内路径字典序，供打包）。
+  // 应用自有资源排在前面：同路径时 app 胜出（首个胜出）。
   std::vector<ResFileEntry> PackagedResFiles() const;
-  bool empty() const { return finals_.empty() && libs_.empty(); }
+  bool empty() const {
+    return finals_.empty() && libs_.empty() && app_resources_.empty();
+  }
 
  private:
   std::vector<AarResources> libs_;
+  std::vector<AppResource> app_resources_;
   std::vector<FinalResource> finals_;
   std::vector<LibraryResourceSummary> summaries_;
   // (type + '\0' + name) → finals_ 下标（建表后一次性建好）。

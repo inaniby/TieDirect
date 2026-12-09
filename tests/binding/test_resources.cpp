@@ -108,18 +108,19 @@ static AarResources FixtureLibA() {
 }
 
 static void TestWhitelist() {
-  const char* k16[] = {"anim",    "animator", "attr",   "bool",
+  const char* k17[] = {"anim",    "animator", "attr",   "bool",
                        "color",   "dimen",    "drawable", "id",
-                       "integer", "interpolator", "layout", "plurals",
-                       "string",  "style",    "styleable", "xml"};
-  Check(kResourceTypeWhitelistCount == 16, "whitelist: 16 types");
+                       "integer", "interpolator", "layout", "mipmap",
+                       "plurals", "string",    "style", "styleable", "xml"};
+  Check(kResourceTypeWhitelistCount == 17, "whitelist: 17 types");
   bool all = true;
-  for (const char* t : k16) all = all && IsResourceType(t);
-  Check(all, "whitelist: all 16 listed types accepted");
-  Check(!IsResourceType("mipmap") && !IsResourceType("raw") &&
+  for (const char* t : k17) all = all && IsResourceType(t);
+  Check(all, "whitelist: all 17 listed types accepted");
+  // D-INT-121：mipmap 入白名单；raw/font 仍在外（已知缺口）。
+  Check(IsResourceType("mipmap") && !IsResourceType("raw") &&
             !IsResourceType("font") && !IsResourceType("unknown") &&
             !IsResourceType(""),
-        "whitelist: mipmap/raw/font/unknown rejected (known gap)");
+        "whitelist: mipmap accepted, raw/font/unknown rejected");
 }
 
 static void TestSyntheticPositive() {
@@ -198,20 +199,115 @@ static void TestSyntheticNegative() {
     Check(pool.ComputeMisses().reverse.size() == 1,
           "negative: exactly one reverse miss reported");
   }
-  // 白名单外类型行：建表与 1:1 两路均跳过（已知缺口）。
+  // D-INT-121：mipmap 行进 1:1 检查（旧“白名单外跳过”已废）。
+  // 行 + 文件齐全 → 通过；行无文件 → PKG-451 正向缺失；
+  // 文件无行 → PKG-451 反向缺失。
   {
-    AarResources lib = FixtureLibA();
-    lib.rtable = MakeRTable(
-        "int string app_name 0x0\nint mipmap ic_launcher 0x0\n",
-        "libM.aar");
-    // values 只声明 app_name；mipmap 行无声明也不应报缺失。
-    lib.res_files = {ResFile("values/values.xml",
-                             "<?xml version=\"1.0\"?><resources><string "
-                             "name=\"app_name\">D</string></resources>")};
+    AarResources lib = MakeLib(
+        "libM.aar", "com.example.libm",
+        "int mipmap ic_launcher 0x0\n",
+        {ResFile("mipmap-hdpi/ic_launcher.png", "\x89PNG....")});
     ResourcePool pool;
     Diagnostics d;
-    Check(pool.Build({lib}, d) && pool.Find("mipmap", "ic_launcher") == nullptr,
-          "negative: non-whitelist mipmap row skipped in both passes");
+    const FinalResource* f = nullptr;
+    Check(pool.Build({lib}, d) && !d.has_errors() &&
+              (f = pool.Find("mipmap", "ic_launcher")) != nullptr &&
+              (f->final_id & 0xff000000u) == 0x7f000000u,
+          "mipmap: row + file builds clean and gets a 0x7f final id");
+  }
+  {
+    AarResources lib = MakeLib("libM.aar", "com.example.libm",
+                               "int mipmap ic_launcher 0x0\n", {});
+    ResourcePool pool;
+    Diagnostics d;
+    Check(!pool.Build({lib}, d) && HasCode(d, "PKG-451"),
+          "mipmap: R.txt row without a res/ file -> PKG-451");
+  }
+  {
+    AarResources lib = MakeLib(
+        "libM.aar", "com.example.libm", "",
+        {ResFile("mipmap-hdpi/ic_launcher.png", "\x89PNG....")});
+    ResourcePool pool;
+    Diagnostics d;
+    Check(!pool.Build({lib}, d) && HasCode(d, "PKG-451"),
+          "mipmap: res/ file without an R.txt row -> PKG-451");
+  }
+}
+
+static void TestAppResources() {
+  // D-INT-121：app 自有资源（图标）进池。无库时 (mipmap, ic_launcher)
+  // 是唯一类型 → type_id 1、entry 0 → 0x7f010000。
+  {
+    ResourcePool pool;
+    pool.AddAppResource("mipmap", "ic_launcher",
+                        {ResFile("mipmap-mdpi/ic_launcher.png",
+                                 "\x89PNG...."),
+                         ResFile("mipmap-hdpi/ic_launcher.png",
+                                 "\x89PNG...."),
+                         ResFile("mipmap-xhdpi/ic_launcher.png",
+                                 "\x89PNG...."),
+                         ResFile("mipmap-xxhdpi/ic_launcher.png",
+                                 "\x89PNG...."),
+                         ResFile("mipmap-xxxhdpi/ic_launcher.png",
+                                 "\x89PNG....")});
+    Diagnostics d;
+    const FinalResource* f = nullptr;
+    Check(pool.Build({}, d) && !d.has_errors() &&
+              (f = pool.Find("mipmap", "ic_launcher")) != nullptr &&
+              f->final_id == 0x7f010000u && f->is_app,
+          "app: icon gets 0x7f010000 with no libraries");
+    std::vector<ResFileEntry> packed = pool.PackagedResFiles();
+    Check(packed.size() == 5 &&
+              packed[0].path == "mipmap-hdpi/ic_launcher.png" &&
+              packed[1].path == "mipmap-mdpi/ic_launcher.png" &&
+              packed[2].path == "mipmap-xhdpi/ic_launcher.png" &&
+              packed[3].path == "mipmap-xxhdpi/ic_launcher.png" &&
+              packed[4].path == "mipmap-xxxhdpi/ic_launcher.png",
+          "app: PackagedResFiles carries the 5 icon files, sorted");
+    Check(!pool.empty(), "app: pool with only app resources is not empty");
+  }
+  // app 优先：库也有同名 mipmap 行与文件时，app 胜出。
+  {
+    AarResources lib = MakeLib(
+        "libM.aar", "com.example.libm",
+        "int mipmap ic_launcher 0x0\n",
+        {ResFile("mipmap-hdpi/ic_launcher.png", "LIBPNG")});
+    ResourcePool pool;
+    pool.AddAppResource(
+        "mipmap", "ic_launcher",
+        {ResFile("mipmap-hdpi/ic_launcher.png", "\x89PNG....")});
+    Diagnostics d;
+    const FinalResource* f = nullptr;
+    Check(pool.Build({lib}, d) && !d.has_errors() &&
+              (f = pool.Find("mipmap", "ic_launcher")) != nullptr &&
+              f->is_app,
+          "app: app icon wins over a library row with the same name");
+    std::vector<ResFileEntry> packed = pool.PackagedResFiles();
+    Check(packed.size() == 1 && packed[0].bytes.size() == 8 &&
+              packed[0].bytes[0] == 0x89,
+          "app: PackagedResFiles keeps the app file on a path clash");
+  }
+  // 同 (type, name) 后调覆盖先调（不并存）。
+  {
+    ResourcePool pool;
+    pool.AddAppResource("mipmap", "ic_launcher",
+                        {ResFile("mipmap-hdpi/ic_launcher.png", "OLD")});
+    pool.AddAppResource("mipmap", "ic_launcher",
+                        {ResFile("mipmap-hdpi/ic_launcher.png", "NEW")});
+    Diagnostics d;
+    Check(pool.Build({}, d) && pool.app_resources().size() == 1 &&
+              pool.app_resources()[0].files.size() == 1 &&
+              pool.app_resources()[0].files[0].bytes.size() == 3,
+          "app: second AddAppResource replaces the first");
+  }
+  // 非白名单 app 类型跳过（与 R.txt 行同款口径），构建仍通过。
+  {
+    ResourcePool pool;
+    pool.AddAppResource("raw", "data", {ResFile("raw/data.bin", "xx")});
+    Diagnostics d;
+    Check(pool.Build({}, d) && !d.has_errors() &&
+              pool.Find("raw", "data") == nullptr,
+          "app: non-whitelist app type is skipped, build still passes");
   }
 }
 
@@ -481,6 +577,7 @@ int main(int argc, char** argv) {
   TestWhitelist();
   TestSyntheticPositive();
   TestSyntheticNegative();
+  TestAppResources();
   TestSyntheticCrossRules();
   TestExtractDeclarations();
 

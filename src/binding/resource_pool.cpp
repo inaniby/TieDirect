@@ -2,6 +2,7 @@
 #include "binding/resource_pool.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
 
@@ -11,8 +12,8 @@ namespace tiedirect {
 
 const char* kResourceTypeWhitelist[] = {
     "anim", "animator", "attr", "bool", "color", "dimen", "drawable", "id",
-    "integer", "interpolator", "layout", "plurals", "string", "style",
-    "styleable", "xml",
+    "integer", "interpolator", "layout", "mipmap", "plurals", "string",
+    "style", "styleable", "xml",
 };
 const size_t kResourceTypeWhitelistCount =
     sizeof(kResourceTypeWhitelist) / sizeof(kResourceTypeWhitelist[0]);
@@ -286,7 +287,8 @@ ResourceDeclarations ExtractResourceDeclarations(
     if (type_dir == "color" && IsXmlFile(res_path)) {
       out.declared.emplace_back("color", stem);
     } else if (IsResourceType(type_dir)) {
-      // 非白名单文件类型（mipmap/raw/font）不进 1:1 检查（已知缺口）。
+      // 非白名单文件类型（raw/font）不进 1:1 检查（已知缺口）。
+      // mipmap 于 D-INT-121 入白名单，图标 PNG 由此进声明集。
       out.declared.emplace_back(type_dir, stem);
     }
     // 非 values XML：扫 @+id / enum / flag（文本或 AXML）。
@@ -301,9 +303,26 @@ ResourceDeclarations ExtractResourceDeclarations(
 
 namespace {
 
-// 全部库的声明集合（合并池）。
-DeclaredSets CollectDeclared(const std::vector<AarResources>& libs) {
+// 全部库的声明集合（合并池）。app 自有资源（D-INT-121）同样进声明集，
+// 来源标为 "应用资源"（诊断用）。
+DeclaredSets CollectDeclared(const std::vector<AarResources>& libs,
+                             const std::vector<AppResource>& app) {
   DeclaredSets out;
+  for (const AppResource& a : app) {
+    for (const ResFileEntry& f : a.files) {
+      ResourceDeclarations d = ExtractResourceDeclarations(f.path, f.bytes);
+      for (const auto& kv : d.declared)
+        if (out.declared.find(kv) == out.declared.end())
+          out.declared[kv] = "应用资源";
+      for (const std::string& at : d.attrs)
+        if (out.attrs.find(at) == out.attrs.end()) out.attrs[at] = "应用资源";
+      for (const std::string& id : d.ids)
+        if (out.ids.find(id) == out.ids.end()) out.ids[id] = "应用资源";
+      for (const std::string& en : d.enum_names)
+        if (out.enum_ids.find(en) == out.enum_ids.end())
+          out.enum_ids[en] = "应用资源";
+    }
+  }
   for (const AarResources& lib : libs) {
     for (const ResFileEntry& f : lib.res_files) {
       ResourceDeclarations d = ExtractResourceDeclarations(f.path, f.bytes);
@@ -324,10 +343,18 @@ DeclaredSets CollectDeclared(const std::vector<AarResources>& libs) {
 }
 
 // R.txt 全部行的并集键（(类型, 名) → 首个来源库），不含 styleable
-// int 行（索引行不是独立资源）。
+// int 行（索引行不是独立资源）。app 自有资源（D-INT-121）的 (类型, 名)
+// 同样进键集（不伪造 R.txt 行，但键本身即充当 1:1 检查的行），
+// 否则 app 图标文件会在反向检查里报“无对应 R.txt 行”。
 std::map<std::pair<std::string, std::string>, std::string> CollectRowKeys(
-    const std::vector<AarResources>& libs) {
+    const std::vector<AarResources>& libs,
+    const std::vector<AppResource>& app) {
   std::map<std::pair<std::string, std::string>, std::string> rows;
+  for (const AppResource& a : app) {
+    if (!IsResourceType(a.type)) continue;
+    auto key = std::make_pair(a.type, a.name);
+    if (rows.find(key) == rows.end()) rows[key] = "应用资源";
+  }
   for (const AarResources& lib : libs) {
     for (const ResourceEntry& e : lib.rtable.entries) {
       if (!IsResourceType(e.type)) continue;
@@ -393,6 +420,22 @@ std::map<uint32_t, std::string> StyleableIndexMap(
 
 }  // namespace
 
+void ResourcePool::AddAppResource(const std::string& type,
+                                  const std::string& name,
+                                  std::vector<ResFileEntry> files) {
+  for (AppResource& a : app_resources_) {
+    if (a.type == type && a.name == name) {
+      a.files = std::move(files);  // 同 (type, name) 唯一，后调覆盖先调
+      return;
+    }
+  }
+  AppResource a;
+  a.type = type;
+  a.name = name;
+  a.files = std::move(files);
+  app_resources_.push_back(std::move(a));
+}
+
 bool ResourcePool::BuildTables(const std::vector<AarResources>& libs,
                                Diagnostics& /*diags*/) {
   libs_ = libs;
@@ -414,6 +457,27 @@ bool ResourcePool::BuildTables(const std::vector<AarResources>& libs,
     std::string styleable;
   };
   std::vector<PendingArray> pending;
+
+  // D-INT-121：app 自有资源先播种（排首位、app 优先）。同 (type, name)
+  // 的库行随后被 index_ 命中而跳过，app 于是胜出。
+  for (const AppResource& app : app_resources_) {
+    if (!IsResourceType(app.type)) continue;  // 白名单外跳过（与 R.txt 同款）
+    std::string key = app.type + '\0' + app.name;
+    if (index_.find(key) != index_.end()) continue;
+    FinalResource f;
+    f.type = app.type;
+    f.name = app.name;
+    f.is_app = true;
+    f.winner_library = std::numeric_limits<size_t>::max();  // app，无对应库
+    f.winner_aar = "";
+    if (type_ids.find(f.type) == type_ids.end())
+      type_ids[f.type] = static_cast<uint32_t>(type_ids.size()) + 1;
+    uint32_t tid = type_ids[f.type];
+    uint32_t idx = entry_index[f.type]++;
+    f.final_id = 0x7f000000u | (tid << 16) | idx;
+    index_[key] = finals_.size();
+    finals_.push_back(std::move(f));
+  }
 
   for (size_t li = 0; li < libs_.size(); ++li) {
     const AarResources& lib = libs_[li];
@@ -496,9 +560,9 @@ bool ResourcePool::BuildTables(const std::vector<AarResources>& libs,
 
 ResourcePool::CorrespondenceMisses ResourcePool::ComputeMisses() const {
   CorrespondenceMisses misses;
-  DeclaredSets declared = CollectDeclared(libs_);
+  DeclaredSets declared = CollectDeclared(libs_, app_resources_);
   std::map<std::pair<std::string, std::string>, std::string> rows =
-      CollectRowKeys(libs_);
+      CollectRowKeys(libs_, app_resources_);
   std::map<std::string, std::map<std::string, uint32_t>> styleable_idx =
       CollectStyleableIndexes(libs_);
 
@@ -724,6 +788,14 @@ std::vector<FinalResource> ResourcePool::LibrarySymbols(
 std::vector<ResFileEntry> ResourcePool::PackagedResFiles() const {
   std::vector<ResFileEntry> out;
   std::set<std::string> seen;
+  // D-INT-121：app 自有资源先行（同路径时 app 胜出，首个胜出）。
+  for (const AppResource& app : app_resources_) {
+    for (const ResFileEntry& f : app.files) {
+      if (seen.find(f.path) != seen.end()) continue;
+      seen.insert(f.path);
+      out.push_back(f);
+    }
+  }
   for (const AarResources& lib : libs_) {
     if (!lib.packaged) continue;
     for (const ResFileEntry& f : lib.res_files) {
