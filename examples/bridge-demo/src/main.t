@@ -310,9 +310,9 @@
         测量屏幕()
         // 第 3 件：步骤页顶栏是发送广播按钮——点按落进顶栏即发广播，
         // 不推进轮换、不跑 V-E4 复查与取消分支。坐标分发，不走 JS 桥：
-        // WebView 收不到触摸 DOWN（void 处理函数返回值未指定，载体
-        // 跳过 super.dispatchTouchEvent），HTML 按钮的点按永远触发
-        // 不了。坐标系（D-INT-108）：载体 dispatchTouchEvent 里
+        // 顶栏 div 本身无 JS 点按处理（D-INT-119：D-INT-118 后触摸已
+        // 按订阅透传到 WebView，但栏上无 onclick，仍须坐标分发）。
+        // 坐标系（D-INT-108）：载体 dispatchTouchEvent 里
         // MotionEvent 的 getX/getY 是窗口坐标（相对 DecorView 左
         // 上），不随 WebView 的 setTranslationY 变；屏高是 WebView
         // 布局高（也不随下移变），本事件刚量的屏高与触摸坐标同系。
