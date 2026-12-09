@@ -2082,8 +2082,9 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(badge->registers_size == 16);
     CHECK(badge->ins_size == 1);
     CHECK(badge->outs_size == 5);
-    CHECK(badge->code.size() == 373);
-    if (badge->code.size() == 373) {
+    CHECK(badge->code.size() == 382);  // 面板 LayoutParams 补 16dp
+    // 右/下 margin：dp_px 5 码元 + 2 × iput 4 码元（+9）。
+    if (badge->code.size() == 382) {
       CHECK(badge->code[0] == 0x106e);   // invoke-virtual {v15} getResources
       CHECK(badge->code[3] == 0x040c);   // move-result-object v4
       CHECK(badge->code[8] == 0x4552);   // iget v5, v4 density
@@ -2100,11 +2101,11 @@ static void test_activity_carrier_super_and_wrappers() {
       CHECK(badge->code[56] == 0x206e);  // invoke-virtual setOnClickListener
       CHECK(badge->code[93] == 0xF95b);  // iput-object v9, v15 __td_dbg_ribbon_sv（D-INT-115）
       CHECK(badge->code[123] == 0x206e);  // invoke-virtual setVisibility（面板初态 GONE；fixup 在 124）
-      CHECK(badge->code[146] == 0xF65b);  // iput-object v6, v15 __td_dbg_panel_sv（D-INT-115）
-      CHECK(badge->code[369] == 0x206e);  // invoke-virtual postFrameCallback（fixup 在 370）
-      CHECK(badge->code[372] == 0x000e);  // return-void（末尾，单出口）
+      CHECK(badge->code[155] == 0xF65b);  // iput-object v6, v15 __td_dbg_panel_sv（D-INT-115；+9）
+      CHECK(badge->code[378] == 0x206e);  // invoke-virtual postFrameCallback（fixup 在 379；+9）
+      CHECK(badge->code[381] == 0x000e);  // return-void（末尾，单出口；+9）
     }
-    CHECK(badge->ref_fixups.size() == 103);
+    CHECK(badge->ref_fixups.size() == 105);  // +2：rightMargin/bottomMargin
     // 密度与视口 + 密度字段。
     const DexRefFixup* f_den = find_fixup(*badge, 15);
     CHECK(f_den != nullptr && f_den->kind == DexRefFixup::Kind::Field &&
@@ -2182,8 +2183,9 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(f_vis != nullptr && f_vis->kind == DexRefFixup::Kind::Method &&
           f_vis->class_desc == "Landroid/view/View;" &&
           f_vis->name == "setVisibility" && f_vis->proto == "(I)V");
-    // 两块 View 都经 ViewGroup.addView 加进 decor view。
-    for (uint32_t off : {91u, 144u}) {
+    // 两块 View 都经 ViewGroup.addView 加进 decor view（面板的
+    // addView 在 margin 写入之后，+9）。
+    for (uint32_t off : {91u, 153u}) {
       const DexRefFixup* f_add = find_fixup(*badge, off);
       CHECK(f_add != nullptr && f_add->kind == DexRefFixup::Kind::Method &&
             f_add->class_desc == "Landroid/view/ViewGroup;" &&
@@ -2195,41 +2197,41 @@ static void test_activity_carrier_super_and_wrappers() {
     // setTypeface + setTextSize + 颜色）存字段；无 native 接线
     // （nativeOnDebugSetup / nativeOnDebugIsExpanded 已删，初态恒
     // 收起）——只剩帧回调挂接。
-    for (uint32_t off : {151u, 179u, 196u, 224u, 254u, 278u, 306u, 336u}) {
+    for (uint32_t off : {160u, 188u, 205u, 233u, 263u, 287u, 315u, 345u}) {
       const DexRefFixup* f_paint = find_fixup(*badge, off);
       CHECK(f_paint != nullptr &&
             f_paint->kind == DexRefFixup::Kind::Type &&
             f_paint->value == "Landroid/graphics/Paint;");
     }
-    const DexRefFixup* f_paint_init = find_fixup(*badge, 153);
+    const DexRefFixup* f_paint_init = find_fixup(*badge, 162);
     CHECK(f_paint_init != nullptr &&
           f_paint_init->kind == DexRefFixup::Kind::Method &&
           f_paint_init->class_desc == "Landroid/graphics/Paint;" &&
           f_paint_init->name == "<init>" && f_paint_init->proto == "()V");
-    const DexRefFixup* f_aa = find_fixup(*badge, 157);
+    const DexRefFixup* f_aa = find_fixup(*badge, 166);
     CHECK(f_aa != nullptr && f_aa->kind == DexRefFixup::Kind::Method &&
           f_aa->class_desc == "Landroid/graphics/Paint;" &&
           f_aa->name == "setAntiAlias" && f_aa->proto == "(Z)V");
-    const DexRefFixup* f_tf = find_fixup(*badge, 162);
+    const DexRefFixup* f_tf = find_fixup(*badge, 171);
     CHECK(f_tf != nullptr && f_tf->kind == DexRefFixup::Kind::Method &&
           f_tf->class_desc == "Landroid/graphics/Paint;" &&
           f_tf->name == "setTypeface" &&
           f_tf->proto == "(Landroid/graphics/Typeface;)"
                           "Landroid/graphics/Typeface;");
-    const DexRefFixup* f_ts = find_fixup(*badge, 170);
+    const DexRefFixup* f_ts = find_fixup(*badge, 179);
     CHECK(f_ts != nullptr && f_ts->kind == DexRefFixup::Kind::Method &&
           f_ts->class_desc == "Landroid/graphics/Paint;" &&
           f_ts->name == "setTextSize" && f_ts->proto == "(F)V");
-    const DexRefFixup* f_pc = find_fixup(*badge, 174);
+    const DexRefFixup* f_pc = find_fixup(*badge, 183);
     CHECK(f_pc != nullptr && f_pc->kind == DexRefFixup::Kind::Method &&
           f_pc->class_desc == "Landroid/graphics/Paint;" &&
           f_pc->name == "setColor" && f_pc->proto == "(I)V");
-    const DexRefFixup* f_prt = find_fixup(*badge, 177);
+    const DexRefFixup* f_prt = find_fixup(*badge, 186);
     CHECK(f_prt != nullptr && f_prt->kind == DexRefFixup::Kind::Field &&
           f_prt->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_prt->name == "__td_dbg_paint_ribbon_text" &&
           f_prt->proto == "Landroid/graphics/Paint;");
-    const DexRefFixup* f_post = find_fixup(*badge, 370);
+    const DexRefFixup* f_post = find_fixup(*badge, 379);
     CHECK(f_post != nullptr && f_post->kind == DexRefFixup::Kind::Method &&
           f_post->class_desc == "Landroid/view/Choreographer;" &&
           f_post->name == "postFrameCallback" &&
@@ -2241,11 +2243,22 @@ static void test_activity_carrier_super_and_wrappers() {
           f_rsv->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_rsv->name == "__td_dbg_ribbon_sv" &&
           f_rsv->proto == "Landroid/view/SurfaceView;");
-    const DexRefFixup* f_psv = find_fixup(*badge, 147);
+    const DexRefFixup* f_psv = find_fixup(*badge, 156);
     CHECK(f_psv != nullptr && f_psv->kind == DexRefFixup::Kind::Field &&
           f_psv->class_desc == "Lcom/example/demo/TieDirectActivity;" &&
           f_psv->name == "__td_dbg_panel_sv" &&
           f_psv->proto == "Landroid/view/SurfaceView;");
+    // H-9（面板外观）：面板 LayoutParams 的右/下 margin 各 16dp，
+    // 在 addView 之前写（fixup 149/151；dp→px 的 const 16.0f 在
+    // 其前）。margin 全 0 的旧版（贴边）在此失败。
+    const DexRefFixup* f_mr = find_fixup(*badge, 149);
+    CHECK(f_mr != nullptr && f_mr->kind == DexRefFixup::Kind::Field &&
+          f_mr->class_desc == "Landroid/view/ViewGroup$MarginLayoutParams;" &&
+          f_mr->name == "rightMargin" && f_mr->proto == "I");
+    const DexRefFixup* f_mb = find_fixup(*badge, 151);
+    CHECK(f_mb != nullptr && f_mb->kind == DexRefFixup::Kind::Field &&
+          f_mb->class_desc == "Landroid/view/ViewGroup$MarginLayoutParams;" &&
+          f_mb->name == "bottomMargin" && f_mb->proto == "I");
     // 负面对照（Dialog 版残留）：D-INT-115 起 setupDebugSurface
     // 里无字符串引用（状态栏三串已随 getIdentifier 读法删掉；
     // S4-SF 起 DEBUG/标题/FPS 等文字在 DEX 侧系统字体绘制里，
@@ -2773,8 +2786,10 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(panel->access_flags == 0x2);  // PRIVATE
     CHECK(panel->registers_size == 32);
     CHECK(panel->ins_size == 3);
-    CHECK(panel->outs_size == 6);
-    CHECK(panel->code.size() == 715);
+    CHECK(panel->outs_size == 8);  // drawRoundRect 为 8 参 range 调用
+    CHECK(panel->code.size() == 752);  // 面板底改圆角卡片：旧 6 码元
+    // → 清透明 6 + 溢出/恢复 8 + 密度/半径算术 10 + 画笔设色 8 +
+    // 0.0f/右/ry 7 + drawRoundRect 3 = 43（+37）。
     auto fixup_off = [&](const char* name, size_t nth) -> int {
       size_t n = 0;
       for (const DexRefFixup& f : panel->ref_fixups) {
@@ -2806,7 +2821,7 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(has_branch);
     // 四卡 + 脚注的绘制调用：5 次 drawRect（绿点 1 + 四卡 4）+
     // 15 次 drawText（标题 1 + LIVE 1 + 四卡 × 3 标签/值/说明 +
-    // 脚注 1）+ 1 次 drawColor（面板底）。
+    // 脚注 1）+ 1 次 drawColor（清透明）+ 1 次 drawRoundRect（面板底）。
     size_t n_rect = 0, n_text = 0, n_color = 0;
     for (const DexRefFixup& f : panel->ref_fixups) {
       if (f.name == "drawRect") ++n_rect;
@@ -2815,7 +2830,36 @@ static void test_activity_carrier_super_and_wrappers() {
     }
     CHECK(n_rect == 5);  // 绿点 1 + 四卡 4
     CHECK(n_text == 15);  // 标题 1 + LIVE 1 + 四卡 × 3 + 脚注 1
-    CHECK(n_color == 1);
+    CHECK(n_color == 1);  // 清透明 1 次（面板底已改 drawRoundRect）
+    // H-9（面板外观·圆角卡片）：面板底是 drawRoundRect（1 次，
+    // 7 参 + this = 8 寄存器 range 调用）而非 drawRect；先
+    // drawColor(0, PorterDuff.Mode.CLEAR) 清透明、再画圆角（清在
+    // 前）。旧直角版（1 参 drawColor、无 drawRoundRect、无 CLEAR）
+    // 在此失败。
+    size_t n_round = 0;
+    bool has_clear_field = false;
+    const DexRefFixup* f_round = nullptr;
+    const DexRefFixup* f_clear = nullptr;
+    for (const DexRefFixup& f : panel->ref_fixups) {
+      if (f.name == "drawRoundRect") {
+        ++n_round;
+        f_round = &f;
+        CHECK(f.proto == "(FFFFFFLandroid/graphics/Paint;)V");
+      }
+      if (f.name == "drawColor") {
+        // 唯一的 drawColor 是 2 参清透明；1 参旧版已删。
+        CHECK(f.proto == "(ILandroid/graphics/PorterDuff$Mode;)V");
+        f_clear = &f;
+      }
+      if (f.name == "CLEAR" &&
+          f.class_desc == "Landroid/graphics/PorterDuff$Mode;")
+        has_clear_field = true;
+    }
+    CHECK(n_round == 1);
+    CHECK(has_clear_field);
+    CHECK(f_round != nullptr && f_clear != nullptr);
+    if (f_round != nullptr && f_clear != nullptr)
+      CHECK(f_clear->code_offset < f_round->code_offset);
     // 卡标签串逐字在 DEX 里。
     for (const char* s : {"FPS", "FRAME", "BLIT", "CMDS", "LIVE",
                           "TieDirect Performance", "Idle", "Frames/s",
@@ -2841,8 +2885,8 @@ static void test_activity_carrier_super_and_wrappers() {
       CHECK(f.name != "save" && f.name != "rotate" &&
             f.name != "restore");
     }
-    if (panel->code.size() == 715) {
-      CHECK(panel->code[714] == 0x000e);  // return-void（末尾，单出口）
+    if (panel->code.size() == 752) {
+      CHECK(panel->code[751] == 0x000e);  // return-void（末尾，单出口）
     }
   }
   // H-5：5 行诊断格式串逐字在 DEX 里（onClick/surface 三回调/
