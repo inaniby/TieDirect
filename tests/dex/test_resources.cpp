@@ -514,8 +514,10 @@ int main() {
     //    + S4-SF 的 25 个 debug 字段 + setup 读的 4 个 DisplayMetrics
     //    字段（density/widthPixels/heightPixels/scaledDensity）+
     //    Paint$FontMetrics.ascent/descent + Typeface.DEFAULT/
-    //    DEFAULT_BOLD + TextUtils$TruncateAt.END = 42，计入 §5.2
-    //    字段引用计数；活动锚点另有 69 个方法引用——
+    //    DEFAULT_BOLD + TextUtils$TruncateAt.END + 面板圆角卡片的 3 个
+    //    （PorterDuff$Mode.CLEAR + ViewGroup$MarginLayoutParams
+    //    .rightMargin/.bottomMargin）= 45，计入 §5.2
+    //    字段引用计数；活动锚点另有 70 个方法引用——
     //    第 4 阶段 C13：+ nativeOnTaskEvent；S4-CF-N2 (a)：+ 4，
     //    原生 onCreate 包装——自身 onCreate、super NativeActivity
     //    .onCreate、Activity.getWindow、Window.takeSurface；
@@ -531,10 +533,11 @@ int main() {
     //    dispatch 探针 native 声明 +1；S4-SF：+ 16——7 个旧 debug
     //    native 删（-7）、nativeOnDebugLog +1、2 个绘制方法 +2、
     //    Canvas/Paint/Typeface/TextUtils/TextPaint/String.format/
-    //    Integer 等平台方法引用净增 +20。
-    CHECK_MSG(rc.field_ids_size == 42, "r-classes: field_ids == 42");
-    CHECK_MSG(dex.field_ref_count == 42, "r-classes: field_ref_count == 42");
-    CHECK_MSG(dex.method_ref_count == 69, "r-classes: method_ref_count == 69");
+    //    Integer 等平台方法引用净增 +20；面板圆角卡片：+1——
+    //    drawRoundRect +1、drawColor 2-arg +1、1-arg −1。
+    CHECK_MSG(rc.field_ids_size == 45, "r-classes: field_ids == 45");
+    CHECK_MSG(dex.field_ref_count == 45, "r-classes: field_ref_count == 45");
+    CHECK_MSG(dex.method_ref_count == 70, "r-classes: method_ref_count == 70");
     // 4. 两次构建逐字节一致（确定性）。
     Diagnostics diags2;
     DexFile dex2 = emit_with_pool(make_pool(), diags2);
