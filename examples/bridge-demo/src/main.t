@@ -1,8 +1,10 @@
 // tiedirect:language=zh
 // 第 4 阶段事件 → 任务桥演示工程（E10）。
-// 点按屏幕轮换演示，每 7 次一轮：第 1 次 V-E1 等按键、第 2 次 V-E2
+// 点按屏幕轮换演示，每 8 次一轮：第 1 次 V-E1 等按键、第 2 次 V-E2
 // 等触摸、第 3 次 V-E3 等广播、第 4 次 V-E4 等加载、第 5 次 V-E5
-// 取消、第 6 次 V-E6 等两次按键、第 7 次 V-E7 共存演示。V-E5 开始
+// 取消、第 6 次 V-E6 等两次按键、第 7 次 V-E7 共存演示、第 8 次
+// V-B2 等按键后退出（挂起桥等待者，按 BACK 退出，销毁时等待者以
+// 通用码 1 失败，见第二批小修补设计稿 §6.2）。V-E5 开始
 // 后，下一次点按是取消（不计轮换）；V-E4 的失败复查行在下一次点
 // 按时先打印（仿 coro-demo 取消传播复查行），再跑当轮演示。
 // 整数没有转文本的路（见 code-a-demo 注“整数转文本无现成路，逐值
@@ -31,6 +33,11 @@
 //   V-E7：点按到第 7 次 → 见“桥共存演示 按音量下键”；按音量下键 →
 //     先见“事件：按键按下 25”，再见“桥按键按下 25”，且系统音量界面
 //     仍出现（桥不消费事件）。
+//   V-B2：点按到第 8 次 → 见“桥等按键后退出 按 BACK 退出，重进读 log”
+//     与小页“等按键后退出”；按 BACK 退出 → 重进后读 test-log，见
+//     “bridge waiters failed on destroy: count=1 code=1”；无崩溃。
+//     BACK 不触发按键事件（两载体皆然），等待者留在销毁时失败，不
+//     会被 BACK 先完成。
 包名 示例.桥接演示
 
 导入 结绳.安卓
@@ -105,6 +112,7 @@
             else if (第几 == 4) wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}%23bar{position:fixed;top:0;left:0;right:0;height:15vh;background:%231565c0;color:%23fff;text-align:center;line-height:15vh;font-size:34px}%23list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid %23ccc}.s:target{background:%23fff3cd;border-left-color:%23f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s4");
             else if (第几 == 5) wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}%23bar{position:fixed;top:0;left:0;right:0;height:15vh;background:%231565c0;color:%23fff;text-align:center;line-height:15vh;font-size:34px}%23list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid %23ccc}.s:target{background:%23fff3cd;border-left-color:%23f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s5");
             else if (第几 == 6) wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}%23bar{position:fixed;top:0;left:0;right:0;height:15vh;background:%231565c0;color:%23fff;text-align:center;line-height:15vh;font-size:34px}%23list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid %23ccc}.s:target{background:%23fff3cd;border-left-color:%23f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s6");
+            else if (第几 == 8) wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:26px;line-height:1.5;padding:20px}h1{font-size:34px}</style><h1>等按键后退出</h1><p>已挂起等按键等待者</p><p>按 BACK 退出，重进读 log</p><p>过：bridge waiters failed on destroy: count=1 code=1</p>");
             else wv.loadUrl("data:text/html,<meta name=viewport content=width=device-width,initial-scale=1><style>body{margin:0;font-size:22px;line-height:1.4}%23bar{position:fixed;top:0;left:0;right:0;height:15vh;background:%231565c0;color:%23fff;text-align:center;line-height:15vh;font-size:34px}%23list{margin-top:15vh;padding:6px 10px}.s{padding:8px;margin:6px 0;border-left:6px solid %23ccc}.s:target{background:%23fff3cd;border-left-color:%23f0ad4e}</style><div id=bar>发送广播</div><div id=list><div class=s id=s1><b>1 等按键</b><br>点按后按音量下键，先见事件行，再见桥行</div><div class=s id=s2><b>2 等触摸</b><br>点按后，再点左上区，见精确坐标与左上区</div><div class=s id=s3><b>3 等广播</b><br>点顶部发送广播，见收到广播</div><div class=s id=s4><b>4 等加载</b><br>点按后见加载成功与失败行，再点按见复查行</div><div class=s id=s5><b>5 取消</b><br>点按后见取消演示，再点按见已取消，按键只见事件行</div><div class=s id=s6><b>6 等两次按键</b><br>点按后见两行等按键中，按一次音量下键见两行桥按键按下</div><div class=s id=s7><b>7 共存</b><br>点按后按音量下键，先见事件行，再见桥行，音量界面出现</div></div>#s7");
         @end
     结束 方法
@@ -165,7 +173,7 @@
             wvView.requestApplyInsets();
         @end
         加载步骤页(1)
-        文本.输出("桥接演示：点按屏幕轮换演示，7 次一轮：1 等按键、2 等触摸、3 等广播、4 等加载、5 取消、6 等两次按键、7 共存")
+        文本.输出("桥接演示：点按屏幕轮换演示，8 次一轮：1 等按键、2 等触摸、3 等广播、4 等加载、5 取消、6 等两次按键、7 共存、8 等按键后退出")
     结束 事件
 
     // V-E1 / V-E5 / V-E6 / V-E7 共用：等下一次按键按下（设计稿 §3.1）。
@@ -278,6 +286,26 @@
         等一次按键()
     结束 方法
 
+    // V-B2（第二批小修补）：等按键后退出——挂起一次按键桥等待者，
+    // 按 BACK 退出时销毁使等待者以通用码 1 失败（修补 1 映射层），
+    // log 见“bridge waiters failed on destroy: count=1 code=1”。
+    // BACK 不触发按键事件（两载体皆然），等待者不会被 BACK 先完成。
+    // 若先按了音量键，等待者正常完成（同 等一次按键 口径），不走
+    // 销毁失败路。
+    @异步方法
+    方法 等一次按键后退出()
+        文本.输出("桥等按键后退出 按 BACK 退出，重进读 log")
+        本对象.按键桥任务 = 下一次按键按下()
+        变量 码: 整数 = 等待 本对象.按键桥任务
+        如果 码 == 25 则
+            文本.输出("桥按键按下 25")
+        否则 码 == 24 则
+            文本.输出("桥按键按下 24")
+        否则
+            文本.输出("桥按键按下 其它键")
+        结束 如果
+    结束 方法
+
     事件 桥接演示:触摸按下(x: 整数, y: 整数)
         测量屏幕()
         // 第 3 件：步骤页顶栏是发送广播按钮——点按落进顶栏即发广播，
@@ -330,7 +358,7 @@
             本对象.取消演示运行中 = 假
         否则
             本对象.点按次数 = 本对象.点按次数 + 1
-            变量 第几: 整数 = ((本对象.点按次数 - 1) % 7) + 1
+            变量 第几: 整数 = ((本对象.点按次数 - 1) % 8) + 1
             // 步骤页高亮切步：V-E4 当步跳过（随后加载正常页会顶掉
             // 本次导航）；失败等待者未完成时跳过（切回是跨文档导航，
             // 其 page-finished 会把失败等待者误完成为成功，下次轮
@@ -361,8 +389,10 @@
                 开始取消演示()
             否则 第几 == 6 则
                 等两次按键()
-            否则
+            否则 第几 == 7 则
                 共存演示()
+            否则
+                等一次按键后退出()
             结束 如果
         结束 如果
     结束 事件
