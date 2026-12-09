@@ -4457,6 +4457,27 @@ const Type* Sema::check_field_access(FieldAccessExpr& e, Ctx& ctx) {
   return expr_type(&e);
 }
 
+// B2-E10：从表达式读整数字面量值——声明里的默认 -1 解析为
+// UnaryExpr("-", IntLiteral(1))，不是 IntLiteral(-1)；请求码
+// 校验（TD-F-516）只认 IntLiteral 时，省略请求码的调用（默认 -1）
+// 会误报。显式 -1 与变量/表达式仍按原规则处理：只有字面量 -1
+// 或 0–65535 的字面量才通过。
+static std::optional<long long> int_literal_value(const AstExpr* e) {
+  if (e == nullptr) return std::nullopt;
+  if (const auto* lit = dynamic_cast<const IntLiteral*>(e)) {
+    return lit->value;
+  }
+  if (const auto* un = dynamic_cast<const UnaryExpr*>(e)) {
+    if (!un->is_postfix && un->op == "-") {
+      if (const auto* inner =
+              dynamic_cast<const IntLiteral*>(un->operand)) {
+        return -inner->value;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
   if (e.callee == nullptr) return nullptr;
   // 第 4 阶段 C9 (D-68)：取走外层期望类型（供本次重载决议用）并清掉——
@@ -4799,15 +4820,18 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
           int code = -1;
           bool code_ok = false;
           if (e.filled_args.size() > 1 && e.filled_args[1] != nullptr) {
-            if (const auto* lit =
-                    dynamic_cast<const IntLiteral*>(e.filled_args[1])) {
-              if (lit->value == -1) {
+            // B2-E10：默认 -1 是 UnaryExpr("-", 1)，须经
+            // int_literal_value 读值（只认 IntLiteral 时省略调用误报）。
+            std::optional<long long> v =
+                int_literal_value(e.filled_args[1]);
+            if (v.has_value()) {
+              if (*v == -1) {
                 code = next_activity_request_code_++;
                 if (next_activity_request_code_ > 65535)
                   next_activity_request_code_ = 1;
                 code_ok = true;
-              } else if (lit->value >= 0 && lit->value <= 65535) {
-                code = static_cast<int>(lit->value);
+              } else if (*v >= 0 && *v <= 65535) {
+                code = static_cast<int>(*v);
                 code_ok = true;
               }
             }
@@ -4840,15 +4864,18 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
           int code = -1;
           bool code_ok = false;
           if (e.filled_args.size() > 1 && e.filled_args[1] != nullptr) {
-            if (const auto* lit =
-                    dynamic_cast<const IntLiteral*>(e.filled_args[1])) {
-              if (lit->value == -1) {
+            // B2-E10：默认 -1 是 UnaryExpr("-", 1)，须经
+            // int_literal_value 读值（只认 IntLiteral 时省略调用误报）。
+            std::optional<long long> v =
+                int_literal_value(e.filled_args[1]);
+            if (v.has_value()) {
+              if (*v == -1) {
                 code = next_activity_request_code_++;
                 if (next_activity_request_code_ > 65535)
                   next_activity_request_code_ = 1;
                 code_ok = true;
-              } else if (lit->value >= 0 && lit->value <= 65535) {
-                code = static_cast<int>(lit->value);
+              } else if (*v >= 0 && *v <= 65535) {
+                code = static_cast<int>(*v);
                 code_ok = true;
               }
             }

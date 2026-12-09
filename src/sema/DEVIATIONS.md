@@ -1738,6 +1738,18 @@
   D-72 既有用例），-2 已占（通知频道未建）。注意 `RESULT_OK` =
   -1 与 `TD_TASK_CANCELLED` = -1 同值不同域，测试说明须写清。
 
+- **请求码默认 -1 的一元减号形态**（B2-E10 修法；2026-12-09）：
+  声明里的默认 `-1` 解析为 `UnaryExpr("-", IntLiteral(1))`，不
+  是 `IntLiteral(-1)`；请求码校验（TD-F-516）只认 `IntLiteral`
+  时，省略请求码的调用（默认 -1）会误报。此缺口自第 2 段
+  `启动活动并等待返回` 起就存在（此前调用一律写显式码，未触发），
+  B2-E10 演示接线第一次以省略形态调组合方法才暴露。修法：sema
+  以 `int_literal_value` 读值（字面量 -1 与一元减号 -1 均认作
+  -1），两方法（`启动活动并等待返回` 与 `下一次获得返回数据`）
+  共用；显式 -2/越界/变量仍报 TD-F-516 不变。回归：
+  `test_bridge_batch2_default_code_unary_minus`（默认改写为解析
+  器真实形态后，两路省略调用按调用点分配 1、2）。
+
 ## 接口改动（相对设计草图）
 
 - `Sema(AstCompilationUnit*, const BindingTable&, Diagnostics&)`；

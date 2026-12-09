@@ -2640,6 +2640,72 @@ void test_bridge_batch2_bad_codes() {
   }
 }
 
+void test_bridge_batch2_default_code_unary_minus() {
+  // B2-E10 回归：声明里的默认 -1 解析为 UnaryExpr("-", 1)，不是
+  // IntLiteral(-1)——请求码校验（TD-F-516）只认 IntLiteral 时，
+  // 省略请求码的调用（默认 -1）会误报。修法：sema 以
+  // int_literal_value 读值（字面量 -1 或 UnaryExpr("-", 1) 均认
+  // 作 -1）。本测试把库声明的默认改写为解析器的真实形态（一元减
+  // 号），再以省略形态调两方法：组合方法与第 2 段的
+  // 启动活动并等待返回 都须按调用点分配请求码 1。
+  // 负面对照：把 int_literal_value 临时改回只认 IntLiteral，本测
+  // 试的 setup 断言即失败（两路省略调用均报 TD-F-516）。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  auto* neg_one = b.mk<UnaryExpr>();
+  neg_one->op = "-";
+  neg_one->operand = b.lit(1);
+  neg_one->is_postfix = false;
+  for (ClassDecl* cls : cu_lib->classes) {
+    if (cls->name != "活动") continue;
+    for (AstNode* m : cls->members) {
+      auto* md = dynamic_cast<MethodDecl*>(m);
+      if (md == nullptr) continue;
+      if (md->name != "启动活动并等待返回" &&
+          md->name != "下一次获得返回数据")
+        continue;
+      // 两方法各有重载（组合方法另有 3 参超时形态）：只改第 2 形参
+      // 名为“请求码”的那一项（默认 -1 的位置）。
+      if (md->params.size() < 2 || md->params[1].name != "请求码")
+        continue;
+      md->params[1].default_expr = neg_one;
+    }
+  }
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("意图", b.tref("Intent")));
+  auto* start = b.call(nullptr, "启动活动并等待返回", {b.ident("意图")});
+  body.push_back(b.expr_stmt(start));
+  auto* ar0 = b.call(nullptr, "下一次获得返回数据", {b.ident("意图")});
+  body.push_back(b.var_decl("r0", task_tref(b, "返回数据结果"), ar0));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_batch2_unary_default_setup",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  // 两路省略调用按调用点顺序分配：启动方法先调取 1，组合方法取 2
+  //（next_activity_request_code_ 为两方法共用计数器）。
+  check(start->is_builtin_call &&
+            start->builtin_name == "td_start_activity_for_result" &&
+            start->builtin_request_code == 1 &&
+            start->filled_args.size() == 1,
+        "bridge_batch2_unary_default_start",
+        "start_activity default -1 not allocated as 1");
+  check(ar0->is_builtin_call &&
+            ar0->builtin_name == "td_bridge_next_activity_result" &&
+            ar0->builtin_request_code == 2 && ar0->filled_args.size() == 2,
+        "bridge_batch2_unary_default_combo",
+        "combo default -1 not allocated as 2");
+  const auto* ar0_code =
+      dynamic_cast<const IntLiteral*>(ar0->filled_args[1]);
+  check(ar0_code != nullptr && ar0_code->value == 2,
+        "bridge_batch2_unary_default_code_literal",
+        "filled_args[1] is not the allocated code literal 2");
+}
+
 void test_bridge_batch2_non_activity_301() {
   // E2 负向：新桥方法只在活动子类上可用；非活动对象上调报 TD-F-301
   //（方法未找到；设计稿 §3.1，不新增诊断码）。
@@ -5926,6 +5992,7 @@ int main() {
   test_bridge_next_builtin_names();
   test_bridge_batch2_builtin_names();  // 桥第二批 E2：4 新方法 + 10 超时重载
   test_bridge_batch2_bad_codes();      // 桥第二批 E2：组合请求码 TD-F-516
+  test_bridge_batch2_default_code_unary_minus();  // B2-E10：默认 -1 一元减号形态
   test_bridge_batch2_non_activity_301();  // 桥第二批 E2：非活动对象 TD-F-301
   test_bridge_next_broadcast_non_text_arg_302();
   test_bridge_await_outside_async_304();  // 第 4 阶段 E9：桥误用报 TD-F-304

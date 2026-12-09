@@ -32,6 +32,7 @@ CODE_A_DEMO = os.path.join(REPO, "examples", "code-a-demo")
 BRIDGE_DEMO = os.path.join(REPO, "examples", "bridge-demo")
 BRIDGE2_DEMO = os.path.join(REPO, "examples", "bridge2-demo")
 TTS_DEMO = os.path.join(REPO, "examples", "tts-demo")
+OVERLAY_DEMO = os.path.join(REPO, "examples", "overlay-demo")
 D75_DEMO = os.path.join(REPO, "examples", "d75-demo")
 TASKGROUP_DEMO = os.path.join(REPO, "examples", "taskgroup-demo")
 NOTIFY_DEMO = os.path.join(REPO, "examples", "notify-demo")
@@ -922,19 +923,25 @@ def check_bridge2_demo(work):
     # 断言与 check_bridge_demo 同款：build-apk --carrier activity
     # 退出 0；APK 存在且 verify-apk 通过；apksigner v2/v3 均为 true；
     # DEX 字符串表与方法表不含任何桥相关名（BRIDGE_FORBIDDEN 反向
-    # 断言）；DEX 的 native 方法集相对三演示并集基线无新增；
+    # 断言）；DEX 的 native 方法集相对四演示并集基线无新增；
     # nativeOnTaskEvent（C13 既有入口）须在场。
-    # 基线三演示（E8-FIX 同款推理再推一格）：bridge2-demo 为覆盖
+    # 基线四演示（E8-FIX 同款推理再推一格）：bridge2-demo 为覆盖
     # V-E10/V-E13 在创建完毕建 TextToSpeech + TieDirectTtsInitListener，
     # 该引用触发第 3 段 W6 的 TTS 监听器转发方法 nativeOnTtsInit
     # (JI)V——任一建 TTS 监听器的演示都会相对“webview + permission”
-    # 基线多出这一个 W6 转发方法，不是桥新增的入口。故基线取
-    # webview-demo（Activity/WebView 路径）与 permission-demo
-    # （广播接收器路径）与 tts-demo（TTS 监听器路径）三演示 native
-    # 方法集的并集：桥真正新增的 native 方法不会在任一不含桥的演示
-    # 里出现，仍会被本断言捕获。比较键取 (方法名, 原型)，不取声明类。
+    # 基线多出这一个 W6 转发方法，不是桥新增的入口。B2-E10 接线后
+    # bridge2-demo 又在第 2 步懒建悬浮窗（TieDirectOverlayListener），
+    # 同理触发 W6 的悬浮窗监听器转发方法 nativeOnOverlayTouch
+    # (JLandroid/view/View;Landroid/view/MotionEvent;)Z——任一建悬
+    # 浮窗监听器的演示都会多出这一个 W6 转发方法，也不是桥新增的入
+    # 口。故基线取 webview-demo（Activity/WebView 路径）与
+    # permission-demo（广播接收器路径）与 tts-demo（TTS 监听器路径）
+    # 与 overlay-demo（悬浮窗监听器路径）四演示 native 方法集的并
+    # 集：桥真正新增的 native 方法不会在任一不含桥的演示里出现，仍
+    # 会被本断言捕获。比较键取 (方法名, 原型)，不取声明类。
     # tts-demo 按默认载体构建（与 permission-demo 基线同款）：基线只
     # 取其 DEX 的 native 方法集，载体差异不影响 (方法名, 原型) 键。
+    # overlay-demo 同款（默认载体）。
     print("=== 桥接演示二工程（DEX 零改动验证，B2-E8）===")
     jar = find_android_jar()
     if not jar:
@@ -1074,11 +1081,28 @@ def check_bridge2_demo(work):
         return fail(f"基线 tts-demo APK 读失败：{e}")
     tnative = {(n, pr) for (_c, n, pr, fl) in dex_method_table(tdex)
                if fl & ACC_NATIVE}
-    baseline = wnative | pnative | tnative
+    overlay_out = os.path.join(work, "overlay-out")
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", OVERLAY_DEMO, "--out",
+         overlay_out, "--android-jar", jar],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300, env=env)
+    if p.returncode != 0:
+        return fail(f"基线 overlay-demo build-apk 退出码 {p.returncode}")
+    overlay_apk = os.path.join(overlay_out, "悬浮演示.apk")
+    if not os.path.isfile(overlay_apk):
+        return fail(f"基线 overlay-demo APK 不存在：{overlay_apk}")
+    try:
+        odex = zipfile.ZipFile(overlay_apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"基线 overlay-demo APK 读失败：{e}")
+    onative = {(n, pr) for (_c, n, pr, fl) in dex_method_table(odex)
+               if fl & ACC_NATIVE}
+    baseline = wnative | pnative | tnative | onative
     extra = sorted(native - baseline)
     if extra:
         return fail("bridge2-demo DEX 相对 webview-demo + permission-demo "
-                    f"+ tts-demo 并集基线新增 native 方法：{extra}")
+                    f"+ tts-demo + overlay-demo 并集基线新增 native 方法：{extra}")
     control = sorted((native | {("nativeOnBridgeFake", "(J)V")})
                      - baseline)
     if ("nativeOnBridgeFake", "(J)V") not in control:
@@ -1088,7 +1112,7 @@ def check_bridge2_demo(work):
           f"（预期命中，检查敏感）")
     print(f"bridge2-demo DEX：{len(table)} 个方法，native {len(native)} 个"
           f"（含 nativeOnTaskEvent，无 td_bridge/nativeOnBridge，相对 "
-          f"webview-demo + permission-demo + tts-demo 并集基线无新增 "
+          f"webview-demo + permission-demo + tts-demo + overlay-demo 并集基线无新增 "
           f"native 方法）;apksigner v2/v3 true；.so：{so}")
     return 0
 
