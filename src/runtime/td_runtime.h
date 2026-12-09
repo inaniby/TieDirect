@@ -819,8 +819,12 @@ int32_t td_task_on_ui_thread(void);
 // 覆盖、不 panic——满表是运行期订阅过多，不是编译器 bug；调用方须
 // 使任务以通用码 1 失败，见 td_bridge_next_*）。
 //   td_bridge_register(handle, event_no, filter, task, result_kind,
-//     fail_event_no)：登记一条，1 成功 / 0 满（task 为 NULL 时 0）；
-//     成功时任务记 bridge_registered = 1（E6 终态摘除用）。
+//     fail_event_no, filter_int, alt_success_event)：登记一条，1 成功 /
+//     0 满（task 为 NULL 时 0）；成功时任务记 bridge_registered = 1
+//     （E6 终态摘除用）。filter_int：桥第二批 int32 过滤值（事件 3 取
+//     请求码、事件 12 取目标进度阈值；其余事件不用，传 0）。
+//     alt_success_event：桥第二批第二成功事件号（进度配对：完毕 10；
+//     其余事件不用，传 0）。
 //   td_bridge_lookup(handle, event_no, filter)：按三元组查，返回首
 //     条匹配的任务指针，未登记时 NULL（重复登记时返回首条）。
 //   td_bridge_remove_task(task)：摘掉该任务的全部桥条目并清标志
@@ -832,19 +836,22 @@ int32_t td_task_on_ui_thread(void);
 //     该 handle 的全部桥等待者以通用码 1 失败并摘除，其它 handle
 //     的等待者不受影响；只管桥表，不管权限/TTS 任务。
 //   td_bridge_complete(handle, event_no, pack)：E4 完成点（设计稿
-//     §5.4/§5.5；决策 S4-E3 (a)、S4-E6 (a)；E7 成对事件）：按
-//     (handle, event_no) 快照全部匹配等待者（广播须 filter 内容比
-//     对，空/NULL 动作不匹配——E3 已定规则），逐个完成并摘除（一
-//     次性），返回完成数（成功与失败都计入——失败的等待者同样有恢
-//     复段待排空）。成功事件（event_no 与条目的 success_event 相
-//     等）按 result_kind 调 E5 构造器完成任务；失败事件（event_no
-//     与条目的 fail_event 相等，如网页加载失败 11）以失败完成任务：
-//     错误码取失败事件的错误码参数（pack[1]，原样透传，不映射，
-//     R-E7），错误信息取描述参数（pack[2]）；失败事件号为空（0）
-//     的条目只响应成功事件。已终态任务跳过并摘除（§6.1 懒性防线）。
-//     结果按 result_kind 调 E5 构造器（单字段直接位模式）；完成只
-//     入队不执行段，排空由调用点（td_event_fire）条件触发——本函数
-//     内绝不排空（R-E2 两段分离）。
+//     §5.4/§5.5；决策 S4-E3 (a)、S4-E6 (a)；E7 成对事件；桥第二批
+//     §7 三类匹配 + 第二成功事件）：按 (handle, event_no) 快照全部匹
+//     配等待者，逐个完成并摘除（一次性），返回完成数（成功与失败都计
+//     入——失败的等待者同样有恢复段待排空）。匹配分三类：广播须 filter
+//     内容比对（空/NULL 动作不匹配——E3 已定规则）；获得返回数据须
+//     filter_int 与到来的请求码（pack[0]）相等；网页加载进度须到来的
+//     进度（pack[1]）≥ filter_int（未达则条目保留、不完成）。成功事
+//     件（event_no 与条目的 success_event 或 alt_success_event 相等，
+//     如进度配对的完毕 10）按 result_kind 调 E5 构造器完成任务；失
+//     败事件（event_no 与条目的 fail_event 相等，如网页加载失败 11）
+//     以失败完成任务：错误码取失败事件的错误码参数（pack[1]，原样透
+//     传，不映射，R-E7），错误信息取描述参数（pack[2]）；失败事件号
+//     为空（0）的条目只响应成功事件。已终态任务跳过并摘除（§6.1 懒
+//     性防线）。结果按 result_kind 调 E5 构造器（单字段直接位模式）；
+//     完成只入队不执行段，排空由调用点（td_event_fire）条件触发——本
+//     函数内绝不排空（R-E2 两段分离）。
 //   td_bridge_next_key_down / _key_up / _touch_down / _touch_up /
 //     _broadcast / _page_finished / _tts_stop：7 个桥入口（每桥方法
 //     一个 C 入口，入口即知事件号与结果种别；设计稿 §3.3，与
@@ -863,23 +870,31 @@ typedef enum {
   TD_BRIDGE_RESULT_INT = 1,       // 按键按下/抬起：结果即按键码（整数）
   TD_BRIDGE_RESULT_TOUCH = 2,     // 触摸按下/抬起：触摸结果（E5 构造）
   TD_BRIDGE_RESULT_BROADCAST = 3, // 获得广播：广播结果（E5 构造）
-  TD_BRIDGE_RESULT_TEXT = 4       // 网页加载完毕：结果即网址（文本）；
+  TD_BRIDGE_RESULT_TEXT = 4,      // 网页加载完毕：结果即网址（文本）；
                                   // 语音朗读停止：结果即话语编号（文本）
+  // 桥第二批（设计稿 stage4/STAGE4-BRIDGE-BATCH2-DESIGN.md §3.2/
+  // §3.5）：新结果种别。构造器与布局常量是 B2-E5 的事；此处只定种别
+  // 值（B2-E3 的桥表匹配与 B2-E4 的新入口须用）。
+  TD_BRIDGE_RESULT_ACTIVITY_RESULT = 5,  // 获得返回数据：返回数据结果
+  TD_BRIDGE_RESULT_OVERLAY_TOUCH = 6,    // 悬浮窗触摸：悬浮窗触摸结果
+  TD_BRIDGE_RESULT_PROGRESS = 7          // 网页加载进度：网页加载进度
 } TdBridgeResultKind;
 int td_bridge_register(void* handle, int32_t event_no,
                        const TdString* filter, void* task,
-                       int32_t result_kind, int32_t fail_event_no);
+                       int32_t result_kind, int32_t fail_event_no,
+                       int32_t filter_int, int32_t alt_success_event);
 void* td_bridge_lookup(void* handle, int32_t event_no,
                        const TdString* filter);
 void td_bridge_remove_task(void* task);
 int td_bridge_complete(void* handle, int32_t event_no, void* args);
-void* td_bridge_next_key_down(void* handle);
-void* td_bridge_next_key_up(void* handle);
-void* td_bridge_next_touch_down(void* handle);
-void* td_bridge_next_touch_up(void* handle);
-void* td_bridge_next_broadcast(void* handle, const TdString* action);
-void* td_bridge_next_page_finished(void* handle);
-void* td_bridge_next_tts_stop(void* handle);
+void* td_bridge_next_key_down(void* handle, int32_t deadline_ms);
+void* td_bridge_next_key_up(void* handle, int32_t deadline_ms);
+void* td_bridge_next_touch_down(void* handle, int32_t deadline_ms);
+void* td_bridge_next_touch_up(void* handle, int32_t deadline_ms);
+void* td_bridge_next_broadcast(void* handle, const TdString* action,
+                               int32_t deadline_ms);
+void* td_bridge_next_page_finished(void* handle, int32_t deadline_ms);
+void* td_bridge_next_tts_stop(void* handle, int32_t deadline_ms);
 void td_test_reset_bridge(void);
 
 // 第 4 阶段 E5：事件 → 任务桥——结果构造（设计稿 §3.2/§5.3；决策

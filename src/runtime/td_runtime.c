@@ -6727,10 +6727,17 @@ typedef struct {
   void* handle;
   int32_t event_no;
   const TdString* filter;  // 广播动作（借用指针，不持有）；其余事件 NULL
+  // 桥第二批（设计稿 §3.5/§7）：int32 过滤值 filter_int——事件 3
+  // （获得返回数据）取请求码、事件 12（网页加载进度）取目标进度阈
+  // 值；其余事件不用（0）。第二成功事件 alt_success_event——进度配
+  // 对：完毕 10（到达即以 100 完成）；其余事件为 0，只响应
+  // success_event。
+  int32_t filter_int;
   TdTask* task;
   int32_t result_kind;  // TdBridgeResultKind：决定 E4 完成时调 E5 的
                         // 哪个结果构造器（本项只留字段，不构造结果）
   int32_t success_event;  // 监视的成功事件号（本项 = event_no）
+  int32_t alt_success_event;  // 监视的第二成功事件号（本项 = 0）
   int32_t fail_event;     // 监视的失败事件号（成对事件，E7 填；本项 = 0）
   int in_use;
 } TdBridgeEntry;
@@ -6778,7 +6785,8 @@ static void td_bridge_remove_task_locked(TdTask* t) {
 
 int td_bridge_register(void* handle, int32_t event_no,
                        const TdString* filter, void* task,
-                       int32_t result_kind, int32_t fail_event_no) {
+                       int32_t result_kind, int32_t fail_event_no,
+                       int32_t filter_int, int32_t alt_success_event) {
   if (task == NULL) return 0;
   TdTask* t = (TdTask*)task;
   pthread_mutex_lock(&g_td_task_lock);
@@ -6791,9 +6799,11 @@ int td_bridge_register(void* handle, int32_t event_no,
       g_td_bridge_table[i].handle = handle;
       g_td_bridge_table[i].event_no = event_no;
       g_td_bridge_table[i].filter = filter;
+      g_td_bridge_table[i].filter_int = filter_int;
       g_td_bridge_table[i].task = t;
       g_td_bridge_table[i].result_kind = result_kind;
       g_td_bridge_table[i].success_event = event_no;
+      g_td_bridge_table[i].alt_success_event = alt_success_event;
       g_td_bridge_table[i].fail_event = fail_event_no;
       t->bridge_registered = 1;
       pthread_mutex_unlock(&g_td_task_lock);
@@ -6890,6 +6900,9 @@ typedef struct {
   int32_t result_kind;
   int table_index;
   int is_fail;  // E7：本次到达的是该条目的失败事件（fail_event）
+  // 桥第二批：本次到达的是该条目的第二成功事件（alt_success_event，
+  // 如进度配对的完毕 10）——结果构造按配对规则（进度以 100 完成）。
+  int is_alt_success;
 } TdBridgeSnapshot;
 
 // 摘除快照指向的条目（调用方持 g_td_task_lock）：下标处须仍是同一
@@ -6969,21 +6982,45 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
     TdBridgeEntry* e = &g_td_bridge_table[i];
     if (!e->in_use) continue;
     if (e->handle != handle) continue;
-    // E7 成对事件：成功事件号或失败事件号任一匹配即快照；成功与
-    // 失败同号时成功优先（本批无此情形）。
+    // E7 成对事件 + 桥第二批第二成功事件：成功事件号、第二成功事件
+    // 号或失败事件号任一匹配即快照；成功与失败同号时成功优先（本批
+    // 无此情形）；第二成功事件只在 success_event 不匹配时才认（与
+    // success_event 同号的情形不存在，顺序不影响结果）。
     int is_fail = 0;
+    int is_alt_success = 0;
     if (e->success_event == event_no) {
       is_fail = 0;
+    } else if (e->alt_success_event != 0 &&
+               e->alt_success_event == event_no) {
+      is_fail = 0;
+      is_alt_success = 1;
     } else if (e->fail_event != 0 && e->fail_event == event_no) {
       is_fail = 1;
     } else {
       continue;
     }
-    if (!td_bridge_filter_matches(e->filter, query)) continue;
+    // 桥第二批 §7 三类匹配（失败事件不做过滤匹配——失败到达即失败，
+    // 与第一批 E7 同款；第二成功事件也不做阈值过滤——完毕到达即以
+    // 100 完成，与设计 §8 配对规则同款）：
+    //   广播：filter 字符串内容比对（E3 已定规则）；
+    //   获得返回数据（事件 3）：filter_int 须与到来的请求码
+    //     （pack[0]）相等，否则条目保留；
+    //   网页加载进度（事件 12）：到来的进度（pack[1]）须 ≥ filter_int，
+    //     未达则条目保留、不完成（阈值等一次 ≥ N）。
+    if (!is_fail && !is_alt_success) {
+      if (e->event_no == TD_EVENT_ACTIVITY_RESULT) {
+        if (n < 1 || slots[0] != e->filter_int) continue;
+      } else if (e->event_no == TD_EVENT_PAGE_PROGRESS) {
+        if (n < 2 || slots[1] < e->filter_int) continue;
+      } else if (!td_bridge_filter_matches(e->filter, query)) {
+        continue;
+      }
+    }
     snap[snap_count].task = e->task;
     snap[snap_count].result_kind = e->result_kind;
     snap[snap_count].table_index = i;
     snap[snap_count].is_fail = is_fail;
+    snap[snap_count].is_alt_success = is_alt_success;
     ++snap_count;
   }
   pthread_mutex_unlock(&g_td_task_lock);
@@ -7035,6 +7072,9 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
             (const TdString*)(intptr_t)slots[0]);
         break;
       default:
+        // 桥第二批新种别 5/6/7 的构造器与接线是 B2-E5 的事；B2-E3 的
+        // 匹配测试用既有种别（INT）验证匹配本身，此处不提前引用未
+        // 定义的构造器。
         break;
     }
     td_task_complete_with_result(t, result_bits);
@@ -7052,46 +7092,60 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
 // 桥表。满表时任务立即以通用码 1 失败（C9 先例：登记失败 → 任务失
 // 败，永不静默挂起），返回任务。完成路径是 E4 的事：此处不写完成逻辑。
 // fail_event_no：E7 成对事件的失败事件号（本批只有网页加载一对，
-// 其余入口传 0）。
+// 其余入口传 0）。filter_int / alt_success_event：桥第二批 §3.5
+// （见 td_bridge_register）。deadline_ms：桥第二批 §9 超时（0 = 无
+// 超时）；计时器接线是 B2-E6 的事，本项只收参、不登记——调用点须
+// 保证语义不变（deadline_ms > 0 的等待在 B2-E6 前与无超时等价）。
 static void* td_bridge_next_register(void* handle, int32_t event_no,
                                      const TdString* filter,
                                      int32_t result_kind,
-                                     int32_t fail_event_no) {
+                                     int32_t fail_event_no,
+                                     int32_t filter_int,
+                                     int32_t alt_success_event,
+                                     int32_t deadline_ms) {
   if (handle == NULL) return NULL;
   void* task = td_task_new_platform();
   if (task == NULL) return NULL;
   if (!td_bridge_register(handle, event_no, filter, task, result_kind,
-                          fail_event_no)) {
+                          fail_event_no, filter_int, alt_success_event)) {
     td_task_fail(task, 1, NULL);
     return task;
   }
+  // B2-E6 接计时器：deadline_ms > 0 时登记超时（到时以 TD_TASK_TIMEOUT
+  // 失败）。本项未接线前忽略该参数（不改变等待语义）。
+  (void)deadline_ms;
   return task;
 }
 
-void* td_bridge_next_key_down(void* handle) {
+void* td_bridge_next_key_down(void* handle, int32_t deadline_ms) {
   return td_bridge_next_register(handle, TD_EVENT_KEY_DOWN, NULL,
-                                 TD_BRIDGE_RESULT_INT, 0);
+                                 TD_BRIDGE_RESULT_INT, 0, 0, 0,
+                                 deadline_ms);
 }
 
-void* td_bridge_next_key_up(void* handle) {
+void* td_bridge_next_key_up(void* handle, int32_t deadline_ms) {
   return td_bridge_next_register(handle, TD_EVENT_KEY_UP, NULL,
-                                 TD_BRIDGE_RESULT_INT, 0);
+                                 TD_BRIDGE_RESULT_INT, 0, 0, 0,
+                                 deadline_ms);
 }
 
-void* td_bridge_next_touch_down(void* handle) {
+void* td_bridge_next_touch_down(void* handle, int32_t deadline_ms) {
   return td_bridge_next_register(handle, TD_EVENT_TOUCH_DOWN, NULL,
-                                 TD_BRIDGE_RESULT_TOUCH, 0);
+                                 TD_BRIDGE_RESULT_TOUCH, 0, 0, 0,
+                                 deadline_ms);
 }
 
-void* td_bridge_next_touch_up(void* handle) {
+void* td_bridge_next_touch_up(void* handle, int32_t deadline_ms) {
   return td_bridge_next_register(handle, TD_EVENT_TOUCH_UP, NULL,
-                                 TD_BRIDGE_RESULT_TOUCH, 0);
+                                 TD_BRIDGE_RESULT_TOUCH, 0, 0, 0,
+                                 deadline_ms);
 }
 
-void* td_bridge_next_broadcast(void* handle, const TdString* action) {
+void* td_bridge_next_broadcast(void* handle, const TdString* action,
+                               int32_t deadline_ms) {
   void* task = td_bridge_next_register(handle, TD_EVENT_BROADCAST,
                                        action, TD_BRIDGE_RESULT_BROADCAST,
-                                       0);
+                                       0, 0, 0, deadline_ms);
   if (task == NULL) return NULL;
   if (td_task_state(task) != TD_TASK_STATE_PENDING) return task;
   // 设计稿 §5.2 步骤 3：查动作是否已注册接收器（td_receiver_lookup）
@@ -7107,15 +7161,15 @@ void* td_bridge_next_broadcast(void* handle, const TdString* action) {
   return task;
 }
 
-void* td_bridge_next_page_finished(void* handle) {
+void* td_bridge_next_page_finished(void* handle, int32_t deadline_ms) {
   // E7 成对事件：本条目同时监视网页加载失败（11）——失败到达时
   // 任务以事件自带的错误码/描述失败（R-E7，原样透传）。
   return td_bridge_next_register(handle, TD_EVENT_PAGE_FINISHED, NULL,
                                  TD_BRIDGE_RESULT_TEXT,
-                                 TD_EVENT_PAGE_ERROR);
+                                 TD_EVENT_PAGE_ERROR, 0, 0, deadline_ms);
 }
 
-void* td_bridge_next_tts_stop(void* handle) {
+void* td_bridge_next_tts_stop(void* handle, int32_t deadline_ms) {
   // 第 4 阶段 B1-3（S4-B1-2 (c)）：语音朗读停止的桥入口——以
   // (handle, 19, filter=NULL) 登记，单字段事件直接返话语编号文本
   // （TD_BRIDGE_RESULT_TEXT，复用 td_bridge_result_page 的位模式
@@ -7123,7 +7177,8 @@ void* td_bridge_next_tts_stop(void* handle) {
   // 路径是 E4 的事：本函数内不写完成逻辑（完成由 td_on_tts_stop
   // 经 td_event_fire → td_bridge_complete 触发）。
   return td_bridge_next_register(handle, TD_EVENT_TTS_STOPPED, NULL,
-                                 TD_BRIDGE_RESULT_TEXT, 0);
+                                 TD_BRIDGE_RESULT_TEXT, 0, 0, 0,
+                                 deadline_ms);
 }
 
 // ---------------------------------------------------------------------------
