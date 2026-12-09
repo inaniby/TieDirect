@@ -711,24 +711,14 @@ ObjectFile AArch64Backend::emit_object() {
         // 导出是备用解析路径与 V-S7 核对依据，与模板类同款）。
         {"TieDirectActivity", "nativeOnTouchEvent", "td_on_touch_event"},
         {"TieDirectActivity", "nativeOnKeyEvent", "td_on_key_event"},
-        // S4-DBG (D-INT-112 教训)：7 个缎带 native 的静态导出。
-        // 非 activity_only：两载体都声明（原生载体也调
-        // setupDebugSurface）；CF-4 的 nativeOnTouchEvent/
-        // nativeOnKeyEvent 就因缺项致 V-S7 PKG-448 在原生模式自验
-        // 失败（V-S7 的该核对只在 lib_name 非空时跑），同款缺口不
-        // 能再留。helper 即运行时新增的 td_on_debug_*/td_dbg_*
-        // 函数（kActivityNatives 表同款入口）。
-        {"TieDirectActivity", "nativeOnDebugSetup", "td_on_debug_setup"},
-        {"TieDirectActivity", "nativeOnDebugSurfaceCreated",
-         "td_on_debug_surface_created"},
-        {"TieDirectActivity", "nativeOnDebugSurfaceChanged",
-         "td_on_debug_surface_changed"},
-        {"TieDirectActivity", "nativeOnDebugSurfaceDestroyed",
-         "td_on_debug_surface_destroyed"},
-        {"TieDirectActivity", "nativeOnDebugFrame", "td_on_debug_frame"},
-        {"TieDirectActivity", "nativeOnDebugToggle", "td_dbg_toggle"},
-        {"TieDirectActivity", "nativeOnDebugIsExpanded",
-         "td_dbg_is_expanded"},
+        // S4-SF-1：debug 缎带只留 1 个 native（nativeOnDebugLog，
+        // 日志转发）。旧 7 个缎带 native（setup/surfaceCreated/
+        // surfaceChanged/surfaceDestroyed/frame/toggle/isExpanded）
+        // 已随运行时 SF-2 与 DEX SF-1 一并删除（D-INT-112 教训：
+        // DEX 声明与 .so 转发桩表须同步，否则原生模式自验报
+        // PKG-448）。helper 即运行时新增的 td_on_debug_log
+        // （kActivityNatives 表同款入口）。
+        {"TieDirectActivity", "nativeOnDebugLog", "td_on_debug_log"},
         // D-INT-115：dispatch 探针的静态导出（D-INT-112 同款缺口：
         // DEX 声明了 nativeOnDebugDispatchProbe，.so 缺此项即
         // V-S7 PKG-448；非 activity_only，两载体都调 dispatch）。
