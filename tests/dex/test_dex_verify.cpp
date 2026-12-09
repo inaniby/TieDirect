@@ -2414,6 +2414,84 @@ static void test_dint101_undefined_object_register() {
   }
 }
 
+static void test_dint116_merge_type_conflict() {
+  // D-INT-116，校验项 145——寄存器合并类型推导。drawDebugPanel 标题
+  // 段把 float（sum/12sp 缩字临时值）与标题 String 共用 v3：fit 路
+  // 到 00e4 合并点时 v3 是 float，截断路到 00e4 时 v3 是 String，
+  // 两路合并成 Conflict，00f8 的 drawText 要 String，ART 拒载整类
+  // （真机 VerifyError [0xF8]，sf1 包启动即崩）。修法把 float 临
+  // 时值改走 v4，v3 在到达 drawText 的全部路径上恒为 String。
+  // 正向：修后载体 DEX 通过；负向：把标题段 6 处 v4 改回 v3（sf1
+  // 旧包形态），须由 145 抓住。
+  std::vector<uint8_t> good = good_carrier_dex();
+  CHECK(!good.empty());
+  if (good.empty()) return;
+  // 正向：修后 DEX 通过。
+  {
+    Diagnostics d2;
+    CHECK_MSG(verify_dex_bytes(good, d2), "修后载体 DEX 须通过");
+  }
+  std::vector<dextest::TestMethod> methods = dextest::parse_methods(good);
+  const dextest::TestMethod* panel = nullptr;
+  for (const auto& m : methods) {
+    if (m.name == "drawDebugPanel") panel = &m;
+  }
+  CHECK_MSG(panel != nullptr, "须定位到 drawDebugPanel");
+  if (panel == nullptr) return;
+  CHECK_MSG(panel->code.size() == 715, "修后 drawDebugPanel 须为 715 码元");
+  // 标题段 6 处 v4 临时值（23x/21h 码元值）：
+  //   00ad/00c4  add-float v4, v27, v6   (0x04a6, 0x061b) ×2
+  //   00af/00c6  add-float v4, v4, v9    (0x04a6, 0x0904) ×2
+  //   00b7       const/high16 v4, 0x4140 (0x0415, 0x4140) ×1
+  //   00b9       mul-float v4, v4, v8    (0x04a8, 0x0804)，紧跟 00b7
+  std::vector<size_t> sum1, sum2;
+  size_t shrink_const = static_cast<size_t>(-1);
+  for (size_t i = 0; i + 1 < panel->code.size(); ++i) {
+    if (panel->code[i] == 0x04a6 && panel->code[i + 1] == 0x061b)
+      sum1.push_back(i);
+    if (panel->code[i] == 0x04a6 && panel->code[i + 1] == 0x0904)
+      sum2.push_back(i);
+    if (panel->code[i] == 0x0415 && panel->code[i + 1] == 0x4140)
+      shrink_const = i;
+  }
+  CHECK_MSG(sum1.size() == 2, "标题段 add-float v4, v27, v6 须恰出现两次");
+  CHECK_MSG(sum2.size() == 2, "标题段 add-float v4, v4, v9 须恰出现两次");
+  CHECK_MSG(shrink_const != static_cast<size_t>(-1),
+            "标题段 const/high16 v4, 12.0f 须恰出现一次");
+  if (sum1.size() != 2 || sum2.size() != 2 ||
+      shrink_const == static_cast<size_t>(-1))
+    return;
+  CHECK_MSG(panel->code[shrink_const + 2] == 0x04a8 &&
+                panel->code[shrink_const + 3] == 0x0804,
+            "缩字 mul-float v4, v4, v8 须紧跟 const/high16");
+  // 负向：6 处 v4 改回 v3（sf1 旧包形态），须由校验项 145 抓住。
+  {
+    std::vector<uint8_t> bad = good;
+    auto put16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+      b[off] = static_cast<uint8_t>(v & 0xFF);
+      b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    };
+    auto patch_at = [&](size_t idx, uint16_t u0, uint16_t u1) {
+      put16(bad, panel->code_off + 16 + idx * 2, u0);
+      put16(bad, panel->code_off + 16 + (idx + 1) * 2, u1);
+    };
+    for (size_t idx : sum1) patch_at(idx, 0x03a6, 0x061b);  // v4→v3
+    for (size_t idx : sum2) patch_at(idx, 0x03a6, 0x0903);  // v4→v3
+    patch_at(shrink_const, 0x0315, 0x4140);                 // v4→v3
+    patch_at(shrink_const + 2, 0x03a8, 0x0803);             // v4→v3
+    refix(bad);
+    CHECK_MSG(verify_fails_item(bad, 145),
+              "标题段 float 临时值改回 v3 须被校验项 145 抓住");
+  }
+  // 正向对照：只重算校验和的 DEX 须通过。
+  {
+    std::vector<uint8_t> same = good;
+    refix(same);
+    Diagnostics diags;
+    CHECK_MSG(verify_dex_bytes(same, diags), "只重算校验和的 DEX 须通过");
+  }
+}
+
 int main() {
   test_good_dex_passes();
   test_move_from16_round_trip();  // 第 3 段 W11：0x02/0x05/0x08
@@ -2448,6 +2526,7 @@ int main() {
   test_dint96_invoke_call_site_assertions();  // D-INT-96：校验项 142。
   test_dint98_reg_width_assertions();  // D-INT-98：校验项 143。
   test_dint101_undefined_object_register();  // D-INT-101：校验项 144。
+  test_dint116_merge_type_conflict();  // D-INT-116：校验项 145。
   std::printf("dex_verify: %d/%d passed\n", g_checks - g_failures, g_checks);
   std::printf("TOTAL: %d passed, %d failed, 0 skipped\n",
               g_checks - g_failures, g_failures);
