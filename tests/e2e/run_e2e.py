@@ -607,7 +607,8 @@ def check_webview_demo(work):
 
 def check_carrier_templates_only_d75_diff():
     # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG + D-INT-113 +
-    # D-INT-114 + D-INT-115 + D-INT-116 + D-INT-117 + S4-B2-4：载体模板
+    # D-INT-114 + D-INT-115 + D-INT-116 + D-INT-117 + S4-B2-4 +
+    # S4-E10：载体模板
     # 相对桥设计基线 a8203f8 的改动只允许 H4 的 D-75 唤醒接线与 CF-1
     # 的原生 onCreate 包装 + 改名扩展与 CF-4 的 (b) takeInputQueue +
     # dispatch 覆写与 S4-DBG 的统一 SurfaceView 缎带与 D-INT-113 的
@@ -615,7 +616,7 @@ def check_carrier_templates_only_d75_diff():
     # D-INT-114 补轮的 dispatch 极性注释订正（只改注释、不改码元）与
     # D-INT-115 的 dispatch 改 if-eqz + 缎带 translation/_sv +
     # dispatch 探针 + 探针 debug_build 门控补（正式版不调探针）
-    # ——carrier_templates.cpp 净增 1468 行、删 662 行（190/4 是 D-75
+    # ——carrier_templates.cpp 净增 1473 行、删 662 行（190/4 是 D-75
     # + CF-1 + CF-4，余 515/660 是 S4-DBG 的 Dialog 版改 SurfaceView
     # 版 443/648 + D-INT-113 4/1 + D-INT-114 43/2 + D-INT-114 补轮
     # 注释订正 7/3 + D-INT-115 18/6，另 S4-SF 的系统字体轮 731/-4
@@ -638,7 +639,8 @@ def check_carrier_templates_only_d75_diff():
     # nativeOnUiResume / __td_ui_handler / build_d75_run）与两处
     # CF-1 标识（takeSurface / build_native_on_create）与两处
     # S4-DBG 标识（setupDebugSurface / SurfaceHolder$Callback）与一处
-    # S4-B2-4 标识（B2-4）。
+    # S4-B2-4 标识（B2-4）与一处 S4-E10 标识
+    # （bridge_next_activity_result）。
     # 桥本身仍是 DEX 零改动（其 native 方法集对照见 check_bridge_demo
     # 的基线比较）；模板再有任何改动都须先有意识地更新本 pin
     # （只读 git diff，不改工作树）。
@@ -649,7 +651,7 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = ("1468\t662\tsrc/backend-dex/carrier_templates.cpp\n"
+    want = ("1473\t662\tsrc/backend-dex/carrier_templates.cpp\n"
             "1\t1\tsrc/backend-dex/carrier_templates.h\n"
             "1\t1\tsrc/backend-dex/dex_backend.h\n"
             "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
@@ -668,8 +670,9 @@ def check_carrier_templates_only_d75_diff():
                     f" debug_build 门控补 + D-INT-116 的 drawDebugPanel"
                     f" 标题段 float 临时值改走 v4 + 校验项 145 + D-INT-117"
                     f" 的 drawDebugPanel 5 处截断修法 + 校验项 146 + S4-B2-4"
-                    f" 的 $code/合成类纯原生字段 fail-closed"
-                    f"（应为 1468 增 662 删 carrier_templates.cpp、"
+                    f" 的 $code/合成类纯原生字段 fail-closed + S4-E10"
+                    f" 的组合发起触发"
+                    f"（应为 1473 增 662 删 carrier_templates.cpp、"
                     f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
                     f"dex_emit.cpp、1651 增 3 删 dex_verify.cpp、9 增 0 删 "
                     f"ir_to_dalvik.cpp、21 增 3 删 synth_classes.cpp）：\n{p.stdout}")
@@ -705,6 +708,10 @@ def check_carrier_templates_only_d75_diff():
         if marker not in p.stdout:
             return fail(f"载体模板 diff 缺 S4-B2-4 标识 {marker}：不是 "
                         f"S4-B2-4 $code/合成类纯原生字段 fail-closed 改动")
+    for marker in ("bridge_next_activity_result",):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 S4-E10 标识 {marker}：不是 "
+                        f"S4-E10 组合发起触发改动")
     print(f"载体模板：相对桥设计基线 {BRIDGE_BASELINE_REF} 仅 H4 的 "
           f"D-75 接线（53 增 0 删）+ CF-1 的原生 onCreate 包装与改名"
           f"扩展（carrier_templates.cpp 81 增 2 删、synth_classes.cpp "
