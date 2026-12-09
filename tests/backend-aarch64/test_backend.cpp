@@ -2001,7 +2001,7 @@ void test_stage2_native_wiring() {
     ElfFile e3;
     CHECK(e3.parse(o3.bytes));
     std::vector<ElfSymbolInfo> s3 = read_symbols(e3);
-    const char* kJava[28] = {
+    const char* kJava[25] = {
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnPermissionResult",
         "Java_com_example_permissiondemo_TieDirectActivity_"
@@ -2045,9 +2045,9 @@ void test_stage2_native_wiring() {
         "nativeOnTaskEvent",
         "Java_com_example_permissiondemo_TieDirectOverlayListener_"
         "nativeOnOverlayTouch",
-        // S4-DBG：7 个 debug 转发桩（D-INT-112 教训：DEX 侧新增
-        // native 声明须同步补 kForwarders，否则原生模式自验
-        // V-S7 PKG-448 失败；均非 activity_only）。
+        // S4-DBG：4 个 debug 转发桩（SF-2 删了其余 3 个；D-INT-112
+        // 教训：DEX 侧新增 native 声明须同步补 kForwarders，否则原生
+        // 模式自验 V-S7 PKG-448 失败；均非 activity_only）。
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnDebugSetup",
         "Java_com_example_permissiondemo_TieDirectActivity_"
@@ -2056,17 +2056,11 @@ void test_stage2_native_wiring() {
         "nativeOnDebugSurfaceChanged",
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnDebugSurfaceDestroyed",
-        "Java_com_example_permissiondemo_TieDirectActivity_"
-        "nativeOnDebugFrame",
-        "Java_com_example_permissiondemo_TieDirectActivity_"
-        "nativeOnDebugToggle",
-        "Java_com_example_permissiondemo_TieDirectActivity_"
-        "nativeOnDebugIsExpanded",
         // D-INT-115：dispatch 探针的静态导出（DEX 声明 + .so
         // 转发桩须同步，D-INT-112 同款）。
         "Java_com_example_permissiondemo_TieDirectActivity_"
         "nativeOnDebugDispatchProbe"};
-    const char* kHelpers[28] = {
+    const char* kHelpers[25] = {
         "td_on_permission_result", "td_on_activity_result",
         "td_on_task_event", "td_on_touch_event", "td_on_key_event",
         "td_on_broadcast", "td_on_page_finished",
@@ -2078,9 +2072,8 @@ void test_stage2_native_wiring() {
         "td_on_overlay_touch",
         "td_on_debug_setup", "td_on_debug_surface_created",
         "td_on_debug_surface_changed", "td_on_debug_surface_destroyed",
-        "td_on_debug_frame", "td_dbg_toggle", "td_dbg_is_expanded",
         "td_on_debug_dispatch_probe"};
-    for (int i = 0; i < 28; ++i) {
+    for (int i = 0; i < 25; ++i) {
       CHECK(vec_contains(o3.exported_symbols, kJava[i]));
       const ElfSectionInfo* sec = e3.find(std::string(".text.") + kJava[i]);
       CHECK(sec != nullptr);
