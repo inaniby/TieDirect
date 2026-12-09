@@ -175,13 +175,14 @@ const Type* Type::non_nullable(TypeInterner& interner) const {
   t.nullable = false;
   // Re-intern the non-nullable twin through the public factories where
   // possible; fall back to a direct key-based lookup via class_type /
-  // array_of / task_of / generic_instance.
+  // array_of / task_of / generic_instance. B2-3: the DEX-form flag is
+  // preserved (the twin is the same class declaration).
   switch (kind) {
     case TypeKind::Class:
       if (!generic_args.empty())
         return interner.generic_instance(generic_name, generic_args,
-                                         qualified_name);
-      return interner.class_type(qualified_name);
+                                         qualified_name, has_dex_form);
+      return interner.class_type(qualified_name, has_dex_form);
     case TypeKind::Array:
       return interner.array_of(element);
     case TypeKind::Task:
@@ -264,11 +265,30 @@ const Type* TypeInterner::intern(Type t) {
   return ptr;
 }
 
-const Type* TypeInterner::class_type(const std::string& qualified_name) {
+const Type* TypeInterner::class_type(const std::string& qualified_name,
+                                     bool has_dex_form) {
   Type t;
   t.kind = TypeKind::Class;
   t.qualified_name = qualified_name;
-  return intern(std::move(t));
+  t.has_dex_form = has_dex_form;
+  const Type* out = intern(std::move(t));
+  // B2-3: monotone upgrade — the flag is NOT part of key(), so a
+  // re-intern of an existing class returns the shared object; a later
+  // resolve that knows the class is a binding class must win over an
+  // early one that did not (never downgrades: true only comes from a
+  // resolved BindingClass symbol or the post-pass fixup).
+  if (has_dex_form) const_cast<Type*>(out)->has_dex_form = true;
+  return out;
+}
+
+void TypeInterner::mark_dex_form(const std::string& qualified_name) {
+  for (auto& kv : owned_) {
+    Type* t = kv.second.get();
+    if (t->kind != TypeKind::Class) continue;
+    if (t->qualified_name == qualified_name ||
+        t->generic_name == qualified_name)
+      t->has_dex_form = true;
+  }
 }
 
 const Type* TypeInterner::array_of(const Type* elem) {
@@ -303,13 +323,18 @@ const Type* TypeInterner::tuple_of(const std::vector<const Type*>& elems) {
 
 const Type* TypeInterner::generic_instance(
     const std::string& generic_name, const std::vector<const Type*>& args,
-    const std::string& concrete_name) {
+    const std::string& concrete_name, bool has_dex_form) {
   Type t;
   t.kind = TypeKind::Class;
   t.generic_name = generic_name;
   t.generic_args = args;
   t.qualified_name = concrete_name;
-  return intern(std::move(t));
+  t.has_dex_form = has_dex_form;
+  const Type* out = intern(std::move(t));
+  // B2-3: monotone upgrade, same as class_type (binding classes are
+  // not generic in practice, but the def's kind is passed through).
+  if (has_dex_form) const_cast<Type*>(out)->has_dex_form = true;
+  return out;
 }
 
 const Type* TypeInterner::function_type(

@@ -47,6 +47,22 @@ class TypeInterner;
 struct Type {
   TypeKind kind = TypeKind::Void;
   bool nullable = false;
+  // B2-3 (S4-B2-3 (a)): DEX form — true iff this class has a DEX
+  // class_def, i.e. it is a @指代类 binding class (a real Java class).
+  // Pure-native classes (.t classes: stdlib 任务组/权限结果/触摸结果/
+  // 广播结果, user classes, activity classes, $Frame classes) are
+  // false: the DEX backend never emits a class_def for them, so a
+  // carrier field of such a type holds the native pointer as J, and a
+  // $code field access on one fails closed. The flag is a property of
+  // the class DECLARATION (like binding_binary_name on the Symbol),
+  // not of type identity, so it is NOT part of key(): one class = one
+  // declaration = one interned Type per (name, nullability). Written
+  // when sema resolves a class symbol (Generics::resolve_type_ref)
+  // and fixed up after the annotation pass (Sema::enter) for types
+  // built before their class's @指代类 was processed; class_type /
+  // generic_instance upgrade monotonically (false -> true only).
+  // Only meaningful when kind == Class.
+  bool has_dex_form = false;
   // Class: qualified name, e.g. "示例.应用.主窗口". Generic instantiation:
   // generic_name + generic_args; qualified_name is the mangled concrete
   // name (e.g. "集合__文本", design §3.2).
@@ -114,15 +130,31 @@ class TypeInterner {
   const Type* text_type() const { return text_; }
   const Type* object_type() const { return object_; }
 
-  const Type* class_type(const std::string& qualified_name);
+  // B2-3: has_dex_form is written at construction when the caller
+  // knows the class's declaration (Generics::resolve_type_ref passes
+  // the resolved symbol's BindingClass-ness; HIR sites pass true for
+  // manifest Java/synthetic classes). The flag upgrades monotonically
+  // (false -> true) when the same class is re-interned with true, so
+  // an early resolve before the @指代类 annotation pass never clobbers
+  // the post-pass fixup (Sema::enter), and vice versa.
+  const Type* class_type(const std::string& qualified_name,
+                         bool has_dex_form = false);
   const Type* array_of(const Type* elem);
   const Type* nullable_of(const Type* base);
   const Type* task_of(const Type* result);
   const Type* tuple_of(const std::vector<const Type*>& elems);
   const Type* generic_instance(const std::string& generic_name,
                                const std::vector<const Type*>& args,
-                               const std::string& concrete_name);
+                               const std::string& concrete_name,
+                               bool has_dex_form = false);
   const Type* function_type(std::shared_ptr<FunctionSignature> sig);
+
+  // B2-3: post-annotation fixup — mark every interned Class Type of
+  // the named class (all nullability variants; generic instances via
+  // generic_name) as having DEX form. Called by Sema::enter after all
+  // files' annotations are processed, for @指代类 classes whose Types
+  // were built before their annotation was seen.
+  void mark_dex_form(const std::string& qualified_name);
 
   // Source spelling -> primitive / root type. Returns nullptr when the
   // name is not a built-in type name (caller then tries class lookup).

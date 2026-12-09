@@ -441,10 +441,16 @@ static IrType text_type() {
   return t;
 }
 static IrType void_type() { return IrType{}; }
-static IrType class_type(const std::string& name) {
+static IrType class_type(const std::string& name,
+                         std::optional<bool> has_dex_form = std::nullopt) {
   IrType t;
   t.kind = IrTypeKind::Class;
   t.qualified_name = name;
+  // B2-3: the DEX-form flag rides the type; call sites that build a
+  // field type must pass it (a Java class has a DEX form, a .t class
+  // does not) — ir_carrier_field_descriptor fails an unresolved flag
+  // closed ("") and the carrier skips the field.
+  t.has_dex_form = has_dex_form;
   return t;
 }
 
@@ -644,7 +650,9 @@ static void test_activity_fields_materialized_on_carrier() {
   cls.base_name = "结绳.安卓.活动";
   IrField f_voice;
   f_voice.name = "语音";
-  f_voice.type = class_type("android.speech.tts.TextToSpeech");
+  // B2-3: android.speech.tts.TextToSpeech is a real Java class (DEX
+  // form) — the flag must be set, or the carrier drops the field.
+  f_voice.type = class_type("android.speech.tts.TextToSpeech", true);
   cls.fields.push_back(f_voice);
   IrField f_title;
   f_title.name = "标题";

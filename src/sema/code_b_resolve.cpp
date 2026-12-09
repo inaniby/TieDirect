@@ -36,7 +36,9 @@ static const Type* descriptor_return_type(const std::string& descriptor,
   if (ret == "B") return interner.uint8_type();
   if (ret == "Ljava/lang/String;") return interner.text_type();
   if (ret.size() >= 2 && ret.front() == 'L' && ret.back() == ';')
-    return interner.class_type(ret.substr(1, ret.size() - 2));
+    // B2-3: a class named by a Java method descriptor is a real DEX
+    // class (the descriptor came from a Java signature).
+    return interner.class_type(ret.substr(1, ret.size() - 2), true);
   if (!ret.empty() && ret.front() == '[')
     return interner.array_of(interner.object_type());
   return interner.object_type();
@@ -233,7 +235,10 @@ bool CodeBResolver::resolve_class(CodeRef& ref, const CodeBContext& ctx) {
     return false;
   }
   ref.binding_id = bindings_.binding_id(*rec, ref.text);
-  set_code_ref_type(ref, interner_.class_type(dotted_name(rec->binary_name)));
+  // B2-3: a class resolved through the binding table is a @指代类
+  // binding class — a real Java class with a DEX class_def.
+  set_code_ref_type(ref, interner_.class_type(dotted_name(rec->binary_name),
+                                              true));
   return true;
 }
 

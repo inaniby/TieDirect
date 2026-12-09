@@ -1255,7 +1255,8 @@ struct CodeParamCollector {
         size_t idx = params.size();
         Param p;
         p.name = name;
-        p.type = interner.class_type("java.lang.Class");
+        // B2-3: java.lang.Class is a real DEX class.
+        p.type = interner.class_type("java.lang.Class", true);
         p.source = Param::Source::Ref;
         p.ref = &ref;
         params.push_back(std::move(p));
@@ -1737,7 +1738,8 @@ std::unique_ptr<HirStmt> HirBuilder::extract_code_block(const AstStmt* s,
           // signature (built from the Java descriptor) declares the
           // parameter as a Class, and the IR verifier treats the
           // Object kind as a different type from that Class.
-          cp.type = table_.interner().class_type("java.lang.Object");
+          // B2-3: java.lang.Object is a real DEX class.
+          cp.type = table_.interner().class_type("java.lang.Object", true);
           js_wrap_params[cp.name] = JsWrapInfo{simple,
                                                 expr_type(js_call->args[0])};
           break;
@@ -1852,7 +1854,7 @@ std::unique_ptr<HirStmt> HirBuilder::extract_code_block(const AstStmt* s,
       wrap->args.push_back(std::move(bridge));
       wrap->args.push_back(std::move(name_lit));
       FunctionSignature wsig;
-      wsig.return_type = table_.interner().class_type("java.lang.Object");
+      wsig.return_type = table_.interner().class_type("java.lang.Object", true);
       ParamSig wp0;
       wp0.type = js_wrap_it->second.bridge_type;
       ParamSig wp1;
@@ -1860,7 +1862,7 @@ std::unique_ptr<HirStmt> HirBuilder::extract_code_block(const AstStmt* s,
       wsig.params.push_back(wp0);
       wsig.params.push_back(wp1);
       wrap->signature = wsig;
-      wrap->type = table_.interner().class_type("java.lang.Object");
+      wrap->type = table_.interner().class_type("java.lang.Object", true);
       arg = std::move(wrap);
     } else if (p.source == CodeParamCollector::Param::Source::Receiver) {
       arg = std::make_unique<HirExpr>();
@@ -2000,9 +2002,10 @@ std::unique_ptr<HirExpr> HirBuilder::lower_expr(const AstExpr* e,
       recv->name = "本对象";
       recv->range = e->range;
       // 接收者类型取合成类（IR 按它找字段）；不在匿名体内时取包围类。
+      // B2-3: the $code synthetic class has a DEX class_def.
       recv->type = !ctx.java_synthetic_class.empty()
                        ? table_.interner().class_type(
-                             ctx.java_synthetic_class)
+                             ctx.java_synthetic_class, true)
                        : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
       out->object = std::move(recv);
       return out;

@@ -321,6 +321,17 @@ void Sema::enter() {
   table_.ensure_builtins();
   // Pass 2: members, bases, annotations.
   for (SemaFile& file : files_) enter_file(file);
+  // B2-3 (S4-B2-3 (a)): DEX-form fixup. A class's @指代类 annotation
+  // is processed in enter_file, but its Type may have been built
+  // earlier (add_class in Pass 1; a field/base type resolved before
+  // this file's annotation pass, e.g. a same-file forward reference).
+  // Types are interned by structural key (the flag is not part of it),
+  // so marking the shared object here fixes every reference, including
+  // nullable copies (mark_dex_form scans all interned Class Types).
+  for (const std::unique_ptr<Symbol>& sym : table_.all_symbols()) {
+    if (sym != nullptr && sym->kind == SymbolKind::BindingClass)
+      interner_.mark_dex_form(sym->qualified_name);
+  }
 }
 
 void Sema::enter_file(SemaFile& file) {

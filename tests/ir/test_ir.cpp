@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -3960,14 +3961,21 @@ void test_activity_task_field_carrier_sig_j() {
 ClassDecl* coro_task_group_class_decl(Builder& b);
 CreateExpr* coro_create(Builder& b, const std::string& name);
 
-// D-INT-110：任务组 类型活动字段在 native 方法里读写时，载体字段
-// 重定向的签名须为 "J"（原生对象指针句柄），且 IR 校验器（TD-I-105）
-// 须放行。旧行为：ir_carrier_field_descriptor 对 Class 型落到
-// ir_type_descriptor，得悬空的 "L结绳/安卓/任务组;"（任务组是纯原生
-// 类，DEX 里无 class_def），运行时 GetFieldID 查不到、get 返 0，
-// 第 273 行读到空接收者调 .启动 即 CheckNull trap → td_panic_null
-// → SIGABRT（V-G3 启动点按 main.t:273
-// `本对象.当前组.启动(等广播的成员甲())`）。
+// B2-3/B2-6 (S4-B2-3 (a), S4-B2-6 (a))：载体字段描述符通用规则——
+// D-INT-110 的限定名分支（"结绳.安卓.任务组" -> J）由 IrType 的 DEX
+// 形态标志取代：有 DEX 形态的类（@指代类绑定类）保持 L 描述符，纯
+// 原生类（stdlib 纯原生类、用户自定类）以 J 存放原生对象指针；任务<T>
+// 种分支不动。本测试断言四种字段（读、写各一处，重定向签名按字段名
+// 取）：
+//   当前组 : 任务组（stdlib 纯原生）-> J（D-INT-110 原断言；
+//     旧行为：ir_carrier_field_descriptor 对 Class 型落到
+//     ir_type_descriptor，得悬空的 "L结绳/安卓/任务组;"，运行时
+//     GetFieldID 查不到、get 返 0，第 273 行读到空接收者调 .启动 即
+//     CheckNull trap → td_panic_null → SIGABRT，V-G3）；
+//   数据 : 用户数据（用户自定类）-> J；
+//   权限 : 权限结果（stdlib 纯原生）-> J；
+//   意图 : Intent（@指代类绑定类）-> "Landroid/content/Intent;"。
+// 旧行为：除任务组外，纯原生类得悬空 L 描述符（DEVIATIONS D-80）。
 void test_activity_task_group_field_carrier_sig_j() {
   Builder b;
   BindingTable bindings = make_java_bindings();
@@ -3976,16 +3984,40 @@ void test_activity_task_group_field_carrier_sig_j() {
   cu_lib->classes.push_back(act);
   cu_lib->classes.push_back(coro_task_class_decl(b));
   cu_lib->classes.push_back(coro_task_group_class_decl(b));
+  cu_lib->classes.push_back(b.klass("权限结果"));
+  // @指代类绑定类（tests/sema 的 WebView 形态）：包名 android.content
+  // + 类 Intent + @指代类("android.content.Intent")。
+  AstCompilationUnit* cu_intent = b.unit("android.content");
+  ClassDecl* intent_cls = b.klass("Intent");
+  AnnotationArg intent_arg;
+  intent_arg.value = b.lit_str("android.content.Intent");
+  intent_cls->annotations.push_back(b.annotation("指代类", {intent_arg}));
+  cu_intent->classes.push_back(intent_cls);
   AstCompilationUnit* cu = b.unit("示例");
   auto* imp = b.mk<ImportDecl>();
   imp->target = "结绳.安卓";
   imp->is_symbol = false;
   cu->imports.push_back(imp);
+  auto* imp2 = b.mk<ImportDecl>();
+  imp2->target = "android.content";
+  imp2->is_symbol = false;
+  cu->imports.push_back(imp2);
+  ClassDecl* user_data = b.klass("用户数据");
+  cu->classes.push_back(user_data);
   ClassDecl* c = b.klass("主窗口");
   c->base = b.tref("活动");
   VarDecl* group_decl = b.var_decl("当前组", b.tref("任务组"));
   group_decl->is_field = true;
   c->members.push_back(group_decl);
+  VarDecl* data_decl = b.var_decl("数据", b.tref("用户数据"));
+  data_decl->is_field = true;
+  c->members.push_back(data_decl);
+  VarDecl* perm_decl = b.var_decl("权限", b.tref("权限结果"));
+  perm_decl->is_field = true;
+  c->members.push_back(perm_decl);
+  VarDecl* intent_decl = b.var_decl("意图", b.tref("Intent"));
+  intent_decl->is_field = true;
+  c->members.push_back(intent_decl);
   // 同步方法：本对象.当前组 = 创建 任务组();
   //           本对象.当前组.取消全部();
   auto* create_group = coro_create(b, "任务组");
@@ -3998,9 +4030,33 @@ void test_activity_task_group_field_carrier_sig_j() {
   c->members.push_back(b.method(
       "组取消演示开始", {}, nullptr,
       b.block({b.expr_stmt(assign), cancel})));
+  // 同步方法：设字段(数: 用户数据, 权: 权限结果, 意: Intent)——
+  // 三字段各写一次、各读一次（读进同类型局部变量）。
+  auto assign_field = [&](const std::string& field, const char* param) {
+    auto* a = b.mk<BinaryExpr>();
+    a->op = BinaryOp::Assign;
+    a->lhs = b.field(b.this_expr(), field);
+    a->rhs = b.ident(param);
+    return b.expr_stmt(a);
+  };
+  std::vector<Param> set_params;
+  set_params.push_back(b.param("数", b.tref("用户数据")));
+  set_params.push_back(b.param("权", b.tref("权限结果")));
+  set_params.push_back(b.param("意", b.tref("Intent")));
+  c->members.push_back(b.method(
+      "设字段", std::move(set_params), nullptr,
+      b.block({assign_field("数据", "数"), assign_field("权限", "权"),
+               assign_field("意图", "意"),
+               b.var_decl("读数", b.tref("用户数据"),
+                          b.field(b.this_expr(), "数据")),
+               b.var_decl("读权", b.tref("权限结果"),
+                          b.field(b.this_expr(), "权限")),
+               b.var_decl("读意", b.tref("Intent"),
+                          b.field(b.this_expr(), "意图"))})));
   cu->classes.push_back(c);
   IrPipeline r = run_ir_pipeline(
-      b, {{cu_lib, "活动.t"}, {cu, "主.t"}}, bindings);
+      b, {{cu_lib, "活动.t"}, {cu_intent, "Intent.t"}, {cu, "主.t"}},
+      bindings);
   check(r.ok, "activity_task_group_field_carrier_sig_j", r.detail);
   if (!r.ok) return;
   check(r.verified, "activity_task_group_field_carrier_sig_j_verify",
@@ -4009,8 +4065,9 @@ void test_activity_task_group_field_carrier_sig_j() {
         "activity_task_group_field_carrier_sig_j_get", r.detail);
   check(r.dump.find("td_activity_field_set") != std::string::npos,
         "activity_task_group_field_carrier_sig_j_set", r.detail);
-  // 两处重定向的签名操作数（字符串表 id）须解析为 "J"。
-  bool saw_get = false, saw_set = false;
+  // 重定向的签名操作数（字符串表 id）按字段名取：操作数 0 是字段名、
+  // 操作数 1 是签名。纯原生类须为 "J"，绑定类须为其实 L 描述符。
+  std::map<std::string, std::string> get_sig, set_sig;
   for (const IrFunction& fn : r.module->functions) {
     for (const IrBasicBlock& bb : fn.blocks) {
       for (const IrInstruction& in : bb.instructions) {
@@ -4019,23 +4076,37 @@ void test_activity_task_group_field_carrier_sig_j() {
             in.symbol != "td_activity_field_set")
           continue;
         if (in.operands.size() < 2 ||
+            in.operands[0].kind != IrValue::Kind::ConstInt ||
             in.operands[1].kind != IrValue::Kind::ConstInt)
           continue;
-        int64_t id = in.operands[1].int_value;
-        if (id < 0 ||
-            id >= static_cast<int64_t>(r.module->string_table.size()))
+        int64_t nid = in.operands[0].int_value;
+        int64_t sid = in.operands[1].int_value;
+        if (nid < 0 || sid < 0 ||
+            nid >= static_cast<int64_t>(r.module->string_table.size()) ||
+            sid >= static_cast<int64_t>(r.module->string_table.size()))
           continue;
-        if (r.module->string_table[static_cast<size_t>(id)] == "J") {
-          if (in.symbol == "td_activity_field_get") saw_get = true;
-          if (in.symbol == "td_activity_field_set") saw_set = true;
-        }
+        (in.symbol == "td_activity_field_get" ? get_sig : set_sig)
+            [r.module->string_table[static_cast<size_t>(nid)]] =
+                r.module->string_table[static_cast<size_t>(sid)];
       }
     }
   }
-  check(saw_get, "activity_task_group_field_carrier_sig_j_get_sig",
+  check(get_sig["当前组"] == "J",
+        "activity_task_group_field_carrier_sig_j_get_任务组", r.detail);
+  check(set_sig["当前组"] == "J",
+        "activity_task_group_field_carrier_sig_j_set_任务组", r.detail);
+  check(get_sig["数据"] == "J", "carrier_sig_general_get_用户类",
         r.detail);
-  check(saw_set, "activity_task_group_field_carrier_sig_j_set_sig",
+  check(set_sig["数据"] == "J", "carrier_sig_general_set_用户类",
         r.detail);
+  check(get_sig["权限"] == "J", "carrier_sig_general_get_权限结果",
+        r.detail);
+  check(set_sig["权限"] == "J", "carrier_sig_general_set_权限结果",
+        r.detail);
+  check(get_sig["意图"] == "Landroid/content/Intent;",
+        "carrier_sig_general_get_绑定类", r.detail);
+  check(set_sig["意图"] == "Landroid/content/Intent;",
+        "carrier_sig_general_set_绑定类", r.detail);
 }
 
 size_t coro_count_native_symbol(const IrFunction& fn,

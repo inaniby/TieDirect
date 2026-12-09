@@ -94,8 +94,11 @@ Symbol* SymbolTable::add_generic_instance(
   s->qualified_name = concrete_name;
   s->kind = SymbolKind::Class;
   s->range = range;
+  // B2-3: the instance inherits the generic def's DEX form.
   s->type = interner_.generic_instance(generic_def->qualified_name, args,
-                                       concrete_name);
+                                       concrete_name,
+                                       generic_def->kind ==
+                                           SymbolKind::BindingClass);
   s->is_generic = true;
   s->generic_def = generic_def;
   s->generic_args = args;
@@ -271,8 +274,9 @@ const Type* SymbolTable::substitute(const Type* t, const Symbol* generic_def,
     std::vector<const Type*> new_args;
     for (const Type* a : t->generic_args)
       new_args.push_back(substitute(a, generic_def, args));
+    // B2-3: substitution preserves the DEX-form flag (same class).
     return interner_.generic_instance(t->generic_name, new_args,
-                                      t->qualified_name);
+                                      t->qualified_name, t->has_dex_form);
   }
   if (t->kind == TypeKind::Array) {
     return interner_.array_of(substitute(t->element, generic_def, args));

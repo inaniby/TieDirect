@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,17 @@ struct IrType {
   bool nullable = false;
   std::string qualified_name;  // for Class
   std::shared_ptr<IrType> element;  // Array / Task
+  // B2-3 (S4-B2-3 (a)): DEX form of a Class type — true iff the class
+  // has a DEX class_def (a @指代类 binding class), false for pure-
+  // native classes (.t classes, activity classes, $Frame classes).
+  // std::nullopt = unresolved: the type was built directly without
+  // going through ir_type_from (a compiler bug if it reaches a field
+  // descriptor — verify_ir fails it closed with TD-I-105, and the
+  // descriptor points return "" for it). Carried from the sema Type
+  // by ir_type_from; operator== deliberately ignores it (it is a
+  // descriptor property, not type identity — a slot type and a sema
+  // type for the same class must compare equal).
+  std::optional<bool> has_dex_form = std::nullopt;
 
   bool operator==(const IrType& other) const;
   bool operator!=(const IrType& other) const { return !(*this == other); }
@@ -190,14 +202,18 @@ const char* ir_op_name(IrOp op);
 std::string ir_type_descriptor(const IrType& t);
 // DEX/JNI descriptor of an Activity carrier field (D-INT-102): a
 // 任务<…> value is a native handle (pointer, 8 bytes), so its carrier
-// field holds the handle as J (long); D-INT-110: same for 任务组
-// (stdlib 结绳.安卓.任务组, pure-native class, no DEX class_def —
-// its value is the native object pointer, also held as J). Every
-// other type is the same as ir_type_descriptor. Ptr still has no
-// descriptor (""). Callers are the IR builder's carrier-field redirect
-// (emit_carrier_field_get/set) and the DEX backend's carrier field
-// materialization; both must agree or GetFieldID misses the field (the
-// crash in D-INT-102, and in D-INT-110 for 任务组).
+// field holds the handle as J (long); B2-3 (S4-B2-3 (a)): the general
+// rule, driven by the IrType DEX-form flag — a Class with DEX form (a
+// @指代类 binding class) keeps its L descriptor, a pure-native class
+// (no DEX class_def: stdlib 任务组/权限结果/触摸结果/广播结果, user
+// classes) holds the native object pointer as J. An unresolved flag
+// (nullopt) returns "" (fail-closed; verify_ir rejects it with
+// TD-I-105). Every other type is the same as ir_type_descriptor. Ptr
+// still has no descriptor (""). Callers are the IR builder's
+// carrier-field redirect (emit_carrier_field_get/set) and the DEX
+// backend's carrier field materialization; both must agree or
+// GetFieldID misses the field (the crash in D-INT-102, and in D-INT-110
+// for 任务组, which the general rule now covers without a name branch).
 std::string ir_carrier_field_descriptor(const IrType& t);
 // JVM method descriptor for a signature ("(params)ret", "" when any
 // type has no DEX form).

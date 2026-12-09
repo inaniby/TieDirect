@@ -1240,6 +1240,9 @@ IrValue IrBuilder::this_value(FuncState& st, const SourceRange& range) {
   // 旧行为。
   type.kind = IrTypeKind::Class;
   type.qualified_name = st.fn->class_name;
+  // B2-3: the fallback class is a .t class (no DEX form); a $code
+  // synthetic method's receiver is a param, handled below.
+  type.has_dex_form = false;
   if (st.ir != nullptr) {
     for (const IrParam& p : st.ir->params) {
       if (p.slot == slot) {
@@ -1269,6 +1272,8 @@ IrValue IrBuilder::string_value(FuncState& st, uint32_t string_id,
     v.id = string_id;
     v.type.kind = IrTypeKind::Class;
     v.type.qualified_name = "java.lang.String";
+    // B2-3: java.lang.String is a real DEX class.
+    v.type.has_dex_form = true;
     return v;
   }
   // String literals are materialised by the runtime helper
@@ -1774,6 +1779,9 @@ void IrBuilder::lower_state_machine(const HirFunction& fn, IrFunction* out) {
   sm.frame_class_name = fn.qualified_name + "$Frame";
   sm.frame_type.kind = IrTypeKind::Class;
   sm.frame_type.qualified_name = sm.frame_class_name;
+  // B2-3: a $Frame class is a Tiecode class with no DEX class_def
+  // (the frame lives natively; cf. CallVirtual on Tiecode classes).
+  sm.frame_type.has_dex_form = false;
   sm.frame_class.qualified_name = sm.frame_class_name;
   auto add_fixed = [&](const std::string& name, const IrType& type) {
     IrField f;
@@ -2118,6 +2126,8 @@ IrValue IrBuilder::lower_async_call(const HirExpr& e, FuncState& st) {
   IrType frame_type;
   frame_type.kind = IrTypeKind::Class;
   frame_type.qualified_name = frame_class_name;
+  // B2-3: same as above — a $Frame class has no DEX class_def.
+  frame_type.has_dex_form = false;
   IrType task_type = ir_type_from(e.type);
   bool task_is_void = is_void(task_type);
 
@@ -2650,6 +2660,8 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
             IrType it_type;
             it_type.kind = IrTypeKind::Class;
             it_type.qualified_name = src_type.qualified_name;
+            // B2-3: the iterator is the collection's class — same flag.
+            it_type.has_dex_form = src_type.has_dex_form;
             IrInstruction call;
             call.op = IrOp::CallVirtual;
             call.result = new_temp(st, it_type, stmt.range);
@@ -2726,7 +2738,9 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
           } else {
             IrValue it_v = load_local(st, it_slot,
                                       IrType{IrTypeKind::Class, false,
-                                             src_type.qualified_name, nullptr},
+                                             src_type.qualified_name, nullptr,
+                                             // B2-3: same class as src_type.
+                                             src_type.has_dex_form},
                                       stmt.range);
             check_null(st, it_v, stmt.range);
             IrInstruction call;
@@ -2796,12 +2810,16 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
           } else {
             IrValue it_v = load_local(st, it_slot,
                                       IrType{IrTypeKind::Class, false,
-                                             src_type.qualified_name, nullptr},
+                                             src_type.qualified_name, nullptr,
+                                             // B2-3: same class as src_type.
+                                             src_type.has_dex_form},
                                       stmt.range);
             check_null(st, it_v, stmt.range);
             IrType pair_type;
             pair_type.kind = IrTypeKind::Class;
             pair_type.qualified_name = src_type.qualified_name;
+            // B2-3: the pair is the iterator's class — same flag.
+            pair_type.has_dex_form = src_type.has_dex_form;
             IrInstruction call;
             call.op = IrOp::CallVirtual;
             call.result = new_temp(st, pair_type, stmt.range);
@@ -3606,6 +3624,8 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
           IrType cls_type;
           cls_type.kind = IrTypeKind::Class;
           cls_type.qualified_name = "java.lang.Class";
+          // B2-3: java.lang.Class is a real DEX class.
+          cls_type.has_dex_form = true;
           lc.result = new_temp(st, cls_type, e.range);
           lc.class_name = binary;
           lc.range = e.range;
@@ -4299,6 +4319,10 @@ void IrBuilder::lower_code_method_call(const HirStmt& stmt, FuncState& st) {
       IrType activity_type;
       activity_type.kind = IrTypeKind::Class;
       activity_type.qualified_name = st.fn->class_name;
+      // B2-3: the enclosing activity class is a .t class (no DEX
+      // form); the $code path remaps activity-chain classes by name,
+      // and the carrier path holds the jobject opaquely as J.
+      activity_type.has_dex_form = false;
       IrInstruction builtin;
       builtin.op = IrOp::CallBuiltin;
       builtin.symbol = "td_activity_jobject";
@@ -4375,6 +4399,8 @@ IrType IrBuilder::ir_type_from_descriptor(const std::string& desc) {
       t.kind = IrTypeKind::Class;
       std::replace(binary.begin(), binary.end(), '/', '.');
       t.qualified_name = binary;
+      // B2-3: a class named by a DEX descriptor has a DEX form.
+      t.has_dex_form = true;
       return t;
     }
     case '[': {
@@ -4489,6 +4515,8 @@ void IrBuilder::lower_try_stmt(const HirStmt& stmt, FuncState& st) {
     } else {
       catch_type.kind = IrTypeKind::Class;
       catch_type.qualified_name = "java.lang.Throwable";
+      // B2-3: java.lang.Throwable is a real DEX class.
+      catch_type.has_dex_form = true;
     }
     IrInstruction mv;
     mv.op = IrOp::MoveException;

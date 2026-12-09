@@ -569,7 +569,8 @@ std::unique_ptr<HirExpr> Desugar::lower_code_ref(const CodeRef& ref,
     out->name = param_it->second;
     if (ref.kind == CodeRefKind::Class ||
         ref.kind == CodeRefKind::NativeClass) {
-      out->type = interner_.class_type("java.lang.Class");
+      // B2-3: java.lang.Class is a real DEX class.
+      out->type = interner_.class_type("java.lang.Class", true);
     }
     return out;
   }
@@ -826,7 +827,9 @@ const Type* Desugar::java_type_from_name(const std::string& name) {
   if (const ClassRecord* rec = resolve_java_class(name)) {
     std::string dotted = rec->binary_name;
     std::replace(dotted.begin(), dotted.end(), '/', '.');
-    return interner_.class_type(dotted);
+    // B2-3: a class resolved through the binding table is a real Java
+    // class with a DEX class_def.
+    return interner_.class_type(dotted, true);
   }
   if (const Symbol* cls = table_.lookup_class(name)) return cls->type;
   return nullptr;
@@ -953,7 +956,8 @@ const Type* Desugar::descriptor_type(const std::string& desc) {
       if (binary == "java/lang/String") return interner_.text_type();
       std::string dotted = binary;
       std::replace(dotted.begin(), dotted.end(), '/', '.');
-      return interner_.class_type(dotted);
+      // B2-3: a class named by a Java descriptor is a real DEX class.
+      return interner_.class_type(dotted, true);
     }
     case '[': {
       const Type* elem = descriptor_type(desc.substr(1));
@@ -1127,7 +1131,8 @@ std::unique_ptr<HirStmt> Desugar::desugar_java_stmt(
             1, hc.type_descs[0].size() - 2);
         std::string dotted = binary;
         std::replace(dotted.begin(), dotted.end(), '/', '.');
-        catch_ctx.java_catch_type = interner_.class_type(dotted);
+        // B2-3: a Java catch type is a real DEX class.
+        catch_ctx.java_catch_type = interner_.class_type(dotted, true);
       }
       if (clause.block != nullptr)
         hc.block = lower_stmt(clause.block, catch_ctx);
@@ -1604,8 +1609,9 @@ std::unique_ptr<HirExpr> Desugar::capture_value_expr(const JavaCapture& cap,
       recv->kind = HirExpr::Kind::Local;
       recv->name = "本对象";
       recv->range = range;
+      // B2-3: the $code synthetic class has a DEX class_def.
       recv->type = !ctx.java_synthetic_class.empty()
-                       ? interner_.class_type(ctx.java_synthetic_class)
+                       ? interner_.class_type(ctx.java_synthetic_class, true)
                        : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
       out->object = std::move(recv);
       return out;
@@ -1634,8 +1640,9 @@ std::unique_ptr<HirExpr> Desugar::capture_value_expr(const JavaCapture& cap,
     recv->kind = HirExpr::Kind::Local;
     recv->name = "本对象";
     recv->range = range;
+    // B2-3: the $code synthetic class has a DEX class_def.
     recv->type = !ctx.java_synthetic_class.empty()
-                     ? interner_.class_type(ctx.java_synthetic_class)
+                     ? interner_.class_type(ctx.java_synthetic_class, true)
                      : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
     out->object = std::move(recv);
     return out;
@@ -1784,7 +1791,8 @@ std::unique_ptr<HirExpr> Desugar::lower_java_anon(
     // 真机 dlopen 失败。
     fn->signature.qualified_name = fn->qualified_name;
     fn->signature.has_this = true;
-    fn->signature.this_type = interner_.class_type(synth_name);
+    // B2-3: the synthetic class has a DEX class_def.
+    fn->signature.this_type = interner_.class_type(synth_name, true);
     fn->param_names.push_back("本对象");
     for (const Param& p : method->params) fn->param_names.push_back(p.name);
     for (size_t i = 0; i < fn->signature.params.size() &&
@@ -1805,7 +1813,8 @@ std::unique_ptr<HirExpr> Desugar::lower_java_anon(
   auto out = std::make_unique<HirExpr>();
   out->kind = HirExpr::Kind::SyntheticNew;
   out->range = nw.range;
-  out->type = interner_.class_type(synth_name);
+  // B2-3: the synthetic class has a DEX class_def.
+  out->type = interner_.class_type(synth_name, true);
   out->name = synth_name;
   for (const AstExpr* arg : nw.args) {
     if (arg == nullptr) continue;
@@ -1849,7 +1858,8 @@ std::unique_ptr<HirExpr> Desugar::lower_java_lambda(
   // D-INT-58：同上，合成 lambda 方法的签名限定名也要回填。
   fn->signature.qualified_name = fn->qualified_name;
   fn->signature.has_this = true;
-  fn->signature.this_type = interner_.class_type(synth_name);
+  // B2-3: the synthetic class has a DEX class_def.
+    fn->signature.this_type = interner_.class_type(synth_name, true);
   fn->param_names.push_back("本对象");
   for (const auto& p : lam.params) fn->param_names.push_back(p.name);
   for (size_t i = 0; i < fn->signature.params.size() && i < lam.params.size();
@@ -1885,7 +1895,8 @@ std::unique_ptr<HirExpr> Desugar::lower_java_lambda(
   auto out = std::make_unique<HirExpr>();
   out->kind = HirExpr::Kind::SyntheticNew;
   out->range = lam.range;
-  out->type = interner_.class_type(synth_name);
+  // B2-3: the synthetic class has a DEX class_def.
+  out->type = interner_.class_type(synth_name, true);
   out->name = synth_name;
   for (const JavaCapture& cap : lam.lambda_captures) {
     auto v = capture_value_expr(cap, ctx, lam.range);
@@ -1968,8 +1979,9 @@ std::unique_ptr<HirExpr> Desugar::desugar_java_expr(
       recv->name = "本对象";
       recv->range = e->range;
       // 接收者类型取合成类（IR 按它找字段）；不在匿名体内时取包围类。
+      // B2-3: the $code synthetic class has a DEX class_def.
       recv->type = !ctx.java_synthetic_class.empty()
-                       ? interner_.class_type(ctx.java_synthetic_class)
+                       ? interner_.class_type(ctx.java_synthetic_class, true)
                        : (ctx.cls != nullptr ? ctx.cls->type : nullptr);
       inner->object = std::move(recv);
       auto out = std::make_unique<HirExpr>();

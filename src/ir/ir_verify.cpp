@@ -85,6 +85,8 @@ IrType ir_type_from_descriptor(const std::string& desc) {
       t.kind = IrTypeKind::Class;
       std::replace(binary.begin(), binary.end(), '/', '.');
       t.qualified_name = binary;
+      // B2-3: a class named by a DEX descriptor has a DEX form.
+      t.has_dex_form = true;
       return t;
     }
     case '[': {
@@ -309,6 +311,27 @@ struct Checker {
       synthetic_classes[sc.qualified_name] = &sc;
       classes[sc.qualified_name] = &synthetic_views_[i];
     }
+    // B2-3 (S4-B2-3 (a), R-B2-3): a Class-typed field whose DEX-form
+    // flag is unresolved (nullopt — built directly, bypassing
+    // ir_type_from) fails closed here. The descriptor points cannot
+    // decide L vs J for it, and the carrier materialization silently
+    // skips empty descriptors (the D-INT-102/D-110 crash pattern) —
+    // so the verifier must catch it before the backend runs. Reuses
+    // TD-I-105 (carrier-field descriptor family, S4-B2-N6: prefer
+    // reusing existing codes).
+    auto check_field_dex_form = [&](const std::string& class_name,
+                                    const IrField& f) {
+      if (f.type.kind == IrTypeKind::Class &&
+          !f.type.has_dex_form.has_value())
+        error(SourceRange{}, kFieldSigCode,
+              "类类型字段 " + class_name + "." + f.name +
+                  " 未决议 DEX 形态（描述符点无法判定 L/J）");
+    };
+    for (const IrClass& c : module.classes)
+      for (const IrField& f : c.fields) check_field_dex_form(c.qualified_name, f);
+    for (const IrSyntheticClass& sc : module.synthetic_classes)
+      for (const IrField& f : sc.captured_fields)
+        check_field_dex_form(sc.qualified_name, f);
     for (const IrFunction& fn : module.functions) check_function(fn);
     for (const IrSyntheticClass& sc : module.synthetic_classes)
       for (const IrFunction& fn : sc.methods) check_function(fn);

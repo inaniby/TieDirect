@@ -82,8 +82,11 @@ const Type* Generics::resolve_plain(const TypeRef& ref,
         candidate = concrete + "__" + std::to_string(suffix++);
       }
       concrete = candidate;
-      const Type* inst = interner_.generic_instance(def->qualified_name,
-                                                    args, concrete);
+      // B2-3: the 任务<T> instance inherits the 任务 def's DEX form
+      // (任务 is a plain .t generic class, so false in practice).
+      const Type* inst = interner_.generic_instance(
+          def->qualified_name, args, concrete,
+          def->kind == SymbolKind::BindingClass);
       // Dedup: same (generic class + args) registers once.
       bool seen = false;
       for (const auto& r : requests_)
@@ -200,8 +203,13 @@ const Type* Generics::resolve_type_ref(const TypeRef& ref,
       candidate = concrete + "__" + std::to_string(suffix++);
     }
     concrete = candidate;
-    const Type* inst = interner_.generic_instance(cls->qualified_name, args,
-                                                  concrete);
+    // B2-3: the generic instance inherits the def's DEX form
+    // (binding classes are not generic in practice; the def's kind
+    // is passed through so the rule stays symbol-based, not
+    // name-based).
+    const Type* inst = interner_.generic_instance(
+        cls->qualified_name, args, concrete,
+        cls->kind == SymbolKind::BindingClass);
     // Dedup: same (generic class + args) registers once.
     for (const auto& r : requests_) {
       if (r.concrete_name == concrete) return wrap(inst);
@@ -213,8 +221,11 @@ const Type* Generics::resolve_type_ref(const TypeRef& ref,
     return wrap(inst);
   }
 
-  // 4. Plain class reference.
-  const Type* t = interner_.class_type(cls->qualified_name);
+  // 4. Plain class reference. B2-3: the DEX-form flag is written here,
+  // at the point sema resolves the class symbol — a @指代类 binding
+  // class has a DEX class_def, a plain .t class does not.
+  const Type* t = interner_.class_type(
+      cls->qualified_name, cls->kind == SymbolKind::BindingClass);
   return wrap(t);
 }
 

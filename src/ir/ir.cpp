@@ -193,6 +193,10 @@ IrType ir_type_from(const Type* t) {
     case TypeKind::Class:
       out.kind = IrTypeKind::Class;
       out.qualified_name = t->qualified_name;
+      // B2-3: the DEX-form flag rides the sema Type (written when
+      // sema resolved the class symbol; fixed up after the annotation
+      // pass). Always resolved here — never nullopt.
+      out.has_dex_form = t->has_dex_form;
       break;
     case TypeKind::Array:
       out.kind = IrTypeKind::Array;
@@ -263,21 +267,25 @@ std::string ir_type_descriptor(const IrType& t) {
 // native handle, so its carrier field is a J; ir_type_descriptor(Task)
 // stays "" (Task has no general DEX form: synthetic-class capture still
 // errors TD-D-107, $code Task-field access still errors).
-// D-INT-110: same for 任务组 (stdlib 结绳.安卓.任务组, a pure-native
-// class with no DEX class_def): its value is the native object pointer
-// (8 bytes, type_size_bytes(Class) == 8; 创建 lowers to IrOp::Alloc
-// via td_alloc), and the runtime group API takes void* keyed by that
-// pointer (td_task_group_find_or_create_locked), so the carrier field
-// holds it as J. Matched by qualified name so a user class merely
-// named 任务组 in another package is not silently remapped. Other
-// pure-native classes as activity fields still get a dangling L
-// descriptor (see DEVIATIONS D-80); the general rule is a separate
-// item.
+// B2-3 (S4-B2-3 (a)): the D-INT-110 qualified-name branch
+// ("结绳.安卓.任务组" -> J) is replaced by the general rule, driven
+// by the IrType DEX-form flag (written by sema when it resolved the
+// class symbol): a Class with DEX form (a @指代类 binding class) keeps
+// its L descriptor; a pure-native class (stdlib 任务组/权限结果/触摸
+// 结果/广播结果, user classes — no DEX class_def) holds the native
+// object pointer as J (8 bytes, type_size_bytes(Class) == 8; 创建
+// lowers to IrOp::Alloc via td_alloc; the runtime group API takes
+// void* keyed by that pointer). An unresolved flag (nullopt — the type
+// was built directly, bypassing ir_type_from) returns "" (fail-closed:
+// verify_ir rejects it with TD-I-105 before the backend runs, and the
+// carrier materialization skips empty descriptors rather than emitting
+// a dangling L).
 std::string ir_carrier_field_descriptor(const IrType& t) {
   if (t.kind == IrTypeKind::Task) return "J";
-  if (t.kind == IrTypeKind::Class &&
-      t.qualified_name == "结绳.安卓.任务组")
-    return "J";
+  if (t.kind == IrTypeKind::Class) {
+    if (!t.has_dex_form.has_value()) return "";
+    if (!*t.has_dex_form) return "J";
+  }
   return ir_type_descriptor(t);
 }
 
