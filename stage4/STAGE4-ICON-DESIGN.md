@@ -161,7 +161,10 @@ STAGE3-REPORT.md（§D-INT-88 节与 §D-4 表）、`manifest_gen.cpp:949` 注�
 `docs/平台集成编译器.md`、`headers/tiec/c_api.h`（均已读回原文）：
 
 - 资源注解两组，无 mipmap 专属注解：
-  `@附加权限("权限名")`、`@附加清单("内容", 节点="application")`（节点可取 manifest /
+  `@附加权限("权限名")`、`@附加清单("内容")`（节点两种写法都认：
+  `.节点("application")` 与具名参数形 `节点="application"`（结绳现有写法，
+  如浏览框组件.t:7 `节点="component.property"`；结绳原样能编；用户 2026-12-10
+  06:51 定两种都认）；不带节点默认 `"application"`；节点可取 manifest /
   application.property / component.property / component.child；方法上的内容支持
   `${参数名}` 调用点常量替换，结绳语法.md:1129、1162-1178）、
   `@附加资源("路径")`（拷到 Android assets/附加资源目录，:1130）；
