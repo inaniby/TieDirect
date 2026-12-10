@@ -1,0 +1,39 @@
+# 预编 runtime 件（L-5，S4-L-4 选 (b) 首轮）
+
+`td_runtime.o` 与 `libtd_rt_builtins.a` 是随 tiecc 附带的预编件，
+用户侧永远不编它们；`src/runtime/td_runtime.c` 改动后，须按下面命令
+重编并随新版 tiecc 一起发布。版本绑定：本文件入 git，`tiecc --version`
+的 git hash 间接覆盖本文件（含下面两个 SHA-256）。
+
+## td_runtime.o
+
+- 来源：`src/runtime/td_runtime.c`（本仓）
+- 重编命令（NDK r27c，`~/workspace/aster-tiecode-plugin/tools/ndk`）：
+  `aarch64-linux-android26-clang -c -fPIC -O2 src/runtime/td_runtime.c -o src/runtime/td_runtime.o`
+- API 级：编译用 API 26；一份 `.o` 覆盖 API 21–35（L-0 ⑦ 结论：
+  63 个外部 UND 符号在每一级 stub 中全部可归属，无需按 API 级分档）。
+- 必须是 NDK clang 件（仿真 TLS）：重定位总数 4319 条；6 种新增类型
+  共 420 条（ADR_GOT_PAGE 63、LD64_GOT_LO12_NC 63、LDST64 182、
+  LDST32 69、LDST8 42、LDST128 1）；TLSDESC 0 条；CALL26 →
+  `__emutls_get_address` 恰 120 次。
+- **测试线宿主 gcc 件不发货**：宿主 gcc 编的是真实 TLS（40 条
+  TLSDESC），误喂时链接器报 PKG-436。
+- SHA-256：
+  `c6d280cdc2ce0e12b7300e760c69afa9adeaae42995c94cfa1419cb1274011d8`
+
+## libtd_rt_builtins.a
+
+- 来源：NDK r27c compiler-rt 归档
+  `toolchains/llvm/prebuilt/linux-x86_64/lib/clang/18/lib/linux/libclang_rt.builtins-aarch64-android.a`
+  中提取的 7 个成员（按需拉取）：
+  `emutls.c.o`（定义 `__emutls_get_address`）、`aarch64.c.o`
+  （定义 `__init_cpu_features` 等；今天无符号引用它，不会被拉取，
+  与 T1“首轮缺省 init/fini”一致）、`outline_atomic_ldadd4_1..5.S.o`
+  （`__aarch64_ldadd4_relax` 各变体）。
+- 成员的重定位类型全在 13 种支持范围内（emutls.c.o 用 LDST32/64/8，
+  aarch64.c.o 用 ADR_GOT_PAGE + LD64_GOT_LO12_NC + LDST64/8）。
+- 提取命令（NDK 的 llvm-ar）：
+  `llvm-ar x libclang_rt.builtins-aarch64-android.a <成员>` 后
+  `llvm-ar rcs libtd_rt_builtins.a <7 个成员>`。
+- SHA-256：
+  `b84550f269b6da3298ba549c823941c13c4faf713741b8bc4a9b761bf1b92963`

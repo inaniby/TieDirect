@@ -27,3 +27,7 @@ __pycache__/
 
 # W0 packer binary
 stage2/w0/w0_pack
+
+# L-5: prebuilt runtime objects shipped with tiecc (do not ignore).
+!src/runtime/td_runtime.o
+!src/runtime/libtd_rt_builtins.a
