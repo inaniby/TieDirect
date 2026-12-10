@@ -1927,6 +1927,37 @@
 - **D-INT-125** `.eh_frame_hdr` 的 `fde_count` 比 FDE 记录数少 4（V-L-3 修法后重打新发现，2026-12-10 已修；2026-12-10）：13/13 自写链包 hdr `fde_count` 字段比 `.eh_frame` FDE 记录数少 4（greeting：244 vs 248；其余演示同样差 4），漏掉的是末尾 4 条 FDE（greeting：`__aarch64_ldadd4_relax`、`init_have_lse_atomics`、`__init_cpu_features_constructor`、`__init_cpu_features`，均为 aarch64.c.o / outline-atomic builtins 尾簇，4 条本身全部有效，`cie=invalid` 0）。根因：合并后的 `.eh_frame` 内含 interior 4 字节零字——各输入 `.eh_frame` 均以 4 字节零终止字结尾，合并时原样拼接，零字落在合并节中部（greeting 在偏移 11500 处）；`so_writer.cpp` §8 的 FDE 计数遍历（`len == 0 → break`）在第一个零字处提前停止；`gc.cpp` §4 的记录解析有同样的提前停止逻辑。与 C-1（D-INT-123）同一遍历缺陷：修前恰好掩盖了损坏的 4 条（修前 hdr 241 = 记录 245 − 4 损坏），C-1 修好 FDE 本身后改为漏掉有效的 4 条，暴露出来。影响：基于 hdr 二分查找的运行时 unwinder 找不到这 4 个函数的 FDE（它们在加载/init 时运行）；直接解析 `.eh_frame` 的工具（readelf）不受影响。修法（2026-12-10，用户定 d2 优先修）：`so_writer.cpp` §8 的计数遍历改按输入节分段走——用 `placed[]` 定位每个 `.eh_frame` 输入节，在其自有字节内跟长度链，零字只结束本节记录（下节从其 `placed` 偏移重开），不再对合并字节做 `len == 0 → break`。分段走才对：合并字节里的零字既可是输入终止字、也可是节间对齐垫补（greeting 11500 处前一条 FDE 恰好收在 11500，下节 8 对齐起于 11504），垫补不足 4 字节时还会把下一记录的长度字错读成非零大数，单靠“跳零字”修不全。订正：`gc.cpp` §4 的记录解析不是同一 bug——它一次只走一个输入节，终止字本来就在节末，`break` 正确，不动。验证：packaging 新增 §33（5 项：双输入 CIE+FDE+终止字，断言 `fde_count` == 2、hdr 计数字段 == 2、两条目各指 fn_a/fn_b 且 FDE 在 `.eh_frame` 内）；旧代码跑新检查 3 项 FAIL、新代码 655/655 全过。真包核验（13 演示逐包 readelf hdr 计数 == FDE 数）随 V-L-3 重跑做。
 - **D-INT-126** `--no-strip` 构建的 `.symtab` 缺 53 个 LOCAL 函数符号（V-L-3 修法后重打新发现，2026-12-10 已修；2026-12-10）：greeting 自写链 `.symtab` 257 条目 vs NDK 链 480 条目；已定义 FUNC 名集合自写 201 vs NDK 254，差 53 个，全部是 LOCAL 函数（`td_runtime.o` 的静态函数 43 个 + crtbegin/builtins LOCAL 10 个）；其中 46 个函数的代码与 FDE 都在产物中，缺的只是 `.symtab` 里的名字，另 7 个是被 GC 的函数；连带缺失 LOCAL OBJECT 2 vs 77、NOTYPE LOCAL 1 vs 43、FILE 0 vs 4。机制：`so_writer.cpp` §9 只写“null + 每输出节一个节符号 + 已定义全局量”，LOCAL 符号按现状不写入。影响：仅 `--no-strip` 构建（默认 `--strip` 构建双链都没有 `.symtab`）；影响调试/符号化，不影响执行。修法（2026-12-10，用户定 5 项一起修）：L-2 `LinkResult` 新增 `local_funcs`（LOCAL STT_FUNC 定义，节索引 + 节内偏移 + 大小；同名静态函数各记一条，不去重），GC 按节存活重映射/丢弃（死静态函数随节扫掉）；写出层 §9 计入 `.strtab`/`.symtab` 计数、§15 在 hidden 定义之后、全局量之前写 LOCAL 条目（bind 0、可见性保留，`sh_info` 相应后移）、§16 `sh_info` 更新。验证：packaging §34（8 项：3 个 LOCAL 名全在、重名记两次且值各异、`sh_info`/计数自洽、GC 后 0 个）+ 最小驱动新旧对照（新写出器 3 个、旧写出器 0 个）；全量 666/666。遗留：LOCAL OBJECT（2 vs 77）、NOTYPE LOCAL（1 vs 43）、FILE（0 vs 4）仍未写，本批只补函数名；53 个之数以 V-L-3 重跑的逐包 readelf 为准（46 活 + 7 GC 扫掉为当时口径）。
 - **D-INT-127** `__dso_handle` 未合成（V-L-3 修法后重打新发现，2026-12-10 已修；2026-12-10）：`.data.rel.ro` 缺 1 个 RELATIVE 槽（greeting 对照组 1448 vs 1456 字节，−8）；NDK 链该节首槽是一条 RELATIVE 重定位，addend 指向自身地址，该地址即 `__dso_handle`（LOCAL HIDDEN OBJECT，8 字节）；自写链产物中无 `__dso_handle` 符号、无此槽。机制订正：不是 lld 合成——`__dso_handle` 由 `crtbegin_so.o` 定义（GLOBAL HIDDEN OBJECT，8 字节，在 `.data.rel.ro` 内；实测：平凡输入 ld.lld 直链无 `__dso_handle`，加 `crtbegin_so.o` 后 `.symtab` 见 LOCAL HIDDEN OBJECT 8 字节、`.rela.dyn` 首条为自指 RELATIVE）。自写链接器不吃 crtbegin 输入，故无此槽。修法（2026-12-10，用户定 5 项一起修）：写出层 §4b 合成 crtbegin 等价物——`.data.rel.ro` 首部预留 8 字节零槽（无该节输入时仍建节），其内各节 `placed` 偏移 +8；§6/§12 补 1 条 RELATIVE（addend = 槽自身地址，RELATIVE 段内按偏移排第一）；§9/§15/§16 `.symtab` 补 LOCAL HIDDEN OBJECT 条目（8 字节，值 = 节首；locals 末位，全局量之前，`sh_info` +1）。影响：目前为零——无任何活代码引用 `__dso_handle`（`__cxa_atexit` 未被使用）；将来若有用 `__cxa_atexit` 的代码接入，链接会以未定义引用失败而非静默出错。验证：packaging §35（15 项：节 24 字节、自指 RELATIVE 首条、vtab 槽 +8、ABS64 槽不动、`.symtab` 形态、`.dynsym` 无、strip 后槽在、无输入时建节）+ 最小驱动新旧对照（新：节 24、rela 3、RELACOUNT 2、有名；旧：节 16、rela 2、RELACOUNT 1、无名）；全量 682/682。既有断言随新口径更新：§27 计数 4/2→5/3、§29 GOT 对 1/1→2/2 与 1/0→2/1、§29 双链总量 +1、分流差改为 `got_slots`、§32 E-4 自链 RELA* 由无改有（FINI/INIT 仍无）。
+- **D-INT-129** 启动器无图标：双重根因（第 4 阶段图标修法；
+  2026-12-10，分支 `fix-launcher-icon`，基底 main `6c35370`）。
+  (1) 清单 icon 按字符串写出（`manifest_gen.cpp:948`，
+  `AxmlAttribute::String`），PackageParser 用 getResourceId 读
+  icon，字符串返回 0、图标被忽略（theme 同款问题已由 D-INT-88
+  修成引用）；(2) 包内 `res/` 为 0、无 `resources.arsc`，引用
+  无物可指。修法七项（I-0–I-7 逐项提交）：I-1 池扩展（mipmap
+  进白名单 + `AddAppResource`，应用资源排首位、优先于库，
+  `ic_launcher → 0x7f010000`）；I-2 默认图生成器（深红圆角方块
+  + 白 “TD”，五密度 PNG，编译器内最小 fixed-Huffman 编码器）；
+  I-3 最小 ARSC writer（1 entry id × 5 density config）+ 打包
+  （arsc STORED、res/ PNG STORED、ZIP 定序）；I-4 引用发射
+  （池查 / 框架表 / `@0x` 经 AAR R.txt 反向还原，查不到记
+  MFT-351，不回退字符串）+ 驱动接线 + 新检查 V-S11（PKG-455，
+  V-S10 已被 D-INT-58 占用）；I-5 项目配置自定义图标
+  （`tiedirect.proj [android] icon`，母版 PNG 解码 + 双线性
+  下采样，非法记 MFT-352）；I-6 AAR 合并全量接线（DEP-1，
+  sema 后、清单生成前；proj 图标优先，不打包的依赖不采纳）；
+  I-7 全量 + 打包 + 主机验证 V-I-1/V-I-2。编号说明：本号原为 D-INT-121（本分支基
+  底 main 最新为 D-INT-117，D-INT-118/119/120 只在未合入的
+  `stage4-batch2` 上，故取 D-INT-121，不改用 D-INT-118以免与 batch2
+  合入时撞号），因与自写链分支的 D-INT-121（可见性未处理，L-8）撞号，
+  合入 main 时改号为 D-INT-129；合入顺序 batch2 → bridge2 → 本分支最后。
+  实施中与设计稿的出入：V-S11 而非 V-S10；`read_axml` 对
+  app 引用读回为 aapt2 形态 `@0x7f010000`（应用名不在池内，
+  读回无法还原，kind + ref id 为证，golden 附 `[ref:...]`）；
+  res/ 文件源与 C5 绑定表在 Packaging 内分开（`set_resource_pool`
+  vs `set_bindings`），否则无条件挂绑定表会使 C5 对未接通的类
+  表误报 MFT-341；alpha 插值取直通（设计 §7.2 留实施核对）。
+  诊断码：MFT-351（图标引用查不到）、MFT-352（自定义图标母版
+  非法）、MFT-353（ARSC 自读校验失败）。
 
 ## 接口改动（相对设计草图）
 

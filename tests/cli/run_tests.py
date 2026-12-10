@@ -15,6 +15,7 @@
 # - verify-apk 用例的 APK 夹具由同目录 make_fixtures.py 现场生成，
 #   不提交二进制夹具。
 
+import io
 import json
 import os
 import re
@@ -115,6 +116,54 @@ def _png_pixels(data):
         out += row
         prev = row
     return (w, h, bytes(out))
+
+
+def _axml_icon_ref(apk_bytes):
+    # 最小 AXML 读数（D-INT-121，I-6 合并接线对照）：从 APK 的
+    # AndroidManifest.xml 读 application 的 icon 属性，返回
+    # (is_reference, ref_id)。只认本编译器写出的形态（UTF-16 串池）。
+    import zipfile as _zf
+    with _zf.ZipFile(io.BytesIO(apk_bytes)) as z:
+        axml = z.read("AndroidManifest.xml")
+    assert axml[:2] == struct.pack("<H", 0x0003)
+    pos = 8
+    strings = []
+    while pos + 8 <= len(axml):
+        typ, hsz, size = struct.unpack_from("<HHI", axml, pos)
+        if size < 8 or pos + size > len(axml):
+            break
+        chunk = axml[pos:pos + size]
+        if typ == 0x0001:
+            count, _, flags, sstart = struct.unpack_from("<IIII", chunk, 8)
+            assert flags & 0x100 == 0  # UTF-16
+            for i in range(count):
+                off = struct.unpack_from("<I", chunk, 28 + 4 * i)[0]
+                sp = sstart + off
+                ln = struct.unpack_from("<H", chunk, sp)[0]
+                p = sp + 2
+                if ln & 0x8000:
+                    ln = ((ln & 0x7FFF) << 16) | struct.unpack_from(
+                        "<H", chunk, p)[0]
+                    p += 2
+                units = struct.unpack_from("<%dH" % ln, chunk, p)
+                strings.append(bytes().join(
+                    c.to_bytes(2, "little") for c in units).decode(
+                        "utf-16-le", errors="replace"))
+        elif typ == 0x0102:
+            ns_idx, name_idx = struct.unpack_from("<II", chunk, 16)
+            if strings[name_idx] != "application":
+                pos += size
+                continue
+            astart, asize, acount = struct.unpack_from("<HHH", chunk, 24)
+            for i in range(acount):
+                ap = 16 + astart + i * 20
+                a_ns, a_name, _raw, _sz, _r0, dtype, data = \
+                    struct.unpack_from("<IIIHBBI", chunk, ap)
+                if strings[a_name] == "icon":
+                    return (dtype == 0x01, data)
+            return (False, 0)
+        pos += size
+    return (False, 0)
 
 
 def main():
@@ -557,6 +606,24 @@ def main():
             z.writestr("res/values/values.xml", values)
             z.writestr("res/layout/main.xml", layout)
 
+    def _make_icon_aar(path, icon_png):
+        # D-INT-121 (I-6)：声明应用图标的 AAR——文本清单含
+        # <application android:icon="@mipmap/lib_icon"> + R.txt
+        # mipmap 行 + res/mipmap-mdpi/lib_icon.png。
+        rtxt = "int mipmap lib_icon 0x0\n"
+        manifest = ('<manifest xmlns:android="http://schemas.android.com/'
+                    'apk/res/android" package="com.example.lib">\n'
+                    '    <application android:icon="@mipmap/lib_icon" '
+                    'android:label="LibLabel"></application>\n</manifest>\n')
+        jar = io.BytesIO()
+        with zipfile.ZipFile(jar, "w") as z:
+            z.writestr("com/example/test/Dummy.class", _dummy_class())
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("classes.jar", jar.getvalue())
+            z.writestr("AndroidManifest.xml", manifest)
+            z.writestr("R.txt", rtxt)
+            z.writestr("res/mipmap-mdpi/lib_icon.png", icon_png)
+
     resproj = os.path.join(work, "resapp")
     rc, out, err = run(["new", "resapp", "--apk", "--no-git"], cwd=work)
     check("res-new", rc == 0 and os.path.isfile(
@@ -653,6 +720,66 @@ def main():
               and not os.path.isfile(
                   os.path.join(iconbad, "out", "iconbad.apk")),
               f"rc={rc} out={out!r} err={err!r}")
+    # D-INT-121 (I-6)：AAR 合并接线——声明图标的 AAR 进清单；
+    # proj 图标优先于 AAR 图标（§7.4）。
+    mergeproj = os.path.join(work, "mergeapp")
+    rc, out, err = run(["new", "mergeapp", "--apk", "--no-git"], cwd=work)
+    check("merge-new", rc == 0 and os.path.isfile(
+        os.path.join(mergeproj, "tiedirect.proj")), f"rc={rc} err={err!r}")
+    if rc == 0:
+        os.makedirs(os.path.join(mergeproj, "deps"), exist_ok=True)
+        master_src = os.path.join(HERE, "..", "packaging", "fixtures",
+                                  "icon", "master192.png")
+        _make_icon_aar(os.path.join(mergeproj, "deps", "icon.aar"),
+                       open(master_src, "rb").read())
+        main_t = os.path.join(mergeproj, "src", "main.t")
+        text = open(main_t, encoding="utf-8").read()
+        text = text.replace(
+            "类 主窗口: 活动",
+            '@外部依赖库("../deps/icon.aar")\n类 主窗口: 活动')
+        open(main_t, "w", encoding="utf-8").write(text)
+        rc, out, err = run(["build-apk", "--verbose"], cwd=mergeproj)
+        merge_apk = os.path.join(mergeproj, "out", "mergeapp.apk")
+        check("merge-build-apk",
+              rc == 0 and os.path.isfile(merge_apk),
+              f"rc={rc} out={out!r} err={err!r}")
+        if os.path.isfile(merge_apk):
+            with open(merge_apk, "rb") as f:
+                apk_bytes = f.read()
+            is_ref, ref_id = _axml_icon_ref(apk_bytes)
+            # AAR 的 lib_icon 是 mipmap 类型第 2 个 entry（应用
+            # ic_launcher 占 entry 0）→ 0x7f010001。
+            check("merge-aar-icon",
+                  is_ref and ref_id == 0x7f010001,
+                  f"is_ref={is_ref} ref_id={ref_id:#x}")
+            check("merge-verbose-line",
+                  "manifest: merged AAR components" in out,
+                  f"out={out!r}")
+            rc, out, err = run(["verify-apk", merge_apk, "--verbose"])
+            check("merge-verify-apk",
+                  rc == 0 and "verify-apk: PASS" in out
+                  and "[verify] 启动器图标：ok" in out,
+                  f"rc={rc} out={out!r}")
+        # proj 图标优先：再配 cfg.icon，重打后图标须回到应用的
+        # ic_launcher（0x7f010000），而非 AAR 的 lib_icon。
+        os.makedirs(os.path.join(mergeproj, "res"), exist_ok=True)
+        shutil.copyfile(master_src,
+                        os.path.join(mergeproj, "res", "icon.png"))
+        proj_file = os.path.join(mergeproj, "tiedirect.proj")
+        text = open(proj_file, encoding="utf-8").read()
+        text = text.replace("[android]\n", "[android]\nicon = res/icon.png\n")
+        open(proj_file, "w", encoding="utf-8").write(text)
+        rc, out, err = run(["build-apk"], cwd=mergeproj)
+        check("merge-proj-icon-wins-build",
+              rc == 0 and os.path.isfile(merge_apk),
+              f"rc={rc} out={out!r} err={err!r}")
+        if os.path.isfile(merge_apk):
+            with open(merge_apk, "rb") as f:
+                apk_bytes = f.read()
+            is_ref, ref_id = _axml_icon_ref(apk_bytes)
+            check("merge-proj-icon-wins",
+                  is_ref and ref_id == 0x7f010000,
+                  f"is_ref={is_ref} ref_id={ref_id:#x}")
     # 负向：引用不存在的资源 → TD-F-517。
     resbad = os.path.join(work, "resbad")
     rc, out, err = run(["new", "resbad", "--apk", "--no-git"], cwd=work)

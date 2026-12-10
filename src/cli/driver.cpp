@@ -42,6 +42,7 @@
 #include "../ir/ir_verify.h"
 #include "../lexer/lexer.h"
 #include "../manifest/axml.h"  // stage 3 W8: AAR manifest 包名提取
+#include "../manifest/manifest_check.h"  // D-INT-121 I-6: AAR 清单合并
 #include "../manifest/manifest_gen.h"
 #include "../packaging/arsc_writer.h"  // D-INT-121: resources.arsc
 #include "../packaging/artifact.h"
@@ -735,6 +736,34 @@ int Compilation::runPipeline(bool apk) {
   manifest_decl.carrier_kind = carrier_kind;  // D-INT-80
   manifest_decl.version_name = cfg.version_name;
   manifest_decl.version_code = cfg.version_code;
+  // D-INT-121 (I-6, DEP-1 接线)：AAR 清单全量合并（sema 之后、清单
+  // 生成之前；设计 §8）。合并只搬运引用描述串，ID 解析统一在发射
+  // 时做。proj 图标（cfg.icon）优先：先显式记为 decl.icon，AAR 不
+  // 覆盖（merge 的 decl->icon.empty() 守卫）；不打包的依赖不采纳，
+  // 声明了 icon 时记 --verbose 一行并跳过（§8.3）。
+  if (!cfg.icon.empty()) manifest_decl.icon = "@mipmap/ic_launcher";
+  {
+    std::vector<AarManifestInfo> aar_manifests;
+    for (const AarResources& lib : bindings.aar_resources) {
+      if (lib.manifest_bytes.empty()) continue;
+      AarManifestInfo info;
+      if (!parse_aar_manifest(lib.manifest_bytes, lib.aar_path, &info,
+                              diags_))
+        return 1;  // MFT-312 已记
+      if (!lib.packaged) {
+        if (bo.verbose && !info.app_icon.empty()) {
+          std::cout << "manifest: skipped unpackaged AAR icon "
+                    << info.app_icon << " from " << lib.aar_path
+                    << std::endl;
+        }
+        continue;
+      }
+      aar_manifests.push_back(std::move(info));
+    }
+    if (!aar_manifests.empty())
+      merge_aar_manifests(&manifest_decl, aar_manifests, diags_);
+    if (diags_.has_errors()) return 1;
+  }
   std::vector<uint8_t> manifest_axml =
       generate_manifest_axml(manifest_decl, bindings, diags_);
   if (diags_.has_errors()) return 1;

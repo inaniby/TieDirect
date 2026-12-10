@@ -934,6 +934,61 @@
 | `webview-demo-native-release-55d513f8.apk`（统一 SurfaceView 缎带 V-DBG-8 正式版包（原生载体），D-INT-115 重打；`~/workspace/carrier-fix-b/dint115/release-native/webview-demo-native-release-55d513f8.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用；dint114b 包 `a18ee0c3…` 已作废：D-INT-115，勿再测；正式版 DEX 含 debug 的串 0 条（探针 debug_build 门控补后重打）） | 182,604 | `55d513f848f7a3fa` | `com.example.webviewdemo` |
 | `webview-demo-activity-release-72cedcd7.apk`（统一 SurfaceView 缎带 V-DBG-8 正式版包（安卓窗口载体），D-INT-115 重打；`~/workspace/carrier-fix-b/dint115/release-activity/webview-demo-activity-release-72cedcd7.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用；dint114b 包 `0393043c…` 已作废：D-INT-115，勿再测；正式版 DEX 含 debug 的串 0 条（探针 debug_build 门控补后重打）） | 183,440 | `72cedcd750b8b4ae` | `com.example.webviewdemo` |
 
+## 第 4 阶段启动器图标真机验证 V-I-1–V-I-5（待测，D-INT-121）
+
+包在 `~/workspace/icon-fix/`（I-7 交付时填包名与 SHA）：两载体
+（原生 / 安卓窗口）× debug/release 各一包。图标是显示问题，
+log 行证明不了，截图为准。
+
+### V-I-1 — 引用与包结构（主机，I-7 已验，写在这里备查）
+
+- `aapt2 dump xmltree <apk> --file AndroidManifest.xml`：
+  `android:icon(0x01010002)=@0x7f010000`（无 AAR 工程里为
+  `0x7f010000`），**无** `(Raw: "@mipmap/...")` 后缀（有 Raw 即仍是
+  字符串，不过）。
+- `unzip -l <apk>`：`res/mipmap-mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi/ic_launcher.png`
+  （5 个）+ `resources.arsc`（1 个）；`res/` 总数不再是 0。
+- `tiecc verify-apk` PASS（含第 13 行“启动器图标”，V-S11）；
+  `apksigner verify` v2/v3 均为 true；同输入重打逐字节同 SHA。
+
+### V-I-2 — 负对照（主机，I-7 已验）
+
+- 旧包（main `6c35370` 打的 bridge2/webview 包）：aapt2 仍显示字符串
+  + `res/` 为 0，新检查 V-S11 对旧包**失败**（检查本身须对旧形态
+  敏感，不是恒通过）。
+- 探针：临时删默认图生成 → 构建期报错，不出包（fail-closed 的证据；
+  探针做完即撤，不留分支）。
+
+### V-I-3 — 默认图标（真机，两载体）【待测】
+
+1. 各装原生与安卓窗口包一次（debug 包先测，release 包再测一次）。
+2. 启动器见深红圆角方块 + 白色 “TD” 图标（**截图为准**，不是 log 行）；
+   点图标能启动（与旧行为一致）。
+3. 辅助证据（截图为主）：`adb shell dumpsys package <包名>` 的
+   `applicationInfo.icon` 非 0。
+
+过：两载体 × debug/release 共 4 次，启动器图标可见且图案一致（深红
+圆角方块 + 白 “TD”），点按能启动。
+
+### V-I-4 — 自定义图标（真机 + 主机）【待测】
+
+- 主机（I-7 已验）：`tiedirect.proj [android] icon = <一张 192x192 测试 PNG>`，
+  重打，aapt2 仍为 `@0x7f……` 引用，arsc 仍在；换一张图重打，包 SHA 变、
+  图标像素变（解包 `res/mipmap-xxxhdpi/ic_launcher.png` 与母版逐像素比对）。
+- 主机负对照（I-7 已验）：`icon` 指不存在的路径 / 非 PNG / 非正方形 /
+  边长 <192 → 构建期报错，不出包（四种各一例，MFT-352）。
+- 真机：卸载重装后启动器见新图（**须卸载重装，不要覆盖安装**——启动器
+  缓存旧图标，覆盖安装可能仍显示旧图）。
+
+过：卸载重装后启动器见新图（截图为准）。
+
+### V-I-5 — 回归（主机 + 真机）【待测】
+
+- 主机（I-7 已验）：全量套件通过；e2e 11 演示构建通过；webview-demo 的
+  aapt2 dump 除 icon 行外与合入前逐项一致（合并接通无其它清单变化）。
+- 真机：任一已验证过的演示（如 bridge2-demo）重打后 V-E8–V-E14 关键行
+  不变（图标改动不碰运行时，回归只须抽查一轮，不重跑全部真机项）。
+
 ## 已完成的（不用重测）
 
 - **V10 TTS 负向**：机上无引擎 → `tts init status -1` → `语音合成失败`，无崩溃。已过。
