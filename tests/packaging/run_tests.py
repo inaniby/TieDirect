@@ -37,9 +37,13 @@ PACKAGING = [
     "signer.cpp",
     "zip_writer.cpp",
     "linker.cpp",
+    "elf_reader.cpp",
     "apk_verify.cpp",
     "packaging.cpp",
 ]
+# S4-L-1: the round-trip test builds a backend-shaped .o with the
+# backend's own ELF writer (self-contained: elf_writer.cpp + header).
+BACKEND_AARCH64 = ["elf_writer.cpp"]
 # V-S7 needs the DEX emitter + independent verifier (W8). The emitter
 # reads carrier templates, which reference IrModule (build_carriers),
 # so ir.cpp comes along; leb128 is header-only. 第 3 段 W4:
@@ -93,6 +97,7 @@ def main() -> int:
     sources += [str(SRC / "binding" / f) for f in BINDING]
     sources += [str(SRC / "manifest" / f) for f in MANIFEST]
     sources += [str(SRC / "packaging" / f) for f in PACKAGING]
+    sources += [str(SRC / "backend-aarch64" / f) for f in BACKEND_AARCH64]
     sources += [str(SRC / "backend-dex" / f) for f in DEX]
     sources += [str(SRC / "ir" / f) for f in IR]
     sources += [str(SRC / "cli" / f) for f in CLI]

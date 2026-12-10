@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "backend-aarch64/elf_writer.h"
 #include "backend-dex/carrier_templates.h"
 #include "backend-dex/dex_emit.h"
 #include "binding/binding_table.h"
@@ -27,6 +28,7 @@
 #include "packaging/apk_verify.h"
 #include "packaging/artifact.h"
 #include "packaging/bignum.h"
+#include "packaging/elf_reader.h"
 #include "packaging/hash_util.h"
 #include "packaging/linker.h"
 #include "packaging/packaging.h"
@@ -2435,6 +2437,318 @@ int main(int argc, char** argv) {
           if (!found) all_skip = false;
         }
         Check(all_skip, "v23: unsigned package V-S1..V-S3 skipped");
+      }
+    }
+  }
+
+  // §25. L-1: ELF input parsing for the self-linker (elf_reader).
+  {
+    using namespace elf_reader;
+    // (a) gcc-compiled fixture app.o parses: AArch64 ET_REL, root symbol
+    // defined, td_print undefined, .rela.text has a JUMP26 to td_print
+    // (`return td_print(...)` is a tail call, so gcc emits B, not BL).
+    {
+      ParsedObject obj;
+      std::string err;
+      Check(ParseObject(app_obj, &obj, &err), "elf-reader: app.o parses");
+      Check(err.empty(), "elf-reader: app.o parses without error");
+      const ObjSection* text = obj.FindSection(".text");
+      Check(text != nullptr && text->type == kShtProgbits &&
+                text->flags == (kShfAlloc | kShfExecinstr),
+            "elf-reader: app.o .text present (PROGBITS, AX)");
+      const ObjSymbol* root = obj.FindSymbol("ANativeActivity_onCreate");
+      Check(root != nullptr && root->bind == kStbGlobal &&
+                root->type == kSttFunc && root->shndx != 0,
+            "elf-reader: app.o root symbol defined (GLOBAL FUNC)");
+      const ObjSymbol* td = obj.FindSymbol("td_print");
+      Check(td != nullptr && td->bind == kStbGlobal && td->shndx == 0,
+            "elf-reader: app.o td_print undefined (GLOBAL UND)");
+      bool saw_jump26 = false;
+      for (const auto& kv : obj.relas) {
+        const ObjSection& tgt = obj.sections[kv.first];
+        if (tgt.name != ".text") continue;
+        for (const ObjReloc& r : kv.second) {
+          if (r.type == kRelocJump26 && r.sym < obj.symbols.size() &&
+              obj.symbols[r.sym].name == "td_print")
+            saw_jump26 = true;
+        }
+      }
+      Check(saw_jump26, "elf-reader: app.o .rela.text JUMP26 -> td_print");
+    }
+    // (b) td_runtime.o fixture: td_print defined, strlen undefined.
+    {
+      std::string rt_o = (tmp / "td_runtime.o").string();
+      Check(CompileFixture((fixtures / "td_runtime.c").string(), rt_o),
+            "elf-reader: compile td_runtime fixture");
+      std::vector<uint8_t> rt_bytes;
+      Check(ReadFileBytes(rt_o, &rt_bytes), "elf-reader: read td_runtime .o");
+      ParsedObject obj;
+      std::string err;
+      Check(ParseObject(rt_bytes, &obj, &err),
+            "elf-reader: td_runtime.o parses");
+      const ObjSymbol* td = obj.FindSymbol("td_print");
+      Check(td != nullptr && td->shndx != 0,
+            "elf-reader: td_runtime.o td_print defined");
+      const ObjSymbol* sl = obj.FindSymbol("strlen");
+      Check(sl != nullptr && sl->shndx == 0,
+            "elf-reader: td_runtime.o strlen undefined");
+    }
+    // (c) Backend-shaped .o round-trip via the backend's own writer.
+    {
+      std::vector<ElfSection> secs;
+      ElfSection text;
+      text.name = ".text.foo";
+      text.type = kShtProgbits;
+      text.flags = kShfAlloc | kShfExecinstr;
+      text.align = 4;
+      text.data = {0xC0, 0x03, 0x5F, 0xD6, 0x00, 0x00, 0x00, 0x94};
+      text.relocs = {{4, kRelocCall26, "td_print", "", 0},
+                     {0, kRelocJump26, "helper", "", 0}};
+      secs.push_back(text);
+      ElfSection vtab;
+      vtab.name = ".data.rel.ro.bar.vtable";
+      vtab.type = kShtProgbits;
+      vtab.flags = kShfAlloc | kShfWrite;
+      vtab.align = 8;
+      vtab.data = std::vector<uint8_t>(16, 0);
+      vtab.relocs = {{0, kRelocAbs64, "", ".text.foo", 0},
+                     {8, kRelocAbs64, "helper", "", 0}};
+      secs.push_back(vtab);
+      ElfSection ro;
+      ro.name = ".rodata.str";
+      ro.type = kShtProgbits;
+      ro.flags = kShfAlloc;
+      ro.align = 1;
+      ro.data = {'a', 'b', '\0', '\0'};
+      secs.push_back(ro);
+      ElfSection bss;
+      bss.name = ".bss.x";
+      bss.type = kShtNobits;
+      bss.flags = kShfAlloc | kShfWrite;
+      bss.align = 8;
+      bss.is_nobits = true;
+      bss.nobits_size = 16;
+      secs.push_back(bss);
+      ElfSection line;
+      line.name = ".debug_line";
+      line.type = kShtProgbits;
+      line.flags = 0;
+      line.align = 1;
+      line.data = std::vector<uint8_t>(8, 0);
+      line.relocs = {{0, kRelocPrel32, "", ".text.foo", 0}};
+      secs.push_back(line);
+      ElfSection eh;
+      eh.name = ".eh_frame";
+      eh.type = kShtProgbits;
+      eh.flags = kShfAlloc;
+      eh.align = 8;
+      eh.data = std::vector<uint8_t>(16, 0);
+      eh.relocs = {{8, kRelocPrel64, "", ".text.foo", 0}};
+      secs.push_back(eh);
+      ElfSection comment;
+      comment.name = ".comment";
+      comment.type = kShtProgbits;
+      comment.flags = 0;
+      comment.align = 1;
+      comment.data = {'T', 'i', 'e', 'D', 'i', 'r', 'e', 'c', 't'};
+      secs.push_back(comment);
+      std::vector<ElfSymbol> syms;
+      syms.push_back(
+          ElfSymbol{"helper", kStbGlobal, kSttFunc, ".text.foo", 0, 8});
+      syms.push_back(ElfSymbol{"gvar", kStbGlobal, kSttObject,
+                               ".data.rel.ro.bar.vtable", 0, 16});
+      syms.push_back(
+          ElfSymbol{"td_print", kStbGlobal, kSttNotype, "", 0, 0});
+      std::vector<uint8_t> obj_bytes = write_elf_object(secs, syms);
+      Check(!obj_bytes.empty(), "elf-reader: writer emits backend-shaped .o");
+      ParsedObject obj;
+      std::string err;
+      Check(ParseObject(obj_bytes, &obj, &err),
+            "elf-reader: backend-shaped .o parses");
+      // Sections round-trip (names, types, flags, sizes).
+      auto has_section = [&](const std::string& n, uint32_t t, uint64_t f,
+                             uint64_t sz) {
+        const ObjSection* s = obj.FindSection(n);
+        return s != nullptr && s->type == t && s->flags == f && s->size == sz;
+      };
+      Check(has_section(".text.foo", kShtProgbits,
+                        kShfAlloc | kShfExecinstr, 8) &&
+                has_section(".data.rel.ro.bar.vtable", kShtProgbits,
+                            kShfAlloc | kShfWrite, 16) &&
+                has_section(".rodata.str", kShtProgbits, kShfAlloc, 4) &&
+                has_section(".bss.x", kShtNobits, kShfAlloc | kShfWrite,
+                            16) &&
+                has_section(".debug_line", kShtProgbits, 0, 8) &&
+                has_section(".eh_frame", kShtProgbits, kShfAlloc, 16) &&
+                has_section(".comment", kShtProgbits, 0, 9),
+            "elf-reader: sections round-trip (type/flags/size)");
+      // NOBITS has no file bytes; PROGBITS data is readable.
+      {
+        const ObjSection* b = obj.FindSection(".bss.x");
+        uint64_t sz = 0;
+        Check(b != nullptr && obj.SectionData(*b, &sz) == nullptr && sz == 16,
+              "elf-reader: .bss.x NOBITS has no file bytes (size 16)");
+        const ObjSection* r = obj.FindSection(".rodata.str");
+        uint64_t rsz = 0;
+        const uint8_t* rd =
+            r != nullptr ? obj.SectionData(*r, &rsz) : nullptr;
+        Check(rd != nullptr && rsz == 4 && rd[0] == 'a' && rd[1] == 'b',
+              "elf-reader: .rodata.str bytes readable");
+      }
+      // Symbols round-trip.
+      const ObjSymbol* helper = obj.FindSymbol("helper");
+      const ObjSymbol* gvar = obj.FindSymbol("gvar");
+      const ObjSymbol* und = obj.FindSymbol("td_print");
+      Check(helper != nullptr && helper->bind == kStbGlobal &&
+                helper->type == kSttFunc && helper->value == 0 &&
+                helper->size == 8 &&
+                obj.sections[helper->shndx].name == ".text.foo" &&
+                gvar != nullptr && gvar->bind == kStbGlobal &&
+                gvar->type == kSttObject && gvar->size == 16 &&
+                obj.sections[gvar->shndx].name ==
+                    ".data.rel.ro.bar.vtable" &&
+                und != nullptr && und->shndx == 0,
+            "elf-reader: symbols round-trip (bind/type/shndx/value/size)");
+      // Relocations round-trip: per-target-section, types + addends +
+      // section-symbol targets resolve to the right section.
+      auto reloc_ok = [&](const std::string& target, uint32_t type,
+                          const std::string& sym_name, int64_t addend) {
+        for (const auto& kv : obj.relas) {
+          if (obj.sections[kv.first].name != target) continue;
+          for (const ObjReloc& r : kv.second) {
+            if (r.type != type || r.addend != addend) continue;
+            const ObjSymbol& s = obj.symbols[r.sym];
+            if (s.type == kSttSection) {
+              if (obj.sections[s.shndx].name == sym_name) return true;
+            } else if (s.name == sym_name) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      Check(reloc_ok(".text.foo", kRelocCall26, "td_print", 0) &&
+                reloc_ok(".text.foo", kRelocJump26, "helper", 0) &&
+                reloc_ok(".data.rel.ro.bar.vtable", kRelocAbs64, ".text.foo",
+                         0) &&
+                reloc_ok(".data.rel.ro.bar.vtable", kRelocAbs64, "helper",
+                         0) &&
+                reloc_ok(".debug_line", kRelocPrel32, ".text.foo", 0) &&
+                reloc_ok(".eh_frame", kRelocPrel64, ".text.foo", 0),
+            "elf-reader: relocations round-trip (7 types incl. section "
+            "targets)");
+      // (d) Negative controls: each must fail with PKG-431.
+      auto expect_pkg431 = [&](const std::vector<uint8_t>& bad) {
+        ParsedObject o;
+        std::string e;
+        return !ParseObject(bad, &o, &e) && e.rfind("PKG-431:", 0) == 0;
+      };
+      Check(expect_pkg431({}), "elf-reader: empty input -> PKG-431");
+      Check(expect_pkg431(std::vector<uint8_t>(obj_bytes.begin(),
+                                               obj_bytes.begin() + 32)),
+            "elf-reader: truncated header -> PKG-431");
+      {
+        std::vector<uint8_t> bad = obj_bytes;
+        bad[1] = 'X';  // bad magic
+        Check(expect_pkg431(bad), "elf-reader: bad magic -> PKG-431");
+      }
+      {
+        std::vector<uint8_t> bad = obj_bytes;
+        bad[4] = 1;  // ELF32
+        Check(expect_pkg431(bad), "elf-reader: ELF32 -> PKG-431");
+      }
+      {
+        std::vector<uint8_t> bad = obj_bytes;
+        bad[0x10] = 2;
+        bad[0x11] = 0;  // ET_DYN
+        Check(expect_pkg431(bad), "elf-reader: ET_DYN -> PKG-431");
+      }
+      {
+        std::vector<uint8_t> bad = obj_bytes;
+        bad[0x12] = 62;
+        bad[0x13] = 0;  // x86-64
+        Check(expect_pkg431(bad), "elf-reader: x86-64 -> PKG-431");
+      }
+      {
+        std::vector<uint8_t> bad = obj_bytes;
+        // e_shoff (0x28) -> far past the end.
+        for (int i = 0; i < 8; ++i) bad[0x28 + i] = 0xFF;
+        Check(expect_pkg431(bad), "elf-reader: shoff OOB -> PKG-431");
+      }
+      {
+        std::vector<uint8_t> bad = obj_bytes;
+        bad[0x3E] = 0xFF;
+        bad[0x3F] = 0xFF;  // shstrndx huge
+        Check(expect_pkg431(bad), "elf-reader: shstrndx OOB -> PKG-431");
+      }
+      {
+        // Corrupt the symtab's sh_link (points past the section table).
+        std::vector<uint8_t> bad = obj_bytes;
+        ParsedObject good;
+        std::string e;
+        Check(ParseObject(obj_bytes, &good, &e),
+              "elf-reader: negative setup parses");
+        uint64_t shoff = Rd64(obj_bytes.data() + 0x28);
+        bool patched = false;
+        for (const ObjSection& s : good.sections) {
+          if (s.type == kShtSymtab) {
+            size_t off = static_cast<size_t>(shoff) + s.index * 64 + 0x28;
+            bad[off] = 99;
+            bad[off + 1] = 0;
+            bad[off + 2] = 0;
+            bad[off + 3] = 0;
+            patched = true;
+          }
+        }
+        Check(patched && expect_pkg431(bad),
+              "elf-reader: symtab bad link -> PKG-431");
+      }
+      {
+        // Corrupt a RELA entry's symbol index (points past the symtab).
+        std::vector<uint8_t> bad = obj_bytes;
+        ParsedObject good;
+        std::string e;
+        Check(ParseObject(obj_bytes, &good, &e),
+              "elf-reader: negative setup parses (rela)");
+        uint64_t shoff = Rd64(obj_bytes.data() + 0x28);
+        bool patched = false;
+        for (const ObjSection& s : good.sections) {
+          if (s.type == kShtRela && s.size >= 24) {
+            size_t off = static_cast<size_t>(shoff) + s.index * 64;
+            uint64_t rela_off = Rd64(obj_bytes.data() + off + 0x18);
+            // r_info is at rela_off + 8; the symbol index is its high
+            // 32 bits (little-endian: bytes rela_off + 12..15).
+            size_t info_off = static_cast<size_t>(rela_off) + 8 + 4;
+            bad[info_off] = 0xFF;
+            bad[info_off + 1] = 0xFF;
+            bad[info_off + 2] = 0xFF;
+            bad[info_off + 3] = 0x7F;
+            patched = true;
+            break;
+          }
+        }
+        Check(patched && expect_pkg431(bad),
+              "elf-reader: rela bad symbol index -> PKG-431");
+      }
+      {
+        // Corrupt a PROGBITS section's sh_size (past the end of file).
+        std::vector<uint8_t> bad = obj_bytes;
+        ParsedObject good;
+        std::string e;
+        Check(ParseObject(obj_bytes, &good, &e),
+              "elf-reader: negative setup parses (size)");
+        uint64_t shoff = Rd64(obj_bytes.data() + 0x28);
+        bool patched = false;
+        for (const ObjSection& s : good.sections) {
+          if (s.name == ".text.foo") {
+            size_t off = static_cast<size_t>(shoff) + s.index * 64 + 0x20;
+            for (int i = 0; i < 8; ++i) bad[off + i] = 0xFF;
+            patched = true;
+            break;
+          }
+        }
+        Check(patched && expect_pkg431(bad),
+              "elf-reader: section data OOB -> PKG-431");
       }
     }
   }

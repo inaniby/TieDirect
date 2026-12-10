@@ -9,6 +9,7 @@ add_library(tiedirect_packaging STATIC
   signer.cpp
   zip_writer.cpp
   linker.cpp
+  elf_reader.cpp
   apk_verify.cpp
   packaging.cpp
 )

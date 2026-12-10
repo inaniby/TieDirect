@@ -15,10 +15,14 @@
 #include <filesystem>
 
 #include "packaging/diag_util.h"
+#include "packaging/elf_reader.h"
 
 namespace tiedirect {
 namespace {
 using namespace packaging_detail;
+// S4-L-1: the ELF readers live in elf_reader.h now (shared with the
+// self-linker's input parser); the check helpers below use them.
+using namespace elf_reader;
 namespace fs = std::filesystem;
 
 bool WriteFile(const fs::path& path, const std::vector<uint8_t>& data) {
@@ -130,62 +134,6 @@ bool IsValidNdk(const fs::path& dir) {
                     "aarch64-linux-android26-clang");
 }
 
-
-uint16_t Rd16(const uint8_t* p) {
-  return static_cast<uint16_t>(p[0] | (p[1] << 8));
-}
-uint32_t Rd32(const uint8_t* p) {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) |
-         (static_cast<uint32_t>(p[3]) << 24);
-}
-uint64_t Rd64(const uint8_t* p) {
-  uint64_t v = 0;
-  for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
-  return v;
-}
-
-struct ElfSections {
-  bool ok = false;
-  uint64_t shoff = 0;
-  uint16_t shentsize = 0;
-  uint16_t shnum = 0;
-  uint16_t shstrndx = 0;
-};
-ElfSections ParseElfHeader(const std::vector<uint8_t>& bytes) {
-  ElfSections h;
-  if (bytes.size() < 64) return h;
-  if (bytes[0] != 0x7F || bytes[1] != 'E' || bytes[2] != 'L' ||
-      bytes[3] != 'F')
-    return h;
-  if (bytes[4] != 2 || bytes[5] != 1) return h;  // ELF64, little-endian
-  h.shoff = Rd64(bytes.data() + 0x28);
-  h.shentsize = Rd16(bytes.data() + 0x3A);
-  h.shnum = Rd16(bytes.data() + 0x3C);
-  h.shstrndx = Rd16(bytes.data() + 0x3E);
-  h.ok = true;
-  return h;
-}
-
-// Iterate (sh_type, sh_link, sh_offset, sh_size, sh_entsize) sections.
-bool ForEachSection(const std::vector<uint8_t>& bytes,
-                    const ElfSections& h,
-                    const std::function<bool(size_t, uint32_t, uint32_t,
-                                            uint64_t, uint64_t, uint64_t)>& fn) {
-  if (h.shentsize < 64) return false;
-  for (uint16_t i = 0; i < h.shnum; ++i) {
-    size_t off = static_cast<size_t>(h.shoff) + i * h.shentsize;
-    if (off + 64 > bytes.size()) return false;
-    const uint8_t* s = bytes.data() + off;
-    uint32_t type = Rd32(s + 4);
-    uint64_t offset = Rd64(s + 0x18);
-    uint64_t size = Rd64(s + 0x20);
-    uint32_t link = Rd32(s + 0x28);
-    uint64_t entsize = Rd64(s + 0x38);
-    if (!fn(i, type, link, offset, size, entsize)) break;
-  }
-  return true;
-}
 
 }  // namespace
 
