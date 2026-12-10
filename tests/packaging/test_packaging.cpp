@@ -5094,7 +5094,8 @@ int main(int argc, char** argv) {
     // shipped td_runtime.o needs (26 strong __td_jni_*, 4 weak
     // __td_js_*/__td_string_*). The callee is a parameter so the
     // negative check below can call an unresolvable symbol instead.
-    auto td_app_obj = [&](const std::string& callee) {
+    auto td_app_obj = [&](const std::string& callee,
+                        bool with_debug = false) {
       ElfSection text_main;
       text_main.name = ".text.main";
       text_main.type = kShtProgbits;
@@ -5124,7 +5125,20 @@ int main(int argc, char** argv) {
           ElfSymbol{callee, kStbGlobal, kSttNotype, "", 0, 0});
       for (size_t i = 0; i < td_names.size(); ++i)
         syms.push_back(obj_sym(td_names[i], ".data.td", i * 8));
-      return make_obj({text_main, data_td}, syms);
+      std::vector<ElfSection> secs{text_main, data_td};
+      if (with_debug) {
+        // Non-alloc debug info, as the real backend emits: stripped
+        // builds must drop it, not copy it over the ELF header.
+        ElfSection dbg;
+        dbg.name = ".debug_line";
+        dbg.type = kShtProgbits;
+        dbg.flags = 0;
+        dbg.align = 1;
+        dbg.data = {0x01, 0x11, 0x01, 0x25, 0x08, 0x13, 0x05, 0x03,
+                    0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x03, 0x08};
+        secs.push_back(dbg);
+      }
+      return make_obj(secs, syms);
     };
     auto build_apk_with_so = [&](const std::vector<uint8_t>& so_bytes,
                                  ApkFile* out, Diagnostics* d_out) {
@@ -5349,6 +5363,35 @@ int main(int argc, char** argv) {
       Check(elf_machine(so) == 183 &&
                 elf_has_symbol(so, "ANativeActivity_onCreate"),
             "l7: no-runtime .so machine + root");
+    }
+    // (h) strip=true (the driver sets it for every APK build):
+    // a .debug_line section must be dropped, not copied over the
+    // ELF header. Regression: before the so_writer fix the stripped
+    // .so started with debug bytes, readelf rejected it, and the
+    // post-check reported PKG-432 on a real greeting build.
+    // Note: (g) above leaves the runtime env unset; restore it here
+    // (the object calls td_print, which only the runtime provides).
+    {
+      setenv("TIEDIRECT_RUNTIME_DIR", rt_dir.string().c_str(), 1);
+      std::vector<uint8_t> dbg_obj = td_app_obj("td_print", true);
+      Diagnostics d;
+      LinkOptions opts;
+      opts.strip = true;
+      std::vector<uint8_t> so =
+          linkObjectsToSharedLibrary({dbg_obj}, opts, d);
+      Check(!so.empty() && !d.has_errors(),
+            "l7: seam links with strip=true");
+      Check(elf_machine(so) == 183 &&
+                elf_has_symbol(so, "ANativeActivity_onCreate"),
+            "l7: stripped .so machine + root");
+      std::string stripped_path = (tmp / "l7-stripped.so").string();
+      Check(!so.empty() && WriteFileBytes(stripped_path, so),
+            "l7: write l7-stripped.so");
+      Check(!so.empty() &&
+                !readelf_has(stripped_path, "-S", ".debug_line"),
+            "l7: stripped .so has no .debug_line");
+      Check(!so.empty() && !readelf_has(stripped_path, "-S", ".symtab"),
+            "l7: stripped .so has no .symtab");
     }
     restore_var("TIEDIRECT_RUNTIME_DIR", save_rt_dir);
     restore_var("TIEDIRECT_RUNTIME_O", save_rt_o);

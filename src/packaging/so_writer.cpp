@@ -879,11 +879,17 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
   }
   put_phdr(8, kPtGnuStack, kPfR | kPfW, 0, 0, 0, 0, 0);
 
-  // Copy merged section bytes.
+  // Copy merged section bytes. A merged section whose output section
+  // was skipped from the layout (a stripped .debug_* section) has no
+  // file offset: copying it would land at offset 0 and clobber the
+  // ELF header (L-7: the greeting build with strip=true wrote debug
+  // bytes over the header, so the post-check read no .dynsym and
+  // reported PKG-432). Same guard as the relocation patch loop below.
   for (size_t i = 0; i < link.sections.size(); ++i) {
     const MergedSection& m = link.sections[i];
     if (m.type == kShtNobits) continue;
     const Placed& pl = placed[i];
+    if (sh_index.count(pl.out) == 0) continue;
     uint64_t off = secs[pl.out].offset + pl.offset;
     if (!m.bytes.empty())
       std::memcpy(file.data() + off, m.bytes.data(), m.bytes.size());
