@@ -622,7 +622,7 @@ coro / d75 / notify / ttsstop / code-a / greeting / overlay / permission / tts�
 | L-2 | 符号决议与重定位 | 定义表、重复定义报错、弱符号规则；七种重定位应用（CALL26/JUMP26/ADRP+ADD/ABS64/PREL64/PREL32 + 节符号）；未解析符号的动态导入决议（§5.2）+ 缺符号报错 | L-1 |
 | L-3 | `.so` 写出 | 段布局、程序头、动态段（27 条）、PLT/GOT、RELA、GNU hash、RELRO、`.eh_frame_hdr`、note/VERNEED（按 S4-L-9）、INIT/FINI_ARRAY（按 L-0 ③） | L-2 |
 | L-4 | GC 与保根 | mark/sweep（按 S4-L-6）、根集合（§6.3）、PKG-432 事后检查保留 | L-2 |
-| L-5 | `td_runtime.c` 去处 | 按 S4-L-4：(b) 预编 `.o` 的存放/查找/版本管理 + API 级矩阵（L-0 ⑦）；(a) 改写成 `.t` 列为后续，不进首轮分解 | L-0 |
+| L-5 | `td_runtime.c` 去处 | 按 S4-L-4：(b) 预编 `.o` 的存放/查找/版本管理 + API 级矩阵（L-0 ⑦）；(a) 改写成 `.t` 列为后续，不进首轮分解。**已实施（2026-12-10）**：预编 `td_runtime.o`（NDK API 26，SHA-256 见 `src/runtime/PREBUILT.md`）+ `libtd_rt_builtins.a` 随 tiecc 附带；查找 `TIEDIRECT_RUNTIME_O` → `TIEDIRECT_RUNTIME_DIR` → 可执行文件旁 → CWD，SHA-256 不符报 PKG-433；6 种新增重定位（278/285/286/299/311/312）已覆盖，真实链接 packaging 429/429。 | L-0 |
 | L-6 | `verify-apk` 符号清单 | 按 S4-L-5：(a) 清单生成（tiecc 构建时从 NDK stub 读）+ 链接器与验包共用；(c) 的自证分支（若选） | L-2 |
 | L-7 | 驱动接缝切换 | `link_objects` 内部换成自写链接器；`LinkOptions` 与 `driver.cpp:549` 不动；控制台构建仍走老路（S4-L-N1）；诊断码 PKG-43x 顺延 | L-3、L-4、L-5 |
 | L-8 | 测试、文档、收尾 | 主机测试（V-L-1/V-L-2 的正负对照）+ e2e 双链对照（V-L-3）+ 测试说明（V-L-4/V-L-5）+ DEVIATIONS 新条目（D-INT-12x，实施时取号；并补 D-C5 / D-INT-24 的登记）+ 本稿附录 B 的推翻项落袋 | L-7 |
@@ -890,3 +890,16 @@ NDK `libclang_rt.builtins-aarch64-android.a`（clang 18）。
 > 错号是探针时把 LDST16 的号安到了 LDST8 头上，真实链接测试以
 > PKG-436（type 278）当场抓出。六种的范围不变（仍是 LDST8/32/64/
 > 128 + GOT 对），只改编号。
+>
+> 实施补记（L-5，2026-12-10）：① LDST 补丁须同时认 GPR 形与 SIMD&FP
+> 形（同种类型、V 位不同：LDST32 是 LDR/STR W 或 LDR/STR s，LDST64
+> 是 LDR/STR X 或 LDR/STR d；NDK 件 `td_task_cancel` 有 `ldr d0, [x8]`
+> 0xFD400100，只认 GPR 形会报 PKG-437 写不出）；② E-12：`.eh_frame_hdr`
+> 重建按打补丁的重定位类型定 initial_location 字段大小（PREL32 读
+> 4 字节符号扩展、PREL64 读 8 字节），无对应 PREL pending 时 fail-closed，
+> NDK 件的 PREL32 FDE 不再被当成 PREL64 读出垃圾值；③ GOT 槽共 34 个
+> （33 个已定义目标 + memfd_create），其中 2 个来自 aarch64.c.o 的
+> ADRP 指名目标（`__aarch64_cpu_features`、`__aarch64_have_lse_atomics`，
+> 设计 §4.3：指名 ADRP 目标走 GOT 槽，不只 311/312 对）；④ 已知小偏差：
+> 可见性未处理，HIDDEN 符号（如 `__aarch64_cpu_features`）会以 GLOBAL
+> 进 `.dynsym`，与 NDK 链出物不等价，未修。
