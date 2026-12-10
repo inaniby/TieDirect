@@ -3508,11 +3508,12 @@ int main(int argc, char** argv) {
     Check(WriteSharedObject(lr, opts, &so, &d) && !d.has_errors(),
           "so-write: WriteSharedObject succeeds");
     Check(so.plt_stubs == 2 && so.got_slots == 1 &&
-              so.rela_dyn_count == 4 && so.relacount == 2 &&
+              so.rela_dyn_count == 5 && so.relacount == 3 &&
               so.rela_plt_count == 2 && so.dynsym_count == 7 &&
               so.fde_count == 1,
-          "so-write: counts (2 PLT stubs, 1 GOT slot, 4 .rela.dyn, "
-          "RELACOUNT 2, 2 .rela.plt, 7 .dynsym, 1 FDE)");
+          "so-write: counts (2 PLT stubs, 1 GOT slot, 5 .rela.dyn, "
+          "RELACOUNT 3, 2 .rela.plt, 7 .dynsym, 1 FDE — the 5th "
+          ".rela.dyn / 3rd RELATIVE is the __dso_handle slot, D-INT-127)");
     std::string so_path = (tmp / "l3.so").string();
     Check(WriteFileBytes(so_path, so.bytes), "so-write: write l3.so");
     // ELF header: ET_DYN, AArch64, entry 0, 9 program headers.
@@ -4501,9 +4502,10 @@ int main(int argc, char** argv) {
       SoWriterOptions opts;
       Check(WriteSharedObject(out, opts, &so, &sd) && !sd.has_errors(),
             "l5: GOT pair .so writes out");
-      Check(so.got_slots == 1 && so.rela_dyn_count == 1 &&
-                so.relacount == 1,
-            "l5: GOT pair .so has 1 GOT slot, 1 RELATIVE (relacount 1)");
+      Check(so.got_slots == 1 && so.rela_dyn_count == 2 &&
+                so.relacount == 2,
+            "l5: GOT pair .so has 1 GOT slot, 2 RELATIVE (GOT slot + "
+            "__dso_handle, relacount 2)");
       std::string so_path = (tmp / "l5-got.so").string();
       Check(WriteFileBytes(so_path, so.bytes), "l5: write l5-got.so");
       Check(readelf_has(so_path, "-r -W", "R_AARCH64_RELATIVE"),
@@ -4533,9 +4535,11 @@ int main(int argc, char** argv) {
       Check(pair_ok,
             "l5: ADRP page + LDR imm point at the GOT slot (same reg)");
       auto rd = rela_dyn(so.bytes);
-      Check(rd.size() == 1 && rd[0].first == got_addr &&
-                rd[0].second == 1027,
-            "l5: .rela.dyn RELATIVE offset is the GOT slot address");
+      Check(rd.size() == 2 && rd[0].second == 1027 &&
+                rd[0].first == so.section_addrs[".data.rel.ro"] &&
+                rd[1].first == got_addr && rd[1].second == 1027,
+            "l5: .rela.dyn RELATIVEs are the dso slot + the GOT slot "
+            "address");
     }
     // (b) GOT pair against an import -> Got + GLOB_DAT at the GOT slot
     // (the L-3 gap: without it the loader never fills the slot).
@@ -4567,10 +4571,10 @@ int main(int argc, char** argv) {
       SoWriterOptions opts;
       Check(WriteSharedObject(out, opts, &so, &sd) && !sd.has_errors(),
             "l5: GOT-pair import .so writes out");
-      Check(so.got_slots == 1 && so.rela_dyn_count == 1 &&
-                so.relacount == 0,
-            "l5: GOT-pair import .so has 1 GOT slot, 1 GLOB_DAT "
-            "(relacount 0)");
+      Check(so.got_slots == 1 && so.rela_dyn_count == 2 &&
+                so.relacount == 1,
+            "l5: GOT-pair import .so has 1 GOT slot, 1 GLOB_DAT + "
+            "__dso_handle RELATIVE (relacount 1)");
       std::string so_path = (tmp / "l5-got-imp.so").string();
       Check(WriteFileBytes(so_path, so.bytes),
             "l5: write l5-got-imp.so");
@@ -4580,9 +4584,11 @@ int main(int argc, char** argv) {
       Check(so_section(so.bytes, ".got", &got_addr, &got_off, &got_size),
             "l5: .got found in l5-got-imp.so");
       auto rd = rela_dyn(so.bytes);
-      Check(rd.size() == 1 && rd[0].first == got_addr &&
-                rd[0].second == 1025,
-            "l5: .rela.dyn GLOB_DAT offset is the GOT slot address");
+      Check(rd.size() == 2 && rd[0].second == 1027 &&
+                rd[0].first == so.section_addrs[".data.rel.ro"] &&
+                rd[1].first == got_addr && rd[1].second == 1025,
+            "l5: .rela.dyn GLOB_DAT offset is the GOT slot address "
+            "(dso RELATIVE first)");
     }
     // (c) LDST (284/285/286/299) against a section symbol -> Defined,
     // immediates are the target's low 12 bits scaled by access size.
@@ -5433,12 +5439,16 @@ int main(int argc, char** argv) {
         size_t lld_rel = count_type(lld_path, "R_AARCH64_RELATIVE");
         Check(self_abs == lld_abs && self_jump == lld_jump &&
                   self_abs + self_jump + self_glob + self_rel ==
-                      lld_abs + lld_jump + lld_glob + lld_rel,
-              "l5: double-link .rela.dyn totals + ABS64/JUMP_SLOT match");
+                      lld_abs + lld_jump + lld_glob + lld_rel + 1,
+              "l5: double-link .rela.dyn totals + ABS64/JUMP_SLOT match "
+              "(+1: the __dso_handle RELATIVE the self-linker "
+              "synthesizes as the crtbegin equivalent; the "
+              "-nostartfiles lld link has no crtbegin)");
         Check(lld_glob == self_glob + (so.got_slots - 1) &&
-                  lld_rel == self_rel - (so.got_slots - 1),
+                  lld_rel == self_rel - so.got_slots,
               "l5: double-link GLOB_DAT/RELATIVE split differs only by "
-              "the defined-GOT slots (lld GLOB_DAT vs §4.3 RELATIVE)");
+              "the defined-GOT slots (lld GLOB_DAT vs §4.3 RELATIVE) "
+              "plus the dso RELATIVE");
         // NEEDED: lld also records libdl (the clang driver default);
         // the self-linker omits it by reference (L-0 ②).
         Check(readelf_has(lld_path, "-d", "libdl.so") &&
@@ -6691,9 +6701,12 @@ int main(int argc, char** argv) {
                     !dyn_has("VERNEEDNUM"),
                 "vl1: E-4 self no VERSYM/VERNEED (S4-L-9 omission, T2 "
                 "pending)");
-          Check(!dyn_has("RELA") && !dyn_has("FINI_ARRAY") &&
-                    !dyn_has("INIT_ARRAY"),
-                "vl1: E-4 self no RELA*/FINI*/INIT* (no crtbegin/"
+          Check(dyn_has("RELA") && dyn_has("RELASZ") &&
+                    dyn_has("RELAENT") && dyn_has("RELACOUNT"),
+                "vl1: E-4 self has RELA* (the __dso_handle RELATIVE, "
+                "D-INT-127)");
+          Check(!dyn_has("FINI_ARRAY") && !dyn_has("INIT_ARRAY"),
+                "vl1: E-4 self no FINI*/INIT* (no crtbegin/"
                 "compiler-rt, T1 pending)");
         }
       }
@@ -7761,7 +7774,8 @@ int main(int argc, char** argv) {
     }
     {
       // .symtab sh_info = first global = null + section syms +
-      // hidden (0) + locals (3); entry count adds the 1 global (main).
+      // hidden (0) + locals (3) + __dso_handle (1, D-INT-127); entry
+      // count adds the 1 global (main).
       uint64_t shoff = u64(so.bytes, 40);
       uint16_t shnum = u16(so.bytes, 60);
       uint16_t shstrndx = u16(so.bytes, 62);
@@ -7784,9 +7798,10 @@ int main(int argc, char** argv) {
           sym_count = u64(so.bytes, shoff + i * 64 + 32) / 24;
         }
       }
-      Check(sym_info == static_cast<uint32_t>(shnum) + 3 &&
-                sym_count == static_cast<uint64_t>(shnum) + 4,
-            "d1: .symtab sh_info/count account for the 3 locals");
+      Check(sym_info == static_cast<uint32_t>(shnum) + 4 &&
+                sym_count == static_cast<uint64_t>(shnum) + 5,
+            "d1: .symtab sh_info/count account for the 3 locals + "
+            "__dso_handle");
     }
     {
       // §34b: GC sweeps the unreferenced locals with their sections.
@@ -7809,6 +7824,249 @@ int main(int argc, char** argv) {
       Check(WriteFileBytes(gc_path, so_gc.bytes), "d1: write l34-gc.so");
       Check(local_funcs(gc_path).empty(),
             "d1: .symtab after GC holds no LOCAL FUNCs");
+    }
+  }
+
+  // §35. D-INT-127 (d5): `__dso_handle` is synthesized like
+  // crtbegin_so.o defines it — first 8-byte slot of `.data.rel.ro`
+  // with a self-RELATIVE reloc, LOCAL HIDDEN OBJECT size 8 in
+  // .symtab, absent from .dynsym. The slot prepends the section, so
+  // contributors shift by 8 (vtab RELATIVEs land at drr+8/+16);
+  // a link with no `.data.rel.ro` input still gets the section.
+  {
+    using namespace self_linker;
+    auto u16 = [](const std::vector<uint8_t>& b, size_t off) {
+      return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
+    };
+    auto u32 = [](const std::vector<uint8_t>& b, size_t off) {
+      uint32_t v = 0;
+      for (int i = 0; i < 4; ++i)
+        v |= static_cast<uint32_t>(b[off + i]) << (i * 8);
+      return v;
+    };
+    auto u64 = [](const std::vector<uint8_t>& b, size_t off) {
+      uint64_t v = 0;
+      for (int i = 0; i < 8; ++i)
+        v |= static_cast<uint64_t>(b[off + i]) << (i * 8);
+      return v;
+    };
+    auto readelf_text = [&](const std::string& path,
+                            const std::string& args) {
+      std::string out_path = (tmp / "l35-readelf.txt").string();
+      SystemOk("aarch64-linux-gnu-readelf " + args + " \"" + path +
+               "\" > \"" + out_path + "\" 2>&1");
+      std::vector<uint8_t> bytes;
+      if (!ReadFileBytes(out_path, &bytes)) return std::string();
+      return std::string(bytes.begin(), bytes.end());
+    };
+    auto sec_size = [&](const WrittenSo& so, const std::string& name) {
+      uint64_t shoff = u64(so.bytes, 40);
+      uint16_t shnum = u16(so.bytes, 60);
+      uint16_t shstrndx = u16(so.bytes, 62);
+      uint64_t shstr_off = u64(so.bytes, shoff + shstrndx * 64 + 24);
+      for (size_t i = 1; i < shnum; ++i) {
+        uint32_t n = u32(so.bytes, shoff + i * 64 + 0);
+        std::string s;
+        size_t p = static_cast<size_t>(shstr_off + n);
+        while (p < so.bytes.size() && so.bytes[p] != 0) {
+          s += static_cast<char>(so.bytes[p]);
+          ++p;
+        }
+        if (s == name) return u64(so.bytes, shoff + i * 64 + 32);
+      }
+      return uint64_t(0);
+    };
+    // (offset, addend) of every R_AARCH64_RELATIVE in .rela.dyn.
+    auto relative_relocs = [&](const std::string& path) {
+      std::vector<std::pair<uint64_t, uint64_t>> out;
+      std::string text = readelf_text(path, "-rW");
+      std::string cur;
+      auto flush = [&]() {
+        if (cur.empty()) return;
+        std::vector<std::string> t;
+        std::string w;
+        for (char c : cur) {
+          if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!w.empty()) { t.push_back(w); w.clear(); }
+          } else {
+            w += c;
+          }
+        }
+        if (!w.empty()) t.push_back(w);
+        if (t.size() >= 4 && t[2] == "R_AARCH64_RELATIVE")
+          out.push_back({std::stoull(t[0], nullptr, 16),
+                         std::stoull(t[3], nullptr, 16)});
+        cur.clear();
+      };
+      for (char c : text) {
+        if (c == '\n') flush();
+        else cur += c;
+      }
+      flush();
+      return out;
+    };
+    auto make_text = [](const std::string& name) {
+      ElfSection t;
+      t.name = name;
+      t.type = kShtProgbits;
+      t.flags = kShfAlloc | kShfExecinstr;
+      t.align = 4;
+      t.data = {0xC0, 0x03, 0x5F, 0xD6,  // ret
+                0x1F, 0x20, 0x03, 0xD5};  // nop
+      return t;
+    };
+    ElfSection ro;
+    ro.name = ".rodata.str";
+    ro.type = kShtProgbits;
+    ro.flags = kShfAlloc;
+    ro.align = 1;
+    ro.data = {'h', 'i', '\0'};
+    ElfSection vtab;
+    vtab.name = ".data.rel.ro.vtab";
+    vtab.type = kShtProgbits;
+    vtab.flags = kShfAlloc | kShfWrite;
+    vtab.align = 8;
+    vtab.data = std::vector<uint8_t>(16, 0);
+    vtab.relocs = {{0, kRelocAbs64, "helper", "", 0},
+                   {8, kRelocAbs64, "", ".rodata.str", 0}};
+    LinkInput in;
+    in.objects = {write_elf_object(
+        {make_text(".text.main"), ro, vtab, make_text(".text.helper")},
+        {ElfSymbol{"main", kStbGlobal, kSttFunc, ".text.main", 0, 8},
+         ElfSymbol{"helper", kStbGlobal, kSttFunc, ".text.helper", 0,
+                   8}})};
+    LinkResult lr;
+    Diagnostics ld;
+    Check(LinkObjects(in, &lr, &ld) && !ld.has_errors(),
+          "d5: link inputs (vtab + .data.rel.ro)");
+    WrittenSo so;
+    Diagnostics d;
+    SoWriterOptions opts;
+    Check(WriteSharedObject(lr, opts, &so, &d) && !d.has_errors(),
+          "d5: WriteSharedObject succeeds");
+    Check(so.rela_dyn_count == 3 && so.relacount == 2,
+          "d5: 3 .rela.dyn (dso RELATIVE + vtab RELATIVE + vtab "
+          "ABS64), relacount 2");
+    std::string so_path = (tmp / "l35.so").string();
+    Check(WriteFileBytes(so_path, so.bytes), "d5: write l35.so");
+    uint64_t drr = so.section_addrs[".data.rel.ro"];
+    uint64_t rodata_addr = so.section_addrs[".rodata"];
+    Check(drr != 0 && sec_size(so, ".data.rel.ro") == 24,
+          "d5: .data.rel.ro is 24 bytes (8 slot + 16 vtab)");
+    {
+      // vtab slot 0 (helper, a named defined global) is a symbolic
+      // ABS64; slot 1 (.rodata.str, section target) is RELATIVE.
+      auto rels = relative_relocs(so_path);
+      std::sort(rels.begin(), rels.end());
+      Check(rels.size() == 2 && rels[0].first == drr &&
+                rels[0].second == drr && rels[1].first == drr + 16 &&
+                rels[1].second == rodata_addr,
+            "d5: first RELATIVE is the self-referring dso slot, "
+            "vtab section slot shifted +8");
+      std::string rel_text = readelf_text(so_path, "-rW");
+      // "offset info R_AARCH64_ABS64 value helper + 0": the ABS64
+      // slot sits at drr+8.
+      bool abs_ok = false;
+      std::string cur;
+      auto flush = [&]() {
+        if (cur.empty()) return;
+        std::vector<std::string> t;
+        std::string w;
+        for (char c : cur) {
+          if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!w.empty()) { t.push_back(w); w.clear(); }
+          } else {
+            w += c;
+          }
+        }
+        if (!w.empty()) t.push_back(w);
+        if (t.size() >= 5 && t[2] == "R_AARCH64_ABS64" &&
+            std::stoull(t[0], nullptr, 16) == drr + 8 &&
+            t[4] == "helper")
+          abs_ok = true;
+        cur.clear();
+      };
+      for (char c : rel_text) {
+        if (c == '\n') flush();
+        else cur += c;
+      }
+      flush();
+      Check(abs_ok, "d5: vtab named slot stays a symbolic ABS64 at "
+                    "drr+8");
+    }
+    {
+      std::string syms = readelf_text(so_path, "-sW");
+      bool dso_ok = false;
+      std::string cur;
+      auto flush = [&]() {
+        if (cur.empty()) return;
+        std::vector<std::string> t;
+        std::string w;
+        for (char c : cur) {
+          if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!w.empty()) { t.push_back(w); w.clear(); }
+          } else {
+            w += c;
+          }
+        }
+        if (!w.empty()) t.push_back(w);
+        // "N: value size OBJECT LOCAL HIDDEN ndx __dso_handle"
+        if (t.size() >= 8 && t.back() == "__dso_handle" &&
+            t[3] == "OBJECT" && t[4] == "LOCAL" && t[5] == "HIDDEN" &&
+            t[2] == "8" && std::stoull(t[1], nullptr, 16) == drr)
+          dso_ok = true;
+        cur.clear();
+      };
+      for (char c : syms) {
+        if (c == '\n') flush();
+        else cur += c;
+      }
+      flush();
+      Check(dso_ok,
+            "d5: .symtab has __dso_handle LOCAL HIDDEN OBJECT size 8 "
+            "at .data.rel.ro start");
+      Check(readelf_text(so_path, "--dyn-syms").find("__dso_handle") ==
+                std::string::npos,
+            "d5: __dso_handle is not in .dynsym");
+    }
+    {
+      // Stripped: the symbol goes, the slot stays.
+      WrittenSo so_stripped;
+      Diagnostics d2;
+      SoWriterOptions strip_opts;
+      strip_opts.strip = true;
+      Check(WriteSharedObject(lr, strip_opts, &so_stripped, &d2) &&
+                !d2.has_errors(),
+            "d5: stripped WriteSharedObject succeeds");
+      std::string stripped_path = (tmp / "l35-stripped.so").string();
+      Check(WriteFileBytes(stripped_path, so_stripped.bytes),
+            "d5: write stripped l35.so");
+      auto rels = relative_relocs(stripped_path);
+      std::sort(rels.begin(), rels.end());
+      Check(rels.size() == 2 && rels[0].first == drr &&
+                rels[0].second == drr,
+            "d5: stripped .so keeps the dso RELATIVE slot");
+    }
+    {
+      // No `.data.rel.ro` input at all: the section is still created
+      // for the slot alone.
+      LinkInput in2;
+      in2.objects = {write_elf_object(
+          {make_text(".text.main")},
+          {ElfSymbol{"main", kStbGlobal, kSttFunc, ".text.main", 0,
+                     8}})};
+      LinkResult lr2;
+      Diagnostics ld2;
+      Check(LinkObjects(in2, &lr2, &ld2) && !ld2.has_errors(),
+            "d5: link inputs (no .data.rel.ro)");
+      WrittenSo so2;
+      Diagnostics d3;
+      Check(WriteSharedObject(lr2, opts, &so2, &d3) && !d3.has_errors(),
+            "d5: WriteSharedObject succeeds without .data.rel.ro input");
+      Check(so2.rela_dyn_count == 1 && so2.relacount == 1 &&
+                sec_size(so2, ".data.rel.ro") == 8,
+            "d5: .data.rel.ro created (8 bytes) with only the dso "
+            "RELATIVE");
     }
   }
 

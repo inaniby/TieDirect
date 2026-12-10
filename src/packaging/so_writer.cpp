@@ -452,6 +452,30 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     }
     if (m.align > out_sec.align) out_sec.align = m.align;
   }
+  // ---- 4b. __dso_handle (D-INT-127): the NDK driver link includes
+  // crtbegin_so.o, which defines __dso_handle (GLOBAL HIDDEN OBJECT,
+  // size 8) at the start of .data.rel.ro with a self-RELATIVE reloc.
+  // Verified against real ld.lld output (crtbegin_so.o linked in):
+  // .symtab shows LOCAL HIDDEN OBJECT size 8 at the .data.rel.ro
+  // start, and .rela.dyn's first entry is RELATIVE there with addend
+  // = the slot's own address. lld does NOT synthesize it on its own
+  // (a trivial link without crtbegin has no __dso_handle at all) —
+  // the self-linker takes no crtbegin input, so it synthesizes the
+  // crtbegin equivalent here: prepend 8 zero bytes to .data.rel.ro
+  // (creating the section when no input contributes one) and shift
+  // its contributors' placed offsets by 8. The file bytes stay zero;
+  // the loader fills the slot from the RELATIVE entry (§12).
+  const size_t kDsoHandleSec =
+      add_sec(".data.rel.ro", kShtProgbits, kShfAlloc | kShfWrite, 8);
+  {
+    OutSection& drr_sec = secs[kDsoHandleSec];
+    const uint64_t old_size = drr_sec.size;
+    drr_sec.nobits = false;
+    drr_sec.bytes.insert(drr_sec.bytes.begin(), 8, 0);
+    drr_sec.size = old_size + 8;
+    for (Placed& pl : placed)
+      if (pl.out == kDsoHandleSec) pl.offset += 8;
+  }
   auto has_sec = [&](const std::string& name) {
     return find_sec(name) >= 0;
   };
@@ -523,13 +547,14 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
       if (slot.is_import && got_read.count(slot.name) != 0)
         got_import_names.push_back(slot.name);
   }
+  // (D-INT-127: +1 RELATIVE for the __dso_handle slot, §12.)
   const size_t rela_dyn_count = rela_dyn.size() +
                                 got_relative_names.size() +
-                                got_import_names.size();
+                                got_import_names.size() + 1;
   size_t relacount = 0;
   for (const PendingRela& pr : rela_dyn)
     if (pr.relative) ++relacount;
-  relacount += got_relative_names.size();
+  relacount += got_relative_names.size() + 1;  // + __dso_handle
 
   std::vector<RelaEntry> rela_plt(stubs.size());
   for (size_t i = 0; i < stubs.size(); ++i) {
@@ -626,8 +651,8 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
 
   // ---- 9. .symtab/.strtab/.shstrtab sizing (contents after layout).
   // .symtab: null + one section symbol per output section + defined
-  // globals + LOCAL defined functions (D-INT-126). .strtab: their
-  // names. .shstrtab: section names.
+  // globals + LOCAL defined functions (D-INT-126) + __dso_handle
+  // (D-INT-127). .strtab: their names. .shstrtab: section names.
   const bool keep_symtab = !opts.strip;
   size_t symtab_count = 0;
   std::string strtab(1, '\0');
@@ -717,7 +742,8 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     return rank_of(secs[a]) < rank_of(secs[b]);
   });
   // .symtab size is exact now: null + one section symbol per emitted
-  // section + defined globals + LOCAL defined functions (D-INT-126).
+  // section + defined globals + LOCAL defined functions (D-INT-126)
+  // + __dso_handle (D-INT-127).
   if (keep_symtab) {
     // Keep only locals whose output section is emitted (see §1).
     std::set<size_t> emitted(order.begin(), order.end());
@@ -726,13 +752,16 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
         symtab_locals.push_back(e);
     }
     // Their names join .strtab in §15's write order (hidden, defined,
-    // locals) — appended here, after the hidden/defined names above.
+    // locals, __dso_handle) — appended here, after the hidden/defined
+    // names above.
     for (const LocalFuncEntry& e : symtab_locals) {
       strtab += e.name;
       strtab.push_back('\0');
     }
+    strtab += "__dso_handle";
+    strtab.push_back('\0');
     symtab_count = 1 + order.size() + defined.size() +
-                   hidden_defined.size() + symtab_locals.size();
+                   hidden_defined.size() + symtab_locals.size() + 1;
     secs[kSymtabSec].size = 24 * symtab_count;
     secs[kSymtabSec].bytes.assign(secs[kSymtabSec].size, 0);
     secs[kStrtabSec].size = strtab.size();
@@ -1396,6 +1425,17 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     fr.rela.addend = static_cast<int64_t>(sym_addr);
     filled_dyn.push_back(fr);
   }
+  // __dso_handle slot (D-INT-127): RELATIVE, addend = its own
+  // address. Sorted with the other RELATIVE entries by offset below;
+  // the slot is the first word of .data.rel.ro, so it sorts first.
+  {
+    FilledRela fr;
+    fr.relative = true;
+    fr.rela.offset = secs[kDsoHandleSec].addr;
+    fr.rela.info = kRelaRelative;
+    fr.rela.addend = static_cast<int64_t>(secs[kDsoHandleSec].addr);
+    filled_dyn.push_back(fr);
+  }
   // L-5: GOT-slot GLOB_DAT entries (imports taken via ADRP+ADD or the
   // GOT pair 311/312). The loader writes the import's address into the
   // slot; without this entry the slot stays 0 and the load reads 0.
@@ -1558,8 +1598,9 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     std::vector<uint8_t>& st = secs[kSymtabSec].bytes;
     // Section symbols first (locals), then defined globals, with the
     // LOCAL defined functions (D-INT-126) between the hidden
-    // definitions and the globals — all locals precede globals, so
-    // sh_info below points at the first global.
+    // definitions and the globals, and __dso_handle (D-INT-127) last
+    // among the locals — all locals precede globals, so sh_info
+    // below points at the first global.
     size_t idx = 1;  // entry 0 is null
     std::map<std::string, uint32_t> str_off;
     uint32_t str_pos = 1;
@@ -1570,15 +1611,17 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     std::vector<const DynEntry*> symtab_entries;
     for (const DynEntry& e : hidden_defined) symtab_entries.push_back(&e);
     for (const DynEntry& e : defined) symtab_entries.push_back(&e);
-    // Walk the exact §9 strtab order (hidden, defined, locals): a
-    // repeated name reuses its first offset, but the position still
-    // advances past every appended copy, or later names land wrong.
+    // Walk the exact §9 strtab order (hidden, defined, locals,
+    // __dso_handle): a repeated name reuses its first offset, but
+    // the position still advances past every appended copy, or later
+    // names land wrong.
     auto note_name = [&](const std::string& name) {
       if (str_off.count(name) == 0) str_off[name] = str_pos;
       str_pos += static_cast<uint32_t>(name.size()) + 1;
     };
     for (const DynEntry* e : symtab_entries) note_name(e->name);
     for (const LocalFuncEntry& e : symtab_locals) note_name(e.name);
+    note_name("__dso_handle");
     for (size_t oi = 0; oi < order.size(); ++oi) {
       size_t o = idx * 24;
       Put32(st, o + 0, 0);
@@ -1631,6 +1674,24 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
       Put64(st, o + 16, e.size);
       ++idx;
     }
+    {
+      // __dso_handle (D-INT-127): LOCAL HIDDEN OBJECT, size 8, at
+      // the start of .data.rel.ro — lld's form for crtbegin's
+      // definition (GLOBAL HIDDEN in the input, LOCAL in .symtab).
+      // Written before the globals: all locals precede globals, so
+      // sh_info (§16) points at the first global.
+      size_t o = idx * 24;
+      Put32(st, o + 0, str_off["__dso_handle"]);
+      st[o + 4] = static_cast<uint8_t>((0 << 4) | 1);  // LOCAL OBJECT
+      st[o + 5] = 2;                                   // STV_HIDDEN
+      auto shit = sh_index.find(kDsoHandleSec);
+      if (shit == sh_index.end())
+        return fail("internal error: .data.rel.ro has no section");
+      Put16(st, o + 6, static_cast<uint16_t>(shit->second));
+      Put64(st, o + 8, secs[kDsoHandleSec].addr);
+      Put64(st, o + 16, 8);
+      ++idx;
+    }
     for (const DynEntry& e : defined) write_dyn(e);
     if (idx != symtab_count)
       return fail("internal error: .symtab count mismatch");
@@ -1674,13 +1735,14 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     }
     // .symtab sh_info = index of the first global symbol: null +
     // section symbols (locals) + hidden definitions (locals) +
-    // LOCAL defined functions (locals, D-INT-126).
+    // LOCAL defined functions (locals, D-INT-126) + __dso_handle
+    // (local, D-INT-127).
     if (keep_symtab) {
       size_t o = shoff + sh_index[kSymtabSec] * 64;
       Put32(file, o + 44,
             static_cast<uint32_t>(1 + order.size() +
                                   hidden_defined.size() +
-                                  symtab_locals.size()));
+                                  symtab_locals.size() + 1));
     }
   }
   // .shstrtab content was sized before layout; copy it now.
