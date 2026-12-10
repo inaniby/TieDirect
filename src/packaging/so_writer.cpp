@@ -586,6 +586,13 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
   size_t symtab_count = 0;
   std::string strtab(1, '\0');
   if (keep_symtab) {
+    // Same order as §15's symtab entries: hidden (LOCAL) definitions
+    // first, then the preemptible ones — str_off in §15 is computed
+    // over this exact sequence, so the two must agree.
+    for (const DynEntry& e : hidden_defined) {
+      strtab += e.name;
+      strtab.push_back('\0');
+    }
     for (const DynEntry& e : defined) {
       strtab += e.name;
       strtab.push_back('\0');
