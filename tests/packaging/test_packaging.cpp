@@ -4501,6 +4501,90 @@ int main(int argc, char** argv) {
       Check(CheckRootSymbolPresent(so.bytes, "ANativeActivity_onCreate",
                                    &rd),
             "l5: real .so PKG-432 post-check passes for the entry root");
+      // .eh_frame_hdr content: every entry's initial_location must
+      // land inside .text and increase monotonically. The NDK
+      // object's FDEs are PREL32 (sdata4); reading them as PREL64
+      // would silently write garbage locations here.
+      {
+        const std::vector<uint8_t>& b = so.bytes;
+        auto u16 = [&](size_t o) {
+          return static_cast<uint16_t>(b[o]) |
+                 (static_cast<uint16_t>(b[o + 1]) << 8);
+        };
+        auto u32 = [&](size_t o) {
+          return static_cast<uint32_t>(b[o]) |
+                 (static_cast<uint32_t>(b[o + 1]) << 8) |
+                 (static_cast<uint32_t>(b[o + 2]) << 16) |
+                 (static_cast<uint32_t>(b[o + 3]) << 24);
+        };
+        auto u64 = [&](size_t o) {
+          uint64_t v = 0;
+          for (int i = 0; i < 8; ++i)
+            v |= static_cast<uint64_t>(b[o + i]) << (8 * i);
+          return v;
+        };
+        bool ok = b.size() > 64 && u32(0) == 0x464c457fu;
+        uint64_t shoff = ok ? u64(40) : 0;
+        uint16_t shentsize = ok ? u16(58) : 0;
+        uint16_t shnum = ok ? u16(60) : 0;
+        uint16_t shstrndx = ok ? u16(62) : 0;
+        uint64_t hdr_addr = 0, hdr_off = 0, hdr_size = 0;
+        uint64_t text_addr = 0, text_size = 0;
+        uint64_t eh_addr = 0, eh_size = 0;
+        if (ok && shoff > 0 && shentsize >= 64 && shnum > 0 &&
+            shstrndx < shnum) {
+          uint64_t str_off = shoff + shstrndx * shentsize;
+          uint64_t str_addr = u64(str_off + 24);
+          uint64_t str_size = u64(str_off + 32);
+          auto sec_name = [&](uint64_t s) {
+            uint32_t n = u32(s);
+            std::string name;
+            while (str_addr + n < str_addr + str_size && b[str_addr + n])
+              name.push_back(static_cast<char>(b[str_addr + n++]));
+            return name;
+          };
+          for (uint16_t i = 0; i < shnum; ++i) {
+            uint64_t s = shoff + i * shentsize;
+            std::string name = sec_name(s);
+            if (name == ".eh_frame_hdr") {
+              hdr_addr = u64(s + 16);
+              hdr_off = u64(s + 24);
+              hdr_size = u64(s + 32);
+            } else if (name == ".text") {
+              text_addr = u64(s + 16);
+              text_size = u64(s + 32);
+            } else if (name == ".eh_frame") {
+              eh_addr = u64(s + 16);
+              eh_size = u64(s + 32);
+            }
+          }
+        }
+        bool hdr_ok = hdr_addr != 0 && hdr_size >= 12 &&
+                      text_addr != 0 && text_size > 0 &&
+                      eh_addr != 0 && eh_size > 0 &&
+                      hdr_off + hdr_size <= b.size() &&
+                      b[hdr_off] == 1 && b[hdr_off + 1] == 0x1b &&
+                      b[hdr_off + 2] == 0x03 && b[hdr_off + 3] == 0x3b;
+        uint32_t count = hdr_ok ? u32(hdr_off + 8) : 0;
+        hdr_ok = hdr_ok && count > 0 && count == so.fde_count &&
+                 hdr_off + 12 + 8ull * count <= b.size();
+        uint64_t prev = 0;
+        for (uint32_t i = 0; hdr_ok && i < count; ++i) {
+          size_t e = hdr_off + 12 + 8 * i;
+          uint64_t loc = hdr_addr + static_cast<uint64_t>(
+                                       static_cast<int32_t>(u32(e)));
+          uint64_t fde = hdr_addr + static_cast<uint64_t>(
+                                       static_cast<int32_t>(u32(e + 4)));
+          if (loc < text_addr || loc >= text_addr + text_size ||
+              fde < eh_addr || fde >= eh_addr + eh_size ||
+              (i > 0 && loc <= prev))
+            hdr_ok = false;
+          prev = loc;
+        }
+        Check(hdr_ok,
+              "l5: real .so .eh_frame_hdr entries land in .text, "
+              "monotonic, and count matches fde_count");
+      }
     }
     // (h) FindPrebuiltRuntime: lookup order + SHA-256 binding.
     {

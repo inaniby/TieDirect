@@ -1395,9 +1395,32 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     const OutSection& eh = secs[eh_frame_idx];
     std::vector<FdeRecord> fdes;
     for (uint64_t rec_off : fde_offsets) {
-      // initial_location is the 8-byte PREL64 field at record + 8.
+      // initial_location is the PREL field at record + 8. Its size is
+      // set by the relocation that patches it: PREL32 (sdata4, the NDK
+      // object's FDE encoding 0x1b) or PREL64 (sdata8, the backend's
+      // 0x1c). Reading the wrong size silently writes garbage into
+      // .eh_frame_hdr, so the pending relocation decides, and a record
+      // with no matching PREL pending fails closed instead of guessing.
+      const PendingReloc* prel = nullptr;
+      for (const PendingReloc& p : link.pending) {
+        if (p.type != kRelocPrel32 && p.type != kRelocPrel64) continue;
+        const Placed& pl = placed[p.section];
+        if (pl.out == static_cast<size_t>(eh_frame_idx) &&
+            pl.offset + p.offset == rec_off + 8) {
+          prel = &p;
+          break;
+        }
+      }
+      if (prel == nullptr)
+        return fail("eh_frame FDE at offset " + std::to_string(rec_off) +
+                    " has no PREL32/PREL64 relocation for its "
+                    "initial_location field");
       uint64_t field_off = eh.offset + rec_off + 8;
-      int64_t delta = static_cast<int64_t>(Get64(file, field_off));
+      int64_t delta = 0;
+      if (prel->type == kRelocPrel32)
+        delta = static_cast<int32_t>(Get32(file, field_off));
+      else
+        delta = static_cast<int64_t>(Get64(file, field_off));
       uint64_t field_addr = eh.addr + rec_off + 8;
       uint64_t initial = field_addr + static_cast<uint64_t>(delta);
       fdes.push_back(FdeRecord{initial, eh.addr + rec_off});
