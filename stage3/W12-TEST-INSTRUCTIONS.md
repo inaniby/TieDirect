@@ -937,16 +937,18 @@
 ## 第 4 阶段启动器图标真机验证 V-I-1–V-I-5（待测，D-INT-121）
 
 包在 `~/workspace/icon-fix/`（webview-demo，两载体 × debug/release）：
-- 原生 debug：`out-native-debug/网页演示.apk`，220,538 字节，
-  SHA-256 `bb952e345ad12d3ed315f7fbd0f58361cea333917816c6feb4e44914c2911343`
-- 安卓窗口 debug：`out-activity-debug/网页演示.apk`，220,570 字节，
-  SHA-256 `daf3469da67b106d4fc175bde304b92782b814f117e712a30751467c1602f7d3`
-- 原生 release：`out-native-release/网页演示.apk`，213,134 字节，
-  SHA-256 `f25e96a938c3776d8034278a872b22d92f56e080349667390ce412a7f9b60435`
-- 安卓窗口 release：`out-activity-release/网页演示.apk`，213,102 字节，
-  SHA-256 `aa788d62ba787ed91d8df6ea6f2047771d15cbbf61e7d8432f7f7688af535628`
+- 原生 debug：`out-native-debug/网页演示.apk`，220,622 字节，
+  SHA-256 `1321dc51071b2844a3ba53a5844e921482831bebf1ef376eb3b6060ac662cdfc`
+- 安卓窗口 debug：`out-activity-debug/网页演示.apk`，220,642 字节，
+  SHA-256 `bf3c742c19365bf1c7627f3952220ed8ee8db79c8b4c6849d8dc4c9780fc2861`
+- 原生 release：`out-native-release/网页演示.apk`，213,218 字节，
+  SHA-256 `fbc0a33c0deb6d6196ed2165ada8dcd2958be43572b350949902b302464d926e`
+- 安卓窗口 release：`out-activity-release/网页演示.apk`，213,174 字节，
+  SHA-256 `08a887916347377ee06da0e42282bc29af74f010ac6a2551131233f54afd1d56`
 - main 基线（V-I-5 对照）：`main-baseline/网页演示.apk`，186,865 字节，
   SHA-256 `67d4e0c7c5d78b98a9a9d3d85ec8f40848c4503cacd66a22f575fc60be953c84`
+  （2026-12-10 用当前 main `e10f89c` 重打，与 e2aff9e 版逐字节同——
+  Q_rsqrt 不影响本演示输出，属确定性构建的预期结果）
 图标是显示问题，log 行证明不了，截图为准。
 
 ### V-I-1 — 引用与包结构（主机，I-7 已验，写在这里备查）
@@ -967,6 +969,10 @@
   不是正确检查——它要求每个未压缩条目都 16K 对齐，见图标设计稿
   §5.3 附注）。main 基线仍 FAIL V-S11（既有：main 无图标实现，
   icon 仍是字符串“@mipmap/ic_launcher”且无 arsc）。
+- D-INT-122 第三轮（2026-12-10，主机已验）：串池属性名在前（14 条
+  属性名在池首，其余串仍按 UTF-16 码点序在后）+ 资源映射改短映射
+  （只覆盖 14 条属性名，与 aapt2/Aster 同构；清单 1884→1800 字节）；
+  其余主机核验与第二轮同。
 
 ### V-I-2 — 负对照（主机，I-7 已验）
 
@@ -999,10 +1005,10 @@
   补打，母版为测试夹具 `tests/packaging/fixtures/icon/master192.png`：
   红/绿/蓝/粉绿渐变四格，与默认深红 “TD” 图一眼可辨；xxxhdpi 像素与
   母版逐像素一致，`verify-apk` PASS，apksigner v2/v3 true）：
-  - 原生：`~/workspace/icon-fix/out-native-custom/网页演示.apk`，274,953 字节，
-    SHA-256 `acc92708f20a60b168b521fd39ea3b8b924ea4bb725cd3dfd822484a0f4206f0`
-  - 安卓窗口：`~/workspace/icon-fix/out-activity-custom/网页演示.apk`，274,985 字节，
-    SHA-256 `ef39c837fd38a724b6a1dc66aad674eb955002f62275f4d3b6d7de61666cc647`
+  - 原生：`~/workspace/icon-fix/out-native-custom/网页演示.apk`，275,037 字节，
+    SHA-256 `9dd6a3ac71b26773cac129dd9588edc63cc8893fe6393820b6f154bf3ea9ca59`
+  - 安卓窗口：`~/workspace/icon-fix/out-activity-custom/网页演示.apk`，275,057 字节，
+    SHA-256 `a40e6a58cd0e96210edf279621ebdf7607e60626c3b3b43fc5e3b0fdd07b49d0`
 
 过：卸载重装后启动器见新图（截图为准）。
 
