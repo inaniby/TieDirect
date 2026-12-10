@@ -29,6 +29,7 @@
 #include "packaging/artifact.h"
 #include "packaging/bignum.h"
 #include "packaging/elf_reader.h"
+#include "packaging/gc.h"
 #include "packaging/hash_util.h"
 #include "packaging/self_linker.h"
 #include "packaging/so_writer.h"
@@ -3680,6 +3681,279 @@ int main(int argc, char** argv) {
       Check(readelf_has(init_path, "-d", "INIT_ARRAY") &&
                 readelf_has(init_path, "-rW", "R_AARCH64_RELATIVE"),
             "so-write: .init_array emits INIT_ARRAY tags + RELATIVE");
+    }
+  }
+
+  // §28. L-4: section GC (mark/sweep, §6).
+  {
+    using namespace self_linker;
+    auto func_sym = [](const std::string& name, const std::string& sec,
+                       uint64_t size = 8) {
+      return ElfSymbol{name, kStbGlobal, kSttFunc, sec, 0, size};
+    };
+    auto text_sec = [](const std::string& name, uint8_t byte0 = 0x00) {
+      ElfSection s;
+      s.name = name;
+      s.type = kShtProgbits;
+      s.flags = kShfAlloc | kShfExecinstr;
+      s.align = 4;
+      s.data = {byte0, 0x00, 0x00, 0x94, 0xC0, 0x03, 0x5F, 0xD6};
+      return s;
+    };
+    // Object A: main (entry) calls used_fn + ext_fn, takes .rodata.str
+    // and the vtable's address; dead_fn/dead_helper/dead2 are
+    // unreferenced; dead_ext is imported only by dead_fn.
+    ElfSection text_main = text_sec(".text.main");
+    text_main.data = {0x00, 0x00, 0x00, 0x94,  // BL used_fn
+                      0x00, 0x00, 0x00, 0x94,  // BL ext_fn
+                      0x00, 0x00, 0x00, 0x90,  // ADRP .rodata.str
+                      0x00, 0x00, 0x00, 0x91,  // ADD .rodata.str
+                      0x00, 0x00, 0x00, 0x90,  // ADRP .data.rel.ro.vtab
+                      0x00, 0x00, 0x00, 0x91,  // ADD .data.rel.ro.vtab
+                      0xC0, 0x03, 0x5F, 0xD6, 0x1F, 0x20, 0x03, 0xD5};
+    text_main.relocs = {{0, kRelocCall26, "used_fn", "", 0},
+                        {4, kRelocCall26, "ext_fn", "", 0},
+                        {8, kRelocAdrPrelPgHi21, "", ".rodata.str", 0},
+                        {12, kRelocAddAbsLo12Nc, "", ".rodata.str", 0},
+                        {16, kRelocAdrPrelPgHi21, "", ".data.rel.ro.vtab",
+                         0},
+                        {20, kRelocAddAbsLo12Nc, "", ".data.rel.ro.vtab",
+                         0}};
+    ElfSection text_used = text_sec(".text.used_fn");
+    ElfSection text_dead = text_sec(".text.dead_fn");
+    text_dead.relocs = {{0, kRelocCall26, "dead_helper", "", 0},
+                        {4, kRelocCall26, "dead_ext", "", 0}};
+    ElfSection text_dead_helper = text_sec(".text.dead_helper");
+    ElfSection ro;
+    ro.name = ".rodata.str";
+    ro.type = kShtProgbits;
+    ro.flags = kShfAlloc;
+    ro.align = 1;
+    ro.data = {'h', 'e', 'l', 'l', 'o', '\0'};
+    ElfSection ro_dead;
+    ro_dead.name = ".rodata.dead_str";
+    ro_dead.type = kShtProgbits;
+    ro_dead.flags = kShfAlloc;
+    ro_dead.align = 1;
+    ro_dead.data = {'d', 'e', 'a', 'd', '\0'};
+    ElfSection vtab;
+    vtab.name = ".data.rel.ro.vtab";
+    vtab.type = kShtProgbits;
+    vtab.flags = kShfAlloc | kShfWrite;
+    vtab.align = 8;
+    vtab.data = std::vector<uint8_t>(16, 0);
+    vtab.relocs = {{0, kRelocAbs64, "used_fn", "", 0},
+                   {8, kRelocAbs64, "", ".rodata.str", 0}};
+    ElfSection dead_tab;
+    dead_tab.name = ".data.rel.ro.dead_tab";
+    dead_tab.type = kShtProgbits;
+    dead_tab.flags = kShfAlloc | kShfWrite;
+    dead_tab.align = 8;
+    dead_tab.data = std::vector<uint8_t>(8, 0);
+    dead_tab.relocs = {{0, kRelocAbs64, "dead_fn", "", 0}};
+    // .eh_frame: CIE + FDE(dead_fn) first + FDE(main). The rewrite
+    // must drop the dead FDE, shift main's FDE down, and fix its
+    // CIE_pointer (45 -> 20) and its PREL64 patch offset (53 -> 28).
+    ElfSection eh;
+    eh.name = ".eh_frame";
+    eh.type = kShtProgbits;
+    eh.flags = kShfAlloc;
+    eh.align = 8;
+    eh.data = {
+        0x10, 0x00, 0x00, 0x00,  // CIE length 16
+        0x00, 0x00, 0x00, 0x00,  // CIE_id 0
+        0x01, 0x7a, 0x52, 0x00, 0x01, 0x78, 0x1e, 0x01, 0x1c, 0x0c, 0x1f,
+        0x00,                    // version/aug/align/reg/enc/insns
+        0x15, 0x00, 0x00, 0x00,  // FDE(dead_fn) length 21
+        0x14, 0x00, 0x00, 0x00,  // CIE_pointer 20
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // initial_location
+        0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // range 8
+        0x00,                    // DW_CFA_nop
+        0x15, 0x00, 0x00, 0x00,  // FDE(main) length 21
+        0x2d, 0x00, 0x00, 0x00,  // CIE_pointer 45
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // initial_location
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // range 16
+        0x00};                   // DW_CFA_nop
+    eh.relocs = {{28, kRelocPrel64, "", ".text.dead_fn", 0},
+                 {53, kRelocPrel64, "", ".text.main", 0}};
+    ElfSection dbg;
+    dbg.name = ".debug_info";
+    dbg.type = kShtProgbits;
+    dbg.flags = 0;
+    dbg.align = 1;
+    dbg.data = std::vector<uint8_t>(8, 0);
+    dbg.relocs = {{0, kRelocPrel32, "used_fn", "", 0},
+                  {4, kRelocPrel32, "dead_fn", "", 0}};
+    ElfSection comment;
+    comment.name = ".comment";
+    comment.type = kShtProgbits;
+    comment.flags = 0x30;  // SHF_MERGE | SHF_STRINGS
+    comment.align = 1;
+    comment.data = {'t', 'e', 's', 't', '\0'};
+    // Object B: main2 + a Java forwarder (both kept via gc_keep),
+    // dead2 (swept).
+    ElfSection text_main2 = text_sec(".text.main2");
+    text_main2.relocs = {{0, kRelocCall26, "ext_fn", "", 0}};
+    ElfSection text_java = text_sec(".text.Java_Foo_bar");
+    ElfSection text_dead2 = text_sec(".text.dead2");
+    LinkInput in;
+    in.objects = {
+        write_elf_object(
+            {text_main, text_used, text_dead, text_dead_helper, ro,
+             ro_dead, vtab, dead_tab, eh, dbg, comment},
+            {func_sym("main", ".text.main", 32),
+             func_sym("used_fn", ".text.used_fn"),
+             func_sym("dead_fn", ".text.dead_fn"),
+             func_sym("dead_helper", ".text.dead_helper"),
+             ElfSymbol{"ext_fn", kStbGlobal, kSttNotype, "", 0, 0},
+             ElfSymbol{"dead_ext", kStbGlobal, kSttNotype, "", 0, 0}}),
+        write_elf_object({text_main2, text_java, text_dead2},
+                         {func_sym("main2", ".text.main2"),
+                          func_sym("Java_Foo_bar", ".text.Java_Foo_bar"),
+                          func_sym("dead2", ".text.dead2"),
+                          ElfSymbol{"ext_fn", kStbGlobal, kSttNotype, "", 0,
+                                   0}})};
+    in.sys_syms.symbols = {{"ext_fn", "libc.so"},
+                           {"dead_ext", "liblog.so"}};
+    LinkResult lr;
+    Diagnostics ld;
+    Check(LinkObjects(in, &lr, &ld) && !ld.has_errors(),
+          "gc: link inputs for L-4");
+    Check(lr.sections.size() == 14, "gc: 14 merged sections before GC");
+    GcOptions gc_opts;
+    gc_opts.entry_symbol = "main";
+    gc_opts.gc_keep = {"main2", "Java_Foo_bar"};
+    LinkResult gc;
+    Diagnostics gd;
+    Check(GarbageCollectSections(lr, gc_opts, &gc, &gd) && !gd.has_errors(),
+          "gc: GarbageCollectSections succeeds");
+    auto has_section = [&](const LinkResult& r, const std::string& name) {
+      for (const MergedSection& s : r.sections)
+        if (s.name == name) return true;
+      return false;
+    };
+    Check(gc.sections.size() == 9 &&
+              has_section(gc, ".text.main") &&
+              has_section(gc, ".text.used_fn") &&
+              has_section(gc, ".rodata.str") &&
+              has_section(gc, ".data.rel.ro.vtab") &&
+              has_section(gc, ".eh_frame") &&
+              has_section(gc, ".debug_info") &&
+              has_section(gc, ".comment") &&
+              has_section(gc, ".text.main2") &&
+              has_section(gc, ".text.Java_Foo_bar"),
+          "gc: 9 live sections kept (entry + keep + reachable)");
+    Check(!has_section(gc, ".text.dead_fn") &&
+              !has_section(gc, ".text.dead_helper") &&
+              !has_section(gc, ".rodata.dead_str") &&
+              !has_section(gc, ".data.rel.ro.dead_tab") &&
+              !has_section(gc, ".text.dead2"),
+          "gc: 5 dead sections swept");
+    Check(gc.symbols.count("dead_fn") == 0 &&
+              gc.symbols.count("dead_helper") == 0 &&
+              gc.symbols.count("dead2") == 0 &&
+              gc.symbols.count("main") != 0 &&
+              gc.symbols.count("used_fn") != 0 &&
+              gc.symbols.count("Java_Foo_bar") != 0,
+          "gc: dead symbols removed, live symbols kept");
+    Check(gc.import_functions == std::vector<std::string>{"ext_fn"} &&
+              gc.needed == std::vector<std::string>{"libc.so"},
+          "gc: import referenced only by dead code pruned (dead_ext + "
+          "liblog.so gone)");
+    // .eh_frame rewrite: 70 -> 45 bytes, one FDE (main), CIE_pointer
+    // fixed 45 -> 20, surviving PREL64 at offset 28.
+    {
+      const MergedSection* eh_sec = nullptr;
+      for (const MergedSection& s : gc.sections)
+        if (s.name == ".eh_frame") eh_sec = &s;
+      Check(eh_sec != nullptr && eh_sec->size == 45,
+            "gc: .eh_frame rewritten 70 -> 45 bytes (dead FDE out)");
+      bool cie_ptr_ok = false, prel_ok = false;
+      if (eh_sec != nullptr && eh_sec->bytes.size() == 45) {
+        // FDE now at offset 20; its CIE_pointer is at 24.
+        uint32_t cie_ptr = 0;
+        for (int i = 0; i < 4; ++i)
+          cie_ptr |= static_cast<uint32_t>(eh_sec->bytes[24 + i])
+                     << (i * 8);
+        cie_ptr_ok = cie_ptr == 20;
+      }
+      for (const PendingReloc& p : gc.pending)
+        if (p.type == kRelocPrel64 &&
+            gc.sections[p.section].name == ".eh_frame") {
+          prel_ok = p.offset == 28;
+        }
+      Check(cie_ptr_ok, "gc: surviving FDE CIE_pointer fixed 45 -> 20");
+      Check(prel_ok, "gc: surviving PREL64 patch offset fixed 53 -> 28");
+      size_t prel_count = 0;
+      for (const PendingReloc& p : gc.pending)
+        if (p.type == kRelocPrel64) ++prel_count;
+      Check(prel_count == 1, "gc: dead FDE's PREL64 dropped");
+    }
+    // The GC'd link writes out cleanly; the .so has no dead symbols
+    // and its .eh_frame_hdr covers exactly one FDE.
+    {
+      WrittenSo so;
+      Diagnostics d;
+      SoWriterOptions opts;
+      Check(WriteSharedObject(gc, opts, &so, &d) && !d.has_errors(),
+            "gc: GC'd link writes out");
+      Check(so.fde_count == 1, "gc: written .so has 1 FDE");
+      std::string gc_path = (tmp / "l4.so").string();
+      Check(WriteFileBytes(gc_path, so.bytes), "gc: write l4.so");
+      auto readelf_text = [&](const std::string& args) {
+        std::string out_path = (tmp / "l4-readelf.txt").string();
+        SystemOk("aarch64-linux-gnu-readelf " + args + " \"" + gc_path +
+                 "\" > \"" + out_path + "\" 2>&1");
+        std::vector<uint8_t> bytes;
+        if (!ReadFileBytes(out_path, &bytes)) return std::string();
+        return std::string(bytes.begin(), bytes.end());
+      };
+      Check(readelf_text("--dyn-syms").find("dead_fn") ==
+                std::string::npos &&
+                readelf_text("--dyn-syms").find("dead2") ==
+                    std::string::npos &&
+                readelf_text("--dyn-syms").find("main") !=
+                    std::string::npos,
+            "gc: written .so .dynsym has no dead symbols");
+      Diagnostics rd;
+      Check(CheckRootSymbolPresent(so.bytes, "main", &rd),
+            "gc: PKG-432 post-check passes for the entry root");
+      Diagnostics rd2;
+      Check(!CheckRootSymbolPresent(so.bytes, "dead_fn", &rd2) &&
+                HasCode(rd2, "PKG-432"),
+            "gc: PKG-432 post-check fails for a swept symbol");
+    }
+    // Missing roots are build errors (PKG-432, -u semantics).
+    {
+      GcOptions bad_entry;
+      bad_entry.entry_symbol = "nope";
+      LinkResult out;
+      Diagnostics d;
+      Check(!GarbageCollectSections(lr, bad_entry, &out, &d) &&
+                HasCode(d, "PKG-432"),
+            "gc: missing entry symbol -> PKG-432");
+    }
+    {
+      GcOptions bad_keep;
+      bad_keep.entry_symbol = "main";
+      bad_keep.gc_keep = {"nope"};
+      LinkResult out;
+      Diagnostics d;
+      Check(!GarbageCollectSections(lr, bad_keep, &out, &d) &&
+                HasCode(d, "PKG-432"),
+            "gc: missing gc_keep symbol -> PKG-432");
+    }
+    // GC off: everything kept (roots still validated).
+    {
+      GcOptions off;
+      off.entry_symbol = "main";
+      off.gc_keep = {"main2", "Java_Foo_bar"};
+      off.gc_sections = false;
+      LinkResult out;
+      Diagnostics d;
+      Check(GarbageCollectSections(lr, off, &out, &d) && !d.has_errors() &&
+                out.sections.size() == 14,
+            "gc: gc_sections=false keeps all 14 sections");
     }
   }
 
