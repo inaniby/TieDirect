@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "backend-aarch64/elf_writer.h"  // kReloc* numbers (shared with L-1)
@@ -71,6 +72,19 @@ struct SystemSymbolProvider {
     auto it = symbols.find(name);
     return it == symbols.end() ? nullptr : &it->second;
   }
+};
+
+// The shipped system library symbol list, both views (L-6, S4-L-5 (a)).
+// `provider` maps each symbol name to its single providing library —
+// the shipped list has no symbol in more than one library (verified
+// at generation time); should a future list overlap, the provider
+// takes the first library in canonical order (libc, liblog,
+// libandroid, libdl). `by_library` keeps every (library, symbol) pair
+// and is what verify-apk V-S10 checks against (a symbol provided by
+// any of the .so's DT_NEEDED libraries resolves).
+struct SystemSymbolList {
+  SystemSymbolProvider provider;
+  std::map<std::string, std::unordered_set<std::string>> by_library;
 };
 
 // A prebuilt `.so` (cxx §5.3): its DT_NEEDED name + its `.dynsym`

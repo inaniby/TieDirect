@@ -687,6 +687,139 @@ std::string FindPrebuiltRuntime(Diagnostics& diags) {
   return cand;
 }
 
+const char kSystemSymbolsSha256[] =
+    "d69645cec1bcec37757f6cbf36d4244ff8b3ca96d628ff44f547ffb4eb2fc02b";
+
+namespace {
+// The four libraries the shipped list covers (design §8.2 (a)), in
+// canonical order: the provider map resolves a symbol present in more
+// than one library to the first of these (the shipped list has none,
+// verified at generation time).
+const char* kSystemSymbolLibs[] = {"libc.so", "liblog.so", "libandroid.so",
+                                    "libdl.so"};
+bool IsSystemSymbolLib(const std::string& lib) {
+  for (const char* l : kSystemSymbolLibs)
+    if (lib == l) return true;
+  return false;
+}
+}  // namespace
+
+bool ParseSystemSymbolList(const std::vector<uint8_t>& bytes,
+                           self_linker::SystemSymbolList* out,
+                           std::string* error) {
+  self_linker::SystemSymbolList parsed;
+  std::string text(bytes.begin(), bytes.end());
+  size_t pos = 0;
+  size_t line_no = 0;
+  while (pos <= text.size()) {
+    size_t eol = text.find('\n', pos);
+    if (eol == std::string::npos) eol = text.size();
+    std::string line = text.substr(pos, eol - pos);
+    ++line_no;
+    pos = eol + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    size_t tab = line.find('\t');
+    if (tab == std::string::npos || tab == 0 || tab + 1 >= line.size() ||
+        line.find('\t', tab + 1) != std::string::npos) {
+      *error = "系统库符号清单第 " + std::to_string(line_no) +
+               " 行格式错误（应为 \"<库名>\\t<符号名>\"）";
+      return false;
+    }
+    std::string lib = line.substr(0, tab);
+    std::string sym = line.substr(tab + 1);
+    if (!IsSystemSymbolLib(lib)) {
+      *error = "系统库符号清单第 " + std::to_string(line_no) +
+               " 行库名未知: " + lib;
+      return false;
+    }
+    if (sym.find_first_of(" \t\r") != std::string::npos) {
+      *error = "系统库符号清单第 " + std::to_string(line_no) +
+               " 行符号名含空白: " + sym;
+      return false;
+    }
+    if (!parsed.by_library[lib].insert(sym).second) {
+      *error = "系统库符号清单第 " + std::to_string(line_no) +
+               " 行重复条目: " + line;
+      return false;
+    }
+  }
+  if (parsed.by_library.empty()) {
+    *error = "系统库符号清单为空";
+    return false;
+  }
+  // Provider map: first library in canonical order wins (no overlaps
+  // in the shipped list; this only guards a future list).
+  for (const char* lib : kSystemSymbolLibs) {
+    auto it = parsed.by_library.find(lib);
+    if (it == parsed.by_library.end()) continue;
+    for (const std::string& sym : it->second)
+      if (parsed.provider.symbols.count(sym) == 0)
+        parsed.provider.symbols[sym] = lib;
+  }
+  *out = std::move(parsed);
+  return true;
+}
+
+bool LoadSystemSymbolList(self_linker::SystemSymbolList* out,
+                          Diagnostics& diags) {
+  std::string cand;
+  const char* env_file = std::getenv("TIEDIRECT_SYSTEM_SYMBOLS");
+  if (env_file != nullptr && env_file[0] != '\0') {
+    cand = env_file;
+  } else {
+    const char* env_dir = std::getenv("TIEDIRECT_RUNTIME_DIR");
+    if (env_dir != nullptr && env_dir[0] != '\0')
+      cand = (fs::path(env_dir) / "system_symbols.txt").string();
+  }
+  if (cand.empty()) {
+    // Exe-adjacent (mirrors FindPrebuiltRuntime): the shipped list
+    // travels with the tiecc binary, either beside it or under
+    // src/runtime/ next to it.
+    std::error_code ec;
+    fs::path exe = fs::canonical("/proc/self/exe", ec);
+    if (!ec) {
+      fs::path p = exe.parent_path() / "system_symbols.txt";
+      if (fs::exists(p)) {
+        cand = p.string();
+      } else {
+        p = exe.parent_path() / "src" / "runtime" / "system_symbols.txt";
+        if (fs::exists(p)) cand = p.string();
+      }
+    }
+  }
+  if (cand.empty() && fs::exists("src/runtime/system_symbols.txt"))
+    cand = "src/runtime/system_symbols.txt";
+  if (cand.empty()) {
+    ReportError(diags, kErrSystemSymbolList,
+                "系统库符号清单缺失：未找到 system_symbols.txt "
+                "（或设置 TIEDIRECT_SYSTEM_SYMBOLS / "
+                "TIEDIRECT_RUNTIME_DIR；见 src/runtime/PREBUILT.md）");
+    return false;
+  }
+  std::vector<uint8_t> bytes;
+  if (!ReadFile(cand, &bytes)) {
+    ReportError(diags, kErrSystemSymbolList,
+                "系统库符号清单无法读取: " + cand);
+    return false;
+  }
+  std::string got = sha256_hex(bytes.data(), bytes.size());
+  if (got != kSystemSymbolsSha256) {
+    ReportError(diags, kErrSystemSymbolList,
+                "系统库符号清单 SHA-256 不匹配: " + cand + "（期望 " +
+                    std::string(kSystemSymbolsSha256).substr(0, 16) +
+                    "…，实际 " + got.substr(0, 16) +
+                    "…；见 src/runtime/PREBUILT.md）");
+    return false;
+  }
+  std::string error;
+  if (!ParseSystemSymbolList(bytes, out, &error)) {
+    ReportError(diags, kErrSystemSymbolList, error);
+    return false;
+  }
+  return true;
+}
+
 std::vector<uint8_t> linkObjectsToSharedLibrary(
     const std::vector<std::vector<uint8_t>>& objects,
     const LinkOptions& opts, Diagnostics& diags) {

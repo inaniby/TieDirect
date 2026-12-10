@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/diagnostics.h"
+#include "packaging/self_linker.h"
 
 namespace tiedirect {
 
@@ -73,6 +74,38 @@ extern const char kPrebuiltRuntimeSha256[];
 // diagnostics). When found, the SHA-256 is verified against
 // kPrebuiltRuntimeSha256; a mismatch sets PKG-433 and returns "".
 std::string FindPrebuiltRuntime(Diagnostics& diags);
+
+// L-6 (S4-L-5 (a)): diagnostic code for the shipped system library
+// symbol list: missing / unreadable / SHA-256 mismatch / malformed.
+inline constexpr char kErrSystemSymbolList[] = "PKG-438";
+
+// L-6 (S4-L-5 (a)): expected SHA-256 of the shipped system library
+// symbol list (src/runtime/system_symbols.txt). Must match
+// src/runtime/PREBUILT.md; update both when the list is regenerated.
+// The list is version-bound to tiecc, same management as the prebuilt
+// .o: a hash mismatch is PKG-438 (stale or tampered file), never a
+// silent fallback.
+extern const char kSystemSymbolsSha256[];
+
+// L-6: parse the shipped list's bytes ("<lib>\t<symbol>" per line,
+// "#" comments, sorted). Fills both views of `out`. Malformed input
+// (unknown library, bad line, duplicate pair, empty symbol, empty
+// file) returns false with `error` set to the detail (no code prefix;
+// the caller reports it as PKG-438).
+bool ParseSystemSymbolList(const std::vector<uint8_t>& bytes,
+                           self_linker::SystemSymbolList* out,
+                           std::string* error);
+
+// L-6: load the shipped list shared by the self-linker (§5.2 step 3)
+// and verify-apk V-S10. Lookup order mirrors FindPrebuiltRuntime:
+// TIEDIRECT_SYSTEM_SYMBOLS (explicit file) -> TIEDIRECT_RUNTIME_DIR
+// (dir, same as the prebuilt .o) -> <exe dir>/system_symbols.txt ->
+// <exe dir>/src/runtime/system_symbols.txt -> src/runtime/system_symbols.txt
+// (CWD). The file's SHA-256 must equal kSystemSymbolsSha256. Any
+// failure (missing / unreadable / hash mismatch / malformed) reports
+// PKG-438 into `diags` and returns false.
+bool LoadSystemSymbolList(self_linker::SystemSymbolList* out,
+                          Diagnostics& diags);
 
 struct LinkerConfig {
   std::string runtime_c_path;  // empty = no runtime object linked
