@@ -124,6 +124,7 @@ std::vector<uint8_t> write_elf_object(const std::vector<ElfSection>& sections,
     OutSymbol sym;
     sym.name_off = strtab.add(s->name);
     sym.info = static_cast<uint8_t>((s->bind << 4) | (s->type & 0xF));
+    sym.other = s->other;
     sym.shndx = s->section.empty()
                     ? 0
                     : static_cast<uint16_t>(section_index_by_name(s->section));

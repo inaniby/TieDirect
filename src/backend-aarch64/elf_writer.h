@@ -92,6 +92,9 @@ struct ElfSymbol {
   std::string section;
   uint64_t value = 0;  // offset within its section
   uint64_t size = 0;
+  uint8_t other = 0;  // st_other: symbol visibility (STV_* low 2 bits);
+                      // 0 = DEFAULT. L-8: the self-linker tests hand-craft
+                      // HIDDEN (2) symbols with this.
 };
 
 // Assemble a complete ET_REL AArch64 .o. Section order in the output

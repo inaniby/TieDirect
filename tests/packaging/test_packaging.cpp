@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -4164,6 +4165,147 @@ int main(int argc, char** argv) {
         v |= static_cast<uint32_t>(so_bytes[off + i]) << (i * 8);
       return v;
     };
+    // A symbol's value from a written .so's .symtab (the .dynsym does
+    // not hold hidden symbols, so a hidden symbol's address must come
+    // from .symtab).
+    auto so_sym_value = [&](const std::vector<uint8_t>& so_bytes,
+                            const std::string& name, uint64_t* value) {
+      if (so_bytes.size() < 64) return false;
+      const uint8_t* b = so_bytes.data();
+      auto rd16 = [&](size_t o) {
+        return static_cast<uint16_t>(b[o] | (b[o + 1] << 8));
+      };
+      auto rd32 = [&](size_t o) {
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i)
+          v |= static_cast<uint32_t>(b[o + i]) << (i * 8);
+        return v;
+      };
+      auto rd64 = [&](size_t o) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i)
+          v |= static_cast<uint64_t>(b[o + i]) << (i * 8);
+        return v;
+      };
+      uint64_t shoff = rd64(40);
+      uint16_t shentsize = rd16(58);
+      uint16_t shnum = rd16(60);
+      uint16_t shstrndx = rd16(62);
+      if (shentsize < 64 || shnum == 0 || shoff == 0 ||
+          shoff + static_cast<uint64_t>(shentsize) * shnum >
+              so_bytes.size())
+        return false;
+      uint64_t strtab = shoff + static_cast<uint64_t>(shstrndx) * shentsize;
+      uint64_t shstr_off = rd64(strtab + 24);
+      auto sec_name = [&](uint16_t i) {
+        size_t o = static_cast<size_t>(shoff) + i * shentsize;
+        return std::string(reinterpret_cast<const char*>(b + shstr_off +
+                                                         rd32(o)));
+      };
+      uint64_t sym_off = 0, sym_size = 0, str_off = 0;
+      for (uint16_t i = 0; i < shnum; ++i) {
+        if (sec_name(i) != ".symtab") continue;
+        size_t o = static_cast<size_t>(shoff) + i * shentsize;
+        sym_off = rd64(o + 24);
+        sym_size = rd64(o + 32);
+        uint32_t link = rd32(o + 40);
+        if (link >= shnum) return false;
+        size_t lo = static_cast<size_t>(shoff) + link * shentsize;
+        str_off = rd64(lo + 24);
+        break;
+      }
+      if (sym_off == 0) return false;
+      for (size_t i = 0; i + 24 <= sym_size; i += 24) {
+        size_t o = static_cast<size_t>(sym_off) + i;
+        uint32_t name_off = rd32(o);
+        const char* sname =
+            reinterpret_cast<const char*>(b + str_off + name_off);
+        if (name != sname) continue;
+        *value = rd64(o + 8);
+        return true;
+      }
+      return false;
+    };
+    // Decode the first ADRP + following load/store in a function and
+    // return the effective address it computes (false when the shape
+    // is absent). The load's immediate is scaled by the access size
+    // (8 for LDST64, 4 for LDST32, 1 for LDST8).
+    auto adrp_ldr_target = [&](const std::vector<uint8_t>& so_bytes,
+                               uint64_t func_addr, uint64_t* target) {
+      uint64_t taddr = 0, toff = 0, tsize = 0;
+      if (!so_section(so_bytes, ".text", &taddr, &toff, &tsize))
+        return false;
+      if (func_addr < taddr) return false;
+      uint64_t foff = func_addr - taddr;
+      if (foff + 8 > tsize) return false;  // need one ADRP + one load
+      size_t base = static_cast<size_t>(toff + foff);
+      size_t avail = static_cast<size_t>(tsize - foff);
+      for (size_t i = 0; i + 8 <= 16 && i + 8 <= avail; i += 4) {
+        uint32_t a = insn32(so_bytes, base + i);
+        if ((a & 0x9f000000u) != 0x90000000u) continue;  // ADRP
+        uint32_t l = insn32(so_bytes, base + i + 4);
+        uint32_t scale = 0;
+        if ((l & 0xffc00000u) == 0xf9400000u) {
+          scale = 8;  // LDR/STR x
+        } else if ((l & 0xffc00000u) == 0xb9400000u) {
+          scale = 4;  // LDR/STR w
+        } else if ((l & 0xffc00000u) == 0x39400000u) {
+          scale = 1;  // LDRB/STRB
+        } else {
+          continue;
+        }
+        uint32_t immhi = (a >> 5) & 0x7ffffu;
+        uint32_t immlo = (a >> 29) & 0x3u;
+        int64_t imm = static_cast<int64_t>((immhi << 2) | immlo);
+        if (imm & (1LL << 20)) imm -= (1LL << 21);
+        uint64_t pc = func_addr + i;
+        uint64_t page =
+            (pc & ~0xfffULL) + static_cast<uint64_t>(imm << 12);
+        *target = page + ((l >> 10) & 0xfffu) * scale;
+        return true;
+      }
+      return false;
+    };
+    // (type, bind, vis, DEF/UND) per symbol name from one readelf table
+    // ('.dynsym' or '.symtab'); `readelf -sW` prints both tables, so
+    // the table is selected by its header line. Version suffixes
+    // (`name@LIBC`, `name@@LIBC`) are stripped: the self-linker emits
+    // no VERNEED, lld does.
+    auto sym_entries = [&](const std::string& path,
+                           const std::string& table) {
+      std::map<std::string, std::string> out;
+      std::string text = readelf_text(path, "-sW");
+      std::string cur;
+      size_t pos = 0;
+      while (pos <= text.size()) {
+        size_t eol = text.find('\n', pos);
+        std::string line = eol == std::string::npos
+                               ? text.substr(pos)
+                               : text.substr(pos, eol - pos);
+        pos = eol == std::string::npos ? text.size() + 1 : eol + 1;
+        if (line.find("Symbol table '") != std::string::npos) {
+          size_t q1 = line.find('\'');
+          size_t q2 = line.find('\'', q1 + 1);
+          cur = q1 == std::string::npos || q2 == std::string::npos
+                    ? std::string()
+                    : line.substr(q1 + 1, q2 - q1 - 1);
+          continue;
+        }
+        if (cur != table) continue;
+        std::istringstream iss(line);
+        std::vector<std::string> tok;
+        std::string t;
+        while (iss >> t) tok.push_back(t);
+        if (tok.size() < 8 || tok[0].back() != ':') continue;
+        std::string name = tok[7];
+        size_t at = name.find('@');
+        if (at != std::string::npos) name = name.substr(0, at);
+        if (name.empty()) continue;
+        out[name] = tok[3] + " " + tok[4] + " " + tok[5] + " " +
+                    (tok[6] == "UND" ? "UND" : "DEF");
+      }
+      return out;
+    };
     // (a) GOT pair (311/312) against a defined global -> Got, one GOT
     // slot, one RELATIVE; the ADRP page and LDR immediate point at the
     // slot (decoded from the written .so, not from the resolver).
@@ -4571,16 +4713,16 @@ int main(int argc, char** argv) {
       SoWriterOptions opts;
       Check(WriteSharedObject(out, opts, &so, &sd) && !sd.has_errors(),
             "l5: real td_runtime.o writes out");
-      // 34 distinct GOT slots: 33 defined targets + 1 import.
+      // 32 distinct GOT slots: 31 defined targets + 1 import.
       // Defined: 30 __td_* from the backend object + td_on_input from
-      // td_runtime.o itself (all via the 311/312 GOT pair) + 2 from
-      // aarch64.c.o — __aarch64_cpu_features and
-      // __aarch64_have_lse_atomics, reached by ADRP to a named defined
-      // global (design §4.3: named ADRP targets go through a GOT
-      // slot, not only the 311/312 pair). Import: memfd_create (via
-      // aarch64.c.o's GOT pair), the only entry of import_objects.
-      Check(so.got_slots == 34,
-            "l5: real .so has 34 GOT slots (33 defined + memfd_create)");
+      // td_runtime.o itself (all via the 311/312 GOT pair). Import:
+      // memfd_create (via aarch64.c.o's GOT pair), the only entry of
+      // import_objects. L-8: the 2 aarch64.c.o ADRP slots are gone —
+      // __aarch64_cpu_features and __aarch64_have_lse_atomics are
+      // HIDDEN, so their ADRP+LDST pairs now resolve directly
+      // (Defined) instead of through a GOT slot.
+      Check(so.got_slots == 32,
+            "l5: real .so has 32 GOT slots (31 defined + memfd_create)");
       std::string so_path = (tmp / "l5-real.so").string();
       Check(WriteFileBytes(so_path, so.bytes), "l5: write l5-real.so");
       Check(readelf_has(so_path, "-h", "Type:") &&
@@ -4597,6 +4739,59 @@ int main(int argc, char** argv) {
       Check(CheckRootSymbolPresent(so.bytes, "ANativeActivity_onCreate",
                                    &rd),
             "l5: real .so PKG-432 post-check passes for the entry root");
+      // L-8 visibility (the 6 HIDDEN definitions of the real link):
+      // ① none of them is in .dynsym; ② all 6 are in .symtab as
+      // LOCAL/HIDDEN; ③ the WEAK definition __emutls_get_address
+      // stays WEAK in .dynsym (no promotion to GLOBAL).
+      {
+        const std::vector<std::string> hidden = {
+            "__aarch64_cpu_features", "__aarch64_have_lse_atomics",
+            "__init_cpu_features", "__init_cpu_features_resolver",
+            "__aarch64_ldadd4_relax", "__emutls_unregister_key"};
+        auto dyn = sym_entries(so_path, ".dynsym");
+        bool none_in_dyn = true;
+        for (const std::string& n : hidden)
+          if (dyn.count(n) != 0) none_in_dyn = false;
+        Check(none_in_dyn,
+              "l5: real .so .dynsym holds none of the 6 HIDDEN symbols");
+        auto sym = sym_entries(so_path, ".symtab");
+        bool all_local_hidden = true;
+        for (const std::string& n : hidden) {
+          auto it = sym.find(n);
+          if (it == sym.end() ||
+              (it->second != "FUNC LOCAL HIDDEN DEF" &&
+               it->second != "OBJECT LOCAL HIDDEN DEF"))
+            all_local_hidden = false;
+        }
+        Check(all_local_hidden,
+              "l5: real .so .symtab holds the 6 HIDDEN symbols as "
+              "LOCAL/HIDDEN");
+        auto eit = dyn.find("__emutls_get_address");
+        Check(eit != dyn.end() &&
+                  eit->second == "FUNC WEAK DEFAULT DEF",
+              "l5: __emutls_get_address stays WEAK in .dynsym");
+        // ⑤ __init_cpu_features's ADRP+LDR pair computes the
+        // symbol address itself now (was GOT-slot page + symbol
+        // lo12 = garbage 0x268a8 in the old product).
+        uint64_t fval = 0, cval = 0, target = 0;
+        Check(so_sym_value(so.bytes, "__init_cpu_features", &fval) &&
+                  so_sym_value(so.bytes, "__aarch64_cpu_features",
+                               &cval),
+              "l5: .symtab yields __init_cpu_features + "
+              "__aarch64_cpu_features");
+        Check(adrp_ldr_target(so.bytes, fval, &target) && target == cval,
+              "l5: __init_cpu_features ADRP+LDR effective address == "
+              "__aarch64_cpu_features");
+      }
+      // L-8 (V-L-1 (c)): .note.GNU-stack (empty marker present in
+      // every input .o) is dropped from the product — lld drops it
+      // too. The writer drops it (so_writer skip_sec) on top of the
+      // merge-layer skip, so no path can carry it through.
+      {
+        uint64_t a = 0, o = 0, sz = 0;
+        Check(!so_section(so.bytes, ".note.GNU-stack", &a, &o, &sz),
+              "l5: real .so drops .note.GNU-stack (lld drops it)");
+      }
       // .eh_frame_hdr content: every entry's initial_location must
       // land inside .text and increase monotonically. The NDK
       // object's FDEs are PREL32 (sdata4); reading them as PREL64
@@ -4680,6 +4875,433 @@ int main(int argc, char** argv) {
         Check(hdr_ok,
               "l5: real .so .eh_frame_hdr entries land in .text, "
               "monotonic, and count matches fde_count");
+      }
+    }
+    // (i) L-8 negative controls: ADRP+LDST / LDST-only / CALL26 /
+    // ABS64 against a named defined symbol, DEFAULT vs HIDDEN.
+    // DEFAULT + ADRP+LDST (and LDST alone) is un-linkable (PKG-437,
+    // like GNU ld / lld); HIDDEN links and resolves directly. A call
+    // to a HIDDEN defined function gets no PLT stub; an ABS64 against
+    // a HIDDEN definition becomes R_AARCH64_RELATIVE.
+    {
+      auto vis_sym = [](const std::string& name, const std::string& sec,
+                        uint8_t bind, uint8_t type, uint8_t vis,
+                        uint64_t size = 8) {
+        ElfSymbol s;
+        s.name = name;
+        s.bind = bind;
+        s.type = type;
+        s.section = sec;
+        s.value = 0;
+        s.size = size;
+        s.other = vis;
+        return s;
+      };
+      auto data_sec = [](const std::string& name) {
+        ElfSection s;
+        s.name = name;
+        s.type = kShtProgbits;
+        s.flags = kShfAlloc | kShfWrite;
+        s.align = 8;
+        s.data = std::vector<uint8_t>(8, 0);
+        return s;
+      };
+      auto text_adrp_ldst = [] {
+        ElfSection s;
+        s.name = ".text.user";
+        s.type = kShtProgbits;
+        s.flags = kShfAlloc | kShfExecinstr;
+        s.align = 4;
+        s.data = {0x00, 0x00, 0x00, 0x90,  // ADRP x0
+                  0x00, 0x00, 0x40, 0xF9,  // LDR x0, [x0]
+                  0xC0, 0x03, 0x5F, 0xD6};  // ret
+        s.relocs = {{0, kRelocAdrPrelPgHi21, "hid_var", "", 0},
+                    {4, kRelocLdst64AbsLo12Nc, "hid_var", "", 0}};
+        return s;
+      };
+      auto text_ldst_only = [] {
+        ElfSection s;
+        s.name = ".text.user";
+        s.type = kShtProgbits;
+        s.flags = kShfAlloc | kShfExecinstr;
+        s.align = 4;
+        s.data = {0x00, 0x00, 0x40, 0xF9,  // LDR x0, [x0]
+                  0xC0, 0x03, 0x5F, 0xD6};  // ret
+        s.relocs = {{0, kRelocLdst64AbsLo12Nc, "hid_var", "", 0}};
+        return s;
+      };
+      // ADRP+LDST against DEFAULT -> PKG-437.
+      {
+        LinkInput in;
+        in.objects = {
+            make_obj({text_adrp_ldst()},
+                     {func_sym("user_fn", ".text.user"),
+                      ElfSymbol{"hid_var", kStbGlobal, kSttObject, "", 0, 0}}),
+            make_obj({data_sec(".data.hid")},
+                     {vis_sym("hid_var", ".data.hid", kStbGlobal,
+                              kSttObject, 0)})};
+        LinkResult out;
+        Diagnostics d;
+        Check(!LinkObjects(in, &out, &d) &&
+                  diag_has(d, "PKG-437", "preemptible"),
+              "l5: ADRP+LDST against DEFAULT defined -> PKG-437");
+      }
+      // ADRP+LDST against HIDDEN -> direct, and the written pair
+      // computes the variable's address.
+      {
+        LinkInput in;
+        in.objects = {
+            make_obj({text_adrp_ldst()},
+                     {func_sym("user_fn", ".text.user"),
+                      ElfSymbol{"hid_var", kStbGlobal, kSttObject, "", 0, 0}}),
+            make_obj({data_sec(".data.hid")},
+                     {vis_sym("hid_var", ".data.hid", kStbGlobal,
+                              kSttObject, 2)})};
+        LinkResult out;
+        Diagnostics d;
+        Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+              "l5: ADRP+LDST against HIDDEN defined links");
+        bool adrp_direct = false, ldst_direct = false;
+        for (const PendingReloc& p : out.pending) {
+          if (p.type == kRelocAdrPrelPgHi21 &&
+              p.address_kind == PendingReloc::AddressKind::Defined)
+            adrp_direct = true;
+          if (p.type == kRelocLdst64AbsLo12Nc &&
+              p.address_kind == PendingReloc::AddressKind::Defined)
+            ldst_direct = true;
+        }
+        Check(adrp_direct && ldst_direct,
+              "l5: ADRP+LDST against HIDDEN resolve Defined, not GOT");
+        WrittenSo so;
+        Diagnostics sd;
+        Check(WriteSharedObject(out, SoWriterOptions(), &so, &sd) &&
+                  !sd.has_errors(),
+              "l5: ADRP+LDST against HIDDEN writes out");
+        uint64_t fval = 0, vval = 0, target = 0;
+        Check(so_sym_value(so.bytes, "user_fn", &fval) &&
+                  so_sym_value(so.bytes, "hid_var", &vval),
+              "l5: HIDDEN pair .symtab yields user_fn + hid_var");
+        Check(adrp_ldr_target(so.bytes, fval, &target) && target == vval,
+              "l5: HIDDEN ADRP+LDR effective address == hid_var");
+        std::string hp = (tmp / "l5-hidden.so").string();
+        Check(WriteFileBytes(hp, so.bytes),
+              "l5: write HIDDEN pair .so for .dynsym check");
+        Check(sym_entries(hp, ".dynsym").count("hid_var") == 0,
+              "l5: HIDDEN hid_var not in .dynsym");
+      }
+      // LDST-only against DEFAULT -> PKG-437; against HIDDEN -> direct.
+      {
+        LinkInput in;
+        in.objects = {
+            make_obj({text_ldst_only()},
+                     {func_sym("user_fn", ".text.user"),
+                      ElfSymbol{"hid_var", kStbGlobal, kSttObject, "", 0, 0}}),
+            make_obj({data_sec(".data.hid")},
+                     {vis_sym("hid_var", ".data.hid", kStbGlobal,
+                              kSttObject, 0)})};
+        LinkResult out;
+        Diagnostics d;
+        Check(!LinkObjects(in, &out, &d) &&
+                  diag_has(d, "PKG-437", "preemptible"),
+              "l5: LDST-only against DEFAULT defined -> PKG-437");
+      }
+      {
+        LinkInput in;
+        in.objects = {
+            make_obj({text_ldst_only()},
+                     {func_sym("user_fn", ".text.user"),
+                      ElfSymbol{"hid_var", kStbGlobal, kSttObject, "", 0, 0}}),
+            make_obj({data_sec(".data.hid")},
+                     {vis_sym("hid_var", ".data.hid", kStbGlobal,
+                              kSttObject, 2)})};
+        LinkResult out;
+        Diagnostics d;
+        Check(LinkObjects(in, &out, &d) && !d.has_errors() &&
+                  out.pending.size() == 1 &&
+                  out.pending[0].address_kind ==
+                      PendingReloc::AddressKind::Defined,
+              "l5: LDST-only against HIDDEN resolves Defined");
+      }
+      // CALL26 to a HIDDEN defined function: no PLT stub, no
+      // JUMP_SLOT; to a DEFAULT one: one stub (unchanged behavior).
+      {
+        auto caller = [] {
+          ElfSection s;
+          s.name = ".text.caller";
+          s.type = kShtProgbits;
+          s.flags = kShfAlloc | kShfExecinstr;
+          s.align = 4;
+          s.data = {0x00, 0x00, 0x00, 0x94,  // BL callee
+                    0xC0, 0x03, 0x5F, 0xD6};  // ret
+          s.relocs = {{0, kRelocCall26, "callee", "", 0}};
+          return s;
+        };
+        auto callee = [] {
+          ElfSection s;
+          s.name = ".text.callee";
+          s.type = kShtProgbits;
+          s.flags = kShfAlloc | kShfExecinstr;
+          s.align = 4;
+          s.data = {0xC0, 0x03, 0x5F, 0xD6};  // ret
+          return s;
+        };
+        for (uint8_t vis : {2, 0}) {
+          LinkInput in;
+          in.objects = {
+              make_obj({caller()}, {func_sym("caller", ".text.caller"),
+                                    func_sym("callee", "")}),
+              make_obj({callee()},
+                       {vis_sym("callee", ".text.callee", kStbGlobal,
+                                kSttFunc, vis, 4)})};
+          LinkResult out;
+          Diagnostics d;
+          Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+                vis == 2 ? "l5: CALL26 to HIDDEN links"
+                         : "l5: CALL26 to DEFAULT links");
+          WrittenSo so;
+          Diagnostics sd;
+          Check(WriteSharedObject(out, SoWriterOptions(), &so, &sd) &&
+                    !sd.has_errors(),
+                vis == 2 ? "l5: CALL26 to HIDDEN writes out"
+                         : "l5: CALL26 to DEFAULT writes out");
+          std::string p =
+              (tmp / (vis == 2 ? "l5-call-hidden.so" : "l5-call-def.so"))
+                  .string();
+          Check(WriteFileBytes(p, so.bytes),
+                vis == 2 ? "l5: write CALL26/HIDDEN .so"
+                         : "l5: write CALL26/DEFAULT .so");
+          Check(so.plt_stubs == (vis == 2 ? 0u : 1u) &&
+                    readelf_has(p, "-rW", "R_AARCH64_JUMP_SLOT") ==
+                        (vis != 2),
+                vis == 2 ? "l5: CALL26 to HIDDEN builds no PLT stub"
+                         : "l5: CALL26 to DEFAULT builds one PLT stub");
+        }
+      }
+      // ABS64 against a HIDDEN defined object becomes RELATIVE (it
+      // has no .dynsym entry for a symbolic ABS64).
+      {
+        ElfSection tab;
+        tab.name = ".data.rel.ro.tab";
+        tab.type = kShtProgbits;
+        tab.flags = kShfAlloc | kShfWrite;
+        tab.align = 8;
+        tab.data = std::vector<uint8_t>(8, 0);
+        tab.relocs = {{0, kRelocAbs64, "hid_var", "", 0}};
+        LinkInput in;
+        in.objects = {
+            make_obj({tab},
+                     {obj_sym("tab", ".data.rel.ro.tab"),
+                      ElfSymbol{"hid_var", kStbGlobal, kSttObject, "", 0, 0}}),
+            make_obj({data_sec(".data.hid")},
+                     {vis_sym("hid_var", ".data.hid", kStbGlobal,
+                              kSttObject, 2)})};
+        LinkResult out;
+        Diagnostics d;
+        Check(LinkObjects(in, &out, &d) && !d.has_errors() &&
+                  out.pending.size() == 1 &&
+                  out.pending[0].dynamic_kind ==
+                      PendingReloc::DynamicKind::Relative,
+              "l5: ABS64 against HIDDEN becomes RELATIVE");
+      }
+    }
+    // (j) L-8 NDK double-link: the same inputs (backend-shaped object
+    // + shipped td_runtime.o + shipped compiler-rt archive) through
+    // the self-linker and through NDK clang -shared (lld). The
+    // drivers differ on purpose, so the comparison is by set, not by
+    // byte: `-nostartfiles` drops the driver's implicit crtbegin
+    // (__cxa_atexit/__cxa_finalize UNDs + 2 JUMP_SLOTs) and `-llog
+    // -landroid` are passed explicitly (the old driver passed them;
+    // the bare clang driver does not).
+    {
+      std::string ndk = FindAndroidNdk();
+      if (ndk.empty()) {
+        Check(true, "l5: NDK double-link skipped (no NDK found)");
+      } else {
+        fs::path repo = fixtures.parent_path().parent_path().parent_path();
+        std::vector<uint8_t> rt_o, rt_a;
+        Check(ReadFileBytes((repo / "src/runtime/td_runtime.o").string(),
+                            &rt_o),
+              "l5: read shipped td_runtime.o (double-link)");
+        Check(ReadFileBytes(
+                  (repo / "src/runtime/libtd_rt_builtins.a").string(),
+                  &rt_a),
+              "l5: read shipped builtins archive (double-link)");
+        // Backend-shaped object, same as (g): ANativeActivity_onCreate
+        // calls td_print; 26 strong __td_jni_* + 4 weak __td_js_* /
+        // __td_string_* data symbols.
+        ElfSection text_main;
+        text_main.name = ".text.main";
+        text_main.type = kShtProgbits;
+        text_main.flags = kShfAlloc | kShfExecinstr;
+        text_main.align = 4;
+        text_main.data = {0x00, 0x00, 0x00, 0x94,  // BL td_print
+                          0xC0, 0x03, 0x5F, 0xD6};  // ret
+        text_main.relocs = {{0, kRelocCall26, "td_print", "", 0}};
+        ElfSection data_td;
+        data_td.name = ".data.td";
+        data_td.type = kShtProgbits;
+        data_td.flags = kShfAlloc | kShfWrite;
+        data_td.align = 8;
+        data_td.data = std::vector<uint8_t>(30 * 8, 0);
+        std::vector<std::string> td_names;
+        for (int i = 0; i < 13; ++i)
+          td_names.push_back("__td_jni_class_" + std::to_string(i));
+        for (int i = 0; i < 13; ++i)
+          td_names.push_back("__td_jni_method_" + std::to_string(i));
+        td_names.push_back("__td_js_method_count");
+        td_names.push_back("__td_js_methods");
+        td_names.push_back("__td_string_table");
+        td_names.push_back("__td_string_table_count");
+        std::vector<ElfSymbol> syms;
+        syms.push_back(func_sym("ANativeActivity_onCreate", ".text.main"));
+        syms.push_back(
+            ElfSymbol{"td_print", kStbGlobal, kSttNotype, "", 0, 0});
+        for (size_t i = 0; i < td_names.size(); ++i) {
+          uint8_t bind = i < 26 ? kStbGlobal : 2;  // last 4 are weak
+          syms.push_back(obj_sym(td_names[i], ".data.td", i * 8, bind));
+        }
+        std::vector<uint8_t> backend = make_obj({text_main, data_td}, syms);
+        std::string backend_path = (tmp / "l5-backend.o").string();
+        Check(WriteFileBytes(backend_path, backend),
+              "l5: write backend object (double-link)");
+        // Self-link.
+        LinkInput in;
+        in.objects = {backend, rt_o};
+        in.archives = {rt_a};
+        auto add_sys = [&](const std::vector<std::string>& names,
+                           const std::string& lib) {
+          for (const auto& n : names) in.sys_syms.symbols[n] = lib;
+        };
+        add_sys({"AInputEvent_getType", "AInputQueue_attachLooper",
+                 "AInputQueue_detachLooper", "AInputQueue_finishEvent",
+                 "AInputQueue_getEvent", "AInputQueue_preDispatchEvent",
+                 "AKeyEvent_getAction", "AKeyEvent_getKeyCode",
+                 "ALooper_addFd", "ALooper_forThread", "ALooper_prepare",
+                 "ALooper_removeFd", "AMotionEvent_getAction",
+                 "AMotionEvent_getX", "AMotionEvent_getY",
+                 "ANativeActivity_finish", "ANativeWindow_getFormat",
+                 "ANativeWindow_getHeight", "ANativeWindow_getWidth",
+                 "ANativeWindow_lock", "ANativeWindow_setBuffersGeometry",
+                 "ANativeWindow_unlockAndPost"},
+                "libandroid.so");
+        add_sys({"__android_log_print"}, "liblog.so");
+        add_sys({"__errno", "abort", "calloc", "clock_gettime", "eventfd",
+                 "fclose", "fflush", "fopen", "fprintf", "free", "getauxval",
+                 "localtime_r", "malloc", "memcmp", "memcpy", "memfd_create",
+                 "memset", "pthread_cond_broadcast", "pthread_cond_destroy",
+                 "pthread_cond_init", "pthread_cond_signal",
+                 "pthread_cond_wait", "pthread_create", "pthread_detach",
+                 "pthread_equal", "pthread_getspecific", "pthread_join",
+                 "pthread_key_create", "pthread_key_delete",
+                 "pthread_mutex_destroy", "pthread_mutex_init",
+                 "pthread_mutex_lock", "pthread_mutex_unlock", "pthread_once",
+                 "pthread_self", "pthread_setspecific", "read", "realloc",
+                 "snprintf", "strcmp", "strlen", "strncmp", "sysconf",
+                 "vsnprintf", "write", "__system_property_get"},
+                "libc.so");
+        LinkResult out;
+        Diagnostics d;
+        Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+              "l5: double-link self-linker links");
+        WrittenSo so;
+        Diagnostics sd;
+        Check(WriteSharedObject(out, SoWriterOptions(), &so, &sd) &&
+                  !sd.has_errors(),
+              "l5: double-link self-linker writes out");
+        std::string self_path = (tmp / "l5-self.so").string();
+        Check(WriteFileBytes(self_path, so.bytes),
+              "l5: write self-linked .so (double-link)");
+        // NDK link of the same inputs.
+        std::string lld_path = (tmp / "l5-lld.so").string();
+        std::string clang =
+            (fs::path(ndk) / "toolchains/llvm/prebuilt/linux-x86_64/bin" /
+             "aarch64-linux-android21-clang")
+                .string();
+        std::string rt_path =
+            (repo / "src/runtime/td_runtime.o").string();
+        std::string ar_path =
+            (repo / "src/runtime/libtd_rt_builtins.a").string();
+        Check(SystemOk("\"" + clang + "\" -shared -nostartfiles -llog "
+                       "-landroid -o \"" +
+                       lld_path + "\" \"" + backend_path + "\" \"" + rt_path +
+                       "\" \"" + ar_path + "\""),
+              "l5: double-link NDK clang links the same inputs");
+        std::vector<uint8_t> lld_bytes;
+        Check(ReadFileBytes(lld_path, &lld_bytes),
+              "l5: read NDK-linked .so (double-link)");
+        // .dynsym: same name set, same bind/vis, same DEF/UND split;
+        // the single type difference is memfd_create: the self-linker
+        // infers OBJECT from the GOT-pair use, lld keeps NOTYPE
+        // (the API-21 stub has no memfd_create definition to copy
+        // the type from).
+        auto self_dyn = sym_entries(self_path, ".dynsym");
+        auto lld_dyn = sym_entries(lld_path, ".dynsym");
+        bool dyn_names = self_dyn.size() == lld_dyn.size();
+        for (const auto& kv : self_dyn)
+          if (lld_dyn.count(kv.first) == 0) dyn_names = false;
+        Check(dyn_names,
+              "l5: double-link .dynsym name sets match (self vs lld)");
+        bool dyn_attrs = true;
+        for (const auto& kv : self_dyn) {
+          auto it = lld_dyn.find(kv.first);
+          if (it == lld_dyn.end()) continue;
+          if (kv.first == "memfd_create") {
+            if (kv.second != "OBJECT WEAK DEFAULT UND" ||
+                it->second != "NOTYPE WEAK DEFAULT UND")
+              dyn_attrs = false;
+          } else if (kv.second != it->second) {
+            dyn_attrs = false;
+          }
+        }
+        Check(dyn_attrs,
+              "l5: double-link .dynsym attrs match (memfd_create "
+              "OBJECT-vs-NOTYPE only)");
+        // .got: same slot count (32). .rela.dyn: same total and same
+        // ABS64/JUMP_SLOT counts; the GLOB_DAT/RELATIVE split differs
+        // by exactly the defined-GOT slots (31 = got_slots - 1
+        // memfd_create): lld fills a defined global's GOT slot with
+        // GLOB_DAT, the self-linker with RELATIVE (design §4.3).
+        auto count_type = [&](const std::string& path,
+                              const std::string& type) {
+          std::string t = readelf_text(path, "-rW");
+          size_t n = 0, p = 0;
+          while ((p = t.find(type, p)) != std::string::npos) {
+            ++n;
+            p += type.size();
+          }
+          return n;
+        };
+        uint64_t lld_got_off = 0, lld_got_addr = 0, lld_got_size = 0;
+        Check(so_section(lld_bytes, ".got", &lld_got_addr, &lld_got_off,
+                         &lld_got_size) &&
+                  lld_got_size / 8 == so.got_slots,
+              "l5: double-link .got slot counts match (self vs lld)");
+        size_t self_abs =
+            count_type(self_path, "R_AARCH64_ABS64");
+        size_t lld_abs = count_type(lld_path, "R_AARCH64_ABS64");
+        size_t self_jump =
+            count_type(self_path, "R_AARCH64_JUMP_SLOT");
+        size_t lld_jump = count_type(lld_path, "R_AARCH64_JUMP_SLOT");
+        size_t self_glob = count_type(self_path, "R_AARCH64_GLOB_DAT");
+        size_t lld_glob = count_type(lld_path, "R_AARCH64_GLOB_DAT");
+        size_t self_rel = count_type(self_path, "R_AARCH64_RELATIVE");
+        size_t lld_rel = count_type(lld_path, "R_AARCH64_RELATIVE");
+        Check(self_abs == lld_abs && self_jump == lld_jump &&
+                  self_abs + self_jump + self_glob + self_rel ==
+                      lld_abs + lld_jump + lld_glob + lld_rel,
+              "l5: double-link .rela.dyn totals + ABS64/JUMP_SLOT match");
+        Check(lld_glob == self_glob + (so.got_slots - 1) &&
+                  lld_rel == self_rel - (so.got_slots - 1),
+              "l5: double-link GLOB_DAT/RELATIVE split differs only by "
+              "the defined-GOT slots (lld GLOB_DAT vs §4.3 RELATIVE)");
+        // NEEDED: lld also records libdl (the clang driver default);
+        // the self-linker omits it by reference (L-0 ②).
+        Check(readelf_has(lld_path, "-d", "libdl.so") &&
+                  !readelf_has(self_path, "-d", "libdl.so") &&
+                  readelf_has(self_path, "-d", "liblog.so") &&
+                  readelf_has(self_path, "-d", "libandroid.so") &&
+                  readelf_has(self_path, "-d", "libc.so"),
+              "l5: double-link NEEDED differs only by driver libdl");
       }
     }
     // (h) FindPrebuiltRuntime: lookup order + SHA-256 binding.
