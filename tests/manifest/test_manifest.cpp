@@ -4,14 +4,17 @@
 // Usage: test_manifest [--regen-golden]
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <fstream>
 #include <string>
 #include <vector>
 
 #include "binding/binding_table.h"
+#include "binding/resource_pool.h"
 #include "manifest/axml.h"
 #include "manifest/capabilities.h"
 #include "manifest/manifest_check.h"
@@ -122,15 +125,48 @@ static void DumpTree(const AxmlElement& e, int depth, std::string* out) {
     *out += " ";
     if (!a.ns_uri.empty()) *out += "android:";
     *out += a.name + "=" + a.value;
+    // D-INT-121: 引用属性附 ref id（golden 须分清字符串与引用；
+    // 只印规范串时二者无差别——theme 早已是引用，golden 里仍只见串）。
+    if (a.kind == AxmlAttribute::Kind::Reference) {
+      char buf[20];
+      snprintf(buf, sizeof(buf), "[ref:0x%08x]",
+               static_cast<uint32_t>(a.ref_value));
+      *out += buf;
+    }
   }
   *out += "\n";
   for (const auto& c : e.children) DumpTree(c, depth + 1, out);
 }
 
-// An empty binding table (load of an empty archive list).
-static const BindingTable& EmptyBindings() {
-  static Diagnostics d;
-  static BindingTable t = BindingTable::load({}, d);
+// D-INT-121: 图标池（三个测试图标）。插入顺序定 ID：
+// ic_launcher=0x7f010000、lib_icon=0x7f010001、custom=0x7f010002。
+static std::shared_ptr<ResourcePool> MakeIconPool() {
+  auto pool = std::make_shared<ResourcePool>();
+  auto one = [](const std::string& path) {
+    return ResFileEntry{path, std::vector<uint8_t>{0x89}};
+  };
+  pool->AddAppResource("mipmap", "ic_launcher",
+                       {one("res/mipmap-hdpi/ic_launcher.png")});
+  pool->AddAppResource("mipmap", "lib_icon",
+                       {one("res/mipmap-hdpi/lib_icon.png")});
+  pool->AddAppResource("mipmap", "custom",
+                       {one("res/mipmap-hdpi/custom.png")});
+  Diagnostics d;
+  if (!pool->Build({}, d)) {
+    printf("FATAL icon pool build failed\n");
+    std::exit(2);
+  }
+  return pool;
+}
+
+// D-INT-121: 带图标池的绑定表（清单生成须解析 icon 引用；
+// manifest_gen 只调 Find，不解析 PNG，故 1 字节 dummy 文件足够）。
+static const BindingTable& IconBindings() {
+  static BindingTable t = [] {
+    BindingTable b;
+    b.set_resource_pool(MakeIconPool());
+    return b;
+  }();
   return t;
 }
 
@@ -258,7 +294,7 @@ int main(int argc, char** argv) {
   // 3. Manifest generation golden (node/attribute dump).
   {
     Diagnostics d;
-    std::vector<uint8_t> axml = generate_manifest_axml(BasicDecl(), EmptyBindings(), d);
+    std::vector<uint8_t> axml = generate_manifest_axml(BasicDecl(), IconBindings(), d);
     Check(!axml.empty() && !d.has_errors(), "gen: basic manifest generates");
     AxmlElement root;
     Diagnostics d2;
@@ -355,7 +391,7 @@ int main(int argc, char** argv) {
       decl.has_code = false;
       Diagnostics d;
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, EmptyBindings(), d);
+          generate_manifest_axml(decl, IconBindings(), d);
       Check(!axml.empty() && !d.has_errors(), "carrier: no-DEX generates");
       AxmlElement root;
       Diagnostics d2;
@@ -369,7 +405,7 @@ int main(int argc, char** argv) {
       decl.has_code = true;
       Diagnostics d;
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, EmptyBindings(), d);
+          generate_manifest_axml(decl, IconBindings(), d);
       Check(!axml.empty() && !d.has_errors(), "carrier: DEX generates");
       AxmlElement root;
       Diagnostics d2;
@@ -388,7 +424,7 @@ int main(int argc, char** argv) {
       decl.fragments.push_back(frag);
       Diagnostics d;
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, EmptyBindings(), d);
+          generate_manifest_axml(decl, IconBindings(), d);
       Check(axml.empty() && HasCode(d, "MFT-307"),
             "carrier: fragment redeclaring carrier main -> MFT-307");
     }
@@ -432,7 +468,7 @@ int main(int argc, char** argv) {
       decl.carrier_kind = CarrierKind::kNative;
       Diagnostics d;
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, EmptyBindings(), d);
+          generate_manifest_axml(decl, IconBindings(), d);
       Check(!axml.empty() && !d.has_errors(),
             "carrier: native lib_name generates");
       AxmlElement root;
@@ -448,7 +484,7 @@ int main(int argc, char** argv) {
       decl.carrier_kind = CarrierKind::kActivity;
       Diagnostics d;
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, EmptyBindings(), d);
+          generate_manifest_axml(decl, IconBindings(), d);
       Check(!axml.empty() && !d.has_errors(),
             "carrier: activity lib_name generates");
       AxmlElement root;
@@ -466,7 +502,7 @@ int main(int argc, char** argv) {
     frag.content = "<uses-sdk android:minSdkVersion=\"26\" />";
     decl.fragments.push_back(frag);
     Diagnostics d;
-    std::vector<uint8_t> axml = generate_manifest_axml(decl, EmptyBindings(), d);
+    std::vector<uint8_t> axml = generate_manifest_axml(decl, IconBindings(), d);
     Check(axml.empty() && HasCode(d, "MFT-302"),
           "frag: uses-sdk -> MFT-302");
   }
@@ -481,7 +517,7 @@ int main(int argc, char** argv) {
         "<activity android:name=\"com.example.Second\" />";
     decl.fragments.push_back(frag);
     Diagnostics d;
-    Check(generate_manifest_axml(decl, EmptyBindings(), d).empty() &&
+    Check(generate_manifest_axml(decl, IconBindings(), d).empty() &&
               HasCode(d, "MFT-301"),
           "frag: activity at manifest mount -> MFT-301");
     ManifestDecl decl2 = BasicDecl();
@@ -490,7 +526,7 @@ int main(int argc, char** argv) {
     frag2.content = "<activity android:name=\"com.example.Second\" />";
     decl2.fragments.push_back(frag2);
     Diagnostics d2;
-    std::vector<uint8_t> axml = generate_manifest_axml(decl2, EmptyBindings(), d2);
+    std::vector<uint8_t> axml = generate_manifest_axml(decl2, IconBindings(), d2);
     Check(!axml.empty() && !d2.has_errors(),
           "frag: activity at application mount accepted");
   }
@@ -502,7 +538,7 @@ int main(int argc, char** argv) {
     ManifestDecl decl = BasicDecl();
     decl.capabilities = {"fly-to-the-moon"};
     Diagnostics d;
-    Check(generate_manifest_axml(decl, EmptyBindings(), d).empty() &&
+    Check(generate_manifest_axml(decl, IconBindings(), d).empty() &&
               HasCode(d, "CLI-301"),
           "gen: unknown capability -> CLI-301");
   }
@@ -513,7 +549,7 @@ int main(int argc, char** argv) {
     decl.min_sdk = 30;
     decl.target_sdk = 26;
     Diagnostics d;
-    Check(generate_manifest_axml(decl, EmptyBindings(), d).empty() &&
+    Check(generate_manifest_axml(decl, IconBindings(), d).empty() &&
               HasCode(d, "MFT-311"),
           "gen: minSdk > targetSdk -> MFT-311");
   }
@@ -529,7 +565,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> params = {{"app_name", "测试应用"}};
     Diagnostics d;
     std::vector<uint8_t> axml =
-        generate_manifest_axml(decl, EmptyBindings(), params, d);
+        generate_manifest_axml(decl, IconBindings(), params, d);
     Check(!axml.empty() && !d.has_errors(),
           "gen: ${app_name} substitutes");
     AxmlElement root;
@@ -547,7 +583,7 @@ int main(int argc, char** argv) {
     Check(value == "测试应用", "gen: substituted value lands in AXML");
     // Unknown parameter -> MFT-305.
     Diagnostics d3;
-    Check(generate_manifest_axml(decl, EmptyBindings(), d3).empty() &&
+    Check(generate_manifest_axml(decl, IconBindings(), d3).empty() &&
               HasCode(d3, "MFT-305"),
           "gen: unknown ${...} -> MFT-305");
   }
@@ -556,7 +592,7 @@ int main(int argc, char** argv) {
   {
     Diagnostics d;
     std::vector<uint8_t> axml =
-        generate_manifest_axml(BasicDecl(), EmptyBindings(), d);
+        generate_manifest_axml(BasicDecl(), IconBindings(), d);
     ManifestDecl decl = BasicDecl();
     ManifestCheckInput input;
     input.decl = &decl;
@@ -629,7 +665,7 @@ int main(int argc, char** argv) {
       ManifestDecl c = BasicDecl();
       c.capabilities = {cap};
       Diagnostics dc;
-      Check(!generate_manifest_axml(c, EmptyBindings(), dc).empty() &&
+      Check(!generate_manifest_axml(c, IconBindings(), dc).empty() &&
                 !dc.has_errors(),
             "w7: known capability generates: " + cap);
     }
@@ -637,7 +673,7 @@ int main(int argc, char** argv) {
     ManifestDecl bad = BasicDecl();
     bad.capabilities = {"fly-to-the-moon"};
     Diagnostics db;
-    Check(generate_manifest_axml(bad, EmptyBindings(), db).empty(),
+    Check(generate_manifest_axml(bad, IconBindings(), db).empty(),
           "w7: unknown capability fails generation");
     bool listed = false;
     for (const auto& item : db.items())
@@ -656,7 +692,7 @@ int main(int argc, char** argv) {
     decl.capabilities = {"语音合成"};
     Diagnostics d;
     std::vector<uint8_t> axml =
-        generate_manifest_axml(decl, EmptyBindings(), d);
+        generate_manifest_axml(decl, IconBindings(), d);
     Check(!axml.empty() && !d.has_errors(),
           "dint72: 语音合成 capability generates");
     AxmlElement root;
@@ -893,14 +929,15 @@ int main(int argc, char** argv) {
     // Merged declarations reach the generated AXML.
     Diagnostics dg;
     std::vector<uint8_t> axml =
-        generate_manifest_axml(decl, EmptyBindings(), dg);
+        generate_manifest_axml(decl, IconBindings(), dg);
     Check(!axml.empty() && !dg.has_errors(),
           "w7: merged manifest generates");
     AxmlElement r;
     Diagnostics dr;
     Check(read_axml(axml, &r, dr), "w7: merged AXML parses back");
     bool has_lib_act = false, has_feature = false;
-    std::string icon, theme;
+    AxmlAttribute icon;
+    std::string theme;
     std::function<void(const AxmlElement&)> walk = [&](const AxmlElement& e) {
       if (e.name == "activity" &&
           e.attr_value(kAndroidNamespace, "name") == "com.example.LibAct")
@@ -910,7 +947,12 @@ int main(int argc, char** argv) {
               "android.hardware.camera")
         has_feature = true;
       if (e.name == "application") {
-        icon = e.attr_value(kAndroidNamespace, "icon");
+        // D-INT-121: icon is a reference now; the round-tripped
+        // value is the aapt2 "@0x..." form (the app name is not in
+        // the pool), so the kind + id are what prove the emission.
+        if (const AxmlAttribute* ic =
+                e.find_attr(kAndroidNamespace, "icon"))
+          icon = *ic;
         theme = e.attr_value(kAndroidNamespace, "theme");
       }
       for (const auto& c : e.children) walk(c);
@@ -918,7 +960,9 @@ int main(int argc, char** argv) {
     walk(r);
     Check(has_lib_act && has_feature,
           "w7: merged activity + uses-feature emitted");
-    Check(icon == "@mipmap/lib_icon" && theme == "@style/LibTheme",
+    Check(icon.kind == AxmlAttribute::Kind::Reference &&
+              icon.ref_value == 0x7f010001 &&
+              icon.value == "@0x7f010001" && theme == "@style/LibTheme",
           "w7: merged icon/theme emitted");
     // AAR component with intent-filter but no exported -> MFT-343,
     // and it is not merged.
@@ -945,7 +989,7 @@ int main(int argc, char** argv) {
       input.main_so_present = true;
       input.main_so_machine = 183;
       input.expected_abi = "arm64-v8a";
-      input.bindings = &EmptyBindings();
+      input.bindings = &IconBindings();
       return input;
     };
     {
@@ -1022,7 +1066,7 @@ int main(int argc, char** argv) {
       input.main_so_present = true;
       input.main_so_machine = 183;
       input.expected_abi = "arm64-v8a";
-      input.bindings = &EmptyBindings();
+      input.bindings = &IconBindings();
       input.has_dex = false;
       return input;
     };
@@ -1103,7 +1147,7 @@ int main(int argc, char** argv) {
           "</intent-filter></activity>";
       decl.fragments.push_back(frag);
       Diagnostics d;
-      Check(generate_manifest_axml(decl, EmptyBindings(), d).empty() &&
+      Check(generate_manifest_axml(decl, IconBindings(), d).empty() &&
                 HasCode(d, "MFT-343"),
             "w7: fragment activity + intent-filter, no exported -> MFT-343");
     }
@@ -1119,7 +1163,7 @@ int main(int argc, char** argv) {
           "</intent-filter></activity>";
       decl.fragments.push_back(frag);
       Diagnostics d;
-      Check(!generate_manifest_axml(decl, EmptyBindings(), d).empty() &&
+      Check(!generate_manifest_axml(decl, IconBindings(), d).empty() &&
                 !d.has_errors(),
             "w7: fragment activity + intent-filter + exported=false ok");
     }
@@ -1134,7 +1178,7 @@ int main(int argc, char** argv) {
           "</intent-filter></service>";
       decl.fragments.push_back(frag);
       Diagnostics d;
-      Check(generate_manifest_axml(decl, EmptyBindings(), d).empty() &&
+      Check(generate_manifest_axml(decl, IconBindings(), d).empty() &&
                 HasCode(d, "MFT-343"),
             "w7: fragment service + intent-filter, no exported -> MFT-343");
     }
@@ -1153,7 +1197,7 @@ int main(int argc, char** argv) {
       Diagnostics d;
       bool retired_msg = false;
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, EmptyBindings(), d);
+          generate_manifest_axml(decl, IconBindings(), d);
       for (const auto& item : d.items())
         if (item.message.find("第 3 阶段交付") != std::string::npos)
           retired_msg = true;
@@ -1173,14 +1217,15 @@ int main(int argc, char** argv) {
     decl.theme = "@style/Custom";
     Diagnostics d;
     std::vector<uint8_t> axml =
-        generate_manifest_axml(decl, EmptyBindings(), d);
+        generate_manifest_axml(decl, IconBindings(), d);
     Check(!axml.empty() && !d.has_errors(),
           "w7: uses-feature/icon/theme manifest generates");
     AxmlElement root;
     Diagnostics d2;
     Check(read_axml(axml, &root, d2), "w7: uses-feature AXML parses");
     std::vector<std::string> feats;
-    std::string gles, icon, theme;
+    std::string gles, theme;
+    AxmlAttribute icon;
     std::function<void(const AxmlElement&)> walk = [&](const AxmlElement& e) {
       if (e.name == "uses-feature") {
         std::string n = e.attr_value(kAndroidNamespace, "name");
@@ -1189,7 +1234,11 @@ int main(int argc, char** argv) {
         if (!g.empty()) gles = g;
       }
       if (e.name == "application") {
-        icon = e.attr_value(kAndroidNamespace, "icon");
+        // D-INT-121: icon is a reference now; the round-tripped
+        // value is the aapt2 "@0x..." form (see the w7 merged test).
+        if (const AxmlAttribute* ic =
+                e.find_attr(kAndroidNamespace, "icon"))
+          icon = *ic;
         theme = e.attr_value(kAndroidNamespace, "theme");
       }
       for (const auto& c : e.children) walk(c);
@@ -1200,7 +1249,9 @@ int main(int argc, char** argv) {
               feats[1] == "android.hardware.camera",
           "w7: uses-feature entries emitted sorted");
     Check(gles == "131072", "w7: glEsVersion emitted as int 131072");
-    Check(icon == "@mipmap/custom" && theme == "@style/Custom",
+    Check(icon.kind == AxmlAttribute::Kind::Reference &&
+              icon.ref_value == 0x7f010002 &&
+              icon.value == "@0x7f010002" && theme == "@style/Custom",
           "w7: decl icon/theme emitted");
     // Fragment-declared component wins over a merged one.
     ManifestDecl decl2 = BasicDecl();
@@ -1218,7 +1269,7 @@ int main(int argc, char** argv) {
     decl2.fragments.push_back(frag);
     Diagnostics d3;
     std::vector<uint8_t> axml2 =
-        generate_manifest_axml(decl2, EmptyBindings(), d3);
+        generate_manifest_axml(decl2, IconBindings(), d3);
     Check(!axml2.empty() && !d3.has_errors(),
           "w7: fragment-vs-merged component generates");
     bool warned344 = false;
@@ -1260,7 +1311,7 @@ int main(int argc, char** argv) {
       return frag;
     };
     auto gen = [](ManifestDecl decl, Diagnostics* d) {
-      return generate_manifest_axml(decl, EmptyBindings(), *d);
+      return generate_manifest_axml(decl, IconBindings(), *d);
     };
     // Positive golden: full static receiver generates; the node is in
     // the AXML with an absolute name, a real boolean exported=true,
@@ -1543,7 +1594,7 @@ int main(int argc, char** argv) {
         input.main_so_present = true;
         input.main_so_machine = 183;
         input.expected_abi = "arm64-v8a";
-        input.bindings = &EmptyBindings();
+        input.bindings = &IconBindings();
         input.has_dex = false;
         return input;
       };
@@ -1589,7 +1640,7 @@ int main(int argc, char** argv) {
       return frag;
     };
     auto gen = [](ManifestDecl decl, Diagnostics* d) {
-      return generate_manifest_axml(decl, EmptyBindings(), *d);
+      return generate_manifest_axml(decl, IconBindings(), *d);
     };
     // MFT-346 子类口径：设计写“或其子类”，实现按精确名执行。形似
     // 子类的派生名 TieDirectReceiverSub 仍报 MFT-346（钉死当前口径，
@@ -1787,7 +1838,7 @@ int main(int argc, char** argv) {
     auto gen_theme = [&](ManifestDecl decl) {
       Diagnostics d;
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, EmptyBindings(), d);
+          generate_manifest_axml(decl, IconBindings(), d);
       if (axml.empty() || d.has_errors()) return AxmlAttribute();
       AxmlElement root;
       Diagnostics d2;
@@ -1866,6 +1917,182 @@ int main(int argc, char** argv) {
                 t.ref_value == 0x01030007 &&
                 t.value == "@android:style/Theme.NoTitleBar.Fullscreen",
             "dint88: Reference AXML round-trips kind/id/name");
+    }
+  }
+
+  // 20. D-INT-121: icon must be a TYPE_REFERENCE, not a string.
+  // PackageParser reads the icon with getResourceId, which returns 0
+  // for a TYPE_STRING value, so a string "@mipmap/ic_launcher" was
+  // ignored and the launcher showed no icon. App icons resolve
+  // through the pool, framework icons through the android.R tables,
+  // "@0x..." through the AAR R.txt reverse lookup; unresolvable
+  // references fail the build with MFT-351 (fail-closed, no string
+  // fallback).
+  {
+    auto icon_attr = [](const AxmlElement& root) {
+      const AxmlAttribute* out = nullptr;
+      std::function<void(const AxmlElement&)> walk =
+          [&](const AxmlElement& e) {
+            if (e.name == "application") {
+              for (const auto& a : e.attrs)
+                if (a.name == "icon") out = &a;
+            }
+            for (const auto& c : e.children) walk(c);
+          };
+      walk(root);
+      return out == nullptr ? AxmlAttribute()
+                            : *out;
+    };
+    auto gen_icon = [&](ManifestDecl decl, const BindingTable& b,
+                        Diagnostics* d_out) {
+      Diagnostics d;
+      std::vector<uint8_t> axml = generate_manifest_axml(decl, b, d);
+      if (d_out != nullptr) *d_out = d;
+      if (axml.empty() || d.has_errors()) return AxmlAttribute();
+      AxmlElement root;
+      Diagnostics d2;
+      if (!read_axml(axml, &root, d2)) return AxmlAttribute();
+      return icon_attr(root);
+    };
+    // Default icon (empty decl.icon) -> Reference 0x7f010000.
+    // (Round-tripped value is the aapt2 "@0x..." form — the app
+    // name is not in the pool, so read_axml cannot name it back;
+    // the kind + id are what prove the reference.)
+    {
+      Diagnostics d;
+      AxmlAttribute ic = gen_icon(BasicDecl(), IconBindings(), &d);
+      Check(ic.kind == AxmlAttribute::Kind::Reference &&
+                ic.ref_value == 0x7f010000 &&
+                ic.value == "@0x7f010000",
+            "dint121: default icon is TYPE_REFERENCE 0x7f010000");
+    }
+    // App icon -> Reference with the pool id.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.icon = "@mipmap/custom";
+      Diagnostics d;
+      AxmlAttribute ic = gen_icon(decl, IconBindings(), &d);
+      Check(ic.kind == AxmlAttribute::Kind::Reference &&
+                ic.ref_value == 0x7f010002 &&
+                ic.value == "@0x7f010002",
+            "dint121: app icon @mipmap/custom is TYPE_REFERENCE "
+            "0x7f010002");
+    }
+    // Framework mipmap icon -> Reference 0x010D0000.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.icon = "@android:mipmap/sym_def_app_icon";
+      Diagnostics d;
+      AxmlAttribute ic = gen_icon(decl, IconBindings(), &d);
+      Check(ic.kind == AxmlAttribute::Kind::Reference &&
+                ic.ref_value == 0x010D0000 &&
+                ic.value == "@android:mipmap/sym_def_app_icon",
+            "dint121: framework icon @android:mipmap/sym_def_app_icon "
+            "is TYPE_REFERENCE 0x010D0000");
+    }
+    // Framework drawable icon -> Reference 0x01080093.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.icon = "@android:drawable/sym_def_app_icon";
+      Diagnostics d;
+      AxmlAttribute ic = gen_icon(decl, IconBindings(), &d);
+      Check(ic.kind == AxmlAttribute::Kind::Reference &&
+                ic.ref_value == 0x01080093 &&
+                ic.value == "@android:drawable/sym_def_app_icon",
+            "dint121: framework icon @android:drawable/sym_def_app_icon "
+            "is TYPE_REFERENCE 0x01080093");
+    }
+    // Unknown app icon -> MFT-351, no manifest.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.icon = "@mipmap/nope";
+      Diagnostics d;
+      AxmlAttribute ic = gen_icon(decl, IconBindings(), &d);
+      Check(ic.kind == AxmlAttribute::Kind::String && d.has_errors() &&
+                HasCode(d, "MFT-351"),
+            "dint121: unknown app icon fails MFT-351");
+    }
+    // Non-reference form -> MFT-351.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.icon = "ic_launcher";
+      Diagnostics d;
+      AxmlAttribute ic = gen_icon(decl, IconBindings(), &d);
+      Check(ic.kind == AxmlAttribute::Kind::String && d.has_errors() &&
+                HasCode(d, "MFT-351"),
+            "dint121: bare icon name fails MFT-351");
+    }
+    // Unknown framework icon -> MFT-351.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.icon = "@android:mipmap/nope";
+      Diagnostics d;
+      AxmlAttribute ic = gen_icon(decl, IconBindings(), &d);
+      Check(ic.kind == AxmlAttribute::Kind::String && d.has_errors() &&
+                HasCode(d, "MFT-351"),
+            "dint121: unknown framework icon fails MFT-351");
+    }
+    // No pool at all -> MFT-351 (fail-closed).
+    {
+      BindingTable bare;
+      Diagnostics d;
+      AxmlAttribute ic = gen_icon(BasicDecl(), bare, &d);
+      Check(ic.kind == AxmlAttribute::Kind::String && d.has_errors() &&
+                HasCode(d, "MFT-351"),
+            "dint121: no resource pool fails MFT-351");
+    }
+    // @0x old id -> R.txt reverse lookup -> pool final id.
+    {
+      std::string rtxt = "int mipmap lib_icon 0x7f020000\n";
+      RTable table;
+      Diagnostics rd;
+      Check(RTable::LoadFromBytes(
+                std::vector<uint8_t>(rtxt.begin(), rtxt.end()),
+                "lib.aar", &table, rd) &&
+                !rd.has_errors(),
+            "dint121: R.txt parses for reverse lookup");
+      BindingTable b;
+      b.rtables.push_back(table);
+      b.set_resource_pool(MakeIconPool());
+      ManifestDecl decl = BasicDecl();
+      decl.icon = "@0x7f020000";
+      Diagnostics d;
+      AxmlAttribute ic = gen_icon(decl, b, &d);
+      Check(ic.kind == AxmlAttribute::Kind::Reference &&
+                ic.ref_value == 0x7f010001 &&
+                ic.value == "@0x7f010001",
+            "dint121: @0x old id reverse-looks-up to 0x7f010001");
+    }
+    // @0x unknown old id -> MFT-351.
+    {
+      ManifestDecl decl = BasicDecl();
+      decl.icon = "@0x7f099999";
+      Diagnostics d;
+      AxmlAttribute ic = gen_icon(decl, IconBindings(), &d);
+      Check(ic.kind == AxmlAttribute::Kind::String && d.has_errors() &&
+                HasCode(d, "MFT-351"),
+            "dint121: unknown @0x old id fails MFT-351");
+    }
+    // Framework table lookups.
+    {
+      int32_t id = 0;
+      Check(FrameworkMipmapId("sym_def_app_icon", &id) &&
+                id == 0x010D0000,
+            "dint121: FrameworkMipmapId sym_def_app_icon");
+      std::string nm;
+      Check(FrameworkMipmapName(0x010D0000, &nm) &&
+                nm == "@android:mipmap/sym_def_app_icon",
+            "dint121: FrameworkMipmapName 0x010D0000");
+      Check(FrameworkDrawableId("sym_def_app_icon", &id) &&
+                id == 0x01080093,
+            "dint121: FrameworkDrawableId sym_def_app_icon");
+      Check(FrameworkDrawableName(0x01080093, &nm) &&
+                nm == "@android:drawable/sym_def_app_icon",
+            "dint121: FrameworkDrawableName 0x01080093");
+      Check(!FrameworkMipmapId("nope", &id),
+            "dint121: FrameworkMipmapId unknown name returns false");
+      Check(!FrameworkDrawableName(0x01089999, &nm),
+            "dint121: FrameworkDrawableName unknown id returns false");
     }
   }
 

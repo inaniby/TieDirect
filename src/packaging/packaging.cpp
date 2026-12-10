@@ -81,9 +81,8 @@ ApkFile Packaging::build_apk() {
   // assets/ 3、lib/ 4、dex 5、META-INF 6），此处插入位置与最终顺序一致。
   // 注：DEFLATED 用 shipped zip 编码器（stored 块的 DEFLATE 格式，
   // 与 Manifest 一致，见 D-C8 同款偏差）。
-  if (bindings_ != nullptr && bindings_->resource_pool() != nullptr) {
-    for (const ResFileEntry& f :
-         bindings_->resource_pool()->PackagedResFiles()) {
+  if (resource_pool_ != nullptr) {
+    for (const ResFileEntry& f : resource_pool_->PackagedResFiles()) {
       std::string entry_name = "res/" + f.path;
       bool ascii = true;
       for (char c : entry_name)

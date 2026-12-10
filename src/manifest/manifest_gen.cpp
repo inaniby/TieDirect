@@ -5,6 +5,7 @@
 #include <cctype>
 #include <set>
 
+#include "binding/resource_pool.h"
 #include "manifest/axml.h"
 #include "manifest/capabilities.h"
 #include "manifest/diag_util.h"
@@ -690,13 +691,109 @@ std::vector<uint8_t> generate_manifest_axml(const ManifestDecl& decl,
                                 std::map<std::string, std::string>{}, diags);
 }
 
+// D-INT-121：把 decl.icon 的引用描述串解析为资源 ID（设计 §3.1）。
+//   @mipmap/<名> / @drawable/<名> → 池 Find(type, name)
+//   @android:mipmap/<名> / @android:drawable/<名> → 框架表
+//   @0x<hex> → 框架 ID（0x01 包头，经框架表核对）或靠各 AAR 的 R.txt
+//               反向还原 (type, name) 再池查
+//   其它 → 非法
+// 失败时记 MFT-351 并返回 false（调用方返回空，不出清单；
+// 查不到不回退字符串——fail-closed）。
+bool ResolveIconReference(const std::string& ref,
+                          const BindingTable& bindings, int32_t* out_id,
+                          Diagnostics& diags) {
+  auto fail = [&](const std::string& msg) {
+    ReportError(diags, "MFT-351",
+                "启动器图标引用解析失败: " + ref + "（" + msg + "）");
+    return false;
+  };
+  const ResourcePool* pool = bindings.resource_pool();
+  // @0x……：旧 ID 形态。
+  if (ref.rfind("@0x", 0) == 0 || ref.rfind("@0X", 0) == 0) {
+    std::string hex = ref.substr(3);
+    if (hex.empty() || hex.size() > 8) return fail("@0x 后不是合法十六进制");
+    uint32_t old_id = 0;
+    for (char c : hex) {
+      if (!std::isxdigit(static_cast<unsigned char>(c)))
+        return fail("@0x 后不是合法十六进制");
+      old_id = old_id * 16 +
+               static_cast<uint32_t>(std::isdigit(
+                                         static_cast<unsigned char>(c))
+                                         ? c - '0'
+                                         : std::tolower(
+                                               static_cast<unsigned char>(c)) -
+                                               'a' + 10);
+    }
+    // 框架 ID（0x01 包头）：经框架表核对是已知图标即直接用。
+    if ((old_id >> 24) == 0x01) {
+      std::string name;
+      if (FrameworkMipmapName(static_cast<int32_t>(old_id), &name) ||
+          FrameworkDrawableName(static_cast<int32_t>(old_id), &name)) {
+        *out_id = static_cast<int32_t>(old_id);
+        return true;
+      }
+      return fail("框架表中无该图标 ID");
+    }
+    // 库 ID：靠各 AAR 的 R.txt 反向还原 (type, name)，再池查最终 ID。
+    for (const RTable& table : bindings.rtables) {
+      for (const ResourceEntry& e : table.entries) {
+        if (e.kind != "int" || e.values.size() != 1 ||
+            e.values[0] != old_id)
+          continue;
+        if (e.type != "mipmap" && e.type != "drawable")
+          return fail("还原出的类型不是 mipmap/drawable（来自 " +
+                      e.source_aar + "）");
+        if (pool == nullptr) return fail("资源池未挂载，无法解析");
+        const FinalResource* f = pool->Find(e.type, e.name);
+        if (f == nullptr)
+          return fail("池中无该资源（来自 " + e.source_aar + "，编译器 bug "
+                                                     "形态）");
+        *out_id = static_cast<int32_t>(f->final_id);
+        return true;
+      }
+    }
+    return fail("R.txt 中无该旧 ID，无法还原");
+  }
+  // @android:<type>/<名>：框架表。
+  if (ref.rfind("@android:", 0) == 0) {
+    std::string rest = ref.substr(9);
+    size_t slash = rest.find('/');
+    if (slash == std::string::npos) return fail("框架引用缺 / 分隔");
+    std::string type = rest.substr(0, slash);
+    std::string name = rest.substr(slash + 1);
+    int32_t id = 0;
+    if (type == "mipmap" && FrameworkMipmapId(name, &id)) {
+      *out_id = id;
+      return true;
+    }
+    if (type == "drawable" && FrameworkDrawableId(name, &id)) {
+      *out_id = id;
+      return true;
+    }
+    return fail("框架表中无该资源");
+  }
+  // @<type>/<名>：池查。
+  if (ref.rfind("@", 0) == 0) {
+    std::string rest = ref.substr(1);
+    size_t slash = rest.find('/');
+    if (slash == std::string::npos) return fail("引用缺 / 分隔");
+    std::string type = rest.substr(0, slash);
+    std::string name = rest.substr(slash + 1);
+    if (type != "mipmap" && type != "drawable")
+      return fail("图标只支持 mipmap/drawable 类型");
+    if (pool == nullptr) return fail("资源池未挂载，无法解析");
+    const FinalResource* f = pool->Find(type, name);
+    if (f == nullptr) return fail("池中无该资源");
+    *out_id = static_cast<int32_t>(f->final_id);
+    return true;
+  }
+  return fail("不是 @ 引用形态");
+}
+
 std::vector<uint8_t> generate_manifest_axml(
     const ManifestDecl& decl, const BindingTable& bindings,
     const std::map<std::string, std::string>& constant_params,
     Diagnostics& diags) {
-  // bindings is used by manifest_check (C5), not by generation itself;
-  // the parameter exists because the driver seam passes it.
-  (void)bindings;
   if (!is_valid_package_name(decl.package_name)) {
     ReportError(diags, "MFT-311",
                 "包名非法（须为至少两段的标识符点分形态）: " + decl.package_name);
@@ -940,12 +1037,16 @@ std::vector<uint8_t> generate_manifest_axml(
       AxmlAttribute::Boolean(kAndroidNamespace, "hasCode", decl.has_code));
   application.attrs.push_back(AxmlAttribute::String(
       kAndroidNamespace, "label", decl.effective_label()));
-  // Stage 2 (§6.3 item 4, W7): icon/theme come from the app when set,
-  // else from the first AAR that declared them (merge fills decl.icon
-  // / decl.theme); empty still means the built-in defaults.
-  application.attrs.push_back(AxmlAttribute::String(
-      kAndroidNamespace, "icon",
-      decl.icon.empty() ? "@mipmap/ic_launcher" : decl.icon));
+  // D-INT-121: icon 必须是 TYPE_REFERENCE（PackageParser 用
+  // getResourceId 读，字符串返回 0 即被忽略——旧 bug）；查不到记
+  // MFT-351，不回退字符串（fail-closed）。
+  std::string icon_str =
+      decl.icon.empty() ? "@mipmap/ic_launcher" : decl.icon;
+  int32_t icon_id = 0;
+  if (!ResolveIconReference(icon_str, bindings, &icon_id, diags))
+    return {};
+  application.attrs.push_back(AxmlAttribute::Reference(
+      kAndroidNamespace, "icon", icon_str, icon_id));
   // D-INT-88: the theme must be a TYPE_REFERENCE, not a string.
   // PackageParser reads the theme with getResourceId, which returns 0
   // for a TYPE_STRING value, so a string "@android:style/..." is

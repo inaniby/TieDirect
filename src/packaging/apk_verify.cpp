@@ -1,4 +1,4 @@
-// In-memory APK self-verification V-S1..V-S8 (design §6.5).
+// In-memory APK self-verification V-S1..V-S11 (design §6.5).
 // V-S8 (.so names + lib_name must be ASCII) is new in stage 2
 // (D-INT-40).
 // V-S6 (.so dynamic deps) moved here from the CLI in stage 2 (W8,
@@ -17,6 +17,7 @@
 #include "binding/resource_pool.h"  // W8: V-S9 的 res/ 声明抽取
 #include "common/crypto.h"
 #include "manifest/axml.h"
+#include "packaging/arsc_writer.h"  // D-INT-121: V-S11 的 arsc 解析
 #include "packaging/diag_util.h"
 #include "packaging/hash_util.h"
 #include "packaging/linker.h"
@@ -1242,6 +1243,13 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
   bool manifest_has_code = true;
   std::string main_activity_name;
   std::string manifest_lib_name;
+  // D-INT-121 (V-S11 用)：application 的 icon 属性。无 icon 时
+  // manifest_icon_is_ref 为 false 且 manifest_icon 为空；有 icon 时
+  // manifest_icon 是规范串（如 "@mipmap/ic_launcher"），
+  // manifest_icon_id 是引用 ID（字符串形态时为 0）。
+  std::string manifest_icon;
+  int32_t manifest_icon_id = 0;
+  bool manifest_icon_is_ref = false;
   // Stage 3 (W9, §7.3): static receivers, collected in V-S5 and
   // checked against the DEX in V-S7 (row 9).
   std::vector<ManifestReceiver> manifest_receivers;
@@ -1283,6 +1291,15 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
               const AxmlAttribute* hc =
                   app->find_attr(kAndroidNamespace, "hasCode");
               if (hc != nullptr) manifest_has_code = hc->int_value != 0;
+              // D-INT-121 (V-S11 用)：读 application 的 icon 属性。
+              if (const AxmlAttribute* ic =
+                      app->find_attr(kAndroidNamespace, "icon")) {
+                manifest_icon = ic->value;
+                manifest_icon_is_ref =
+                    ic->kind == AxmlAttribute::Kind::Reference;
+                manifest_icon_id =
+                    manifest_icon_is_ref ? ic->ref_value : 0;
+              }
               // Stage 3 (W9, §7.3): collect <receiver> nodes for the
               // V-S7 check (exported + intent-filter + class in DEX).
               for (const auto& comp : app->children) {
@@ -2259,8 +2276,81 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     if (!item.passed) result.ok = false;
   }
 
+  // ---- V-S11: 启动器图标 (D-INT-121) ----
+  // 清单无 icon → skip；框架图标（0x01 包头）→ skip（由系统解析）；
+  // app 引用 → 查 arsc（须存在、含该 entry id、值指向的 res/ 文件
+  // 须在包内），缺一即 FAIL；字符串 icon → FAIL（V-I-2 要求旧包失败）。
+  // 失败码 PKG-455（PKG-441–454 全被占）。
+  {
+    bool pass = true;
+    bool skip = false;
+    std::string detail;
+    if (manifest_icon.empty()) {
+      skip = true;
+      detail = "清单无 icon";
+    } else if (!manifest_icon_is_ref) {
+      pass = false;
+      detail = "icon 是字符串（须为引用）: " + manifest_icon;
+    } else if ((static_cast<uint32_t>(manifest_icon_id) >> 24) == 0x01) {
+      skip = true;
+      detail = "框架图标 " + manifest_icon;
+    } else {
+      const ZipCentralEntry* arsc_e = FindEntry(cd, "resources.arsc");
+      if (arsc_e == nullptr) {
+        pass = false;
+        detail = "缺 resources.arsc（icon=" + manifest_icon + "）";
+      } else {
+        std::vector<uint8_t> arsc_bytes;
+        bool arsc_skip = false;
+        if (!ZipEntryRawData(apk, *arsc_e, &arsc_bytes, &arsc_skip)) {
+          pass = false;
+          detail = "resources.arsc 解压失败";
+        } else {
+          std::string arsc_pkg;
+          std::vector<ArscEntry> entries;
+          if (!ParseResourcesArsc(arsc_bytes, &arsc_pkg, &entries)) {
+            pass = false;
+            detail = "resources.arsc 解析失败";
+          } else {
+            bool found = false;
+            for (const ArscEntry& e : entries) {
+              if (e.id != static_cast<uint32_t>(manifest_icon_id) ||
+                  e.file.empty())
+                continue;
+              if (FindEntry(cd, e.file) == nullptr) {
+                pass = false;
+                detail = "arsc 指向的文件不在包内: " + e.file;
+                break;
+              }
+              found = true;
+            }
+            if (pass && !found) {
+              pass = false;
+              char buf[16];
+              snprintf(buf, sizeof(buf), "0x%08x",
+                       static_cast<uint32_t>(manifest_icon_id));
+              detail = std::string("arsc 中无该 entry id: ") + buf;
+            } else if (pass) {
+              detail = "icon=" + manifest_icon + "，arsc 含该 entry 且文件在包内";
+            }
+          }
+        }
+      }
+    }
+    VerifyItem item;
+    item.id = "V-S11";
+    item.passed = pass;
+    item.first_passed = pass;
+    item.skipped = skip;
+    item.detail = detail;
+    item.fail_detail = detail;
+    item.fail_code = "PKG-455";
+    result.items.push_back(std::move(item));
+    if (!pass) result.ok = false;
+  }
+
   // Diagnostics: one error per failed item (first-error priority is
-  // the caller's job; the item order here is V-S1..V-S10).
+  // the caller's job; the item order here is V-S1..V-S11).
   result.ok = true;
   for (const auto& item : result.items) {
     if (!item.passed && !item.skipped) result.ok = false;

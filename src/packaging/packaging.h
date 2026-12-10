@@ -16,11 +16,13 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "binding/binding_table.h"
+#include "binding/resource_pool.h"  // D-INT-121: set_resource_pool
 #include "common/diagnostics.h"
 #include "manifest/manifest_decl.h"
 #include "packaging/artifact.h"
@@ -76,6 +78,18 @@ class Packaging {
   // project_classes are the app's own class names (dotted or slash;
   // C5 normalizes). bindings is borrowed: the caller must keep it
   // alive through build_apk() (C5 skips when null).
+  // D-INT-121: the res/ file source is a SEPARATE input from the C5
+  // bindings — set_resource_pool wires the pool whose PackagedResFiles
+  // are written (app icon + library res/), while set_bindings wires
+  // the C5 class table. They are usually the same pool (the driver
+  // sets both from one BindingTable), but a caller that only needs
+  // res/ files (e.g. a test that exercises the C4/C5 skip contract)
+  // must be able to set the pool WITHOUT enabling C5: setting
+  // bindings alone would make C5 run against a class table that was
+  // never wired and fail with false MFT-341s.
+  void set_resource_pool(std::shared_ptr<ResourcePool> pool) {
+    resource_pool_ = std::move(pool);
+  }
   void set_dex_classes(std::vector<std::string> dex_classes) {
     dex_classes_ = std::move(dex_classes);
     dex_classes_known_ = true;
@@ -113,6 +127,10 @@ class Packaging {
   bool dex_classes_known_ = false;
   std::vector<std::string> project_classes_;
   const BindingTable* bindings_ = nullptr;
+  // D-INT-121: res/ file source (see set_resource_pool). Borrowed
+  // shared ownership: the caller keeps the pool alive through
+  // build_apk() (the driver holds it via the BindingTable).
+  std::shared_ptr<ResourcePool> resource_pool_;
   // D-INT-80: root symbol for the PKG-432 check (see set_entry_symbol).
   std::string entry_symbol_ = "ANativeActivity_onCreate";
 };

@@ -234,6 +234,12 @@ class BindingTable {
     resource_pool_ = std::move(pool);
   }
   const ResourcePool* resource_pool() const { return resource_pool_.get(); }
+  // D-INT-121: shared ownership of the pool (the driver passes it to
+  // Packaging::set_resource_pool, which is separate from the C5
+  // bindings — see packaging.h).
+  std::shared_ptr<ResourcePool> resource_pool_shared() const {
+    return resource_pool_;
+  }
   bool has_resources() const {
     return resource_pool_ != nullptr && !resource_pool_->empty();
   }

@@ -43,7 +43,9 @@
 #include "../lexer/lexer.h"
 #include "../manifest/axml.h"  // stage 3 W8: AAR manifest 包名提取
 #include "../manifest/manifest_gen.h"
+#include "../packaging/arsc_writer.h"  // D-INT-121: resources.arsc
 #include "../packaging/artifact.h"
+#include "../packaging/icon_gen.h"  // D-INT-121: 默认图标
 #include "../packaging/packaging.h"
 #include "../parser/parser.h"
 #include "../sema/ast_util.h"  // stage 3 W8: 注解参数文本提取
@@ -292,13 +294,18 @@ bool ExtractDependencyDecls(const std::vector<SemaFile>& files,
   return true;
 }
 
-// W8 资源池接线：无 AAR 时空过；否则从各 AAR manifest 提取包名
+// W8 资源池接线：无 AAR 且无应用图标时空过；否则从各 AAR manifest 提取包名
 // （read_axml；失败或非 ASCII 则留空，由建池兜底为
 // tiedirect.res.lib<N>），建合并池（1:1 检查 PKG-451 在内），
 // 挂到绑定表供 sema/两后端/打包共用。--verbose 打印每库重编号行。
+// D-INT-121：app_icon_files 是应用自带资源（默认图标经 I-2 生成器；
+// I-5 再按 cfg.icon 走自定义母版）。AddAppResource 须在 Build 之前调，
+// 池播种时应用资源排首位、优先于库（mipmap/ic_launcher → 0x7f010000）。
 bool AttachResourcePool(BindingTable* bindings, bool verbose,
-                        Diagnostics& diags) {
-  if (bindings->aar_resources.empty()) return true;
+                        Diagnostics& diags,
+                        const std::vector<ResFileEntry>& app_icon_files = {}) {
+  if (bindings->aar_resources.empty() && app_icon_files.empty())
+    return true;
   std::vector<AarResources> libs = bindings->aar_resources;
   for (size_t i = 0; i < libs.size(); ++i) {
     if (libs[i].manifest_bytes.empty()) continue;
@@ -312,6 +319,8 @@ bool AttachResourcePool(BindingTable* bindings, bool verbose,
     if (ascii) libs[i].package = pkg;
   }
   auto pool = std::make_shared<ResourcePool>();
+  if (!app_icon_files.empty())
+    pool->AddAppResource("mipmap", "ic_launcher", app_icon_files);
   if (!pool->Build(libs, diags)) return false;  // PKG-451 已记
   if (verbose) {
     for (const LibraryResourceSummary& s : pool->summaries()) {
@@ -461,7 +470,13 @@ int Compilation::runPipeline(bool apk) {
     return 1;
   BindingTable bindings = loadBindingsForPipeline(bo, cfg, deps, diags_);
   if (diags_.has_errors()) return 1;
-  if (!AttachResourcePool(&bindings, bo.verbose, diags_)) return 1;
+  // D-INT-121：默认图标（I-2 生成器）进池，供清单引用发射
+  // （generate_manifest_axml）与 arsc writer 共用。
+  std::vector<ResFileEntry> app_icon_files;
+  for (const IconFile& f : GenerateDefaultIcon())
+    app_icon_files.push_back(ResFileEntry{f.path, f.png});
+  if (!AttachResourcePool(&bindings, bo.verbose, diags_, app_icon_files))
+    return 1;
   for (const std::string& dt : dt_files) {
     if (!validate_dt_file(dt, bindings, diags_)) return 1;
   }
@@ -734,6 +749,14 @@ int Compilation::runPipeline(bool apk) {
   SharedLibrary so;
   so.bytes = linked;
   Packaging packaging(so, manifest_decl, manifest_axml, diags_);
+  // D-INT-121：resources.arsc 与清单引用的 icon 同源（同一池），
+  // 缺 arsc 时 V-S11 会在 build_apk 内自验失败。
+  if (bindings.resource_pool() != nullptr) {
+    std::vector<uint8_t> arsc =
+        BuildResourcesArsc(cfg.package, *bindings.resource_pool(), diags_);
+    if (arsc.empty()) return 1;  // MFT-353 已记
+    packaging.set_resources_arsc(std::move(arsc));
+  }
   // 签名配置（PKG-1 已冻结为 Packaging::set_signing_config）：debug
   // 用工程目录（packaging 在 <工程>/.tie/debug.keystore 找/建 TIEKEY1
   // 调试密钥）；release 用 --keystore/--key-alias + 已解析口令
@@ -773,6 +796,10 @@ int Compilation::runPipeline(bool apk) {
     project_classes.push_back(c.qualified_name);
   packaging.set_project_classes(std::move(project_classes));
   packaging.set_bindings(&bindings);
+  // D-INT-121: res/ 文件源与 C5 绑定表分开（见 packaging.h）；
+  // 池恒在（AttachResourcePool 已接默认图标），无池时不设。
+  if (bindings.resource_pool_shared() != nullptr)
+    packaging.set_resource_pool(bindings.resource_pool_shared());
   ApkFile apk_file = packaging.build_apk();
   if (diags_.has_errors()) return 1;
   summary_.package_seconds = secondsSince(package_start);

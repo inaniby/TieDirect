@@ -280,6 +280,233 @@ bool FrameworkStyleName(int32_t res_id, std::string* out_canonical) {
   return false;
 }
 
+
+// D-INT-121: framework mipmap ids (android.R.mipmap, API 35 android.jar)——
+// 全表只有 1 项（sym_def_app_icon = 0x010D0000，设计 §1.7 已核）。
+static const std::pair<const char*, int32_t> kFrameworkMipmaps[] = {
+    {"sym_def_app_icon", 0x010D0000},
+};
+
+// D-INT-121: framework drawable ids (android.R.drawable, API 35
+// android.jar, 174 项；由 /tmp/r_consts.py 自 android.jar 读出，
+// 非手抄；sym_def_app_icon = 0x01080093 与设计 §1.7 一致。
+static const std::pair<const char*, int32_t> kFrameworkDrawables[] = {
+    {"alert_dark_frame", 0x01080000},
+    {"alert_light_frame", 0x01080001},
+    {"arrow_down_float", 0x01080002},
+    {"arrow_up_float", 0x01080003},
+    {"btn_default", 0x01080004},
+    {"btn_default_small", 0x01080005},
+    {"btn_dropdown", 0x01080006},
+    {"btn_minus", 0x01080007},
+    {"btn_plus", 0x01080008},
+    {"btn_radio", 0x01080009},
+    {"btn_star", 0x0108000a},
+    {"btn_star_big_off", 0x0108000b},
+    {"btn_star_big_on", 0x0108000c},
+    {"button_onoff_indicator_on", 0x0108000d},
+    {"button_onoff_indicator_off", 0x0108000e},
+    {"checkbox_off_background", 0x0108000f},
+    {"checkbox_on_background", 0x01080010},
+    {"dialog_frame", 0x01080011},
+    {"divider_horizontal_bright", 0x01080012},
+    {"divider_horizontal_textfield", 0x01080013},
+    {"divider_horizontal_dark", 0x01080014},
+    {"divider_horizontal_dim_dark", 0x01080015},
+    {"edit_text", 0x01080016},
+    {"btn_dialog", 0x01080017},
+    {"editbox_background", 0x01080018},
+    {"editbox_background_normal", 0x01080019},
+    {"editbox_dropdown_dark_frame", 0x0108001a},
+    {"editbox_dropdown_light_frame", 0x0108001b},
+    {"gallery_thumb", 0x0108001c},
+    {"ic_delete", 0x0108001d},
+    {"ic_lock_idle_charging", 0x0108001e},
+    {"ic_lock_idle_lock", 0x0108001f},
+    {"ic_lock_idle_low_battery", 0x01080020},
+    {"ic_media_ff", 0x01080021},
+    {"ic_media_next", 0x01080022},
+    {"ic_media_pause", 0x01080023},
+    {"ic_media_play", 0x01080024},
+    {"ic_media_previous", 0x01080025},
+    {"ic_media_rew", 0x01080026},
+    {"ic_dialog_alert", 0x01080027},
+    {"ic_dialog_dialer", 0x01080028},
+    {"ic_dialog_email", 0x01080029},
+    {"ic_dialog_map", 0x0108002a},
+    {"ic_input_add", 0x0108002b},
+    {"ic_input_delete", 0x0108002c},
+    {"ic_input_get", 0x0108002d},
+    {"ic_lock_idle_alarm", 0x0108002e},
+    {"ic_lock_lock", 0x0108002f},
+    {"ic_lock_power_off", 0x01080030},
+    {"ic_lock_silent_mode", 0x01080031},
+    {"ic_lock_silent_mode_off", 0x01080032},
+    {"ic_menu_add", 0x01080033},
+    {"ic_menu_agenda", 0x01080034},
+    {"ic_menu_always_landscape_portrait", 0x01080035},
+    {"ic_menu_call", 0x01080036},
+    {"ic_menu_camera", 0x01080037},
+    {"ic_menu_close_clear_cancel", 0x01080038},
+    {"ic_menu_compass", 0x01080039},
+    {"ic_menu_crop", 0x0108003a},
+    {"ic_menu_day", 0x0108003b},
+    {"ic_menu_delete", 0x0108003c},
+    {"ic_menu_directions", 0x0108003d},
+    {"ic_menu_edit", 0x0108003e},
+    {"ic_menu_gallery", 0x0108003f},
+    {"ic_menu_help", 0x01080040},
+    {"ic_menu_info_details", 0x01080041},
+    {"ic_menu_manage", 0x01080042},
+    {"ic_menu_mapmode", 0x01080043},
+    {"ic_menu_month", 0x01080044},
+    {"ic_menu_more", 0x01080045},
+    {"ic_menu_my_calendar", 0x01080046},
+    {"ic_menu_mylocation", 0x01080047},
+    {"ic_menu_myplaces", 0x01080048},
+    {"ic_menu_preferences", 0x01080049},
+    {"ic_menu_recent_history", 0x0108004a},
+    {"ic_menu_report_image", 0x0108004b},
+    {"ic_menu_revert", 0x0108004c},
+    {"ic_menu_rotate", 0x0108004d},
+    {"ic_menu_save", 0x0108004e},
+    {"ic_menu_search", 0x0108004f},
+    {"ic_menu_send", 0x01080050},
+    {"ic_menu_set_as", 0x01080051},
+    {"ic_menu_share", 0x01080052},
+    {"ic_menu_slideshow", 0x01080053},
+    {"ic_menu_today", 0x01080054},
+    {"ic_menu_upload", 0x01080055},
+    {"ic_menu_upload_you_tube", 0x01080056},
+    {"ic_menu_view", 0x01080057},
+    {"ic_menu_week", 0x01080058},
+    {"ic_menu_zoom", 0x01080059},
+    {"ic_notification_clear_all", 0x0108005a},
+    {"ic_notification_overlay", 0x0108005b},
+    {"ic_partial_secure", 0x0108005c},
+    {"ic_popup_disk_full", 0x0108005d},
+    {"ic_popup_reminder", 0x0108005e},
+    {"ic_popup_sync", 0x0108005f},
+    {"ic_search_category_default", 0x01080060},
+    {"ic_secure", 0x01080061},
+    {"list_selector_background", 0x01080062},
+    {"menu_frame", 0x01080063},
+    {"menu_full_frame", 0x01080064},
+    {"menuitem_background", 0x01080065},
+    {"picture_frame", 0x01080066},
+    {"presence_away", 0x01080067},
+    {"presence_busy", 0x01080068},
+    {"presence_invisible", 0x01080069},
+    {"presence_offline", 0x0108006a},
+    {"presence_online", 0x0108006b},
+    {"progress_horizontal", 0x0108006c},
+    {"progress_indeterminate_horizontal", 0x0108006d},
+    {"radiobutton_off_background", 0x0108006e},
+    {"radiobutton_on_background", 0x0108006f},
+    {"spinner_background", 0x01080070},
+    {"spinner_dropdown_background", 0x01080071},
+    {"star_big_on", 0x01080072},
+    {"star_big_off", 0x01080073},
+    {"star_on", 0x01080074},
+    {"star_off", 0x01080075},
+    {"stat_notify_call_mute", 0x01080076},
+    {"stat_notify_chat", 0x01080077},
+    {"stat_notify_error", 0x01080078},
+    {"stat_notify_more", 0x01080079},
+    {"stat_notify_sdcard", 0x0108007a},
+    {"stat_notify_sdcard_usb", 0x0108007b},
+    {"stat_notify_sync", 0x0108007c},
+    {"stat_notify_sync_noanim", 0x0108007d},
+    {"stat_notify_voicemail", 0x0108007e},
+    {"stat_notify_missed_call", 0x0108007f},
+    {"stat_sys_data_bluetooth", 0x01080080},
+    {"stat_sys_download", 0x01080081},
+    {"stat_sys_download_done", 0x01080082},
+    {"stat_sys_headset", 0x01080083},
+    {"stat_sys_phone_call", 0x01080084},
+    {"stat_sys_phone_call_forward", 0x01080085},
+    {"stat_sys_phone_call_on_hold", 0x01080086},
+    {"stat_sys_speakerphone", 0x01080087},
+    {"stat_sys_upload", 0x01080088},
+    {"stat_sys_upload_done", 0x01080089},
+    {"stat_sys_warning", 0x0108008a},
+    {"status_bar_item_app_background", 0x0108008b},
+    {"status_bar_item_background", 0x0108008c},
+    {"sym_action_call", 0x0108008d},
+    {"sym_action_chat", 0x0108008e},
+    {"sym_action_email", 0x0108008f},
+    {"sym_call_incoming", 0x01080090},
+    {"sym_call_missed", 0x01080091},
+    {"sym_call_outgoing", 0x01080092},
+    {"sym_def_app_icon", 0x01080093},
+    {"sym_contact_card", 0x01080094},
+    {"title_bar", 0x01080095},
+    {"toast_frame", 0x01080096},
+    {"zoom_plate", 0x01080097},
+    {"screen_background_dark", 0x01080098},
+    {"screen_background_light", 0x01080099},
+    {"bottom_bar", 0x0108009a},
+    {"ic_dialog_info", 0x0108009b},
+    {"ic_menu_sort_alphabetically", 0x0108009c},
+    {"ic_menu_sort_by_size", 0x0108009d},
+    {"ic_btn_speak_now", 0x010800a4},
+    {"dark_header", 0x010800a5},
+    {"title_bar_tall", 0x010800a6},
+    {"stat_sys_vp_phone_call", 0x010800a7},
+    {"stat_sys_vp_phone_call_on_hold", 0x010800a8},
+    {"screen_background_dark_transparent", 0x010800a9},
+    {"screen_background_light_transparent", 0x010800aa},
+    {"stat_notify_sdcard_prepare", 0x010800ab},
+    {"presence_video_away", 0x010800ac},
+    {"presence_video_busy", 0x010800ad},
+    {"presence_video_online", 0x010800ae},
+    {"presence_audio_away", 0x010800af},
+    {"presence_audio_busy", 0x010800b0},
+    {"presence_audio_online", 0x010800b1},
+    {"dialog_holo_dark_frame", 0x010800b2},
+    {"dialog_holo_light_frame", 0x010800b3},
+};
+
+bool FrameworkMipmapId(const std::string& name, int32_t* out_id) {
+  for (const auto& kv : kFrameworkMipmaps) {
+    if (name == kv.first) {
+      *out_id = kv.second;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool FrameworkMipmapName(int32_t res_id, std::string* out_canonical) {
+  for (const auto& kv : kFrameworkMipmaps) {
+    if (res_id == kv.second) {
+      *out_canonical = std::string("@android:mipmap/") + kv.first;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool FrameworkDrawableId(const std::string& name, int32_t* out_id) {
+  for (const auto& kv : kFrameworkDrawables) {
+    if (name == kv.first) {
+      *out_id = kv.second;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool FrameworkDrawableName(int32_t res_id, std::string* out_canonical) {
+  for (const auto& kv : kFrameworkDrawables) {
+    if (res_id == kv.second) {
+      *out_canonical = std::string("@android:drawable/") + kv.first;
+      return true;
+    }
+  }
+  return false;
+}
+
 bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
                 Diagnostics& diags) {
   if (root.name.empty()) {
@@ -529,11 +756,17 @@ bool read_axml(const std::vector<uint8_t>& bytes, AxmlElement* root,
         } else if (v_type == 0x01) {
           // D-INT-88: TYPE_REFERENCE. Keep the id; recover the
           // canonical "@android:style/<Name>" when it is a known
-          // framework style, else render "@0x........" (aapt2 form).
+          // framework style, "@android:mipmap/<Name>" /
+          // "@android:drawable/<Name>" when it is a known framework
+          // icon (D-INT-121), else render "@0x........" (aapt2 form;
+          // app ids cannot be named back — the name is not in the
+          // pool and there is no resource table here).
           attr.kind = AxmlAttribute::Kind::Reference;
           attr.ref_value = static_cast<int32_t>(v_data);
           std::string nm;
-          if (FrameworkStyleName(attr.ref_value, &nm)) {
+          if (FrameworkStyleName(attr.ref_value, &nm) ||
+              FrameworkMipmapName(attr.ref_value, &nm) ||
+              FrameworkDrawableName(attr.ref_value, &nm)) {
             attr.value = nm;
           } else {
             char tmp[16];

@@ -1,4 +1,4 @@
-// In-memory APK self-verification (design §6.5, V-S1..V-S10). Runs
+// In-memory APK self-verification (design §6.5, V-S1..V-S11). Runs
 // before the APK is written to disk; any failure is a diagnostic and
 // the build stops. Shared with `cmd_verify_apk` (verify an APK file
 // on disk) via verify_apk_file_result().
@@ -31,7 +31,7 @@
 namespace tiedirect {
 
 struct VerifyItem {
-  std::string id;  // "V-S1" .. "V-S10"
+  std::string id;  // "V-S1" .. "V-S11"
   // Combined result: first row AND second row (a skipped second row
   // does not fail the item). The CLI prints the first row from
   // `first_passed`, not from `passed`: when only the second row
@@ -56,7 +56,8 @@ struct VerifyItem {
   // conflicts with the shipped V-S6 use, so W7 uses PKG-452),
   // V-S6 sets PKG-450 (W8, see NOTES), V-S8 sets PKG-447 (D-INT-40),
   // V-S9 (W8 resources) sets PKG-451, V-S10 (D-INT-58, .so strong
-  // undefined symbols) sets PKG-454.
+  // undefined symbols) sets PKG-454, V-S11 (D-INT-121, 启动器图标)
+  // sets PKG-455.
   std::string fail_code;
   // Detail of the failing row (detail when the first row fails,
   // detail2 when only the second row fails). Used for the diagnostic.
@@ -68,7 +69,7 @@ struct VerifyResult {
   bool not_a_zip = false;  // input is not a ZIP at all (CLI exit code 2)
   std::string zip_error;   // detail for the single zip row when the
                            // central directory cannot be parsed
-  std::vector<VerifyItem> items;  // V-S1..V-S10, in order (empty when
+  std::vector<VerifyItem> items;  // V-S1..V-S11, in order (empty when
                                   // the central directory is unparseable)
 };
 

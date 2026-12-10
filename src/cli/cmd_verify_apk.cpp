@@ -1,6 +1,6 @@
 // cmd_verify_apk.cpp — tiecc verify-apk 薄 wrapper（W8，D-CLI-3）。
 //
-// 全部检查在 packaging/apk_verify.*（V-S1..V-S10）；本文件只读文件、
+// 全部检查在 packaging/apk_verify.*（V-S1..V-S11）；本文件只读文件、
 // 调 verify_apk_file_result()、按设计 §6.5 的映射打印 12 行。打印格式
 // 与内迁前逐字节一致（每项一行 ok / FAIL / skip + 明细；--verbose 时
 // 明细写进括号）；退出码规则不变（第 1 阶段 §7.8）。
@@ -112,8 +112,8 @@ int runVerifyApk(const std::vector<std::string>& args) {
     std::cout << "verify-apk: FAIL\n";
     return result.not_a_zip ? 2 : 1;
   }
-  // 12 printed rows from the 10 V-S items (§6.5 mapping table).
-  const VerifyItem* by_id[11] = {};
+  // 13 printed rows from the 11 V-S items (§6.5 mapping table).
+  const VerifyItem* by_id[12] = {};
   for (const auto& item : result.items) {
     if (item.id.size() >= 4 && item.id[0] == 'V' && item.id[1] == '-' &&
         item.id[2] == 'S') {
@@ -126,11 +126,11 @@ int runVerifyApk(const std::vector<std::string>& args) {
         }
         n = n * 10 + (item.id[i] - '0');
       }
-      if (digits && n >= 1 && n <= 10) by_id[n] = &item;
+      if (digits && n >= 1 && n <= 11) by_id[n] = &item;
     }
   }
   bool complete = true;
-  for (int n = 1; n <= 10; ++n)
+  for (int n = 1; n <= 11; ++n)
     if (by_id[n] == nullptr) complete = false;
   if (!complete) {
     // Defensive fallback (should not happen): print raw items.
@@ -177,6 +177,7 @@ int runVerifyApk(const std::vector<std::string>& args) {
   row("dex 与 hasCode", by_id[7]);
   row2("DEX 载体类", by_id[7]);
   row("资源", by_id[9]);
+  row("启动器图标", by_id[11]);  // D-INT-121: V-S11
   for (const auto& r : rows) {
     std::cout << "[verify] " << r.name << "：" << r.status;
     if (verbose && !r.detail.empty()) {

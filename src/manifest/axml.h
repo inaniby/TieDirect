@@ -110,4 +110,16 @@ std::string utf16_to_utf8(const uint16_t* units, size_t count);
 bool FrameworkStyleId(const std::string& style_name, int32_t* out_id);
 bool FrameworkStyleName(int32_t res_id, std::string* out_canonical);
 
+// D-INT-121: framework mipmap/drawable resource ids (android.R.mipmap /
+// android.R.drawable, API 35 android.jar; sym_def_app_icon cross-checked:
+// mipmap 0x010D0000, drawable 0x01080093). Forward lookup maps a
+// "@android:mipmap/<Name>" / "@android:drawable/<Name>" name to its id
+// (for emitting a TYPE_REFERENCE icon); reverse lookup recovers the
+// canonical name from an id. Unknown names/ids return false (callers fall
+// back to the string form / report MFT-351).
+bool FrameworkMipmapId(const std::string& name, int32_t* out_id);
+bool FrameworkMipmapName(int32_t res_id, std::string* out_canonical);
+bool FrameworkDrawableId(const std::string& name, int32_t* out_id);
+bool FrameworkDrawableName(int32_t res_id, std::string* out_canonical);
+
 }  // namespace tiedirect

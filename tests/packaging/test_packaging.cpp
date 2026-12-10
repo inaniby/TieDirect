@@ -64,6 +64,35 @@ static bool HasCode(const Diagnostics& d, const std::string& code) {
     if (item.code == code) return true;
   return false;
 }
+
+// D-INT-121: 图标池 + arsc（供全部 build_apk 辅助复用）。清单引用发射
+// 须池中有 icon；build_apk 内自验 V-S11 须 arsc 与池同源。
+// 池只含默认图标（mipmap/ic_launcher → 0x7f010000）。
+static std::shared_ptr<ResourcePool> IconPool() {
+  static std::shared_ptr<ResourcePool> pool = [] {
+    auto pp = std::make_shared<ResourcePool>();
+    std::vector<ResFileEntry> files;
+    for (const IconFile& f : GenerateDefaultIcon())
+      files.push_back(ResFileEntry{f.path, f.png});
+    pp->AddAppResource("mipmap", "ic_launcher", files);
+    Diagnostics d;
+    if (!pp->Build({}, d)) return std::shared_ptr<ResourcePool>();
+    return pp;
+  }();
+  return pool;
+}
+static const std::vector<uint8_t>& IconArsc() {
+  static std::vector<uint8_t> arsc = [] {
+    Diagnostics d;
+    return BuildResourcesArsc("com.example.test", *IconPool(), d);
+  }();
+  return arsc;
+}
+static BindingTable IconBindings() {
+  BindingTable b;
+  b.set_resource_pool(IconPool());
+  return b;
+}
 static bool ReadFileBytes(const std::string& path,
                           std::vector<uint8_t>* out) {
   std::ifstream f(path, std::ios::binary);
@@ -510,17 +539,15 @@ int main(int argc, char** argv) {
     decl.capabilities = {"notify"};
     decl.so_name = "app";
     Diagnostics db;
-    BindingTable empty_bindings;
-    {
-      Diagnostics dummy;
-      empty_bindings = BindingTable::load({}, dummy);
-    }
-    std::vector<uint8_t> axml = generate_manifest_axml(decl, empty_bindings, db);
+    BindingTable icon_bindings = IconBindings();
+    std::vector<uint8_t> axml = generate_manifest_axml(decl, icon_bindings, db);
     Check(!axml.empty() && !db.has_errors(), "apk: manifest generates");
     SharedLibrary so;
     so.bytes = seam_so;  // W8: V-S6 rejects the host-gcc app_so (glibc)
     Diagnostics dp;
     Packaging packaging(so, decl, axml, dp);
+    packaging.set_resources_arsc(IconArsc());  // D-INT-121
+    packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
     SigningConfig signing;
     signing.project_dir = tmp.string();
     signing.key_bits = 1024;  // fast debug key for tests
@@ -551,11 +578,13 @@ int main(int argc, char** argv) {
           "apk: debug keystore auto-created and reused");
     Diagnostics dv;
     VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
-    Check(vr.ok && vr.items.size() == 10, "apk: self-verify V-S1..V-S10 pass");
+    Check(vr.ok && vr.items.size() == 11, "apk: self-verify V-S1..V-S11 pass");
     apk_bytes = apk.bytes;
     // Rebuild: the debug key is reused, so the APK must be identical.
     Diagnostics dp2;
     Packaging packaging2(so, decl, axml, dp2);
+    packaging2.set_resources_arsc(IconArsc());  // D-INT-121
+    packaging2.set_resource_pool(IconPool());  // D-INT-121: 与首建一致
     packaging2.set_signing_config(signing);
     ApkFile apk2 = packaging2.build_apk();
     Check(apk2.bytes == apk.bytes, "apk: rebuild with reused key is identical");
@@ -626,18 +655,16 @@ int main(int argc, char** argv) {
       decl.capabilities = {"notify"};
       decl.so_name = "app";
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, icon_bindings, db);
       if (axml.empty() || db.has_errors()) return false;
       SharedLibrary so;
       so.bytes = so_bytes;
       Diagnostics dp;
       Packaging packaging(so, decl, axml, dp);
+      packaging.set_resources_arsc(IconArsc());  // D-INT-121
+      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;
@@ -736,18 +763,18 @@ int main(int argc, char** argv) {
     decl.capabilities = {"notify"};
     decl.so_name = "app";
     Diagnostics db;
-    BindingTable empty_bindings;
-    {
-      Diagnostics dummy;
-      empty_bindings = BindingTable::load({}, dummy);
-    }
-    std::vector<uint8_t> axml = generate_manifest_axml(decl, empty_bindings, db);
+    BindingTable icon_bindings = IconBindings();
+    std::vector<uint8_t> axml = generate_manifest_axml(decl, icon_bindings, db);
     Check(!axml.empty(), "sign: manifest generates for determinism test");
     Diagnostics d;
     std::vector<ZipEntrySpec> entries = {
         {"AndroidManifest.xml", axml, 8, 1},
+        {"resources.arsc", IconArsc(), 0, 1},
         {"lib/arm64-v8a/libapp.so", seam_so, 0, 4096},
     };
+    // D-INT-121: 图标 PNG（V-S11 须它们在包内；STORED）。
+    for (const IconFile& f : GenerateDefaultIcon())
+      entries.push_back(ZipEntrySpec{"res/" + f.path, f.png, 0, 1});
     std::vector<uint8_t> unsigned_zip;
     Check(assemble_zip(entries, &unsigned_zip, d), "sign: assemble unsigned");
     Diagnostics d2;
@@ -849,12 +876,8 @@ int main(int argc, char** argv) {
     decl.capabilities = {"notify"};
     decl.so_name = "app";
     Diagnostics db;
-    BindingTable empty_bindings;
-    {
-      Diagnostics dummy;
-      empty_bindings = BindingTable::load({}, dummy);
-    }
-    std::vector<uint8_t> axml = generate_manifest_axml(decl, empty_bindings, db);
+    BindingTable icon_bindings = IconBindings();
+    std::vector<uint8_t> axml = generate_manifest_axml(decl, icon_bindings, db);
     Check(!axml.empty(), "dexalign: manifest generates");
     std::vector<uint8_t> dex(448, 0);  // size only; content irrelevant here
     Diagnostics d;
@@ -910,17 +933,15 @@ int main(int argc, char** argv) {
       decl.so_name = "app";
       decl.has_code = has_code;
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, icon_bindings, db);
       if (axml.empty() || db.has_errors()) return ApkFile{};
       SharedLibrary so;
       so.bytes = seam_so;  // W8: V-S6 rejects the host-gcc app_so
       Packaging packaging(so, decl, axml, *out_diags);
+      packaging.set_resources_arsc(IconArsc());  // D-INT-121
+      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;  // fast debug key for tests
@@ -950,8 +971,8 @@ int main(int argc, char** argv) {
       }
       Diagnostics dv2;
       VerifyResult vr = verify_apk_bytes(dex_apk.bytes, dv2);
-      Check(vr.ok && vr.items.size() == 10,
-            "dexapk: self-verify V-S1..V-S10 pass");
+      Check(vr.ok && vr.items.size() == 11,
+            "dexapk: self-verify V-S1..V-S11 pass");
       Diagnostics dp2;
       ApkFile dex_apk2 = build_with_dex(true, true, &dp2);
       Check(dex_apk2.bytes == dex_apk.bytes,
@@ -982,13 +1003,9 @@ int main(int argc, char** argv) {
       decl.so_name = "app";
       decl.has_code = true;
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, icon_bindings, db);
       Check(!axml.empty() && !db.has_errors(),
             "v-s5: carrier manifest generates");
       AxmlElement root;
@@ -1060,18 +1077,16 @@ int main(int argc, char** argv) {
     decl.capabilities = {"notify"};
     decl.so_name = "app";
     Diagnostics db;
-    BindingTable empty_bindings;
-    {
-      Diagnostics dummy;
-      empty_bindings = BindingTable::load({}, dummy);
-    }
+    BindingTable icon_bindings = IconBindings();
     std::vector<uint8_t> axml =
-        generate_manifest_axml(decl, empty_bindings, db);
+        generate_manifest_axml(decl, icon_bindings, db);
     Check(!axml.empty() && !db.has_errors(), "nosign: manifest generates");
     SharedLibrary so;
     so.bytes = seam_so;
     Diagnostics dp;
     Packaging packaging(so, decl, axml, dp);
+    packaging.set_resources_arsc(IconArsc());  // D-INT-121
+    packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
     SigningConfig signing;
     signing.project_dir = ns_dir.string();
     signing.sign = false;
@@ -1096,7 +1111,7 @@ int main(int argc, char** argv) {
       Check(!has_block, "nosign: no APK Signing Block");
       Diagnostics dv;
       VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
-      bool skips = vr.ok && vr.items.size() == 10;
+      bool skips = vr.ok && vr.items.size() == 11;
       for (const auto& item : vr.items) {
         if (item.id == "V-S1" || item.id == "V-S2" || item.id == "V-S3")
           skips = skips && item.skipped;
@@ -1200,17 +1215,15 @@ int main(int argc, char** argv) {
       decl.so_name = "app";
       decl.has_code = true;
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, icon_bindings, db);
       if (axml.empty() || db.has_errors()) return ApkFile{};
       SharedLibrary so;
       so.bytes = so_bytes;
       Packaging packaging(so, decl, axml, *out_diags);
+      packaging.set_resources_arsc(IconArsc());  // D-INT-121
+      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;  // fast debug key for tests
@@ -1277,17 +1290,15 @@ int main(int argc, char** argv) {
       decl.carrier_classes = std::move(carrier_classes);
       decl.components = std::move(components);
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, icon_bindings, db);
       if (axml.empty() || db.has_errors()) return ApkFile{};
       SharedLibrary so;
       so.bytes = seam_so;
       Packaging packaging(so, decl, axml, *out_diags);
+      packaging.set_resources_arsc(IconArsc());  // D-INT-121
+      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;
@@ -1296,7 +1307,9 @@ int main(int argc, char** argv) {
       if (wire_c45) {
         packaging.set_dex_classes(std::move(dex_classes));
         packaging.set_project_classes(std::move(project_classes));
-        packaging.set_bindings(&empty_bindings);
+        // D-INT-121: C5 绑定表只在 C4/C5 输入接通时挂（skip 契约）；
+        // res/ 池在上面已无条件挂。
+        packaging.set_bindings(&icon_bindings);
       }
       return packaging.build_apk();
     };
@@ -1412,13 +1425,9 @@ int main(int argc, char** argv) {
     decl.capabilities = {"notify"};
     decl.so_name = "权限演示";
     Diagnostics db;
-    BindingTable empty_bindings;
-    {
-      Diagnostics dummy;
-      empty_bindings = BindingTable::load({}, dummy);
-    }
+    BindingTable icon_bindings = IconBindings();
     std::vector<uint8_t> axml =
-        generate_manifest_axml(decl, empty_bindings, db);
+        generate_manifest_axml(decl, icon_bindings, db);
     Check(!axml.empty() && !db.has_errors(),
           "utf8flag: manifest generates");
     std::vector<ZipEntrySpec> entries = {
@@ -1444,7 +1453,7 @@ int main(int argc, char** argv) {
       cn_apk = signed_apk;
       Diagnostics dv;
       VerifyResult vr = verify_apk_bytes(signed_apk, dv);
-      Check(vr.items.size() == 10, "utf8flag: self-verify has 10 items");
+      Check(vr.items.size() == 11, "utf8flag: self-verify has 11 items");
       bool vs8_failed = false, vs4_ok = false, vs5_ok = false;
       for (const auto& item : vr.items) {
         if (item.id == "V-S8" && !item.passed) vs8_failed = true;
@@ -1563,13 +1572,9 @@ int main(int argc, char** argv) {
     decl.capabilities = {"notify"};
     decl.so_name = "permissiondemo";
     Diagnostics db;
-    BindingTable empty_bindings;
-    {
-      Diagnostics dummy;
-      empty_bindings = BindingTable::load({}, dummy);
-    }
+    BindingTable icon_bindings = IconBindings();
     std::vector<uint8_t> axml =
-        generate_manifest_axml(decl, empty_bindings, db);
+        generate_manifest_axml(decl, icon_bindings, db);
     Check(!axml.empty() && !db.has_errors(),
           "asciiso: manifest generates");
     // AXML round-trip on the exact bytes that go into the APK:
@@ -1603,6 +1608,8 @@ int main(int argc, char** argv) {
     so.bytes = seam_so;
     Diagnostics dp;
     Packaging packaging(so, decl, axml, dp);
+    packaging.set_resources_arsc(IconArsc());  // D-INT-121
+    packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
     SigningConfig signing;
     signing.project_dir = tmp.string();
     signing.key_bits = 1024;
@@ -1613,7 +1620,7 @@ int main(int argc, char** argv) {
     if (!apk.bytes.empty()) {
       Diagnostics dv;
       VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
-      Check(vr.ok && vr.items.size() == 10,
+      Check(vr.ok && vr.items.size() == 11,
             "asciiso: self-verify passes with 9 items");
       bool vs8_ok = false;
       std::string vs5_detail;
@@ -1650,19 +1657,17 @@ int main(int argc, char** argv) {
     decl.capabilities = {"notify"};
     decl.so_name = "权限演示";
     Diagnostics db;
-    BindingTable empty_bindings;
-    {
-      Diagnostics dummy;
-      empty_bindings = BindingTable::load({}, dummy);
-    }
+    BindingTable icon_bindings = IconBindings();
     std::vector<uint8_t> axml =
-        generate_manifest_axml(decl, empty_bindings, db);
+        generate_manifest_axml(decl, icon_bindings, db);
     Check(!axml.empty() && !db.has_errors(),
           "asciiso: refuse manifest generates");
     SharedLibrary so;
     so.bytes = seam_so;
     Diagnostics dp;
     Packaging packaging(so, decl, axml, dp);
+    packaging.set_resources_arsc(IconArsc());  // D-INT-121
+    packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
     SigningConfig signing;
     signing.project_dir = tmp.string();
     signing.key_bits = 1024;
@@ -1715,17 +1720,15 @@ int main(int argc, char** argv) {
       decl.so_name = "app";
       decl.has_code = true;
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, icon_bindings, db);
       if (axml.empty() || db.has_errors()) return ApkFile{};
       SharedLibrary so;
       so.bytes = seam_so;
       Packaging packaging(so, decl, axml, *out_diags);
+      packaging.set_resources_arsc(IconArsc());  // D-INT-121
+      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;
@@ -1772,8 +1775,8 @@ int main(int argc, char** argv) {
       }
       Diagnostics dv2;
       VerifyResult vr = verify_apk_bytes(apk.bytes, dv2);
-      Check(vr.ok && vr.items.size() == 10,
-            "multidex: self-verify V-S1..V-S10 pass");
+      Check(vr.ok && vr.items.size() == 11,
+            "multidex: self-verify V-S1..V-S11 pass");
     }
     // 负向 1：同一类出现在两个 dex → TD-D-120（自验在 build 内失败）。
     Diagnostics dp2;
@@ -1798,13 +1801,9 @@ int main(int argc, char** argv) {
       decl.so_name = "app";
       decl.has_code = true;
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, icon_bindings, db);
       Check(!axml.empty() && !db.has_errors(),
             "multidex: gap test manifest builds");
       std::vector<ZipEntrySpec> entries;
@@ -1923,6 +1922,12 @@ int main(int argc, char** argv) {
       if (!RTable::LoadFromBytes(rb, "test.aar", &lib.rtable, d))
         return std::shared_ptr<ResourcePool>();
       lib.res_files = std::move(res_files);
+      // D-INT-121: 默认图标进 app 资源（与库资源同池；清单 icon 引用
+      // 与 arsc 都由此池出，build_res_apk 不再另起空绑定表）。
+      std::vector<ResFileEntry> icon_files;
+      for (const IconFile& f : GenerateDefaultIcon())
+        icon_files.push_back(ResFileEntry{f.path, f.png});
+      pool->AddAppResource("mipmap", "ic_launcher", icon_files);
       Diagnostics bd;
       bool ok = check_correspondence
                     ? pool->Build({lib}, bd)
@@ -1975,13 +1980,8 @@ int main(int argc, char** argv) {
       decl.so_name = "app";
       decl.has_code = true;
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, bindings, db);
       if (axml.empty() || db.has_errors()) return ApkFile{};
       SharedLibrary so;
       so.bytes = seam_so;
@@ -1991,7 +1991,14 @@ int main(int argc, char** argv) {
       signing.key_bits = 1024;
       packaging.set_signing_config(signing);
       packaging.set_dex_bytes(dex);
-      packaging.set_bindings(&bindings);
+      packaging.set_resource_pool(bindings.resource_pool_shared());
+      // D-INT-121: arsc 与清单 icon 同源（res 池）。
+      if (bindings.resource_pool() != nullptr) {
+        Diagnostics ad;
+        std::vector<uint8_t> arsc = BuildResourcesArsc(
+            decl.package_name, *bindings.resource_pool(), ad);
+        if (!arsc.empty()) packaging.set_resources_arsc(std::move(arsc));
+      }
       return packaging.build_apk();
     };
     auto find_item = [](const VerifyResult& vr, const std::string& id) {
@@ -2034,22 +2041,31 @@ int main(int argc, char** argv) {
         return -1;
       };
       Check(pos("AndroidManifest.xml") == 0, "resapk: manifest first");
+      Check(pos("resources.arsc") == 1, "resapk: arsc second");
       int layout_pos = pos("res/layout/main.xml");
       int values_pos = pos("res/values/values.xml");
       int lib_pos = pos("lib/arm64-v8a/libapp.so");
       int dex_pos = pos("classes.dex");
-      Check(layout_pos == 1 && values_pos == 2,
+      // D-INT-121: res/ 内按路径字典序（layout < mipmap×5 < values），
+      // 故 layout=2、values=8、lib=9、dex=10。
+      Check(layout_pos == 2 && values_pos == 8,
             "resapk: res/ entries follow manifest in path order");
-      Check(lib_pos == 3 && dex_pos == 4,
+      Check(lib_pos == 9 && dex_pos == 10,
             "resapk: .so and dex follow res/");
       for (const auto& e : cd.entries) {
-        if (e.name.rfind("res/", 0) == 0)
-          Check(e.method == 8, "resapk: res/ entries are DEFLATED");
+        if (e.name.rfind("res/", 0) == 0) {
+          if (e.name.rfind("res/mipmap-", 0) == 0) {
+            // D-INT-121: 图标 PNG 为 STORED（I-3 打包规则）。
+            Check(e.method == 0, "resapk: icon PNGs are STORED");
+          } else {
+            Check(e.method == 8, "resapk: res/ entries are DEFLATED");
+          }
+        }
       }
       Diagnostics dv2;
       VerifyResult vr = verify_apk_bytes(apk.bytes, dv2);
-      Check(vr.ok && vr.items.size() == 10,
-            "resapk: self-verify V-S1..V-S10 pass");
+      Check(vr.ok && vr.items.size() == 11,
+            "resapk: self-verify V-S1..V-S11 pass");
       const VerifyItem* vs9 = find_item(vr, "V-S9");
       Check(vs9 != nullptr && vs9->passed && !vs9->skipped,
             "resapk: V-S9 passes (not skipped)");
@@ -2066,16 +2082,17 @@ int main(int argc, char** argv) {
       decl.so_name = "app";
       decl.has_code = true;
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, icon_bindings, db);
       if (axml.empty() || db.has_errors()) return std::vector<uint8_t>{};
       std::vector<ZipEntrySpec> entries;
       entries.push_back(ZipEntrySpec{"AndroidManifest.xml", axml, 8, 1});
+      // D-INT-121: arsc + 图标 PNG（V-S11 须它们在包内；只走 V-S9 的
+      // 负向仍只坏 V-S9）。
+      entries.push_back(ZipEntrySpec{"resources.arsc", IconArsc(), 0, 1});
+      for (const IconFile& f : GenerateDefaultIcon())
+        entries.push_back(ZipEntrySpec{"res/" + f.path, f.png, 0, 1});
       for (const auto& f : kResFiles)
         entries.push_back(ZipEntrySpec{"res/" + f.path, f.bytes, 8, 1});
       entries.push_back(
@@ -2256,19 +2273,17 @@ int main(int argc, char** argv) {
     // (and the whole self-verify passes).
     {
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(recv_decl(), empty_bindings, db);
+          generate_manifest_axml(recv_decl(), icon_bindings, db);
       Check(!axml.empty() && !db.has_errors(),
             "vs7recv: static receiver manifest generates");
       Diagnostics dp;
       SharedLibrary so;
       so.bytes = seam_so;
       Packaging packaging(so, recv_decl(), axml, dp);
+      packaging.set_resources_arsc(IconArsc());  // D-INT-121
+      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;
@@ -2290,13 +2305,9 @@ int main(int argc, char** argv) {
     auto tampered_apk = [&](bool drop_exported, bool drop_filter,
                            bool drop_receiver_class) {
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(recv_decl(), empty_bindings, db);
+          generate_manifest_axml(recv_decl(), icon_bindings, db);
       if (axml.empty()) return std::vector<uint8_t>{};
       AxmlElement root;
       Diagnostics dr;
@@ -2369,18 +2380,18 @@ int main(int argc, char** argv) {
     decl.capabilities = {"notify"};
     decl.so_name = "app";
     Diagnostics db;
-    BindingTable empty_bindings;
-    {
-      Diagnostics dummy;
-      empty_bindings = BindingTable::load({}, dummy);
-    }
+    BindingTable icon_bindings = IconBindings();
     std::vector<uint8_t> axml =
-        generate_manifest_axml(decl, empty_bindings, db);
+        generate_manifest_axml(decl, icon_bindings, db);
     Check(!axml.empty(), "v23: manifest generates");
     std::vector<ZipEntrySpec> entries = {
         {"AndroidManifest.xml", axml, 8, 1},
+        {"resources.arsc", IconArsc(), 0, 1},
         {"lib/arm64-v8a/libapp.so", seam_so, 0, 4096},
     };
+    // D-INT-121: 图标 PNG（V-S11 须它们在包内；STORED）。
+    for (const IconFile& f : GenerateDefaultIcon())
+      entries.push_back(ZipEntrySpec{"res/" + f.path, f.png, 0, 1});
     std::vector<uint8_t> unsigned_zip;
     Diagnostics dz;
     Check(assemble_zip(entries, &unsigned_zip, dz),
@@ -2402,8 +2413,8 @@ int main(int argc, char** argv) {
       Check(item_of(good, "V-S3").passed, "v23: good package V-S3 passes");
       {
         Diagnostics dv;
-        Check(verify_apk_bytes(good, dv).ok,
-              "v23: good package verifies");
+        VerifyResult vr = verify_apk_bytes(good, dv);
+        Check(vr.ok, "v23: good package verifies");
       }
       // Signature-byte tamper (v2): digests intact, RSA fails.
       size_t v2sig = FindFirstSignatureOffset(good, 0x7109871a, false);
@@ -8246,13 +8257,8 @@ int main(int argc, char** argv) {
       decl.capabilities = {"notify"};
       decl.so_name = "app";
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, IconBindings(), db);
       Check(!axml.empty() && !db.has_errors(), "arsc: manifest generates");
       SharedLibrary so;
       so.bytes = seam_so;
@@ -8263,9 +8269,7 @@ int main(int argc, char** argv) {
       signing.key_bits = 1024;
       packaging.set_signing_config(signing);
       packaging.set_resources_arsc(arsc);
-      BindingTable icon_bindings;
-      icon_bindings.set_resource_pool(icon_pool);
-      packaging.set_bindings(&icon_bindings);
+      packaging.set_resource_pool(icon_pool);
       ApkFile apk = packaging.build_apk();
       Check(!apk.bytes.empty() && !dp.has_errors(),
             "arsc: build_apk with arsc succeeds");
@@ -8301,8 +8305,8 @@ int main(int argc, char** argv) {
         const VerifyItem* vs9 = nullptr;
         for (const auto& item : vr.items)
           if (item.id == "V-S9") vs9 = &item;
-        Check(vr.ok && vr.items.size() == 10,
-              "arsc: self-verify V-S1..V-S10 pass");
+        Check(vr.ok && vr.items.size() == 11,
+              "arsc: self-verify V-S1..V-S11 pass");
         Check(vs9 != nullptr && vs9->passed && !vs9->skipped,
               "arsc: V-S9 passes with mipmap-only res/ (mipmap skipped)");
       }
