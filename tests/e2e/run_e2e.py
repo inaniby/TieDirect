@@ -614,7 +614,7 @@ def check_webview_demo(work):
 def check_carrier_templates_only_d75_diff():
     # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG + D-INT-113 +
     # D-INT-114 + D-INT-115 + D-INT-116 + D-INT-117 + S4-B2-4 +
-    # S4-E10 + 面板圆角卡片：载体模板
+    # S4-E10 + 面板圆角卡片 + Q_rsqrt（第 4 阶段 Q6）：载体模板
     # 相对桥设计基线 a8203f8 的改动只允许 H4 的 D-75 唤醒接线与 CF-1
     # 的原生 onCreate 包装 + 改名扩展与 CF-4 的 (b) takeInputQueue +
     # dispatch 覆写与 S4-DBG 的统一 SurfaceView 缎带与 D-INT-113 的
@@ -647,8 +647,10 @@ def check_carrier_templates_only_d75_diff():
     # 最小堆工作表），
     # synth_classes.cpp 净增 21 行、删 3 行
     # （CF-1b 改名 12/3 + S4-B2-4 的 carrier_type_descriptor 纯原生类
-    # fail-closed 9/0），另 ir_to_dalvik.cpp 净增 9 行、删 0 行
-    # （S4-B2-4 的 field_type_descriptor 纯原生类 fail-closed），
+    # fail-closed 9/0），另 ir_to_dalvik.cpp 净增 39 行、删 2 行
+    # （S4-B2-4 的 field_type_descriptor 纯原生类 fail-closed 9/0 +
+    # Q_rsqrt 的 DEX 移位接通与位重解释 defer 30/2：Shr 按符号选
+    # shr/ushr、ShrU（@code `>>>`）恒发 ushr、Bitcast 报 TD-I-106），
     # 且 diff 里须含四处 D-75 标识（Runnable /
     # nativeOnUiResume / __td_ui_handler / build_d75_run）与两处
     # CF-1 标识（takeSurface / build_native_on_create）与两处
@@ -670,7 +672,7 @@ def check_carrier_templates_only_d75_diff():
             "1\t1\tsrc/backend-dex/dex_backend.h\n"
             "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
             "1651\t3\tsrc/backend-dex/dex_verify.cpp\n"
-            "9\t0\tsrc/backend-dex/ir_to_dalvik.cpp\n"
+            "39\t2\tsrc/backend-dex/ir_to_dalvik.cpp\n"
             "21\t3\tsrc/backend-dex/synth_classes.cpp")
     if p.stdout.strip() != want:
         return fail("载体模板相对桥设计基线 "
@@ -686,9 +688,10 @@ def check_carrier_templates_only_d75_diff():
                     f" 的 drawDebugPanel 5 处截断修法 + 校验项 146 + S4-B2-4"
                     f" 的 $code/合成类纯原生字段 fail-closed + S4-E10"
                     f" 的组合发起触发 + 面板圆角卡片 + 16dp 边距 + 四卡亦圆角"
+                    f" + Q_rsqrt 的 DEX 移位接通与位重解释 defer"
                     f"（应为 1523 增 662 删 carrier_templates.cpp、"
                     f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
-                    f"dex_emit.cpp、1651 增 3 删 dex_verify.cpp、9 增 0 删 "
+                    f"dex_emit.cpp、1651 增 3 删 dex_verify.cpp、39 增 2 删 "
                     f"ir_to_dalvik.cpp、21 增 3 删 synth_classes.cpp）：\n{p.stdout}")
     p = subprocess.run(
         ["git", "-C", REPO, "diff", BRIDGE_BASELINE_REF + "..HEAD",

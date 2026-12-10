@@ -197,7 +197,7 @@ void test_common() {
 
 void test_keywords() {
   using namespace tiedirect;
-  check(keyword_table_size() == 36, "keywords: 36 rows");
+  check(keyword_table_size() == 37, "keywords: 37 rows");
   // 拼写列唯一
   bool unique = true;
   for (size_t i = 0; i < keyword_table_size(); ++i) {
@@ -211,6 +211,8 @@ void test_keywords() {
   // 正向归一
   check(lookup_keyword("类") == TokenKind::KwClass, "keywords: 类");
   check(lookup_keyword("方法") == TokenKind::KwMethod, "keywords: 方法");
+  check(lookup_keyword("联合") == TokenKind::KwUnion,
+        "keywords: 联合 (Q_rsqrt)");
   check(lookup_keyword("定义事件") == TokenKind::KwDefineEvent,
         "keywords: 定义事件 multi-char");
   check(lookup_keyword("退出循环") == TokenKind::KwBreak, "keywords: 退出循环");
