@@ -987,7 +987,14 @@
 - 主机负对照（I-7 已验）：`icon` 指不存在的路径 / 非 PNG / 非正方形 /
   边长 <192 → 构建期报错，不出包（四种各一例，MFT-352）。
 - 真机：卸载重装后启动器见新图（**须卸载重装，不要覆盖安装**——启动器
-  缓存旧图标，覆盖安装可能仍显示旧图）。
+  缓存旧图标，覆盖安装可能仍显示旧图）。自定义图标真机包（2026-12-10
+  补打，母版为测试夹具 `tests/packaging/fixtures/icon/master192.png`：
+  红/绿/蓝/粉绿渐变四格，与默认深红 “TD” 图一眼可辨；xxxhdpi 像素与
+  母版逐像素一致，`verify-apk` PASS，apksigner v2/v3 true）：
+  - 原生：`~/workspace/icon-fix/out-native-custom/网页演示.apk`，235,592 字节，
+    SHA-256 `ccfb5c5288f539c651ed96b7f0041fc168c9341779bf90b192da854390ac0871`
+  - 安卓窗口：`~/workspace/icon-fix/out-activity-custom/网页演示.apk`，236,488 字节，
+    SHA-256 `ec71e5ce7517a1e05bfa3ea4feb3e912e350905edb5be16ead0031dfe4a71704`
 
 过：卸载重装后启动器见新图（截图为准）。
 
