@@ -4,6 +4,7 @@
 // Usage: test_packaging [fixtures-dir]
 //   fixtures-dir defaults to tests/packaging/fixtures (next to this file).
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -40,6 +41,7 @@
 #include "packaging/linker.h"
 #include "packaging/packaging.h"
 #include "packaging/png_encode.h"
+#include "packaging/png_decode.h"
 #include "packaging/signer.h"
 #include "packaging/zip_writer.h"
 
@@ -8310,6 +8312,190 @@ int main(int argc, char** argv) {
         Check(vs9 != nullptr && vs9->passed && !vs9->skipped,
               "arsc: V-S9 passes with mipmap-only res/ (mipmap skipped)");
       }
+    }
+  }
+
+  // 29. PNG 解码 + 自定义图标（第 4 阶段图标修法 D-INT-121，I-5）。
+  // 夹具见 tests/packaging/fixtures/icon/（Python 生成，zlib 动态
+  // Huffman；公式图案，见生成脚本注释）。
+  {
+    auto read_icon = [&](const std::string& name,
+                         std::vector<uint8_t>* out) {
+      return ReadFileBytes((fixtures / "icon" / name).string(), out);
+    };
+    auto px = [](const DecodedPng& img, int x, int y) {
+      size_t i = (static_cast<size_t>(y) * img.width + x) * 4;
+      return std::array<uint8_t, 4>{img.rgba[i], img.rgba[i + 1],
+                                    img.rgba[i + 2], img.rgba[i + 3]};
+    };
+    // 编码器 ↔ 解码器往返（自产 fixed-Huffman）。
+    {
+      std::vector<uint8_t> rgba(4 * 4 * 4);
+      for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+          size_t i = (static_cast<size_t>(y) * 4 + x) * 4;
+          rgba[i] = static_cast<uint8_t>(x * 60);
+          rgba[i + 1] = static_cast<uint8_t>(y * 60);
+          rgba[i + 2] = 128;
+          rgba[i + 3] = 255;
+        }
+      std::vector<uint8_t> png = EncodePngRgba(rgba.data(), 4, 4);
+      DecodedPng back;
+      std::string err;
+      Check(DecodePngRgba(png.data(), png.size(), &back, &err) &&
+                back.width == 4 && back.height == 4 && back.rgba == rgba,
+            "pngdec: encoder round-trip pixel-exact");
+    }
+    // RGBA：五种滤波器 + 动态 Huffman（zlib.compress level 9）。
+    {
+      std::vector<uint8_t> bytes;
+      Check(read_icon("rgba_filters.png", &bytes),
+            "pngdec: rgba fixture reads");
+      DecodedPng img;
+      std::string err;
+      Check(DecodePngRgba(bytes.data(), bytes.size(), &img, &err) &&
+                img.width == 16 && img.height == 16,
+            "pngdec: rgba 16x16 decodes");
+      Check(px(img, 0, 0) == (std::array<uint8_t, 4>{0, 0, 0, 255}) &&
+                px(img, 15, 15) ==
+                    (std::array<uint8_t, 4>{240, 240, 240, 255}) &&
+                px(img, 3, 5) == (std::array<uint8_t, 4>{48, 80, 64, 255}),
+            "pngdec: rgba pixels match formula");
+    }
+    // IDAT 拆三块。
+    {
+      std::vector<uint8_t> bytes;
+      Check(read_icon("rgba_split.png", &bytes), "pngdec: split fixture");
+      DecodedPng img;
+      std::string err;
+      Check(DecodePngRgba(bytes.data(), bytes.size(), &img, &err) &&
+                img.width == 16 && img.height == 16 &&
+                px(img, 15, 15) ==
+                    (std::array<uint8_t, 4>{240, 240, 240, 255}),
+            "pngdec: split IDAT decodes");
+    }
+    // 灰度 8-bit。
+    {
+      std::vector<uint8_t> bytes;
+      Check(read_icon("gray8.png", &bytes), "pngdec: gray fixture");
+      DecodedPng img;
+      std::string err;
+      Check(DecodePngRgba(bytes.data(), bytes.size(), &img, &err) &&
+                img.width == 8 && img.height == 8 &&
+                px(img, 0, 0) == (std::array<uint8_t, 4>{0, 0, 0, 255}) &&
+                px(img, 7, 7) ==
+                    (std::array<uint8_t, 4>{119, 119, 119, 255}),
+            "pngdec: gray8 pixels match formula");
+    }
+    // RGB 8-bit。
+    {
+      std::vector<uint8_t> bytes;
+      Check(read_icon("rgb8.png", &bytes), "pngdec: rgb fixture");
+      DecodedPng img;
+      std::string err;
+      Check(DecodePngRgba(bytes.data(), bytes.size(), &img, &err) &&
+                px(img, 7, 7) ==
+                    (std::array<uint8_t, 4>{224, 224, 128, 255}),
+            "pngdec: rgb8 pixels match formula");
+    }
+    // 调色板 + tRNS。
+    {
+      std::vector<uint8_t> bytes;
+      Check(read_icon("palette8.png", &bytes), "pngdec: palette fixture");
+      DecodedPng img;
+      std::string err;
+      Check(DecodePngRgba(bytes.data(), bytes.size(), &img, &err) &&
+                px(img, 0, 0) == (std::array<uint8_t, 4>{255, 0, 0, 255}) &&
+                px(img, 1, 0) == (std::array<uint8_t, 4>{0, 255, 0, 128}) &&
+                px(img, 2, 0) == (std::array<uint8_t, 4>{0, 0, 255, 0}),
+            "pngdec: palette + tRNS pixels match");
+    }
+    // 灰度 + alpha。
+    {
+      std::vector<uint8_t> bytes;
+      Check(read_icon("grayalpha8.png", &bytes), "pngdec: grayalpha");
+      DecodedPng img;
+      std::string err;
+      Check(DecodePngRgba(bytes.data(), bytes.size(), &img, &err) &&
+                px(img, 7, 7) ==
+                    (std::array<uint8_t, 4>{224, 224, 224, 224}),
+            "pngdec: grayalpha pixels match formula");
+    }
+    // 自定义图标：192 母版 → 五密度，xxxhdpi 即母版像素。
+    {
+      std::vector<uint8_t> master;
+      Check(read_icon("master192.png", &master), "icon: master reads");
+      Diagnostics d;
+      std::vector<IconFile> icons = GenerateCustomIcon(master, d);
+      Check(icons.size() == 5 && !d.has_errors(),
+            "icon: 192 master yields 5 densities");
+      const int kSizes[5] = {48, 72, 96, 144, 192};
+      const char* kNames[5] = {"mdpi", "hdpi", "xhdpi", "xxhdpi",
+                               "xxxhdpi"};
+      bool ok = icons.size() == 5;
+      for (int i = 0; ok && i < 5; ++i) {
+        ok = icons[i].path == std::string("mipmap-") + kNames[i] +
+                                "/ic_launcher.png";
+        DecodedPng img;
+        std::string err;
+        ok = ok && DecodePngRgba(icons[i].png.data(), icons[i].png.size(),
+                                  &img, &err) &&
+             img.width == kSizes[i] && img.height == kSizes[i];
+      }
+      Check(ok, "icon: 5 densities have right paths + sizes");
+      // xxxhdpi 逐像素等于母版（不重采样）。
+      DecodedPng master_img, xxx_img;
+      std::string e1, e2;
+      Check(DecodePngRgba(master.data(), master.size(), &master_img, &e1) &&
+                DecodePngRgba(icons[4].png.data(), icons[4].png.size(),
+                              &xxx_img, &e2) &&
+                master_img.rgba == xxx_img.rgba,
+            "icon: xxxhdpi pixels equal master");
+      // 下采样正确性：左上象限纯色 (200,30,40) 在 48 档仍为纯色；
+      // 右下象限渐变在 48 档中心附近取到中间值。
+      DecodedPng mdpi;
+      std::string e3;
+      Check(DecodePngRgba(icons[0].png.data(), icons[0].png.size(), &mdpi,
+                           &e3) &&
+                px(mdpi, 0, 0) ==
+                    (std::array<uint8_t, 4>{200, 30, 40, 255}) &&
+                px(mdpi, 47, 47)[0] > 100 && px(mdpi, 47, 47)[0] < 200,
+            "icon: downsample keeps quadrant color, gradients blend");
+      // 确定性：同母版两次输出逐字节同。
+      Diagnostics d2;
+      std::vector<IconFile> again = GenerateCustomIcon(master, d2);
+      bool same = again.size() == icons.size();
+      for (size_t i = 0; same && i < icons.size(); ++i)
+        same = again[i].png == icons[i].png;
+      Check(same, "icon: deterministic across calls");
+    }
+    // MFT-352：四种非法各一例 + 隔行/位深。
+    {
+      std::vector<uint8_t> bad;
+      Diagnostics d;
+      Check(read_icon("notpng.bin", &bad) &&
+                GenerateCustomIcon(bad, d).empty() && HasCode(d, "MFT-352"),
+            "icon: non-PNG -> MFT-352");
+      Diagnostics d2;
+      Check(read_icon("nonsquare.png", &bad) &&
+                GenerateCustomIcon(bad, d2).empty() &&
+                HasCode(d2, "MFT-352"),
+            "icon: non-square -> MFT-352");
+      Diagnostics d3;
+      Check(read_icon("small100.png", &bad) &&
+                GenerateCustomIcon(bad, d3).empty() &&
+                HasCode(d3, "MFT-352"),
+            "icon: side < 192 -> MFT-352");
+      Diagnostics d4;
+      Check(read_icon("interlaced.png", &bad) &&
+                GenerateCustomIcon(bad, d4).empty() &&
+                HasCode(d4, "MFT-352"),
+            "icon: interlaced Adam7 -> MFT-352");
+      Diagnostics d5;
+      Check(read_icon("depth16.png", &bad) &&
+                GenerateCustomIcon(bad, d5).empty() &&
+                HasCode(d5, "MFT-352"),
+            "icon: 16-bit -> MFT-352");
     }
   }
 

@@ -6,6 +6,8 @@
 // 五密度：mdpi 48 / hdpi 72 / xhdpi 96 / xxhdpi 144 / xxxhdpi 192。
 #include "packaging/icon_gen.h"
 
+#include "packaging/diag_util.h"
+#include "packaging/png_decode.h"
 #include "packaging/png_encode.h"
 
 namespace tiedirect {
@@ -83,6 +85,89 @@ std::vector<IconFile> GenerateDefaultIcon() {
     IconFile f;
     f.path = std::string("mipmap-") + d.name + "/ic_launcher.png";
     f.png = EncodePngRgba(rgba.data(), d.size, d.size);
+    out.push_back(std::move(f));
+  }
+  return out;
+}
+
+namespace {
+
+// 直通 alpha 双线性下采样（设计 §7.2）：R/G/B/A 各自插值，不预乘。
+// 母版带半透明边缘时，直通与预乘的差别只在半透明像素的 RGB 上；
+// 直通是 PNG 重采样的常规做法（与图像工具一致），且 flat 图无差。
+std::vector<uint8_t> DownsampleBilinear(const uint8_t* src, int src_size,
+                                        int dst_size) {
+  std::vector<uint8_t> dst(static_cast<size_t>(dst_size) * dst_size * 4);
+  double scale = static_cast<double>(src_size) / dst_size;
+  for (int y = 0; y < dst_size; ++y) {
+    double sy = (y + 0.5) * scale - 0.5;
+    int y0 = static_cast<int>(sy);
+    if (y0 < 0) y0 = 0;
+    if (y0 > src_size - 2) y0 = src_size - 2;
+    double fy = sy - y0;
+    if (fy < 0) fy = 0;
+    if (fy > 1) fy = 1;
+    for (int x = 0; x < dst_size; ++x) {
+      double sx = (x + 0.5) * scale - 0.5;
+      int x0 = static_cast<int>(sx);
+      if (x0 < 0) x0 = 0;
+      if (x0 > src_size - 2) x0 = src_size - 2;
+      double fx = sx - x0;
+      if (fx < 0) fx = 0;
+      if (fx > 1) fx = 1;
+      for (int c = 0; c < 4; ++c) {
+        auto px = [&](int xx, int yy) {
+          return static_cast<double>(
+              src[(static_cast<size_t>(yy) * src_size + xx) * 4 + c]);
+        };
+        double v = px(x0, y0) * (1 - fx) * (1 - fy) +
+                   px(x0 + 1, y0) * fx * (1 - fy) +
+                   px(x0, y0 + 1) * (1 - fx) * fy +
+                   px(x0 + 1, y0 + 1) * fx * fy;
+        dst[(static_cast<size_t>(y) * dst_size + x) * 4 + c] =
+            static_cast<uint8_t>(v + 0.5);
+      }
+    }
+  }
+  return dst;
+}
+
+}  // namespace
+
+std::vector<IconFile> GenerateCustomIcon(
+    const std::vector<uint8_t>& master_png, Diagnostics& diags) {
+  auto fail = [&](const std::string& msg) {
+    packaging_detail::ReportError(diags, "MFT-352",
+                                  "自定义图标母版非法: " + msg);
+    return std::vector<IconFile>{};
+  };
+  DecodedPng master;
+  std::string err;
+  if (!DecodePngRgba(master_png.data(), master_png.size(), &master, &err))
+    return fail(err);
+  if (master.width != master.height)
+    return fail("不是正方形（" + std::to_string(master.width) + "x" +
+                std::to_string(master.height) + "）");
+  if (master.width < 192)
+    return fail("边长 < 192（" + std::to_string(master.width) + "）");
+  struct Density {
+    int size;
+    const char* name;
+  };
+  const Density kDensities[5] = {{48, "mdpi"}, {72, "hdpi"}, {96, "xhdpi"},
+                                 {144, "xxhdpi"}, {192, "xxxhdpi"}};
+  std::vector<IconFile> out;
+  for (const Density& d : kDensities) {
+    std::vector<uint8_t> rgba;
+    if (d.size == master.width) {
+      rgba = master.rgba;  // xxxhdpi 即母版像素（不重采样）
+    } else {
+      rgba = DownsampleBilinear(master.rgba.data(), master.width, d.size);
+    }
+    IconFile f;
+    f.path = std::string("mipmap-") + d.name + "/ic_launcher.png";
+    f.png = EncodePngRgba(rgba.data(), d.size, d.size);
+    if (f.png.empty()) return fail("编码失败");
     out.push_back(std::move(f));
   }
   return out;

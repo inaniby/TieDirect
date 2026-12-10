@@ -45,6 +45,7 @@
 #include "../manifest/manifest_gen.h"
 #include "../packaging/arsc_writer.h"  // D-INT-121: resources.arsc
 #include "../packaging/artifact.h"
+#include "../packaging/diag_util.h"  // D-INT-121: MFT-352
 #include "../packaging/icon_gen.h"  // D-INT-121: 默认图标
 #include "../packaging/packaging.h"
 #include "../parser/parser.h"
@@ -299,7 +300,8 @@ bool ExtractDependencyDecls(const std::vector<SemaFile>& files,
 // tiedirect.res.lib<N>），建合并池（1:1 检查 PKG-451 在内），
 // 挂到绑定表供 sema/两后端/打包共用。--verbose 打印每库重编号行。
 // D-INT-121：app_icon_files 是应用自带资源（默认图标经 I-2 生成器；
-// I-5 再按 cfg.icon 走自定义母版）。AddAppResource 须在 Build 之前调，
+// 自定义母版经 I-5 的 GenerateCustomIcon，由调用方在 cfg.icon 非空
+// 时算出）。AddAppResource 须在 Build 之前调，
 // 池播种时应用资源排首位、优先于库（mipmap/ic_launcher → 0x7f010000）。
 bool AttachResourcePool(BindingTable* bindings, bool verbose,
                         Diagnostics& diags,
@@ -470,10 +472,28 @@ int Compilation::runPipeline(bool apk) {
     return 1;
   BindingTable bindings = loadBindingsForPipeline(bo, cfg, deps, diags_);
   if (diags_.has_errors()) return 1;
-  // D-INT-121：默认图标（I-2 生成器）进池，供清单引用发射
-  // （generate_manifest_axml）与 arsc writer 共用。
+  // D-INT-121：图标进池，供清单引用发射（generate_manifest_axml）
+  // 与 arsc writer 共用。cfg.icon 非空时用自定义母版（I-5），
+  // 否则默认图（I-2）；母版非法记 MFT-352，不出包。
+  std::vector<IconFile> icon_files;
+  if (!cfg.icon.empty()) {
+    std::string icon_path = (fs::path(bo.project_dir) / cfg.icon).string();
+    std::ifstream in(icon_path, std::ios::binary);
+    if (!in) {
+      packaging_detail::ReportError(
+          diags_, "MFT-352",
+          "自定义图标母版读不到: " + cfg.icon + "（相对工程目录）");
+      return 1;
+    }
+    std::vector<uint8_t> master((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+    icon_files = GenerateCustomIcon(master, diags_);
+    if (icon_files.empty()) return 1;  // MFT-352 已记
+  } else {
+    icon_files = GenerateDefaultIcon();
+  }
   std::vector<ResFileEntry> app_icon_files;
-  for (const IconFile& f : GenerateDefaultIcon())
+  for (const IconFile& f : icon_files)
     app_icon_files.push_back(ResFileEntry{f.path, f.png});
   if (!AttachResourcePool(&bindings, bo.verbose, diags_, app_icon_files))
     return 1;

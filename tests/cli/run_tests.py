@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -68,6 +69,52 @@ def run(args, cwd=None):
 
 def has(cmd):
     return shutil.which(cmd) is not None
+
+
+def _png_pixels(data):
+    # 最小 PNG 解码（D-INT-121，I-5 自定义图标对照）：只支持 8-bit、
+    # 非隔行、色型 6（RGBA），滤波器 0-4。返回 (w, h, rgba)。
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos = 8
+    idat = b""
+    w = h = None
+    while pos < len(data):
+        ln = struct.unpack(">I", data[pos:pos + 4])[0]
+        typ = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + ln]
+        if typ == b"IHDR":
+            w, h, bd, ct, _, _, ic = struct.unpack(">IIBBBBB", chunk)
+            assert bd == 8 and ct == 6 and ic == 0
+        elif typ == b"IDAT":
+            idat += chunk
+        pos += 12 + ln
+    raw = zlib.decompress(idat)
+    stride = w * 4
+    out = bytearray()
+    prev = bytearray(stride)
+    for y in range(h):
+        f = raw[y * (1 + stride)]
+        row = bytearray(raw[y * (1 + stride) + 1:(y + 1) * (1 + stride)])
+        for i in range(len(row)):
+            a = row[i - 4] if i >= 4 else 0
+            b = prev[i]
+            c = prev[i - 4] if i >= 4 else 0
+            if f == 1:
+                pred = a
+            elif f == 2:
+                pred = b
+            elif f == 3:
+                pred = (a + b) // 2
+            elif f == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+            else:
+                pred = 0
+            row[i] = (row[i] + pred) & 0xFF
+        out += row
+        prev = row
+    return (w, h, bytes(out))
 
 
 def main():
@@ -552,6 +599,60 @@ def main():
                   rc == 0 and "verify-apk: PASS" in out
                   and "[verify] 资源：ok" in out,
                   f"rc={rc} out={out!r}")
+    # D-INT-121 (I-5)：自定义图标——proj [android] icon + 母版下采样。
+    iconproj = os.path.join(work, "iconapp")
+    rc, out, err = run(["new", "iconapp", "--apk", "--no-git"], cwd=work)
+    check("icon-new", rc == 0 and os.path.isfile(
+        os.path.join(iconproj, "tiedirect.proj")), f"rc={rc} err={err!r}")
+    if rc == 0:
+        os.makedirs(os.path.join(iconproj, "res"), exist_ok=True)
+        master_src = os.path.join(HERE, "..", "packaging", "fixtures",
+                                  "icon", "master192.png")
+        shutil.copyfile(master_src,
+                        os.path.join(iconproj, "res", "icon.png"))
+        proj_file = os.path.join(iconproj, "tiedirect.proj")
+        text = open(proj_file, encoding="utf-8").read()
+        text = text.replace("[android]\n", "[android]\nicon = res/icon.png\n")
+        open(proj_file, "w", encoding="utf-8").write(text)
+        rc, out, err = run(["build-apk"], cwd=iconproj)
+        icon_apk = os.path.join(iconproj, "out", "iconapp.apk")
+        check("icon-build-apk",
+              rc == 0 and os.path.isfile(icon_apk),
+              f"rc={rc} out={out!r} err={err!r}")
+        if os.path.isfile(icon_apk):
+            with zipfile.ZipFile(icon_apk) as z:
+                names = z.namelist()
+                xxx = z.read("res/mipmap-xxxhdpi/ic_launcher.png")
+            check("icon-apk-contents",
+                  "resources.arsc" in names
+                  and "res/mipmap-mdpi/ic_launcher.png" in names
+                  and "res/mipmap-xxxhdpi/ic_launcher.png" in names,
+                  f"names={names!r}")
+            # xxxhdpi 逐像素等于母版（不重采样）。
+            check("icon-xxxhdpi-pixels",
+                  _png_pixels(xxx) == _png_pixels(open(master_src,
+                                                       "rb").read()),
+                  "xxxhdpi pixels differ from master")
+            rc, out, err = run(["verify-apk", icon_apk, "--verbose"])
+            check("icon-verify-apk",
+                  rc == 0 and "verify-apk: PASS" in out
+                  and "[verify] 启动器图标：ok" in out,
+                  f"rc={rc} out={out!r}")
+    # 负向：icon 指的路径不存在 → MFT-352，不出包。
+    iconbad = os.path.join(work, "iconbad")
+    rc, out, err = run(["new", "iconbad", "--apk", "--no-git"], cwd=work)
+    if rc == 0:
+        proj_file = os.path.join(iconbad, "tiedirect.proj")
+        text = open(proj_file, encoding="utf-8").read()
+        text = text.replace("[android]\n",
+                            "[android]\nicon = res/missing.png\n")
+        open(proj_file, "w", encoding="utf-8").write(text)
+        rc, out, err = run(["build-apk"], cwd=iconbad)
+        check("icon-missing-file",
+              rc != 0 and "MFT-352" in out + err
+              and not os.path.isfile(
+                  os.path.join(iconbad, "out", "iconbad.apk")),
+              f"rc={rc} out={out!r} err={err!r}")
     # 负向：引用不存在的资源 → TD-F-517。
     resbad = os.path.join(work, "resbad")
     rc, out, err = run(["new", "resbad", "--apk", "--no-git"], cwd=work)

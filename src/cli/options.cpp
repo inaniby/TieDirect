@@ -134,6 +134,7 @@ bool loadProjectConfig(const std::string& project_dir, ProjectConfig& out,
       if (key == "package") out.package = value;
       else if (key == "package_prefix") out.package_prefix = value;
       else if (key == "label") out.label = value;
+      else if (key == "icon") out.icon = value;  // D-INT-121: 自定义图标母版
       else if (key == "abi") out.abi = value;
       else if (key == "min_sdk") {
         if (!parseIntStrict(value, num)) {
