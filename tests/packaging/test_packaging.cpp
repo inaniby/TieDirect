@@ -4742,7 +4742,7 @@ int main(int argc, char** argv) {
     // (g) Real link: backend-shaped object + the shipped prebuilt
     // td_runtime.o + the shipped compiler-rt archive, through
     // LinkObjects + WriteSharedObject. Proves the 6 new types link a
-    // real NDK object (420 of its 4319 relocs are the new types).
+    // real NDK object (436 of its 4523 relocs are the new types).
     {
       fs::path repo = fixtures.parent_path().parent_path().parent_path();
       std::vector<uint8_t> rt_o, rt_a;
@@ -4819,6 +4819,8 @@ int main(int argc, char** argv) {
                "memfd_create", "memset", "pthread_cond_broadcast",
                "pthread_cond_destroy", "pthread_cond_init",
                "pthread_cond_signal", "pthread_cond_wait",
+               "pthread_cond_timedwait", "pthread_condattr_destroy",
+               "pthread_condattr_init", "pthread_condattr_setclock",
                "pthread_create", "pthread_detach", "pthread_equal",
                "pthread_getspecific", "pthread_join",
                "pthread_key_create", "pthread_key_delete",
@@ -4846,8 +4848,9 @@ int main(int argc, char** argv) {
                             "outline_atomic_ldadd4_1.S.o"},
               "l5: archive pull is exactly aarch64 + emutls + ldadd4_1");
       }
-      // New-type pendings: 420 (td_runtime.o) + 8 (emutls.c.o) + 1
-      // (outline_atomic_ldadd4_1.S.o) + 109 (aarch64.c.o) = 538.
+      // New-type pendings: 436 (td_runtime.o) + 8 (emutls.c.o) + 1
+      // (outline_atomic_ldadd4_1.S.o) + 109 (aarch64.c.o) = 554
+      // (td_runtime.o 420 -> 436 with the B2-E6 timer code, d4).
       size_t new_type = 0;
       for (const PendingReloc& p : out.pending)
         if (p.type == kRelocLdst8AbsLo12Nc ||
@@ -4856,9 +4859,9 @@ int main(int argc, char** argv) {
             p.type == kRelocLdst128AbsLo12Nc ||
             p.type == kRelocAdrGotPage || p.type == kRelocLd64GotLo12Nc)
           ++new_type;
-      Check(new_type == 538,
-            "l5: 538 new-type pendings in the real link "
-            "(420 + 8 + 1 + 109)");
+      Check(new_type == 554,
+            "l5: 554 new-type pendings in the real link "
+            "(436 + 8 + 1 + 109)");
       WrittenSo so;
       Diagnostics sd;
       SoWriterOptions opts;
@@ -5341,7 +5344,10 @@ int main(int argc, char** argv) {
                  "localtime_r", "malloc", "memcmp", "memcpy", "memfd_create",
                  "memset", "pthread_cond_broadcast", "pthread_cond_destroy",
                  "pthread_cond_init", "pthread_cond_signal",
-                 "pthread_cond_wait", "pthread_create", "pthread_detach",
+                 "pthread_cond_wait", "pthread_cond_timedwait",
+                 "pthread_condattr_destroy", "pthread_condattr_init",
+                 "pthread_condattr_setclock", "pthread_create",
+                 "pthread_detach",
                  "pthread_equal", "pthread_getspecific", "pthread_join",
                  "pthread_key_create", "pthread_key_delete",
                  "pthread_mutex_destroy", "pthread_mutex_init",
