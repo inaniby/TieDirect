@@ -39,6 +39,7 @@ PACKAGING = [
     "linker.cpp",
     "elf_reader.cpp",
     "self_linker.cpp",
+    "so_writer.cpp",
     "apk_verify.cpp",
     "packaging.cpp",
 ]

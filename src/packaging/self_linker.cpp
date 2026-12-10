@@ -37,8 +37,12 @@ bool IsWrite(const ObjSection& s) { return (s.flags & 0x1) != 0; }  // SHF_WRITE
 bool IsExec(const ObjSection& s) { return (s.flags & 0x4) != 0; }  // SHF_EXECINSTR
 bool IsNobits(const ObjSection& s) { return s.type == 8; }          // SHT_NOBITS
 
-bool IsSupportedReloc(uint32_t type) {
-  switch (type) {
+bool StartsWith(const std::string& s, const std::string& prefix) {
+  return s.size() >= prefix.size() &&
+         s.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool IsSupportedReloc(uint32_t type) {  switch (type) {
     case kRelocAbs64:
     case kRelocPrel64:
     case kRelocPrel32:
@@ -586,7 +590,14 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
           r.kind = ResolvedSymbol::Kind::DynamicImport;
           r.type = 0;
           r.library = library;
-          out->symbols[tgt_name] = r;
+          // A strong provider, once recorded, is not overwritten by a
+          // later weak reference to the same name (L-3 marks weak imports
+          // by the empty library; a name any strong reference needs must
+          // keep its provider).
+          auto existing = out->symbols.find(tgt_name);
+          if (existing == out->symbols.end() ||
+              existing->second.library.empty())
+            out->symbols[tgt_name] = r;
         } else if (target == Target::Absolute) {
           p.address_kind = PendingReloc::AddressKind::Absolute;
           p.absolute_value = abs_value;
@@ -636,8 +647,25 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
               p.target_offset = tgt_offset;
               p.symbol_name = tgt_name;
             } else if (!tgt_name.empty()) {
+              // L-3 correction (lld ground truth, §2.2 E-11): entries in
+              // .init_array/.fini_array are filled by R_AARCH64_RELATIVE,
+              // even when the target is a named defined global; the
+              // symbolic ABS64 form is only for .data.rel.ro tables.
+              const std::string& patch_name =
+                  out->sections[patch_section].name;
+              bool is_init_fini =
+                  patch_name == ".init_array" ||
+                  patch_name == ".fini_array" ||
+                  StartsWith(patch_name, ".init_array.") ||
+                  StartsWith(patch_name, ".fini_array.");
               p.address_kind = PendingReloc::AddressKind::Zero;
-              p.dynamic_kind = PendingReloc::DynamicKind::Abs64;
+              if (is_init_fini) {
+                p.dynamic_kind = PendingReloc::DynamicKind::Relative;
+                p.target_section = tgt_section;
+                p.target_offset = tgt_offset;
+              } else {
+                p.dynamic_kind = PendingReloc::DynamicKind::Abs64;
+              }
               p.symbol_name = tgt_name;
             } else {
               p.address_kind = PendingReloc::AddressKind::Zero;

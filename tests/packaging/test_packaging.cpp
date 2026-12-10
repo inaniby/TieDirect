@@ -31,6 +31,7 @@
 #include "packaging/elf_reader.h"
 #include "packaging/hash_util.h"
 #include "packaging/self_linker.h"
+#include "packaging/so_writer.h"
 #include "packaging/linker.h"
 #include "packaging/packaging.h"
 #include "packaging/signer.h"
@@ -64,6 +65,14 @@ static bool ReadFileBytes(const std::string& path,
   *out = std::vector<uint8_t>(std::istreambuf_iterator<char>(f),
                               std::istreambuf_iterator<char>());
   return true;
+}
+static bool WriteFileBytes(const std::string& path,
+                           const std::vector<uint8_t>& bytes) {
+  std::ofstream f(path, std::ios::binary);
+  if (!f) return false;
+  f.write(reinterpret_cast<const char*>(bytes.data()),
+          static_cast<std::streamsize>(bytes.size()));
+  return static_cast<bool>(f);
 }
 
 // Real DEX for V-S7 tests (W8): one carrier class with a single
@@ -3213,6 +3222,35 @@ int main(int argc, char** argv) {
       Check(in_common,
             "self-link: COMMON symbol allocated in .bss.common");
     }
+    // (l2) L-3 correction: ABS64 in .init_array/.fini_array to a named
+    // defined function resolves to RELATIVE, not symbolic ABS64
+    // (lld ground truth, §2.2 E-11: init/fini entries are filled by
+    // R_AARCH64_RELATIVE).
+    {
+      ElfSection init;
+      init.name = ".init_array";
+      init.type = 14;  // SHT_INIT_ARRAY
+      init.flags = kShfAlloc | kShfWrite;
+      init.align = 8;
+      init.data = std::vector<uint8_t>(8, 0);
+      init.relocs = {{0, kRelocAbs64, "init_fn", "", 0}};
+      ElfSection text = text_sec(".text.init");
+      LinkInput in;
+      in.objects = {make_obj({init, text},
+                             {func_sym("init_fn", ".text.init")})};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: .init_array object links");
+      bool relative = false;
+      for (const PendingReloc& p : out.pending)
+        if (p.type == kRelocAbs64 &&
+            out.sections[p.section].name == ".init_array" &&
+            p.dynamic_kind == PendingReloc::DynamicKind::Relative)
+          relative = true;
+      Check(relative,
+            "self-link: ABS64 in .init_array resolves to RELATIVE");
+    }
     // (m) Merge order: R, RE, RW (NOBITS last), non-alloc.
     {
       ElfSection t = text_sec(".text.a");
@@ -3294,6 +3332,354 @@ int main(int argc, char** argv) {
             "self-link: stripped prebuilt .so falls through to sys list");
       Check(out.needed == std::vector<std::string>{"libc.so"},
             "self-link: stripped prebuilt .so does not shadow sys lookup");
+    }
+  }
+
+  // §27. L-3: `.so` write-out.
+  {
+    using namespace self_linker;
+    auto u16 = [](const std::vector<uint8_t>& b, size_t off) {
+      return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
+    };
+    auto u32 = [](const std::vector<uint8_t>& b, size_t off) {
+      uint32_t v = 0;
+      for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(b[off + i]) << (i * 8);
+      return v;
+    };
+    auto u64 = [](const std::vector<uint8_t>& b, size_t off) {
+      uint64_t v = 0;
+      for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(b[off + i]) << (i * 8);
+      return v;
+    };
+    auto readelf_text = [&](const std::string& path,
+                            const std::string& args) {
+      std::string out_path = (tmp / "l3-readelf.txt").string();
+      SystemOk("aarch64-linux-gnu-readelf " + args + " \"" + path +
+               "\" > \"" + out_path + "\" 2>&1");
+      std::vector<uint8_t> bytes;
+      if (!ReadFileBytes(out_path, &bytes)) return std::string();
+      return std::string(bytes.begin(), bytes.end());
+    };
+    auto readelf_has = [&](const std::string& path,
+                           const std::string& args,
+                           const std::string& needle) {
+      return readelf_text(path, args).find(needle) != std::string::npos;
+    };
+    // Object A: main (calls helper + ext_fn, takes .rodata.str's
+    // address), .rodata.str, vtable with ABS64s, .eh_frame with one
+    // FDE, .debug_info, helper, a .bss global.
+    ElfSection text_main;
+    text_main.name = ".text.main";
+    text_main.type = kShtProgbits;
+    text_main.flags = kShfAlloc | kShfExecinstr;
+    text_main.align = 4;
+    text_main.data = {0x00, 0x00, 0x00, 0x94,  // BL (CALL26 helper)
+                      0x00, 0x00, 0x00, 0x94,  // BL (CALL26 ext_fn)
+                      0x00, 0x00, 0x00, 0x90,  // ADRP (.rodata.str)
+                      0x00, 0x00, 0x00, 0x91};  // ADD (.rodata.str)
+    text_main.relocs = {{0, kRelocCall26, "helper", "", 0},
+                        {4, kRelocCall26, "ext_fn", "", 0},
+                        {8, kRelocAdrPrelPgHi21, "", ".rodata.str", 0},
+                        {12, kRelocAddAbsLo12Nc, "", ".rodata.str", 0}};
+    ElfSection ro;
+    ro.name = ".rodata.str";
+    ro.type = kShtProgbits;
+    ro.flags = kShfAlloc;
+    ro.align = 1;
+    ro.data = {'h', 'e', 'l', 'l', 'o', '\0'};
+    ElfSection vtab;
+    vtab.name = ".data.rel.ro.vtab";
+    vtab.type = kShtProgbits;
+    vtab.flags = kShfAlloc | kShfWrite;
+    vtab.align = 8;
+    vtab.data = std::vector<uint8_t>(16, 0);
+    vtab.relocs = {{0, kRelocAbs64, "helper", "", 0},
+                   {8, kRelocAbs64, "", ".rodata.str", 0}};
+    // Minimal .eh_frame: one CIE (FDE encoding pcrel+sdata8) + one FDE
+    // covering .text.main (PREL64 initial_location).
+    ElfSection eh;
+    eh.name = ".eh_frame";
+    eh.type = kShtProgbits;
+    eh.flags = kShfAlloc;
+    eh.align = 8;
+    eh.data = {
+        0x10, 0x00, 0x00, 0x00,  // CIE length 16
+        0x00, 0x00, 0x00, 0x00,  // CIE_id 0
+        0x01,                    // version 1
+        0x7a, 0x52, 0x00,        // augmentation "zR\0"
+        0x01,                    // code_align 1
+        0x78,                    // data_align -8
+        0x1e,                    // return_address_register 30
+        0x01,                    // augmentation length 1
+        0x1c,                    // FDE encoding: pcrel + sdata8
+        0x0c, 0x1f, 0x00,        // DW_CFA_def_cfa r31, 0
+        0x15, 0x00, 0x00, 0x00,  // FDE length 21
+        0x14, 0x00, 0x00, 0x00,  // CIE_pointer 20
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // initial_location
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // address_range 16
+        0x00};                   // DW_CFA_nop
+    eh.relocs = {{28, kRelocPrel64, "", ".text.main", 0}};
+    ElfSection dbg;
+    dbg.name = ".debug_info";
+    dbg.type = kShtProgbits;
+    dbg.flags = 0;
+    dbg.align = 1;
+    dbg.data = std::vector<uint8_t>(8, 0);
+    dbg.relocs = {{0, kRelocPrel32, "helper", "", 0}};
+    ElfSection text_helper;
+    text_helper.name = ".text.helper";
+    text_helper.type = kShtProgbits;
+    text_helper.flags = kShfAlloc | kShfExecinstr;
+    text_helper.align = 4;
+    text_helper.data = {0xC0, 0x03, 0x5F, 0xD6,  // ret
+                        0x1F, 0x20, 0x03, 0xD5};  // nop (size 8 = symbol size)
+    ElfSection bss_g;
+    bss_g.name = ".bss.g";
+    bss_g.type = kShtNobits;
+    bss_g.flags = kShfAlloc | kShfWrite;
+    bss_g.align = 8;
+    bss_g.is_nobits = true;
+    bss_g.nobits_size = 8;
+    // Object B: tail-calls helper (cross-object, defined -> PLT),
+    // takes an import object's address (GLOB_DAT) and its own string.
+    ElfSection text_main2;
+    text_main2.name = ".text.main2";
+    text_main2.type = kShtProgbits;
+    text_main2.flags = kShfAlloc | kShfExecinstr;
+    text_main2.align = 4;
+    text_main2.data = {0x00, 0x00, 0x00, 0x14,  // B (JUMP26 helper)
+                       0xC0, 0x03, 0x5F, 0xD6};  // ret
+    text_main2.relocs = {{0, kRelocJump26, "helper", "", 0}};
+    ElfSection ro2;
+    ro2.name = ".rodata.str2";
+    ro2.type = kShtProgbits;
+    ro2.flags = kShfAlloc;
+    ro2.align = 1;
+    ro2.data = {'b', 'y', 'e', '\0'};
+    ElfSection tab;
+    tab.name = ".data.rel.ro.tab";
+    tab.type = kShtProgbits;
+    tab.flags = kShfAlloc | kShfWrite;
+    tab.align = 8;
+    tab.data = std::vector<uint8_t>(16, 0);
+    tab.relocs = {{0, kRelocAbs64, "g_obj", "", 0},
+                  {8, kRelocAbs64, "", ".rodata.str2", 0}};
+    auto func_sym = [](const std::string& name, const std::string& sec) {
+      return ElfSymbol{name, kStbGlobal, kSttFunc, sec, 0, 8};
+    };
+    LinkInput in;
+    in.objects = {
+        write_elf_object({text_main, ro, vtab, eh, dbg, text_helper, bss_g},
+                         {func_sym("main", ".text.main"),
+                          func_sym("helper", ".text.helper"),
+                          ElfSymbol{"gvar", kStbGlobal, kSttObject, ".bss.g",
+                                   0, 8},
+                          ElfSymbol{"ext_fn", kStbGlobal, kSttNotype, "", 0,
+                                   0}}),
+        write_elf_object({text_main2, ro2, tab},
+                         {func_sym("main2", ".text.main2"),
+                          ElfSymbol{"helper", kStbGlobal, kSttNotype, "", 0,
+                                   0},  // UND: cross-object call target
+                          ElfSymbol{"g_obj", kStbGlobal, kSttObject, "", 0,
+                                   0}})};
+    in.sys_syms.symbols = {{"ext_fn", "libc.so"},
+                           {"g_obj", "libandroid.so"}};
+    LinkResult lr;
+    Diagnostics ld;
+    Check(LinkObjects(in, &lr, &ld) && !ld.has_errors(),
+          "so-write: link inputs for L-3");
+    WrittenSo so;
+    Diagnostics d;
+    SoWriterOptions opts;
+    Check(WriteSharedObject(lr, opts, &so, &d) && !d.has_errors(),
+          "so-write: WriteSharedObject succeeds");
+    Check(so.plt_stubs == 2 && so.got_slots == 1 &&
+              so.rela_dyn_count == 4 && so.relacount == 2 &&
+              so.rela_plt_count == 2 && so.dynsym_count == 7 &&
+              so.fde_count == 1,
+          "so-write: counts (2 PLT stubs, 1 GOT slot, 4 .rela.dyn, "
+          "RELACOUNT 2, 2 .rela.plt, 7 .dynsym, 1 FDE)");
+    std::string so_path = (tmp / "l3.so").string();
+    Check(WriteFileBytes(so_path, so.bytes), "so-write: write l3.so");
+    // ELF header: ET_DYN, AArch64, entry 0, 9 program headers.
+    Check(so.bytes.size() > 64 && so.bytes[0] == 0x7f &&
+              so.bytes[1] == 'E' && so.bytes[2] == 'L' &&
+              so.bytes[3] == 'F' && u16(so.bytes, 16) == 3 &&
+              u16(so.bytes, 18) == 183 && u64(so.bytes, 24) == 0 &&
+              u16(so.bytes, 56) == 9,
+          "so-write: ELF header (ET_DYN, AArch64, entry 0, 9 phdrs)");
+    // Dynamic segment (readelf): NEEDED order, BIND_NOW, RELACOUNT,
+    // no SONAME, no VERNEED/VERSYM (first round omits them).
+    Check(readelf_has(so_path, "-d", "libandroid.so") &&
+              readelf_has(so_path, "-d", "libc.so") &&
+              readelf_has(so_path, "-d", "BIND_NOW") &&
+              readelf_has(so_path, "-d", "RELACOUNT") &&
+              !readelf_has(so_path, "-d", "SONAME") &&
+              !readelf_has(so_path, "-d", "VERNEED") &&
+              !readelf_has(so_path, "-d", "VERSYM"),
+          "so-write: dynamic segment (NEEDED, BIND_NOW, RELACOUNT, no "
+          "SONAME/VERNEED)");
+    // Program headers: DYNAMIC, GNU_RELRO, GNU_EH_FRAME; no NOTE.
+    // LOAD alignment is 16KB.
+    Check(readelf_has(so_path, "-l", "GNU_RELRO") &&
+              readelf_has(so_path, "-l", "GNU_EH_FRAME") &&
+              readelf_has(so_path, "-l", "DYNAMIC") &&
+              readelf_has(so_path, "-l", "0x4000") &&
+              !readelf_has(so_path, "-l", "NOTE"),
+          "so-write: program headers (RELRO/EH_FRAME/DYNAMIC, 16KB "
+          "align, no NOTE)");
+    // Relocations: all four dynamic types present (wide output: plain
+    // readelf truncates the long type names).
+    Check(readelf_has(so_path, "-rW", "R_AARCH64_JUMP_SLOT") &&
+              readelf_has(so_path, "-rW", "R_AARCH64_GLOB_DAT") &&
+              readelf_has(so_path, "-rW", "R_AARCH64_RELATIVE") &&
+              readelf_has(so_path, "-rW", "R_AARCH64_ABS64"),
+          "so-write: .rela.dyn/.rela.plt carry all four types");
+    // .dynsym: defined + imports, weak/strong as resolved.
+    Check(readelf_has(so_path, "--dyn-syms", "helper") &&
+              readelf_has(so_path, "--dyn-syms", "ext_fn") &&
+              readelf_has(so_path, "--dyn-syms", "g_obj") &&
+              readelf_has(so_path, "--dyn-syms", "main2"),
+          "so-write: .dynsym holds defined + imported symbols");
+    // PLT0 first word + stub immediates (lld form, verified against
+    // the real bridge2 .so dump).
+    {
+      uint64_t plt_off = so.section_offsets[".plt"];
+      uint64_t got_plt = so.got_plt_addr;
+      uint64_t plt = so.plt_addr;
+      Check(u32(so.bytes, plt_off + 0) == 0xa9bf7bf0,
+            "so-write: PLT0 starts with stp x16, x30, [sp, #-16]!");
+      // Stub 0 is ext_fn (first import): adrp/ldr/add/br with the
+      // slot's low 12 bits in both LDR and ADD immediates.
+      uint64_t stub0 = plt + 32;
+      uint64_t slot0 = got_plt + 24;
+      uint32_t adrp = u32(so.bytes, plt_off + 32);
+      uint32_t ldr = u32(so.bytes, plt_off + 36);
+      uint32_t add = u32(so.bytes, plt_off + 40);
+      uint32_t br = u32(so.bytes, plt_off + 44);
+      uint32_t lo12 = static_cast<uint32_t>(slot0 & 0xfff);
+      Check((adrp & 0x9f000000u) == 0x90000000u &&
+                (ldr & 0xfffffc00u) ==
+                    (0xf9400000u | ((lo12 / 8) << 10)) &&
+                (ldr & 0x3ffu) == ((16 << 5) | 17) &&
+                (add & 0xffc00000u) == 0x91000000u &&
+                ((add >> 10) & 0xfff) == lo12 &&
+                (add & 0x3ffu) == ((16 << 5) | 16) &&
+                br == 0xd61f0220,
+            "so-write: PLT stub is adrp/ldr/add/br with GOT-slot "
+            "immediates");
+      // The BL in .text.main+4 targets the ext_fn stub; the BL at +0
+      // targets the helper stub (plt+48).
+      uint64_t text_off = so.section_offsets[".text"];
+      uint64_t text_addr = so.section_addrs[".text"];
+      auto bl_target = [&](size_t at) {
+        uint32_t insn = u32(so.bytes, text_off + at);
+        int32_t imm26 = static_cast<int32_t>(insn & 0x3ffffffu);
+        if ((imm26 & 0x2000000) != 0) imm26 -= 0x4000000;
+        return text_addr + at +
+               (static_cast<uint64_t>(imm26) << 2);
+      };
+      Check(bl_target(4) == stub0,
+            "so-write: CALL26 to import patched to its PLT stub");
+      Check(bl_target(0) == plt + 48,
+            "so-write: CALL26 to defined function patched to its PLT "
+            "stub");
+      // The ADRP+ADD at .text.main+8/+12 target .rodata.str directly.
+      uint32_t adrp_insn = u32(so.bytes, text_off + 8);
+      uint32_t immlo = (adrp_insn >> 29) & 0x3;
+      uint32_t immhi = (adrp_insn >> 5) & 0x7ffff;
+      int32_t raw_delta =
+          static_cast<int32_t>((immhi << 2) | immlo);
+      if ((raw_delta & 0x100000) != 0) raw_delta -= 0x200000;
+      int64_t page_delta = raw_delta;
+      uint64_t rodata_page = so.section_addrs[".rodata"] & ~0xfffULL;
+      uint64_t patch_page = (text_addr + 8) & ~0xfffULL;
+      Check(patch_page + (static_cast<uint64_t>(page_delta) << 12) ==
+                rodata_page,
+            "so-write: ADRP to section symbol patched to .rodata page");
+      uint32_t add_insn = u32(so.bytes, text_off + 12);
+      Check(((add_insn >> 10) & 0xfff) ==
+                (so.section_addrs[".rodata"] & 0xfff),
+            "so-write: ADD lo12 patched to .rodata offset");
+    }
+    // .eh_frame_hdr: version/encodings/count + the FDE entry points
+    // inside .eh_frame.
+    {
+      uint64_t hdr_off = so.section_offsets[".eh_frame_hdr"];
+      uint64_t hdr_addr = so.section_addrs[".eh_frame_hdr"];
+      uint64_t eh_addr = so.section_addrs[".eh_frame"];
+      uint64_t eh_size = 0;
+      {
+        // .eh_frame size from the section list: the merged .eh_frame
+        // holds one CIE (20) + one FDE (25) = 45 bytes.
+        eh_size = 45;
+      }
+      Check(so.bytes[hdr_off + 0] == 1 && so.bytes[hdr_off + 1] == 0x1b &&
+                so.bytes[hdr_off + 2] == 0x03 &&
+                so.bytes[hdr_off + 3] == 0x3b &&
+                u32(so.bytes, hdr_off + 8) == 1,
+            "so-write: .eh_frame_hdr header (v1, 1b/03/3b, 1 FDE)");
+      int32_t loc = static_cast<int32_t>(u32(so.bytes, hdr_off + 12));
+      int32_t fde = static_cast<int32_t>(u32(so.bytes, hdr_off + 16));
+      uint64_t loc_addr = hdr_addr + static_cast<uint64_t>(loc);
+      uint64_t fde_addr = hdr_addr + static_cast<uint64_t>(fde);
+      Check(loc_addr == so.section_addrs[".text"] &&
+                fde_addr >= eh_addr && fde_addr < eh_addr + eh_size,
+            "so-write: .eh_frame_hdr entry (initial_location = "
+            ".text.main, FDE inside .eh_frame)");
+    }
+    // .symtab present unless stripped; debug sections follow the flag.
+    Check(readelf_has(so_path, "-S", ".symtab") &&
+              readelf_has(so_path, "-S", ".debug_info"),
+          "so-write: .symtab + .debug_info kept by default (S4-L-8)");
+    {
+      WrittenSo so_stripped;
+      Diagnostics d2;
+      SoWriterOptions strip_opts;
+      strip_opts.strip = true;
+      Check(WriteSharedObject(lr, strip_opts, &so_stripped, &d2) &&
+                !d2.has_errors(),
+            "so-write: stripped WriteSharedObject succeeds");
+      std::string stripped_path = (tmp / "l3-stripped.so").string();
+      Check(WriteFileBytes(stripped_path, so_stripped.bytes),
+            "so-write: write stripped l3.so");
+      Check(!readelf_has(stripped_path, "-S", ".symtab") &&
+                !readelf_has(stripped_path, "-S", ".debug_info"),
+            "so-write: strip omits .symtab + .debug_info");
+    }
+    // .init_array: emitted with INIT_ARRAY tags + a RELATIVE reloc.
+    {
+      ElfSection init;
+      init.name = ".init_array";
+      init.type = 14;  // SHT_INIT_ARRAY
+      init.flags = kShfAlloc | kShfWrite;
+      init.align = 8;
+      init.data = std::vector<uint8_t>(8, 0);
+      init.relocs = {{0, kRelocAbs64, "init_fn", "", 0}};
+      ElfSection text_init;
+      text_init.name = ".text.init";
+      text_init.type = kShtProgbits;
+      text_init.flags = kShfAlloc | kShfExecinstr;
+      text_init.align = 4;
+      text_init.data = {0xC0, 0x03, 0x5F, 0xD6,  // ret
+                        0x1F, 0x20, 0x03, 0xD5};  // nop (size 8 = symbol size)
+      LinkInput in2;
+      in2.objects = {write_elf_object(
+          {init, text_init}, {func_sym("init_fn", ".text.init")})};
+      LinkResult lr2;
+      Diagnostics ld2;
+      Check(LinkObjects(in2, &lr2, &ld2) && !ld2.has_errors(),
+            "so-write: .init_array link inputs");
+      WrittenSo so2;
+      Diagnostics d3;
+      Check(WriteSharedObject(lr2, opts, &so2, &d3) && !d3.has_errors(),
+            "so-write: .init_array WriteSharedObject succeeds");
+      std::string init_path = (tmp / "l3-init.so").string();
+      Check(WriteFileBytes(init_path, so2.bytes),
+            "so-write: write l3-init.so");
+      Check(readelf_has(init_path, "-d", "INIT_ARRAY") &&
+                readelf_has(init_path, "-rW", "R_AARCH64_RELATIVE"),
+            "so-write: .init_array emits INIT_ARRAY tags + RELATIVE");
     }
   }
 
