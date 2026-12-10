@@ -243,6 +243,17 @@ int main(int argc, char** argv) {
   fs::create_directories(tmp);
   fs::current_path(tmp);  // linker seam must not find src/runtime/ here
 
+  // L-6: V-S10 now loads the shipped system symbol list. This test
+  // binary runs from a temp CWD and its exe-adjacent paths do not
+  // carry the list, so default TIEDIRECT_SYSTEM_SYMBOLS to the repo
+  // copy (overwrite=0: an explicit setting wins, and §30's loader
+  // tests unset/re-set it as needed).
+  {
+    fs::path repo = fixtures.parent_path().parent_path().parent_path();
+    setenv("TIEDIRECT_SYSTEM_SYMBOLS",
+           (repo / "src/runtime/system_symbols.txt").string().c_str(), 0);
+  }
+
   // 1. CRC-32 known vector.
   {
     std::string s = "123456789";
@@ -4657,6 +4668,383 @@ int main(int argc, char** argv) {
         Check(FindPrebuiltRuntime(d).empty() && !d.has_errors(),
               "l5: no runtime env and no CWD copy -> not found");
       }
+    }
+  }
+
+  // §30. L-6: the shipped system library symbol list (S4-L-5 (a)) —
+  // parse, load, share with the linker, and V-S10 without NDK.
+  {
+    using namespace self_linker;
+    fs::path repo = fixtures.parent_path().parent_path().parent_path();
+    fs::path shipped = repo / "src/runtime/system_symbols.txt";
+    std::vector<uint8_t> list_bytes;
+    Check(ReadFileBytes(shipped.string(), &list_bytes),
+          "l6: read shipped list");
+
+    // (a) The shipped list parses: 4 libraries, spot checks, the
+    // provider map agrees, the file is sorted with no duplicates, and
+    // the bytes hash to the shipped constant (version binding, same
+    // discipline as the prebuilt .o in §29).
+    SystemSymbolList list;
+    {
+      std::string error;
+      Check(ParseSystemSymbolList(list_bytes, &list, &error) && error.empty(),
+            "l6: shipped list parses");
+      Check(sha256_hex(list_bytes.data(), list_bytes.size()) ==
+                kSystemSymbolsSha256,
+            "l6: shipped list hash matches the constant");
+      Check(list.by_library.size() == 4,
+            "l6: shipped list has 4 libraries");
+      auto has = [&](const std::string& lib, const std::string& sym) {
+        auto it = list.by_library.find(lib);
+        return it != list.by_library.end() && it->second.count(sym) != 0;
+      };
+      Check(has("libc.so", "calloc") && has("libc.so", "memfd_create"),
+            "l6: spot check libc.so");
+      Check(has("liblog.so", "__android_log_print"),
+            "l6: spot check liblog.so");
+      Check(has("libandroid.so", "ANativeActivity_finish"),
+            "l6: spot check libandroid.so");
+      Check(has("libdl.so", "dlopen") && has("libdl.so", "dlsym"),
+            "l6: spot check libdl.so");
+      const std::string* calloc_lib = list.provider.Lookup("calloc");
+      Check(calloc_lib != nullptr && *calloc_lib == "libc.so",
+            "l6: provider resolves calloc -> libc.so");
+      const std::string* dlopen_lib = list.provider.Lookup("dlopen");
+      Check(dlopen_lib != nullptr && *dlopen_lib == "libdl.so",
+            "l6: provider resolves dlopen -> libdl.so");
+      Check(list.provider.Lookup("td_no_such_symbol") == nullptr,
+            "l6: provider misses unknown symbol");
+      // The file is sorted by (library, symbol) with no duplicates.
+      std::string text(list_bytes.begin(), list_bytes.end());
+      std::vector<std::pair<std::string, std::string>> pairs;
+      size_t pos = 0;
+      bool well_formed = true;
+      while (pos <= text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        std::string line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        if (line.empty() || line[0] == '#') continue;
+        size_t tab = line.find('\t');
+        if (tab == std::string::npos) {
+          well_formed = false;
+          break;
+        }
+        pairs.emplace_back(line.substr(0, tab), line.substr(tab + 1));
+      }
+      Check(well_formed && std::is_sorted(pairs.begin(), pairs.end()) &&
+                std::adjacent_find(pairs.begin(), pairs.end()) ==
+                    pairs.end(),
+            "l6: shipped list is sorted, no duplicates");
+      size_t total = 0;
+      for (const auto& kv : list.by_library) total += kv.second.size();
+      Check(total == pairs.size() && total > 1000,
+            "l6: parsed entry count matches file lines");
+    }
+
+    // (b) Loader errors are PKG-438, never silent. A tampered or
+    // missing list fails; malformed content is rejected by the parser
+    // directly (the loader checks the hash before parsing, so a bad
+    // line can only reach the parser with a matching hash in a test).
+    {
+      std::string tampered = (tmp / "l6-tampered.txt").string();
+      std::vector<uint8_t> bad = list_bytes;
+      bad[bad.size() / 2] ^= 0xff;
+      Check(WriteFileBytes(tampered, bad), "l6: write tampered list");
+      setenv("TIEDIRECT_SYSTEM_SYMBOLS", tampered.c_str(), 1);
+      {
+        Diagnostics d;
+        SystemSymbolList out;
+        Check(!LoadSystemSymbolList(&out, d) && HasCode(d, "PKG-438"),
+              "l6: tampered list -> PKG-438");
+      }
+      setenv("TIEDIRECT_SYSTEM_SYMBOLS",
+             (tmp / "l6-no-such.txt").string().c_str(), 1);
+      {
+        Diagnostics d;
+        SystemSymbolList out;
+        Check(!LoadSystemSymbolList(&out, d) && HasCode(d, "PKG-438"),
+              "l6: missing list -> PKG-438");
+      }
+      {
+        std::string error;
+        SystemSymbolList out;
+        std::vector<uint8_t> bad_line = {'l', 'i', 'b', 'c', '.', 's',
+                                         'o', ' ', 'f', 'o', 'o', '\n'};
+        Check(!ParseSystemSymbolList(bad_line, &out, &error) &&
+                  !error.empty(),
+              "l6: malformed line rejected by parser");
+        std::vector<uint8_t> dup = {'l', 'i', 'b', 'c', '.', 's', 'o',
+                                    '\t', 'f', 'o', 'o', '\n', 'l', 'i',
+                                    'b', 'c', '.', 's', 'o', '\t', 'f',
+                                    'o', 'o', '\n'};
+        Check(!ParseSystemSymbolList(dup, &out, &error),
+              "l6: duplicate pair rejected by parser");
+        std::vector<uint8_t> unknown_lib = {'l', 'i', 'b', 'X', '.',
+                                            's', 'o', '\t', 'f', 'o',
+                                            'o', '\n'};
+        Check(!ParseSystemSymbolList(unknown_lib, &out, &error),
+              "l6: unknown library rejected by parser");
+      }
+      // Restore the default for the rest of the suite.
+      setenv("TIEDIRECT_SYSTEM_SYMBOLS", shipped.string().c_str(), 1);
+    }
+
+    // (c) The self-linker resolves through the loaded list (§5.2
+    // step 3): the loaded provider is plugged in as-is, one libc +
+    // one liblog call link with the right DT_NEEDED entries, an
+    // unknown symbol still fails with PKG-435, and every §29
+    // hand-built symbol is present in the loaded list with the same
+    // library.
+    {
+      Diagnostics d;
+      SystemSymbolList loaded;
+      Check(LoadSystemSymbolList(&loaded, d) && !d.has_errors(),
+            "l6: loader loads the shipped list");
+      // §29's hand-built table (the 59 td_runtime.o needs + the 10
+      // archive members need transitively).
+      static const std::pair<const char*, const char*> kL5SysSyms[] = {
+          {"AInputEvent_getType", "libandroid.so"},
+          {"AInputQueue_attachLooper", "libandroid.so"},
+          {"AInputQueue_detachLooper", "libandroid.so"},
+          {"AInputQueue_finishEvent", "libandroid.so"},
+          {"AInputQueue_getEvent", "libandroid.so"},
+          {"AInputQueue_preDispatchEvent", "libandroid.so"},
+          {"AKeyEvent_getAction", "libandroid.so"},
+          {"AKeyEvent_getKeyCode", "libandroid.so"},
+          {"ALooper_addFd", "libandroid.so"},
+          {"ALooper_forThread", "libandroid.so"},
+          {"ALooper_prepare", "libandroid.so"},
+          {"ALooper_removeFd", "libandroid.so"},
+          {"AMotionEvent_getAction", "libandroid.so"},
+          {"AMotionEvent_getX", "libandroid.so"},
+          {"AMotionEvent_getY", "libandroid.so"},
+          {"ANativeActivity_finish", "libandroid.so"},
+          {"ANativeWindow_getFormat", "libandroid.so"},
+          {"ANativeWindow_getHeight", "libandroid.so"},
+          {"ANativeWindow_getWidth", "libandroid.so"},
+          {"ANativeWindow_lock", "libandroid.so"},
+          {"ANativeWindow_setBuffersGeometry", "libandroid.so"},
+          {"ANativeWindow_unlockAndPost", "libandroid.so"},
+          {"__android_log_print", "liblog.so"},
+          {"__errno", "libc.so"},
+          {"abort", "libc.so"},
+          {"calloc", "libc.so"},
+          {"clock_gettime", "libc.so"},
+          {"eventfd", "libc.so"},
+          {"fclose", "libc.so"},
+          {"fflush", "libc.so"},
+          {"fopen", "libc.so"},
+          {"fprintf", "libc.so"},
+          {"free", "libc.so"},
+          {"getauxval", "libc.so"},
+          {"localtime_r", "libc.so"},
+          {"malloc", "libc.so"},
+          {"memcmp", "libc.so"},
+          {"memcpy", "libc.so"},
+          {"memfd_create", "libc.so"},
+          {"memset", "libc.so"},
+          {"pthread_cond_broadcast", "libc.so"},
+          {"pthread_cond_destroy", "libc.so"},
+          {"pthread_cond_init", "libc.so"},
+          {"pthread_cond_signal", "libc.so"},
+          {"pthread_cond_wait", "libc.so"},
+          {"pthread_create", "libc.so"},
+          {"pthread_detach", "libc.so"},
+          {"pthread_equal", "libc.so"},
+          {"pthread_getspecific", "libc.so"},
+          {"pthread_join", "libc.so"},
+          {"pthread_key_create", "libc.so"},
+          {"pthread_key_delete", "libc.so"},
+          {"pthread_mutex_destroy", "libc.so"},
+          {"pthread_mutex_init", "libc.so"},
+          {"pthread_mutex_lock", "libc.so"},
+          {"pthread_mutex_unlock", "libc.so"},
+          {"pthread_once", "libc.so"},
+          {"pthread_self", "libc.so"},
+          {"pthread_setspecific", "libc.so"},
+          {"read", "libc.so"},
+          {"realloc", "libc.so"},
+          {"snprintf", "libc.so"},
+          {"strcmp", "libc.so"},
+          {"strlen", "libc.so"},
+          {"strncmp", "libc.so"},
+          {"sysconf", "libc.so"},
+          {"vsnprintf", "libc.so"},
+          {"write", "libc.so"},
+          {"__system_property_get", "libc.so"},
+      };
+      std::string first_bad;
+      for (const auto& kv : kL5SysSyms) {
+        const std::string* got = loaded.provider.Lookup(kv.first);
+        if (got == nullptr || *got != kv.second) {
+          first_bad = std::string(kv.first) + " -> " +
+                      (got == nullptr ? "(missing)" : *got);
+          break;
+        }
+      }
+      Check(first_bad.empty(),
+            "l6: §29 hand-built symbols covered by shipped list" +
+                (first_bad.empty()
+                     ? std::string()
+                     : " (first mismatch: " + first_bad + ")"));
+      auto make_obj = [](std::vector<ElfSection> secs,
+                         std::vector<ElfSymbol> syms) {
+        return write_elf_object(secs, syms);
+      };
+      auto func_sym = [](const std::string& name, const std::string& sec) {
+        return ElfSymbol{name, kStbGlobal, kSttFunc, sec, 0, 8};
+      };
+      auto caller_sec = [](std::vector<std::string> calls) {
+        ElfSection s;
+        s.name = ".text.main";
+        s.type = kShtProgbits;
+        s.flags = kShfAlloc | kShfExecinstr;
+        s.align = 4;
+        s.data = {0xC0, 0x03, 0x5F, 0xD6};  // ret
+        for (const auto& callee : calls) {
+          s.data.insert(s.data.end(), {0x00, 0x00, 0x00, 0x94});  // BL
+          s.relocs.push_back({static_cast<uint32_t>(s.data.size() - 4),
+                              kRelocCall26, callee, "", 0});
+        }
+        return s;
+      };
+      {
+        LinkInput in;
+        in.objects = {make_obj(
+            {caller_sec({"calloc", "__android_log_print"})},
+            {func_sym("main", ".text.main"),
+             ElfSymbol{"calloc", kStbGlobal, kSttNotype, "", 0, 0},
+             ElfSymbol{"__android_log_print", kStbGlobal, kSttNotype, "",
+                       0, 0}})};
+        in.sys_syms = loaded.provider;  // the loaded list, as-is
+        LinkResult out;
+        Diagnostics d2;
+        Check(LinkObjects(in, &out, &d2) && !d2.has_errors(),
+              "l6: link through loaded list");
+        Check(out.import_functions ==
+                  std::vector<std::string>{"calloc",
+                                           "__android_log_print"} &&
+                  // DT_NEEDED is in canonical order (liblog,
+                  // libandroid, libdl, libc — the order lld emits),
+                  // not first-use order.
+                  out.needed ==
+                      std::vector<std::string>{"liblog.so", "libc.so"},
+              "l6: loaded list resolves calloc->libc.so, log->liblog.so");
+      }
+      {
+        LinkInput in;
+        in.objects = {make_obj(
+            {caller_sec({"calloc", "__android_log_print", "td_nope"})},
+            {func_sym("main", ".text.main"),
+             ElfSymbol{"calloc", kStbGlobal, kSttNotype, "", 0, 0},
+             ElfSymbol{"__android_log_print", kStbGlobal, kSttNotype, "",
+                       0, 0},
+             ElfSymbol{"td_nope", kStbGlobal, kSttNotype, "", 0, 0}})};
+        in.sys_syms = loaded.provider;
+        LinkResult out;
+        Diagnostics d2;
+        Check(!LinkObjects(in, &out, &d2) &&
+                  HasCode(d2, "PKG-435"),
+              "l6: unknown symbol through loaded list -> PKG-435");
+      }
+    }
+
+    // (d) V-S10 with the NDK hidden: the good APK still passes V-S10
+    // (not skipped) and the bad .so APK is still caught with PKG-454.
+    // Under the old sysroot code both would have been skipped.
+    {
+      // Build the bad .so while the NDK is still visible (the link
+      // driver needs it); the verify steps below do not.
+      std::string undef_c = (fixtures / "app_undef.c").string();
+      std::string undef_o = (tmp / "l6-app_undef.o").string();
+      Check(CompileFixture(undef_c, undef_o), "l6: compile undef fixture");
+      std::vector<uint8_t> undef_obj;
+      Check(ReadFileBytes(undef_o, &undef_obj), "l6: read undef .o");
+      std::string rt_c = (fixtures / "td_runtime.c").string();
+      LinkOptions undef_opts;
+      setenv("TIEDIRECT_RUNTIME_C", rt_c.c_str(), 1);
+      Diagnostics du;
+      std::vector<uint8_t> bad_so =
+          linkObjectsToSharedLibrary({undef_obj}, undef_opts, du);
+      unsetenv("TIEDIRECT_RUNTIME_C");
+      Check(!bad_so.empty() && !du.has_errors(), "l6: link bad .so");
+      auto build_apk_with_so = [&](const std::vector<uint8_t>& so_bytes,
+                                   ApkFile* out, Diagnostics* d_out) {
+        ManifestDecl decl;
+        decl.package_name = "com.example.test";
+        decl.label = "测试";
+        decl.min_sdk = 26;
+        decl.target_sdk = 35;
+        decl.capabilities = {"notify"};
+        decl.so_name = "app";
+        Diagnostics db;
+        BindingTable empty_bindings;
+        {
+          Diagnostics dummy;
+          empty_bindings = BindingTable::load({}, dummy);
+        }
+        std::vector<uint8_t> axml =
+            generate_manifest_axml(decl, empty_bindings, db);
+        if (axml.empty() || db.has_errors()) return false;
+        SharedLibrary so;
+        so.bytes = so_bytes;
+        Diagnostics dp;
+        Packaging packaging(so, decl, axml, dp);
+        SigningConfig signing;
+        signing.project_dir = tmp.string();
+        signing.key_bits = 1024;
+        packaging.set_signing_config(signing);
+        *out = packaging.build_apk();
+        *d_out = dp;
+        return !out->bytes.empty() && !dp.has_errors();
+      };
+      // Hide the NDK completely: both env vars point nowhere, and
+      // HOME (FindAndroidNdk's default candidate) points at tmp.
+      std::string save_ndk_home =
+          getenv("ANDROID_NDK_HOME") == nullptr
+              ? std::string()
+              : getenv("ANDROID_NDK_HOME");
+      std::string save_tiecc_ndk =
+          getenv("TIECC_NDK") == nullptr ? std::string()
+                                         : getenv("TIECC_NDK");
+      std::string save_home =
+          getenv("HOME") == nullptr ? std::string() : getenv("HOME");
+      std::string no_ndk = (tmp / "l6-no-ndk").string();
+      setenv("ANDROID_NDK_HOME", no_ndk.c_str(), 1);
+      setenv("TIECC_NDK", no_ndk.c_str(), 1);
+      setenv("HOME", tmp.string().c_str(), 1);
+      Check(FindAndroidNdk().empty(), "l6: NDK hidden for V-S10 check");
+      {
+        Diagnostics dv;
+        VerifyResult vr = verify_apk_bytes(apk_bytes, dv);
+        bool vs10_ok = false;
+        for (const auto& item : vr.items)
+          if (item.id == "V-S10" && item.passed && !item.skipped)
+            vs10_ok = true;
+        Check(vr.ok && vs10_ok,
+              "l6: good apk V-S10 passes without NDK (not skipped)");
+      }
+      {
+        ApkFile bad_apk;
+        Diagnostics dpb;
+        bool built = build_apk_with_so(bad_so, &bad_apk, &dpb);
+        Check(!built && HasCode(dpb, "PKG-454"),
+              "l6: bad .so apk fails with PKG-454 without NDK");
+      }
+      if (save_ndk_home.empty())
+        unsetenv("ANDROID_NDK_HOME");
+      else
+        setenv("ANDROID_NDK_HOME", save_ndk_home.c_str(), 1);
+      if (save_tiecc_ndk.empty())
+        unsetenv("TIECC_NDK");
+      else
+        setenv("TIECC_NDK", save_tiecc_ndk.c_str(), 1);
+      if (save_home.empty())
+        unsetenv("HOME");
+      else
+        setenv("HOME", save_home.c_str(), 1);
     }
   }
 
