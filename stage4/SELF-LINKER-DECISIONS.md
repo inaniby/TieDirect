@@ -61,7 +61,7 @@
 | emutls | `__emutls_get_address` | 自写链接器须处理；推荐随 runtime 附带 `emutls.c.o` 等归档成员（按需拉取），不首选链接器合成 |
 | S4-L-4 | API 级矩阵 | 一份 `td_runtime.o`（API 26 编译）覆盖全部 API 级 21…35，无需分档 |
 | S4-L-4 | 预编 `.o` 以哪份为准（U4，已决） | **APK 构建件（NDK clang）**：仿真 TLS（120 次 `CALL26` → `__emutls_get_address`），0 条 TLSDESC；测试线件（宿主 gcc，40 条 TLSDESC）不发货。见设计稿附录 C.6 |
-| S4-L-3 | 重定位扩展 | NDK 件 + 随附 compiler-rt 成员另需 6 种（278/285/286/299/311/312，420 条）；TLSDESC 族不进。用户 2026-12-10 12:46 批（13 种重定位）；见设计稿附录 C.6。订正（L-5 实施）：LDST8 原记 284 是错号，284 是 LDST16，LDST8 是 278（elf.h 核实；真实链接以 PKG-436 抓出），范围不变。**实施完成（2026-12-10）**：6 种已覆盖，真实链接 packaging 429/429；LDST 补丁同时认 GPR 形与 SIMD&FP 形；E-12（`.eh_frame_hdr` 按 PREL 类型读 initial_location）已修；已知小偏差：HIDDEN 符号以 GLOBAL 进 `.dynsym`，未修 |
+| S4-L-3 | 重定位扩展 | NDK 件 + 随附 compiler-rt 成员另需 6 种（278/285/286/299/311/312，420 条）；TLSDESC 族不进。用户 2026-12-10 12:46 批（13 种重定位）；见设计稿附录 C.6。订正（L-5 实施）：LDST8 原记 284 是错号，284 是 LDST16，LDST8 是 278（elf.h 核实；真实链接以 PKG-436 抓出），范围不变。**实施完成（2026-12-10）**：6 种已覆盖，真实链接 packaging 429/429；LDST 补丁同时认 GPR 形与 SIMD&FP 形；E-12（`.eh_frame_hdr` 按 PREL 类型读 initial_location）已修；已知小偏差 HIDDEN 符号以 GLOBAL 进 `.dynsym` 已于 L-8 修掉（见设计稿 §5.6） |
 | S4-L-8 | `.symtab` 旗标 | 只由 `--strip` / `--no-strip` 决定；`--release` 对 `.so` 逐字节无影响，debug/release 不必分流 |
 
 未决（不阻塞实施，见设计稿附录 C）：U1 `--page-size 16384` 在当前 tiecc 二进制中不生效（根因未定位）；U2 `--release` 对 `.so` 无影响是设计如此还是未接线，须设计方确认；U3 全部 T1–T4 待用户真机验证。

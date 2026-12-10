@@ -413,6 +413,44 @@ Aster 的文案以外的东西）。
 存在，否则 PKG-432（保留今天 `linker.cpp:640-660` 的事后检查）。`Java_*`
 转发器由 `gc_keep` 保根（见 §6），不另设入口。
 
+### §5.6 可见性与抢占规则（L-8，用户 2026-12-10 17:35 批：按标准 ELF 语义修）
+
+根因：可见性（`st_other` 低 2 位，`elf_reader.cpp:217` 已解析出）在整个链路
+从未被读取——决议层和写出层都丢了它，所有符号一律按“可抢占的 GLOBAL
+DEFAULT”处理。后果见附录 C.6 ④：6 个 HIDDEN 定义以 GLOBAL 进 `.dynsym`，
+且 ADRP 走 GOT 槽、配对 LDST 直打符号地址，拼出的地址是垃圾
+（`__init_cpu_features` 实测：`adrp x8,0x26000 + ldr x8,[x8,#2216]` →
+`0x268a8`，既非符号地址 `0x2e8a8` 也非 GOT 槽）。
+
+规则（与 GNU ld、NDK ld.lld 一致；`preemptible = bind != LOCAL &&
+visibility == DEFAULT`，GNU_UNIQUE 视同可抢占；PROTECTED 按规范不可抢占，
+重定位按 HIDDEN 处理，`.dynsym` 里保留但 `st_other` 写 3）：
+
+| 情形 | 决议与写出 |
+|---|---|
+| 已定义 non-preemptible（HIDDEN/INTERNAL/PROTECTED） | 本地解析：ADRP（275）与 ADD（277）/LDST* 下半直接按最终布局算地址，不走 GOT；CALL26/JUMP26 直接调用，不建 PLT stub、无 JUMP_SLOT；ABS64 改 `R_AARCH64_RELATIVE`（无 `.dynsym` 项可指）；不进 `.dynsym`，`.symtab` 里降为 LOCAL（`st_other` 保留可见性，HIDDEN 写 2） |
+| 已定义 preemptible（DEFAULT GLOBAL/WEAK） | 原样：ADRP+ADD 走 GOT（§4.3）；CALL26/JUMP26 建 PLT stub；ABS64 保持符号式（`.init_array`/`.fini_array` 例外，仍 RELATIVE）；进 `.dynsym`，bind 取自决议结果（WEAK 定义保持 WEAK，不提级） |
+| ADRP+LDST 对 preemptible 指名目标 | 不可链接：报 PKG-437（fail-closed；两家链接器都拒链——加载时会读 GOT 槽地址而非符号地址）。LDST* 单独对 preemptible 指名目标同样 PKG-437（import 的已有） |
+| 311/312 GOT 对 | 不变：始终走 GOT 槽 |
+| 未定义符号 | 不变：按 §5.2 走动态导入（弱未定义保持 WEAK、无提供方库） |
+
+当前输入中的分布（已核实）：6 个 HIDDEN 定义——`__aarch64_cpu_features`、
+`__aarch64_have_lse_atomics`、`__init_cpu_features`、`__init_cpu_features_resolver`
+（`aarch64.c.o`）、`__aarch64_ldadd4_relax`（`outline_atomic_ldadd4_1.S.o`）、
+`__emutls_unregister_key`（`emutls.c.o`）；PROTECTED/INTERNAL 均为 0。
+`td_runtime.o` 的 1426 条 ADRP 全指节符号；指名 HIDDEN 的 ADRP 共 8 条
+（`aarch64.c.o` 7 条 + `ldadd4_1.S.o` 1 条）；指名 DEFAULT 的 ADRP 为 0，
+1229 条 ADD（277）全指节符号——ADRP+ADD 对 DEFAULT 指名目标的形态在真实
+输入中未出现，§4.3 现行走 GOT 的做法本次不作结论，记为待核实。
+
+附带修：`__emutls_get_address` 输入为 WEAK DEFAULT，旧写出层一律 `bind=1`
+把它提级为 GLOBAL；修后 `.dynsym` 里保持 WEAK。
+
+附带修（V-L-1 (c)）：`.note.GNU-stack`（编译器在每个 `.o` 里发的空标记，
+lld 丢弃）——合并层早已跳过（`self_linker.cpp`），L-8 起写出层
+`skip_sec` 也显式丢弃，任何路径都进不了产物；§29 (g) 断言真实链接产物
+不含该节。
+
 ---
 
 ## §6 GC 与保根
@@ -624,8 +662,8 @@ coro / d75 / notify / ttsstop / code-a / greeting / overlay / permission / tts�
 | L-4 | GC 与保根 | mark/sweep（按 S4-L-6）、根集合（§6.3）、PKG-432 事后检查保留 | L-2 |
 | L-5 | `td_runtime.c` 去处 | 按 S4-L-4：(b) 预编 `.o` 的存放/查找/版本管理 + API 级矩阵（L-0 ⑦）；(a) 改写成 `.t` 列为后续，不进首轮分解。**已实施（2026-12-10）**：预编 `td_runtime.o`（NDK API 26，SHA-256 见 `src/runtime/PREBUILT.md`）+ `libtd_rt_builtins.a` 随 tiecc 附带；查找 `TIEDIRECT_RUNTIME_O` → `TIEDIRECT_RUNTIME_DIR` → 可执行文件旁 → CWD，SHA-256 不符报 PKG-433；6 种新增重定位（278/285/286/299/311/312）已覆盖，真实链接 packaging 429/429。 | L-0 |
 | L-6 | `verify-apk` 符号清单 | 按 S4-L-5：(a) 清单生成（tiecc 构建时从 NDK stub 读）+ 链接器与验包共用；(c) 的自证分支（若选）。**已实施（2026-12-10）**：清单 `src/runtime/system_symbols.txt`（NDK r27c stub `.dynsym`，API 21–35 并集，1803 行：libc 1434 / liblog 18 / libandroid 339 / libdl 12，无跨库重叠；生成器 `tools/gen_system_symbols.py`，SHA-256 见 `src/runtime/PREBUILT.md`）随 tiecc 附带；加载 `TIEDIRECT_SYSTEM_SYMBOLS` → `TIEDIRECT_RUNTIME_DIR` → 可执行文件旁 → CWD，缺失/读不出/SHA-256 不符/格式错报 PKG-438；V-S10 改查清单（逐 DT_NEEDED 库），NDK sysroot 旧走法与“找不到跳过”已去掉；链接器与验包共用同一份清单（§30：加载的 provider 直接插进 `LinkInput.sys_syms`）；packaging 459/459。 | L-2 |
-| L-7 | 驱动接缝切换 | `link_objects` 内部换成自写链接器；`LinkOptions` 与 `driver.cpp:549` 不动；控制台构建仍走老路（S4-L-N1）；诊断码 PKG-43x 顺延。**已实施（2026-12-10）**：APK `.so` 默认走自写链接器（预编 `.o` 或无运行时时；显式 `TIEDIRECT_RUNTIME_C` 逃生口与控制台仍走 NDK 驱动，NDK 发现只在逃生口上运行）；归档查找 `TIEDIRECT_RT_BUILTINS_A` → `TIEDIRECT_RUNTIME_DIR` → 可执行文件旁 → CWD，SHA-256 不符/缺失报 PKG-433；packaging 496/496。驱动级验证（NDK 藏起）：问候演示 build-apk 成功，APK 149,561 字节（`.so` 138,536 字节，SHA-256 `eb781c32…`），链接 0.075 秒（NDK 驱动对照 5.3 秒），verify-apk 通过；产物指纹 ET_DYN/AArch64、NEEDED `[liblog, libandroid, libc]`（引用驱动，无 libdl）、BIND_NOW、无 VERNEED、无 note、LOAD 16KB 对齐、245 个 FDE、`.eh_frame` + `.eh_frame_hdr` 齐全。实施中修掉两个驱动级才暴露的问题：① strip=true 时写出器把跳过的 `.debug_*` 节字节拷到偏移 0、盖掉 ELF 头（§31 (h) 回归测试）；② GC 的 `.eh_frame` 两处只认 PREL64，但真实输入（后端对象与 NDK 编的运行时）FDE 全是 PREL32，整段 `.eh_frame` 曾被扫掉（§28 新增 PREL32 镜像测试；设计稿 §4“FDE initial_location 为 PREL64”表述是错的）。遗留待 L-8 裁决：GC 保根策略与 §6.3 不一致（§6.3 称 `.eh_frame` 覆盖的函数是根；实现是 FDE 跟随函数，L-4 测试已钉住——对照 NDK 链出的包，10 个未引用函数与 18 个 FDE 被丢掉）；HIDDEN 符号以 GLOBAL 进 `.dynsym`（已知，L-8 前定）；弱未定义符号在 `.dynsym` 里与定义重复出现（31 条，只影响 UND 清单外观，加载时就地解析）。 | L-3、L-4、L-5 |
-| L-8 | 测试、文档、收尾 | 主机测试（V-L-1/V-L-2 的正负对照）+ e2e 双链对照（V-L-3）+ 测试说明（V-L-4/V-L-5）+ DEVIATIONS 新条目（D-INT-12x，实施时取号；并补 D-C5 / D-INT-24 的登记）+ 本稿附录 B 的推翻项落袋 | L-7 |
+| L-7 | 驱动接缝切换 | `link_objects` 内部换成自写链接器；`LinkOptions` 与 `driver.cpp:549` 不动；控制台构建仍走老路（S4-L-N1）；诊断码 PKG-43x 顺延。**已实施（2026-12-10）**：APK `.so` 默认走自写链接器（预编 `.o` 或无运行时时；显式 `TIEDIRECT_RUNTIME_C` 逃生口与控制台仍走 NDK 驱动，NDK 发现只在逃生口上运行）；归档查找 `TIEDIRECT_RT_BUILTINS_A` → `TIEDIRECT_RUNTIME_DIR` → 可执行文件旁 → CWD，SHA-256 不符/缺失报 PKG-433；packaging 496/496。驱动级验证（NDK 藏起）：问候演示 build-apk 成功，APK 149,561 字节（`.so` 138,536 字节，SHA-256 `eb781c32…`），链接 0.075 秒（NDK 驱动对照 5.3 秒），verify-apk 通过；产物指纹 ET_DYN/AArch64、NEEDED `[liblog, libandroid, libc]`（引用驱动，无 libdl）、BIND_NOW、无 VERNEED、无 note、LOAD 16KB 对齐、245 个 FDE、`.eh_frame` + `.eh_frame_hdr` 齐全。实施中修掉两个驱动级才暴露的问题：① strip=true 时写出器把跳过的 `.debug_*` 节字节拷到偏移 0、盖掉 ELF 头（§31 (h) 回归测试）；② GC 的 `.eh_frame` 两处只认 PREL64，但真实输入（后端对象与 NDK 编的运行时）FDE 全是 PREL32，整段 `.eh_frame` 曾被扫掉（§28 新增 PREL32 镜像测试；设计稿 §4“FDE initial_location 为 PREL64”表述是错的）。遗留待 L-8 裁决：GC 保根策略与 §6.3 不一致（§6.3 称 `.eh_frame` 覆盖的函数是根；实现是 FDE 跟随函数，L-4 测试已钉住——对照 NDK 链出的包，10 个未引用函数与 18 个 FDE 被丢掉）；HIDDEN 符号以 GLOBAL 进 `.dynsym`（L-8 已修，见 §5.6）；弱未定义符号在 `.dynsym` 里与定义重复出现（31 条，只影响 UND 清单外观，加载时就地解析）。 | L-3、L-4、L-5 |
+| L-8 | 测试、文档、收尾 | 主机测试（V-L-1/V-L-2 的正负对照）+ e2e 双链对照（V-L-3）+ 测试说明（V-L-4/V-L-5）+ DEVIATIONS 新条目（D-INT-12x，实施时取号；并补 D-C5 / D-INT-24 的登记）+ 本稿附录 B 的推翻项落袋。**可见性已实施（2026-12-10）**：见 §5.6 与附录 C.6 ④；packaging 650/650（GOT 34→32、NDK 双链对照 §29 (j)、真加载 qemu 对照：新 .so 加载成功、旧 .so SIGSEGV）。 | L-7 |
 
 ---
 
@@ -897,9 +935,22 @@ NDK `libclang_rt.builtins-aarch64-android.a`（clang 18）。
 > 0xFD400100，只认 GPR 形会报 PKG-437 写不出）；② E-12：`.eh_frame_hdr`
 > 重建按打补丁的重定位类型定 initial_location 字段大小（PREL32 读
 > 4 字节符号扩展、PREL64 读 8 字节），无对应 PREL pending 时 fail-closed，
-> NDK 件的 PREL32 FDE 不再被当成 PREL64 读出垃圾值；③ GOT 槽共 34 个
-> （33 个已定义目标 + memfd_create），其中 2 个来自 aarch64.c.o 的
-> ADRP 指名目标（`__aarch64_cpu_features`、`__aarch64_have_lse_atomics`，
-> 设计 §4.3：指名 ADRP 目标走 GOT 槽，不只 311/312 对）；④ 已知小偏差：
-> 可见性未处理，HIDDEN 符号（如 `__aarch64_cpu_features`）会以 GLOBAL
-> 进 `.dynsym`，与 NDK 链出物不等价，未修。
+> NDK 件的 PREL32 FDE 不再被当成 PREL64 读出垃圾值；③ GOT 槽共 32 个
+> （31 个已定义目标 + memfd_create），全经 311/312 GOT 对（L-8 之前
+> 是 34 个，另 2 个来自 aarch64.c.o 的 ADRP 指名目标
+> `__aarch64_cpu_features`、`__aarch64_have_lse_atomics`，当时设计
+> §4.3 让指名 ADRP 目标走 GOT 槽；L-8 起这两个符号是 HIDDEN，直解
+> 不再占槽）；④ 已知小偏差已闭环（L-8，2026-12-10，用户 17:35 批按
+> 标准 ELF 语义修）：可见性已处理，6 个 HIDDEN 定义
+> （`__aarch64_cpu_features`、`__aarch64_have_lse_atomics`、
+> `__init_cpu_features`、`__init_cpu_features_resolver`、
+> `__aarch64_ldadd4_relax`、`__emutls_unregister_key`）不再进
+> `.dynsym`（`.symtab` 里为 LOCAL/HIDDEN），ADRP+LDST 对直解
+> （`__init_cpu_features` 反汇编：ADRP 页 + LDR 立即数算出的有效
+> 地址 == `__aarch64_cpu_features` 符号地址），GOT 槽 34→32，
+> `__emutls_get_address` 在 `.dynsym` 里保持 WEAK；另与 NDK lld
+> 双链对照（`tests/packaging/test_packaging.cpp` §29 (j)）：
+> `.dynsym` 名字/属性一致（仅 `memfd_create` 类型 OBJECT 对
+> NOTYPE 一处解释项）、`.got` 32 槽一致、`.rela.dyn` 总数与
+> ABS64/JUMP_SLOT 一致、GLOB_DAT/RELATIVE 分档差恰为 31 个已定义
+> GOT 槽（lld 用 GLOB_DAT，本设计 §4.3 用 RELATIVE）。
