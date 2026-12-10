@@ -137,6 +137,9 @@ enum class IrOp : uint16_t {
   BitAnd, BitOr,
   Eq, Ne, Lt, Le, Gt, Ge,
   Conv,          // result = operand[0] converted to result.type
+  Bitcast,       // result = operand[0] reinterpreted as result.type
+                 // (第 4 阶段 Q_rsqrt：位重解释，源与目标须同宽；
+                 // 不是 Conv——Conv 是值转换）
   IsInstance,    // result bool = operand[0] is class_name (no trap)
   LoadField,     // result = operand[0].field_name
   StoreField,    // operand[0].field_name = operand[1]

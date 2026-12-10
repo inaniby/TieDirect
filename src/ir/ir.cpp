@@ -134,6 +134,7 @@ const char* ir_op_name(IrOp op) {
     case IrOp::Gt: return "gt";
     case IrOp::Ge: return "ge";
     case IrOp::Conv: return "conv";
+    case IrOp::Bitcast: return "bitcast";
     case IrOp::IsInstance: return "is_instance";
     case IrOp::LoadField: return "load_field";
     case IrOp::StoreField: return "store_field";
@@ -198,6 +199,20 @@ IrType ir_type_from(const Type* t) {
       // pass). Always resolved here — never nullopt.
       out.has_dex_form = t->has_dex_form;
       break;
+    case TypeKind::Union: {
+      // 联合值以槽位类型（最大成员的 IR 类型）存放；槽位类型由
+      // sema 布局遍写回 union_slot_type，可空性沿用联合本身。
+      // 未写回（不应发生：布局遍在 HIR 之前）时退为 Object，
+      // 交校验器报错而非崩溃。
+      const Type* slot = t->union_slot_type;
+      if (slot != nullptr) {
+        IrType s = ir_type_from(slot);
+        s.nullable = t->nullable;
+        return s;
+      }
+      out.kind = IrTypeKind::Object;
+      break;
+    }
     case TypeKind::Array:
       out.kind = IrTypeKind::Array;
       if (t->element != nullptr)

@@ -21,6 +21,7 @@ namespace tiedirect {
 enum class SymbolKind : uint8_t {
   Package,
   Class,
+  Union,  // 联合（第 4 阶段 Q_rsqrt）：值类型声明，无方法/继承
   Method,
   Field,
   LocalVar,
@@ -134,6 +135,12 @@ class SymbolTable {
   Symbol* add_class(const std::string& qualified_name,
                     const std::string& short_name, SourceRange range,
                     Diagnostics& diags, const std::string& file_path);
+  // Union registration (第 4 阶段 Q_rsqrt): same duplicate rule as
+  // classes (TD-F-301); a union colliding with a class of the same
+  // qualified name is also a duplicate.
+  Symbol* add_union(const std::string& qualified_name,
+                    const std::string& short_name, SourceRange range,
+                    Diagnostics& diags, const std::string& file_path);
   Symbol* add_member(Symbol* owner, std::string name, SymbolKind kind,
                      SourceRange range, Diagnostics& diags,
                      const std::string& file_path);
@@ -154,6 +161,13 @@ class SymbolTable {
 
   // -- lookup ---------------------------------------------------------------
   const Symbol* lookup_class(const std::string& qualified_name) const;
+  // Union lookup (第 4 阶段 Q_rsqrt): by qualified name / short name /
+  // package. Unions live in a separate registry from classes.
+  const Symbol* lookup_union(const std::string& qualified_name) const;
+  std::vector<const Symbol*> lookup_union_by_short_name(
+      const std::string& short_name) const;
+  std::vector<const Symbol*> unions_in_package(
+      const std::string& package) const;
   // The 任务<T> generic class declaration (stdlib/任务.t, package
   // 结绳.安卓; 第 4 阶段 C3): prefers the stdlib declaration, falls back
   // to a unique short-name match (sema unit tests declare 任务 in their
@@ -197,6 +211,7 @@ class SymbolTable {
     return owned_;
   }
   size_t class_count() const { return classes_.size(); }
+  size_t union_count() const { return unions_.size(); }
 
  private:
   Symbol* make_symbol();
@@ -205,6 +220,10 @@ class SymbolTable {
   std::unordered_map<std::string, Symbol*> classes_;
   std::unordered_map<std::string, std::vector<Symbol*>> by_short_name_;
   std::unordered_map<std::string, std::vector<Symbol*>> by_package_;
+  // Unions: separate registry (第 4 阶段 Q_rsqrt).
+  std::unordered_map<std::string, Symbol*> unions_;
+  std::unordered_map<std::string, std::vector<Symbol*>> unions_by_short_name_;
+  std::unordered_map<std::string, std::vector<Symbol*>> unions_by_package_;
   bool builtins_done_ = false;
 };
 

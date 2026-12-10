@@ -35,7 +35,9 @@ enum class TypeKind : uint8_t {
   Task,     // 任务<T>: formal generic class (stage 4 C3); the type is a
              // heap task object, lowered as IrTypeKind::Task (pointer)
   Tuple,    // (A, B, ...) multi-expression; elements in `tuple_elems`
-  Function  // function value (signature carried; stage 1: methods only)
+  Function,  // function value (signature carried; stage 1: methods only)
+  Union      // 联合（第 4 阶段 Q_rsqrt）：纯字节重解释的值类型；
+             // 槽位类型见 union_slot_type（最大成员的 IR 类型）
 };
 
 struct FunctionSignature;
@@ -63,6 +65,14 @@ struct Type {
   // generic_instance upgrade monotonically (false -> true only).
   // Only meaningful when kind == Class.
   bool has_dex_form = false;
+  // Union: slot type (the largest member's type; ties go to the first
+  // declared member), written by Sema::enter in the union layout pass
+  // (第 4 阶段 Q_rsqrt). Like has_dex_form it is NOT part of key():
+  // one union = one declaration = one interned Type per (name,
+  // nullability). Written once the layout is computed; nullptr until
+  // then (IR lowering must not see a union before this pass). Only
+  // meaningful when kind == Union.
+  const Type* union_slot_type = nullptr;
   // Class: qualified name, e.g. "示例.应用.主窗口". Generic instantiation:
   // generic_name + generic_args; qualified_name is the mangled concrete
   // name (e.g. "集合__文本", design §3.2).
@@ -139,6 +149,9 @@ class TypeInterner {
   // the post-pass fixup (Sema::enter), and vice versa.
   const Type* class_type(const std::string& qualified_name,
                          bool has_dex_form = false);
+  // Union type by qualified name (第 4 阶段 Q_rsqrt); the slot type is
+  // written back later by Sema::enter (see Type::union_slot_type).
+  const Type* union_type(const std::string& qualified_name);
   const Type* array_of(const Type* elem);
   const Type* nullable_of(const Type* base);
   const Type* task_of(const Type* result);

@@ -1201,6 +1201,20 @@ IrValue IrBuilder::load_local(FuncState& st, uint32_t slot, const IrType& type,
   return out;
 }
 
+IrValue IrBuilder::bitcast_if_needed(FuncState& st, IrValue value,
+                                     const IrType& target,
+                                     const SourceRange& range) {
+  if (value.type == target) return value;
+  IrInstruction bc;
+  bc.op = IrOp::Bitcast;
+  bc.result = new_temp(st, target, range);
+  bc.operands.push_back(value);
+  bc.range = range;
+  IrValue out = bc.result;
+  emit(st, bc);
+  return out;
+}
+
 void IrBuilder::store_local(FuncState& st, uint32_t slot, IrValue value,
                             const SourceRange& range) {
   IrInstruction instr;
@@ -2297,6 +2311,44 @@ void IrBuilder::lower_stmt(const HirStmt& stmt, FuncState& st) {
                                  stmt.range);
           return;
         }
+        // 联合字段写（第 4 阶段 Q_rsqrt）：值 Bitcast 到槽位类型后
+        // 写回整个槽位——局部变量写槽位，类字段写包含对象上的 union
+        // 字段（其 IR 类型即槽位类型，故 StoreField 值类型一致）。
+        if (stmt.target->object != nullptr &&
+            stmt.target->object->type != nullptr &&
+            stmt.target->object->type->kind == TypeKind::Union) {
+          IrType slot_ty = ir_type_from(stmt.target->object->type);
+          IrValue slot_val =
+              bitcast_if_needed(st, value, slot_ty, stmt.range);
+          if (failed_) return;
+          if (stmt.target->object->kind == HirExpr::Kind::Local) {
+            uint32_t slot =
+                lookup_slot(st, stmt.target->object->name, stmt.range);
+            if (failed_) return;
+            store_local(st, slot, slot_val, stmt.range);
+            return;
+          }
+          if (stmt.target->object->kind == HirExpr::Kind::FieldRead &&
+              stmt.target->object->object != nullptr) {
+            IrValue container =
+                lower_expr(*stmt.target->object->object, st);
+            if (failed_) return;
+            check_null(st, container, stmt.range);
+            IrInstruction instr;
+            instr.op = IrOp::StoreField;
+            instr.operands.push_back(container);
+            instr.operands.push_back(slot_val);
+            instr.field_name = stmt.target->object->name;
+            instr.class_name =
+                stmt.target->object->object->type->qualified_name;
+            instr.range = stmt.range;
+            emit(st, instr);
+            return;
+          }
+          error(stmt.range,
+                "内部错误：联合字段写目标不是局部变量或字段（HIR 不一致）");
+          return;
+        }
         IrValue object = lower_expr(*stmt.target->object, st);
         if (failed_) return;
         check_null(st, object, stmt.range);
@@ -3227,6 +3279,18 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       return load_local(st, slot, ir_type_from(e.type), e.range);
     }
     case HirExpr::Kind::FieldRead: {
+      // 联合字段读（第 4 阶段 Q_rsqrt）：union 值以槽位类型存放
+      // （局部槽位或类字段，皆为最大成员的 IR 类型）；读字段 =
+      // 读槽位值后按需 Bitcast 到字段类型（同类型无转换）。
+      // 槽位本身是值类型，无需 check_null；包含对象（类字段情形）
+      // 的空检查由递归 lowering 负责。
+      if (e.object != nullptr && e.object->type != nullptr &&
+          e.object->type->kind == TypeKind::Union) {
+        IrValue slot_val = lower_expr(*e.object, st);
+        if (failed_) return IrValue{};
+        return bitcast_if_needed(st, slot_val, ir_type_from(e.type),
+                                 e.range);
+      }
       // D-INT-66: an Activity `this` field read in a native function
       // goes to the carrier, not the native object's stale copy
       // (V15/V17). The carrier helper needs no object value, so skip

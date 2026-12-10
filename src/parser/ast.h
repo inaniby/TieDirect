@@ -150,10 +150,25 @@ struct ImportDecl : AstNode {
 };
 
 struct ClassDecl;
+struct UnionDecl;
+struct VarDecl;
 struct AstCompilationUnit : AstNode {
   PackageDecl* package = nullptr;
   std::vector<ImportDecl*> imports;
   std::vector<ClassDecl*> classes;
+  std::vector<UnionDecl*> unions;  // 第 4 阶段 Q_rsqrt：联合 声明
+};
+// 联合声明（第 4 阶段 Q_rsqrt，S4-Q-3(a)）：纯字节重解释，无
+// active-member 跟踪；成员只许 `变量`（值类型字段），≥2 个；
+// 不许方法、继承、基类、泛型。所有成员偏移 0，大小 = 最大成员。
+struct UnionDecl : AstNode {
+  std::string name;
+  std::vector<VarDecl*> members;  // 只许变量成员
+  std::vector<Annotation*> annotations;
+  bool is_compiled_out = false;  // @编译条件为假（与类同款）
+  // sema 写回：限定名与解析到的符号（const Symbol*）。
+  std::string qualified_name;            // 标注字段
+  const void* resolved_symbol = nullptr;  // 标注字段
 };
 
 // ---------------- 声明 ----------------

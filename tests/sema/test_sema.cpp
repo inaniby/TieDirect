@@ -470,6 +470,203 @@ void test_conv_failure() {
   check(!r.ok && has_code(r.diags, "TD-F-302"), "conv_failure_text_to_int");
 }
 
+void test_union_types() {
+  // 联合 F32位（第 4 阶段 Q_rsqrt）：登记 + 字段读写 + 槽位类型
+  // （并列最大取先声明者 f → 单精度）。
+  auto mk_union = [](Builder& b, const std::string& name,
+                     std::vector<VarDecl*> members) {
+    auto* u = b.mk<UnionDecl>();
+    u->name = name;
+    u->members = std::move(members);
+    return u;
+  };
+  auto mk_member = [](Builder& b, const std::string& name,
+                      const std::string& type) {
+    VarDecl* v = b.var_decl(name, b.tref(type));
+    v->is_field = true;
+    return v;
+  };
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    cu->unions.push_back(mk_union(b, "F32位",
+                                  {mk_member(b, "f", "单精度"),
+                                   mk_member(b, "i", "整数")}));
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("v", b.tref("F32位")));
+    auto bin = [&](BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+      auto* e = b.mk<BinaryExpr>();
+      e->op = op;
+      e->lhs = lhs;
+      e->rhs = rhs;
+      return e;
+    };
+    body.push_back(b.expr_stmt(
+        bin(BinaryOp::Assign, b.field(b.ident("v"), "i"), b.lit(8))));
+    body.push_back(b.var_decl("y", b.tref("单精度"),
+                              b.field(b.ident("v"), "f")));
+    body.push_back(b.var_decl("z", b.tref("整数"),
+                              b.field(b.ident("v"), "i")));
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(r.ok, "union_f32_ok", r.ok ? "" : dump_diags(r.diags));
+    const Symbol* usym =
+        r.sema->symbol_table().lookup_union("示例.F32位");
+    check(usym != nullptr && usym->kind == SymbolKind::Union,
+          "union_f32_registered");
+    check(usym != nullptr && usym->type != nullptr &&
+              usym->type->kind == TypeKind::Union,
+          "union_f32_type_kind");
+    check(usym != nullptr && usym->type != nullptr &&
+              usym->type->union_slot_type != nullptr &&
+              usym->type->union_slot_type->to_string() == "单精度",
+          "union_f32_slot_first_declared_f32");
+  }
+  // 嵌套联合：槽位取内层槽位大小（内层 {a: 整数, b: 长整数} → 长整数，
+  // 外层 {x: 内层, y: 整数} → 长整数）。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    cu->unions.push_back(mk_union(b, "内层",
+                                  {mk_member(b, "a", "整数"),
+                                   mk_member(b, "b", "长整数")}));
+    cu->unions.push_back(mk_union(b, "外层",
+                                  {mk_member(b, "x", "内层"),
+                                   mk_member(b, "y", "整数")}));
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("v", b.tref("外层")));
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(r.ok, "union_nested_ok", r.ok ? "" : dump_diags(r.diags));
+    const Symbol* usym =
+        r.sema->symbol_table().lookup_union("示例.外层");
+    check(usym != nullptr && usym->type != nullptr &&
+              usym->type->union_slot_type != nullptr &&
+              usym->type->union_slot_type->to_string() == "长整数",
+          "union_nested_slot_i64");
+  }
+  // 单成员联合报 TD-F-302。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    cu->unions.push_back(
+        mk_union(b, "单", {mk_member(b, "a", "整数")}));
+    ClassDecl* c = b.klass("主窗口");
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block({})));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(!r.ok && has_code(r.diags, "TD-F-302"), "union_single_member");
+  }
+  // 文本成员报 TD-F-302。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    cu->unions.push_back(mk_union(b, "坏",
+                                  {mk_member(b, "a", "文本"),
+                                   mk_member(b, "b", "整数")}));
+    ClassDecl* c = b.klass("主窗口");
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block({})));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(!r.ok && has_code(r.diags, "TD-F-302"), "union_text_member");
+  }
+  // 自含联合报 TD-F-302（直接自含）。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    cu->unions.push_back(mk_union(b, "自含",
+                                  {mk_member(b, "a", "自含"),
+                                   mk_member(b, "b", "整数")}));
+    ClassDecl* c = b.klass("主窗口");
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block({})));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(!r.ok && has_code(r.diags, "TD-F-302"), "union_self_contained");
+  }
+  // 可空成员报 TD-F-302。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    auto* u = b.mk<UnionDecl>();
+    u->name = "可空";
+    auto* a = b.var_decl("a", b.tref("整数", true));
+    a->is_field = true;
+    auto* bb = b.var_decl("b", b.tref("整数"));
+    bb->is_field = true;
+    u->members = {a, bb};
+    cu->unions.push_back(u);
+    ClassDecl* c = b.klass("主窗口");
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block({})));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(!r.ok && has_code(r.diags, "TD-F-302"), "union_nullable_member");
+  }
+  // 成员带初始值报 TD-F-302。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    auto* u = b.mk<UnionDecl>();
+    u->name = "初值";
+    auto* a = b.var_decl("a", b.tref("整数"), b.lit(1));
+    a->is_field = true;
+    auto* bb = b.var_decl("b", b.tref("整数"));
+    bb->is_field = true;
+    u->members = {a, bb};
+    cu->unions.push_back(u);
+    ClassDecl* c = b.klass("主窗口");
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block({})));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(!r.ok && has_code(r.diags, "TD-F-302"), "union_member_init");
+  }
+  // 不存在的字段读报 TD-F-301。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    cu->unions.push_back(mk_union(b, "F32位",
+                                  {mk_member(b, "f", "单精度"),
+                                   mk_member(b, "i", "整数")}));
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> body;
+    body.push_back(b.var_decl("v", b.tref("F32位")));
+    body.push_back(b.var_decl("z", b.tref("整数"),
+                              b.field(b.ident("v"), "不存在")));
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(!r.ok && has_code(r.diags, "TD-F-301"), "union_unknown_field");
+  }
+  // 重复联合名报 TD-F-301。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    cu->unions.push_back(mk_union(b, "重",
+                                  {mk_member(b, "a", "整数"),
+                                   mk_member(b, "b", "整数")}));
+    cu->unions.push_back(mk_union(b, "重",
+                                  {mk_member(b, "a", "整数"),
+                                   mk_member(b, "b", "整数")}));
+    ClassDecl* c = b.klass("主窗口");
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block({})));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(!r.ok && has_code(r.diags, "TD-F-301"), "union_duplicate");
+  }
+}
+
 void test_shift_types() {
   // 移位类型规则（第 4 阶段 Q_rsqrt，S4-Q-1/Q-2）：
   // 两侧须为整数型，结果 = 左操作数类型（与位运算取较宽不同）。
@@ -6027,6 +6224,7 @@ int main() {
   test_conv_numeric();
   test_conv_failure();
   test_shift_types();
+  test_union_types();
   test_conv_null_to_nullable();
   test_overload_pick();
   test_overload_ambiguity();

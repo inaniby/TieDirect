@@ -150,11 +150,38 @@ const Type* Generics::resolve_type_ref(const TypeRef& ref,
                        by_short[1]->qualified_name + "）",
                    ref.range, file_path);
       return nullptr;
-    } else {
-      diags_.error("TD-F-301", "未找到类型“" + ref.name + "”", ref.range,
-                   file_path);
-      return nullptr;
     }
+  }
+  if (cls == nullptr) {
+    // 2b. Union lookup（第 4 阶段 Q_rsqrt）：类查不到时试联合；
+    // 联合无泛型，带泛型实参即报 TD-F-302。
+    const Symbol* u = table_.lookup_union(ref.name);
+    if (u == nullptr) {
+      std::vector<const Symbol*> uby_short =
+          table_.lookup_union_by_short_name(ref.name);
+      if (uby_short.size() == 1) {
+        u = uby_short[0];
+      } else if (uby_short.size() > 1) {
+        diags_.error("TD-F-301",
+                     "名字“" + ref.name + "”歧义（候选：" +
+                         uby_short[0]->qualified_name + "、" +
+                         uby_short[1]->qualified_name + "）",
+                     ref.range, file_path);
+        return nullptr;
+      }
+    }
+    if (u != nullptr) {
+      if (!ref.generic_args.empty()) {
+        diags_.error("TD-F-302",
+                     "联合“" + ref.name + "”不是泛型类，不能带泛型实参",
+                     ref.range, file_path);
+        return nullptr;
+      }
+      return wrap(interner_.union_type(u->qualified_name));
+    }
+    diags_.error("TD-F-301", "未找到类型“" + ref.name + "”", ref.range,
+                 file_path);
+    return nullptr;
   }
 
   // 3. Generic instantiation?

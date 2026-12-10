@@ -61,6 +61,8 @@ class Parser {
   PackageDecl* parse_package_decl();
   ImportDecl* parse_import_decl();
   ClassDecl* parse_class_decl(const std::vector<Annotation*>& annotations);
+  // 联合声明（第 4 阶段 Q_rsqrt）：顶级 `联合 名 … 结束 联合`。
+  UnionDecl* parse_union_decl(const std::vector<Annotation*>& annotations);
   AstNode* parse_class_member(const std::vector<Annotation*>& annotations);
 
   // ---- 注解 ----

@@ -317,6 +317,42 @@ void Sema::enter() {
             GenericParamInfo{gp.name, gp.default_type});
       sym->is_generic = !cls->generic_params.empty();
     }
+    // Pass 1b: register every union in every file（第 4 阶段 Q_rsqrt；
+    // 与类同款：先登记全部联合，成员类型与嵌套联合方可跨文件解析）。
+    for (UnionDecl* decl : file.unit->unions) {
+      if (decl == nullptr) continue;
+      bool skip = false;
+      for (const Annotation* ann : decl->annotations) {
+        if (ann != nullptr && ann->name == "编译条件") {
+          bool result = true;
+          if (!eval_compile_condition(*ann, decl->range, file.file_path,
+                                      result))
+            skip = true;  // error already reported
+          else if (!result) {
+            decl->is_compiled_out = true;
+            skip = true;
+          }
+          break;
+        }
+      }
+      if (skip) continue;
+      std::string qualified =
+          package.empty() ? decl->name : package + "." + decl->name;
+      decl->qualified_name = qualified;
+      if (is_keyword_name(decl->name)) {
+        diags_.error("TD-F-301",
+                     "关键字不可用作标识符“" + decl->name + "”", decl->range,
+                     file.file_path);
+        continue;
+      }
+      if (check_resource_namespace_name(decl->name, decl->range,
+                                       file.file_path))
+        continue;
+      Symbol* sym = table_.add_union(qualified, decl->name, decl->range,
+                                     diags_, file.file_path);
+      if (sym == nullptr) continue;  // duplicate already reported
+      set_decl_symbol(decl, sym);
+    }
   }
   table_.ensure_builtins();
   // Pass 2: members, bases, annotations.
@@ -332,6 +368,9 @@ void Sema::enter() {
     if (sym != nullptr && sym->kind == SymbolKind::BindingClass)
       interner_.mark_dex_form(sym->qualified_name);
   }
+  // Pass 3: union 布局（第 4 阶段 Q_rsqrt）——成员类型已在 Pass 2
+  // 决议，算每个联合的槽位类型（最大成员，并列取先声明者）。
+  enter_union_layout();
 }
 
 void Sema::enter_file(SemaFile& file) {
@@ -409,6 +448,120 @@ void Sema::enter_file(SemaFile& file) {
       // EventBlockDecl / CodeStmt: handled in the Attribute pass.
     }
   }
+  // 联合（第 4 阶段 Q_rsqrt）：成员进入（enter_field 复用）。
+  for (UnionDecl* decl_ptr : file.unit->unions) {
+    if (decl_ptr == nullptr) continue;
+    UnionDecl& decl = *decl_ptr;
+    if (decl.is_compiled_out || decl_symbol(&decl) == nullptr) continue;
+    enter_union(file, decl);
+  }
+}
+
+void Sema::enter_union(SemaFile& file, UnionDecl& decl) {
+  Symbol* sym = const_cast<Symbol*>(decl_symbol(&decl));  // Enter owns it
+  for (VarDecl* m : decl.members) {
+    if (m == nullptr) continue;
+    // 联合成员无构造：带初始值即报 TD-F-302（仍进入字段，免级联缺失）。
+    if (m->init != nullptr) {
+      diags_.error("TD-F-302", "联合成员“" + m->name + "”不可带初始值",
+                   m->range, file.file_path);
+    }
+    enter_field(sym, *m, file);
+  }
+}
+
+// sema 本地：值类型的字节大小（联合布局用；只对数值/逻辑型有定义）。
+size_t union_type_size_bytes(const Type* t) {
+  if (t == nullptr) return 0;
+  switch (t->kind) {
+    case TypeKind::Bool:
+    case TypeKind::Int8:
+    case TypeKind::UInt8:
+      return 1;
+    case TypeKind::Int16:
+    case TypeKind::UInt16:
+      return 2;
+    case TypeKind::Int32:
+    case TypeKind::UInt32:
+    case TypeKind::Float32:
+      return 4;
+    case TypeKind::Int64:
+    case TypeKind::UInt64:
+    case TypeKind::Float64:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+void Sema::enter_union_layout() {
+  for (SemaFile& file : files_) {
+    if (file.unit == nullptr) continue;
+    for (UnionDecl* decl : file.unit->unions) {
+      if (decl == nullptr || decl->is_compiled_out) continue;
+      const Symbol* sym = decl_symbol(decl);
+      if (sym == nullptr) continue;
+      std::set<std::string> visiting;
+      compute_union_slot(sym, visiting, file.file_path);
+    }
+  }
+}
+
+const Type* Sema::compute_union_slot(const Symbol* u,
+                                     std::set<std::string>& visiting,
+                                     const std::string& file_path) {
+  const Type* ut = interner_.union_type(u->qualified_name);
+  if (ut->union_slot_type != nullptr) return ut->union_slot_type;
+  if (union_layout_failed_.count(u->qualified_name) != 0) return nullptr;
+  if (!visiting.insert(u->qualified_name).second) {
+    diags_.error("TD-F-302",
+                 "联合“" + u->qualified_name + "”直接或间接包含自身",
+                 u->range, file_path);
+    union_layout_failed_.insert(u->qualified_name);
+    return nullptr;
+  }
+  auto fail = [&](const std::string& msg) -> const Type* {
+    diags_.error("TD-F-302", msg, u->range, file_path);
+    union_layout_failed_.insert(u->qualified_name);
+    visiting.erase(u->qualified_name);
+    return nullptr;
+  };
+  if (u->members.size() < 2)
+    return fail("联合“" + u->qualified_name + "”至少须有 2 个成员");
+  const Type* slot = nullptr;
+  size_t slot_size = 0;
+  for (const Symbol* m : u->members) {
+    if (m->type == nullptr) continue;  // 类型未决议：已报错，跳过
+    if (m->type->nullable)
+      return fail("联合成员“" + m->name + "”不可为可空类型");
+    const Type* mt = m->type;
+    if (mt->kind == TypeKind::Union) {
+      const Symbol* inner = table_.lookup_union(mt->qualified_name);
+      if (inner == nullptr) continue;  // 未找到：已报错，跳过
+      mt = compute_union_slot(inner, visiting, file_path);
+      if (mt == nullptr) continue;  // 内层已报错，跳过
+    } else if (!mt->is_numeric() && mt->kind != TypeKind::Bool) {
+      return fail("联合成员“" + m->name + "”须为值类型（数值/逻辑型/"
+                  "字节），实际为 " +
+                  m->type->to_string());
+    }
+    size_t sz = union_type_size_bytes(mt);
+    if (slot == nullptr || sz > slot_size) {
+      slot = mt;
+      slot_size = sz;
+    }
+  }
+  visiting.erase(u->qualified_name);
+  if (slot == nullptr) {
+    union_layout_failed_.insert(u->qualified_name);
+    return nullptr;
+  }
+  // 写回：非可空与可空两个 interned 变体同写（nullable_of 派生时
+  // 拷贝 *base，故先写非可空、再显式写可空变体，免漏写已 intern 者）。
+  const_cast<Type*>(ut)->union_slot_type = slot;
+  const Type* nut = interner_.nullable_of(ut);
+  const_cast<Type*>(nut)->union_slot_type = slot;
+  return slot;
 }
 
 void Sema::enter_field(Symbol* owner, AstStmt& field, SemaFile& file) {

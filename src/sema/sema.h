@@ -127,6 +127,12 @@ class Sema {
   void enter();
   void enter_file(SemaFile& file);
   void enter_class(SemaFile& file, ClassDecl& cls);
+  // 联合（第 4 阶段 Q_rsqrt）：登记、成员进入、布局（槽位类型）三遍。
+  void enter_union(SemaFile& file, UnionDecl& decl);
+  void enter_union_layout();
+  const Type* compute_union_slot(const Symbol* u,
+                                 std::set<std::string>& visiting,
+                                 const std::string& file_path);
   void enter_method(Symbol* owner, MethodDecl& m, SymbolKind kind,
                     SemaFile& file);
   void enter_property_read(Symbol* owner, PropertyReadDecl& p,
@@ -358,6 +364,9 @@ class Sema {
   std::set<const PropertyReadDecl*> compiled_out_reads_;
   std::set<const PropertyWriteDecl*> compiled_out_writes_;
   std::set<const AstStmt*> compiled_out_fields_;
+  // 联合布局遍（第 4 阶段 Q_rsqrt）：已判定布局失败的联合限定名
+  // （避免嵌套失败时重复报错）。
+  std::set<std::string> union_layout_failed_;
   std::map<std::string, bool> defines_{{"调试版", true}, {"正式版", false}};
   std::string compile_time_ = "2026-12-01T00:00:00+08:00";
   bool debug_build_ = true;

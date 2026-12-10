@@ -59,6 +59,35 @@ bool is_integer(const IrType& t) {
   }
 }
 
+// 位宽（字节）：Bitcast 同宽核对用（第 4 阶段 Q_rsqrt）。
+size_t type_width_bytes(const IrType& t) {
+  switch (t.kind) {
+    case IrTypeKind::Bool:
+    case IrTypeKind::I8:
+    case IrTypeKind::U8:
+      return 1;
+    case IrTypeKind::I16:
+    case IrTypeKind::U16:
+      return 2;
+    case IrTypeKind::I32:
+    case IrTypeKind::U32:
+    case IrTypeKind::F32:
+      return 4;
+    case IrTypeKind::I64:
+    case IrTypeKind::U64:
+    case IrTypeKind::F64:
+    case IrTypeKind::Text:
+    case IrTypeKind::Object:
+    case IrTypeKind::Class:
+    case IrTypeKind::Array:
+    case IrTypeKind::Task:
+    case IrTypeKind::Ptr:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
 // D-INT-94：JVM 字段描述符 → IrType（与 IrBuilder::
 // ir_type_from_descriptor 同款映射，供 find_field 的绑定类回退用）。
 IrType ir_type_from_descriptor(const std::string& desc) {
@@ -843,6 +872,14 @@ struct Checker {
         if (instr.operands.size() == 1 && instr.result.has_value() &&
             instr.operands[0].type == instr.result.type)
           error(instr.range, kTypeCode, "conv 源与目标类型相同（无意义）");
+        break;
+      case IrOp::Bitcast:
+        // 位重解释（第 4 阶段 Q_rsqrt）：1 个操作数，源与目标同宽。
+        if (instr.operands.size() == 1 && instr.result.has_value()) {
+          if (type_width_bytes(instr.operands[0].type) !=
+              type_width_bytes(instr.result.type))
+            error(instr.range, kTypeCode, "bitcast 源与目标宽度不等");
+        }
         break;
       case IrOp::IsInstance:
         if (instr.operands.size() == 1) {

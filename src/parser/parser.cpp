@@ -345,6 +345,7 @@ AstCompilationUnit* Parser::parse_source_file() {
   bool saw_package = false;
   bool saw_import = false;
   bool saw_class = false;
+  bool saw_union = false;
 
   while (!at_eof()) {
     std::vector<Annotation*> annotations = parse_annotations();
@@ -364,7 +365,7 @@ AstCompilationUnit* Parser::parse_source_file() {
       if (!annotations.empty()) {
         fail_at_current("TD-F-201", "注解不能出现在包名声明之前", "把注解移到类声明之前");
       }
-      if (saw_package || saw_import || saw_class) {
+      if (saw_package || saw_import || saw_class || saw_union) {
         fail_at_current("TD-F-201", "包名声明须在文件首部、任何声明之前",
                         "把包名声明移到文件开头");
       }
@@ -376,8 +377,9 @@ AstCompilationUnit* Parser::parse_source_file() {
       if (!annotations.empty()) {
         fail_at_current("TD-F-201", "注解不能出现在导入声明之前", "把注解移到类声明之前");
       }
-      if (saw_class) {
-        fail_at_current("TD-F-201", "导入声明须在类声明之前", "把导入声明移到类声明之前");
+      if (saw_class || saw_union) {
+        fail_at_current("TD-F-201", "导入声明须在类/联合声明之前",
+                        "把导入声明移到类/联合声明之前");
       }
       unit->imports.push_back(parse_import_decl());
       saw_import = true;
@@ -386,6 +388,11 @@ AstCompilationUnit* Parser::parse_source_file() {
     if (check_kw(TokenKind::KwClass)) {
       unit->classes.push_back(parse_class_decl(annotations));
       saw_class = true;
+      continue;
+    }
+    if (check_kw(TokenKind::KwUnion)) {
+      unit->unions.push_back(parse_union_decl(annotations));
+      saw_union = true;
       continue;
     }
     if (check_kw(TokenKind::KwVar) || check_kw(TokenKind::KwConst) ||
@@ -399,8 +406,9 @@ AstCompilationUnit* Parser::parse_source_file() {
     }
     check_top_level_lookahead();
     fail_at_current("TD-F-201",
-                    "期望 包名 / 导入 / 类声明，实际为 " + describe_current(),
-                    "顶级只允许包名声明、导入语句、注解、类声明");
+                    "期望 包名 / 导入 / 类声明 / 联合声明，实际为 " +
+                        describe_current(),
+                    "顶级只允许包名声明、导入语句、注解、类声明、联合声明");
   }
   unit->range = range_from(begin, prev());
   return unit;
@@ -616,6 +624,55 @@ ClassDecl* Parser::parse_class_decl(const std::vector<Annotation*>& annotations)
          "“结束”后须写出与开启关键字一致的关闭种类");
   }
   advance();  // 类
+  decl->range = range_from(begin, prev());
+  return decl;
+}
+
+// 联合声明（第 4 阶段 Q_rsqrt，S4-Q-3(a)）：顶级 `联合 名` + 只许
+// `变量` 成员 + `结束 联合`；不许泛型、继承、基类、方法（首版）。
+UnionDecl* Parser::parse_union_decl(
+    const std::vector<Annotation*>& annotations) {
+  Token begin = expect_kw(TokenKind::KwUnion, "“联合”");
+  UnionDecl* decl = arena_.make<UnionDecl>();
+  decl->annotations = annotations;
+  decl->name = expect_identifier("联合名").text;
+  if (check(TokenKind::Less)) {
+    fail_at_current("TD-F-201", "联合 不支持泛型", "去掉泛型参数");
+  }
+  if (check(TokenKind::Colon)) {
+    fail_at_current("TD-F-201", "联合 不支持继承", "去掉基类");
+  }
+  while (true) {
+    if (check_kw(TokenKind::KwEnd)) break;
+    if (at_eof()) {
+      fail_at_current("TD-F-201", "期望“结束 联合”，实际为 文件结束",
+                      "补上“结束 联合”闭合联合声明");
+    }
+    std::vector<Annotation*> member_annotations = parse_annotations();
+    if (check_kw(TokenKind::KwEnd)) {
+      if (!member_annotations.empty() || pending_code_) {
+        fail_at_current("TD-F-201", "注解后缺少联合成员", "在注解后写出联合成员");
+      }
+      break;
+    }
+    if (at_eof()) {
+      fail_at_current("TD-F-201", "期望联合成员，实际为 文件结束",
+                      "补上联合成员或“结束 联合”");
+    }
+    if (!check_kw(TokenKind::KwVar)) {
+      fail_at_current("TD-F-201",
+                      "联合成员只允许“变量”，实际为 " + describe_current(),
+                      "联合内只写 变量 名: 类型");
+    }
+    decl->members.push_back(parse_var_decl(true, member_annotations));
+  }
+  expect_kw(TokenKind::KwEnd, "“结束”");
+  if (!check_kw(TokenKind::KwUnion)) {
+    fail("TD-F-202",
+         "期望“结束 联合”，实际为“结束 " + current().text + "”",
+         current().range, "“结束”后须写出与开启关键字一致的关闭种类");
+  }
+  advance();  // 联合
   decl->range = range_from(begin, prev());
   return decl;
 }

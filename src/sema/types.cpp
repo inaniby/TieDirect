@@ -60,6 +60,7 @@ std::string Type::to_string() const {
     case TypeKind::Text: base = "文本"; break;
     case TypeKind::Object: base = "对象"; break;
     case TypeKind::Class: base = qualified_name; break;
+    case TypeKind::Union: base = qualified_name; break;
     case TypeKind::Array:
       base = (element != nullptr ? element->to_string() : std::string("?")) +
              "[]";
@@ -114,6 +115,9 @@ std::string Type::ir_name() const {
     case TypeKind::Text: base = "text"; break;
     case TypeKind::Object: base = "object"; break;
     case TypeKind::Class: base = qualified_name; break;
+    // Union has no direct IR spelling: ir_type_from maps it to the
+    // slot type's IR type; this is only a fallback for diagnostics.
+    case TypeKind::Union: base = qualified_name; break;
     case TypeKind::Array:
       base = "array<" +
              (element != nullptr ? element->ir_name() : std::string("?")) +
@@ -183,6 +187,10 @@ const Type* Type::non_nullable(TypeInterner& interner) const {
         return interner.generic_instance(generic_name, generic_args,
                                          qualified_name, has_dex_form);
       return interner.class_type(qualified_name, has_dex_form);
+    case TypeKind::Union:
+      // 槽位类型由布局遍写回 union_type(qualified_name) 这一共享对象；
+      // 可空变体经 nullable_of 派生，其 non_nullable 即该对象。
+      return interner.union_type(qualified_name);
     case TypeKind::Array:
       return interner.array_of(element);
     case TypeKind::Task:
@@ -289,6 +297,13 @@ void TypeInterner::mark_dex_form(const std::string& qualified_name) {
         t->generic_name == qualified_name)
       t->has_dex_form = true;
   }
+}
+
+const Type* TypeInterner::union_type(const std::string& qualified_name) {
+  Type t;
+  t.kind = TypeKind::Union;
+  t.qualified_name = qualified_name;
+  return intern(std::move(t));
 }
 
 const Type* TypeInterner::array_of(const Type* elem) {

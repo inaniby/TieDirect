@@ -39,6 +39,39 @@ Symbol* SymbolTable::add_class(const std::string& qualified_name,
   return s;
 }
 
+Symbol* SymbolTable::add_union(const std::string& qualified_name,
+                               const std::string& short_name,
+                               SourceRange range, Diagnostics& diags,
+                               const std::string& file_path) {
+  auto it = unions_.find(qualified_name);
+  if (it != unions_.end()) {
+    diags.error("TD-F-301",
+                "重复定义联合“" + qualified_name + "”（首次定义于第 " +
+                    std::to_string(it->second->range.begin.line) + " 行第 " +
+                    std::to_string(it->second->range.begin.column) + " 列）",
+                range, file_path);
+    return nullptr;
+  }
+  if (lookup_class(qualified_name) != nullptr) {
+    diags.error("TD-F-301",
+                "联合“" + qualified_name + "”与同名类冲突", range, file_path);
+    return nullptr;
+  }
+  Symbol* s = make_symbol();
+  s->name = short_name;
+  s->qualified_name = qualified_name;
+  s->kind = SymbolKind::Union;
+  s->range = range;
+  s->type = interner_.union_type(qualified_name);
+  unions_[qualified_name] = s;
+  unions_by_short_name_[short_name].push_back(s);
+  size_t dot = qualified_name.rfind('.');
+  std::string package =
+      dot == std::string::npos ? "" : qualified_name.substr(0, dot);
+  unions_by_package_[package].push_back(s);
+  return s;
+}
+
 Symbol* SymbolTable::add_member(Symbol* owner, std::string name,
                                 SymbolKind kind, SourceRange range,
                                 Diagnostics& diags,
@@ -167,6 +200,26 @@ const Symbol* SymbolTable::lookup_class(
     const std::string& qualified_name) const {
   auto it = classes_.find(qualified_name);
   return it == classes_.end() ? nullptr : it->second;
+}
+
+const Symbol* SymbolTable::lookup_union(
+    const std::string& qualified_name) const {
+  auto it = unions_.find(qualified_name);
+  return it == unions_.end() ? nullptr : it->second;
+}
+
+std::vector<const Symbol*> SymbolTable::lookup_union_by_short_name(
+    const std::string& short_name) const {
+  auto it = unions_by_short_name_.find(short_name);
+  if (it == unions_by_short_name_.end()) return {};
+  return std::vector<const Symbol*>(it->second.begin(), it->second.end());
+}
+
+std::vector<const Symbol*> SymbolTable::unions_in_package(
+    const std::string& package) const {
+  auto it = unions_by_package_.find(package);
+  if (it == unions_by_package_.end()) return {};
+  return std::vector<const Symbol*>(it->second.begin(), it->second.end());
 }
 
 // 第 4 阶段 C3：任务<T> 的泛型类声明（stdlib/任务.t）。标准库声明优先；

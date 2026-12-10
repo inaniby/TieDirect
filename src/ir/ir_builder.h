@@ -309,6 +309,12 @@ class IrBuilder {
                      const SourceRange& range);
   void store_local(FuncState& st, uint32_t slot, IrValue value,
                    const SourceRange& range);
+  // 位重解释（第 4 阶段 Q_rsqrt）：值已是目标类型时原样返回，否则发
+  // 一条 Bitcast（源与目标须同宽，由调用方保证——union 槽位与字段
+  // 同为该 union 的成员类型，宽度由布局保证）。
+  IrValue bitcast_if_needed(FuncState& st, IrValue value,
+                            const IrType& target,
+                            const SourceRange& range);
   uint32_t alloc_slot(FuncState& st, const std::string& name,
                       const IrType& type);
   // Returns 0 and sets failed_ when the name is not in scope.

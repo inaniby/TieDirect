@@ -61,6 +61,7 @@ enum class TokenKind : uint16_t {
   KwBoolType,       // 逻辑型
   KwImport,         // 导入
   KwFail,           // 失败（第 4 阶段 C2：失败 内置语句）
+  KwUnion,          // 联合（第 4 阶段 Q_rsqrt：union 声明）
   // ---- 标点与运算符 ----
   At,         // @
   Hash,       // #
@@ -110,7 +111,7 @@ struct Token {
 };
 
 inline bool is_keyword_kind(TokenKind kind) {
-  return kind >= TokenKind::KwPackage && kind <= TokenKind::KwFail;
+  return kind >= TokenKind::KwPackage && kind <= TokenKind::KwUnion;
 }
 
 // 供测试与 AST/Token 倾印使用的人类可读种名。

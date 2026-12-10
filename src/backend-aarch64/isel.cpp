@@ -552,6 +552,18 @@ void CodeBuffer::fmov(unsigned rd, unsigned rn, bool is_double) {
          (rd & 0x1F));
 }
 
+// FMOV（通用↔浮点）同宽传送：s0,w0 0x1E270000、d0,x0 0x9E670000、
+// w0,s0 0x1E260000、x0,d0 0x9E660000（经 aarch64-linux-gnu-as 核实）。
+void CodeBuffer::fmov_gp_to_fp(unsigned rd, unsigned rn, bool is_double) {
+  emit32((is_double ? 0x9E670000 : 0x1E270000) | ((rn & 0x1F) << 5) |
+         (rd & 0x1F));
+}
+
+void CodeBuffer::fmov_fp_to_gp(unsigned rd, unsigned rn, bool is_double) {
+  emit32((is_double ? 0x9E660000 : 0x1E260000) | ((rn & 0x1F) << 5) |
+         (rd & 0x1F));
+}
+
 void CodeBuffer::fneg(unsigned rd, unsigned rn, bool is_double) {
   emit32((is_double ? 0x1E614000 : 0x1E214000) | ((rn & 0x1F) << 5) |
          (rd & 0x1F));
@@ -1504,6 +1516,9 @@ class FunctionEmitter {
       case IrOp::Conv:
         emit_conv(inst);
         return;
+      case IrOp::Bitcast:
+        emit_bitcast(inst);
+        return;
       case IrOp::IsInstance:
         emit_is_instance(inst);
         return;
@@ -1735,8 +1750,9 @@ class FunctionEmitter {
       return;
     }
     // 移位（第 4 阶段 Q_rsqrt，S4-Q-2/Q-6）：<< 用 LSLV；>> 按左操作数
-    // 符号用 ASRV（有符号）/ LSRV（无符号）；i32 用 w 形态、i64 用 x
-    // 形态；移位量取 rhs 寄存器，硬件取低 6 位掩码（不检查、不 trap）。
+    // 符号用 ASRV（有符号）/ LSRV（无符号）；
+    // i32 用 w 形态、i64 用 x 形态；移位量取 rhs 寄存器，硬件取低 6 位
+    // 掩码（不检查、不 trap）。
     if (inst.op == IrOp::Shl || inst.op == IrOp::Shr) {
       const unsigned rn = operand_reg(lhs, kScratchReg0);
       const unsigned rm = operand_reg(rhs, kScratchReg1);
@@ -1951,6 +1967,48 @@ class FunctionEmitter {
     buf().bind_label(true_label);
     buf().movz(dest, 1, 0, false);
     buf().bind_label(end_label);
+    finish_result(inst, dest, false);
+  }
+
+  // 位重解释（第 4 阶段 Q_rsqrt）：Bitcast 用 FMOV 同宽传送，无
+  // 转换——整数→浮点 FMOV s/d, w/x；浮点→整数 FMOV w/x, s/d；
+  // 同侧（i32→u32 等）为普通 mov / fmov。源与目标同宽已由
+  // ir_verify 核对；此处不再检查宽度。
+  void emit_bitcast(const IrInstruction& inst) {
+    if (inst.operands.empty()) {
+      report(kErrUnsupported, "位重解释缺少操作数", inst.range);
+      buf().udf();
+      return;
+    }
+    const IrValue& src = inst.operands[0];
+    const IrType& src_ty = src.type;
+    const IrType& dst_ty = inst.result.type;
+    const bool src_float = is_float_type(src_ty);
+    const bool dst_float = is_float_type(dst_ty);
+    const bool is_double = src_ty.kind == IrTypeKind::F64 ||
+                           dst_ty.kind == IrTypeKind::F64;
+    if (src_float == dst_float) {
+      const unsigned dest = result_dest(inst, dst_float);
+      if (dst_float) {
+        const unsigned s = operand_freg(src, 0);
+        if (s != dest) buf().fmov(dest, s, is_double);
+      } else {
+        const unsigned s = operand_reg(src, kScratchReg0);
+        if (s != dest) buf().mov_reg(dest, s, true);
+      }
+      finish_result(inst, dest, dst_float);
+      return;
+    }
+    if (dst_float) {
+      const unsigned s = operand_reg(src, kScratchReg0);
+      const unsigned dest = result_dest(inst, true);
+      buf().fmov_gp_to_fp(dest, s, is_double);
+      finish_result(inst, dest, true);
+      return;
+    }
+    const unsigned s = operand_freg(src, 0);
+    const unsigned dest = result_dest(inst, false);
+    buf().fmov_fp_to_gp(dest, s, is_double);
     finish_result(inst, dest, false);
   }
 

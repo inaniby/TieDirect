@@ -1769,6 +1769,89 @@ int dump_ast(const std::string& path) {
   return 0;
 }
 
+void test_union_decl() {
+  using namespace tiedirect;
+  // 联合声明（第 4 阶段 Q_rsqrt）：顶级 `联合 F32位` + 变量成员 +
+  // `结束 联合`；成员类型与顺序保留。
+  {
+    ParseResult r = parse_source(
+        "联合 F32位\n"
+        "    变量 f: 单精度\n"
+        "    变量 i: 整数\n"
+        "结束 联合\n");
+    AstCompilationUnit* unit = expect_ok(r, "union decl");
+    check(unit->unions.size() == 1, "union: one union");
+    const UnionDecl* u = unit->unions[0];
+    check(u != nullptr && u->name == "F32位", "union: name F32位");
+    check(u != nullptr && u->members.size() == 2, "union: two members");
+    check(u != nullptr && u->members[0]->name == "f" &&
+              u->members[0]->type != nullptr &&
+              u->members[0]->type->name == "单精度",
+          "union: member f 单精度");
+    check(u != nullptr && u->members[1]->name == "i" &&
+              u->members[1]->type != nullptr &&
+              u->members[1]->type->name == "整数",
+          "union: member i 整数");
+  }
+  // 联合与类共存：联合在类前、类后皆可；导入须在二者之前（另测）。
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "结束 类\n"
+        "联合 U\n"
+        "    变量 a: 整数\n"
+        "    变量 b: 长整数\n"
+        "结束 联合\n");
+    AstCompilationUnit* unit = expect_ok(r, "union after class");
+    check(unit->classes.size() == 1 && unit->unions.size() == 1,
+          "union: class + union coexist");
+  }
+  // 结束种类不匹配：`结束 类` 闭合联合报 TD-F-202。
+  {
+    ParseResult r = parse_source(
+        "联合 U\n"
+        "    变量 a: 整数\n"
+        "    变量 b: 整数\n"
+        "结束 类\n");
+    expect_error(r, "TD-F-202", "union end mismatch");
+  }
+  // 非变量成员：方法报 TD-F-201。
+  {
+    ParseResult r = parse_source(
+        "联合 U\n"
+        "    方法 M()\n"
+        "    结束 方法\n"
+        "结束 联合\n");
+    expect_error(r, "TD-F-201", "union method member rejected");
+  }
+  // 泛型 / 继承：报 TD-F-201。
+  {
+    ParseResult r = parse_source(
+        "联合 U<整数>\n"
+        "    变量 a: 整数\n"
+        "    变量 b: 整数\n"
+        "结束 联合\n");
+    expect_error(r, "TD-F-201", "union generics rejected");
+    ParseResult r2 = parse_source(
+        "联合 U : 基类\n"
+        "    变量 a: 整数\n"
+        "    变量 b: 整数\n"
+        "结束 联合\n");
+    expect_error(r2, "TD-F-201", "union base rejected");
+  }
+  // 顶级 `联合` 关键字：词法归一为 KwUnion。
+  {
+    ParseResult r = parse_source(
+        "联合 F32位\n"
+        "    变量 f: 单精度\n"
+        "    变量 i: 整数\n"
+        "结束 联合\n");
+    check(!r.tokens.empty() && r.tokens[0].kind == TokenKind::Keyword &&
+              r.tokens[0].canonical_kind == TokenKind::KwUnion,
+          "union: 联合 is KwUnion");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1777,6 +1860,7 @@ int main(int argc, char** argv) {
   }
   test_greeting_and_decls();
   test_expressions();
+  test_union_decl();
   test_control_flow();
   test_code_a();
   test_errors();

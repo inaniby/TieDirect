@@ -459,6 +459,91 @@ void test_verify_shift_result_type() {
   check(!verifies(m), "verify_rejects_shift_result_not_lhs_type");
 }
 
+// 联合字段访问 lowering（第 4 阶段 Q_rsqrt）：union 局部变量的字段
+// 读写落为槽位读写 + Bitcast（槽位取先声明的最大成员 f → f32；
+// 写 i（i32）时 Bitcast i32→f32，读 i 时 Bitcast f32→i32，读 f 无转换）。
+void test_union_pipeline() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  auto* u = b.mk<UnionDecl>();
+  u->name = "F32位";
+  auto* f = b.var_decl("f", b.tref("单精度"));
+  f->is_field = true;
+  auto* i = b.var_decl("i", b.tref("整数"));
+  i->is_field = true;
+  u->members = {f, i};
+  cu->unions.push_back(u);
+  ClassDecl* c = b.klass("主窗口");
+  auto bin = [&](BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+    auto* e = b.mk<BinaryExpr>();
+    e->op = op;
+    e->lhs = lhs;
+    e->rhs = rhs;
+    return e;
+  };
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({b.var_decl("v", b.tref("F32位")),
+               b.expr_stmt(bin(BinaryOp::Assign, b.field(b.ident("v"), "i"),
+                               bin(BinaryOp::Shl, b.lit(8), b.lit(1)))),
+               b.var_decl("y", b.tref("单精度"), b.field(b.ident("v"), "f")),
+               b.var_decl("z", b.tref("整数"), b.field(b.ident("v"), "i"))})));
+  cu->classes.push_back(c);
+  Diagnostics diags;
+  BindingTable bindings;
+  std::vector<SemaFile> files{{cu, "主.t"}};
+  Sema sema(files, b.arena, bindings, diags);
+  if (!sema.run()) {
+    check(false, "union_pipeline_sema", diags.first_error().message);
+    return;
+  }
+  HirBuilder hb(files, sema.symbol_table_mut(),
+                sema.generic_instantiations(), bindings, diags, "测试");
+  std::unique_ptr<HirModule> hir = hb.build();
+  if (hir == nullptr) {
+    check(false, "union_pipeline_hir", diags.first_error().message);
+    return;
+  }
+  IrBuilder ib(hir.get(), diags);
+  std::unique_ptr<IrModule> ir = ib.build();
+  if (ir == nullptr) {
+    check(false, "union_pipeline_ir", diags.first_error().message);
+    return;
+  }
+  check(verifies(*ir), "union_pipeline_verify");
+  std::string text = print_ir(*ir);
+  check(text.find("bitcast") != std::string::npos,
+        "union_pipeline_has_bitcast", text);
+  check(text.find("shl") != std::string::npos, "union_pipeline_has_shl",
+        text);
+}
+
+void test_verify_bitcast_width() {
+  // bitcast i32 -> f32 接受（同宽）。
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  IrType f32;
+  f32.kind = IrTypeKind::F32;
+  bb.instructions.push_back(
+      instr(IrOp::Bitcast, temp(0, f32), {const_int(1)}));
+  bb.instructions.push_back(instr(IrOp::Return));
+  check(verifies(m), "verify_accepts_bitcast_same_width");
+}
+
+void test_verify_bitcast_width_mismatch() {
+  // bitcast i32 -> f64 拒（宽度不等）。
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  IrType f64;
+  f64.kind = IrTypeKind::F64;
+  bb.instructions.push_back(
+      instr(IrOp::Bitcast, temp(0, f64), {const_int(1)}));
+  bb.instructions.push_back(instr(IrOp::Return));
+  check(!verifies(m), "verify_rejects_bitcast_width_mismatch");
+}
+
 void test_verify_shift_float_operand() {
   // 移位操作数须为整数：f32 >> i32 即拒。
   IrModule m = make_valid_module();
@@ -5139,6 +5224,9 @@ int main() {
   test_shift_pipeline();
   test_verify_shift_result_type();
   test_verify_shift_float_operand();
+  test_union_pipeline();
+  test_verify_bitcast_width();
+  test_verify_bitcast_width_mismatch();
   test_verify_temp_used_before_def();
   test_verify_temp_defined_twice();
   test_verify_block_without_terminator();

@@ -86,6 +86,7 @@ const char* token_kind_name(TokenKind kind) {
     case TokenKind::KwBoolType: return "KwBoolType";
     case TokenKind::KwImport: return "KwImport";
     case TokenKind::KwFail: return "KwFail";
+    case TokenKind::KwUnion: return "KwUnion";
     case TokenKind::At: return "At";
     case TokenKind::Hash: return "Hash";
     case TokenKind::Dollar: return "Dollar";

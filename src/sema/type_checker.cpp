@@ -184,7 +184,20 @@ const Type* TypeChecker::resolve_type_ref(const TypeRef& ref,
                 : c->qualified_name);
       }
     }
+    // 同文件联合（第 4 阶段 Q_rsqrt）：与类同款候选规则。
+    for (const UnionDecl* u : file->unions) {
+      if (u == nullptr) continue;
+      if (u->name == ref.name) {
+        candidates.push_back(
+            u->qualified_name.empty()
+                ? (pkg.empty() ? u->name : pkg + "." + u->name)
+                : u->qualified_name);
+      }
+    }
     for (const Symbol* s : table_.classes_in_package(pkg)) {
+      if (s->name == ref.name) candidates.push_back(s->qualified_name);
+    }
+    for (const Symbol* s : table_.unions_in_package(pkg)) {
       if (s->name == ref.name) candidates.push_back(s->qualified_name);
     }
     for (const ImportDecl* imp : file->imports) {
@@ -195,7 +208,9 @@ const Type* TypeChecker::resolve_type_ref(const TypeRef& ref,
       } else {
         candidate = imp->target + "." + ref.name;
       }
-      if (!candidate.empty() && table_.lookup_class(candidate) != nullptr)
+      if (!candidate.empty() &&
+          (table_.lookup_class(candidate) != nullptr ||
+           table_.lookup_union(candidate) != nullptr))
         candidates.push_back(candidate);
     }
     std::sort(candidates.begin(), candidates.end());
@@ -414,6 +429,24 @@ PropertyResolution TypeChecker::resolve_property(const Type* receiver_type,
       receiver_type->nullable
           ? receiver_type->non_nullable(interner_)
           : receiver_type;
+  // 联合（第 4 阶段 Q_rsqrt）：字段即 union 成员（纯字节重解释）；
+  // 无访问器方法，查不到即报 TD-F-301。
+  if (base->kind == TypeKind::Union) {
+    const Symbol* u = table_.lookup_union(base->qualified_name);
+    if (u != nullptr) {
+      if (const Symbol* f = table_.lookup_field(u, name)) {
+        out.kind = PropertyResolution::Kind::Field;
+        out.symbol = f;
+        out.type = f->type;
+        return out;
+      }
+    }
+    diags_.error("TD-F-301",
+                 "类型“" + base->to_string() + "”上未找到属性或字段“" +
+                     name + "”",
+                 range, "");
+    return out;
+  }
   if (base->kind != TypeKind::Class && base->kind != TypeKind::Text &&
       base->kind != TypeKind::Task) {
     diags_.error("TD-F-301",

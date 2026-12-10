@@ -933,6 +933,12 @@ void test_encoders() {
   buf.lsrv(0, 1, 2, false);
   buf.asrv(0, 1, 2, true);
   buf.asrv(0, 1, 2, false);
+  // FMOV（通用↔浮点）同宽传送（第 4 阶段 Q_rsqrt Bitcast 用）；
+  // 编码字经 aarch64-linux-gnu-as 核实（见 fmov_enc.s 对照）。
+  buf.fmov_gp_to_fp(0, 1, false);
+  buf.fmov_gp_to_fp(0, 1, true);
+  buf.fmov_fp_to_gp(0, 1, false);
+  buf.fmov_fp_to_gp(0, 1, true);
   // Moves to/from SP are ADD #0, not ORR (D-BE-7): ORR with register
   // 31 reads XZR, so `mov x29, sp` via ORR silently zeroes FP.
   buf.mov_reg(29, 31, true);   // mov x29, sp
@@ -946,6 +952,7 @@ void test_encoders() {
       0x1E220020, 0x9E630020, 0x9E780020, 0x1E380020, 0x9E790020, 0x1E624020,
       0x1E22C020, 0x1E614020, 0x1E214020, 0x8B020820, 0x8B020C20,
       0x9AC22020, 0x1AC22020, 0x9AC22420, 0x1AC22420, 0x9AC22820, 0x1AC22820,
+      0x1E270020, 0x9E670020, 0x1E260020, 0x9E660020,
       0x910003FD, 0x910003BF, 0x110003E0, 0x910003BF,
   };
   CHECK(buf.words().size() == expected.size());
@@ -1088,6 +1095,84 @@ void test_shift_emit() {
   CHECK(k64.count(2) == 1);  // lslv x
   CHECK(k64.count(6) == 1);  // asrv x（有符号 >>）
   CHECK(k64.count(4) == 0);  // 无 lsrv
+}
+
+void test_bitcast_emit() {
+  // Bitcast isel（第 4 阶段 Q_rsqrt）：整数→浮点 FMOV s/d, w/x；
+  // 浮点→整数 FMOV w/x, s/d（无转换，只搬位）。按掩码识别指令族
+  // （忽略 rd/rn 分配），编码字已在 test_encoders 里逐字核实。
+  auto fmov_kind = [](uint32_t w) -> int {
+    // FMOV（通用↔浮点）无 Rm 字段（位 20-16 为操作码固定位），
+    // 故掩码只去 Rd/Rn：0xFFFFFC00。
+    switch (w & 0xFFFFFC00u) {
+      case 0x1E270000u: return 1;  // fmov s, w
+      case 0x9E670000u: return 2;  // fmov d, x
+      case 0x1E260000u: return 3;  // fmov w, s
+      case 0x9E660000u: return 4;  // fmov x, d
+      default: return 0;
+    }
+  };
+  auto make_bitcast_fn = [&](const std::string& name, IrTypeKind src,
+                             IrTypeKind dst) {
+    IrType st = ty(src);
+    IrType dt = ty(dst);
+    IrFunction fn;
+    fn.qualified_name = name;
+    fn.signature = sig(dt, {st});
+    fn.range = range(0, 1);
+    IrParam p;
+    p.name = "值";
+    p.type = st;
+    p.slot = 0;
+    fn.params = {p};
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction l0 = with_result(instr(IrOp::LoadLocal), 0, st);
+    l0.slot = 0;
+    IrInstruction bc = with_result(instr(IrOp::Bitcast), 1, dt);
+    bc.operands = {temp(0, st)};
+    IrInstruction ret = instr(IrOp::Return);
+    ret.operands = {temp(1, dt)};
+    append(insts, {l0, bc, ret});
+    fn.blocks = {block(0, insts)};
+    return fn;
+  };
+  IrModule mod = make_greeting_module();
+  IrFunction f32_to_i32 =
+      make_bitcast_fn("示例.应用.位重解释32", IrTypeKind::F32, IrTypeKind::I32);
+  IrFunction i32_to_f32 =
+      make_bitcast_fn("示例.应用.位重解释32反", IrTypeKind::I32, IrTypeKind::F32);
+  IrFunction f64_to_i64 =
+      make_bitcast_fn("示例.应用.位重解释64", IrTypeKind::F64, IrTypeKind::I64);
+  IrFunction i64_to_f64 =
+      make_bitcast_fn("示例.应用.位重解释64反", IrTypeKind::I64, IrTypeKind::F64);
+  mod.functions.push_back(f32_to_i32);
+  mod.functions.push_back(i32_to_f32);
+  mod.functions.push_back(f64_to_i64);
+  mod.functions.push_back(i64_to_f64);
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  auto kinds_in = [&](const IrFunction& fn) {
+    std::set<int> kinds;
+    const ElfSectionInfo* text =
+        elf.find(".text." + mangle_name(fn.qualified_name));
+    CHECK(text != nullptr);
+    if (text == nullptr) return kinds;
+    std::vector<uint8_t> code = elf.section_bytes(*text);
+    for (size_t i = 0; i + 4 <= code.size(); i += 4) {
+      int k = fmov_kind(read_u32(code, i));
+      if (k != 0) kinds.insert(k);
+    }
+    return kinds;
+  };
+  CHECK(kinds_in(f32_to_i32).count(3) == 1);  // fmov w, s
+  CHECK(kinds_in(i32_to_f32).count(1) == 1);  // fmov s, w
+  CHECK(kinds_in(f64_to_i64).count(4) == 1);  // fmov x, d
+  CHECK(kinds_in(i64_to_f64).count(2) == 1);  // fmov d, x
 }
 
 // 第 3 段 W11：W10 `emit_check_cast` 先物化结果再检查。函数 强转
@@ -3273,6 +3358,7 @@ int main(int argc, char** argv) {
   test_encoders();
   test_const_int_large();
   test_shift_emit();  // 第 4 阶段 Q_rsqrt：移位 isel
+  test_bitcast_emit();  // 第 4 阶段 Q_rsqrt：Bitcast FMOV
   test_check_cast_materialize_first();  // 第 3 段 W11
   test_call_binding_td_n_201();  // 第 3 段 W11：P5
   test_entry_found(out_dir);

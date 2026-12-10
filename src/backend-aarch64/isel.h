@@ -148,6 +148,11 @@ class CodeBuffer {
   void fcmp(unsigned rn, unsigned rm, bool is_double);
   void fmov(unsigned rd, unsigned rn, bool is_double);
   void fneg(unsigned rd, unsigned rn, bool is_double);
+  // FMOV（通用↔浮点寄存器同宽传送，无转换；第 4 阶段 Q_rsqrt
+  // Bitcast 用）：fmov_gp_to_fp 为 FMOV s/d, w/x；
+  // fmov_fp_to_gp 为 FMOV w/x, s/d。
+  void fmov_gp_to_fp(unsigned rd, unsigned rn, bool is_double);
+  void fmov_fp_to_gp(unsigned rd, unsigned rn, bool is_double);
   // Integer <-> float conversions.
   void scvtf(unsigned rd, unsigned rn, bool src_is64, bool dst_is_double);
   void ucvtf(unsigned rd, unsigned rn, bool src_is64, bool dst_is_double);
