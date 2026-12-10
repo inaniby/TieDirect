@@ -52,11 +52,15 @@ static void WriteTextFile(const std::string& path, const std::string& text) {
   f << text;
 }
 
-// D-INT-21: decode the AXML string pool (UTF-16) to find a string's
-// pool index, and read the resource-map (0x0180) entry at that index.
+// D-INT-21: decode the AXML string pool to find a string's pool index,
+// and read the resource-map (0x0180) entry at that index.
 // The map is indexed by pool index; framework IDs come from AOSP
 // public.xml (name 0x01010003, hasCode 0x0101000c, configChanges
 // 0x0101001f); non-attribute strings map to 0.
+// Pool encoding follows the flags (writer emits UTF-8, flags 0x100,
+// since the icon-fix follow-up; old UTF-16 pools still decode):
+// UTF-8 strings are [UTF-16 length][UTF-8 length] + bytes + NUL;
+// UTF-16 strings are [u16 length] + units + NUL.
 static uint16_t TestRd16(const std::vector<uint8_t>& b, size_t off) {
   return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
 }
@@ -65,33 +69,61 @@ static uint32_t TestRd32(const std::vector<uint8_t>& b, size_t off) {
          (static_cast<uint32_t>(b[off + 2]) << 16) |
          (static_cast<uint32_t>(b[off + 3]) << 24);
 }
+static bool TestUtf8Len(const std::vector<uint8_t>& b, size_t p,
+                        uint32_t* len, size_t* adv) {
+  if (p + 1 > b.size()) return false;
+  uint8_t b0 = b[p];
+  if ((b0 & 0x80) != 0) {
+    if (p + 2 > b.size()) return false;
+    *len = ((static_cast<uint32_t>(b0 & 0x7F) << 8) | b[p + 1]);
+    *adv = 2;
+  } else {
+    *len = b0;
+    *adv = 1;
+  }
+  return true;
+}
 static int TestPoolIndex(const std::vector<uint8_t>& b,
                          const std::string& want) {
   if (b.size() < 36 || TestRd16(b, 8) != 0x0001) return -1;
   uint32_t count = TestRd32(b, 16);
+  uint32_t flags = TestRd32(b, 24);
   uint32_t strings_start = TestRd32(b, 28);
+  bool utf8 = (flags & 0x100) != 0;
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t off = TestRd32(b, 36 + 4 * i);
     size_t p = 8 + strings_start + off;
     if (p + 2 > b.size()) return -1;
-    uint32_t len = TestRd16(b, p);
-    size_t hdr = 2;
-    if ((len & 0x8000) != 0) {
-      len = ((len & 0x7FFF) << 16) | TestRd16(b, p + 2);
-      hdr = 4;
-    }
     std::string s;
-    for (uint32_t k = 0; k < len; ++k) {
-      uint16_t u = TestRd16(b, p + hdr + 2 * k);
-      if (u < 0x80) {
-        s += static_cast<char>(u);
-      } else if (u < 0x800) {
-        s += static_cast<char>(0xC0 | (u >> 6));
-        s += static_cast<char>(0x80 | (u & 0x3F));
-      } else {
-        s += static_cast<char>(0xE0 | (u >> 12));
-        s += static_cast<char>(0x80 | ((u >> 6) & 0x3F));
-        s += static_cast<char>(0x80 | (u & 0x3F));
+    if (utf8) {
+      uint32_t u8len = 0;
+      size_t adv = 0;
+      // First length (UTF-16 length) is consumed, not used.
+      if (!TestUtf8Len(b, p, &u8len, &adv)) return -1;
+      p += adv;
+      if (!TestUtf8Len(b, p, &u8len, &adv)) return -1;
+      p += adv;
+      if (p + u8len + 1 > b.size()) return -1;
+      s.assign(reinterpret_cast<const char*>(b.data() + p), u8len);
+    } else {
+      uint32_t len = TestRd16(b, p);
+      size_t hdr = 2;
+      if ((len & 0x8000) != 0) {
+        len = ((len & 0x7FFF) << 16) | TestRd16(b, p + 2);
+        hdr = 4;
+      }
+      for (uint32_t k = 0; k < len; ++k) {
+        uint16_t u = TestRd16(b, p + hdr + 2 * k);
+        if (u < 0x80) {
+          s += static_cast<char>(u);
+        } else if (u < 0x800) {
+          s += static_cast<char>(0xC0 | (u >> 6));
+          s += static_cast<char>(0x80 | (u & 0x3F));
+        } else {
+          s += static_cast<char>(0xE0 | (u >> 12));
+          s += static_cast<char>(0x80 | ((u >> 6) & 0x3F));
+          s += static_cast<char>(0x80 | (u & 0x3F));
+        }
       }
     }
     if (s == want) return static_cast<int>(i);
@@ -289,6 +321,166 @@ int main(int argc, char** argv) {
                           &entry) &&
               entry == 0,
           "axml: resource map gives non-attribute string -> 0");
+  }
+
+  // 2b. 清单串池改 UTF-8（图标修法后续）：写 UTF-8 池 → 读回，串逐一
+  // 比对，含中文 label 与全部属性串；池 flags 须为 0x100。
+  {
+    AxmlElement root;
+    root.name = "manifest";
+    root.attrs.push_back(AxmlAttribute::String("", "package", "com.example.webviewdemo"));
+    root.attrs.push_back(AxmlAttribute::String(kAndroidNamespace, "versionName", "1.0"));
+    AxmlElement app;
+    app.name = "application";
+    app.attrs.push_back(AxmlAttribute::Boolean(kAndroidNamespace, "hasCode", true));
+    app.attrs.push_back(AxmlAttribute::String(kAndroidNamespace, "label", "网页演示"));
+    app.attrs.push_back(AxmlAttribute::Reference(
+        kAndroidNamespace, "icon", "@mipmap/ic_launcher", 0x7f010000));
+    app.attrs.push_back(AxmlAttribute::Reference(
+        kAndroidNamespace, "theme", "@android:style/Theme.NoTitleBar.Fullscreen",
+        0x01030007));
+    AxmlElement act;
+    act.name = "activity";
+    act.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "name", "com.example.webviewdemo.TieDirectActivity"));
+    act.attrs.push_back(AxmlAttribute::Boolean(kAndroidNamespace, "exported", true));
+    app.children.push_back(act);
+    root.children.push_back(app);
+    Diagnostics d;
+    std::vector<uint8_t> bytes;
+    Check(write_axml(root, &bytes, d), "axml-utf8: write tree");
+    // 池 flags 为 0x100（UTF-8）。引用属性值（icon/theme 规范串）
+    // 不进池，只比对池内串：元素名、属性名、String 属性值、命名空间。
+    Check(TestRd32(bytes, 24) == 0x100, "axml-utf8: pool flags are 0x100");
+    const char* pool_strings[] = {
+        "http://schemas.android.com/apk/res/android",
+        "android",
+        "manifest",
+        "package",
+        "com.example.webviewdemo",
+        "versionName",
+        "1.0",
+        "application",
+        "hasCode",
+        "label",
+        "网页演示",
+        "icon",
+        "theme",
+        "activity",
+        "name",
+        "com.example.webviewdemo.TieDirectActivity",
+        "exported",
+    };
+    bool all_found = true;
+    for (const char* s : pool_strings)
+      if (TestPoolIndex(bytes, s) < 0) all_found = false;
+    Check(all_found, "axml-utf8: every pool string found by value");
+    Check(TestRd32(bytes, 16) ==
+              sizeof(pool_strings) / sizeof(pool_strings[0]),
+          "axml-utf8: pool string count matches");
+    AxmlElement back;
+    Diagnostics d2;
+    Check(read_axml(bytes, &back, d2), "axml-utf8: read back");
+    Check(back.attr_value("", "package") == "com.example.webviewdemo",
+          "axml-utf8: package round-trip");
+    Check(back.children.size() == 1 &&
+              back.children[0].attr_value(kAndroidNamespace, "label") == "网页演示",
+          "axml-utf8: Chinese label round-trip");
+    Check(back.children[0].children.size() == 1 &&
+              back.children[0].children[0].attr_value(kAndroidNamespace, "name") ==
+                  "com.example.webviewdemo.TieDirectActivity",
+          "axml-utf8: activity name round-trip");
+    Check(back.children[0].attr_value(kAndroidNamespace, "hasCode") == "true",
+          "axml-utf8: boolean attribute round-trip");
+    Check(back.children[0].attr_value(kAndroidNamespace, "icon") == "@0x7f010000",
+          "axml-utf8: icon reference round-trip");
+  }
+
+  // 2c. 读器仍认旧 UTF-16 池（负面对照：写器已改 UTF-8，读器不得
+  // 丢旧格式）。手造最小 UTF-16 池清单：manifest + package 属性。
+  {
+    std::vector<uint8_t> b;
+    auto put16 = [&b](uint16_t v) {
+      b.push_back(static_cast<uint8_t>(v));
+      b.push_back(static_cast<uint8_t>(v >> 8));
+    };
+    auto put32 = [&b](uint32_t v) {
+      b.push_back(static_cast<uint8_t>(v));
+      b.push_back(static_cast<uint8_t>(v >> 8));
+      b.push_back(static_cast<uint8_t>(v >> 16));
+      b.push_back(static_cast<uint8_t>(v >> 24));
+    };
+    auto put_u16str = [&put16](const char* s) {
+      size_t n = 0;
+      while (s[n] != '\0') ++n;
+      put16(static_cast<uint16_t>(n));
+      for (size_t i = 0; i < n; ++i) put16(static_cast<uint16_t>(s[i]));
+      put16(0);
+    };
+    put16(0x0003);
+    put16(8);
+    put32(0);  // size, patched below
+    // String pool: 3 strings, UTF-16 (flags 0).
+    put16(0x0001);
+    put16(28);
+    put32(96);
+    put32(3);
+    put32(0);  // styleCount
+    put32(0);  // flags: UTF-16
+    put32(40);  // stringsStart
+    put32(0);   // stylesStart
+    put32(0);
+    put32(20);
+    put32(38);
+    put_u16str("manifest");
+    put_u16str("com.x.y");
+    put_u16str("package");
+    // Resource map: 3 entries, all 0.
+    put16(0x0180);
+    put16(8);
+    put32(20);
+    put32(0);
+    put32(0);
+    put32(0);
+    // StartElement manifest, 1 attribute (package = "com.x.y").
+    put16(0x0102);
+    put16(16);
+    put32(56);
+    put32(1);
+    put32(0xFFFFFFFFu);
+    put32(0xFFFFFFFFu);
+    put32(0);  // name idx: "manifest"
+    put16(20);
+    put16(20);
+    put16(1);
+    put16(0);
+    put16(0);
+    put16(0);
+    put32(0xFFFFFFFFu);  // attr ns: none
+    put32(2);            // attr name idx: "package"
+    put32(1);            // raw value idx: "com.x.y"
+    put16(8);
+    b.push_back(0);
+    b.push_back(0x03);  // TYPE_STRING
+    put32(1);           // data: pool idx 1
+    // EndElement manifest.
+    put16(0x0103);
+    put16(16);
+    put32(24);
+    put32(1);
+    put32(0xFFFFFFFFu);
+    put32(0xFFFFFFFFu);
+    put32(0);
+    b[4] = static_cast<uint8_t>(b.size());
+    b[5] = static_cast<uint8_t>(b.size() >> 8);
+    b[6] = static_cast<uint8_t>(b.size() >> 16);
+    b[7] = static_cast<uint8_t>(b.size() >> 24);
+    AxmlElement back;
+    Diagnostics d;
+    Check(read_axml(b, &back, d), "axml-utf16: old UTF-16 pool still reads");
+    Check(back.name == "manifest" &&
+              back.attr_value("", "package") == "com.x.y",
+          "axml-utf16: package round-trip from UTF-16 pool");
   }
 
   // 3. Manifest generation golden (node/attribute dump).

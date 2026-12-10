@@ -544,6 +544,19 @@ int main(int argc, char** argv) {
     BindingTable icon_bindings = IconBindings();
     std::vector<uint8_t> axml = generate_manifest_axml(decl, icon_bindings, db);
     Check(!axml.empty() && !db.has_errors(), "apk: manifest generates");
+    {
+      // 清单串池改 UTF-8（图标修法后续）：生成清单的池 flags 须为
+      // 0x100；随后 verify-apk 读此清单（read_axml 的 UTF-8 分支），
+      // V-S1..V-S11 须过——这就是 UTF-8 池的 verify-apk 测试。
+      uint32_t pool_flags =
+          static_cast<uint32_t>(axml[24]) |
+          (static_cast<uint32_t>(axml[25]) << 8) |
+          (static_cast<uint32_t>(axml[26]) << 16) |
+          (static_cast<uint32_t>(axml[27]) << 24);
+      Check(axml.size() >= 28 && axml[8] == 0x01 && axml[9] == 0x00 &&
+                pool_flags == 0x100,
+            "apk: manifest string pool flags are 0x100 (UTF-8)");
+    }
     SharedLibrary so;
     so.bytes = seam_so;  // W8: V-S6 rejects the host-gcc app_so (glibc)
     Diagnostics dp;

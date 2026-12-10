@@ -230,13 +230,23 @@ def manifest_theme(axml_bytes):
         return None
     scount, _, flags, sstart, _ = struct.unpack_from(
         "<IIIII", axml_bytes, off + 8)
-    if flags & 0x100:
-        return None  # UTF-8 字符串池暂不支持
     pool_base = off + sstart
     offs = struct.unpack_from("<%dI" % scount, axml_bytes, off + hsize)
     strings = []
     for o in offs:
         p = pool_base + o
+        if flags & 0x100:
+            # UTF-8 串（清单串池改 UTF-8 后）：[UTF-16 长度][UTF-8 长度]
+            # + 字节 + NUL；每个长度 <0x80 时 1 字节，否则 2 字节。
+            def _u8len(q):
+                b0 = axml_bytes[q]
+                if b0 & 0x80:
+                    return ((b0 & 0x7F) << 8) | axml_bytes[q + 1], q + 2
+                return b0, q + 1
+            _, p = _u8len(p)  # UTF-16 长度，只消费
+            ln, p = _u8len(p)  # UTF-8 长度
+            strings.append(axml_bytes[p:p + ln].decode("utf-8", "replace"))
+            continue
         ln = struct.unpack_from("<H", axml_bytes, p)[0]
         p += 2
         if ln & 0x8000:

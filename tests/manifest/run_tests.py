@@ -32,6 +32,10 @@ BINDING = [
 ]
 MANIFEST = ["capabilities.cpp", "axml.cpp", "manifest_gen.cpp",
             "manifest_check.cpp"]
+# 清单串池 UTF-8：axml.cpp 调用 arsc_writer 的 EncodeUtf8String
+#（共用编码），须链入 arsc_writer.cpp（其依赖 resource_pool 已在
+# BINDING 中，diag_util 为纯头文件）。
+PACKAGING_AXML = ["arsc_writer.cpp"]
 
 
 def gen_capabilities_data() -> Path:
@@ -55,6 +59,7 @@ def main() -> int:
     sources += [str(SRC / "common" / f) for f in COMMON]
     sources += [str(SRC / "binding" / f) for f in BINDING]
     sources += [str(SRC / "manifest" / f) for f in MANIFEST]
+    sources += [str(SRC / "packaging" / f) for f in PACKAGING_AXML]
     cmd = [
         "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
         f"-I{SRC}", f"-I{BUILD}", *sources, "-o", str(binary),
