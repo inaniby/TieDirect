@@ -129,7 +129,7 @@ enum class IrOp : uint16_t {
   Copy,          // result = operand[0]
   Add, Sub, Mul, Div, Mod,
   Neg, Not,
-  And, Or, Xor, Shl, Shr,
+  And, Or, Xor, Shl, Shr, ShrU,  // ShrU: >>>（@code Java 子集，无符号右移）
   // 位运算与逻辑运算分家（D-INT-94）：And/Or 是逻辑运算（且/或，
   // 操作数与结果皆为逻辑型）；BitAnd/BitOr 是按位运算（|/&，操作
   // 数与结果皆为整数型）。Xor 既是按位异或（^）也是 `非` 的实现

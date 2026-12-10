@@ -846,6 +846,109 @@ static void test_suspend_to_dex_fails_closed() {
             "Suspend to DEX must report TD-I-102");
 }
 
+// 第 4 阶段 Q_rsqrt（S4-Q-5 选 (c)）：DEX 做移位——shl-int/long、
+// 有符号 shr、无符号 ushr、ShrU（@code `>>>`）的 ushr；
+// Bitcast（union 字段访问）报 TD-I-106。
+static IrFunction make_shift_fn(const std::string& name, IrOp op,
+                                IrTypeKind kind) {
+  IrType t;
+  t.kind = kind;
+  IrFunction fn;
+  fn.qualified_name = name;
+  fn.class_name = "测试";
+  fn.signature.return_type = t;
+  fn.signature.params = {t, t};
+  fn.signature.is_static = true;
+  fn.signature.name = name;
+  fn.signature.qualified_name = name;
+  fn.params = {IrParam{"a", t, 0}, IrParam{"b", t, 1}};
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  bb.instructions.push_back(
+      insn(op, temp_val(0, t), {param_val(0, t), param_val(1, t)}));
+  bb.instructions.push_back(insn(IrOp::Return, IrValue{}, {temp_val(0, t)}));
+  fn.blocks.push_back(bb);
+  return fn;
+}
+
+static bool code_has_opcode(const CompiledMethod& c, uint16_t opcode) {
+  for (uint16_t u : c.code)
+    if ((u & 0xFF) == opcode) return true;
+  return false;
+}
+
+static void test_shift_to_dex() {
+  IrModule module;
+  module.module_name = "com.example.shiftdemo";
+  // i32 << : shl-int 0x98。
+  {
+    Diagnostics diags;
+    CompiledMethod c = compile_ir_to_dalvik(
+        make_shift_fn("测试.shl32", IrOp::Shl, IrTypeKind::I32), module,
+        nullptr, diags);
+    CHECK(c.ok);
+    CHECK(code_has_opcode(c, 0x98));
+  }
+  // i64 >>（有符号）: shr-long 0xa4。
+  {
+    Diagnostics diags;
+    CompiledMethod c = compile_ir_to_dalvik(
+        make_shift_fn("测试.shr64", IrOp::Shr, IrTypeKind::I64), module,
+        nullptr, diags);
+    CHECK(c.ok);
+    CHECK(code_has_opcode(c, 0xa4));
+  }
+  // u32 >>（无符号）: ushr-int 0x9a。
+  {
+    Diagnostics diags;
+    CompiledMethod c = compile_ir_to_dalvik(
+        make_shift_fn("测试.ushr32", IrOp::Shr, IrTypeKind::U32), module,
+        nullptr, diags);
+    CHECK(c.ok);
+    CHECK(code_has_opcode(c, 0x9a));
+  }
+  // i64 >>>（ShrU）: ushr-long 0xa5。
+  {
+    Diagnostics diags;
+    CompiledMethod c = compile_ir_to_dalvik(
+        make_shift_fn("测试.shru64", IrOp::ShrU, IrTypeKind::I64), module,
+        nullptr, diags);
+    CHECK(c.ok);
+    CHECK(code_has_opcode(c, 0xa5));
+  }
+}
+
+static void test_bitcast_to_dex_fails_closed() {
+  IrType f32;
+  f32.kind = IrTypeKind::F32;
+  IrFunction fn;
+  fn.qualified_name = "测试.bitcast";
+  fn.class_name = "测试";
+  fn.signature.return_type = i32_type();
+  fn.signature.params = {f32};
+  fn.signature.is_static = true;
+  fn.signature.name = "bitcast";
+  fn.signature.qualified_name = fn.qualified_name;
+  fn.params = {IrParam{"x", f32, 0}};
+  fn.range = make_range(0, 10, 1);
+  IrBasicBlock bb;
+  bb.id = 0;
+  bb.instructions.push_back(
+      insn(IrOp::Bitcast, temp_val(0, i32_type()), {param_val(0, f32)}));
+  bb.instructions.push_back(
+      insn(IrOp::Return, IrValue{}, {temp_val(0, i32_type())}));
+  fn.blocks.push_back(bb);
+  IrModule module;
+  module.module_name = "com.example.bitcastdemo";
+  Diagnostics diags;
+  CompiledMethod c = compile_ir_to_dalvik(fn, module, nullptr, diags);
+  CHECK_MSG(!c.ok, "Bitcast to DEX must fail closed");
+  CHECK_MSG(diags.has_errors(), "Bitcast to DEX must report an error");
+  CHECK_MSG(diags.first_error().code == "TD-I-106",
+            "Bitcast to DEX must report TD-I-106");
+}
+
 // D-INT-56: a field access on an activity-chain class inside a $code
 // method must reference the carrier Activity (where build_carriers
 // materialized the field), not the Tiecode class (no class_def in the
@@ -1453,6 +1556,8 @@ int main() {
   test_lifecycle_super_targets_carrier();
   test_lifecycle_super_without_context_fails();
   test_suspend_to_dex_fails_closed();  // 第 4 阶段 C13：Suspend 即 TD-I-102
+  test_shift_to_dex();  // 第 4 阶段 Q_rsqrt：DEX 移位 shl/shr/ushr
+  test_bitcast_to_dex_fails_closed();  // 第 4 阶段 Q_rsqrt：Bitcast 即 TD-I-106
   test_code_field_rewritten_to_carrier();
   test_code_field_without_context_keeps_owner();
   test_alloc_high_reg_no_preread();

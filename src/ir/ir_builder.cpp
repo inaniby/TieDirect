@@ -3537,6 +3537,9 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       // 类型；`>>` 的算术/逻辑之分在后端按左操作数类型定。
       else if (e.name == "<<") op = IrOp::Shl;
       else if (e.name == ">>") op = IrOp::Shr;
+      // @code `>>>`：无符号右移（Java 语义），与 `>>` 分流——原生
+      // isel 恒发 LSRV、DEX 恒发 ushr，不跟左操作数符号。
+      else if (e.name == ">>>") op = IrOp::ShrU;
       else {
         error(e.range, "内部错误：不支持的二元运算符 '" + e.name + "'");
         return IrValue{};

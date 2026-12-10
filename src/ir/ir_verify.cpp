@@ -821,6 +821,7 @@ struct Checker {
         break;
       case IrOp::Shl:
       case IrOp::Shr:
+      case IrOp::ShrU:
         // 移位（第 4 阶段 Q_rsqrt）：两侧整数，结果须为整数且等于
         // 左操作数类型（sema 规则：结果 = 左操作数类型）。
         if (instr.operands.size() == 2) {

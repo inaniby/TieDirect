@@ -1499,6 +1499,7 @@ class FunctionEmitter {
       case IrOp::BitOr:
       case IrOp::Shl:
       case IrOp::Shr:
+      case IrOp::ShrU:
         emit_arith(inst);
         return;
       case IrOp::Neg:
@@ -1750,14 +1751,17 @@ class FunctionEmitter {
       return;
     }
     // 移位（第 4 阶段 Q_rsqrt，S4-Q-2/Q-6）：<< 用 LSLV；>> 按左操作数
-    // 符号用 ASRV（有符号）/ LSRV（无符号）；
+    // 符号用 ASRV（有符号）/ LSRV（无符号）；>>>（ShrU）恒用 LSRV；
     // i32 用 w 形态、i64 用 x 形态；移位量取 rhs 寄存器，硬件取低 6 位
     // 掩码（不检查、不 trap）。
-    if (inst.op == IrOp::Shl || inst.op == IrOp::Shr) {
+    if (inst.op == IrOp::Shl || inst.op == IrOp::Shr ||
+        inst.op == IrOp::ShrU) {
       const unsigned rn = operand_reg(lhs, kScratchReg0);
       const unsigned rm = operand_reg(rhs, kScratchReg1);
       if (inst.op == IrOp::Shl) {
         buf().lslv(dest, rn, rm, is64);
+      } else if (inst.op == IrOp::ShrU) {
+        buf().lsrv(dest, rn, rm, is64);
       } else if (is_signed_integer_type(lhs.type)) {
         buf().asrv(dest, rn, rm, is64);
       } else {

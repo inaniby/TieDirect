@@ -185,6 +185,12 @@ bool is_wide(const IrType& t) {
   return t.kind == IrTypeKind::I64 || t.kind == IrTypeKind::U64 ||
          t.kind == IrTypeKind::F64;
 }
+// 无符号整数型（第 4 阶段 Q_rsqrt）：`>>` 的 DEX 形态按结果类型
+// （即左操作数类型）定 shr / ushr。
+bool is_unsigned_result(const IrType& t) {
+  return t.kind == IrTypeKind::U8 || t.kind == IrTypeKind::U16 ||
+         t.kind == IrTypeKind::U32 || t.kind == IrTypeKind::U64;
+}
 bool is_float_type(const IrType& t) {
   return t.kind == IrTypeKind::F32 || t.kind == IrTypeKind::F64;
 }
@@ -1144,6 +1150,7 @@ class Compiler {
       case IrOp::Xor:
       case IrOp::Shl:
       case IrOp::Shr:
+      case IrOp::ShrU:
       case IrOp::BitAnd:
       case IrOp::BitOr:
         emit_arith(inst);
@@ -1248,6 +1255,19 @@ class Compiler {
         // 把它展开为帧保存 + 返回序列（C5）。
         error(inst.range,
               "协程挂起点（Suspend）无 DEX 形态：状态机只由原生后端发射");
+        return;
+      case IrOp::Bitcast:
+        // 第 4 阶段 Q_rsqrt（S4-Q-5 选 (c)）：DEX 只做移位，位重解释
+        // （union 字段访问）先只做原生；DEX 方法内遇 Bitcast 报
+        // TD-I-106（新码），不静默。error() 助手写死 TD-I-102，
+        // 故直接调 diags_.error 并置 failed_。
+        if (!failed_) {
+          failed_ = true;
+          diags_.error("TD-I-106",
+                       "DEX 方法暂不支持位重解释（union 字段访问 / "
+                       "bitcast）：请只在原生方法内使用联合",
+                       inst.range);
+        }
         return;
       case IrOp::Box:
       case IrOp::Unbox:
@@ -1565,8 +1585,16 @@ class Compiler {
         if (is_long) return kOpShlLong;
         return kOpShlInt;
       case IrOp::Shr:
-        if (is_long) return kOpShrLong;
-        return kOpShrInt;
+        // `>>` 跟左操作数符号（S4-Q-2(a)）：结果类型即左操作数类型，
+        // 无符号整数型用 ushr、有符号用 shr。
+        if (is_long) {
+          return is_unsigned_result(rt) ? kOpUshrLong : kOpShrLong;
+        }
+        return is_unsigned_result(rt) ? kOpUshrInt : kOpShrInt;
+      case IrOp::ShrU:
+        // @code `>>>`：恒为无符号右移（R-Q-4 补齐）。
+        if (is_long) return kOpUshrLong;
+        return kOpUshrInt;
       default:
         return 0;
     }
