@@ -43,6 +43,11 @@ bool ParseResourcesArsc(const std::vector<uint8_t>& bytes,
                         std::string* package_name,
                         std::vector<ArscEntry>* entries);
 
+// AXML 串池一个串的 UTF-8 编码（aapt2 同款）：[UTF-16 长度][UTF-8
+// 长度] + 字节 + NUL（长度 <128 时各 1 字节，否则 2 字节、高位置位）。
+// 清单写器（axml.cpp）与本 writer 共用同一编码，不得另发明码。
+std::vector<uint8_t> EncodeUtf8String(const std::string& s);
+
 // 最小 writer：只序列化池中的 mipmap 条目。池无 mipmap 行、某条目
 // 无文件、自读校验不符时记 MFT-353 并返回空（fail-closed）。
 std::vector<uint8_t> BuildResourcesArsc(const std::string& package_name,

@@ -8,6 +8,7 @@
 #include <unordered_map>
 
 #include "manifest/diag_util.h"
+#include "packaging/arsc_writer.h"
 
 namespace tiedirect {
 
@@ -534,7 +535,13 @@ bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
   Put32(&buf, 0);  // size, patched below
   Put32(&buf, static_cast<uint32_t>(all.size()));
   Put32(&buf, 0);  // styleCount
-  Put32(&buf, 0);  // flags: UTF-16
+  // 图标修法后续：清单串池改 UTF-8 编码（flags 0x100，aapt2 同款）。
+  // 旧 UTF-16 池写出的 label/icon 真机不认（干净重装仍显示机器人 +
+  // 包名），主机侧 aapt2/verify-apk 均通过，唯一与 aapt2 的差异就是
+  // 串池编码。串编码复用 arsc_writer 的 EncodeUtf8String（[UTF-16
+  // 长度][UTF-8 长度] + 字节 + NUL）；排序仍按 UTF-16 码元序
+  //（Utf16Less），不动。
+  Put32(&buf, 0x100);  // flags: UTF-8
   Put32(&buf, 28 + 4 * static_cast<uint32_t>(all.size()));  // stringsStart
   Put32(&buf, 0);                                          // stylesStart
   std::vector<size_t> offset_slots;
@@ -546,20 +553,16 @@ bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
     size_t string_start = buf.size() - (pool_start + 28 +
                                         4 * static_cast<uint32_t>(all.size()));
     Put32At(&buf, offset_slots[i], static_cast<uint32_t>(string_start));
+    // 先严格校验 UTF-8（非法字节报 MFT-312，与旧行为一致；
+    // EncodeUtf8String 内部是宽容转换，非法字节会变 U+FFFD）。
     std::vector<uint16_t> units;
     if (!utf8_to_utf16(all[i], &units)) {
       manifest_detail::ReportError(diags, "MFT-312",
                                    "AXML 字符串含非法 UTF-8: " + all[i]);
       return false;
     }
-    if (units.size() < 0x8000) {
-      Put16(&buf, static_cast<uint16_t>(units.size()));
-    } else {
-      Put16(&buf, static_cast<uint16_t>(0x8000 | (units.size() >> 16)));
-      Put16(&buf, static_cast<uint16_t>(units.size() & 0xFFFF));
-    }
-    for (uint16_t u : units) Put16(&buf, u);
-    Put16(&buf, 0);  // NUL terminator
+    std::vector<uint8_t> encoded = EncodeUtf8String(all[i]);
+    buf.insert(buf.end(), encoded.begin(), encoded.end());
   }
   Pad4(&buf);
   Put32At(&buf, pool_start + 4,
@@ -700,13 +703,39 @@ bool read_axml(const std::vector<uint8_t>& bytes, AxmlElement* root,
       uint32_t flags = Rd32(chunk + 16);
       uint32_t strings_start = Rd32(chunk + 20);
       bool utf8 = (flags & 0x100) != 0;
-      if (utf8) return fail("UTF-8 字符串池暂不支持");
       pool.strings.clear();
       for (uint32_t i = 0; i < count; ++i) {
         if (28 + 4 * (i + 1) > size) return fail("字符串池偏移表越界");
         uint32_t off = Rd32(chunk + 28 + 4 * i);
         size_t sp = strings_start + off;
         if (sp + 2 > size) return fail("字符串偏移越界");
+        if (utf8) {
+          // UTF-8 串（aapt2 同款）：[UTF-16 长度][UTF-8 长度] + 字节 +
+          // NUL；每个长度 <0x80 时 1 字节，否则 2 字节（首字节高位置位）。
+          // 第一长度（UTF-16 长度）只消费、不交叉核对——读器只保证
+          // 不越界、不崩溃，与 UTF-16 分支的宽容口径一致。
+          size_t p = sp;
+          uint32_t u8len = 0;
+          for (int which = 0; which < 2; ++which) {
+            if (p + 1 > size) return fail("字符串长度越界");
+            uint8_t b0 = chunk[p];
+            uint32_t len = 0;
+            if (b0 & 0x80) {
+              if (p + 2 > size) return fail("字符串长度越界");
+              len = ((static_cast<uint32_t>(b0 & 0x7F) << 8) |
+                     chunk[p + 1]);
+              p += 2;
+            } else {
+              len = b0;
+              p += 1;
+            }
+            if (which == 1) u8len = len;
+          }
+          if (p + u8len + 1 > size) return fail("字符串数据越界");
+          pool.strings.push_back(std::string(
+              reinterpret_cast<const char*>(chunk + p), u8len));
+          continue;
+        }
         uint32_t len = Rd16(chunk + sp);
         size_t p = sp + 2;
         if (len & 0x8000) {

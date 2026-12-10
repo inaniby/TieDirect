@@ -96,15 +96,6 @@ void AppendUtf8Length(std::vector<uint8_t>* out, size_t len) {
     out->push_back(static_cast<uint8_t>(len));
   }
 }
-std::vector<uint8_t> EncodeUtf8String(const std::string& s) {
-  std::vector<uint16_t> u16 = Utf8ToUtf16(s);
-  std::vector<uint8_t> out;
-  AppendUtf8Length(&out, u16.size());
-  AppendUtf8Length(&out, s.size());
-  out.insert(out.end(), s.begin(), s.end());
-  out.push_back(0);
-  return out;
-}
 std::vector<uint8_t> EncodeUtf16String(const std::string& s) {
   std::vector<uint16_t> u16 = Utf8ToUtf16(s);
   std::vector<uint8_t> out;
@@ -178,6 +169,18 @@ uint16_t DensityForPath(const std::string& path) {
 }
 
 }  // namespace
+
+// 串池一个串的 UTF-8 编码（aapt2 同款，见 arsc_writer.h；清单写器
+// axml.cpp 共用此函数，不得另发明码）。
+std::vector<uint8_t> EncodeUtf8String(const std::string& s) {
+  std::vector<uint16_t> u16 = Utf8ToUtf16(s);
+  std::vector<uint8_t> out;
+  AppendUtf8Length(&out, u16.size());
+  AppendUtf8Length(&out, s.size());
+  out.insert(out.end(), s.begin(), s.end());
+  out.push_back(0);
+  return out;
+}
 
 bool ParseResourcesArsc(const std::vector<uint8_t>& bytes,
                         std::string* package_name,
