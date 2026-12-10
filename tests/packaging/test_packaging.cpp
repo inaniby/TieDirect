@@ -3714,7 +3714,9 @@ int main(int argc, char** argv) {
     };
     // Object A: main (entry) calls used_fn + ext_fn, takes .rodata.str
     // and the vtable's address; dead_fn/dead_helper/dead2 are
-    // unreferenced; dead_ext is imported only by dead_fn.
+    // unreferenced but exported GLOBALs, so they are roots under §6.3
+    // (lld rule) and survive; dead_ext is imported only by dead_fn,
+    // so it survives with it.
     ElfSection text_main = text_sec(".text.main");
     text_main.data = {0x00, 0x00, 0x00, 0x94,  // BL used_fn
                       0x00, 0x00, 0x00, 0x94,  // BL ext_fn
@@ -3733,6 +3735,13 @@ int main(int argc, char** argv) {
                          0}};
     ElfSection text_used = text_sec(".text.used_fn");
     ElfSection text_dead = text_sec(".text.dead_fn");
+    // Both words are BL: the writer patches CALL26 sites and fails
+    // closed when the word is not a branch (the old 8-byte body had a
+    // RET at offset 4, which never reached the writer while dead_fn
+    // was swept).
+    text_dead.data = {0x00, 0x00, 0x00, 0x94,  // BL dead_helper
+                      0x00, 0x00, 0x00, 0x94,  // BL dead_ext
+                      0xC0, 0x03, 0x5F, 0xD6};
     text_dead.relocs = {{0, kRelocCall26, "dead_helper", "", 0},
                         {4, kRelocCall26, "dead_ext", "", 0}};
     ElfSection text_dead_helper = text_sec(".text.dead_helper");
@@ -3763,9 +3772,11 @@ int main(int argc, char** argv) {
     dead_tab.align = 8;
     dead_tab.data = std::vector<uint8_t>(8, 0);
     dead_tab.relocs = {{0, kRelocAbs64, "dead_fn", "", 0}};
-    // .eh_frame: CIE + FDE(dead_fn) first + FDE(main). The rewrite
-    // must drop the dead FDE, shift main's FDE down, and fix its
-    // CIE_pointer (45 -> 20) and its PREL64 patch offset (53 -> 28).
+    // .eh_frame: CIE + FDE(dead_fn) first + FDE(main). Neither FDE
+    // is dropped: dead_fn is an exported global root (§6.3), so the
+    // section survives whole at 70 bytes with both CIE_pointers
+    // (24, 49 — true DWARF convention: field address minus CIE start)
+    // and PREL64 patch offsets (28, 53) unchanged.
     ElfSection eh;
     eh.name = ".eh_frame";
     eh.type = kShtProgbits;
@@ -3777,12 +3788,12 @@ int main(int argc, char** argv) {
         0x01, 0x7a, 0x52, 0x00, 0x01, 0x78, 0x1e, 0x01, 0x1c, 0x0c, 0x1f,
         0x00,                    // version/aug/align/reg/enc/insns
         0x15, 0x00, 0x00, 0x00,  // FDE(dead_fn) length 21
-        0x14, 0x00, 0x00, 0x00,  // CIE_pointer 20
+        0x18, 0x00, 0x00, 0x00,  // CIE_pointer 24
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // initial_location
         0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // range 8
         0x00,                    // DW_CFA_nop
         0x15, 0x00, 0x00, 0x00,  // FDE(main) length 21
-        0x2d, 0x00, 0x00, 0x00,  // CIE_pointer 45
+        0x31, 0x00, 0x00, 0x00,  // CIE_pointer 49
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // initial_location
         0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // range 16
         0x00};                   // DW_CFA_nop
@@ -3815,7 +3826,7 @@ int main(int argc, char** argv) {
              ro_dead, vtab, dead_tab, eh, dbg, comment},
             {func_sym("main", ".text.main", 32),
              func_sym("used_fn", ".text.used_fn"),
-             func_sym("dead_fn", ".text.dead_fn"),
+             func_sym("dead_fn", ".text.dead_fn", 12),
              func_sym("dead_helper", ".text.dead_helper"),
              ElfSymbol{"ext_fn", kStbGlobal, kSttNotype, "", 0, 0},
              ElfSymbol{"dead_ext", kStbGlobal, kSttNotype, "", 0, 0}}),
@@ -3844,72 +3855,86 @@ int main(int argc, char** argv) {
         if (s.name == name) return true;
       return false;
     };
-    Check(gc.sections.size() == 9 &&
+    Check(gc.sections.size() == 12 &&
               has_section(gc, ".text.main") &&
               has_section(gc, ".text.used_fn") &&
+              has_section(gc, ".text.dead_fn") &&
+              has_section(gc, ".text.dead_helper") &&
               has_section(gc, ".rodata.str") &&
               has_section(gc, ".data.rel.ro.vtab") &&
               has_section(gc, ".eh_frame") &&
               has_section(gc, ".debug_info") &&
               has_section(gc, ".comment") &&
               has_section(gc, ".text.main2") &&
-              has_section(gc, ".text.Java_Foo_bar"),
-          "gc: 9 live sections kept (entry + keep + reachable)");
-    Check(!has_section(gc, ".text.dead_fn") &&
-              !has_section(gc, ".text.dead_helper") &&
-              !has_section(gc, ".rodata.dead_str") &&
-              !has_section(gc, ".data.rel.ro.dead_tab") &&
-              !has_section(gc, ".text.dead2"),
-          "gc: 5 dead sections swept");
-    Check(gc.symbols.count("dead_fn") == 0 &&
-              gc.symbols.count("dead_helper") == 0 &&
-              gc.symbols.count("dead2") == 0 &&
+              has_section(gc, ".text.Java_Foo_bar") &&
+              has_section(gc, ".text.dead2"),
+          "gc: 12 live sections kept (entry + keep + reachable + "
+          "exported roots)");
+    Check(!has_section(gc, ".rodata.dead_str") &&
+              !has_section(gc, ".data.rel.ro.dead_tab"),
+          "gc: 2 dead sections swept (no symbol, no referrer)");
+    // dead_fn/dead_helper/dead2 are unreferenced but exported
+    // GLOBAL/DEFAULT, so the new root rule (§6.3) keeps them — the old
+    // expectation that they are swept was wrong.
+    Check(gc.symbols.count("dead_fn") != 0 &&
+              gc.symbols.count("dead_helper") != 0 &&
+              gc.symbols.count("dead2") != 0 &&
               gc.symbols.count("main") != 0 &&
               gc.symbols.count("used_fn") != 0 &&
               gc.symbols.count("Java_Foo_bar") != 0,
-          "gc: dead symbols removed, live symbols kept");
-    Check(gc.import_functions == std::vector<std::string>{"ext_fn"} &&
-              gc.needed == std::vector<std::string>{"libc.so"},
-          "gc: import referenced only by dead code pruned (dead_ext + "
-          "liblog.so gone)");
-    // .eh_frame rewrite: 70 -> 45 bytes, one FDE (main), CIE_pointer
-    // fixed 45 -> 20, surviving PREL64 at offset 28.
+          "gc: exported dead symbols kept as roots, live symbols kept");
+    Check(gc.import_functions ==
+                  std::vector<std::string>{"ext_fn", "dead_ext"} &&
+              gc.needed ==
+                  std::vector<std::string>{"liblog.so", "libc.so"},
+          "gc: import referenced by a kept exported root survives "
+          "(dead_ext + liblog.so stay with dead_fn; needed is in "
+          "canonical liblog-first order)");
+    // .eh_frame untouched: 70 bytes, both FDEs (dead_fn is an exported
+    // global root now), CIE_pointers and PREL64 patch offsets
+    // unchanged (24/49 at offsets 24/49, patches at 28/53).
     {
       const MergedSection* eh_sec = nullptr;
       for (const MergedSection& s : gc.sections)
         if (s.name == ".eh_frame") eh_sec = &s;
-      Check(eh_sec != nullptr && eh_sec->size == 45,
-            "gc: .eh_frame rewritten 70 -> 45 bytes (dead FDE out)");
-      bool cie_ptr_ok = false, prel_ok = false;
-      if (eh_sec != nullptr && eh_sec->bytes.size() == 45) {
-        // FDE now at offset 20; its CIE_pointer is at 24.
-        uint32_t cie_ptr = 0;
-        for (int i = 0; i < 4; ++i)
-          cie_ptr |= static_cast<uint32_t>(eh_sec->bytes[24 + i])
-                     << (i * 8);
-        cie_ptr_ok = cie_ptr == 20;
+      Check(eh_sec != nullptr && eh_sec->size == 70,
+            "gc: .eh_frame kept whole at 70 bytes (exported dead FDE "
+            "kept)");
+      bool cie_ptr_ok = false;
+      if (eh_sec != nullptr && eh_sec->bytes.size() == 70) {
+        // FDE(dead_fn) at 20, its CIE_pointer at 24; FDE(main) at 45,
+        // its CIE_pointer at 49.
+        uint32_t cie0 = 0, cie1 = 0;
+        for (int i = 0; i < 4; ++i) {
+          cie0 |= static_cast<uint32_t>(eh_sec->bytes[24 + i])
+                  << (i * 8);
+          cie1 |= static_cast<uint32_t>(eh_sec->bytes[49 + i])
+                  << (i * 8);
+        }
+        cie_ptr_ok = cie0 == 24 && cie1 == 49;
       }
+      size_t prel_count = 0;
+      bool prel28 = false, prel53 = false;
       for (const PendingReloc& p : gc.pending)
         if (p.type == kRelocPrel64 &&
             gc.sections[p.section].name == ".eh_frame") {
-          prel_ok = p.offset == 28;
+          ++prel_count;
+          if (p.offset == 28) prel28 = true;
+          if (p.offset == 53) prel53 = true;
         }
-      Check(cie_ptr_ok, "gc: surviving FDE CIE_pointer fixed 45 -> 20");
-      Check(prel_ok, "gc: surviving PREL64 patch offset fixed 53 -> 28");
-      size_t prel_count = 0;
-      for (const PendingReloc& p : gc.pending)
-        if (p.type == kRelocPrel64) ++prel_count;
-      Check(prel_count == 1, "gc: dead FDE's PREL64 dropped");
+      Check(cie_ptr_ok, "gc: .eh_frame CIE_pointers unchanged (24, 49)");
+      Check(prel_count == 2 && prel28 && prel53,
+            "gc: both PREL64 patches kept at 28 and 53");
     }
-    // The GC'd link writes out cleanly; the .so has no dead symbols
-    // and its .eh_frame_hdr covers exactly one FDE.
+    // The GC'd link writes out cleanly; the .so keeps the exported
+    // dead symbols in .dynsym and its .eh_frame_hdr covers two FDEs.
     {
       WrittenSo so;
       Diagnostics d;
       SoWriterOptions opts;
       Check(WriteSharedObject(gc, opts, &so, &d) && !d.has_errors(),
             "gc: GC'd link writes out");
-      Check(so.fde_count == 1, "gc: written .so has 1 FDE");
+      Check(so.fde_count == 2, "gc: written .so has 2 FDEs");
       std::string gc_path = (tmp / "l4.so").string();
       Check(WriteFileBytes(gc_path, so.bytes), "gc: write l4.so");
       auto readelf_text = [&](const std::string& args) {
@@ -3920,27 +3945,28 @@ int main(int argc, char** argv) {
         if (!ReadFileBytes(out_path, &bytes)) return std::string();
         return std::string(bytes.begin(), bytes.end());
       };
-      Check(readelf_text("--dyn-syms").find("dead_fn") ==
+      Check(readelf_text("--dyn-syms").find("dead_fn") !=
                 std::string::npos &&
-                readelf_text("--dyn-syms").find("dead2") ==
+                readelf_text("--dyn-syms").find("dead2") !=
                     std::string::npos &&
                 readelf_text("--dyn-syms").find("main") !=
                     std::string::npos,
-            "gc: written .so .dynsym has no dead symbols");
+            "gc: written .so .dynsym keeps exported dead symbols");
       Diagnostics rd;
       Check(CheckRootSymbolPresent(so.bytes, "main", &rd),
             "gc: PKG-432 post-check passes for the entry root");
       Diagnostics rd2;
-      Check(!CheckRootSymbolPresent(so.bytes, "dead_fn", &rd2) &&
-                HasCode(rd2, "PKG-432"),
-            "gc: PKG-432 post-check fails for a swept symbol");
+      Check(CheckRootSymbolPresent(so.bytes, "dead_fn", &rd2),
+            "gc: PKG-432 post-check passes for a kept exported root");
     }
     // PREL32 .eh_frame (L-7): the real inputs — the backend object
     // and the NDK-compiled runtime — both emit FDE initial_location
     // as PREL32/sdata4 (design §4 says PREL64, which no input
     // emits). GC used to recognise PREL64 only, so it saw no live
     // FDE and swept every .eh_frame wholesale. Same shape as the
-    // PREL64 rewrite test above, with the sdata4 FDE encoding.
+    // PREL64 case above, with the sdata4 FDE encoding; dead_fn32 is
+    // an exported GLOBAL, so under §6.3 it is a root and both FDEs
+    // survive.
     {
       ElfSection text_main32 = text_sec(".text.main32");
       text_main32.relocs = {{0, kRelocCall26, "used_fn32", "", 0}};
@@ -3957,12 +3983,12 @@ int main(int argc, char** argv) {
           0x01, 0x7a, 0x52, 0x00, 0x01, 0x78, 0x1e, 0x01, 0x1b, 0x0c,
           0x1f, 0x00,              // FDE encoding 0x1b (pcrel+sdata4)
           0x0d, 0x00, 0x00, 0x00,  // FDE(dead_fn32) length 13
-          0x14, 0x00, 0x00, 0x00,  // CIE_pointer 20
+          0x18, 0x00, 0x00, 0x00,  // CIE_pointer 24
           0x00, 0x00, 0x00, 0x00,  // initial_location (PREL32)
           0x08, 0x00, 0x00, 0x00,  // range 8
           0x00,                    // DW_CFA_nop
           0x0d, 0x00, 0x00, 0x00,  // FDE(used_fn32) length 13
-          0x25, 0x00, 0x00, 0x00,  // CIE_pointer 37
+          0x29, 0x00, 0x00, 0x00,  // CIE_pointer 41
           0x00, 0x00, 0x00, 0x00,  // initial_location (PREL32)
           0x10, 0x00, 0x00, 0x00,  // range 16
           0x00};                   // DW_CFA_nop
@@ -3988,37 +4014,155 @@ int main(int argc, char** argv) {
       const MergedSection* eh32_sec = nullptr;
       for (const MergedSection& s : gc32.sections)
         if (s.name == ".eh_frame") eh32_sec = &s;
-      Check(eh32_sec != nullptr && eh32_sec->size == 37,
-            "gc: PREL32 .eh_frame rewritten 54 -> 37 bytes (dead FDE "
-            "out, section kept)");
-      bool cie32_ok = false, prel32_ok = false;
-      if (eh32_sec != nullptr && eh32_sec->bytes.size() == 37) {
-        uint32_t cie_ptr = 0;
-        for (int i = 0; i < 4; ++i)
-          cie_ptr |= static_cast<uint32_t>(eh32_sec->bytes[24 + i])
-                     << (i * 8);
-        cie32_ok = cie_ptr == 20;
+      Check(eh32_sec != nullptr && eh32_sec->size == 54,
+            "gc: PREL32 .eh_frame kept whole at 54 bytes (exported "
+            "dead FDE kept)");
+      bool cie32_ok = false;
+      if (eh32_sec != nullptr && eh32_sec->bytes.size() == 54) {
+        // FDE(dead_fn32) at 20, its CIE_pointer at 24;
+        // FDE(used_fn32) at 37, its CIE_pointer at 41.
+        uint32_t cie0 = 0, cie1 = 0;
+        for (int i = 0; i < 4; ++i) {
+          cie0 |= static_cast<uint32_t>(eh32_sec->bytes[24 + i])
+                  << (i * 8);
+          cie1 |= static_cast<uint32_t>(eh32_sec->bytes[41 + i])
+                  << (i * 8);
+        }
+        cie32_ok = cie0 == 24 && cie1 == 41;
       }
       size_t prel32_count = 0;
+      bool prel32_28 = false, prel32_45 = false;
       for (const PendingReloc& p : gc32.pending)
         if (p.type == kRelocPrel32 &&
             gc32.sections[p.section].name == ".eh_frame") {
           ++prel32_count;
-          prel32_ok = p.offset == 28;
+          if (p.offset == 28) prel32_28 = true;
+          if (p.offset == 45) prel32_45 = true;
         }
-      Check(cie32_ok, "gc: PREL32 surviving FDE CIE_pointer fixed "
-                      "37 -> 20");
-      Check(prel32_ok && prel32_count == 1,
-            "gc: PREL32 surviving patch offset fixed 45 -> 28, dead "
-            "FDE's PREL32 dropped");
-      Check(gc32.symbols.count("dead_fn32") == 0 &&
+      Check(cie32_ok, "gc: PREL32 .eh_frame CIE_pointers unchanged "
+                      "(24, 41)");
+      Check(prel32_count == 2 && prel32_28 && prel32_45,
+            "gc: PREL32 both patches kept at 28 and 45");
+      Check(gc32.symbols.count("dead_fn32") != 0 &&
                 gc32.symbols.count("used_fn32") != 0,
-            "gc: PREL32 dead symbol swept, live symbol kept");
+            "gc: PREL32 exported dead symbol kept as root, live "
+            "symbol kept");
       WrittenSo so32;
       Diagnostics d32;
       Check(WriteSharedObject(gc32, SoWriterOptions(), &so32, &d32) &&
-                !d32.has_errors() && so32.fde_count == 1,
-            "gc: PREL32 GC'd link writes out with 1 FDE");
+                !d32.has_errors() && so32.fde_count == 2,
+            "gc: PREL32 GC'd link writes out with 2 FDEs");
+    }
+    // STB_LOCAL dead function (L-8): under the new root rule this is
+    // the only case where an FDE is still dropped — locals are not
+    // preemptible, so an unreferenced local function dies with its
+    // FDE. This covers the .eh_frame rewrite path, including the
+    // CIE_pointer fix: input pointers use the true DWARF convention
+    // (field address minus CIE start: 24 and 49); after the drop the
+    // surviving FDE's pointer is recomputed 49 -> 24 and its PREL64
+    // patch offset 53 -> 28.
+    {
+      ElfSection text_mainL = text_sec(".text.mainL");
+      text_mainL.relocs = {{0, kRelocCall26, "used_fnL", "", 0}};
+      ElfSection text_usedL = text_sec(".text.used_fnL");
+      ElfSection text_deadL = text_sec(".text.dead_local");
+      ElfSection ehL;
+      ehL.name = ".eh_frame";
+      ehL.type = kShtProgbits;
+      ehL.flags = kShfAlloc;
+      ehL.align = 8;
+      ehL.data = {
+          0x10, 0x00, 0x00, 0x00,  // CIE length 16
+          0x00, 0x00, 0x00, 0x00,  // CIE_id 0
+          0x01, 0x7a, 0x52, 0x00, 0x01, 0x78, 0x1e, 0x01, 0x1c, 0x0c, 0x1f,
+          0x00,                    // version/aug/align/reg/enc/insns
+          0x15, 0x00, 0x00, 0x00,  // FDE(dead_local) length 21
+          0x18, 0x00, 0x00, 0x00,  // CIE_pointer 24
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // initial_location
+          0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // range 8
+          0x00,                    // DW_CFA_nop
+          0x15, 0x00, 0x00, 0x00,  // FDE(used_fnL) length 21
+          0x31, 0x00, 0x00, 0x00,  // CIE_pointer 49
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // initial_location
+          0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // range 16
+          0x00};                   // DW_CFA_nop
+      ehL.relocs = {{28, kRelocPrel64, "", ".text.dead_local", 0},
+                    {53, kRelocPrel64, "", ".text.used_fnL", 0}};
+      LinkInput inL;
+      inL.objects = {write_elf_object(
+          {text_mainL, text_usedL, text_deadL, ehL},
+          {func_sym("mainL", ".text.mainL"),
+           func_sym("used_fnL", ".text.used_fnL"),
+           ElfSymbol{"dead_local", kStbLocal, kSttFunc, ".text.dead_local",
+                     0, 8}})};
+      LinkResult lrL;
+      Diagnostics ldL;
+      Check(LinkObjects(inL, &lrL, &ldL) && !ldL.has_errors(),
+            "gc: STB_LOCAL eh_frame link inputs");
+      GcOptions gcL_opts;
+      gcL_opts.entry_symbol = "mainL";
+      LinkResult gcL;
+      Diagnostics gdL;
+      Check(GarbageCollectSections(lrL, gcL_opts, &gcL, &gdL) &&
+                !gdL.has_errors(),
+            "gc: STB_LOCAL eh_frame GC succeeds");
+      Check(gcL.sections.size() == 3 &&
+                has_section(gcL, ".text.mainL") &&
+                has_section(gcL, ".text.used_fnL") &&
+                has_section(gcL, ".eh_frame") &&
+                !has_section(gcL, ".text.dead_local"),
+            "gc: STB_LOCAL dead function swept, live kept (3 sections)");
+      const MergedSection* ehL_sec = nullptr;
+      for (const MergedSection& s : gcL.sections)
+        if (s.name == ".eh_frame") ehL_sec = &s;
+      Check(ehL_sec != nullptr && ehL_sec->size == 45,
+            "gc: STB_LOCAL .eh_frame rewritten 70 -> 45 bytes (dead "
+            "FDE out)");
+      bool cieL_ok = false;
+      if (ehL_sec != nullptr && ehL_sec->bytes.size() == 45) {
+        // Surviving FDE now at offset 20; its CIE_pointer is at 24.
+        uint32_t cie_ptr = 0;
+        for (int i = 0; i < 4; ++i)
+          cie_ptr |= static_cast<uint32_t>(ehL_sec->bytes[24 + i])
+                     << (i * 8);
+        cieL_ok = cie_ptr == 24;
+      }
+      size_t prelL_count = 0;
+      bool prelL_ok = false;
+      for (const PendingReloc& p : gcL.pending)
+        if (p.type == kRelocPrel64 &&
+            gcL.sections[p.section].name == ".eh_frame") {
+          ++prelL_count;
+          prelL_ok = p.offset == 28;
+        }
+      Check(cieL_ok,
+            "gc: STB_LOCAL surviving FDE CIE_pointer fixed 49 -> 24");
+      Check(prelL_ok && prelL_count == 1,
+            "gc: STB_LOCAL surviving patch offset fixed 53 -> 28, dead "
+            "FDE's PREL64 dropped");
+      WrittenSo soL;
+      Diagnostics dL;
+      Check(WriteSharedObject(gcL, SoWriterOptions(), &soL, &dL) &&
+                !dL.has_errors() && soL.fde_count == 1,
+            "gc: STB_LOCAL GC'd link writes out with 1 FDE");
+      // readelf must parse the rewritten .eh_frame cleanly: no
+      // cie=invalid (the old off-by-4 CIE_pointer left stale values).
+      {
+        std::string soL_path = (tmp / "l4-local.so").string();
+        Check(WriteFileBytes(soL_path, soL.bytes), "gc: write l4-local.so");
+        std::string frames_path = (tmp / "l4-local-frames.txt").string();
+        SystemOk("aarch64-linux-gnu-readelf --debug-dump=frames \"" +
+                 soL_path + "\" > \"" + frames_path + "\" 2>&1");
+        std::vector<uint8_t> frames_bytes;
+        Check(ReadFileBytes(frames_path, &frames_bytes) &&
+                  std::string(frames_bytes.begin(), frames_bytes.end())
+                          .find("invalid") == std::string::npos,
+              "gc: STB_LOCAL written .so .eh_frame has no cie=invalid");
+      }
+      Diagnostics rdL;
+      Check(!CheckRootSymbolPresent(soL.bytes, "dead_local", &rdL) &&
+                HasCode(rdL, "PKG-432"),
+            "gc: PKG-432 post-check fails for a swept local symbol");
     }
     // Missing roots are build errors (PKG-432, -u semantics).
     {
