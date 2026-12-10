@@ -634,7 +634,36 @@ bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
         Put16(&buf, 0);  // idIndex
         Put16(&buf, 0);  // classIndex
         Put16(&buf, 0);  // styleIndex
-        for (const auto& a : el.attrs) {
+        // D-INT-122 第 4 轮（图标修法，2026-12-10）：元素内属性按
+        // 资源 id 升序写出。设备解析器按资源 id 查属性（疑似二分
+        // 查找），属性未按 id 升序时 label/icon（有时还有
+        // versionCode/versionName）查不到、回退包名与默认图标；
+        // aapt2 一律按 id 升序写属性。修法：android-ns 属性按框架
+        // 资源 id 升序在前，再跟无 ns / 未知 id 属性（相对顺序不
+        // 变，stable_sort）。根因证据：S1（我方清单只改属性顺序、
+        // 仍 1800 字节、同属性多重集）真机通过，我方清单失败；
+        // AndroidAttrResId 表已按 API 35 android.jar R.attr 核对。
+        std::vector<size_t> attr_order(el.attrs.size());
+        for (size_t i = 0; i < attr_order.size(); ++i) attr_order[i] = i;
+        auto attr_rank = [](const AxmlAttribute& a) {
+          if (a.ns_uri == kAndroidNamespace &&
+              AndroidAttrResId(a.name) != 0)
+            return 0;
+          return 1;
+        };
+        std::stable_sort(attr_order.begin(), attr_order.end(),
+                         [&](size_t i, size_t j) {
+                           const AxmlAttribute& a = el.attrs[i];
+                           const AxmlAttribute& b = el.attrs[j];
+                           int ra = attr_rank(a), rb = attr_rank(b);
+                           if (ra != rb) return ra < rb;
+                           if (ra == 0)
+                             return AndroidAttrResId(a.name) <
+                                    AndroidAttrResId(b.name);
+                           return false;
+                         });
+        for (size_t ai : attr_order) {
+          const AxmlAttribute& a = el.attrs[ai];
           Put32(&buf, a.ns_uri.empty() ? 0xFFFFFFFFu : Idx(index, a.ns_uri));
           Put32(&buf, Idx(index, a.name));
           Put32(&buf, a.kind == AxmlAttribute::Kind::String
