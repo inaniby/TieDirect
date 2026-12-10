@@ -43,6 +43,10 @@ class Parser {
   const Token& expect(TokenKind kind, const std::string& what);
   const Token& expect_kw(TokenKind kw, const std::string& what);
   const Token& expect_identifier(const std::string& what);
+  // 泛型闭合 `>`：嵌套泛型 `A<B<C>>` 的 `>>` 由词法器并成一个
+  // ShiftRight Token；类型位置期望单个 `>` 时消费其中一个，另一个
+  // 记为待用（C++11 同款拆分，见 consume_close_angle 实现）。
+  void consume_close_angle();
 
   [[noreturn]] void fail(const std::string& code, const std::string& message,
                          const SourceRange& range, const std::string& hint = "");
@@ -119,6 +123,8 @@ class Parser {
 
   std::vector<Token> tokens_;
   size_t pos_ = 0;
+  // 嵌套泛型闭合待用 `>` 个数（consume_close_angle 维护；见 parser.cpp）。
+  int pending_greater_ = 0;
   Arena& arena_;
   Diagnostics& diags_;
   bool pending_code_ = false;       // parse_annotations 遇 @code 时置真

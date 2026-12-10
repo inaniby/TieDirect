@@ -450,8 +450,8 @@ enum class BinaryOp : uint8_t {
   Mul,      // *（80）
   Div,      // /（80）
   Mod,      // %（80）
-  Shl,      // <<（Java 子集；优先级 60，与 < > >= 同级）
-  Shr,      // >>（Java 子集）
+  Shl,      // <<（原生优先级 65；@code Java 子集优先级 8）
+  Shr,      // >>（原生优先级 65；@code Java 子集优先级 8）
   ShrU,     // >>>（Java 子集）
   // ---- Java 子集复合赋值（优先级 10，右结合；只列 §3.2 的 8 种）----
   AddAssign,     // +=

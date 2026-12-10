@@ -373,6 +373,48 @@ void test_lexer_basic() {
           "lexer: || is OrKw");
     check(body[19].kind == TokenKind::Bang, "lexer: ! is Bang");
   }
+  // 移位 Token（第 4 阶段 Q_rsqrt）：`<<` / `>>` 为单 Token；
+  // `<<=` 仍分词为 < + <=，`>>=` 仍为 > + >=，`>>>` 为 >> + >。
+  {
+    LexResult r = lex("a << b >> c");
+    std::vector<Token> body = body_tokens(r);
+    check(body.size() == 5, "lexer: shift token count");
+    check(body[1].kind == TokenKind::ShiftLeft && body[1].text == "<<",
+          "lexer: << is ShiftLeft");
+    check(body[3].kind == TokenKind::ShiftRight && body[3].text == ">>",
+          "lexer: >> is ShiftRight");
+    LexResult r2 = lex("a <<= b >>= c");
+    std::vector<Token> body2 = body_tokens(r2);
+    check(body2.size() == 7, "lexer: <<= >>= token count");
+    check(body2[1].kind == TokenKind::Less &&
+              body2[2].kind == TokenKind::LessEq,
+          "lexer: <<= is < + <=");
+    check(body2[4].kind == TokenKind::Greater &&
+              body2[5].kind == TokenKind::GreaterEq,
+          "lexer: >>= is > + >=");
+    LexResult r3 = lex("a >>> b");
+    std::vector<Token> body3 = body_tokens(r3);
+    check(body3.size() == 4, "lexer: >>> token count");
+    check(body3[1].kind == TokenKind::ShiftRight &&
+              body3[2].kind == TokenKind::Greater,
+          "lexer: >>> is >> + >");
+  }
+  // 0x 字面量（S4-Q-8）：大写 0X、L 后缀、缺数字报 TD-F-201。
+  {
+    LexResult r = lex("0x5f3759df 0XFF 0xFFL 0x");
+    std::vector<Token> body = body_tokens(r);
+    check(body.size() == 4, "lexer: hex token count");
+    check(body[0].kind == TokenKind::IntegerLiteral &&
+              body[0].text == "0x5f3759df",
+          "lexer: 0x5f3759df hex");
+    check(body[1].kind == TokenKind::IntegerLiteral &&
+              body[1].text == "0XFF",
+          "lexer: 0XFF hex");
+    check(body[2].kind == TokenKind::LongLiteral && body[2].text == "0xFFL",
+          "lexer: 0xFFL hex long");
+    check(r.diags.first_error().code == "TD-F-201",
+          "lexer: 0x without digits TD-F-201");
+  }
   // 注解与 # 引用词法
   {
     LexResult r = lex("@静态 @code #标题 #this.setTitle(#标题)");

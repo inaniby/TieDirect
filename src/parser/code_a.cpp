@@ -174,6 +174,19 @@ bool parse_hash_ref(const std::vector<Token>& tokens, size_t& pos,
           break;
         }
       }
+      // `>>` 并成一个 ShiftRight Token：当两个 `>` 计深度。
+      if (tokens[j].kind == TokenKind::ShiftRight) {
+        --depth;
+        if (depth == 0) {
+          found = true;
+          break;
+        }
+        --depth;
+        if (depth == 0) {
+          found = true;
+          break;
+        }
+      }
     }
     if (!found) {
       out.range.end = tokens.back().range.end;
@@ -223,7 +236,8 @@ bool parse_hash_ref(const std::vector<Token>& tokens, size_t& pos,
               k == TokenKind::Percent || k == TokenKind::Equal ||
               k == TokenKind::NotEqual || k == TokenKind::Less ||
               k == TokenKind::Greater || k == TokenKind::LessEq ||
-              k == TokenKind::GreaterEq || k == TokenKind::Amp ||
+              k == TokenKind::GreaterEq || k == TokenKind::ShiftLeft ||
+              k == TokenKind::ShiftRight || k == TokenKind::Amp ||
               k == TokenKind::Pipe || k == TokenKind::Caret ||
               token.canonical_kind == TokenKind::KwAnd ||
               token.canonical_kind == TokenKind::KwOr) {
@@ -407,7 +421,8 @@ BShapeResult try_b_shape(const std::vector<Token>& line, Arena& arena,
           before == TokenKind::Star || before == TokenKind::Slash ||
           before == TokenKind::Percent || before == TokenKind::Amp ||
           before == TokenKind::Pipe || before == TokenKind::Caret ||
-          before == TokenKind::Less || before == TokenKind::Greater) {
+          before == TokenKind::Less || before == TokenKind::Greater ||
+          before == TokenKind::ShiftLeft || before == TokenKind::ShiftRight) {
         return BShapeResult::kNotB;
       }
     }
@@ -448,7 +463,8 @@ BShapeResult try_b_shape(const std::vector<Token>& line, Arena& arena,
   int lparen = find_top_level(line, TokenKind::LParen);
   if (lparen < 1) return BShapeResult::kNotB;
   TokenKind before = line[static_cast<size_t>(lparen) - 1].kind;
-  if (before != TokenKind::Identifier && before != TokenKind::Greater) {
+  if (before != TokenKind::Identifier && before != TokenKind::Greater &&
+      before != TokenKind::ShiftRight) {
     return BShapeResult::kNotB;
   }
   if (!call_tail_ok(line, static_cast<size_t>(lparen))) {
@@ -530,6 +546,19 @@ bool scan_type_args(const std::vector<Token>& toks, size_t& j) {
   for (; j < toks.size(); ++j) {
     if (toks[j].kind == TokenKind::Less) ++depth;
     if (toks[j].kind == TokenKind::Greater) {
+      --depth;
+      if (depth == 0) {
+        ++j;
+        return true;
+      }
+    }
+    // `>>` 并成一个 ShiftRight Token：当两个 `>` 计深度。
+    if (toks[j].kind == TokenKind::ShiftRight) {
+      --depth;
+      if (depth == 0) {
+        ++j;
+        return true;
+      }
       --depth;
       if (depth == 0) {
         ++j;
@@ -675,6 +704,21 @@ class CodeAParserImpl {
     fail_at_current("TD-F-201",
                     std::string("期望 ") + what + "，实际为 " + describe_current(),
                     "检查该位置的写法");
+  }
+  // 泛型闭合 `>`：嵌套泛型 `>>` 由词法器并成一个 ShiftRight Token；
+  // 类型位置期望单个 `>` 时消费其中一个，另一个记为待用（与原生
+  // Parser::consume_close_angle 同款）。
+  void consume_close_angle() {
+    if (pending_greater_ > 0) {
+      --pending_greater_;
+      return;
+    }
+    if (check(TokenKind::ShiftRight)) {
+      advance();
+      pending_greater_ = 1;
+      return;
+    }
+    expect(TokenKind::Greater, ">");
   }
   Token expect_identifier(const char* what) {
     if (!at_end() && current().kind == TokenKind::Identifier) return advance();
@@ -1335,7 +1379,7 @@ class CodeAParserImpl {
         }
         break;
       }
-      expect(TokenKind::Greater, ">");
+      consume_close_angle();  // 泛型闭合（嵌套泛型 `>>` 拆分，见上）
     }
     // 数组后缀 []
     while (check(TokenKind::LBracket) && peek(1).kind == TokenKind::RBracket) {
@@ -1699,6 +1743,9 @@ class CodeAParserImpl {
       int prec = -1;
       BinaryOp op = BinaryOp::Add;
       bool is_instanceof = false;
+      // 移位算子来自单个 ShiftLeft/ShiftRight Token（词法器已合并），
+      // 消费时只进一个位置；来自两个 < / > 时（带空格写法）进两个/三个。
+      bool shift_single_token = false;
       if (current().kind == TokenKind::Keyword &&
           current().canonical_kind == TokenKind::KwOr) {
         prec = 1;
@@ -1738,6 +1785,14 @@ class CodeAParserImpl {
           prec = 7;
           op = BinaryOp::Lt;
         }
+      } else if (check(TokenKind::ShiftLeft)) {
+        // `<<`（词法器已并成单个 Token；`<< =` 仍拒为复合赋值）。
+        if (peek(1).kind == TokenKind::Assign) {
+          fail_unsupported("复合赋值 <<= 不在方案 A 子集内");
+        }
+        prec = 8;
+        op = BinaryOp::Shl;
+        shift_single_token = true;
       } else if (check(TokenKind::LessEq)) {
         prec = 7;
         op = BinaryOp::Le;
@@ -1769,6 +1824,23 @@ class CodeAParserImpl {
           prec = 7;
           op = BinaryOp::Gt;
         }
+      } else if (check(TokenKind::ShiftRight)) {
+        // `>>` / `>>>`（词法器已并成 ShiftRight + 可选的 >；
+        // `>> =` 与 `>>>=` 仍拒为复合赋值）。
+        if (peek(1).kind == TokenKind::Assign) {
+          fail_unsupported("复合赋值 >>= 不在方案 A 子集内");
+        }
+        if (peek(1).kind == TokenKind::GreaterEq) {
+          fail_unsupported("复合赋值 >>>= 不在方案 A 子集内");
+        }
+        if (peek(1).kind == TokenKind::Greater) {
+          prec = 8;
+          op = BinaryOp::ShrU;
+        } else {
+          prec = 8;
+          op = BinaryOp::Shr;
+        }
+        shift_single_token = true;
       } else if (check(TokenKind::GreaterEq)) {
         prec = 7;
         op = BinaryOp::Ge;
@@ -1804,17 +1876,18 @@ class CodeAParserImpl {
         lhs = expr;
         continue;
       }
-      // 消费运算符 Token（<< 占两个 <，>>> 占三个 >）。
+      // 消费运算符 Token（<< 占两个 <，>>> 占三个 >；单个 ShiftLeft /
+      // ShiftRight Token 只占一个位置，ShrU 再加一个 >）。
       if (op == BinaryOp::Shl) {
         advance();
-        advance();
+        if (!shift_single_token) advance();
       } else if (op == BinaryOp::Shr) {
         advance();
-        advance();
+        if (!shift_single_token) advance();
       } else if (op == BinaryOp::ShrU) {
         advance();
         advance();
-        advance();
+        if (!shift_single_token) advance();
       } else {
         advance();
       }
@@ -2055,6 +2128,8 @@ class CodeAParserImpl {
   Diagnostics& diags_;
   SourceRange whole_range_;
   size_t pos_ = 0;
+  // 嵌套泛型闭合待用 `>` 个数（consume_close_angle 维护；与原生 Parser 同款）。
+  int pending_greater_ = 0;
   int loop_depth_ = 0;
   int anon_depth_ = 0;
 };

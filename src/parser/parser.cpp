@@ -25,6 +25,11 @@ int binary_precedence(TokenKind kind, TokenKind canonical_kind) {
       kind == TokenKind::Question) {
     return 60;
   }
+  // 第 4 阶段 Q_rsqrt（S4-Q-1(a)）：移位 65，比较 60 与加法 70 之间
+  //（C/Java 同款；`a << b + c` = `a << (b + c)`）。
+  if (kind == TokenKind::ShiftLeft || kind == TokenKind::ShiftRight) {
+    return 65;
+  }
   if (kind == TokenKind::Plus || kind == TokenKind::Minus) return 70;
   if (kind == TokenKind::Star || kind == TokenKind::Slash || kind == TokenKind::Percent) {
     return 80;
@@ -48,6 +53,8 @@ BinaryOp binary_op_for(TokenKind kind, TokenKind canonical_kind) {
   if (kind == TokenKind::Greater) return BinaryOp::Gt;
   if (kind == TokenKind::LessEq) return BinaryOp::Le;
   if (kind == TokenKind::GreaterEq) return BinaryOp::Ge;
+  if (kind == TokenKind::ShiftLeft) return BinaryOp::Shl;
+  if (kind == TokenKind::ShiftRight) return BinaryOp::Shr;
   if (kind == TokenKind::Question) return BinaryOp::Question;
   if (kind == TokenKind::Plus) return BinaryOp::Add;
   if (kind == TokenKind::Minus) return BinaryOp::Sub;
@@ -228,6 +235,24 @@ const Token& Parser::expect(TokenKind kind, const std::string& what) {
                     "检查该位置的写法");
   }
   return advance();
+}
+
+void Parser::consume_close_angle() {
+  // 嵌套泛型闭合 `>>`：词法器把两个 `>` 并成一个 ShiftRight Token；
+  // 类型位置期望单个 `>` 时，消费其中一个，另一个记为待用——紧接着
+  // 的外层闭合直接取待用值，不再读 Token（C++11 同款拆分）。
+  // 唯一调用点是 parse_type_ref 与 parse_class_decl 的泛型闭合；
+  // 闭合之间的可空 `?` / 数组 `[]` 不消费 `>`，待用值不会漏到别处。
+  if (pending_greater_ > 0) {
+    --pending_greater_;
+    return;
+  }
+  if (current().kind == TokenKind::ShiftRight) {
+    advance();
+    pending_greater_ = 1;
+    return;
+  }
+  expect(TokenKind::Greater, ">");
 }
 
 const Token& Parser::expect_kw(TokenKind kw, const std::string& what) {
@@ -561,7 +586,7 @@ ClassDecl* Parser::parse_class_decl(const std::vector<Annotation*>& annotations)
       if (match(TokenKind::Comma)) continue;
       break;
     }
-    expect(TokenKind::Greater, ">");
+    consume_close_angle();  // 类头泛型闭合（嵌套泛型 `>>` 拆分，见上）
   }
   if (match(TokenKind::Colon)) {
     decl->base = parse_type_ref();  // 单继承：: 在类头位置是继承分隔符
@@ -847,7 +872,7 @@ TypeRef* Parser::parse_type_ref() {
     while (match(TokenKind::Comma)) {
       type->generic_args.push_back(parse_type_ref());
     }
-    expect(TokenKind::Greater, ">");
+    consume_close_angle();  // 泛型实参闭合（嵌套泛型 `>>` 拆分，见上）
   }
   if (match(TokenKind::Question)) {
     type->nullable = true;  // 可空后缀 ?

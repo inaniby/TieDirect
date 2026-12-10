@@ -83,6 +83,9 @@ enum class TokenKind : uint16_t {
   Greater,    // >
   LessEq,     // <=
   GreaterEq,  // >=
+  ShiftLeft,  // <<（第 4 阶段 Q_rsqrt：移位 Token；`<<=` 仍分词为 < + <=，
+              // 见 lexer.cpp；嵌套泛型闭合 `>>` 由解析器拆分，见 parser.cpp）
+  ShiftRight, // >>（同上；`>>=` 仍分词为 > + >=）
   Plus,       // +
   Minus,      // -
   Star,       // *

@@ -431,6 +431,13 @@ Token Lexer::lex_punct_or_operator(const SourceLoc& begin) {
         advance_codepoint();
         return make_token(TokenKind::Swap, "<=>", begin, prev_loc_);
       }
+      if (next == '<' && next2 != '=') {
+        // `<<` 移位（第 4 阶段 Q_rsqrt）；`<<=` 仍分词为 < + <=
+        //（不引入复合赋值，解析按比较报错，与现状一致）。
+        advance_codepoint();
+        advance_codepoint();
+        return make_token(TokenKind::ShiftLeft, "<<", begin, prev_loc_);
+      }
       if (next == '=') {
         advance_codepoint();
         advance_codepoint();
@@ -438,6 +445,13 @@ Token Lexer::lex_punct_or_operator(const SourceLoc& begin) {
       }
       return single(TokenKind::Less, "<", 1);
     case '>':
+      if (next == '>' && next2 != '=') {
+        // `>>` 移位（第 4 阶段 Q_rsqrt）；`>>=` 仍分词为 > + >=；
+        // `>>>` 分词为 >> + >，供 @code 的 peek 逻辑认 ShrU。
+        advance_codepoint();
+        advance_codepoint();
+        return make_token(TokenKind::ShiftRight, ">>", begin, prev_loc_);
+      }
       if (next == '=') {
         advance_codepoint();
         advance_codepoint();

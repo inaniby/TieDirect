@@ -106,6 +106,8 @@ const char* token_kind_name(TokenKind kind) {
     case TokenKind::Greater: return "Greater";
     case TokenKind::LessEq: return "LessEq";
     case TokenKind::GreaterEq: return "GreaterEq";
+    case TokenKind::ShiftLeft: return "ShiftLeft";
+    case TokenKind::ShiftRight: return "ShiftRight";
     case TokenKind::Plus: return "Plus";
     case TokenKind::Minus: return "Minus";
     case TokenKind::Star: return "Star";

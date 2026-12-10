@@ -363,6 +363,93 @@ void test_expressions() {
     const IntLiteral* one = dynamic_cast<const IntLiteral*>(add->lhs);
     check(one != nullptr && one->value == 1, "expr: lhs 1");
   }
+  // 移位优先级 65（第 4 阶段 Q_rsqrt，S4-Q-1(a)）：比较 60 < 移位 65 < 加法 70
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M(a: 整数, b: 整数, c: 整数)\n"
+        "        变量 x = a << b + c\n"
+        "        变量 y = a < b << c\n"
+        "        变量 z = a << b << c\n"
+        "        变量 w = a >> 1\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "shift precedence");
+    const ClassDecl* cls = first_class(unit);
+    const MethodDecl* m = dynamic_cast<const MethodDecl*>(find_member(cls, "M"));
+    const BlockStmt* body = method_body(m);
+    const VarDecl* vx = dynamic_cast<const VarDecl*>(stmt_at(body, 0));
+    const BinaryExpr* shl = dynamic_cast<const BinaryExpr*>(vx->init);
+    check(shl != nullptr && shl->op == BinaryOp::Shl,
+          "expr: a << b + c top is Shl");
+    const BinaryExpr* add2 = dynamic_cast<const BinaryExpr*>(shl->rhs);
+    check(add2 != nullptr && add2->op == BinaryOp::Add,
+          "expr: a << b + c is a << (b + c)");
+    const VarDecl* vy = dynamic_cast<const VarDecl*>(stmt_at(body, 1));
+    const BinaryExpr* lt = dynamic_cast<const BinaryExpr*>(vy->init);
+    check(lt != nullptr && lt->op == BinaryOp::Lt,
+          "expr: a < b << c top is Lt");
+    const BinaryExpr* shl2 = dynamic_cast<const BinaryExpr*>(lt->rhs);
+    check(shl2 != nullptr && shl2->op == BinaryOp::Shl,
+          "expr: a < b << c is a < (b << c)");
+    const VarDecl* vz = dynamic_cast<const VarDecl*>(stmt_at(body, 2));
+    const BinaryExpr* shl3 = dynamic_cast<const BinaryExpr*>(vz->init);
+    check(shl3 != nullptr && shl3->op == BinaryOp::Shl,
+          "expr: a << b << c top is Shl");
+    check(dynamic_cast<const BinaryExpr*>(shl3->lhs) != nullptr &&
+              dynamic_cast<const BinaryExpr*>(shl3->lhs)->op == BinaryOp::Shl,
+          "expr: a << b << c left assoc");
+    const VarDecl* vw = dynamic_cast<const VarDecl*>(stmt_at(body, 3));
+    const BinaryExpr* shr = dynamic_cast<const BinaryExpr*>(vw->init);
+    check(shr != nullptr && shr->op == BinaryOp::Shr, "expr: a >> 1 is Shr");
+  }
+  // 0x 字面量取值（S4-Q-8）：0x5f3759df = 1597463007
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        变量 x = 0x5f3759df\n"
+        "        变量 y = 0XFF\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "hex literal value");
+    const ClassDecl* cls = first_class(unit);
+    const MethodDecl* m = dynamic_cast<const MethodDecl*>(find_member(cls, "M"));
+    const BlockStmt* body = method_body(m);
+    const VarDecl* vx = dynamic_cast<const VarDecl*>(stmt_at(body, 0));
+    const IntLiteral* lit = dynamic_cast<const IntLiteral*>(vx->init);
+    check(lit != nullptr && lit->value == 1597463007,
+          "expr: 0x5f3759df == 1597463007");
+    const VarDecl* vy = dynamic_cast<const VarDecl*>(stmt_at(body, 1));
+    const IntLiteral* lit2 = dynamic_cast<const IntLiteral*>(vy->init);
+    check(lit2 != nullptr && lit2->value == 255, "expr: 0XFF == 255");
+  }
+  // 嵌套泛型闭合 `>>` 仍解析（C++11 同款拆分）：任务<集合<整数>>
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    变量 x: 任务<集合<整数>>\n"
+        "    变量 y: 任务<任务<整数>>\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "nested generics >>");
+    const ClassDecl* cls = first_class(unit);
+    const VarDecl* vx =
+        dynamic_cast<const VarDecl*>(find_member(cls, "x"));
+    check(vx != nullptr && vx->type != nullptr && vx->type->name == "任务",
+          "expr: nested generic outer is 任务");
+    check(vx != nullptr && vx->type != nullptr &&
+              vx->type->generic_args.size() == 1 &&
+              vx->type->generic_args[0]->name == "集合" &&
+              vx->type->generic_args[0]->generic_args.size() == 1 &&
+              vx->type->generic_args[0]->generic_args[0]->name == "整数",
+          "expr: nested generic inner is 集合<整数>");
+    const VarDecl* vy =
+        dynamic_cast<const VarDecl*>(find_member(cls, "y"));
+    check(vy != nullptr && vy->type != nullptr &&
+              vy->type->generic_args.size() == 1 &&
+              vy->type->generic_args[0]->name == "任务",
+          "expr: double nested generic 任务<任务<整数>>");
+  }
   // 赋值右结合：a = b = 1
   {
     ParseResult r = parse_source(
@@ -856,6 +943,16 @@ void test_code_a() {
     const BinaryExpr* shift = dynamic_cast<const BinaryExpr*>(var_init(3));
     check(shift != nullptr && shift->op == BinaryOp::BitOr,
           "code_a expr: shift |");
+    const BinaryExpr* shl =
+        shift != nullptr ? dynamic_cast<const BinaryExpr*>(shift->lhs)
+                         : nullptr;
+    check(shl != nullptr && shl->op == BinaryOp::Shl,
+          "code_a expr: (x << 2) Shl");
+    const BinaryExpr* shr =
+        shift != nullptr ? dynamic_cast<const BinaryExpr*>(shift->rhs)
+                         : nullptr;
+    check(shr != nullptr && shr->op == BinaryOp::Shr,
+          "code_a expr: (y >> 1) Shr");
     const BinaryExpr* tilde = dynamic_cast<const BinaryExpr*>(var_init(4));
     check(tilde != nullptr && tilde->op == BinaryOp::Add &&
               dynamic_cast<const UnaryExpr*>(tilde->lhs) != nullptr &&
@@ -892,6 +989,37 @@ void test_code_a() {
     check(concat != nullptr && concat->op == BinaryOp::Add &&
               dynamic_cast<const StringLiteral*>(concat->lhs) != nullptr,
           "code_a expr: string + concat");
+  }
+  // @code 无符号右移 >>> 与嵌套泛型类型（第 4 阶段 Q_rsqrt：`>>` 单 Token 后
+  // 的 `>>>` 与泛型闭合仍须正确解析）
+  {
+    ParseResult r = parse_source(
+        "类 T\n"
+        "    方法 M()\n"
+        "        @code\n"
+        "            int u = x >>> 1;\n"
+        "            Map<String, List<Integer>> m = null;\n"
+        "        @end\n"
+        "    结束 方法\n"
+        "结束 类\n");
+    AstCompilationUnit* unit = expect_ok(r, "code_a ushr and nested generics");
+    std::vector<const AstStmt*> stmts = code_stmts(unit);
+    check(stmts.size() == 2, "code_a ushr: 2 stmts");
+    auto var_init = [&](size_t i) -> const AstExpr* {
+      const JavaVarDecl* v = dynamic_cast<const JavaVarDecl*>(stmts[i]);
+      return v != nullptr ? v->init : nullptr;
+    };
+    const BinaryExpr* ushr = dynamic_cast<const BinaryExpr*>(var_init(0));
+    check(ushr != nullptr && ushr->op == BinaryOp::ShrU,
+          "code_a expr: x >>> 1 is ShrU");
+    const JavaVarDecl* mvar = dynamic_cast<const JavaVarDecl*>(stmts[1]);
+    check(mvar != nullptr && mvar->type != nullptr &&
+              mvar->type->name == "Map" &&
+              mvar->type->generic_args.size() == 2 &&
+              mvar->type->generic_args[1]->name == "List" &&
+              mvar->type->generic_args[1]->generic_args.size() == 1 &&
+              mvar->type->generic_args[1]->generic_args[0]->name == "Integer",
+          "code_a type: Map<String, List<Integer>> nested generics");
   }
   // new 对象 / 数组 / 数组初始化器 / 链式调用 / 数组访问 / 长度
   {
