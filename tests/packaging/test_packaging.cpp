@@ -5048,6 +5048,317 @@ int main(int argc, char** argv) {
     }
   }
 
+  // §31. L-7: driver seam switch — the APK .so default path goes
+  // through the self-linker (no NDK, no subprocess). The old NDK
+  // driver survives only behind the explicit TIEDIRECT_RUNTIME_C
+  // escape hatch (seam tests d3/vs10/pkg448/l6(d) above still use
+  // it); everything below runs the seam with no .c runtime.
+  {
+    using namespace self_linker;
+    auto make_obj = [](std::vector<ElfSection> secs,
+                       std::vector<ElfSymbol> syms) {
+      return write_elf_object(secs, syms);
+    };
+    auto func_sym = [](const std::string& name, const std::string& sec,
+                       uint8_t bind = kStbGlobal) {
+      return ElfSymbol{name, bind, kSttFunc, sec, 0, 8};
+    };
+    auto obj_sym = [](const std::string& name, const std::string& sec,
+                      uint64_t off = 0, uint8_t bind = kStbGlobal) {
+      return ElfSymbol{name, bind, kSttObject, sec, off, 8};
+    };
+    auto diag_has = [](const Diagnostics& d, const std::string& code,
+                       const std::string& fragment) {
+      for (const auto& item : d.items())
+        if (item.code == code &&
+            item.message.find(fragment) != std::string::npos)
+          return true;
+      return false;
+    };
+    auto readelf_text = [&](const std::string& path,
+                            const std::string& args) {
+      std::string out_path = (tmp / "l7-readelf.txt").string();
+      SystemOk("aarch64-linux-gnu-readelf " + args + " \"" + path +
+               "\" > \"" + out_path + "\" 2>&1");
+      std::vector<uint8_t> bytes;
+      if (!ReadFileBytes(out_path, &bytes)) return std::string();
+      return std::string(bytes.begin(), bytes.end());
+    };
+    auto readelf_has = [&](const std::string& path,
+                           const std::string& args,
+                           const std::string& needle) {
+      return readelf_text(path, args).find(needle) != std::string::npos;
+    };
+    // Backend-shaped object (mirror §29 (g)): the entry calls one
+    // runtime helper and defines the 30 __td_* data symbols the
+    // shipped td_runtime.o needs (26 strong __td_jni_*, 4 weak
+    // __td_js_*/__td_string_*). The callee is a parameter so the
+    // negative check below can call an unresolvable symbol instead.
+    auto td_app_obj = [&](const std::string& callee) {
+      ElfSection text_main;
+      text_main.name = ".text.main";
+      text_main.type = kShtProgbits;
+      text_main.flags = kShfAlloc | kShfExecinstr;
+      text_main.align = 4;
+      text_main.data = {0x00, 0x00, 0x00, 0x94,  // BL callee
+                        0xC0, 0x03, 0x5F, 0xD6};  // ret
+      text_main.relocs = {{0, kRelocCall26, callee, "", 0}};
+      ElfSection data_td;
+      data_td.name = ".data.td";
+      data_td.type = kShtProgbits;
+      data_td.flags = kShfAlloc | kShfWrite;
+      data_td.align = 8;
+      data_td.data = std::vector<uint8_t>(30 * 8, 0);
+      std::vector<std::string> td_names;
+      for (int i = 0; i < 13; ++i)
+        td_names.push_back("__td_jni_class_" + std::to_string(i));
+      for (int i = 0; i < 13; ++i)
+        td_names.push_back("__td_jni_method_" + std::to_string(i));
+      td_names.push_back("__td_js_method_count");
+      td_names.push_back("__td_js_methods");
+      td_names.push_back("__td_string_table");
+      td_names.push_back("__td_string_table_count");
+      std::vector<ElfSymbol> syms;
+      syms.push_back(func_sym("ANativeActivity_onCreate", ".text.main"));
+      syms.push_back(
+          ElfSymbol{callee, kStbGlobal, kSttNotype, "", 0, 0});
+      for (size_t i = 0; i < td_names.size(); ++i)
+        syms.push_back(obj_sym(td_names[i], ".data.td", i * 8));
+      return make_obj({text_main, data_td}, syms);
+    };
+    auto build_apk_with_so = [&](const std::vector<uint8_t>& so_bytes,
+                                 ApkFile* out, Diagnostics* d_out) {
+      ManifestDecl decl;
+      decl.package_name = "com.example.test";
+      decl.label = "测试";
+      decl.min_sdk = 26;
+      decl.target_sdk = 35;
+      decl.capabilities = {"notify"};
+      decl.so_name = "app";
+      Diagnostics db;
+      BindingTable empty_bindings;
+      {
+        Diagnostics dummy;
+        empty_bindings = BindingTable::load({}, dummy);
+      }
+      std::vector<uint8_t> axml =
+          generate_manifest_axml(decl, empty_bindings, db);
+      if (axml.empty() || db.has_errors()) return false;
+      SharedLibrary so;
+      so.bytes = so_bytes;
+      Diagnostics dp;
+      Packaging packaging(so, decl, axml, dp);
+      SigningConfig signing;
+      signing.project_dir = tmp.string();
+      signing.key_bits = 1024;
+      packaging.set_signing_config(signing);
+      *out = packaging.build_apk();
+      *d_out = dp;
+      return !out->bytes.empty() && !dp.has_errors();
+    };
+    fs::path repo = fixtures.parent_path().parent_path().parent_path();
+    fs::path rt_dir = repo / "src/runtime";
+    // Save the env this section touches, restore at the end.
+    auto save_var = [](const char* name) {
+      const char* v = getenv(name);
+      return v == nullptr ? std::string("\x01") : std::string(v);
+    };
+    auto restore_var = [](const char* name, const std::string& saved) {
+      if (saved == "\x01")
+        unsetenv(name);
+      else
+        setenv(name, saved.c_str(), 1);
+    };
+    std::string save_rt_dir = save_var("TIEDIRECT_RUNTIME_DIR");
+    std::string save_rt_o = save_var("TIEDIRECT_RUNTIME_O");
+    std::string save_rt_a = save_var("TIEDIRECT_RT_BUILTINS_A");
+    std::string save_rt_c = save_var("TIEDIRECT_RUNTIME_C");
+    std::string save_ndk_home = save_var("ANDROID_NDK_HOME");
+    std::string save_tiecc_ndk = save_var("TIECC_NDK");
+    std::string save_home = save_var("HOME");
+    // The shipped prebuilt files are found through
+    // TIEDIRECT_RUNTIME_DIR (one var covers the .o and the .a).
+    setenv("TIEDIRECT_RUNTIME_DIR", rt_dir.string().c_str(), 1);
+    unsetenv("TIEDIRECT_RUNTIME_O");
+    unsetenv("TIEDIRECT_RT_BUILTINS_A");
+    unsetenv("TIEDIRECT_RUNTIME_C");
+    std::vector<uint8_t> app_obj = td_app_obj("td_print");
+    // (a) NDK hidden: the seam still links — the default path uses
+    // no NDK at all (a leftover FindAndroidNdk call would fail here
+    // with PKG-433, so this check is sensitive to it).
+    std::vector<uint8_t> seam_so;
+    {
+      std::string no_ndk = (tmp / "l7-no-ndk").string();
+      setenv("ANDROID_NDK_HOME", no_ndk.c_str(), 1);
+      setenv("TIECC_NDK", no_ndk.c_str(), 1);
+      setenv("HOME", tmp.string().c_str(), 1);
+      Check(FindAndroidNdk().empty(), "l7: NDK hidden for seam check");
+      Diagnostics d;
+      LinkOptions opts;
+      seam_so = linkObjectsToSharedLibrary({app_obj}, opts, d);
+      Check(!seam_so.empty() && !d.has_errors(),
+            "l7: seam links with NDK hidden");
+      restore_var("ANDROID_NDK_HOME", save_ndk_home);
+      restore_var("TIECC_NDK", save_tiecc_ndk);
+      restore_var("HOME", save_home);
+    }
+    // (b) Structural fingerprints of the self-linker on the seam .so
+    // (design §2.2: E-2/E-4/E-5/E-9/E-10).
+    {
+      std::string so_path = (tmp / "l7-seam.so").string();
+      Check(WriteFileBytes(so_path, seam_so), "l7: write l7-seam.so");
+      Check(elf_machine(seam_so) == 183 &&
+                elf_has_symbol(seam_so, "ANativeActivity_onCreate") &&
+                elf_has_symbol(seam_so, "td_print"),
+            "l7: seam .so machine + root + td_print");
+      Check(elf_needed_libraries(seam_so) ==
+                std::vector<std::string>{"liblog.so", "libandroid.so",
+                                         "libc.so"},
+            "l7: seam .so NEEDED is reference-driven (log/android/"
+            "libc, no libdl)");
+      Check(elf_verneed_names(seam_so).empty(),
+            "l7: seam .so has no VERNEED");
+      Check(!readelf_has(so_path, "-S", ".note.android.ident"),
+            "l7: seam .so has no .note.android.ident");
+      Check(readelf_has(so_path, "-l", "0x4000"),
+            "l7: seam .so LOAD segments 16KB-aligned");
+      Check(readelf_has(so_path, "-r -W", "R_AARCH64_RELATIVE"),
+            "l7: seam .so has RELATIVE relocs");
+      Check(readelf_has(so_path, "-d", "BIND_NOW") &&
+                !readelf_has(so_path, "-d", "SONAME"),
+            "l7: seam .so BIND_NOW, no SONAME");
+      Diagnostics rd;
+      Check(CheckRootSymbolPresent(seam_so, "ANativeActivity_onCreate",
+                                   &rd),
+            "l7: seam .so PKG-432 post-check passes");
+    }
+    // (c) GC on (the driver default for APK, cmd_build.cpp:439):
+    // the seam still links and the entry + its callee survive.
+    {
+      Diagnostics d;
+      LinkOptions opts;
+      opts.gc_sections = true;
+      std::vector<uint8_t> gc_so =
+          linkObjectsToSharedLibrary({app_obj}, opts, d);
+      Check(!gc_so.empty() && !d.has_errors(),
+            "l7: seam links with gc_sections=true");
+      Check(elf_has_symbol(gc_so, "ANativeActivity_onCreate") &&
+                elf_has_symbol(gc_so, "td_print"),
+            "l7: GC keeps entry + td_print");
+      std::vector<std::string> needed = elf_needed_libraries(gc_so);
+      bool has_libc = false, has_glibc_so = false, has_libdl = false;
+      for (const std::string& lib : needed) {
+        if (lib == "libc.so") has_libc = true;
+        if (lib == "libc.so.6") has_glibc_so = true;
+        if (lib == "libdl.so") has_libdl = true;
+      }
+      Check(has_libc && !has_glibc_so && !has_libdl,
+            "l7: GC'd .so NEEDED still bionic (libc, no libc.so.6, "
+            "no libdl)");
+    }
+    // (d) APK end-to-end with the seam .so: self-verify passes,
+    // V-S10 included and not skipped.
+    {
+      ApkFile apk;
+      Diagnostics dp;
+      Check(build_apk_with_so(seam_so, &apk, &dp),
+            "l7: seam .so apk builds");
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
+      bool vs10_ok = false;
+      for (const auto& item : vr.items)
+        if (item.id == "V-S10" && item.passed && !item.skipped)
+          vs10_ok = true;
+      Check(vr.ok && vs10_ok,
+            "l7: seam .so apk self-verifies (V-S10 not skipped)");
+    }
+    // (e) Negative: an unresolvable strong undefined symbol fails
+    // closed at link time (S4-L-7 (a)) instead of producing a bad
+    // .so for verify-apk to catch.
+    {
+      std::vector<uint8_t> undef_obj = td_app_obj("td_");
+      Diagnostics du;
+      LinkOptions undef_opts;
+      std::vector<uint8_t> bad =
+          linkObjectsToSharedLibrary({undef_obj}, undef_opts, du);
+      Check(bad.empty() && HasCode(du, "PKG-435") &&
+                diag_has(du, "PKG-435", "undefined reference to 'td_'"),
+            "l7: seam with unresolvable strong undef -> PKG-435");
+    }
+    // (f) Archive version binding: a tampered archive and a missing
+    // archive both fail with PKG-433 (same binding as the .o).
+    {
+      std::vector<uint8_t> a_bytes;
+      Check(ReadFileBytes((rt_dir / "libtd_rt_builtins.a").string(),
+                          &a_bytes),
+            "l7: read shipped builtins archive");
+      if (!a_bytes.empty()) {
+        a_bytes[100] ^= 0xFF;
+        Check(WriteFileBytes((tmp / "l7-tampered.a").string(), a_bytes),
+              "l7: write tampered archive");
+        setenv("TIEDIRECT_RT_BUILTINS_A",
+               (tmp / "l7-tampered.a").string().c_str(), 1);
+        Diagnostics d;
+        LinkOptions opts;
+        Check(linkObjectsToSharedLibrary({app_obj}, opts, d).empty() &&
+                  HasCode(d, "PKG-433"),
+              "l7: tampered builtins archive -> PKG-433");
+        unsetenv("TIEDIRECT_RT_BUILTINS_A");
+      }
+      fs::path only_o = tmp / "l7-only-o";
+      fs::create_directories(only_o);
+      std::vector<uint8_t> o_bytes;
+      Check(ReadFileBytes((rt_dir / "td_runtime.o").string(), &o_bytes),
+            "l7: read shipped runtime .o");
+      Check(WriteFileBytes((only_o / "td_runtime.o").string(), o_bytes),
+            "l7: copy runtime .o to archive-less dir");
+      setenv("TIEDIRECT_RUNTIME_DIR", only_o.string().c_str(), 1);
+      Diagnostics d2;
+      LinkOptions opts2;
+      Check(linkObjectsToSharedLibrary({app_obj}, opts2, d2).empty() &&
+                HasCode(d2, "PKG-433"),
+            "l7: missing builtins archive -> PKG-433");
+      setenv("TIEDIRECT_RUNTIME_DIR", rt_dir.string().c_str(), 1);
+    }
+    // (g) No-runtime seam: an object with no td_* reference links
+    // with no prebuilt files around (the "__none__" path, now
+    // subprocess-free: no empty .c is compiled).
+    {
+      unsetenv("TIEDIRECT_RUNTIME_DIR");
+      unsetenv("TIEDIRECT_RUNTIME_O");
+      unsetenv("TIEDIRECT_RT_BUILTINS_A");
+      ElfSection t;
+      t.name = ".text.main";
+      t.type = kShtProgbits;
+      t.flags = kShfAlloc | kShfExecinstr;
+      t.align = 4;
+      // Two rets: the entry symbol is 8 bytes (func_sym), so the
+      // section must be at least that long (the input parser rejects
+      // out-of-bounds symbols with PKG-431).
+      t.data = {0xC0, 0x03, 0x5F, 0xD6,  // ret
+                0xC0, 0x03, 0x5F, 0xD6};  // ret
+      std::vector<uint8_t> trivial =
+          make_obj({t}, {func_sym("ANativeActivity_onCreate",
+                                  ".text.main")});
+      Diagnostics d;
+      LinkOptions opts;
+      std::vector<uint8_t> so =
+          linkObjectsToSharedLibrary({trivial}, opts, d);
+      Check(!so.empty() && !d.has_errors(),
+            "l7: seam links without a runtime object");
+      Check(elf_machine(so) == 183 &&
+                elf_has_symbol(so, "ANativeActivity_onCreate"),
+            "l7: no-runtime .so machine + root");
+    }
+    restore_var("TIEDIRECT_RUNTIME_DIR", save_rt_dir);
+    restore_var("TIEDIRECT_RUNTIME_O", save_rt_o);
+    restore_var("TIEDIRECT_RT_BUILTINS_A", save_rt_a);
+    restore_var("TIEDIRECT_RUNTIME_C", save_rt_c);
+    restore_var("ANDROID_NDK_HOME", save_ndk_home);
+    restore_var("TIECC_NDK", save_tiecc_ndk);
+    restore_var("HOME", save_home);
+  }
+
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }
