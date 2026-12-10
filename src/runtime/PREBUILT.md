@@ -38,6 +38,16 @@
 - SHA-256：
   `b84550f269b6da3298ba549c823941c13c4faf713741b8bc4a9b761bf1b92963`
 
+## 查找与环境变量（L-7）
+
+- 归档查找顺序：`TIEDIRECT_RT_BUILTINS_A`（直接指归档文件）→
+  `TIEDIRECT_RUNTIME_DIR`（目录下的 `libtd_rt_builtins.a`）→
+  可执行文件旁 → CWD 的 `src/runtime/libtd_rt_builtins.a`。
+- 有运行时 `.o` 时归档缺失或 SHA-256 不符报 PKG-433；无运行时
+  （`"__none__"` 路径）时归档可选，不加载。
+- `.o` 的查找顺序相同（`TIEDIRECT_RUNTIME_O` →
+  `TIEDIRECT_RUNTIME_DIR` → 可执行文件旁 → CWD），见 L-5 行。
+
 ## system_symbols.txt
 
 - 来源：NDK r27c stub `.so`（`toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/`），API 21–35 并集（与 V-S10 旧 sysroot 走法的并集口径一致）。
