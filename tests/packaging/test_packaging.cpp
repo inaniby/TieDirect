@@ -3934,6 +3934,91 @@ int main(int argc, char** argv) {
                 HasCode(rd2, "PKG-432"),
             "gc: PKG-432 post-check fails for a swept symbol");
     }
+    // PREL32 .eh_frame (L-7): the real inputs — the backend object
+    // and the NDK-compiled runtime — both emit FDE initial_location
+    // as PREL32/sdata4 (design §4 says PREL64, which no input
+    // emits). GC used to recognise PREL64 only, so it saw no live
+    // FDE and swept every .eh_frame wholesale. Same shape as the
+    // PREL64 rewrite test above, with the sdata4 FDE encoding.
+    {
+      ElfSection text_main32 = text_sec(".text.main32");
+      text_main32.relocs = {{0, kRelocCall26, "used_fn32", "", 0}};
+      ElfSection text_used32 = text_sec(".text.used_fn32");
+      ElfSection text_dead32 = text_sec(".text.dead_fn32");
+      ElfSection eh32;
+      eh32.name = ".eh_frame";
+      eh32.type = kShtProgbits;
+      eh32.flags = kShfAlloc;
+      eh32.align = 8;
+      eh32.data = {
+          0x10, 0x00, 0x00, 0x00,  // CIE length 16
+          0x00, 0x00, 0x00, 0x00,  // CIE_id 0
+          0x01, 0x7a, 0x52, 0x00, 0x01, 0x78, 0x1e, 0x01, 0x1b, 0x0c,
+          0x1f, 0x00,              // FDE encoding 0x1b (pcrel+sdata4)
+          0x0d, 0x00, 0x00, 0x00,  // FDE(dead_fn32) length 13
+          0x14, 0x00, 0x00, 0x00,  // CIE_pointer 20
+          0x00, 0x00, 0x00, 0x00,  // initial_location (PREL32)
+          0x08, 0x00, 0x00, 0x00,  // range 8
+          0x00,                    // DW_CFA_nop
+          0x0d, 0x00, 0x00, 0x00,  // FDE(used_fn32) length 13
+          0x25, 0x00, 0x00, 0x00,  // CIE_pointer 37
+          0x00, 0x00, 0x00, 0x00,  // initial_location (PREL32)
+          0x10, 0x00, 0x00, 0x00,  // range 16
+          0x00};                   // DW_CFA_nop
+      eh32.relocs = {{28, kRelocPrel32, "", ".text.dead_fn32", 0},
+                     {45, kRelocPrel32, "", ".text.used_fn32", 0}};
+      LinkInput in32;
+      in32.objects = {write_elf_object(
+          {text_main32, text_used32, text_dead32, eh32},
+          {func_sym("main32", ".text.main32"),
+           func_sym("used_fn32", ".text.used_fn32"),
+           func_sym("dead_fn32", ".text.dead_fn32")})};
+      LinkResult lr32;
+      Diagnostics ld32;
+      Check(LinkObjects(in32, &lr32, &ld32) && !ld32.has_errors(),
+            "gc: PREL32 eh_frame link inputs");
+      GcOptions gc32_opts;
+      gc32_opts.entry_symbol = "main32";
+      LinkResult gc32;
+      Diagnostics gd32;
+      Check(GarbageCollectSections(lr32, gc32_opts, &gc32, &gd32) &&
+                !gd32.has_errors(),
+            "gc: PREL32 eh_frame GC succeeds");
+      const MergedSection* eh32_sec = nullptr;
+      for (const MergedSection& s : gc32.sections)
+        if (s.name == ".eh_frame") eh32_sec = &s;
+      Check(eh32_sec != nullptr && eh32_sec->size == 37,
+            "gc: PREL32 .eh_frame rewritten 54 -> 37 bytes (dead FDE "
+            "out, section kept)");
+      bool cie32_ok = false, prel32_ok = false;
+      if (eh32_sec != nullptr && eh32_sec->bytes.size() == 37) {
+        uint32_t cie_ptr = 0;
+        for (int i = 0; i < 4; ++i)
+          cie_ptr |= static_cast<uint32_t>(eh32_sec->bytes[24 + i])
+                     << (i * 8);
+        cie32_ok = cie_ptr == 20;
+      }
+      size_t prel32_count = 0;
+      for (const PendingReloc& p : gc32.pending)
+        if (p.type == kRelocPrel32 &&
+            gc32.sections[p.section].name == ".eh_frame") {
+          ++prel32_count;
+          prel32_ok = p.offset == 28;
+        }
+      Check(cie32_ok, "gc: PREL32 surviving FDE CIE_pointer fixed "
+                      "37 -> 20");
+      Check(prel32_ok && prel32_count == 1,
+            "gc: PREL32 surviving patch offset fixed 45 -> 28, dead "
+            "FDE's PREL32 dropped");
+      Check(gc32.symbols.count("dead_fn32") == 0 &&
+                gc32.symbols.count("used_fn32") != 0,
+            "gc: PREL32 dead symbol swept, live symbol kept");
+      WrittenSo so32;
+      Diagnostics d32;
+      Check(WriteSharedObject(gc32, SoWriterOptions(), &so32, &d32) &&
+                !d32.has_errors() && so32.fde_count == 1,
+            "gc: PREL32 GC'd link writes out with 1 FDE");
+    }
     // Missing roots are build errors (PKG-432, -u semantics).
     {
       GcOptions bad_entry;

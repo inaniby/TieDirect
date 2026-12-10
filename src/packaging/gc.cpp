@@ -170,7 +170,13 @@ bool GarbageCollectSections(const LinkResult& in, const GcOptions& opts,
   for (size_t s : eh_sections) {
     bool any_live = false;
     for (const PendingReloc& p : in.pending) {
-      if (p.section != s || p.type != kRelocPrel64) continue;
+      // FDE initial_location is PREL32 in the real inputs (both the
+      // backend object and the NDK-compiled runtime use sdata4;
+      // design §4 says PREL64, which no input actually emits).
+      // PREL64 stays accepted for forward compatibility.
+      if (p.section != s ||
+          (p.type != kRelocPrel64 && p.type != kRelocPrel32))
+        continue;
       if (p.address_kind != PendingReloc::AddressKind::Defined) continue;
       if (p.target_section < n_sec && live[p.target_section]) {
         any_live = true;
@@ -225,7 +231,8 @@ bool GarbageCollectSections(const LinkResult& in, const GcOptions& opts,
       o += 4 + len;
     }
     if (!parse_ok) continue;  // keep the section verbatim on bad input
-    // Decide each FDE's fate by its PREL64 target.
+    // Decide each FDE's fate by its PREL target (PREL32 in the real
+    // inputs, PREL64 accepted too — see rule (a) above).
     std::map<uint64_t, uint64_t> new_offset;  // old record offset -> new
     std::vector<uint8_t> rebuilt;
     bool any_kept_fde = false;
@@ -237,7 +244,7 @@ bool GarbageCollectSections(const LinkResult& in, const GcOptions& opts,
         const PendingReloc* prel = nullptr;
         for (const PendingReloc& p : in.pending) {
           if (p.section == s && p.offset == patch_off &&
-              p.type == kRelocPrel64) {
+              (p.type == kRelocPrel64 || p.type == kRelocPrel32)) {
             prel = &p;
             break;
           }
