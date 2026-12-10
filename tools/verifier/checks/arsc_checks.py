@@ -94,8 +94,13 @@ def _run_aapt2(ctx):
     """Run `aapt2 dump resources` once per verify run (cached on ctx).
 
     The cache key is namespaced (``arsc_aapt2_resources``): the A-checks
-    cache a different-shaped tuple under the plain ``aapt2_resources``
-    key, and sharing it produced false TOOL-DIVERGENCE findings.
+    used to cache a different-shaped tuple under the plain
+    ``aapt2_resources`` key, and sharing it produced false
+    TOOL-DIVERGENCE findings. V-7 renamed the A-checks key to
+    ``axml_aapt2_resources``; see the cache-key rule in
+    ``td_verify.py`` (VerifyContext.cache): every key carries its
+    owning module's prefix, and ``tests/verifier/`` audits that no key
+    is shared across modules.
 
     Returns (status, resources, detail) where status is 'ok', 'missing',
     'failed' or 'unparsable' and resources maps res id (int) ->

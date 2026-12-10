@@ -234,7 +234,7 @@ def _aapt2_xmltree(ctx):
 
     status: "ok" | "missing" (no aapt2) | "failed" (aapt2 errored).
     In --axml mode aapt2 runs on a temp minimal ZIP (see _temp_apk)."""
-    cached = ctx.cache("aapt2_xmltree")
+    cached = ctx.cache("axml_aapt2_xmltree")
     if cached is not None:
         return cached
     _name, manifest_bytes = _manifest(ctx)
@@ -250,14 +250,14 @@ def _aapt2_xmltree(ctx):
                                          apk_path])
     except ToolMissingError:
         cached = (None, "missing", "aapt2 not found: %s" % AAPT2)
-        ctx.cache("aapt2_xmltree", cached)
+        ctx.cache("axml_aapt2_xmltree", cached)
         return cached
     if rc != 0:
         cached = (None, "failed",
                   "aapt2 dump xmltree rc=%d: %s" % (rc, (err or out).strip()))
     else:
         cached = (_parse_aapt2_xmltree(out), "ok", "aapt2 dump xmltree: OK")
-    ctx.cache("aapt2_xmltree", cached)
+    ctx.cache("axml_aapt2_xmltree", cached)
     return cached
 
 
@@ -303,28 +303,28 @@ def _aapt2_resources(ctx):
 
     status: "ok" | "missing" (no aapt2) | "failed" (aapt2 errored) |
     "no-arsc" (no resources.arsc available to check)."""
-    cached = ctx.cache("aapt2_resources")
+    cached = ctx.cache("axml_aapt2_resources")
     if cached is not None:
         return cached
     if ctx.kind == "apk":
         arsc_bytes = ctx.files.get("resources.arsc")
         if arsc_bytes is None:
             cached = (None, "no-arsc", "APK has no resources.arsc")
-            ctx.cache("aapt2_resources", cached)
+            ctx.cache("axml_aapt2_resources", cached)
             return cached
         apk_path = ctx.target_path
         try:
             rc, out, err = run_tool([AAPT2, "dump", "resources", apk_path])
         except ToolMissingError:
             cached = (None, "missing", "aapt2 not found: %s" % AAPT2)
-            ctx.cache("aapt2_resources", cached)
+            ctx.cache("axml_aapt2_resources", cached)
             return cached
     else:
         arsc_bytes = _sibling_arsc(ctx)
         if arsc_bytes is None:
             cached = (None, "no-arsc",
                       "single-AXML mode: no sibling resources.arsc")
-            ctx.cache("aapt2_resources", cached)
+            ctx.cache("axml_aapt2_resources", cached)
             return cached
         _name, manifest_bytes = _manifest(ctx)
         try:
@@ -333,7 +333,7 @@ def _aapt2_resources(ctx):
                 rc, out, err = run_tool([AAPT2, "dump", "resources", apk_path])
         except ToolMissingError:
             cached = (None, "missing", "aapt2 not found: %s" % AAPT2)
-            ctx.cache("aapt2_resources", cached)
+            ctx.cache("axml_aapt2_resources", cached)
             return cached
     if rc != 0:
         cached = (None, "failed",
@@ -341,7 +341,7 @@ def _aapt2_resources(ctx):
     else:
         cached = (_parse_aapt2_resources(out), "ok",
                   "aapt2 dump resources: OK")
-    ctx.cache("aapt2_resources", cached)
+    ctx.cache("axml_aapt2_resources", cached)
     return cached
 
 

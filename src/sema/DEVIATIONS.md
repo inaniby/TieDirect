@@ -1977,6 +1977,23 @@
   android.jar R.attr 核对（17 项）。测试：新增 axml-attrorder
   8 项（旧发射器失败、新发射器通过），golden
   `manifest-basic.txt` 重生成（仅属性顺序变）。本号原为 D-INT-122，因与自写链分支的 D-INT-122（GC 保根，L-8）撞号，合入 main 时改号为 D-INT-128；此前已作本分支图标修法后续提交的标注（第 1–3 轮），此处正式登记。
+- **D-INT-130** RELATIVE 加数重复计算（自写链接器，V-L-4 崩溃；2026-12-10，分支
+  `self-linker`，修法 `ac9c55e`，已合入 main `8900d92`）。机制：`self_linker.cpp`
+  解析输入重定位时已把加数折进 `target_offset`（`tgt_offset = sym.value +
+  rel.addend`），`so_writer.cpp:1248` 发射 `R_AARCH64_RELATIVE` 时又加一次
+  `p.addend`（`fr.rela.addend = rel_target + p.addend`），每个由输入 ABS64（加数非零）派生的
+  RELATIVE 都被抬高一个加数。影响：`.data.rel.ro` 内 169 条 RELATIVE 全错位；指向 `.rodata`
+  的指针串首/串中由 NDK 链的 168/0 变自写链的 7/130；先崩在 TLS 模板——`.data+0x50` 的 `__emutls`
+  模板指针高出 `0x18`，落在 `"exynos9810"` 的 `"10"` 尾部 + `.eh_frame_hdr`
+  字节上，`__emutls_get_address` 把垃圾值 `0x3b031b0100003031` 存进线程本地 JNIEnv*
+  缓存，`td_jni_init_cache+104` 处 SIGSEGV，webview 演示启动即崩（V-L-4）。注：V-0
+  探针在重打旧包（294b238）上实测为 8/129，与崩溃调查原始值 7/130 差 1，系串边界判定差一个空串/边界字节，verdict
+  一致。修法：发射时直接以目标地址本身作 addend（去掉 `+ p.addend`；ABS64/GLOB_DAT 仍用
+  `p.addend`，它们经 `.dynsym` 解析、加数是偏移量；`self_linker.cpp` 的折叠不动），一处改动、1
+  行。验证：主机静态复核（修后 `.data+0x50` 为 `0xbba0`、`.data+0x08` 为 `0x2719c` 且在 `.text`
+  内、串首 168/0）+ V-L-4 真机 test-log_230 通过 + 独立校验器回归用例 V-REG-1（旧包 FAIL
+  E3a/E3b/E6/E8、新包全 PASS；E6/E8 是同批 d2/d5 的旧包附带失败，见设计稿 §6.1 修订）。登记缺口补登：设计稿已在
+  §1.2 与附录 A 注明此 bug 尚无条目、实施时取 D-INT-130，此处即该登记。
 
 ## 接口改动（相对设计草图）
 

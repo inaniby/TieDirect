@@ -9,8 +9,9 @@
 # 模块套件须打印 “TOTAL: N passed, M failed, K skipped”行供聚合。
 # 退出码：0 全部通过；1 任一套件 FAIL；2 全部通过但 e2e 处于 BLOCKED
 # （管线未齐，见 run_e2e.py）；3 tiecc 不存在或无法执行。
-# 目标：总计 ≥103 例（§8.2：lexer 8、parser 12、sema 15、hir 6、ir 10、
-# native 12、binding 14、manifest 8、packaging 8、cli 6、e2e 4）。
+# 目标：总计 ≥110 例（§8.2：lexer 8、parser 12、sema 15、hir 6、ir 10、
+# native 12、binding 14、manifest 8、packaging 8、cli 6、e2e 4；
+# verifier 7：设计稿 STAGE4-VERIFIER-DESIGN.md §9 V-V-1–V-V-5）。
 # 尚未落盘的模块套件列为 PENDING，不计入通过数。
 
 import glob
@@ -23,11 +24,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(HERE)
 TIECC = sys.argv[1] if len(sys.argv) > 1 else "tiecc"
 
-# §8.2 的套件清单（设计名 → 目标例数）。
+# §8.2 的套件清单（设计名 → 目标例数）。verifier 套件不取 tiecc 路径
+# （其余模块套件亦然，cli 除外）；它只验独立校验器，不以
+# `tiecc verify-apk` 的结论为输入（设计稿 §9 V-V-5）。
 EXPECTED = [
     ("lexer", 8), ("parser", 12), ("sema", 15), ("hir", 6), ("ir", 10),
     ("native", 12), ("binding", 14), ("manifest", 8), ("packaging", 8),
-    ("cli", 6), ("e2e", 4),
+    ("cli", 6), ("e2e", 4), ("verifier", 7),
 ]
 TARGET_TOTAL = sum(n for _, n in EXPECTED)
 # 测试目录名 → 设计名（目录名与 §8.2 名称不一致时映射）。

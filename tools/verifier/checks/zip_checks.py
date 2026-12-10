@@ -117,21 +117,21 @@ def _load_zip(ctx, check_id):
 def _run_zipalign(ctx):
     """(status, detail) for `zipalign -c 4`; status is 'ok', 'bad' or
     'missing'. Cached on the context: Z1 and Z3 share one invocation."""
-    cached = ctx.cache("zipalign_c4")
+    cached = ctx.cache("zip_zipalign_c4")
     if cached is not None:
         return cached
     try:
         rc, out, err = run_tool([ZIPALIGN, "-c", "4", ctx.target_path])
     except ToolMissingError:
         result = ("missing", "zipalign not found at %s" % ZIPALIGN)
-        ctx.cache("zipalign_c4", result)
+        ctx.cache("zip_zipalign_c4", result)
         return result
     if rc == 0:
         result = ("ok", "zipalign -c 4: exit 0")
     else:
         result = ("bad", "zipalign -c 4: exit %d: %s" % (
             rc, ((out or "") + (err or "")).strip()))
-    ctx.cache("zipalign_c4", result)
+    ctx.cache("zip_zipalign_c4", result)
     return result
 
 

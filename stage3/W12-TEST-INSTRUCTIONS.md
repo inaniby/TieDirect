@@ -1212,3 +1212,63 @@
 ### V-L-4/V-L-5 回传给我什么
 
 每演示：`test-log.txt` + `adb logcat -d -s TieDirect` + 屏幕截图（有画面变化的项）；一句话：过了 / 没过（没过贴关键 log 行与截图，并注明是哪个演示、哪一步、与 NDK 链包差在哪）。
+
+## 独立校验器验证 V-V（主机侧，V-7；设计稿 stage4/STAGE4-VERIFIER-DESIGN.md §9）
+
+校验器是主机门禁，不是真机门禁的替代品：它只证明“字节符合规范与外部工具的理解”，不证明“设备接受”。RELATIVE 修法后仍须真机 V-L-4（test-log_230），AXML 修法后仍须真机安装器截图。反过来真机通过也不免校验器。校验器不修产物、不接 tiecc 构建；`tiecc verify-apk` 的结论不作为校验器套件的输入（两者结论不一致时以校验器 + 外部工具为准，见设计稿 §8）。
+
+### 用法
+
+```sh
+# 全量验一个 APK（默认全部检查组 E/A/D/R/Z）
+python3 tools/verifier/td_verify.py <apk> [--checks E,A,D,R,Z] [--json out.json]
+# 只验单个文件（回归用例只验一个文件时用）
+python3 tools/verifier/td_verify.py --so <file.so> [--checks E]
+python3 tools/verifier/td_verify.py --dex <file.dex> [--checks D]
+python3 tools/verifier/td_verify.py --axml <file.xml> [--checks A]
+```
+
+退出码：0 = 无 FAIL（WARN/INFO 不阻塞）；1 = 有 FAIL（含 TOOL-MISSING 与 TOOL-DIVERGENCE）；2 = 输入/用法错误（文件不存在、非 APK/ELF/DEX、拒绝中间产物 `.o`/`.ir`/`.log` 输入）。报告头含校验器版本、被验包 SHA-256、检查范围、外部工具版本。一次报出全部不匹配，不在第一个 FAIL 处停。
+
+### 回归用例跑法
+
+```sh
+python3 tools/verifier/fixtures.py            # 全回归，36 项，exit 0/1
+python3 tests/verifier/run_tests.py           # V-V-1–V-V-5 套件，7 项，exit 0/1
+python3 tests/run_all.py <tiecc>             # 全量聚合（含 verifier 一项）
+```
+
+回归用例登记在 `tools/verifier/fixtures.py`（`run_regression()`）：每个旧 bug 一个用例，旧包 FAIL 指定检查项、新包 PASS；包本身不入库（`*.apk` 在 `.gitignore` 内），路径 + SHA-256 + 字节数登记在案，跑前先核 SHA，包变了即报错而不是静默认包。过期规则（设计稿 §6.3）：旧包在期望之外的新检查上 FAIL，或新包在范围内 FAIL，即用例过期——重打旧包或更新期望，不得静默改期望；但旧包在“E3/A1 之外”的、修法前已存在的 bug 上 FAIL 不算过期（如 V-REG-1 旧包附带 FAIL E6/E8，那是同批 d2/d5 的旧 bug）。
+
+### V-V-1–V-V-5 各自的通过判据
+
+- **V-V-1 正负对照**：`fixtures.run_regression()` 36 项全 PASS。内含：V-REG-1 13 对（旧包 FAIL E3a + E3b（greeting/permission 为 E3c）+ E6 + E8，新包全 PASS）+ 全量过期审计；V-REG-2（旧包 FAIL A1，新包 PASS，S1 正向对照 PASS）+ 全量过期审计；aapt2 参考包失败集恰为已登记的惯例集（见下）；两个故意损坏的包（RELATIVE addend +1 只 FAIL E3a；application 属性对调只 FAIL A1，A6 TOOL-MISSING 是单 AXML 模式固有的，不计）。
+- **V-V-2 外部工具对照**：自带解析与外部工具输出逐项一致（V-REG-2 新包上 `--checks E,A`：0 条 TOOL-DIVERGENCE，E3/A1 均有 PASS 结论含工具一致行）；人为篡改工具输出（`llvm-readelf -r` 的一个 RELATIVE addend +1，只改工具侧）时报 1 条 TOOL-DIVERGENCE（V-CHK-E3），自解析 PASS 结论仍在，不静默取一方。
+- **V-V-3 全量报告**：一个三处故意损坏的包（RELATIVE 错 + 属性乱序 + 签名坏，基底 V-REG-2 新包）在一次运行里报出全部三处 FAIL：E3a + A1 + Z2，计数 3/3；Z2 须由自解析通道捕获（`signing block malformed`），不只靠 apksigner。注意该包另有 E1/E2 FAIL：其 `.so` 是 NDK 链的（V-REG-2 已登记的 `known_other` 基线），不计入 3/3。
+- **V-V-4 零共用审计**：grep 证明校验器不 import tiecc 代码（全部 import 限于标准库与校验器本地模块；`sys.path` 只从校验器自身 `__file__` 派生）、不读 tiecc 的表（`AndroidAttrResId`、`system_symbols.txt`、`dex_verify.cpp` 的表、packaging 硬编码对照表只出现在“未抄”的注释/文档里，代码中无）；每张表的来源逐项登记在 `tools/verifier/V0-PROBE-REPORT.md` §7；另审计 `VerifyContext.cache` 键：各检查模块的缓存键须加模块前缀（`elf:` / `axml_` / `dex_` / `arsc_` / `zip_`，elf 的工具结果缓存用 `("tool", argv)` 元组键），键无跨模块重名（V-6 发现：A 检查与 R 检查曾共用无前缀的 `aapt2_resources` 键、形状不同，致假 TOOL-DIVERGENCE；V-7 已改名 `axml_aapt2_resources` / `arsc_aapt2_resources` 并立审计）。审计本身是套件的两项，跑全量时必跑。
+- **V-V-5 接入测试套件**：`tests/verifier/run_tests.py` 被 `tests/run_all.py` 的 `tests/*/run_tests.py` 发现规则找到，`run_all.py` 的 EXPECTED 清单有 `("verifier", 7)` 一项，套件打印 `TOTAL: N passed, M failed, K skipped` 行供聚合；全量 14 套件 + verifier 套件在 01:00 门禁跑。
+
+判定标准：V-V-1–V-V-5 全过才算校验器验证过；其中 V-V-1（旧包 FAIL / 新包 PASS）是硬门禁——旧包不 FAIL 等于用例失效，须先修用例再谈校验器通过。
+
+### 参考包的 aapt2 惯例失败集（设计稿 §9“参考包全 PASS”口径的收窄）
+
+`~/workspace/icon-fix/ref-aapt2-v3.apk`（aapt2 自己出的包，SHA `b292f448…`）实测失败恰为以下 6 项，不是全 PASS；这 6 项是 aapt2 的惯例、不是包缺陷，套件按此集严格核对（集外多一项即过期，集内少一项即 FAIL）：
+
+| 检查 | 原因 |
+|---|---|
+| V-CHK-A4 | `android.jar` 公开 stub 缺 aapt2 加的隐藏属性 `compileSdkVersion` `0x01010572` / `compileSdkVersionCodename` `0x01010573` |
+| V-CHK-A6 | aapt2 把 label 留作字面量（“网页演示”），无 `string/app_name` 资源 |
+| V-CHK-E2 | NDK 链 `.so`：VERNEED 在、DT_NEEDED 有 `libdl.so` 且无 dl* 引用 |
+| V-CHK-R3 | 无 `string/app_name`（与 A6 同源） |
+| V-CHK-R4 | mipmap 在 `res/mipmap-*-v4/` 目录，不在无后缀目录 |
+| V-CHK-Z1 | aapt2 的 ZIP 顺序是 res/ 在 resources.arsc 之前 |
+
+另 D1/Z2 与环境有关（本机现已有 java：d8/apksigner 可跑，D1/Z2 会翻为 PASS；无 java 的机器上 D1 TOOL-DIVERGENCE、Z2 FAIL 属环境效应，不计入惯例集）。
+
+### Z1 对齐口径（V-6 降级）
+
+4 字节对齐是硬要求（FAIL）；4K/16K 对齐只记 INFO，不 FAIL：真机验证过的 vl3-dual 管线只 4 字节对齐 dex（`.so` 4K 对齐）且跑得通，只有 icon-fix 管线做 16K；4K/16K 是 mmap 的最佳实践，不是硬要求。`zipalign -c 4` 只复核 4 字节部分（r34 的 zipalign 无 `-P` 选项，`-p` 只对齐到 4K 不是 16K），zipalign PASS 不得读作 16K 通过。
+
+### E1/E2 为自写链输出口径（NDK 链 `.so` 会 FAIL 属预期）
+
+E1（LOAD 段 16KB 对齐 `0x4000`）与 E2（无 VERNEED、DT_NEEDED 由引用驱动、无无引用 `libdl.so`、BIND_NOW、无 DT_SONAME）是自写链的输出口径：NDK 链 `.so`（LOAD 对齐 `0x1000`、VERNEED 在、NEEDED 有 `libdl.so`）在这两项上 FAIL 属预期，不是包坏了。V-REG-2 的新旧包与 S1 都是 NDK 链 `.so`，其 E1/E2 FAIL 已登记在 `known_other` 里；验 NDK 链包时只看 A/D/R/Z 组，或把 E1/E2 的 FAIL 读作“链口径差异”而不是缺陷。

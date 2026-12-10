@@ -55,6 +55,20 @@ class VerifyContext:
         self._cache = {}
 
     def cache(self, key, value=None):
+        """Flat shared namespace: every check module reads and writes
+        the same dict, so a bare key (``aapt2_resources``) can silently
+        collide with another module's different-shaped value (V-6: the
+        A-checks and R-checks both cached ``aapt2_resources`` tuples of
+        different shapes, producing false TOOL-DIVERGENCE findings).
+
+        Rule (V-7): every cache key MUST carry its owning module's
+        prefix -- ``elf:`` / ``axml_`` / ``dex_`` / ``arsc_`` /
+        ``zip_`` (``("tool", argv)`` tuple keys are namespaced by the
+        leading ``"tool"``). ``tests/verifier/`` audits this statically:
+        no literal key may appear in two different check modules, and
+        no unprefixed ``aapt2_resources`` / ``aapt2_xmltree`` key may
+        remain. A new module adds its prefix to the audit's allow-list
+        when it adds its first key."""
         if value is None:
             return self._cache.get(key)
         self._cache[key] = value
