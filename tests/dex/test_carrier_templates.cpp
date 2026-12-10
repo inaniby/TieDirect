@@ -2787,9 +2787,10 @@ static void test_activity_carrier_super_and_wrappers() {
     CHECK(panel->registers_size == 32);
     CHECK(panel->ins_size == 3);
     CHECK(panel->outs_size == 8);  // drawRoundRect 为 8 参 range 调用
-    CHECK(panel->code.size() == 752);  // 面板底改圆角卡片：旧 6 码元
-    // → 清透明 6 + 溢出/恢复 8 + 密度/半径算术 10 + 画笔设色 8 +
-    // 0.0f/右/ry 7 + drawRoundRect 3 = 43（+37）。
+    CHECK(panel->code.size() == 800);  // 四卡亦圆角：每卡旧卡底 13
+    // 码元（设值 10 + drawRect 3）→ 新 25 码元（设值 10 + 溢出
+    // v25/v26 4 + 画笔进 v8 1 + rx/ry 3 + drawRoundRect 3 + 恢复
+    // 4），每卡 +12，四卡 +48（752+48）。
     auto fixup_off = [&](const char* name, size_t nth) -> int {
       size_t n = 0;
       for (const DexRefFixup& f : panel->ref_fixups) {
@@ -2819,23 +2820,24 @@ static void test_activity_carrier_super_and_wrappers() {
       if (op >= 0x32 && op <= 0x3d) { has_branch = true; break; }
     }
     CHECK(has_branch);
-    // 四卡 + 脚注的绘制调用：5 次 drawRect（绿点 1 + 四卡 4）+
-    // 15 次 drawText（标题 1 + LIVE 1 + 四卡 × 3 标签/值/说明 +
-    // 脚注 1）+ 1 次 drawColor（清透明）+ 1 次 drawRoundRect（面板底）。
+    // 四卡 + 脚注的绘制调用：1 次 drawRect（绿点）+ 5 次
+    // drawRoundRect（面板底 1 + 四卡 4，半径皆 12dp）+ 15 次
+    // drawText（标题 1 + LIVE 1 + 四卡 × 3 标签/值/说明 + 脚注 1）
+    // + 1 次 drawColor（清透明）。
     size_t n_rect = 0, n_text = 0, n_color = 0;
     for (const DexRefFixup& f : panel->ref_fixups) {
       if (f.name == "drawRect") ++n_rect;
       if (f.name == "drawText") ++n_text;
       if (f.name == "drawColor") ++n_color;
     }
-    CHECK(n_rect == 5);  // 绿点 1 + 四卡 4
+    CHECK(n_rect == 1);  // 绿点 1（四卡已改 drawRoundRect）
     CHECK(n_text == 15);  // 标题 1 + LIVE 1 + 四卡 × 3 + 脚注 1
     CHECK(n_color == 1);  // 清透明 1 次（面板底已改 drawRoundRect）
-    // H-9（面板外观·圆角卡片）：面板底是 drawRoundRect（1 次，
-    // 7 参 + this = 8 寄存器 range 调用）而非 drawRect；先
-    // drawColor(0, PorterDuff.Mode.CLEAR) 清透明、再画圆角（清在
-    // 前）。旧直角版（1 参 drawColor、无 drawRoundRect、无 CLEAR）
-    // 在此失败。
+    // H-9（面板外观·圆角卡片）：面板底与四卡皆为 drawRoundRect
+    // （共 5 次，7 参 + this = 8 寄存器 range 调用，半径 12dp）而
+    // 非 drawRect；先 drawColor(0, PorterDuff.Mode.CLEAR) 清透明、
+    // 再画圆角（清在前）。旧直角版（1 参 drawColor、无
+    // drawRoundRect、无 CLEAR）在此失败。
     size_t n_round = 0;
     bool has_clear_field = false;
     const DexRefFixup* f_round = nullptr;
@@ -2855,7 +2857,7 @@ static void test_activity_carrier_super_and_wrappers() {
           f.class_desc == "Landroid/graphics/PorterDuff$Mode;")
         has_clear_field = true;
     }
-    CHECK(n_round == 1);
+    CHECK(n_round == 5);  // 面板底 1 + 四卡 4
     CHECK(has_clear_field);
     CHECK(f_round != nullptr && f_clear != nullptr);
     if (f_round != nullptr && f_clear != nullptr)
@@ -2885,8 +2887,8 @@ static void test_activity_carrier_super_and_wrappers() {
       CHECK(f.name != "save" && f.name != "rotate" &&
             f.name != "restore");
     }
-    if (panel->code.size() == 752) {
-      CHECK(panel->code[751] == 0x000e);  // return-void（末尾，单出口）
+    if (panel->code.size() == 800) {
+      CHECK(panel->code[799] == 0x000e);  // return-void（末尾，单出口）
     }
   }
   // H-5：5 行诊断格式串逐字在 DEX 里（onClick/surface 三回调/

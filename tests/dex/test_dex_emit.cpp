@@ -145,7 +145,8 @@ static void test_emit_both_carriers() {
   // （2026-12-09）：方法 +1——drawRoundRect +1、drawColor 2 参
   // （PorterDuff$Mode）+1、1 参旧版 -1；字段 +3——
   // PorterDuff$Mode.CLEAR + ViewGroup$MarginLayoutParams
-  // .rightMargin/.bottomMargin。
+  // .rightMargin/.bottomMargin；四卡亦圆角（2026-12-10 用户定）：
+  // drawRoundRect 引用数不变（面板底已引用，四卡复用同一方法引用）。
   CHECK(stats.method_ref_count == 75);
   CHECK(stats.field_ref_count == 39);
   CHECK(stats.dex_bytes == bytes.size());

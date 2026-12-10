@@ -534,7 +534,8 @@ int main() {
     //    native 删（-7）、nativeOnDebugLog +1、2 个绘制方法 +2、
     //    Canvas/Paint/Typeface/TextUtils/TextPaint/String.format/
     //    Integer 等平台方法引用净增 +20；面板圆角卡片：+1——
-    //    drawRoundRect +1、drawColor 2-arg +1、1-arg −1。
+    //    drawRoundRect +1、drawColor 2-arg +1、1-arg −1；四卡亦圆角
+    //    （2026-12-10 用户定）：引用数不变（复用同一方法引用）。
     CHECK_MSG(rc.field_ids_size == 45, "r-classes: field_ids == 45");
     CHECK_MSG(dex.field_ref_count == 45, "r-classes: field_ref_count == 45");
     CHECK_MSG(dex.method_ref_count == 70, "r-classes: method_ref_count == 70");
