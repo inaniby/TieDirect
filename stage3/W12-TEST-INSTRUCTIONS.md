@@ -1065,3 +1065,63 @@
 ## 回传给我什么
 
 每项：log 文件（`Vxx.log`）+ 屏幕截图（有画面变化的项）；一句话：过了 / 没过（没过贴关键 log 行）。
+
+## 自写链接器真机验证 V-L-4/V-L-5（L-8，2026-12-10）
+
+### 包（以此为准）
+
+13 个自写链包在 `~/workspace/vl3-dual/postfix-rebased/apks/`（尖 `294b238`，基底 main `e10f89c` + L-8 全部提交；与 V-L-3 修法后重打的 `~/workspace/vl3-dual/postfix/apks/` 尖 `efaa675` 13 个包**逐字节相同**，SHA 逐包核对 13/13 一致——Q_rsqrt 合入未改变任何演示产物）。verify-apk 13/13 PASS；apksigner 13/13 均为 v1 false、v2 true、v3 true。
+
+| 包 | 字节数 | SHA-256 | Android 包名 |
+|---|---|---|---|
+| `webview-self-294b238.apk` | 181089 | `8f7459def6d741a0b8b862ed7a9c2934a53ec65f5e8ef158900d764fabd47d9a` | `com.example.webviewdemo` |
+| `bridge-self-294b238.apk` | 204529 | `78a8db0d15425065e9de3f2fe452686b75958e7fad978bece867fcb1dd99609d` | `com.example.bridgedemo` |
+| `bridge2-self-294b238.apk` | 195278 | `dca327d91f57d13fe0212440f83432dc7124401732ed23fa12a183cc007e5f13` | `com.example.bridge2demo` |
+| `taskgroup-self-294b238.apk` | 193709 | `53e4e03679721387e8e5c1bf01579d4fc812350f8d7f7176b3c37be5ee31d7bf` | `com.example.taskgroupdemo` |
+| `coro-self-294b238.apk` | 179728 | `a8be43c9a17e9136a41707a5f2ca29be665b1bc122b3d1ed111f7287f8cab951` | `com.example.corodemo` |
+| `d75-self-294b238.apk` | 179910 | `733a12bd13193f2352fcf0e91b285c15486e75ecc37b3f2a1ced34e6ddc8431f` | `com.example.d75demo` |
+| `notify-self-294b238.apk` | 175106 | `777db6ce8214f12bfa12b27abad5d5d8ca66b8fd514c11c57c64338d44acfd13` | `com.example.notifydemo` |
+| `ttsstop-self-294b238.apk` | 181663 | `6b810f410b6938e0791e28b4496a3fa493b0ada7a28bc2b8715c82163d02577a` | `com.example.ttsstopdemo` |
+| `code-a-self-294b238.apk` | 165156 | `aaf9b6c9297813c30ca155db164238e332bbb40216d1d8622ed464230e30c206` | `com.example.codeademo` |
+| `greeting-self-294b238.apk` | 150265 | `6550a213b951b03cd86ca8ace4fd213aa87c4e04c831ca570c12227285ad646c` | `com.example.greeting` |
+| `overlay-self-294b238.apk` | 163223 | `334581cc2f3b33d9e301e099c969fabf940135f730fe1a7e0391a1fd2429ae15` | `com.example.overlaydemo` |
+| `permission-self-294b238.apk` | 162777 | `12fe594b6107e898796642261303295dd9e20e2265a3f174c8a55ffe0ecf749f` | `com.example.permissiondemo` |
+| `tts-self-294b238.apk` | 165670 | `348345ff0e812cb16d5fe07012b7ccd7887674876b11390426361f1330c05959` | `com.example.ttsdemo` |
+
+### 通用做法（V-L-4 每次测试都一样）
+
+1. 先卸载手机上现有的同包名演示：`adb uninstall <包名>`（上表），再用 adb 装：`adb install -r <apk>`（不要用文件管理器点“直接安装”——那是旁路，会绕过系统验签）。
+2. 启动应用，按各演示的步骤页走完既定步骤；抓应用私有 `test-log.txt` 与 `adb logcat -d -s TieDirect`；有画面变化的项截图。
+3. **过：各演示既定验证项的行为与 NDK 链包一致**（同一屏幕、同一 log 行）。任何差异（崩溃、步骤卡住、log 缺行/多行、屏幕不对）都算没过，贴关键 log 行与截图。
+4. **链接器专盯项（13 个包全适用）**：能装、能启动、无崩溃（B-1 回归主 gate——修法前旧 `.so` 在 qemu 下 dlopen 即 SIGSEGV）；log 里无 `dlopen failed` / SIGSEGV / `cannot locate symbol`；步骤正常步进、`test-log.txt` 有记录。
+5. **T1 专盯（init/fini 缺省）**：自写链包 `.init_array`/`.fini_array` 各 0 条目（NDK 链 2 条目）——应用仍须正常加载运行（LSE 检测走 LL/SC 回退，无可观测差异为过；若加载慢、启动崩或功能异常即没过，贴 log）。
+6. 注意：bridge2 包是 **B2-E0 骨架版**（200 行），不是当前版 bridge2——当前版因随附 `td_runtime.o` 过期仍编不过（待重编 + 更新 pinned SHA 后重打），骨架版按骨架版功能验收。启动器图标/标题问题是另一条线（fix-launcher-icon），不在 V-L-4 判据内。
+
+### V-L-4 — 逐演示【待测】
+
+| 演示 | 跑的既定验证项（详见本文件对应节） | 关键判据（与 NDK 链包一致为过） |
+|---|---|---|
+| webview | V8/V9（WebView + JS 桥）+ V-D118-3（缎带点按与滑动回归） | 屏幕出现两行字（JS 页 `你好 世界\|普通方法不可达` + 静态页 `静态对照` + `static`）；JS 桥已调通；缎带点按出面板 |
+| bridge | V-E1（等下一次按键）、V-E2（等下一次触摸按下）、V-E4（等网页加载完毕 + 失败配对）、V-E5（取消）+ V-D118-1（缎带点按出面板） | 四项行为与 NDK 链包一致；缎带点按出面板 |
+| bridge2（骨架版） | 骨架版既定步骤 | 步骤走完，log 与 NDK 链骨架包一致 |
+| taskgroup | V-G1（全部完成）、V-G2（首个失败）、V-G3（取消全部）、V-G4（组离开作用域任务继续运行）+ V-D118-2（缎带点按出面板） | 四项行为与 NDK 链包一致；缎带点按出面板 |
+| coro | 点按屏幕 6 次一轮：1 权限 V-C1、2 朗读 V-C6、3 循环 V-C2、4 长任务 V-C3、5 失败 V-C4、6 UI 恢复 V-C5 + V-D119B-1（缎带点按出面板） | 6 步全与 NDK 链包一致；缎带点按出面板 |
+| d75 | 点按屏幕 2 次一轮：1 池恢复 V-D75-2、2 TTS 到达 V-D75-3 + V-D119B-2（缎带点按出面板） | 两项与 NDK 链包一致；缎带点按出面板 |
+| notify | V-N1（通知任务形态全流程）、V-N2（未授权时发送任务以 -1 失败）、V-N3（同 id 覆盖）+ V-D119B-3（缎带点按出面板） | 三项与 NDK 链包一致；缎带点按出面板 |
+| ttsstop | V-T1（停止事件块）、V-T2（桥 `下一次语音朗读停止`）、V-T3（取消不产生停止事件）+ V-D119B-4（缎带点按出面板） | 三项与 NDK 链包一致；缎带点按出面板 |
+| code-a | V17（@code A）+ V-D119B-5（缎带点按出面板） | @code A 行为与 NDK 链包一致；缎带点按出面板 |
+| greeting | 启动 + 步骤页步进 + V-D119B-6（缎带点按出面板） | 能装、能启动、无崩溃（B-1 主 gate）；步骤步进、log 行正常；缎带点按出面板 |
+| overlay | V-DBG-1（缎带在原生载体可见）、V-DBG-3（点缎带展开/收起 + 穿透）、V-DBG-4（FPS 更新）、V-DBG-5（面板值正确）+ V-D119B-7（缎带点按出面板） | 缎带可见、可展开收起、FPS 跳动、面板值对 |
+| permission | V19（V3 权限弹窗允许/拒绝、V4 拒绝路径、V6 返回键退出、V7 广播）+ V-D119B-8（缎带点按出面板） | 四项与 NDK 链包一致；缎带点按出面板 |
+| tts | V-C6（TTS 朗读完成任务形态）+ V-D119B-9（缎带点按出面板） | 朗读完成到达；缎带点按出面板 |
+
+### V-L-5 — 回归抽查（主机侧）
+
+- `tiecc verify-apk`：13 个自写链包 13/13 PASS（已做；V-L-3 双链 26/26 PASS，对照组 3/3 PASS）。
+- `apksigner verify`：13/13 均为 v1 false、v2 true、v3 true（已做，与 NDK 链包一致）。
+- 全量套件（`tests/run_all.py`）：**待 01:00 门禁跑**（L-8 白天不跑全量；跑后在此补结果）。
+- packaging 套件：650/650（rebase 到 `e10f89c` 后树上已跑，见 L-8）。
+
+### V-L-4/V-L-5 回传给我什么
+
+每演示：`test-log.txt` + `adb logcat -d -s TieDirect` + 屏幕截图（有画面变化的项）；一句话：过了 / 没过（没过贴关键 log 行与截图，并注明是哪个演示、哪一步、与 NDK 链包差在哪）。
