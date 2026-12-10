@@ -6253,6 +6253,1297 @@ int main(int argc, char** argv) {
     restore_var("HOME", save_home);
   }
 
+  // §32. L-8: V-L-1 / V-L-2 — host dual-link对照 (design §10.2, §2.2).
+  // Tight对照: the SAME two .o inputs (gcc fixture app.o + td_runtime.o)
+  // go through both linkers — NDK via link_objects (runtime .c + NDK
+  // clang driver, the pre-L-7 production route) and self via the direct
+  // LinkObjects + WriteSharedObject API — and the §2.2 equivalence list
+  // E-1..E-14 is checked item by item with `readelf -a` views.
+  // Differences are classified in the comments + the printed table:
+  //   (a) equivalence-list-allowed differences (driver defaults vs the
+  //       decided self-linker口径: libdl, note, VERNEED, 4KB vs 16KB,
+  //       crtbegin fini/init, empty .data/.bss, .note.GNU-stack);
+  //   (b) known pending deviations — HIDDEN symbols in .dynsym, WEAK
+  //       promotion/dups, GOT slot counts, GC-dropped functions/FDEs —
+  //       recorded in (c)/(d) only, NEVER asserted either way (the two
+  //       rulings were pending when this test was written; see (c)/(d));
+  //   (c) must-fix deviations: none is expected; any new difference
+  //       outside (a)/(b) fails the对照 and must be triaged, not
+  //       absorbed into the allowed sets below.
+  // GC is OFF for the tight对照 (both linkers keep everything), so the
+  // pending GC ruling cannot move any number here. §31 owns the seam
+  // path; this section owns the对照 table.
+  {
+    using namespace self_linker;
+    auto save_var = [](const char* name) {
+      const char* v = getenv(name);
+      return v == nullptr ? std::string("\x01") : std::string(v);
+    };
+    auto restore_var = [](const char* name, const std::string& saved) {
+      if (saved == "\x01")
+        unsetenv(name);
+      else
+        setenv(name, saved.c_str(), 1);
+    };
+    auto readelf_text = [&](const std::string& path,
+                            const std::string& args) {
+      std::string out_path = (tmp / "l32-readelf.txt").string();
+      SystemOk("aarch64-linux-gnu-readelf " + args + " \"" + path +
+               "\" > \"" + out_path + "\" 2>&1");
+      std::vector<uint8_t> bytes;
+      if (!ReadFileBytes(out_path, &bytes)) return std::string();
+      return std::string(bytes.begin(), bytes.end());
+    };
+    auto readelf_has = [&](const std::string& path,
+                           const std::string& args,
+                           const std::string& needle) {
+      return readelf_text(path, args).find(needle) != std::string::npos;
+    };
+    auto split_ws = [](const std::string& s) {
+      std::vector<std::string> out;
+      std::string cur;
+      for (char c : s) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+          if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+        } else {
+          cur.push_back(c);
+        }
+      }
+      if (!cur.empty()) out.push_back(cur);
+      return out;
+    };
+    auto split_lines = [](const std::string& s) {
+      std::vector<std::string> out;
+      std::string cur;
+      for (char c : s) {
+        if (c == '\n') { out.push_back(cur); cur.clear(); } else cur.push_back(c);
+      }
+      if (!cur.empty()) out.push_back(cur);
+      return out;
+    };
+    auto sorted_unique = [](std::vector<std::string> v) {
+      std::sort(v.begin(), v.end());
+      v.erase(std::unique(v.begin(), v.end()), v.end());
+      return v;
+    };
+    auto vec_subset = [](const std::vector<std::string>& a,
+                         const std::vector<std::string>& b) {
+      for (const auto& x : a)
+        if (std::find(b.begin(), b.end(), x) == b.end()) return false;
+      return true;
+    };
+    auto vec_minus = [](const std::vector<std::string>& a,
+                        const std::vector<std::string>& b) {
+      std::vector<std::string> out;
+      for (const auto& x : a)
+        if (std::find(b.begin(), b.end(), x) == b.end()) out.push_back(x);
+      return out;
+    };
+    auto join_names = [](const std::vector<std::string>& v, size_t cap) {
+      std::string out;
+      size_t n = 0;
+      for (const auto& x : v) {
+        if (n >= cap) { out += ", ..."; break; }
+        if (n != 0) out += ", ";
+        out += x;
+        ++n;
+      }
+      if (v.empty()) out = "(none)";
+      return out;
+    };
+    struct VlPhdr { std::string type; std::string flags; std::string align; };
+    struct VlSection { std::string name; std::string type; uint64_t size = 0; };
+    struct VlDynSym {
+      std::string name; std::string base; int bind = 0;
+      std::string vis; std::string ndx;
+    };
+    struct VlReloc { std::string type; std::string name; };
+    struct VlObs {
+      std::vector<VlPhdr> phdrs;
+      std::vector<std::vector<std::string>> segmap;  // by segment number
+      std::vector<VlSection> sections;
+      std::vector<std::pair<std::string, std::string>> dyn;  // (tag, rest)
+      std::vector<std::string> needed;
+      std::vector<VlDynSym> dynsym;
+      std::vector<VlReloc> rela;
+      size_t fdes = 0;
+    };
+    auto parse_phdrs = [&](const std::string& text) {
+      // `readelf -l -W` prints one line per header: Type Offset
+      // VirtAddr PhysAddr FileSiz MemSiz Flg Align (the NULL header has
+      // no flags token, so 7 tokens, not 8).
+      std::vector<VlPhdr> out;
+      static const std::vector<std::string> kTypes = {
+          "PHDR", "LOAD", "DYNAMIC", "GNU_RELRO", "GNU_EH_FRAME",
+          "GNU_STACK", "NOTE", "NULL", "INTERP", "TLS"};
+      for (const std::string& line : split_lines(text)) {
+        if (line.find("Section to Segment mapping:") != std::string::npos)
+          break;
+        std::vector<std::string> t = split_ws(line);
+        if (t.size() < 7) continue;
+        bool is_type = false;
+        for (const auto& k : kTypes)
+          if (t[0] == k) { is_type = true; break; }
+        if (!is_type) continue;
+        VlPhdr p;
+        p.type = t[0];
+        p.align = t.back();
+        std::string fl;
+        for (size_t i = 6; i + 1 < t.size(); ++i) {
+          if (!fl.empty()) fl += " ";
+          fl += t[i];
+        }
+        p.flags = fl;
+        out.push_back(p);
+      }
+      return out;
+    };
+    auto parse_seg_map = [&](const std::string& text) {
+      std::vector<std::vector<std::string>> out;
+      bool in_map = false;
+      for (const std::string& line : split_lines(text)) {
+        if (line.find("Section to Segment mapping:") != std::string::npos) {
+          in_map = true;
+          continue;
+        }
+        if (!in_map) continue;
+        std::vector<std::string> t = split_ws(line);
+        if (t.empty()) continue;
+        if (t[0] == "Segment") continue;  // "Segment Sections..." header
+        if (t[0].size() != 2 || t[0][0] < '0' || t[0][0] > '9' ||
+            t[0][1] < '0' || t[0][1] > '9')
+          break;
+        size_t seg = static_cast<size_t>(std::stoi(t[0]));
+        if (out.size() <= seg) out.resize(seg + 1);
+        out[seg].assign(t.begin() + 1, t.end());
+      }
+      return out;
+    };
+    auto parse_dyn = [&](const std::string& text) {
+      std::vector<std::pair<std::string, std::string>> out;
+      for (const std::string& line : split_lines(text)) {
+        size_t a = line.find('(');
+        size_t b = line.find(')', a);
+        if (a == std::string::npos || b == std::string::npos) continue;
+        std::string tag = line.substr(a + 1, b - a - 1);
+        std::string rest = line.substr(b + 1);
+        size_t s = rest.find_first_not_of(" \t");
+        if (s != std::string::npos) rest = rest.substr(s);
+        out.push_back({tag, rest});
+      }
+      return out;
+    };
+    auto parse_dynsym = [&](const std::string& text) {
+      std::vector<VlDynSym> out;
+      for (const std::string& line : split_lines(text)) {
+        std::vector<std::string> t = split_ws(line);
+        if (t.size() < 8) continue;
+        if (t[0].empty() || t[0].back() != ':') continue;
+        bool num = true;
+        for (size_t i = 0; i + 1 < t[0].size(); ++i)
+          if (t[0][i] < '0' || t[0][i] > '9') num = false;
+        if (!num) continue;
+        VlDynSym e;
+        e.bind = (t[4] == "GLOBAL") ? 1 : (t[4] == "WEAK") ? 2 : 0;
+        e.vis = t[5];
+        e.ndx = t[6];
+        e.name = t[7];
+        size_t at = e.name.find('@');
+        e.base = (at == std::string::npos) ? e.name : e.name.substr(0, at);
+        out.push_back(e);
+      }
+      return out;
+    };
+    auto parse_rela = [&](const std::string& text) {
+      std::vector<VlReloc> out;
+      for (const std::string& line : split_lines(text)) {
+        if (line.find("R_AARCH64_") == std::string::npos) continue;
+        std::vector<std::string> t = split_ws(line);
+        if (t.size() < 3) continue;
+        VlReloc r;
+        r.type = t[2];
+        r.name = t.size() > 4 ? t[4] : "";
+        size_t at = r.name.find('@');
+        if (at != std::string::npos) r.name = r.name.substr(0, at);
+        out.push_back(r);
+      }
+      return out;
+    };
+    auto parse_sections = [&](const std::string& text) {
+      std::vector<VlSection> out;
+      for (const std::string& line : split_lines(text)) {
+        size_t b = line.find('[');
+        size_t e = line.find(']', b);
+        if (b == std::string::npos || e == std::string::npos) continue;
+        std::vector<std::string> t = split_ws(line.substr(e + 1));
+        if (t.size() < 5) continue;
+        if (t[0].empty() || t[0][0] != '.') continue;
+        VlSection s;
+        s.name = t[0];
+        s.type = t[1];
+        s.size = std::stoull(t[4], nullptr, 16);
+        out.push_back(s);
+      }
+      return out;
+    };
+    auto fde_count = [&](const std::string& path) {
+      std::string txt = readelf_text(path, "--debug-dump=frames-interp");
+      size_t n = 0, pos = 0;
+      const std::string needle = "FDE cie=";
+      while ((pos = txt.find(needle, pos)) != std::string::npos) {
+        ++n;
+        pos += needle.size();
+      }
+      return n;
+    };
+    auto diag_has = [](const Diagnostics& d, const std::string& code,
+                       const std::string& fragment) {
+      for (const auto& item : d.items())
+        if (item.code == code &&
+            item.message.find(fragment) != std::string::npos)
+          return true;
+      return false;
+    };
+
+    // (a) Setup: env save, NDK discovery, inputs, system symbol list.
+    std::string save_rt_dir = save_var("TIEDIRECT_RUNTIME_DIR");
+    std::string save_rt_o = save_var("TIEDIRECT_RUNTIME_O");
+    std::string save_rt_a = save_var("TIEDIRECT_RT_BUILTINS_A");
+    std::string save_rt_c = save_var("TIEDIRECT_RUNTIME_C");
+    fs::path repo = fixtures.parent_path().parent_path().parent_path();
+    fs::path rt_dir = repo / "src/runtime";
+    std::string ndk = FindAndroidNdk();
+    bool have_ndk = !ndk.empty();
+    Check(have_ndk, "vl1: NDK r27c found for dual-link对照");
+    std::string clang, llvm_strip;
+    if (have_ndk) {
+      fs::path bin =
+          fs::path(ndk) / "toolchains/llvm/prebuilt/linux-x86_64/bin";
+      clang = (bin / "aarch64-linux-android26-clang").string();
+      llvm_strip = (bin / "llvm-strip").string();
+      Check(fs::exists(clang) && fs::exists(llvm_strip),
+            "vl1: NDK clang26 + llvm-strip present");
+    }
+    std::string rt_c = (fixtures / "td_runtime.c").string();
+    std::string rt_o_path = (tmp / "l32-rt.o").string();
+    Check(CompileFixture(rt_c, rt_o_path),
+          "vl1: compile fixture runtime .o");
+    std::vector<uint8_t> rt_obj;
+    Check(ReadFileBytes(rt_o_path, &rt_obj),
+          "vl1: read fixture runtime .o");
+    Check(!app_obj.empty() && elf_machine(app_obj) == 183,
+          "vl1: app.o available (AArch64, §8-10)");
+    SystemSymbolList sys_list;
+    {
+      Diagnostics dsys;
+      Check(LoadSystemSymbolList(&sys_list, dsys) && !dsys.has_errors(),
+            "vl1: load system symbol list");
+    }
+    auto in_sys_list = [&](const std::string& name) {
+      return sys_list.provider.Lookup(name) != nullptr;
+    };
+
+    // The shared equivalence checker: parses every readelf view of one
+    // .so and asserts §2.2 E-1..E-14 against that linker's decided
+    // 口径. Returns how many E-items it asserted (V-L-2 coverage: 14).
+    // kind-specific expectations are the decided ones (E-4/E-5/E-9/
+    // E-10/E-11); everything else is asserted identically for both
+    // products — that is the "new check" V-L-2 runs over the old NDK
+    // product. FDE counts are recorded, not asserted equal (same inputs
+    // should give the same FDEs, but the count is a derived number, not
+    // a口径 item; the table prints both).
+    enum class VlKind { kNdk, kSelf };
+    auto check_equiv = [&](const std::string& path,
+                           const std::vector<uint8_t>& bytes, VlKind kind,
+                           VlObs* obs) {
+      const std::string tag = kind == VlKind::kNdk ? "ndk" : "self";
+      int checked = 0;
+      std::string h_txt = readelf_text(path, "-h");
+      std::string l_txt = readelf_text(path, "-l -W");
+      std::string d_txt = readelf_text(path, "-d -W");
+      std::string s_txt = readelf_text(path, "-S -W");
+      std::string y_txt = readelf_text(path, "--dyn-syms -W");
+      std::string r_txt = readelf_text(path, "-r -W");
+      obs->phdrs = parse_phdrs(l_txt);
+      obs->segmap = parse_seg_map(l_txt);
+      obs->sections = parse_sections(s_txt);
+      obs->dyn = parse_dyn(d_txt);
+      obs->needed = elf_needed_libraries(bytes);
+      obs->dynsym = parse_dynsym(y_txt);
+      obs->rela = parse_rela(r_txt);
+      obs->fdes = fde_count(path);
+      auto sec_size = [&](const std::string& n) -> uint64_t {
+        for (const auto& s : obs->sections)
+          if (s.name == n) return s.size;
+        return 0;
+      };
+      auto has_sec = [&](const std::string& n) {
+        for (const auto& s : obs->sections)
+          if (s.name == n) return true;
+        return false;
+      };
+      auto dyn_has = [&](const std::string& t) {
+        for (const auto& kv : obs->dyn)
+          if (kv.first == t) return true;
+        return false;
+      };
+      auto seg_secs = [&](size_t seg) {
+        if (seg < obs->segmap.size()) return obs->segmap[seg];
+        return std::vector<std::string>{};
+      };
+      // E-1: file type.
+      {
+        ++checked;
+        Check(elf_machine(bytes) == 183 &&
+                  h_txt.find("DYN (Shared object file)") !=
+                      std::string::npos &&
+                  h_txt.find("Machine:") != std::string::npos &&
+                  h_txt.find("AArch64") != std::string::npos &&
+                  h_txt.find("Entry point address:               0x0") !=
+                      std::string::npos,
+              "vl1: E-1 " + tag + " ET_DYN/AArch64/entry 0");
+      }
+      // E-2: program headers (fixture: 9, not the design baseline's 10 —
+      // the baseline bridge2-demo has non-empty .data/.bss, i.e. a 4th
+      // LOAD with content; the fixture's .data/.bss are empty).
+      {
+        ++checked;
+        int loads = 0, nulls = 0;
+        bool has_phdr = false, has_dyn = false, has_relro = false,
+             has_eh = false, has_stack = false, has_note = false;
+        for (const auto& p : obs->phdrs) {
+          if (p.type == "LOAD") ++loads;
+          if (p.type == "NULL") ++nulls;
+          if (p.type == "PHDR") has_phdr = true;
+          if (p.type == "DYNAMIC") has_dyn = true;
+          if (p.type == "GNU_RELRO") has_relro = true;
+          if (p.type == "GNU_EH_FRAME") has_eh = true;
+          if (p.type == "GNU_STACK") has_stack = true;
+          if (p.type == "NOTE") has_note = true;
+        }
+        Check(obs->phdrs.size() == 9 && loads == 3 && has_phdr && has_dyn &&
+                  has_relro && has_eh && has_stack,
+              "vl1: E-2 " + tag +
+                  " 9 phdrs, 3 LOAD + PHDR/DYNAMIC/RELRO/EH_FRAME/STACK");
+        if (kind == VlKind::kNdk)
+          Check(has_note && nulls == 0,
+                "vl1: E-2 ndk has NOTE, no PT_NULL");
+        else
+          Check(!has_note && nulls == 1,
+                "vl1: E-2 self no NOTE, 4th LOAD is PT_NULL (empty "
+                ".data/.bss)");
+      }
+      // E-3: section-to-segment grouping (common sections; extras are
+      // cross-checked after both runs).
+      {
+        ++checked;
+        Check(vec_subset(std::vector<std::string>{".text", ".plt"},
+                         seg_secs(2)),
+              "vl1: E-3 " + tag + " LOAD R E holds .text + .plt");
+        Check(vec_subset(std::vector<std::string>{".dynamic", ".got.plt",
+                                                  ".relro_padding"},
+                         seg_secs(3)),
+              "vl1: E-3 " + tag +
+                  " LOAD RW holds .dynamic + .got.plt + .relro_padding");
+        Check(vec_subset(std::vector<std::string>{
+                             ".dynsym", ".gnu.hash", ".dynstr", ".rodata",
+                             ".eh_frame_hdr", ".eh_frame"},
+                         seg_secs(1)),
+              "vl1: E-3 " + tag +
+                  " LOAD R holds dynsym/hash/dynstr/rodata/eh_frame(_hdr)");
+      }
+      // E-4: dynamic segment tag kinds.
+      {
+        ++checked;
+        Check(!dyn_has("SONAME"), "vl1: E-4 " + tag + " no SONAME");
+        bool bind_now = false, now = false;
+        for (const auto& kv : obs->dyn) {
+          if (kv.first == "FLAGS" &&
+              kv.second.find("BIND_NOW") != std::string::npos)
+            bind_now = true;
+          if (kv.first == "FLAGS_1" &&
+              kv.second.find("NOW") != std::string::npos)
+            now = true;
+        }
+        Check(bind_now && now,
+              "vl1: E-4 " + tag + " BIND_NOW + FLAGS_1 NOW");
+        Check(dyn_has("SYMTAB") && dyn_has("SYMENT") && dyn_has("STRTAB") &&
+                  dyn_has("STRSZ") && dyn_has("GNU_HASH"),
+              "vl1: E-4 " + tag + " SYMTAB/SYMENT/STRTAB/STRSZ/GNU_HASH");
+        Check(dyn_has("JMPREL") && dyn_has("PLTRELSZ") &&
+                  dyn_has("PLTGOT") && dyn_has("PLTREL"),
+              "vl1: E-4 " + tag + " JMPREL/PLTRELSZ/PLTGOT/PLTREL");
+        if (kind == VlKind::kNdk) {
+          Check(dyn_has("VERSYM") && dyn_has("VERNEED") &&
+                    dyn_has("VERNEEDNUM"),
+                "vl1: E-4 ndk has VERSYM/VERNEED/VERNEEDNUM (lld)");
+          Check(dyn_has("RELA") && dyn_has("RELASZ") &&
+                    dyn_has("RELAENT") && dyn_has("RELACOUNT"),
+                "vl1: E-4 ndk has RELA* (3 RELATIVE from crtbegin)");
+          Check(dyn_has("FINI_ARRAY") && dyn_has("FINI_ARRAYSZ"),
+                "vl1: E-4 ndk has FINI_ARRAY* (crtbegin)");
+          Check(!dyn_has("INIT_ARRAY"),
+                "vl1: E-4 ndk no INIT_ARRAY (fixture pulls no "
+                "compiler-rt init)");
+        } else {
+          Check(!dyn_has("VERSYM") && !dyn_has("VERNEED") &&
+                    !dyn_has("VERNEEDNUM"),
+                "vl1: E-4 self no VERSYM/VERNEED (S4-L-9 omission, T2 "
+                "pending)");
+          Check(!dyn_has("RELA") && !dyn_has("FINI_ARRAY") &&
+                    !dyn_has("INIT_ARRAY"),
+                "vl1: E-4 self no RELA*/FINI*/INIT* (no crtbegin/"
+                "compiler-rt, T1 pending)");
+        }
+      }
+      // E-5: DT_NEEDED.
+      {
+        ++checked;
+        if (kind == VlKind::kNdk)
+          Check(obs->needed == std::vector<std::string>{"liblog.so",
+                                                        "libandroid.so",
+                                                        "libdl.so",
+                                                        "libc.so"},
+                "vl1: E-5 ndk NEEDED is [log, android, dl, libc] "
+                "(driver defaults)");
+        else
+          Check(obs->needed == std::vector<std::string>{"libc.so"},
+                "vl1: E-5 self NEEDED is [libc] only (reference-driven, "
+                "§5.4)");
+      }
+      // E-6: relocation type set (counts are NOT asserted equal: the
+      // NDK side carries crtbegin's 3 RELATIVE + 3 extra JUMP_SLOTs).
+      {
+        ++checked;
+        std::vector<std::string> types;
+        for (const auto& r : obs->rela) types.push_back(r.type);
+        std::vector<std::string> uniq = sorted_unique(types);
+        Check(vec_subset(uniq, std::vector<std::string>{
+                                   "R_AARCH64_RELATIVE",
+                                   "R_AARCH64_JUMP_SLOT",
+                                   "R_AARCH64_ABS64", "R_AARCH64_GLOB_DAT"}),
+              "vl1: E-6 " + tag +
+                  " reloc types within {RELATIVE, JUMP_SLOT, ABS64, "
+                  "GLOB_DAT}");
+        std::vector<std::string> js;
+        for (const auto& r : obs->rela)
+          if (r.type == "R_AARCH64_JUMP_SLOT") js.push_back(r.name);
+        if (kind == VlKind::kNdk)
+          Check(sorted_unique(js) ==
+                    sorted_unique(std::vector<std::string>{
+                        "__cxa_finalize", "__cxa_atexit",
+                        "__register_atfork", "td_print", "strlen"}),
+                "vl1: E-6 ndk JUMP_SLOT set (strlen + td_print + 3 "
+                "crtbegin imports)");
+        else
+          Check(sorted_unique(js) ==
+                    sorted_unique(
+                        std::vector<std::string>{"strlen", "td_print"}),
+                "vl1: E-6 self JUMP_SLOT set is {strlen, td_print} "
+                "(defined preemptible target gets a PLT stub, like lld)");
+      }
+      // E-7: undefined symbols (base names; version suffix stripped).
+      {
+        ++checked;
+        std::vector<std::string> und, weak_und;
+        for (const auto& s : obs->dynsym) {
+          if (s.ndx != "UND") continue;
+          und.push_back(s.base);
+          if (s.bind == 2) weak_und.push_back(s.base);
+        }
+        if (kind == VlKind::kNdk)
+          Check(sorted_unique(und) ==
+                    sorted_unique(std::vector<std::string>{
+                        "__cxa_finalize", "__cxa_atexit",
+                        "__register_atfork", "strlen"}),
+                "vl1: E-7 ndk UND set (strlen + 3 crtbegin imports)");
+        else
+          Check(und == std::vector<std::string>{"strlen"},
+                "vl1: E-7 self UND set is {strlen} (no crtbegin)");
+        bool all_resolvable = true;
+        for (const auto& u : und)
+          if (!in_sys_list(u)) all_resolvable = false;
+        Check(all_resolvable,
+              "vl1: E-7 " + tag + " every UND resolves via the system "
+                                  "symbol list");
+        Check(weak_und.empty(),
+              "vl1: E-7 " + tag + " no weak UNDs in the fixture .so");
+      }
+      // E-8: exported (defined) symbols — identical inputs, GC off, so
+      // the sets must be exactly equal here.
+      {
+        ++checked;
+        std::vector<std::string> def;
+        for (const auto& s : obs->dynsym)
+          if (s.ndx != "UND") def.push_back(s.base);
+        Check(sorted_unique(def) ==
+                  sorted_unique(std::vector<std::string>{
+                      "ANativeActivity_onCreate", "td_print"}),
+              "vl1: E-8 " + tag +
+                  " DEF set is {ANativeActivity_onCreate, td_print}");
+      }
+      // E-9: .note.android.ident (S4-L-9: self omits it first round).
+      {
+        ++checked;
+        if (kind == VlKind::kNdk) {
+          // `readelf -n` prints the note payload as hex bytes, so
+          // "r27c" appears as "72 32 37 63", not as ASCII.
+          std::string n_txt = readelf_text(path, "-n");
+          Check(has_sec(".note.android.ident") &&
+                    n_txt.find("NT_VERSION") != std::string::npos &&
+                    n_txt.find("72 32 37 63") != std::string::npos,
+                "vl1: E-9 ndk has .note.android.ident (NT_VERSION, r27c)");
+        } else
+          Check(!has_sec(".note.android.ident"),
+                "vl1: E-9 self has no .note.android.ident (S4-L-9 "
+                "omission, T2 pending)");
+      }
+      // E-10: LOAD segment alignment (decided: NDK default 4KB, self
+      // first round 16KB, L-0 ⑤ / T3 pending for the 16KB choice).
+      {
+        ++checked;
+        bool ok = true;
+        const std::string want =
+            kind == VlKind::kNdk ? "0x1000" : "0x4000";
+        for (const auto& p : obs->phdrs)
+          if (p.type == "LOAD" && p.align != want) ok = false;
+        Check(ok, "vl1: E-10 " + tag + " all LOADs align " + want);
+      }
+      // E-11: .init_array / .fini_array.
+      {
+        ++checked;
+        if (kind == VlKind::kNdk) {
+          Check(has_sec(".fini_array") && sec_size(".fini_array") == 16,
+                "vl1: E-11 ndk .fini_array is 16 bytes (2 entries, "
+                "crtbegin)");
+          Check(!has_sec(".init_array"),
+                "vl1: E-11 ndk no .init_array (fixture pulls no "
+                "compiler-rt init; the design baseline's 2 init entries "
+                "come from aarch64.c.o)");
+        } else {
+          Check(!has_sec(".fini_array") && !has_sec(".init_array"),
+                "vl1: E-11 self has no init/fini arrays (no crtbegin/"
+                "compiler-rt, T1 pending)");
+        }
+      }
+      // E-12: .eh_frame / .eh_frame_hdr + GNU_EH_FRAME.
+      {
+        ++checked;
+        bool has_eh_phdr = false;
+        for (const auto& p : obs->phdrs)
+          if (p.type == "GNU_EH_FRAME") has_eh_phdr = true;
+        Check(has_sec(".eh_frame") && has_sec(".eh_frame_hdr") &&
+                  has_eh_phdr && obs->fdes > 0,
+              "vl1: E-12 " + tag +
+                  " .eh_frame + .eh_frame_hdr + GNU_EH_FRAME, FDEs > 0");
+      }
+      // E-13: .comment merged from the inputs.
+      {
+        ++checked;
+        Check(has_sec(".comment") &&
+                  readelf_text(path, "-p .comment").find("GCC") !=
+                      std::string::npos,
+              "vl1: E-13 " + tag + " .comment present (GCC marker merged)");
+      }
+      // E-14: .symtab follows the strip flag (strip=false here, so it
+      // must be present; the strip=true half is checked in (f), and the
+      // .debug_* half is covered by §27 + §31(h)).
+      {
+        ++checked;
+        Check(has_sec(".symtab"),
+              "vl1: E-14 " + tag + " .symtab present (strip=false)");
+      }
+      return checked;
+    };
+
+    // (b) Tight对照 builds: NDK driver vs self-linker, same .o inputs.
+    std::vector<uint8_t> ndk_so;
+    if (have_ndk && !app_obj.empty() && !rt_obj.empty()) {
+      LinkerConfig cfg;
+      cfg.runtime_c_path = rt_c;
+      cfg.cc = clang;
+      cfg.strip_cmd = llvm_strip;
+      LinkOptions opts;
+      Diagnostics d;
+      ndk_so = link_objects({app_obj}, cfg, opts, d);
+      Check(!ndk_so.empty() && !d.has_errors(),
+            "vl1: NDK links fixture inputs");
+      if (!ndk_so.empty())
+        Check(WriteFileBytes((tmp / "l32-ndk.so").string(), ndk_so),
+              "vl1: write l32-ndk.so");
+    }
+    std::vector<uint8_t> self_so;
+    {
+      LinkInput in;
+      in.objects = {app_obj, rt_obj};
+      in.sys_syms = sys_list.provider;
+      LinkResult lr;
+      Diagnostics dl;
+      bool ok = !app_obj.empty() && !rt_obj.empty() &&
+                LinkObjects(in, &lr, &dl) && !dl.has_errors();
+      Check(ok, "vl1: self-link resolves fixture inputs");
+      SoWriterOptions so_opts;
+      WrittenSo wso;
+      Diagnostics dw;
+      ok = ok && WriteSharedObject(lr, so_opts, &wso, &dw) &&
+           !dw.has_errors();
+      Check(ok, "vl1: self-link writes fixture .so");
+      if (ok) {
+        self_so = wso.bytes;
+        Check(WriteFileBytes((tmp / "l32-self.so").string(), self_so),
+              "vl1: write l32-self.so");
+      }
+    }
+    // Run the checklist over both products.
+    VlObs obs_ndk, obs_self;
+    int checked_ndk = 0, checked_self = 0;
+    if (!ndk_so.empty())
+      checked_ndk =
+          check_equiv((tmp / "l32-ndk.so").string(), ndk_so, VlKind::kNdk,
+                      &obs_ndk);
+    else
+      Check(false, "vl1: NDK .so missing, E-1..E-14 skipped for ndk");
+    if (!self_so.empty())
+      checked_self = check_equiv((tmp / "l32-self.so").string(), self_so,
+                                 VlKind::kSelf, &obs_self);
+    else
+      Check(false, "vl1: self .so missing, E-1..E-14 skipped for self");
+    // Cross-product differences (the (a) list): every extra section /
+    // tag / reloc on either side must be inside the allowed sets.
+    if (!ndk_so.empty() && !self_so.empty()) {
+      auto ndk_secs = [&]() {
+        std::vector<std::string> v;
+        for (const auto& s : obs_ndk.sections) v.push_back(s.name);
+        return v;
+      };
+      auto self_secs = [&]() {
+        std::vector<std::string> v;
+        for (const auto& s : obs_self.sections) v.push_back(s.name);
+        return v;
+      };
+      Check(vec_subset(vec_minus(ndk_secs(), self_secs()),
+                       std::vector<std::string>{
+                           ".note.android.ident", ".gnu.version",
+                           ".gnu.version_r", ".rela.dyn", ".fini_array",
+                           ".data.rel.ro", ".data", ".bss"}),
+            "vl1: ndk-only sections are the allowed set (note/version/"
+            "rela.dyn/fini/data.rel.ro/empty .data/.bss)");
+      Check(vec_subset(vec_minus(self_secs(), ndk_secs()),
+                       std::vector<std::string>{".note.GNU-stack"}),
+            "vl1: self-only sections are the allowed set "
+            "(.note.GNU-stack carried through, lld drops it)");
+      auto ndk_tags = [&]() {
+        std::vector<std::string> v;
+        for (const auto& kv : obs_ndk.dyn) v.push_back(kv.first);
+        return v;
+      };
+      auto self_tags = [&]() {
+        std::vector<std::string> v;
+        for (const auto& kv : obs_self.dyn) v.push_back(kv.first);
+        return v;
+      };
+      Check(vec_subset(vec_minus(ndk_tags(), self_tags()),
+                       std::vector<std::string>{
+                           "VERSYM", "VERNEED", "VERNEEDNUM", "RELA",
+                           "RELASZ", "RELAENT", "RELACOUNT", "FINI_ARRAY",
+                           "FINI_ARRAYSZ"}),
+            "vl1: ndk-only dynamic tags are the allowed set (version/"
+            "RELA*/FINI*)");
+      Check(vec_minus(self_tags(), ndk_tags()).empty(),
+            "vl1: self has no dynamic tag kinds beyond the NDK set");
+      // Segment-group extras: LOAD R / LOAD RW differences are exactly
+      // the note/version/rela.dyn and fini/data.rel.ro sections.
+      auto seg1_ndk = obs_ndk.segmap.size() > 1 ? obs_ndk.segmap[1]
+                                                : std::vector<std::string>{};
+      auto seg1_self = obs_self.segmap.size() > 1 ? obs_self.segmap[1]
+                                                  : std::vector<std::string>{};
+      Check(vec_subset(vec_minus(seg1_ndk, seg1_self),
+                       std::vector<std::string>{".note.android.ident",
+                                                ".gnu.version",
+                                                ".gnu.version_r",
+                                                ".rela.dyn"}),
+            "vl1: LOAD R extras (ndk) are note/version/rela.dyn only");
+      Check(vec_minus(seg1_self, seg1_ndk).empty(),
+            "vl1: LOAD R extras (self): none");
+      auto seg3_ndk = obs_ndk.segmap.size() > 3 ? obs_ndk.segmap[3]
+                                                : std::vector<std::string>{};
+      auto seg3_self = obs_self.segmap.size() > 3 ? obs_self.segmap[3]
+                                                  : std::vector<std::string>{};
+      Check(vec_subset(vec_minus(seg3_ndk, seg3_self),
+                       std::vector<std::string>{
+                           ".data.rel.ro", ".fini_array", ".data", ".bss"}),
+            "vl1: LOAD RW extras (ndk) are data.rel.ro/fini/data/bss "
+            "only");
+      Check(vec_minus(seg3_self, seg3_ndk).empty(),
+            "vl1: LOAD RW extras (self): none");
+      auto seg2_ndk = obs_ndk.segmap.size() > 2 ? obs_ndk.segmap[2]
+                                                : std::vector<std::string>{};
+      auto seg2_self = obs_self.segmap.size() > 2 ? obs_self.segmap[2]
+                                                  : std::vector<std::string>{};
+      Check(sorted_unique(seg2_ndk) == sorted_unique(seg2_self),
+            "vl1: LOAD R E section sets are identical");
+      // The对照 table (values, not verdicts — the Checks above are the
+      // verdicts). Classifications: (a) the allowed sets just checked;
+      // (b) HIDDEN/WEAK/GOT/GC are recorded in (c)/(d), not here;
+      // (c) must-fix: none observed if every Check above passed.
+      auto rela_count = [&](const VlObs& o, const std::string& t) {
+        size_t n = 0;
+        for (const auto& r : o.rela)
+          if (r.type == t) ++n;
+        return n;
+      };
+      printf("  vl1: table ndk/self: size %zu/%zu, phdrs %zu/%zu, LOAD "
+             "align %s/%s, NEEDED %zu/%zu, dynsym %zu/%zu (def %zu/%zu, "
+             "und %zu/%zu), rela %zu/%zu (RELATIVE %zu/%zu, JUMP_SLOT "
+             "%zu/%zu, ABS64 %zu/%zu, GLOB_DAT %zu/%zu), FDE %zu/%zu, "
+             "note %d/%d, .symtab %d/%d\n",
+             ndk_so.size(), self_so.size(), obs_ndk.phdrs.size(),
+             obs_self.phdrs.size(),
+             obs_ndk.phdrs.size() > 1 ? obs_ndk.phdrs[1].align.c_str()
+                                      : "?",
+             obs_self.phdrs.size() > 1 ? obs_self.phdrs[1].align.c_str()
+                                       : "?",
+             obs_ndk.needed.size(), obs_self.needed.size(),
+             obs_ndk.dynsym.size(), obs_self.dynsym.size(),
+             [&]() {
+               size_t n = 0;
+               for (const auto& s : obs_ndk.dynsym)
+                 if (s.ndx != "UND") ++n;
+               return n;
+             }(),
+             [&]() {
+               size_t n = 0;
+               for (const auto& s : obs_self.dynsym)
+                 if (s.ndx != "UND") ++n;
+               return n;
+             }(),
+             [&]() {
+               size_t n = 0;
+               for (const auto& s : obs_ndk.dynsym)
+                 if (s.ndx == "UND") ++n;
+               return n;
+             }(),
+             [&]() {
+               size_t n = 0;
+               for (const auto& s : obs_self.dynsym)
+                 if (s.ndx == "UND") ++n;
+               return n;
+             }(),
+             obs_ndk.rela.size(), obs_self.rela.size(),
+             rela_count(obs_ndk, "R_AARCH64_RELATIVE"),
+             rela_count(obs_self, "R_AARCH64_RELATIVE"),
+             rela_count(obs_ndk, "R_AARCH64_JUMP_SLOT"),
+             rela_count(obs_self, "R_AARCH64_JUMP_SLOT"),
+             rela_count(obs_ndk, "R_AARCH64_ABS64"),
+             rela_count(obs_self, "R_AARCH64_ABS64"),
+             rela_count(obs_ndk, "R_AARCH64_GLOB_DAT"),
+             rela_count(obs_self, "R_AARCH64_GLOB_DAT"), obs_ndk.fdes,
+             obs_self.fdes,
+             [&]() {
+               for (const auto& s : obs_ndk.sections)
+                 if (s.name == ".note.android.ident") return 1;
+               return 0;
+             }(),
+             [&]() {
+               for (const auto& s : obs_self.sections)
+                 if (s.name == ".note.android.ident") return 1;
+               return 0;
+             }(),
+             [&]() {
+               for (const auto& s : obs_ndk.sections)
+                 if (s.name == ".symtab") return 1;
+               return 0;
+             }(),
+             [&]() {
+               for (const auto& s : obs_self.sections)
+                 if (s.name == ".symtab") return 1;
+               return 0;
+             }());
+    }
+    // (c) Seam-level对照: the production paths (TIEDIRECT_RUNTIME_C
+    // NDK escape hatch vs TIEDIRECT_RUNTIME_DIR prebuilt .o) over the
+    // §31-shaped app object (entry + the 30 __td_* data symbols the
+    // shipped runtime needs). Structural items only — the runtimes
+    // differ (fixture .c vs shipped .o), so export/reloc sets are
+    // compared as subset relations, never as equalities. The (b)
+    // recordings live here: HIDDEN names in .dynsym, WEAK UND dups,
+    // GOT sizes — printed, never asserted on the self side (the two
+    // rulings were pending when this test was written).
+    auto make_obj = [](std::vector<ElfSection> secs,
+                       std::vector<ElfSymbol> syms) {
+      return write_elf_object(secs, syms);
+    };
+    auto func_sym = [](const std::string& name, const std::string& sec,
+                       uint8_t bind = kStbGlobal) {
+      return ElfSymbol{name, bind, kSttFunc, sec, 0, 8};
+    };
+    auto obj_sym = [](const std::string& name, const std::string& sec,
+                      uint64_t off = 0, uint8_t bind = kStbGlobal) {
+      return ElfSymbol{name, bind, kSttObject, sec, off, 8};
+    };
+    auto td_app_obj = [&](const std::string& callee) {
+      ElfSection text_main;
+      text_main.name = ".text.main";
+      text_main.type = kShtProgbits;
+      text_main.flags = kShfAlloc | kShfExecinstr;
+      text_main.align = 4;
+      text_main.data = {0x00, 0x00, 0x00, 0x94,  // BL callee
+                        0xC0, 0x03, 0x5F, 0xD6};  // ret
+      text_main.relocs = {{0, kRelocCall26, callee, "", 0}};
+      ElfSection data_td;
+      data_td.name = ".data.td";
+      data_td.type = kShtProgbits;
+      data_td.flags = kShfAlloc | kShfWrite;
+      data_td.align = 8;
+      data_td.data = std::vector<uint8_t>(30 * 8, 0);
+      std::vector<std::string> td_names;
+      for (int i = 0; i < 13; ++i)
+        td_names.push_back("__td_jni_class_" + std::to_string(i));
+      for (int i = 0; i < 13; ++i)
+        td_names.push_back("__td_jni_method_" + std::to_string(i));
+      td_names.push_back("__td_js_method_count");
+      td_names.push_back("__td_js_methods");
+      td_names.push_back("__td_string_table");
+      td_names.push_back("__td_string_table_count");
+      std::vector<ElfSymbol> syms;
+      syms.push_back(func_sym("ANativeActivity_onCreate", ".text.main"));
+      syms.push_back(
+          ElfSymbol{callee, kStbGlobal, kSttNotype, "", 0, 0});
+      for (size_t i = 0; i < td_names.size(); ++i)
+        syms.push_back(obj_sym(td_names[i], ".data.td", i * 8));
+      return make_obj({text_main, data_td}, syms);
+    };
+    std::vector<uint8_t> td_app = td_app_obj("td_print");
+    std::vector<uint8_t> ndk_seam, self_seam;
+    if (have_ndk) {
+      setenv("TIEDIRECT_RUNTIME_C", rt_c.c_str(), 1);
+      unsetenv("TIEDIRECT_RUNTIME_DIR");
+      unsetenv("TIEDIRECT_RUNTIME_O");
+      unsetenv("TIEDIRECT_RT_BUILTINS_A");
+      Diagnostics d;
+      LinkOptions opts;
+      ndk_seam = linkObjectsToSharedLibrary({td_app}, opts, d);
+      Check(!ndk_seam.empty() && !d.has_errors(),
+            "vl1: (c) NDK seam links §31-shaped app object");
+      unsetenv("TIEDIRECT_RUNTIME_C");
+      if (!ndk_seam.empty())
+        Check(WriteFileBytes((tmp / "l32-ndk-seam.so").string(), ndk_seam),
+              "vl1: (c) write l32-ndk-seam.so");
+    }
+    {
+      setenv("TIEDIRECT_RUNTIME_DIR", rt_dir.string().c_str(), 1);
+      unsetenv("TIEDIRECT_RUNTIME_C");
+      unsetenv("TIEDIRECT_RUNTIME_O");
+      unsetenv("TIEDIRECT_RT_BUILTINS_A");
+      Diagnostics d;
+      LinkOptions opts;
+      self_seam = linkObjectsToSharedLibrary({td_app}, opts, d);
+      Check(!self_seam.empty() && !d.has_errors(),
+            "vl1: (c) self seam links §31-shaped app object");
+      if (!self_seam.empty())
+        Check(WriteFileBytes((tmp / "l32-self-seam.so").string(), self_seam),
+              "vl1: (c) write l32-self-seam.so");
+    }
+    if (!ndk_seam.empty() && !self_seam.empty()) {
+      Check(elf_machine(ndk_seam) == 183 &&
+                elf_has_symbol(ndk_seam, "ANativeActivity_onCreate") &&
+                elf_machine(self_seam) == 183 &&
+                elf_has_symbol(self_seam, "ANativeActivity_onCreate"),
+            "vl1: (c) seam .so machine + root (both linkers)");
+      Check(elf_needed_libraries(ndk_seam) ==
+                std::vector<std::string>{"liblog.so", "libandroid.so",
+                                         "libdl.so", "libc.so"},
+            "vl1: (c) NDK seam NEEDED has libdl (driver default)");
+      Check(elf_needed_libraries(self_seam) ==
+                std::vector<std::string>{"liblog.so", "libandroid.so",
+                                         "libc.so"},
+            "vl1: (c) self seam NEEDED is [log, android, libc], no libdl");
+      Check(readelf_has((tmp / "l32-ndk-seam.so").string(), "-S -W",
+                        ".note.android.ident") &&
+                !readelf_has((tmp / "l32-self-seam.so").string(), "-S -W",
+                             ".note.android.ident"),
+            "vl1: (c) note present (ndk) / absent (self)");
+      Check(readelf_has((tmp / "l32-ndk-seam.so").string(), "-l",
+                        "0x1000") &&
+                readelf_has((tmp / "l32-self-seam.so").string(), "-l",
+                            "0x4000"),
+            "vl1: (c) LOAD align 4KB (ndk) / 16KB (self)");
+      Check(readelf_has((tmp / "l32-ndk-seam.so").string(), "-S -W",
+                        ".eh_frame_hdr") &&
+                readelf_has((tmp / "l32-self-seam.so").string(), "-S -W",
+                            ".eh_frame_hdr"),
+            "vl1: (c) .eh_frame_hdr present (both linkers)");
+      Check(readelf_has((tmp / "l32-ndk-seam.so").string(), "-S -W",
+                        ".comment") &&
+                readelf_has((tmp / "l32-self-seam.so").string(), "-S -W",
+                            ".comment"),
+            "vl1: (c) .comment present (both linkers)");
+      // (b) HIDDEN recording: derive the HIDDEN-defined names from the
+      // inputs (shipped td_runtime.o + compiler-rt archive members),
+      // then report which of them each linker's .dynsym carries. The
+      // NDK side is the reference (lld hides them); the self side is
+      // recorded only — no count, no presence assertion either way.
+      std::vector<std::string> hidden_inputs;
+      {
+        std::vector<std::vector<uint8_t>> inputs;
+        std::vector<uint8_t> rt_bytes;
+        Check(ReadFileBytes((rt_dir / "td_runtime.o").string(), &rt_bytes),
+              "vl1: (b) read shipped td_runtime.o");
+        if (!rt_bytes.empty()) inputs.push_back(rt_bytes);
+        std::vector<uint8_t> ar_bytes;
+        Check(ReadFileBytes((rt_dir / "libtd_rt_builtins.a").string(),
+                            &ar_bytes),
+              "vl1: (b) read shipped builtins archive");
+        std::vector<ArchiveMember> members;
+        std::string aerr;
+        if (!ar_bytes.empty() && ParseArchive(ar_bytes, &members, &aerr)) {
+          for (const auto& m : members) {
+            if (m.name == "/" || m.name == "//") continue;
+            inputs.push_back(m.bytes);
+          }
+        } else {
+          Check(false, "vl1: (b) parse shipped builtins archive");
+        }
+        for (const auto& bytes : inputs) {
+          elf_reader::ParsedObject obj;
+          std::string perr;
+          if (!elf_reader::ParseObject(bytes, &obj, &perr)) continue;
+          for (const auto& s : obj.symbols)
+            if (s.bind == 1 && (s.other & 3) == 2 && s.shndx != 0)
+              hidden_inputs.push_back(s.name);
+        }
+        hidden_inputs = sorted_unique(hidden_inputs);
+      }
+      std::vector<VlDynSym> ndk_seam_dsym = parse_dynsym(
+          readelf_text((tmp / "l32-ndk-seam.so").string(), "--dyn-syms -W"));
+      std::vector<VlDynSym> self_seam_dsym = parse_dynsym(
+          readelf_text((tmp / "l32-self-seam.so").string(),
+                       "--dyn-syms -W"));
+      auto dsym_has = [](const std::vector<VlDynSym>& ds,
+                         const std::string& name) {
+        for (const auto& s : ds)
+          if (s.base == name) return true;
+        return false;
+      };
+      std::vector<std::string> hidden_in_self, hidden_in_ndk;
+      for (const auto& n : hidden_inputs) {
+        if (dsym_has(self_seam_dsym, n)) hidden_in_self.push_back(n);
+        if (dsym_has(ndk_seam_dsym, n)) hidden_in_ndk.push_back(n);
+      }
+      printf("  vl1: (b) HIDDEN-defined inputs (%zu): %s\n",
+             hidden_inputs.size(),
+             join_names(hidden_inputs, 20).c_str());
+      printf("  vl1: (b) HIDDEN names in self seam .dynsym (%zu): %s\n",
+             hidden_in_self.size(),
+             join_names(hidden_in_self, 20).c_str());
+      printf("  vl1: (b) HIDDEN names in ndk seam .dynsym (%zu): %s\n",
+             hidden_in_ndk.size(),
+             join_names(hidden_in_ndk, 20).c_str());
+      Check(hidden_in_ndk.empty(),
+            "vl1: (b) NDK seam .dynsym hides HIDDEN inputs (reference)");
+      // (b) WEAK recording: weak UNDs + weak-UND names that are also
+      // defined (dup entries). The NDK side is the reference (0 dups);
+      // the self side is recorded only.
+      auto weak_info = [&](const std::vector<VlDynSym>& ds,
+                           std::vector<std::string>* dups_out) {
+        std::vector<std::string> weak, def;
+        for (const auto& s : ds) {
+          if (s.ndx == "UND") {
+            if (s.bind == 2) weak.push_back(s.base);
+          } else {
+            def.push_back(s.base);
+          }
+        }
+        std::vector<std::string> dups;
+        for (const auto& w : weak)
+          if (std::find(def.begin(), def.end(), w) != def.end())
+            dups.push_back(w);
+        *dups_out = sorted_unique(dups);
+        return sorted_unique(weak);
+      };
+      std::vector<std::string> ndk_dups, self_dups;
+      std::vector<std::string> ndk_weak = weak_info(ndk_seam_dsym, &ndk_dups);
+      std::vector<std::string> self_weak =
+          weak_info(self_seam_dsym, &self_dups);
+      printf("  vl1: (b) weak UNDs ndk/self: %zu/%zu; weak-UND also "
+             "defined (dup) ndk/self: %zu/%zu\n",
+             ndk_weak.size(), self_weak.size(), ndk_dups.size(),
+             self_dups.size());
+      printf("  vl1: (b) self seam weak-UND dups: %s\n",
+             join_names(self_dups, 40).c_str());
+      Check(ndk_dups.empty(),
+            "vl1: (b) NDK seam .dynsym has no weak-UND/DEF dups "
+            "(reference)");
+      // (b) GOT recording: .got/.got.plt sizes + GLOB_DAT counts.
+      auto seam_secs = [&](const std::string& path) {
+        return parse_sections(readelf_text(path, "-S -W"));
+      };
+      auto seam_sec_size = [&](const std::vector<VlSection>& secs,
+                               const std::string& n) -> uint64_t {
+        for (const auto& s : secs)
+          if (s.name == n) return s.size;
+        return 0;
+      };
+      std::vector<VlSection> ndk_seam_secs =
+          seam_secs((tmp / "l32-ndk-seam.so").string());
+      std::vector<VlSection> self_seam_secs =
+          seam_secs((tmp / "l32-self-seam.so").string());
+      std::vector<VlReloc> ndk_seam_rela = parse_rela(
+          readelf_text((tmp / "l32-ndk-seam.so").string(), "-r -W"));
+      std::vector<VlReloc> self_seam_rela = parse_rela(
+          readelf_text((tmp / "l32-self-seam.so").string(), "-r -W"));
+      auto count_type = [](const std::vector<VlReloc>& rs,
+                           const std::string& t) {
+        size_t n = 0;
+        for (const auto& r : rs)
+          if (r.type == t) ++n;
+        return n;
+      };
+      printf("  vl1: (b) GOT ndk/self: .got %llu/%llu bytes, .got.plt "
+             "%llu/%llu bytes, GLOB_DAT relocs %zu/%zu, .rela.dyn %zu/%zu, "
+             ".rela.plt %zu/%zu\n",
+             (unsigned long long)seam_sec_size(ndk_seam_secs, ".got"),
+             (unsigned long long)seam_sec_size(self_seam_secs, ".got"),
+             (unsigned long long)seam_sec_size(ndk_seam_secs, ".got.plt"),
+             (unsigned long long)seam_sec_size(self_seam_secs, ".got.plt"),
+             count_type(ndk_seam_rela, "R_AARCH64_GLOB_DAT"),
+             count_type(self_seam_rela, "R_AARCH64_GLOB_DAT"),
+             count_type(ndk_seam_rela, "R_AARCH64_RELATIVE"),
+             count_type(self_seam_rela, "R_AARCH64_RELATIVE"),
+             count_type(ndk_seam_rela, "R_AARCH64_JUMP_SLOT"),
+             count_type(self_seam_rela, "R_AARCH64_JUMP_SLOT"));
+    }
+    // (d) GC-on recording (seam inputs, gc_sections=true on both
+    // linkers): assert ONLY that the entry + its callee survive in
+    // both. Kept-set sizes, DEF-set differences and FDE counts are
+    // recorded, never asserted equal — the GC保根 ruling was pending
+    // when this test was written.
+    {
+      LinkOptions gc_opts;
+      gc_opts.gc_sections = true;
+      std::vector<uint8_t> ndk_gc, self_gc;
+      if (have_ndk) {
+        setenv("TIEDIRECT_RUNTIME_C", rt_c.c_str(), 1);
+        unsetenv("TIEDIRECT_RUNTIME_DIR");
+        Diagnostics d;
+        ndk_gc = linkObjectsToSharedLibrary({td_app}, gc_opts, d);
+        Check(!ndk_gc.empty() && !d.has_errors(),
+              "vl1: (d) NDK seam links with gc_sections=true");
+        unsetenv("TIEDIRECT_RUNTIME_C");
+        if (!ndk_gc.empty())
+          Check(WriteFileBytes((tmp / "l32-ndk-gc.so").string(), ndk_gc),
+                "vl1: (d) write l32-ndk-gc.so");
+      }
+      setenv("TIEDIRECT_RUNTIME_DIR", rt_dir.string().c_str(), 1);
+      unsetenv("TIEDIRECT_RUNTIME_C");
+      {
+        Diagnostics d;
+        self_gc = linkObjectsToSharedLibrary({td_app}, gc_opts, d);
+        Check(!self_gc.empty() && !d.has_errors(),
+              "vl1: (d) self seam links with gc_sections=true");
+        if (!self_gc.empty())
+          Check(WriteFileBytes((tmp / "l32-self-gc.so").string(), self_gc),
+                "vl1: (d) write l32-self-gc.so");
+      }
+      if (!ndk_gc.empty() && !self_gc.empty()) {
+        Check(elf_has_symbol(ndk_gc, "ANativeActivity_onCreate") &&
+                  elf_has_symbol(ndk_gc, "td_print"),
+              "vl1: (d) NDK GC keeps entry + td_print");
+        Check(elf_has_symbol(self_gc, "ANativeActivity_onCreate") &&
+                  elf_has_symbol(self_gc, "td_print"),
+              "vl1: (d) self GC keeps entry + td_print");
+        std::vector<VlDynSym> ndk_gc_dsym = parse_dynsym(readelf_text(
+            (tmp / "l32-ndk-gc.so").string(), "--dyn-syms -W"));
+        std::vector<VlDynSym> self_gc_dsym = parse_dynsym(readelf_text(
+            (tmp / "l32-self-gc.so").string(), "--dyn-syms -W"));
+        auto def_set = [&](const std::vector<VlDynSym>& ds) {
+          std::vector<std::string> v;
+          for (const auto& s : ds)
+            if (s.ndx != "UND") v.push_back(s.base);
+          return sorted_unique(v);
+        };
+        std::vector<std::string> ndk_def = def_set(ndk_gc_dsym);
+        std::vector<std::string> self_def = def_set(self_gc_dsym);
+        std::vector<std::string> only_ndk =
+            vec_minus(ndk_def, self_def);
+        std::vector<std::string> only_self =
+            vec_minus(self_def, ndk_def);
+        size_t ndk_fde = fde_count((tmp / "l32-ndk-gc.so").string());
+        size_t self_fde = fde_count((tmp / "l32-self-gc.so").string());
+        size_t ndk_secs =
+            parse_sections(readelf_text((tmp / "l32-ndk-gc.so").string(),
+                                        "-S -W"))
+                .size();
+        size_t self_secs =
+            parse_sections(readelf_text((tmp / "l32-self-gc.so").string(),
+                                        "-S -W"))
+                .size();
+        printf("  vl1: (b) GC-on ndk/self: DEF %zu/%zu, sections %zu/%zu, "
+               "FDE %zu/%zu\n",
+               ndk_def.size(), self_def.size(), ndk_secs, self_secs,
+               ndk_fde, self_fde);
+        printf("  vl1: (b) GC-on DEF only in ndk (%zu): %s\n",
+               only_ndk.size(), join_names(only_ndk, 20).c_str());
+        printf("  vl1: (b) GC-on DEF only in self (%zu): %s\n",
+               only_self.size(), join_names(only_self, 20).c_str());
+      }
+    }
+    // (e) V-L-1 negative对照: the self-linker must fail closed with
+    // PKG-431 (bad input) / PKG-435 (missing symbol) / PKG-434
+    // (duplicate definition). Seam entry (TIEDIRECT_RUNTIME_DIR set
+    // from (c)/(d) above), one group per category.
+    {
+      setenv("TIEDIRECT_RUNTIME_DIR", rt_dir.string().c_str(), 1);
+      unsetenv("TIEDIRECT_RUNTIME_C");
+      unsetenv("TIEDIRECT_RUNTIME_O");
+      unsetenv("TIEDIRECT_RT_BUILTINS_A");
+      {
+        std::vector<uint8_t> trunc(app_obj.begin(), app_obj.begin() + 32);
+        Diagnostics d;
+        Check(linkObjectsToSharedLibrary({trunc}, LinkOptions(), d)
+                      .empty() &&
+                  HasCode(d, "PKG-431"),
+              "vl1: neg truncated .o -> PKG-431");
+      }
+      {
+        std::vector<uint8_t> badm = app_obj;
+        badm[1] = 'X';  // bad magic
+        Diagnostics d;
+        Check(linkObjectsToSharedLibrary({badm}, LinkOptions(), d).empty() &&
+                  HasCode(d, "PKG-431"),
+              "vl1: neg bad magic -> PKG-431");
+      }
+      {
+        std::vector<uint8_t> x86 = app_obj;
+        x86[0x12] = 62;  // e_machine x86-64
+        x86[0x13] = 0;
+        Diagnostics d;
+        Check(linkObjectsToSharedLibrary({x86}, LinkOptions(), d).empty() &&
+                  HasCode(d, "PKG-431"),
+              "vl1: neg x86-64 .o -> PKG-431");
+      }
+      {
+        std::vector<uint8_t> miss_app = td_app_obj("td_missing_xyz");
+        Diagnostics d;
+        Check(linkObjectsToSharedLibrary({miss_app}, LinkOptions(), d)
+                      .empty() &&
+                  diag_has(d, "PKG-435",
+                           "undefined reference to 'td_missing_xyz'"),
+              "vl1: neg unresolvable strong undef -> PKG-435");
+      }
+      {
+        ElfSection ta;
+        ta.name = ".text.a";
+        ta.type = kShtProgbits;
+        ta.flags = kShfAlloc | kShfExecinstr;
+        ta.align = 4;
+        ta.data = {0xC0, 0x03, 0x5F, 0xD6, 0xC0, 0x03, 0x5F, 0xD6};
+        ElfSection td;
+        td.name = ".text.dup";
+        td.type = kShtProgbits;
+        td.flags = kShfAlloc | kShfExecinstr;
+        td.align = 4;
+        td.data = {0xC0, 0x03, 0x5F, 0xD6, 0xC0, 0x03, 0x5F, 0xD6};
+        ElfSection tb;
+        tb.name = ".text.b";
+        tb.type = kShtProgbits;
+        tb.flags = kShfAlloc | kShfExecinstr;
+        tb.align = 4;
+        tb.data = {0xC0, 0x03, 0x5F, 0xD6, 0xC0, 0x03, 0x5F, 0xD6};
+        std::vector<uint8_t> o1 =
+            make_obj({ta, td}, {func_sym("ANativeActivity_onCreate",
+                                         ".text.a"),
+                                func_sym("dup_fn", ".text.dup")});
+        std::vector<uint8_t> o2 =
+            make_obj({tb}, {func_sym("dup_fn", ".text.b")});
+        Diagnostics d;
+        Check(linkObjectsToSharedLibrary({o1, o2}, LinkOptions(), d)
+                      .empty() &&
+                  diag_has(d, "PKG-434",
+                           "duplicate global symbol 'dup_fn'"),
+              "vl1: neg duplicate strong definition -> PKG-434");
+      }
+    }
+    // (f) V-L-2: the old NDK product passes the new checklist (the
+    // tight对照 above runs the SAME per-item assertions over it), and
+    // the checklist covers every §2.2 item for both products.
+    // Old-product allowances — items where the NDK product legitimately
+    // differs from the new口径, stated explicitly: E-4 VERNEED/VERSYM
+    // present, E-5 libdl present, E-9 note present, E-10 4KB LOAD
+    // align, E-11 fini_array present. No other allowance exists.
+    if (!ndk_so.empty() && !self_so.empty()) {
+      Check(checked_ndk == 14 && checked_self == 14,
+            "vl2: §2.2 E-1..E-14 all asserted for both products");
+    } else {
+      Check(false, "vl2: tight对照 incomplete, coverage not demonstrated");
+    }
+    printf("  vl2: old-product allowances (new口径 items where the NDK "
+           "product legitimately differs): E-4 VERNEED/VERSYM present, "
+           "E-5 libdl present, E-9 note present, E-10 4KB LOAD align, "
+           "E-11 fini_array present; no other allowance.\n");
+    // E-14 strip half: both linkers with strip=true must drop .symtab
+    // and keep machine + root + .comment.
+    {
+      std::vector<uint8_t> ndk_stripped, self_stripped;
+      if (have_ndk && !app_obj.empty()) {
+        LinkerConfig cfg;
+        cfg.runtime_c_path = rt_c;
+        cfg.cc = clang;
+        cfg.strip_cmd = llvm_strip;
+        LinkOptions opts;
+        opts.strip = true;
+        Diagnostics d;
+        ndk_stripped = link_objects({app_obj}, cfg, opts, d);
+        Check(!ndk_stripped.empty() && !d.has_errors(),
+              "vl2: NDK links stripped fixture inputs");
+      }
+      {
+        LinkInput in;
+        in.objects = {app_obj, rt_obj};
+        in.sys_syms = sys_list.provider;
+        LinkResult lr;
+        Diagnostics dl;
+        bool ok = !app_obj.empty() && !rt_obj.empty() &&
+                  LinkObjects(in, &lr, &dl) && !dl.has_errors();
+        SoWriterOptions so_opts;
+        so_opts.strip = true;
+        WrittenSo wso;
+        Diagnostics dw;
+        ok = ok && WriteSharedObject(lr, so_opts, &wso, &dw) &&
+             !dw.has_errors();
+        Check(ok, "vl2: self-link writes stripped fixture .so");
+        if (ok) self_stripped = wso.bytes;
+      }
+      if (!ndk_stripped.empty() && !self_stripped.empty()) {
+        Check(WriteFileBytes((tmp / "l32-ndk-stripped.so").string(),
+                             ndk_stripped) &&
+                  WriteFileBytes((tmp / "l32-self-stripped.so").string(),
+                                 self_stripped),
+              "vl2: write stripped .so files");
+        Check(!readelf_has((tmp / "l32-ndk-stripped.so").string(), "-S -W",
+                           ".symtab") &&
+                  !readelf_has((tmp / "l32-self-stripped.so").string(),
+                               "-S -W", ".symtab"),
+              "vl2: E-14 stripped .so has no .symtab (either linker)");
+        Check(elf_machine(ndk_stripped) == 183 &&
+                  elf_has_symbol(ndk_stripped, "ANativeActivity_onCreate") &&
+                  elf_machine(self_stripped) == 183 &&
+                  elf_has_symbol(self_stripped, "ANativeActivity_onCreate"),
+              "vl2: E-14 stripped .so keeps machine + root");
+        Check(readelf_has((tmp / "l32-ndk-stripped.so").string(), "-S -W",
+                          ".comment") &&
+                  readelf_has((tmp / "l32-self-stripped.so").string(), "-S -W",
+                              ".comment"),
+              "vl2: E-13 stripped .so keeps .comment (either linker)");
+      } else {
+        Check(false, "vl2: stripped .so missing from a linker");
+      }
+    }
+    restore_var("TIEDIRECT_RUNTIME_O", save_rt_o);
+    restore_var("TIEDIRECT_RT_BUILTINS_A", save_rt_a);
+    restore_var("TIEDIRECT_RUNTIME_C", save_rt_c);
+  }
+
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }
