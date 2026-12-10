@@ -478,6 +478,106 @@ int main(int argc, char** argv) {
           "axml-utf8: icon reference round-trip");
   }
 
+  // 2d. D-INT-122 第 4 轮：元素内属性按资源 id 升序写出（aapt2
+  // 同款）。发射器输入是声明顺序（manifest_gen 的顺序：manifest
+  // [package, versionCode, versionName]、application [hasCode,
+  // label, icon, theme]、activity [name, label, exported,
+  // configChanges, launchMode, screenOrientation]），写出后读回，
+  // 属性须为升序：manifest [versionCode, versionName, package]、
+  // application [theme, label, icon, hasCode]、activity [label,
+  // name, exported, launchMode, screenOrientation,
+  // configChanges]。旧发射器（不排序）写出即声明顺序，本测试
+  // 失败；新发射器排序后通过。根因证据：S1（只改属性顺序）
+  // 真机通过，我方清单失败。
+  {
+    auto attr_names = [](const AxmlElement& el) {
+      std::vector<std::string> names;
+      for (const auto& a : el.attrs) names.push_back(a.name);
+      return names;
+    };
+    AxmlElement root;
+    root.name = "manifest";
+    root.attrs.push_back(AxmlAttribute::String(
+        "", "package", "com.example.webviewdemo"));
+    root.attrs.push_back(
+        AxmlAttribute::Int(kAndroidNamespace, "versionCode", 1));
+    root.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "versionName", "1.0"));
+    AxmlElement uses_sdk;
+    uses_sdk.name = "uses-sdk";
+    uses_sdk.attrs.push_back(
+        AxmlAttribute::Int(kAndroidNamespace, "minSdkVersion", 26));
+    uses_sdk.attrs.push_back(
+        AxmlAttribute::Int(kAndroidNamespace, "targetSdkVersion", 35));
+    root.children.push_back(uses_sdk);
+    AxmlElement app;
+    app.name = "application";
+    app.attrs.push_back(
+        AxmlAttribute::Boolean(kAndroidNamespace, "hasCode", true));
+    app.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "label", "网页演示"));
+    app.attrs.push_back(AxmlAttribute::Reference(
+        kAndroidNamespace, "icon", "@mipmap/ic_launcher", 0x7f010000));
+    app.attrs.push_back(AxmlAttribute::Reference(
+        kAndroidNamespace, "theme",
+        "@android:style/Theme.NoTitleBar.Fullscreen", 0x01030007));
+    AxmlElement act;
+    act.name = "activity";
+    act.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "name",
+        "com.example.webviewdemo.TieDirectActivity"));
+    act.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "label", "网页演示"));
+    act.attrs.push_back(
+        AxmlAttribute::Boolean(kAndroidNamespace, "exported", true));
+    act.attrs.push_back(
+        AxmlAttribute::Int(kAndroidNamespace, "configChanges", 0));
+    act.attrs.push_back(
+        AxmlAttribute::Int(kAndroidNamespace, "launchMode", 1));
+    act.attrs.push_back(
+        AxmlAttribute::Int(kAndroidNamespace, "screenOrientation", -1));
+    AxmlElement meta;
+    meta.name = "meta-data";
+    meta.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "name", "android.app.lib_name"));
+    meta.attrs.push_back(AxmlAttribute::String(
+        kAndroidNamespace, "value", "webviewdemo"));
+    act.children.push_back(meta);
+    app.children.push_back(act);
+    root.children.push_back(app);
+    Diagnostics d;
+    std::vector<uint8_t> bytes;
+    Check(write_axml(root, &bytes, d), "axml-attrorder: write tree");
+    AxmlElement back;
+    Diagnostics d2;
+    Check(read_axml(bytes, &back, d2), "axml-attrorder: read back");
+    Check(attr_names(back) == std::vector<std::string>{"versionCode",
+                                                       "versionName",
+                                                       "package"},
+          "axml-attrorder: manifest attrs sorted by res id");
+    Check(attr_names(back.children[0]) ==
+              std::vector<std::string>{"minSdkVersion",
+                                       "targetSdkVersion"},
+          "axml-attrorder: uses-sdk attrs sorted by res id");
+    Check(attr_names(back.children[1]) ==
+              std::vector<std::string>{"theme", "label", "icon",
+                                       "hasCode"},
+          "axml-attrorder: application attrs sorted by res id");
+    Check(attr_names(back.children[1].children[0]) ==
+              std::vector<std::string>{
+                  "label", "name", "exported", "launchMode",
+                  "screenOrientation", "configChanges"},
+          "axml-attrorder: activity attrs sorted by res id");
+    Check(attr_names(back.children[1].children[0].children[0]) ==
+              std::vector<std::string>{"name", "value"},
+          "axml-attrorder: meta-data attrs sorted by res id");
+    // 值不随顺序变：读回的值仍与输入一致。
+    Check(back.attr_value(kAndroidNamespace, "versionCode") == "1" &&
+              back.attr_value(kAndroidNamespace, "versionName") ==
+                  "1.0",
+          "axml-attrorder: values intact after sort");
+  }
+
   // 2c. 读器仍认旧 UTF-16 池（负面对照：写器已改 UTF-8，读器不得
   // 丢旧格式）。手造最小 UTF-16 池清单：manifest + package 属性。
   {
