@@ -520,6 +520,18 @@ bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
   CollectStrings(root, &all);
   std::sort(all.begin(), all.end(), Utf16Less);
   all.erase(std::unique(all.begin(), all.end()), all.end());
+  // D-INT-122 第 3 项：串池属性名在前（与 aapt2/Aster 同构）。
+  // 资源映射（0x0180）只覆盖池的前 K 条，Android 的
+  // ResXMLTree::getResourceID 按池下标查映射，超出映射长度即 0；
+  // 若属性名散落在池中，短映射就够不到它们。故把有框架资源 ID 的
+  // 串（即属性名，AndroidAttrResId != 0）稳定分区到池首，其余串
+  // 仍按 Utf16Less 排在后面；两组内部顺序不变（stable_partition）。
+  size_t attr_count = static_cast<size_t>(
+      std::stable_partition(all.begin(), all.end(),
+                            [](const std::string& s) {
+                              return AndroidAttrResId(s) != 0;
+                            }) -
+      all.begin());
   std::unordered_map<std::string, uint32_t> index;
   for (uint32_t i = 0; i < all.size(); ++i) index[all[i]] = i;
 
@@ -567,16 +579,22 @@ bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
   Pad4(&buf);
   Put32At(&buf, pool_start + 4,
           static_cast<uint32_t>(buf.size() - pool_start));
-  // Resource map (type 0x0180): one u32 per string-pool entry, indexed
-  // by pool index (D-INT-21). Android's PackageParser resolves every
-  // android: attribute by its framework resource ID through this map
-  // (ResXMLTree::getResourceID); with an empty map every attribute
-  // resolves to 0, so <activity> "does not specify android:name" and
-  // dump tools show elements with no attribute values at all.
+  // Resource map (type 0x0180): one u32 per attribute-name pool
+  // entry, indexed by pool index (D-INT-21; D-INT-122 第 3 项改短
+  // 映射，与 aapt2/Aster 同构）。串池已把属性名排在前面（共
+  // attr_count 条），映射只覆盖它们；Android 的
+  // ResXMLTree::getResourceID 按池下标查映射，超出映射长度即 0
+  // （非属性串本来就是 0），故短映射与全长映射等价，只是少写
+  // (all.size() - attr_count) 个 0。PackageParser resolves every
+  // android: attribute by its framework resource ID through this map;
+  // with an empty map every attribute resolves to 0, so <activity>
+  // "does not specify android:name" and dump tools show elements
+  // with no attribute values at all.
   Put16(&buf, 0x0180);
   Put16(&buf, 8);
-  Put32(&buf, 8 + 4 * static_cast<uint32_t>(all.size()));
-  for (const std::string& s : all) Put32(&buf, AndroidAttrResId(s));
+  Put32(&buf, 8 + 4 * static_cast<uint32_t>(attr_count));
+  for (size_t i = 0; i < attr_count; ++i)
+    Put32(&buf, AndroidAttrResId(all[i]));
   // Start namespace: prefix "android" -> android URI.
   auto chunk_ns = [&](uint16_t type) {
     Put16(&buf, type);
