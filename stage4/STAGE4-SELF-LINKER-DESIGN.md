@@ -480,9 +480,26 @@ lld 丢弃）——合并层早已跳过（`self_linker.cpp`），L-8 起写出�
 
 根集合 = 入口符号 + `gc_keep`（含全部 `Java_*` 转发器，驱动层已按
 `obj.exported_symbols` 收集，`driver.cpp:534-538`）+ `.init_array` /
-`.fini_array` 的目标 + `.eh_frame` 覆盖的函数（展开信息须与函数同生死，
-否则加载器回溯会读到不存在的 FDE）。根符号缺失（定义不存在）即构建错
-（与今天 `-u` 强迫未定义符号的语义一致：根必须存在，缺了就是错，不静默）。
+`.fini_array` 的目标 + 全部导出的全局符号（GLOBAL / WEAK + DEFAULT
+可见性的已定义符号，即进入 `.dynsym` 的定义；
+`ResolvedSymbol::preemptible()`）。`.eh_frame` 不产生根：FDE 跟随
+函数——函数活则其 FDE 留，函数死则其 FDE 随之丢掉（丢 FDE 时重写
+后续 FDE 的 CIE_pointer 与 patch 偏移，见 `gc.cpp` §4；CIE_pointer
+以字段自身地址即记录首 +4 为基准）。HIDDEN / INTERNAL / PROTECTED
+定义与 STB_LOCAL 符号不是根，随其节一起被扫。根符号缺失（定义不
+存在）即构建错（与今天 `-u` 强迫未定义符号的语义一致：根必须存在，
+缺了就是错，不静默）。
+
+订正（2026-12-10，L-8）：本节旧表述“.eh_frame 覆盖的函数为根”是
+错的，已被 NDK ld.lld 受控实验推翻（`-ffunction-sections`，
+`-O0`）：死的导出 GLOBAL（有 FDE、无 FDE 皆保留）、死的 HIDDEN
+GLOBAL（有 FDE）与死的 static（`used`，有 FDE）连 FDE 一起丢掉。
+导出本身即保根，与 `.eh_frame` 无关。旧规则下 L-4 测试钉住的
+“14 节 → 9 节、.eh_frame 70 → 45 字节”是错的期望：`dead_fn` /
+`dead_helper` / `dead2` 皆 GLOBAL / DEFAULT，按新规则保留，仅
+`.rodata.dead_str` 与 `.data.rel.ro.dead_tab` 被扫（14 节 → 12 节，
+`.eh_frame` 保持 70 字节、2 个 FDE；imports `{ext_fn, dead_ext}`，
+needed `{liblog.so, libc.so}`）。
 
 ---
 
