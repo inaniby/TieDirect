@@ -1195,9 +1195,14 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
       // instruction class is bits [29:27] == 111 with bit [24] == 1;
       // size is bits [31:30] (00=8, 10=32, 11=64) with V (bit 26)
       // distinguishing the 128-bit SIMD form (size 00, V=1) from the
-      // 8-bit GPR form (size 00, V=0). Masks verified against the NDK
-      // object (LDRB 0x39400000 / STRB 0x39000000, LDR W 0xB9400000,
-      // LDR X 0xF9400000 / STR X 0xF9000000, LDR Q 0x3DC00100).
+      // 8-bit GPR form (size 00, V=0). The same relocation type covers
+      // both the GPR form (V=0) and the SIMD&FP form (V=1) for a given
+      // size: LDST32 is LDR/STR W or LDR/STR s, LDST64 is LDR/STR X or
+      // LDR/STR d (the NDK object has `ldr d0, [x8]`, 0xFD400100).
+      // LDST8 has no FP form and LDST128 has no GPR form. Masks
+      // verified against the NDK object (LDRB 0x39400000 / STRB
+      // 0x39000000, LDR W 0xB9400000, LDR X 0xF9400000 / STR X
+      // 0xF9000000, LDR Q 0x3DC00100, LDR d 0xFD400100).
       case kRelocLdst8AbsLo12Nc:
       case kRelocLdst32AbsLo12Nc:
       case kRelocLdst64AbsLo12Nc:
@@ -1206,6 +1211,7 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
         if (!need(4)) return fail("relocation patch out of bounds");
         uint32_t insn = Get32(file, patch_off);
         uint32_t expect = 0;
+        uint32_t expect_alt = 0;  // SIMD&FP form, 0 when none exists
         uint32_t shift = 0;
         const char* rel_name = "";
         switch (p.type) {
@@ -1216,11 +1222,13 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
             break;
           case kRelocLdst32AbsLo12Nc:
             expect = 0xb9000000u;
+            expect_alt = 0xbd000000u;  // LDR/STR s
             shift = 2;
             rel_name = "LDST32_ABS_LO12_NC";
             break;
           case kRelocLdst64AbsLo12Nc:
             expect = 0xf9000000u;
+            expect_alt = 0xfd000000u;  // LDR/STR d
             shift = 3;
             rel_name = "LDST64_ABS_LO12_NC";
             break;
@@ -1235,7 +1243,8 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
             rel_name = "LD64_GOT_LO12_NC";
             break;
         }
-        if ((insn & 0xfd000000u) != expect)
+        uint32_t masked = insn & 0xfd000000u;
+        if (masked != expect && (expect_alt == 0 || masked != expect_alt))
           return fail(std::string(rel_name) +
                       " relocation does not point at a load/store "
                       "unsigned-offset instruction");
