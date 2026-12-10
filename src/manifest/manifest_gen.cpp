@@ -691,7 +691,7 @@ std::vector<uint8_t> generate_manifest_axml(const ManifestDecl& decl,
                                 std::map<std::string, std::string>{}, diags);
 }
 
-// D-INT-121：把 decl.icon 的引用描述串解析为资源 ID（设计 §3.1）。
+// D-INT-129：把 decl.icon 的引用描述串解析为资源 ID（设计 §3.1）。
 //   @mipmap/<名> / @drawable/<名> → 池 Find(type, name)
 //   @android:mipmap/<名> / @android:drawable/<名> → 框架表
 //   @0x<hex> → 框架 ID（0x01 包头，经框架表核对）或靠各 AAR 的 R.txt
@@ -1037,7 +1037,7 @@ std::vector<uint8_t> generate_manifest_axml(
       AxmlAttribute::Boolean(kAndroidNamespace, "hasCode", decl.has_code));
   application.attrs.push_back(AxmlAttribute::String(
       kAndroidNamespace, "label", decl.effective_label()));
-  // D-INT-121: icon 必须是 TYPE_REFERENCE（PackageParser 用
+  // D-INT-129: icon 必须是 TYPE_REFERENCE（PackageParser 用
   // getResourceId 读，字符串返回 0 即被忽略——旧 bug）；查不到记
   // MFT-351，不回退字符串（fail-closed）。
   std::string icon_str =

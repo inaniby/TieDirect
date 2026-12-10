@@ -56,7 +56,7 @@ struct VerifyItem {
   // conflicts with the shipped V-S6 use, so W7 uses PKG-452),
   // V-S6 sets PKG-450 (W8, see NOTES), V-S8 sets PKG-447 (D-INT-40),
   // V-S9 (W8 resources) sets PKG-451, V-S10 (D-INT-58, .so strong
-  // undefined symbols) sets PKG-454, V-S11 (D-INT-121, 启动器图标)
+  // undefined symbols) sets PKG-454, V-S11 (D-INT-129, 启动器图标)
   // sets PKG-455.
   std::string fail_code;
   // Detail of the failing row (detail when the first row fails,

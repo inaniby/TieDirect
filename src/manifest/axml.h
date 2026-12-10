@@ -110,7 +110,7 @@ std::string utf16_to_utf8(const uint16_t* units, size_t count);
 bool FrameworkStyleId(const std::string& style_name, int32_t* out_id);
 bool FrameworkStyleName(int32_t res_id, std::string* out_canonical);
 
-// D-INT-121: framework mipmap/drawable resource ids (android.R.mipmap /
+// D-INT-129: framework mipmap/drawable resource ids (android.R.mipmap /
 // android.R.drawable, API 35 android.jar; sym_def_app_icon cross-checked:
 // mipmap 0x010D0000, drawable 0x01080093). Forward lookup maps a
 // "@android:mipmap/<Name>" / "@android:drawable/<Name>" name to its id

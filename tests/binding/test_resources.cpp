@@ -116,7 +116,7 @@ static void TestWhitelist() {
   bool all = true;
   for (const char* t : k17) all = all && IsResourceType(t);
   Check(all, "whitelist: all 17 listed types accepted");
-  // D-INT-121：mipmap 入白名单；raw/font 仍在外（已知缺口）。
+  // D-INT-129：mipmap 入白名单；raw/font 仍在外（已知缺口）。
   Check(IsResourceType("mipmap") && !IsResourceType("raw") &&
             !IsResourceType("font") && !IsResourceType("unknown") &&
             !IsResourceType(""),
@@ -199,7 +199,7 @@ static void TestSyntheticNegative() {
     Check(pool.ComputeMisses().reverse.size() == 1,
           "negative: exactly one reverse miss reported");
   }
-  // D-INT-121：mipmap 行进 1:1 检查（旧“白名单外跳过”已废）。
+  // D-INT-129：mipmap 行进 1:1 检查（旧“白名单外跳过”已废）。
   // 行 + 文件齐全 → 通过；行无文件 → PKG-451 正向缺失；
   // 文件无行 → PKG-451 反向缺失。
   {
@@ -235,7 +235,7 @@ static void TestSyntheticNegative() {
 }
 
 static void TestAppResources() {
-  // D-INT-121：app 自有资源（图标）进池。无库时 (mipmap, ic_launcher)
+  // D-INT-129：app 自有资源（图标）进池。无库时 (mipmap, ic_launcher)
   // 是唯一类型 → type_id 1、entry 0 → 0x7f010000。
   {
     ResourcePool pool;

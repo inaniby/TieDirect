@@ -934,7 +934,7 @@
 | `webview-demo-native-release-55d513f8.apk`（统一 SurfaceView 缎带 V-DBG-8 正式版包（原生载体），D-INT-115 重打；`~/workspace/carrier-fix-b/dint115/release-native/webview-demo-native-release-55d513f8.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用；dint114b 包 `a18ee0c3…` 已作废：D-INT-115，勿再测；正式版 DEX 含 debug 的串 0 条（探针 debug_build 门控补后重打）） | 182,604 | `55d513f848f7a3fa` | `com.example.webviewdemo` |
 | `webview-demo-activity-release-72cedcd7.apk`（统一 SurfaceView 缎带 V-DBG-8 正式版包（安卓窗口载体），D-INT-115 重打；`~/workspace/carrier-fix-b/dint115/release-activity/webview-demo-activity-release-72cedcd7.apk`；中文名副本 `网页演示.apk` 同目录，字节一致；任务外增补，仅供 V-DBG-8 用；dint114b 包 `0393043c…` 已作废：D-INT-115，勿再测；正式版 DEX 含 debug 的串 0 条（探针 debug_build 门控补后重打）） | 183,440 | `72cedcd750b8b4ae` | `com.example.webviewdemo` |
 
-## 第 4 阶段启动器图标真机验证 V-I-1–V-I-5（待测，D-INT-121）
+## 第 4 阶段启动器图标真机验证 V-I-1–V-I-5（待测，D-INT-129）
 
 包在 `~/workspace/icon-fix/`（webview-demo，两载体 × debug/release）：
 - 原生 debug：`out-native-debug/网页演示.apk`，220,622 字节，

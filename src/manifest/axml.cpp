@@ -282,13 +282,13 @@ bool FrameworkStyleName(int32_t res_id, std::string* out_canonical) {
 }
 
 
-// D-INT-121: framework mipmap ids (android.R.mipmap, API 35 android.jar)——
+// D-INT-129: framework mipmap ids (android.R.mipmap, API 35 android.jar)——
 // 全表只有 1 项（sym_def_app_icon = 0x010D0000，设计 §1.7 已核）。
 static const std::pair<const char*, int32_t> kFrameworkMipmaps[] = {
     {"sym_def_app_icon", 0x010D0000},
 };
 
-// D-INT-121: framework drawable ids (android.R.drawable, API 35
+// D-INT-129: framework drawable ids (android.R.drawable, API 35
 // android.jar, 174 项；由 /tmp/r_consts.py 自 android.jar 读出，
 // 非手抄；sym_def_app_icon = 0x01080093 与设计 §1.7 一致。
 static const std::pair<const char*, int32_t> kFrameworkDrawables[] = {
@@ -834,7 +834,7 @@ bool read_axml(const std::vector<uint8_t>& bytes, AxmlElement* root,
           // canonical "@android:style/<Name>" when it is a known
           // framework style, "@android:mipmap/<Name>" /
           // "@android:drawable/<Name>" when it is a known framework
-          // icon (D-INT-121), else render "@0x........" (aapt2 form;
+          // icon (D-INT-129), else render "@0x........" (aapt2 form;
           // app ids cannot be named back — the name is not in the
           // pool and there is no resource table here).
           attr.kind = AxmlAttribute::Kind::Reference;

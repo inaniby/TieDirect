@@ -42,12 +42,12 @@
 #include "../ir/ir_verify.h"
 #include "../lexer/lexer.h"
 #include "../manifest/axml.h"  // stage 3 W8: AAR manifest 包名提取
-#include "../manifest/manifest_check.h"  // D-INT-121 I-6: AAR 清单合并
+#include "../manifest/manifest_check.h"  // D-INT-129 I-6: AAR 清单合并
 #include "../manifest/manifest_gen.h"
-#include "../packaging/arsc_writer.h"  // D-INT-121: resources.arsc
+#include "../packaging/arsc_writer.h"  // D-INT-129: resources.arsc
 #include "../packaging/artifact.h"
-#include "../packaging/diag_util.h"  // D-INT-121: MFT-352
-#include "../packaging/icon_gen.h"  // D-INT-121: 默认图标
+#include "../packaging/diag_util.h"  // D-INT-129: MFT-352
+#include "../packaging/icon_gen.h"  // D-INT-129: 默认图标
 #include "../packaging/packaging.h"
 #include "../parser/parser.h"
 #include "../sema/ast_util.h"  // stage 3 W8: 注解参数文本提取
@@ -300,7 +300,7 @@ bool ExtractDependencyDecls(const std::vector<SemaFile>& files,
 // （read_axml；失败或非 ASCII 则留空，由建池兜底为
 // tiedirect.res.lib<N>），建合并池（1:1 检查 PKG-451 在内），
 // 挂到绑定表供 sema/两后端/打包共用。--verbose 打印每库重编号行。
-// D-INT-121：app_icon_files 是应用自带资源（默认图标经 I-2 生成器；
+// D-INT-129：app_icon_files 是应用自带资源（默认图标经 I-2 生成器；
 // 自定义母版经 I-5 的 GenerateCustomIcon，由调用方在 cfg.icon 非空
 // 时算出）。AddAppResource 须在 Build 之前调，
 // 池播种时应用资源排首位、优先于库（mipmap/ic_launcher → 0x7f010000）。
@@ -473,7 +473,7 @@ int Compilation::runPipeline(bool apk) {
     return 1;
   BindingTable bindings = loadBindingsForPipeline(bo, cfg, deps, diags_);
   if (diags_.has_errors()) return 1;
-  // D-INT-121：图标进池，供清单引用发射（generate_manifest_axml）
+  // D-INT-129：图标进池，供清单引用发射（generate_manifest_axml）
   // 与 arsc writer 共用。cfg.icon 非空时用自定义母版（I-5），
   // 否则默认图（I-2）；母版非法记 MFT-352，不出包。
   std::vector<IconFile> icon_files;
@@ -736,7 +736,7 @@ int Compilation::runPipeline(bool apk) {
   manifest_decl.carrier_kind = carrier_kind;  // D-INT-80
   manifest_decl.version_name = cfg.version_name;
   manifest_decl.version_code = cfg.version_code;
-  // D-INT-121 (I-6, DEP-1 接线)：AAR 清单全量合并（sema 之后、清单
+  // D-INT-129 (I-6, DEP-1 接线)：AAR 清单全量合并（sema 之后、清单
   // 生成之前；设计 §8）。合并只搬运引用描述串，ID 解析统一在发射
   // 时做。proj 图标（cfg.icon）优先：先显式记为 decl.icon，AAR 不
   // 覆盖（merge 的 decl->icon.empty() 守卫）；不打包的依赖不采纳，
@@ -798,7 +798,7 @@ int Compilation::runPipeline(bool apk) {
   SharedLibrary so;
   so.bytes = linked;
   Packaging packaging(so, manifest_decl, manifest_axml, diags_);
-  // D-INT-121：resources.arsc 与清单引用的 icon 同源（同一池），
+  // D-INT-129：resources.arsc 与清单引用的 icon 同源（同一池），
   // 缺 arsc 时 V-S11 会在 build_apk 内自验失败。D-INT-128：arsc
   // 另含 string/app_name 条目（值即应用 label，与 aapt2/Aster
   // 一致；清单 label 仍保持字面量不变）。
@@ -848,7 +848,7 @@ int Compilation::runPipeline(bool apk) {
     project_classes.push_back(c.qualified_name);
   packaging.set_project_classes(std::move(project_classes));
   packaging.set_bindings(&bindings);
-  // D-INT-121: res/ 文件源与 C5 绑定表分开（见 packaging.h）；
+  // D-INT-129: res/ 文件源与 C5 绑定表分开（见 packaging.h）；
   // 池恒在（AttachResourcePool 已接默认图标），无池时不设。
   if (bindings.resource_pool_shared() != nullptr)
     packaging.set_resource_pool(bindings.resource_pool_shared());

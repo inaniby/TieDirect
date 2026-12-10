@@ -71,7 +71,7 @@ ApkFile Packaging::build_apk() {
   // 齐——与 aapt2 + zipalign 的输出形态一致（此前 DEFLATED 且未对
   // 齐；真机 label/icon 回退的交付层嫌疑之一，见诊断）。
   entries.push_back(ZipEntrySpec{"AndroidManifest.xml", manifest_axml_, 0, 4});
-  // D-INT-121（设计 §5.3）：resources.arsc（STORED；ZIP 顺序
+  // D-INT-129（设计 §5.3）：resources.arsc（STORED；ZIP 顺序
   // Manifest 之后、res/ 之前）。未设置时不写（旧行为）。
   // D-INT-128：4 字节对齐（此前 alignment 1，数据偏移 %4=2）。
   if (!resources_arsc_.empty())
@@ -122,7 +122,7 @@ ApkFile Packaging::build_apk() {
           return empty;
         }
       }
-      // D-INT-121（设计 §5.3）：PNG 用 STORED（已是熵编码，再
+      // D-INT-129（设计 §5.3）：PNG 用 STORED（已是熵编码，再
       // DEFLATE 无收益；与 aapt 对照包一致）；其余 res/ 条目沿用
       // DEFLATED 口径，不动。D-INT-128：STORED 条目 4 字节对齐
       // （此前 alignment 1，3 个 PNG 数据偏移 %4=1/2/3）；DEFLATED

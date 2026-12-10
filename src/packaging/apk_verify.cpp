@@ -17,7 +17,7 @@
 #include "binding/resource_pool.h"  // W8: V-S9 的 res/ 声明抽取
 #include "common/crypto.h"
 #include "manifest/axml.h"
-#include "packaging/arsc_writer.h"  // D-INT-121: V-S11 的 arsc 解析
+#include "packaging/arsc_writer.h"  // D-INT-129: V-S11 的 arsc 解析
 #include "packaging/diag_util.h"
 #include "packaging/hash_util.h"
 #include "packaging/linker.h"
@@ -1243,7 +1243,7 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
   bool manifest_has_code = true;
   std::string main_activity_name;
   std::string manifest_lib_name;
-  // D-INT-121 (V-S11 用)：application 的 icon 属性。无 icon 时
+  // D-INT-129 (V-S11 用)：application 的 icon 属性。无 icon 时
   // manifest_icon_is_ref 为 false 且 manifest_icon 为空；有 icon 时
   // manifest_icon 是规范串（如 "@mipmap/ic_launcher"），
   // manifest_icon_id 是引用 ID（字符串形态时为 0）。
@@ -1291,7 +1291,7 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
               const AxmlAttribute* hc =
                   app->find_attr(kAndroidNamespace, "hasCode");
               if (hc != nullptr) manifest_has_code = hc->int_value != 0;
-              // D-INT-121 (V-S11 用)：读 application 的 icon 属性。
+              // D-INT-129 (V-S11 用)：读 application 的 icon 属性。
               if (const AxmlAttribute* ic =
                       app->find_attr(kAndroidNamespace, "icon")) {
                 manifest_icon = ic->value;
@@ -2006,7 +2006,7 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     } else {
       // Check 1: res/ declarations -> R fields.
       for (const auto& kv : declared) {
-        // D-INT-121（设计 §11）：mipmap 不生成 R 类字段（app 图标
+        // D-INT-129（设计 §11）：mipmap 不生成 R 类字段（app 图标
         // 只走 arsc，不走 R 类），故 V-S9 跳过 mipmap 声明。
         if (kv.first == "mipmap") continue;
         if (kv.first == "styleable") {
@@ -2276,7 +2276,7 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     if (!item.passed) result.ok = false;
   }
 
-  // ---- V-S11: 启动器图标 (D-INT-121) ----
+  // ---- V-S11: 启动器图标 (D-INT-129) ----
   // 清单无 icon → skip；框架图标（0x01 包头）→ skip（由系统解析）；
   // app 引用 → 查 arsc（须存在、含该 entry id、值指向的 res/ 文件
   // 须在包内），缺一即 FAIL；字符串 icon → FAIL（V-I-2 要求旧包失败）。

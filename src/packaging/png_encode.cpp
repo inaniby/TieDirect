@@ -1,4 +1,4 @@
-// 最小 PNG 编码器（第 4 阶段图标修法 D-INT-121）。
+// 最小 PNG 编码器（第 4 阶段图标修法 D-INT-129）。
 //
 // 结构：PNG 签名 + IHDR（8-bit RGBA、非隔行）+ IDAT（zlib 流：
 // 0x78 0x01 + 单个 fixed-Huffman DEFLATE 块 + Adler-32）+ IEND。

@@ -1,4 +1,4 @@
-// 最小 PNG 解码器（第 4 阶段图标修法 D-INT-121，I-5 自定义图标
+// 最小 PNG 解码器（第 4 阶段图标修法 D-INT-129，I-5 自定义图标
 // 母版读入）：解析 IHDR/PLTE/tRNS/IDAT，zlib 解压（复用
 // ZipReader::Inflate 的自研 RFC 1951 实现，不依赖 zlib），反滤波，
 // 转 8-bit RGBA。只支持 8-bit、非隔行、色型 0/2/3/4/6；隔行

@@ -28,7 +28,7 @@ BINDING = [
     "dt_parser.cpp",
     "dt_validator.cpp",
     "dependency.cpp",
-    "resource_pool.cpp",  # D-INT-121: 清单测试的图标池
+    "resource_pool.cpp",  # D-INT-129: 清单测试的图标池
 ]
 MANIFEST = ["capabilities.cpp", "axml.cpp", "manifest_gen.cpp",
             "manifest_check.cpp"]

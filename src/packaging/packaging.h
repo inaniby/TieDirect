@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "binding/binding_table.h"
-#include "binding/resource_pool.h"  // D-INT-121: set_resource_pool
+#include "binding/resource_pool.h"  // D-INT-129: set_resource_pool
 #include "common/diagnostics.h"
 #include "manifest/manifest_decl.h"
 #include "packaging/artifact.h"
@@ -63,7 +63,7 @@ class Packaging {
   void set_dex_files(std::vector<std::vector<uint8_t>> dex_files) {
     dex_files_ = std::move(dex_files);
   }
-  // 第 4 阶段图标修法（D-INT-121）：resources.arsc 字节（STORED，
+  // 第 4 阶段图标修法（D-INT-129）：resources.arsc 字节（STORED，
   // 排在 Manifest 之后）。未设置（空）时不写 arsc 条目（旧行为，
   // 供不走图标管线的单测；驱动在 I-4 接线后恒设置）。
   void set_resources_arsc(std::vector<uint8_t> arsc) {
@@ -78,7 +78,7 @@ class Packaging {
   // project_classes are the app's own class names (dotted or slash;
   // C5 normalizes). bindings is borrowed: the caller must keep it
   // alive through build_apk() (C5 skips when null).
-  // D-INT-121: the res/ file source is a SEPARATE input from the C5
+  // D-INT-129: the res/ file source is a SEPARATE input from the C5
   // bindings — set_resource_pool wires the pool whose PackagedResFiles
   // are written (app icon + library res/), while set_bindings wires
   // the C5 class table. They are usually the same pool (the driver
@@ -122,14 +122,14 @@ class Packaging {
   size_t page_size_ = 16384;
   // W7: dex files in ZIP order (dex_files_[0] = classes.dex).
   std::vector<std::vector<uint8_t>> dex_files_;
-  // D-INT-121: resources.arsc bytes (empty = no entry, legacy).
+  // D-INT-129: resources.arsc bytes (empty = no entry, legacy).
   std::vector<uint8_t> resources_arsc_;
   // Stage 2 (W7 integration): C4/C5 inputs, see the setters above.
   std::vector<std::string> dex_classes_;
   bool dex_classes_known_ = false;
   std::vector<std::string> project_classes_;
   const BindingTable* bindings_ = nullptr;
-  // D-INT-121: res/ file source (see set_resource_pool). Borrowed
+  // D-INT-129: res/ file source (see set_resource_pool). Borrowed
   // shared ownership: the caller keeps the pool alive through
   // build_apk() (the driver holds it via the BindingTable).
   std::shared_ptr<ResourcePool> resource_pool_;

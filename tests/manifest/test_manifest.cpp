@@ -180,7 +180,7 @@ static void DumpTree(const AxmlElement& e, int depth, std::string* out) {
     *out += " ";
     if (!a.ns_uri.empty()) *out += "android:";
     *out += a.name + "=" + a.value;
-    // D-INT-121: 引用属性附 ref id（golden 须分清字符串与引用；
+    // D-INT-129: 引用属性附 ref id（golden 须分清字符串与引用；
     // 只印规范串时二者无差别——theme 早已是引用，golden 里仍只见串）。
     if (a.kind == AxmlAttribute::Kind::Reference) {
       char buf[20];
@@ -193,7 +193,7 @@ static void DumpTree(const AxmlElement& e, int depth, std::string* out) {
   for (const auto& c : e.children) DumpTree(c, depth + 1, out);
 }
 
-// D-INT-121: 图标池（三个测试图标）。插入顺序定 ID：
+// D-INT-129: 图标池（三个测试图标）。插入顺序定 ID：
 // ic_launcher=0x7f010000、lib_icon=0x7f010001、custom=0x7f010002。
 static std::shared_ptr<ResourcePool> MakeIconPool() {
   auto pool = std::make_shared<ResourcePool>();
@@ -214,7 +214,7 @@ static std::shared_ptr<ResourcePool> MakeIconPool() {
   return pool;
 }
 
-// D-INT-121: 带图标池的绑定表（清单生成须解析 icon 引用；
+// D-INT-129: 带图标池的绑定表（清单生成须解析 icon 引用；
 // manifest_gen 只调 Find，不解析 PNG，故 1 字节 dummy 文件足够）。
 static const BindingTable& IconBindings() {
   static BindingTable t = [] {
@@ -1326,7 +1326,7 @@ int main(int argc, char** argv) {
               "android.hardware.camera")
         has_feature = true;
       if (e.name == "application") {
-        // D-INT-121: icon is a reference now; the round-tripped
+        // D-INT-129: icon is a reference now; the round-tripped
         // value is the aapt2 "@0x..." form (the app name is not in
         // the pool), so the kind + id are what prove the emission.
         if (const AxmlAttribute* ic =
@@ -1613,7 +1613,7 @@ int main(int argc, char** argv) {
         if (!g.empty()) gles = g;
       }
       if (e.name == "application") {
-        // D-INT-121: icon is a reference now; the round-tripped
+        // D-INT-129: icon is a reference now; the round-tripped
         // value is the aapt2 "@0x..." form (see the w7 merged test).
         if (const AxmlAttribute* ic =
                 e.find_attr(kAndroidNamespace, "icon"))
@@ -2299,7 +2299,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  // 20. D-INT-121: icon must be a TYPE_REFERENCE, not a string.
+  // 20. D-INT-129: icon must be a TYPE_REFERENCE, not a string.
   // PackageParser reads the icon with getResourceId, which returns 0
   // for a TYPE_STRING value, so a string "@mipmap/ic_launcher" was
   // ignored and the launcher showed no icon. App icons resolve

@@ -73,7 +73,7 @@ def has(cmd):
 
 
 def _png_pixels(data):
-    # 最小 PNG 解码（D-INT-121，I-5 自定义图标对照）：只支持 8-bit、
+    # 最小 PNG 解码（D-INT-129，I-5 自定义图标对照）：只支持 8-bit、
     # 非隔行、色型 6（RGBA），滤波器 0-4。返回 (w, h, rgba)。
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
     pos = 8
@@ -119,7 +119,7 @@ def _png_pixels(data):
 
 
 def _axml_icon_ref(apk_bytes):
-    # 最小 AXML 读数（D-INT-121，I-6 合并接线对照）：从 APK 的
+    # 最小 AXML 读数（D-INT-129，I-6 合并接线对照）：从 APK 的
     # AndroidManifest.xml 读 application 的 icon 属性，返回
     # (is_reference, ref_id)。串池按 flags 分支：UTF-8（0x100，
     # aapt2 同款双长度前缀）与旧 UTF-16 都认。
@@ -629,7 +629,7 @@ def main():
             z.writestr("res/layout/main.xml", layout)
 
     def _make_icon_aar(path, icon_png):
-        # D-INT-121 (I-6)：声明应用图标的 AAR——文本清单含
+        # D-INT-129 (I-6)：声明应用图标的 AAR——文本清单含
         # <application android:icon="@mipmap/lib_icon"> + R.txt
         # mipmap 行 + res/mipmap-mdpi/lib_icon.png。
         rtxt = "int mipmap lib_icon 0x0\n"
@@ -673,7 +673,7 @@ def main():
         check("res-verbose-line",
               "resource: test.aar R.txt rows=8 "
               "ids=0x7f020000-0x7f050000 res files=2" in out,
-              f"out={out!r}")  # D-INT-121: 应用图标占首位类型号
+              f"out={out!r}")  # D-INT-129: 应用图标占首位类型号
               # （mipmap=0x7f01），库类型号顺延一位
         if os.path.isfile(res_apk):
             with zipfile.ZipFile(res_apk) as z:
@@ -688,7 +688,7 @@ def main():
                   rc == 0 and "verify-apk: PASS" in out
                   and "[verify] 资源：ok" in out,
                   f"rc={rc} out={out!r}")
-    # D-INT-121 (I-5)：自定义图标——proj [android] icon + 母版下采样。
+    # D-INT-129 (I-5)：自定义图标——proj [android] icon + 母版下采样。
     iconproj = os.path.join(work, "iconapp")
     rc, out, err = run(["new", "iconapp", "--apk", "--no-git"], cwd=work)
     check("icon-new", rc == 0 and os.path.isfile(
@@ -742,7 +742,7 @@ def main():
               and not os.path.isfile(
                   os.path.join(iconbad, "out", "iconbad.apk")),
               f"rc={rc} out={out!r} err={err!r}")
-    # D-INT-121 (I-6)：AAR 合并接线——声明图标的 AAR 进清单；
+    # D-INT-129 (I-6)：AAR 合并接线——声明图标的 AAR 进清单；
     # proj 图标优先于 AAR 图标（§7.4）。
     mergeproj = os.path.join(work, "mergeapp")
     rc, out, err = run(["new", "mergeapp", "--apk", "--no-git"], cwd=work)
@@ -1259,7 +1259,7 @@ def main():
             # no_signature 的 v1/v2/v3 由 FAIL 改为 skip（S2-N29），
             # 总体由 FAIL 改为 PASS；(c) D-INT-40 新增第 7 行
             # .so 名字 ASCII（V-S8）；(d) D-INT-58 新增第 8 行
-            # .so 未定义符号（V-S10）；(e) D-INT-121 新增第 13 行
+            # .so 未定义符号（V-S10）；(e) D-INT-129 新增第 13 行
             # 启动器图标（V-S11）。
             def rows(status):
                 # status: 13 个状态，顺序 zip/v1/v2/v3/.so 对齐/.so 动态

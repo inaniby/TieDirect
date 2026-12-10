@@ -1,4 +1,4 @@
-// 最小 resources.arsc writer（第 4 阶段图标修法 D-INT-121）。
+// 最小 resources.arsc writer（第 4 阶段图标修法 D-INT-129）。
 #include "packaging/arsc_writer.h"
 
 #include <algorithm>

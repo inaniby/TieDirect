@@ -41,7 +41,7 @@ bool StartsWith(const std::string& s, const std::string& prefix) {
 
 int zip_entry_order_rank(const std::string& name) {
   if (name == "AndroidManifest.xml") return 0;
-  // D-INT-121（设计 §5.3）：resources.arsc 紧跟 Manifest。
+  // D-INT-129（设计 §5.3）：resources.arsc 紧跟 Manifest。
   if (name == "resources.arsc") return 1;
   if (StartsWith(name, "res/")) return 2;
   if (StartsWith(name, "assets/")) return 3;

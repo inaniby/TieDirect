@@ -44,7 +44,7 @@ PACKAGING = [
     "apk_verify.cpp",
     "packaging.cpp",
     "png_encode.cpp",
-    "png_decode.cpp",  # D-INT-121 I-5: 自定义图标母版解码
+    "png_decode.cpp",  # D-INT-129 I-5: 自定义图标母版解码
     "icon_gen.cpp",
     "arsc_writer.cpp",
 ]

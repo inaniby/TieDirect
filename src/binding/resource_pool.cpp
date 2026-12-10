@@ -288,7 +288,7 @@ ResourceDeclarations ExtractResourceDeclarations(
       out.declared.emplace_back("color", stem);
     } else if (IsResourceType(type_dir)) {
       // 非白名单文件类型（raw/font）不进 1:1 检查（已知缺口）。
-      // mipmap 于 D-INT-121 入白名单，图标 PNG 由此进声明集。
+      // mipmap 于 D-INT-129 入白名单，图标 PNG 由此进声明集。
       out.declared.emplace_back(type_dir, stem);
     }
     // 非 values XML：扫 @+id / enum / flag（文本或 AXML）。
@@ -303,7 +303,7 @@ ResourceDeclarations ExtractResourceDeclarations(
 
 namespace {
 
-// 全部库的声明集合（合并池）。app 自有资源（D-INT-121）同样进声明集，
+// 全部库的声明集合（合并池）。app 自有资源（D-INT-129）同样进声明集，
 // 来源标为 "应用资源"（诊断用）。
 DeclaredSets CollectDeclared(const std::vector<AarResources>& libs,
                              const std::vector<AppResource>& app) {
@@ -343,7 +343,7 @@ DeclaredSets CollectDeclared(const std::vector<AarResources>& libs,
 }
 
 // R.txt 全部行的并集键（(类型, 名) → 首个来源库），不含 styleable
-// int 行（索引行不是独立资源）。app 自有资源（D-INT-121）的 (类型, 名)
+// int 行（索引行不是独立资源）。app 自有资源（D-INT-129）的 (类型, 名)
 // 同样进键集（不伪造 R.txt 行，但键本身即充当 1:1 检查的行），
 // 否则 app 图标文件会在反向检查里报“无对应 R.txt 行”。
 std::map<std::pair<std::string, std::string>, std::string> CollectRowKeys(
@@ -478,7 +478,7 @@ bool ResourcePool::BuildTables(const std::vector<AarResources>& libs,
   };
   std::vector<PendingArray> pending;
 
-  // D-INT-121：app 自有资源先播种（排首位、app 优先）。同 (type, name)
+  // D-INT-129：app 自有资源先播种（排首位、app 优先）。同 (type, name)
   // 的库行随后被 index_ 命中而跳过，app 于是胜出。
   for (const AppResource& app : app_resources_) {
     if (!IsResourceType(app.type)) continue;  // 白名单外跳过（与 R.txt 同款）
@@ -808,7 +808,7 @@ std::vector<FinalResource> ResourcePool::LibrarySymbols(
 std::vector<ResFileEntry> ResourcePool::PackagedResFiles() const {
   std::vector<ResFileEntry> out;
   std::set<std::string> seen;
-  // D-INT-121：app 自有资源先行（同路径时 app 胜出，首个胜出）。
+  // D-INT-129：app 自有资源先行（同路径时 app 胜出，首个胜出）。
   for (const AppResource& app : app_resources_) {
     for (const ResFileEntry& f : app.files) {
       if (seen.find(f.path) != seen.end()) continue;

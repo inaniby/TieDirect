@@ -1,4 +1,4 @@
-// 最小 PNG 解码器（D-INT-121，I-5）。见 png_decode.h。
+// 最小 PNG 解码器（D-INT-129，I-5）。见 png_decode.h。
 #include "packaging/png_decode.h"
 
 #include <cstring>

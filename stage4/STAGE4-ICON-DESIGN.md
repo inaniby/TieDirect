@@ -152,7 +152,7 @@ resources.arsc                       876 字节，ZIP 内 Stored
 `src/sema/DEVIATIONS.md` 里**没有 D-INT-88 条目**（grep 无命中）。D-INT-88 的完整记录在：
 STAGE3-REPORT.md（§D-INT-88 节与 §D-4 表）、`manifest_gen.cpp:949` 注释、`axml.h:38` 注释、
 `stage3/STAGE3-DESIGN.md:1066-1067`（D-3/D-4 行）。本稿的 DEVIATIONS 登记须新建
-“D-INT-121 启动器图标”条目（编号顺延：现有 D-INT-120 为最新），并在其中注明 D-INT-88 的
+“D-INT-129 启动器图标”条目（编号顺延：现有 D-INT-120 为最新），并在其中注明 D-INT-88 的
 引用位置，不假装 DEVIATIONS 里已有该条。
 
 ### §1.6 结绳对照（已核实本地公开仓，不假设有现成 mipmap 注解可抄）
@@ -551,7 +551,7 @@ AAR 的 icon 引用在池里查不到 → 编译期报错（§3.3 同款）。�
 | I-3 | ARSC writer + 打包 | 最小 writer（1 package / 1 type / 5 entries）+ 自读校验 + ZIP 顺序加 arsc 档 + STORED 口径 | I-1 |
 | I-4 | 引用发射 | `decl.icon` 解析 + 池查 ID + 框架表 + fail-closed + manifest 测试同步（`manifest-basic.txt` golden 的 icon 行由字符串改为引用；`test_manifest.cpp:903-921` 的往返断言同步） | I-1 |
 | I-5 | 项目配置与自定义图 | proj `[android] icon` 键（`options.cpp` + `ProjectConfig`）+ 母版读入/校验/双线性下采样 + 四种非法输入报错 | I-1、I-2 |
-| I-6 | AAR 合并接线 + 文档 | `merge_aar_manifests` 接入 runPipeline + 测试说明（V-I-1–V-I-5）+ DEVIATIONS 登记 D-INT-121 | I-4 |
+| I-6 | AAR 合并接线 + 文档 | `merge_aar_manifests` 接入 runPipeline + 测试说明（V-I-1–V-I-5）+ DEVIATIONS 登记 D-INT-129 | I-4 |
 | I-7 | 全量 + 打包 + 真机验证 | 全量套件、两载体包、V-I-1–V-I-5 真机轮；合入与推送须用户点头 | I-0–I-6 |
 
 ### §10.2 与其它线的关系与合入顺序
@@ -627,7 +627,7 @@ AAR 的 icon 引用在池里查不到 → 编译期报错（§3.3 同款）。�
    仿佛合并已在跑。实测 `merge_aar_manifests` 全仓零调用点（DEP-1 deferred），
    `decl.icon` 今天永远是空 → 永远走默认字符串。AAR 图标路径须先接线才存在，见 §8。
 2. **“DEVIATIONS 里 D-INT-88 条目”不存在**：`src/sema/DEVIATIONS.md` grep `D-INT-88` 无命中。
-   D-INT-88 的记录在 STAGE3-REPORT.md、代码注释与 stage3 设计表里。本稿登记须新建 D-INT-121 条目。
+   D-INT-88 的记录在 STAGE3-REPORT.md、代码注释与 stage3 设计表里。本稿登记须新建 D-INT-129 条目。
 3. **“结绳有 mipmap 注解可仿”不成立**：结绳无任何 mipmap 注解；启动图标走编译器配置
    `appConfig.appIcon`。本稿据此把图标归属定为项目配置，不补源码注解。
 4. **“只改清单发射就能修”不成立**：包里无 res/、无 arsc，单改引用发射只会得到悬空引用。

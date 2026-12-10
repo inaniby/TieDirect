@@ -67,7 +67,7 @@ static bool HasCode(const Diagnostics& d, const std::string& code) {
   return false;
 }
 
-// D-INT-121: 图标池 + arsc（供全部 build_apk 辅助复用）。清单引用发射
+// D-INT-129: 图标池 + arsc（供全部 build_apk 辅助复用）。清单引用发射
 // 须池中有 icon；build_apk 内自验 V-S11 须 arsc 与池同源。
 // 池只含默认图标（mipmap/ic_launcher → 0x7f010000）。
 static std::shared_ptr<ResourcePool> IconPool() {
@@ -561,8 +561,8 @@ int main(int argc, char** argv) {
     so.bytes = seam_so;  // W8: V-S6 rejects the host-gcc app_so (glibc)
     Diagnostics dp;
     Packaging packaging(so, decl, axml, dp);
-    packaging.set_resources_arsc(IconArsc());  // D-INT-121
-    packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
+    packaging.set_resources_arsc(IconArsc());  // D-INT-129
+    packaging.set_resource_pool(IconPool());  // D-INT-129: res/ 图标文件源（C5 绑定表另走 set_bindings）
     SigningConfig signing;
     signing.project_dir = tmp.string();
     signing.key_bits = 1024;  // fast debug key for tests
@@ -598,8 +598,8 @@ int main(int argc, char** argv) {
     // Rebuild: the debug key is reused, so the APK must be identical.
     Diagnostics dp2;
     Packaging packaging2(so, decl, axml, dp2);
-    packaging2.set_resources_arsc(IconArsc());  // D-INT-121
-    packaging2.set_resource_pool(IconPool());  // D-INT-121: 与首建一致
+    packaging2.set_resources_arsc(IconArsc());  // D-INT-129
+    packaging2.set_resource_pool(IconPool());  // D-INT-129: 与首建一致
     packaging2.set_signing_config(signing);
     ApkFile apk2 = packaging2.build_apk();
     Check(apk2.bytes == apk.bytes, "apk: rebuild with reused key is identical");
@@ -678,8 +678,8 @@ int main(int argc, char** argv) {
       so.bytes = so_bytes;
       Diagnostics dp;
       Packaging packaging(so, decl, axml, dp);
-      packaging.set_resources_arsc(IconArsc());  // D-INT-121
-      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
+      packaging.set_resources_arsc(IconArsc());  // D-INT-129
+      packaging.set_resource_pool(IconPool());  // D-INT-129: res/ 图标文件源（C5 绑定表另走 set_bindings）
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;
@@ -787,7 +787,7 @@ int main(int argc, char** argv) {
         {"resources.arsc", IconArsc(), 0, 1},
         {"lib/arm64-v8a/libapp.so", seam_so, 0, 4096},
     };
-    // D-INT-121: 图标 PNG（V-S11 须它们在包内；STORED）。
+    // D-INT-129: 图标 PNG（V-S11 须它们在包内；STORED）。
     for (const IconFile& f : GenerateDefaultIcon())
       entries.push_back(ZipEntrySpec{"res/" + f.path, f.png, 0, 1});
     std::vector<uint8_t> unsigned_zip;
@@ -955,8 +955,8 @@ int main(int argc, char** argv) {
       SharedLibrary so;
       so.bytes = seam_so;  // W8: V-S6 rejects the host-gcc app_so
       Packaging packaging(so, decl, axml, *out_diags);
-      packaging.set_resources_arsc(IconArsc());  // D-INT-121
-      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
+      packaging.set_resources_arsc(IconArsc());  // D-INT-129
+      packaging.set_resource_pool(IconPool());  // D-INT-129: res/ 图标文件源（C5 绑定表另走 set_bindings）
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;  // fast debug key for tests
@@ -1100,8 +1100,8 @@ int main(int argc, char** argv) {
     so.bytes = seam_so;
     Diagnostics dp;
     Packaging packaging(so, decl, axml, dp);
-    packaging.set_resources_arsc(IconArsc());  // D-INT-121
-    packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
+    packaging.set_resources_arsc(IconArsc());  // D-INT-129
+    packaging.set_resource_pool(IconPool());  // D-INT-129: res/ 图标文件源（C5 绑定表另走 set_bindings）
     SigningConfig signing;
     signing.project_dir = ns_dir.string();
     signing.sign = false;
@@ -1237,8 +1237,8 @@ int main(int argc, char** argv) {
       SharedLibrary so;
       so.bytes = so_bytes;
       Packaging packaging(so, decl, axml, *out_diags);
-      packaging.set_resources_arsc(IconArsc());  // D-INT-121
-      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
+      packaging.set_resources_arsc(IconArsc());  // D-INT-129
+      packaging.set_resource_pool(IconPool());  // D-INT-129: res/ 图标文件源（C5 绑定表另走 set_bindings）
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;  // fast debug key for tests
@@ -1312,8 +1312,8 @@ int main(int argc, char** argv) {
       SharedLibrary so;
       so.bytes = seam_so;
       Packaging packaging(so, decl, axml, *out_diags);
-      packaging.set_resources_arsc(IconArsc());  // D-INT-121
-      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源
+      packaging.set_resources_arsc(IconArsc());  // D-INT-129
+      packaging.set_resource_pool(IconPool());  // D-INT-129: res/ 图标文件源
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;
@@ -1322,7 +1322,7 @@ int main(int argc, char** argv) {
       if (wire_c45) {
         packaging.set_dex_classes(std::move(dex_classes));
         packaging.set_project_classes(std::move(project_classes));
-        // D-INT-121: C5 绑定表只在 C4/C5 输入接通时挂（skip 契约）；
+        // D-INT-129: C5 绑定表只在 C4/C5 输入接通时挂（skip 契约）；
         // res/ 池在上面已无条件挂。
         packaging.set_bindings(&icon_bindings);
       }
@@ -1623,8 +1623,8 @@ int main(int argc, char** argv) {
     so.bytes = seam_so;
     Diagnostics dp;
     Packaging packaging(so, decl, axml, dp);
-    packaging.set_resources_arsc(IconArsc());  // D-INT-121
-    packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
+    packaging.set_resources_arsc(IconArsc());  // D-INT-129
+    packaging.set_resource_pool(IconPool());  // D-INT-129: res/ 图标文件源（C5 绑定表另走 set_bindings）
     SigningConfig signing;
     signing.project_dir = tmp.string();
     signing.key_bits = 1024;
@@ -1681,8 +1681,8 @@ int main(int argc, char** argv) {
     so.bytes = seam_so;
     Diagnostics dp;
     Packaging packaging(so, decl, axml, dp);
-    packaging.set_resources_arsc(IconArsc());  // D-INT-121
-    packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
+    packaging.set_resources_arsc(IconArsc());  // D-INT-129
+    packaging.set_resource_pool(IconPool());  // D-INT-129: res/ 图标文件源（C5 绑定表另走 set_bindings）
     SigningConfig signing;
     signing.project_dir = tmp.string();
     signing.key_bits = 1024;
@@ -1742,8 +1742,8 @@ int main(int argc, char** argv) {
       SharedLibrary so;
       so.bytes = seam_so;
       Packaging packaging(so, decl, axml, *out_diags);
-      packaging.set_resources_arsc(IconArsc());  // D-INT-121
-      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
+      packaging.set_resources_arsc(IconArsc());  // D-INT-129
+      packaging.set_resource_pool(IconPool());  // D-INT-129: res/ 图标文件源（C5 绑定表另走 set_bindings）
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;
@@ -1937,7 +1937,7 @@ int main(int argc, char** argv) {
       if (!RTable::LoadFromBytes(rb, "test.aar", &lib.rtable, d))
         return std::shared_ptr<ResourcePool>();
       lib.res_files = std::move(res_files);
-      // D-INT-121: 默认图标进 app 资源（与库资源同池；清单 icon 引用
+      // D-INT-129: 默认图标进 app 资源（与库资源同池；清单 icon 引用
       // 与 arsc 都由此池出，build_res_apk 不再另起空绑定表）。
       std::vector<ResFileEntry> icon_files;
       for (const IconFile& f : GenerateDefaultIcon())
@@ -2007,7 +2007,7 @@ int main(int argc, char** argv) {
       packaging.set_signing_config(signing);
       packaging.set_dex_bytes(dex);
       packaging.set_resource_pool(bindings.resource_pool_shared());
-      // D-INT-121: arsc 与清单 icon 同源（res 池）。
+      // D-INT-129: arsc 与清单 icon 同源（res 池）。
       if (bindings.resource_pool() != nullptr) {
         Diagnostics ad;
         std::vector<uint8_t> arsc = BuildResourcesArsc(
@@ -2062,7 +2062,7 @@ int main(int argc, char** argv) {
       int values_pos = pos("res/values/values.xml");
       int lib_pos = pos("lib/arm64-v8a/libapp.so");
       int dex_pos = pos("classes.dex");
-      // D-INT-121: res/ 内按路径字典序（layout < mipmap×5 < values），
+      // D-INT-129: res/ 内按路径字典序（layout < mipmap×5 < values），
       // 故 layout=2、values=8、lib=9、dex=10。
       Check(layout_pos == 2 && values_pos == 8,
             "resapk: res/ entries follow manifest in path order");
@@ -2071,7 +2071,7 @@ int main(int argc, char** argv) {
       for (const auto& e : cd.entries) {
         if (e.name.rfind("res/", 0) == 0) {
           if (e.name.rfind("res/mipmap-", 0) == 0) {
-            // D-INT-121: 图标 PNG 为 STORED（I-3 打包规则）。
+            // D-INT-129: 图标 PNG 为 STORED（I-3 打包规则）。
             Check(e.method == 0, "resapk: icon PNGs are STORED");
           } else {
             Check(e.method == 8, "resapk: res/ entries are DEFLATED");
@@ -2104,7 +2104,7 @@ int main(int argc, char** argv) {
       if (axml.empty() || db.has_errors()) return std::vector<uint8_t>{};
       std::vector<ZipEntrySpec> entries;
       entries.push_back(ZipEntrySpec{"AndroidManifest.xml", axml, 8, 1});
-      // D-INT-121: arsc + 图标 PNG（V-S11 须它们在包内；只走 V-S9 的
+      // D-INT-129: arsc + 图标 PNG（V-S11 须它们在包内；只走 V-S9 的
       // 负向仍只坏 V-S9）。
       entries.push_back(ZipEntrySpec{"resources.arsc", IconArsc(), 0, 1});
       for (const IconFile& f : GenerateDefaultIcon())
@@ -2298,8 +2298,8 @@ int main(int argc, char** argv) {
       SharedLibrary so;
       so.bytes = seam_so;
       Packaging packaging(so, recv_decl(), axml, dp);
-      packaging.set_resources_arsc(IconArsc());  // D-INT-121
-      packaging.set_resource_pool(IconPool());  // D-INT-121: res/ 图标文件源（C5 绑定表另走 set_bindings）
+      packaging.set_resources_arsc(IconArsc());  // D-INT-129
+      packaging.set_resource_pool(IconPool());  // D-INT-129: res/ 图标文件源（C5 绑定表另走 set_bindings）
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;
@@ -2405,7 +2405,7 @@ int main(int argc, char** argv) {
         {"resources.arsc", IconArsc(), 0, 1},
         {"lib/arm64-v8a/libapp.so", seam_so, 0, 4096},
     };
-    // D-INT-121: 图标 PNG（V-S11 须它们在包内；STORED）。
+    // D-INT-129: 图标 PNG（V-S11 须它们在包内；STORED）。
     for (const IconFile& f : GenerateDefaultIcon())
       entries.push_back(ZipEntrySpec{"res/" + f.path, f.png, 0, 1});
     std::vector<uint8_t> unsigned_zip;
@@ -8106,7 +8106,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  // 27. 最小 PNG 编码器 + 默认图标（第 4 阶段图标修法 D-INT-121）。
+  // 27. 最小 PNG 编码器 + 默认图标（第 4 阶段图标修法 D-INT-129）。
   {
     auto read_be32 = [](const std::vector<uint8_t>& b, size_t off) {
       return (static_cast<uint32_t>(b[off]) << 24) |
@@ -8213,7 +8213,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  // 28. resources.arsc 最小 writer + 打包（第 4 阶段图标修法 D-INT-121）。
+  // 28. resources.arsc 最小 writer + 打包（第 4 阶段图标修法 D-INT-129）。
   {
     // 池：默认图标进 app 资源。
     auto icon_pool = std::make_shared<ResourcePool>();
@@ -8344,7 +8344,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  // 29. PNG 解码 + 自定义图标（第 4 阶段图标修法 D-INT-121，I-5）。
+  // 29. PNG 解码 + 自定义图标（第 4 阶段图标修法 D-INT-129，I-5）。
   // 夹具见 tests/packaging/fixtures/icon/（Python 生成，zlib 动态
   // Huffman；公式图案，见生成脚本注释）。
   {

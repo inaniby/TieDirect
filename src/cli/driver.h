@@ -101,7 +101,7 @@ struct ProjectConfig {
   std::string abi = "arm64-v8a";
   int min_sdk = 26;
   int target_sdk = 35;
-  // D-INT-121: 自定义启动器图标母版路径（相对工程目录；空 = 默认图）。
+  // D-INT-129: 自定义启动器图标母版路径（相对工程目录；空 = 默认图）。
   std::string icon;
   bool has_android = false;
   bool has_dependencies_section = false;  // 出现即警告 CLI-041（本节被忽略）

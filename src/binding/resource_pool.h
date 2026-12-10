@@ -11,7 +11,7 @@
 //     id、integer、interpolator、layout、mipmap、plurals、string、style、
 //     styleable、xml。语料中无 raw/font 类型，故不进白名单；
 //     未来含这些类型的 AAR 须扩白名单（已知缺口）。mipmap 于第 4 阶段
-//     图标修法（D-INT-121）入白名单：应用图标以 app 自有资源进池。
+//     图标修法（D-INT-129）入白名单：应用图标以 app 自有资源进池。
 //   - R.txt 值语义：0x0 值行 9,838 行（65%）为“打包期才编号”的占位
 //     值；0x7f 值行为库构建时已编号的引用符号旧值，重编号时一律
 //     忽略旧值、统一重编；styleable `int` 行为小十进制索引（非 ID）；
@@ -49,7 +49,7 @@
 
 namespace tiedirect {
 
-// 资源类型白名单（第 3 段 W8 定稿 16 种；第 4 阶段图标修法 D-INT-121
+// 资源类型白名单（第 3 段 W8 定稿 16 种；第 4 阶段图标修法 D-INT-129
 // 加 mipmap 为 17 种，见文件头实测依据）。白名单外类型报 TD-F-517
 //（附可用类型列表）。
 extern const char* kResourceTypeWhitelist[];
@@ -64,7 +64,7 @@ struct ResFileEntry {
   std::vector<uint8_t> bytes;    // 原始字节（原样打包）
 };
 
-// 应用自有资源（第 4 阶段图标修法 D-INT-121）：编译器生成的默认图标
+// 应用自有资源（第 4 阶段图标修法 D-INT-129）：编译器生成的默认图标
 // 或项目配置的自定义图标，以 app 输入进池，排首位（app 优先）。
 // 不伪造 R.txt 行：(type, name) 本身即充当 R.txt 行的键。
 struct AppResource {
@@ -96,7 +96,7 @@ struct FinalResource {
   std::vector<uint32_t> array_values;  // int[] 行的成员最终 ID
   size_t winner_library = 0;     // 优胜库在输入列表中的下标
   std::string winner_aar;        // 优胜库 AAR 路径
-  bool is_app = false;           // true = 应用自有资源（D-INT-121 图标）
+  bool is_app = false;           // true = 应用自有资源（D-INT-129 图标）
                                  // 优胜，无对应库；winner_library 无意义
 };
 
@@ -141,7 +141,7 @@ class ResourcePool {
   };
   CorrespondenceMisses ComputeMisses() const;
 
-  // ---- 应用自有资源（D-INT-121 图标）----
+  // ---- 应用自有资源（D-INT-129 图标）----
   // AddAppResource 须在 Build 之前调：同 (type, name) 的 app 输入唯一，
   // 后调的覆盖先调的（不并存）；非白名单类型在建表时跳过（与 R.txt 行
   // 同款口径）。BuildTables 先以 app 输入播种 finals_（排首位、app

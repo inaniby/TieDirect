@@ -19,7 +19,7 @@
 | S4-I-N2 | 目标态 | 清单 icon 是 `0x7f……` 引用 + `res/…/ic_launcher.png` 在包里 + `resources.arsc` 映射 ID；已用 Aster 对照包实测（icon=`@0x7f010000`、192x192 PNG 9,512B、arsc 876B，设计稿 §0.3） |
 | S4-I-N3 | 框架图标 ID 已核实 | `R$mipmap.sym_def_app_icon = 0x010D0000`、`R$drawable.sym_def_app_icon = 0x01080093`（API 35 `android.jar`）；可作 fallback，不作默认（设计稿 §1.7） |
 | S4-I-N4 | AAR 合并未接线 | `merge_aar_manifests` 全仓零调用点（DEP-1 deferred）；`decl.icon` 今天永远是空、永远走默认字符串；AAR 图标路径须先接线才存在（设计稿 §1.2、§8） |
-| S4-I-N5 | D-INT-88 记录位置 | `src/sema/DEVIATIONS.md` 里没有 D-INT-88 条目；记录在 STAGE3-REPORT.md、代码注释与 stage3 设计表里；本轮新建 D-INT-121 条目登记（设计稿 §1.5、附录 B） |
+| S4-I-N5 | D-INT-88 记录位置 | `src/sema/DEVIATIONS.md` 里没有 D-INT-88 条目；记录在 STAGE3-REPORT.md、代码注释与 stage3 设计表里；本轮新建 D-INT-129 条目登记（设计稿 §1.5、附录 B） |
 | S4-I-N6 | 应用无图标输入口 | `ProjectConfig` 无 icon 字段、`tiedirect.proj` 无 icon 键、sema 无写 `decl.icon` 处；`@附加清单` 只作子元素追加，写不了 application 自身属性（设计稿 §1.2） |
 | S4-I-N7 | 结绳对照：配置层，非注解 | 结绳启动图标走编译器配置 `android.appConfig.appIcon`（`"/res/icon.png"`），无 mipmap 注解；`@安卓资源[.图片/.动画/.布局/.XML]` 挂在类/变量/方法上，与图标无关（设计稿 §1.6） |
 | S4-I-N8 | 池与打包现状 | mipmap 不在 16 种白名单内（R.txt 行被跳过，`Find` 为 null）；app 无自有资源；全仓无 arsc 写出点；PNG 编码器不存在（CRC32 已有 `Crc32Ieee`）；`manifest_gen` 收得到 bindings 但从未用池（设计稿 §1.1、§1.4、§1.8） |

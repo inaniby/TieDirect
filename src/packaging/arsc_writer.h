@@ -1,4 +1,4 @@
-// 最小 resources.arsc writer（第 4 阶段图标修法 D-INT-121）。
+// 最小 resources.arsc writer（第 4 阶段图标修法 D-INT-129）。
 //
 // 序列化池中的 mipmap 条目，外加 1 个 string/app_name 条目
 // （D-INT-128：id 0x7f020000、值即应用 label 文本；aapt2 与 Aster

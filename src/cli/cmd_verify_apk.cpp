@@ -177,7 +177,7 @@ int runVerifyApk(const std::vector<std::string>& args) {
   row("dex 与 hasCode", by_id[7]);
   row2("DEX 载体类", by_id[7]);
   row("资源", by_id[9]);
-  row("启动器图标", by_id[11]);  // D-INT-121: V-S11
+  row("启动器图标", by_id[11]);  // D-INT-129: V-S11
   for (const auto& r : rows) {
     std::cout << "[verify] " << r.name << "：" << r.status;
     if (verbose && !r.detail.empty()) {
