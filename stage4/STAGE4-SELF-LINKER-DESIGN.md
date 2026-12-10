@@ -1,6 +1,6 @@
 # TieDirect 自写链接器设计
 
-> **状态**：设计稿，待用户拍板。**实现未开始。**
+> **状态**：用户 2026-12-10 08:58 已批 S4-L-1–S4-L-11 全按推荐 (a)，实施进行中；L-0 探针已完成（结论见附录 C）。
 > 分支 `self-linker`（从 main `6c35370` 建；worktree `~/workspace/linker-wt`）。
 > 总纲已定、本文不重议：用户 2026-12-10 08:46 点“做自写链接器设计”，设计先行，
 > 等设计稿批了再实施。
@@ -165,16 +165,16 @@ NDK clang 的 lld 同样接受）。根 = `gc_keep` + 入口符号（共享库�
 | E-2 | 程序头 | 10 个：PHDR、LOAD R、LOAD R E、LOAD RW、LOAD RW、DYNAMIC、GNU_RELRO、GNU_EH_FRAME、GNU_STACK（RW，size 0）、NOTE | 同（数量与类型同；偏移/大小可不同） |
 | E-3 | 段到节映射 | LOAD R：`.note.android.ident.dynsym.gnu.version.gnu.version_r.gnu.hash.dynstr.rela.dyn.rela.plt.rodata.eh_frame_hdr.eh_frame`；LOAD R E：`.text.plt`；LOAD RW：`.data.rel.ro.fini_array.init_array.dynamic.got.got.plt.relro_padding`；LOAD RW：`.data.bss` | 同（节分组同；`.relro_padding` 与 `.data` 的归属同） |
 | E-4 | 动态段 | 27 条：NEEDED ×4、FLAGS BIND_NOW、FLAGS_1 NOW、RELA/RELASZ/RELAENT/RELACOUNT、JMPREL/PLTRELSZ/PLTGOT/PLTREL、SYMTAB/SYMENT/STRTAB/STRSZ、GNU_HASH、INIT_ARRAY/INIT_ARRAYSZ、FINI_ARRAY/FINI_ARRAYSZ、VERSYM/VERNEED/VERNEEDNUM | 条目种类同；值按新布局算；**无 DT_SONAME**（实测无，见附录 B） |
-| E-5 | NEEDED | `liblog.so`、`libandroid.so`、`libdl.so`、`libc.so`（此顺序） | 同（顺序同；各条目的依据见 §5.4） |
+| E-5 | NEEDED | `liblog.so`、`libandroid.so`、`libdl.so`、`libc.so`（此顺序） | `liblog` / `libandroid` / `libc` 顺序同；`libdl.so` 默认不记（引用驱动，L-0 ② 证实无任何符号引用；须真机验证 T4，见 §5.4 / 附录 C） |
 | E-6 | 重定位 | 209 × RELATIVE、160 × JUMP_SLOT、99 × ABS64、31 × GLOB_DAT（合计 499；`.rela.dyn` 339 条、`.rela.plt` 160 条） | 类型集合同；条数随内容变，但每类须可逐条解释（无一类是“不知道哪来的”） |
 | E-7 | 未定义符号 | libandroid 系（`ALooper_*`、`AInputQueue_*`、`AKeyEvent_*`、`AMotionEvent_*`、`ANativeActivity_finish`、`ANativeWindow_*`）、`__android_log_print`（liblog）、libc 系（带 `@LIBC` 版本后缀，如 `__cxa_atexit@LIBC`、`calloc@LIBC`），以及弱未定义 `__td_js_method_count` / `__td_js_methods`（加载时解为 0） | 同（符号集合同；弱未定义保留弱绑定） |
 | E-8 | 导出符号 | 入口符号（`ANativeActivity_onCreate` 或活动载体 JNI 入口）+ `Java_*` 转发器 + 全部 `.t` 函数（全局符号） | 同（导出集合须一致；`--gc-sections` 保根后的集合，见 §6） |
-| E-9 | `.note.android.ident` | NT_VERSION，内容含 `r27c` 与 build-id | 探针定（L-0 ④：能省则省，省不了就复刻——见 §4.4） |
-| E-10 | 页对齐 | LOAD 段 `Align 0x1000`（4KB） | 同（实测 4KB；16KB 问题见 §4.5 探针） |
-| E-11 | `.init_array` / `.fini_array` | 各 16 字节（1 条目）；文件内全零，靠 `R_AARCH64_RELATIVE` 重定位填充（addend 分别为 `0x2c110` / `0x148a8`） | 条目数同；来源须可追踪（L-0 ③） |
+| E-9 | `.note.android.ident` | NT_VERSION，内容含 `r27c` 与 build-id | L-0 ④ 倾向可省（首轮不发；须真机验证 T2）——见 §4.4 / 附录 C；若真机不接受则复刻 |
+| E-10 | 页对齐 | LOAD 段 `Align 0x1000`（4KB） | 首轮取 16KB（`Align 0x4000`；L-0 ⑤ 倾向，须真机验证 T3）——实测 4KB 不合规（AOSP 检查），见 §4.5 / 附录 C |
+| E-11 | `.init_array` / `.fini_array` | 各 16 字节（2 条目）；文件内全零，靠 `R_AARCH64_RELATIVE` 重定位填充（fini 目标 `0x14890` / `0x148a8`，init 目标 `0x2c110` / `0x2c744`） | 条目数同（2 条目）；来源已定（L-0 ③）：fini 全出自 `crtbegin_so.o`（`__on_dlclose` + `__on_dlclose_late`），init 全出自 compiler-rt `aarch64.c.o`（`init_have_lse_atomics` + `__init_cpu_features`）；首轮缺省与否见附录 C（T1，须真机验证） |
 | E-12 | `.eh_frame` / `.eh_frame_hdr` | 有；`GNU_EH_FRAME` 程序头指向 `.eh_frame_hdr` | 同（后端 `.eh_frame` 原样搬运 + 重建 `_hdr`） |
 | E-13 | `.comment` | 有（合并自输入 `.o`） | 同（原样合并） |
-| E-14 | 调试信息 | 实测包无 `.symtab`（已 strip；构建旗标与 `.symtab` 有无的关系见 L-0 ⑥） | 按 S4-L-8（debug 保留 / 正式版不发） |
+| E-14 | 调试信息 | 实测包无 `.symtab`（已 strip；`.symtab` 有无只由 `--strip` / `--no-strip` 决定，L-0 ⑥；`--release` 对 `.so` 逐字节无影响） | 按 S4-L-8（debug 保留 / 正式版不发；`.symtab` 按 strip 旗标发不发） |
 
 ---
 
@@ -294,9 +294,13 @@ pltSymbol(r.symbol)`）。
 `R_AARCH64_RELATIVE` 填充（计入 `DT_RELACOUNT`；RELATIVE 条目排在
 `.rela.dyn` 前部——与实测 `RELACOUNT 209` 一致）。
 - `.data.rel.ro` 内的 ABS64 重定位（虚表槽位、`tdstrtab` / `tdjsmethods` /
-`tdinputcbs` 表项）：目标在 `.so` 内 → `R_AARCH64_RELATIVE`；目标是未定义
-符号 → `R_AARCH64_GLOB_DAT`（实测 99 条 ABS64 即此类在 `.rela.dyn` 内的形态——
-须在 L-0 探针里逐条核对，不可想当然）。
+`tdinputcbs` 表项）：指向**具名全局符号**的表项保留符号化
+`R_AARCH64_ABS64`（实测 99 条：73 条指 `.text` 内 `td_*` / `td_on_*` 函数、
+26 条指 `.bss` 内 `__td_jni_*` 槽位——L-0 ① E-6 已逐条核对，无一指向未定义
+符号）；匿名/节内目标（字符串指针、init/fini 条目、`g_td_ui_post_fn`、
+emutls 模板指针）用 `R_AARCH64_RELATIVE`；目标是未定义符号 →
+`R_AARCH64_GLOB_DAT`。设计稿初版“目标在 `.so` 内 → RELATIVE；实测 99 条
+ABS64 即 GLOB_DAT 的形态”已由 L-0 ① E-6 订正（见附录 C 订正 D4/D7）。
 - `.eh_frame`：FDE 的 `initial_location`（PREL64）按新布局重算；`.eh_frame_hdr`
 按 `.eh_frame` 重建（二进制搜索表）；`GNU_EH_FRAME` 指向它。
 - `.init_array` / `.fini_array`：条目来源见 L-0 ③；文件内写 0，靠
@@ -311,6 +315,12 @@ pltSymbol(r.symbol)`）。
 链接产物 hash 的前 N 字节——须证明加载器接受）。首轮不预设立场，L-0 ④
 探针定（见 §10.1）。
 
+**L-0 ④ 结论（2026-12-10，见附录 C）**：note 来自 `crtbegin_so.o` 输入件
+（与成品逐字节相同），不是 lld 生成的；不带 note、不带 fini 的 `.so` 是 NDK
+自身链接路径的合法输出形态（`-nostartfiles` 重链，9 程序头、25 动态项）。
+倾向**首轮不发 note**（须真机验证 T2：无 note 的包加载并跑演示；并观察
+加载器是否用 note 的 sdk 字段做兼容分支）。若真机不接受，回退到 (b) 复刻。
+
 ### §4.5 页对齐与 16KB（探针定）
 
 实测 NDK 链出的 `.so` 的 LOAD 段 `Align 0x1000`（4KB），且在用户的 NX789J
@@ -319,6 +329,19 @@ pltSymbol(r.symbol)`）。
 按实测取 4KB 对齐（与 lld 的行为一致）；16KB 页设备的加载要求（段偏移与
 `p_align` 的关系）列为 L-0 ⑤ 探针：同一份 `.so` 在 16KB 页设备上的加载
 行为须有结论，不能只凭“4KB 能跑”就定。
+
+**L-0 ⑤ 结论（2026-12-10，见附录 C）**：实测 LOAD Align 全为 `0x1000`，
+按 AOSP 官方检查（`developer.android.com/guide/practices/page-sizes`，
+2026-12-10 抓取）**不合规**（`p_align < 0x4000` 即须重建）；RELRO 合规
+（末地址 `0x30000`，`% 0x4000 == 0`，且等于所在 LOAD RW 段末地址）。
+倾向**首轮取 16KB 对齐**（`Align 0x4000`，`p_offset` 与 `p_vaddr` 按
+16KB 对齐，RELRO 末地址保持 16KB 对齐——当前 `.relro_padding` 机制已满足
+后者），理由：bridge2-demo 的 targetSdk 已是 35，AOSP 的 Play 合规线已覆盖；
+16KB 对齐的 `.so` 在 4KB 页设备上同样可加载（对齐要求是“至少”），反之不成立。
+须真机验证 T3（NX789J 上加载与演示全过；16KB 页设备的最终验证须 16KB
+模拟器或真机）。附带：`--page-size 16384` 在当前 tiecc 二进制中不生效
+（3 次构建逐字节相同，根因未定位，见附录 C U1），且该旗标只管 ZIP 条目对齐、
+不管 ELF 对齐——实施时不要依赖它做 16KB ELF 对齐。
 
 ### §4.6 GNU hash（只发 GNU，不发 SysV）
 
@@ -334,6 +357,11 @@ pltSymbol(r.symbol)`）。
 发 VERNEED。自写链接器是否发 VERNEED、发哪些版本名，列为 L-0 ④ 探针
 （与 note 同一探针：加载器是否接受无 VERNEED 的 `.so`；若不接受，
 则按 NDK stub 的版本信息复刻）。
+
+**L-0 ④ 结论（2026-12-10，见附录 C）**：倾向**首轮不发 VERNEED**（须真机
+验证 T2）：bionic 忽略符号版本，VERNEED 对加载无功能影响；省掉须连带省
+`VERSYM` / `VERNEED` / `VERNEEDNUM` 三条动态项（或把 52 个 versym 项重写为
+1）。若真机不接受，回退到按 NDK stub 复刻。
 
 ---
 
@@ -377,7 +405,7 @@ Aster 的文案以外的东西）。
 | `libc.so` | runtime 与后端对象引用的 libc 函数（`calloc` / `free` / `fopen` / `pthread_*` / `clock_gettime` / `eventfd` / `__cxa_atexit` 等）；恒记 |
 | `liblog.so` | `__android_log_print`（`td_runtime.c` 调日志）；`td_*` 未定义符号里出现即记，否则不记（今天 lld 的 `-llog` 是探针式附加，见 §1.1） |
 | `libandroid.so` | `ALooper_*` / `AInputQueue_*` / `ANativeWindow_*` / `ANativeActivity_finish`（runtime 的输入泵与窗口操作）；出现即记（D-INT-26 的 `-landroid` 同款） |
-| `libdl.so` | 实测有，但 `td_runtime.c` 与后端对象里没有任何 `dlopen` / `dlsym` 引用——它是 NDK 链接驱动默认带的（Android 共享库的默认依赖）。自写链接器恒记（与实测一致），并在 L-0 ② 探针里证实“去掉它是否仍能加载”——若能，则改为“引用驱动”（有 `dlopen` 系引用才记） |
+| `libdl.so` | 实测有，但 `td_runtime.c` 与后端对象里没有任何 `dlopen` / `dlsym` 引用——L-0 ② 已证实它是 NDK 链接驱动默认带的（仅 `td_runtime.o` 重链亦复现）。自写链接器改为**引用驱动**（有 `dlopen` 系引用才记），默认不记——须真机验证 T4（去掉 `libdl.so` 的包加载与演示全过） |
 
 ### §5.5 入口符号与事后检查（保留）
 
@@ -430,9 +458,13 @@ Aster 的文案以外的东西）。
 `ALooper` / `AInputQueue` / `ANativeWindow`（libandroid）、
 `__android_log_print`（liblog）、libc（`calloc` / `free` / `fopen` /
 `pthread_*` / `clock_gettime` / `eventfd` / `__errno` / `__cxa_atexit` 等）。
-它把 `ALooper_*` / `AInputQueue_*` 声明为 `__attribute__((weak))`
-（`:96-119`），以容忍旧 API 级缺失这些符号。无 `__thread`、无
-`constructor` 属性、无 `.init_array` / `.fini_array` 引用。
+它把 `ALooper_*` / `AInputQueue_*` 写了 `__attribute__((weak))`
+（`:96-119`），但 `:57–60` 的 NDK 头文件先强声明，产物中 22 个符号为
+强 UND——旧 API 级容忍在构建产物层面不存在（L-0 ⑦：所幸 22 个符号自
+API 21 起即存在，无实际缺口）。无 `__thread` 拼写，但有 4 处等价的 C11
+`static _Thread_local`（`:276` `g_last_jni_error`、`:284` `g_td_env`、`:1631`
+`g_td_env_attached`、`:6077` `g_td_thread_home`），是 emutls 的唯一来源
+（L-0 ⑧）。无 `constructor` 属性、无 `.init_array` / `.fini_array` 引用。
 
 ### §7.2 选项（待 S4-L-4 拍板，推荐 (b) 首轮 + (a) 远期）
 
@@ -462,10 +494,11 @@ IR 构造代码（C++ 里直接构造 IR / 机器码），不经过 `.t` 源码�
 
 - **API 级矩阵**：`td_runtime.o` 编译时用的 API 级只影响它引用的符号。
 runtime 引用的 libc / libandroid / liblog 符号须在目标 API 级存在；
-弱声明的 `ALooper_*` / `AInputQueue_*` 本来就是为旧 API 级容忍缺失而设。
-L-0 ⑦ 探针：列出 `td_runtime.o` 的全部 UND 符号，逐个查 NDK 各 API 级
-stub，定“一份 `.o` 覆盖全部 API 级”还是“按 API 级分档”。默认假设是一份
-就够（runtime 只用基础符号），探针证伪时再分档。
+弱声明的 `ALooper_*` / `AInputQueue_*` 本来就是为旧 API 级容忍缺失而设——
+但 L-0 ⑦ 已证实该弱声明在产物层面失效（见 §7.1），所幸 22 个符号自
+API 21 起即存在。**L-0 ⑦ 结论（2026-12-10，见附录 C）：一份 `td_runtime.o`
+（API 26 编译）覆盖全部 API 级 21…35**——63 个外部 UND 符号（libc 40、
+liblog 1、libandroid 22）在每一级 stub 中全部可归属，无剩余；无需按 API 级分档。
 - **存放与查找**：预编 `.o` 随 tiecc 发布（与 tiecc 二进制同目录或
 `tools/` 下）；查找顺序：显式路径（环境变量或配置）→ tiecc 安装目录 →
 找不到即 PKG-433（与今天 `runtime_c_path` 找不到的口径一致）。
@@ -605,8 +638,9 @@ coro / d75 / notify / ttsstop / code-a / greeting / overlay / permission / tts�
 关键输出：ET_DYN、10 程序头、27 条动态段、NEEDED 为
 `liblog.so` / `libandroid.so` / `libdl.so` / `libc.so`、无 DT_SONAME、
 209 RELATIVE / 160 JUMP_SLOT / 99 ABS64 / 31 GLOB_DAT、
-`.init_array` 0x2ef80 / `.fini_array` 0x2ef70 各 16 字节（文件内全零，
-靠 RELATIVE 重定位填充，addend 0x2c110 / 0x148a8）、
+`.init_array` 0x2ef80 / `.fini_array` 0x2ef70 各 16 字节（2 条目，文件内全零，
+靠 RELATIVE 重定位填充，fini 目标 0x14890 / 0x148a8，init 目标 0x2c110 /
+0x2c744——L-0 ③ 已定来源，见附录 C）、
 `.note.android.ident` NT_VERSION 含 `r27c`、LOAD Align 0x1000。
 - 今天的链接流程：`src/packaging/linker.cpp:490-755`（`link_objects`）、
 `:664-755`（`linkObjectsToSharedLibrary`）、`src/cli/driver.cpp:516-551`、
@@ -620,8 +654,10 @@ coro / d75 / notify / ttsstop / code-a / greeting / overlay / permission / tts�
 `linkObjects` 约 `:15269`、`resolveRelocations` 约 `:13673`、
 `writeSharedObject` 约 `:13791`、`writeSharedObjectDyn` 约 `:14391`、
 `link-obj` 命令约 `:44859`；`docs/language-spec.md` §1016-1073（`include` 与链接）。
-- `td_runtime.c`：`src/runtime/td_runtime.c`，7941 行；弱声明 `:96-119`；
-无 `__thread`、无 constructor 属性。
+- `td_runtime.c`：`src/runtime/td_runtime.c`，7941 行；弱声明 `:96-119`
+（L-0 ⑦：被 `:57–60` 的 NDK 头文件强声明覆盖，产物中 22 个符号为强 UND）；
+无 `__thread` 拼写、但有 4 处 C11 `static _Thread_local`（L-0 ⑧），无
+constructor 属性。
 - `verify-apk` V-S10：`src/packaging/apk_verify.cpp:2108-2141`（NDK sysroot
 懒加载、找不到跳过）。
 - cxx 引入设计：分支 `cxx-interop`，
@@ -639,23 +675,33 @@ D-C5 为 0 条；D-INT-24 同样 0 条。子进程链接器与 NDK 链接这两�
 从未登记——实施时补登记（见 L-8）。
 2. **NDK 链出的 `.so` 没有 `DT_SONAME`**：动态段 27 条里无 SONAME。
 自写链接器不自造 SONAME（APK 内的 `.so` 文件名即加载名）。
-3. **`.init_array` / `.fini_array` 各 16 字节，文件内全零**，靠
-`R_AARCH64_RELATIVE` 重定位填充（addend `0x2c110` / `0x148a8`）。
-两条目的来源输入不明（`td_runtime.c` 无 constructor、无 `.init_array`
-引用；后端不发 init/fini 节）——列为 L-0 ③ 探针，不得想当然地照抄或省掉。
+3. **`.init_array` / `.fini_array` 各 16 字节（2 条目），文件内全零**，靠
+`R_AARCH64_RELATIVE` 重定位填充。两条目的来源已由 L-0 ③ 确定（见附录 C）：
+fini 全出自 `crtbegin_so.o`（`.fini_array.0` + `.fini_array` 合并，
+`__on_dlclose` + `__on_dlclose_late`），init 全出自 compiler-rt
+`aarch64.c.o` 的 `.init_array.90`（`init_have_lse_atomics` +
+`__init_cpu_features`）；`td_runtime.c` 与后端均无贡献。首轮缺省与否见
+附录 C（T1，须真机验证）。【L-0 已结】
 4. **`__emutls_get_address`（compiler-rt 仿真 TLS）出现在成品 `.so` 里**，
-但 `td_runtime.c` 无 `__thread`、后端不发 TLS 节。谁拉进 emutls 不明——
-列为 L-0 ⑧ 探针。
+引用方是 `td_runtime.o`（120 处 CALL26，源于 4 处 C11 `static _Thread_local`），
+定义方是 compiler-rt `emutls.c.o`（WEAK，492 字节，与成品一致）；后端无
+任何 TLS 引用。自写链接器须处理 emutls，推荐随 runtime 附带 `emutls.c.o`
+等归档成员（按需拉取，与 §3.3 预编 `.a` 的规则相同）；另有 `__aarch64_ldadd4_relax`
+（`outline_atomic_ldadd4_1.S.o`）与 `aarch64.c.o` 的引用链。见附录 C（L-0 ⑧）。
+【L-0 已结】
 5. **`DT_NEEDED` 里有 `libdl.so`，但没有任何 `dlopen` / `dlsym` 引用**：
 `td_runtime.c` 与后端代码里只在注释中提到 `android_dlopen_ext`（加载机制，
-不是调用）。`libdl.so` 是 NDK 链接驱动默认带的——列为 L-0 ② 探针。
+不是调用）。L-0 ② 已证实 `libdl.so` 是 NDK 链接驱动默认带的（仅 `td_runtime.o`
+重链亦复现）；自写链接器改为引用驱动，默认不记（须真机验证 T4）。【L-0 已结】
 6. **LOAD 段对齐是 4KB（`Align 0x1000`）**，且该包在 Android 16 真机上加载正常。
-16KB 页设备的加载要求不能只凭“4KB 能跑”就定——列为 L-0 ⑤ 探针。
+L-0 ⑤ 已证实 4KB 按 AOSP 官方检查不合规（`p_align < 0x4000` 即须重建），
+RELRO 合规；首轮取 16KB 对齐（须真机验证 T3）。【L-0 已结】
 7. **lld 只发 GNU hash，不发 SysV `DT_HASH`**（动态段有 `GNU_HASH`，无 `HASH`）。
 Aster 发两者。自写链接器与 lld 一致：只发 GNU hash。
 8. **`.note.android.ident` 是 lld 生成的**（NT_VERSION，含 NDK 版本 `r27c`
-与 build-id），不是输入带来的。自写链接器发不发、发什么内容，须由
-L-0 ④ 探针定，不能默认“照抄”。
+与 build-id），不是输入带来的——**此假设已由 L-0 ④ 推翻**：note 来自
+`crtbegin_so.o` 输入件（与成品逐字节相同）；lld 在无 crtbegin 时不产生
+note。首轮倾向不发 note（须真机验证 T2）。【L-0 已结】
 9. **`linker.cpp` 已有一套 ELF 检查工具**（`ParseElfHeader` / `ForEachSection` /
 符号与 NEEDED 读取），自写链接器复用它，不是从零写 ELF 解析。
 但今天的读码只有检查用的符号读取，没有 `.rela.*` 全量读取——L-1 须补。
@@ -664,5 +710,119 @@ L-0 ④ 探针定，不能默认“照抄”。
 自写链接器的重定位应用必须覆盖 ABS64 / PREL64 / PREL32 与节符号目标，
 不能只做 Aster `resolveRelocations` 的三种（283/275/277）。
 11. **成品 `.so` 无 `.symtab`**（25 个节，无 `.symtab` / `.strtab`），但 CLI
-默认是 debug 构建。`.symtab` 有无与构建旗标的关系不明——列为 L-0 ⑥ 探针，
-不能默认“debug 就有符号表”。
+默认是 debug 构建。L-0 ⑥ 已证实：`.symtab` 有无**只由 `--strip` /
+`--no-strip` 决定**；`--release` 对 `.so` 逐字节无影响（debug 与 release
+的 `.so` 在 strip / no-strip 两档下分别逐字节相同）。自写链接器按 strip
+旗标处理 `.symtab` 即可，debug/release 不必分流。【L-0 已结】
+
+---
+
+## 附录 C L-0 探针结论（2026-12-10 09:00–10:20，探针报告 `stage4/L0-PROBE-REPORT.md`）
+
+探针对象：bridge2-demo 两载体（`bridge2-demo-native-a414b74c.apk` /
+`bridge2-demo-activity-236afb08.apk`）、webview-demo 两载体
+（`webview-demo-dint118-native-3d66bd9b.apk` /
+`webview-demo-dint118-activity-20b7906f.apk`）内 `lib/arm64-v8a/*.so`；
+`td_runtime.c`；NDK r27c；tiecc（主仓 `build/src/cli/tiecc`，`37924f8`）。
+工具链说明：探针全程 `aarch64-linux-gnu-*` 不可用（apt 卡死在 azure/cogentco
+双源上，父代理已接手恢复）；全部 dump 用主机 `readelf`（GNU Binutils 2.42）
+与 NDK `llvm-objdump` / `llvm-readelf` 完成，无能力缺口。tiecc 构建复现性已
+验证：默认参数重建 bridge2-demo 原生包，SHA-256 `a414b74c812e…`、`.so`
+188,408 字节逐字节相同。
+
+### C.1 已证实（主机证据，8 项）
+
+1. **§2.2 等价清单 E-1–E-14 逐项有实测依据**：4 个 `.so` 的程序头（10）、
+节（25，同名集合）、动态段（27 条）、NEEDED（4 条同顺序）、重定位类型集
+（RELATIVE / JUMP_SLOT / ABS64 / GLOB_DAT）、无 SONAME / 无 SysV HASH /
+无 `.symtab` 全部一致；差异只在随内容的条数与地址。另：`crtbegin_so.o`
+带的 `.note.gnu.property`（BTI/PAC）成品中无此节，自写链接器按 §2.2
+不发即与实测一致；`.plt` 大小 = 32 字节 PLT0 + 16×JUMP_SLOT 条数，无未解释
+的 PLT 槽；`.relro_padding` 为 NOBITS（b2n 0x8b0 字节），使 RELRO 覆盖到
+LOAD RW 末尾。
+2. **DT_NEEDED 四条逐条有符号依据，唯 `libdl.so` 无任何符号引用**：b2n/b2a
+UND 77 个 = libc 52（`@LIBC`）+ libandroid 22 + liblog 1（`__android_log_print`）
++ 弱 `__td_js_*` 2 个（不记 NEEDED）；wvn/wva UND 71 个（libc 48，少
+`pthread_cond_timedwait` 与 3 个 `pthread_condattr_*`）。52 个 libc 符号
+的来源分解：`td_runtime.o` 40 + emutls.c.o 6 + aarch64.c.o 3 + crtbegin_so.o 3。
+`libdl.so`：4 个 `.so` 的 `--dyn-syms` 与全文件 `strings` 中 `dlopen` /
+`dlsym` / `dladdr` / `dlclose` / `android_dlopen_ext` 均为 0 处；仅
+`td_runtime.o` 重链亦复现 `libdl.so` NEEDED——确认为 NDK 驱动默认带入。
+3. **`.init_array` / `.fini_array` 来源已完全确定**：fini 2 条目全出自
+`crtbegin_so.o`（`.fini_array.0` + `.fini_array`，`__on_dlclose` +
+`__on_dlclose_late`）；init 2 条目全出自 compiler-rt `aarch64.c.o`
+（`.init_array.90`，`init_have_lse_atomics` + `__init_cpu_features`）；
+`td_runtime.c` 与后端均无贡献。`__cxa_atexit` 注册路径存在但无调用者
+（`atexit` / `pthread_atfork` 无任何输入引用）；`__cxa_finalize` 在
+dlclose 时由 `__on_dlclose` 调，但从未有人登记过析构器。
+4. **`.note.android.ident` 来自 `crtbegin_so.o`**（与成品逐字节相同：desc
+132 字节，sdk=26、`r27c`、build-id `12479018`），不是 lld 生成；不带 note、
+不带 fini 的 `.so` 是 NDK 自身链接路径的合法输出（`-nostartfiles` 重链，
+9 程序头、25 动态项）。VERNEED 只牵连 52 个 `@LIBC` 符号，省掉须连带省
+`VERSYM` / `VERNEED` / `VERNEEDNUM` 三条动态项（或把 52 个 versym 项重写为 1）。
+5. **LOAD Align 全为 `0x1000`**；按 AOSP 官方检查（2026-12-10 抓取）LOAD
+对齐不合规，RELRO 合规（末地址 0x30000，`% 0x4000 == 0`，且等于所在
+LOAD RW 段末地址）。`--page-size 16384` 在当前 tiecc 二进制中不生效
+（3 次构建逐字节相同；且该旗标只管 ZIP 条目对齐、不管 ELF 对齐），见 C.3 U1。
+6. **`.symtab` 有无只由 `--strip` / `--no-strip` 决定**；`--release` 对
+`.so` 逐字节无影响（debug 与 release 的 `.so` 在 strip / no-strip 两档下
+分别逐字节相同；APK 大小差异只来自签名/证书部分）。自写链接器按 strip
+旗标处理 `.symtab` 即可。
+7. **一份 `td_runtime.o`（API 26 编译）覆盖全部 API 级 21…35**：95 个 UND
+= 30 个后端提供 + 2 个 compiler-rt（`__emutls_get_address`、
+`__aarch64_ldadd4_relax`）+ 63 个外部（libc 40、libandroid 22、liblog 1），
+63 个外部符号在 API 21–35 每一级 stub 中全部可归属，无剩余；无需按 API 级分档。
+8. **`__emutls_get_address` 的引用方是 `td_runtime.o`**（120 处 CALL26，
+源于 4 个 `_Thread_local` 变量），**定义方是 compiler-rt `emutls.c.o`**
+（WEAK，492 字节，与成品一致）；后端无任何 TLS 引用。连带：
+`__aarch64_ldadd4_relax`（`outline_atomic_ldadd4_1.S.o`，48 字节）与
+`aarch64.c.o` 的引用链。
+
+### C.2 倾向判断（须真机验证，T1–T4）
+
+| # | 判断 | 依据 | 真机验证 |
+|---|---|---|---|
+| T1 | 自写链接器缺省 crtbegin 与 `aarch64.c.o` 的 init/fini，真机加载大概率仍正常 | init 只做 LSE 原子能力检测（缺省走 LL/SC 回退）；fini 只做 `__cxa_finalize`（无登记项）与 `__emutls_unregister_key`（泄漏一次性 key）；`__cxa_atexit` 路径无调用者 | V-L-3/V-L-4 口径：无 init/fini 的包上真机跑演示 |
+| T2 | note 与 VERNEED 均可省（首轮不发） | lld 无 crtbegin 时的合法输出 + bionic 忽略符号版本 | 无 note / 无 VERNEED 的包上真机加载并跑演示；观察加载器是否用 note 的 sdk 字段做兼容分支 |
+| T3 | 首轮取 16KB 对齐（`Align 0x4000`） | bridge2-demo targetSdk 已是 35，AOSP Play 合规线已覆盖；16KB 对齐在 4KB 页设备上同样可加载，反之不成立；NDK r28+ 将默认 16KB | NX789J 上加载与演示全过；16KB 页设备的最终验证须 16KB 模拟器或真机 |
+| T4 | `libdl.so` 改为引用驱动（默认不记） | 无任何符号引用，风险极低 | 去掉 `libdl.so` 的包加载与演示全过 |
+
+### C.3 未决（阻塞点）
+
+- **U1**：`--page-size 16384` 在当前 tiecc 二进制（`37924f8`，与 HEAD 一致）
+中不生效，根因未定位。源码链路（`cmd_build.cpp:176` 解析 →
+`driver.cpp:754 set_page_size` → `packaging.cpp:120 ZipEntrySpec` →
+`zip_writer.cpp:220` 按 alignment 填 extra）经逐行核对无误。建议后续在
+/tmp 复制主仓重建 tiecc 排查；在此之前不要依赖该旗标做 16KB ZIP 对齐。
+（不阻塞自写链接器本身：ELF 的 16KB 对齐由 L-3 写出时直接控制。）
+- **U2**：`--release` 对 `.so` 逐字节无影响——是设计如此还是 release 优化
+未接线，须设计方确认（不影响 L-0 结论：自写链接器按 strip 旗标处理
+`.symtab` 即可）。
+- **U3**：全部“须真机验证”项（T1–T4）均待用户在 NX789J 上执行；主机上已做到极限。
+
+### C.4 设计稿订正清单（本探针发现的与实测不符处，D1–D7）
+
+| # | 设计稿位置 | 原表述 | 实测订正 |
+|---|---|---|---|
+| D1 | §2.2 E-11、附录 B 第 3 条 | `.init_array` / `.fini_array`“各 16 字节（1 条目）” | 各 16 字节 = **2 条目**（fini：`__on_dlclose` + `__on_dlclose_late`；init：`init_have_lse_atomics` + `__init_cpu_features`） |
+| D2 | §2.2 E-11、附录 B 第 3 条 | 两条目“来源不明” | 来源已确定：fini 全出自 `crtbegin_so.o`，init 全出自 compiler-rt `aarch64.c.o` |
+| D3 | 附录 B 第 8 条、§4.4 | `.note.android.ident`“是 lld 生成的” | note 来自 `crtbegin_so.o` 输入件，与成品逐字节相同；lld 在无 crtbegin 时不产生 note |
+| D4 | §4.3 | “`.data.rel.ro` 内的 ABS64：目标在 `.so` 内 → RELATIVE” | 实测：指向**具名全局符号**的表项保留符号化 `R_AARCH64_ABS64`（b2n 99 条：73 条指 `.text` 函数、26 条指 `.bss` 的 `__td_jni_*`）；只有匿名/节内目标（字符串指针、init/fini、`g_td_ui_post_fn`、emutls 模板指针）用 RELATIVE |
+| D5 | §7.1 | “无 `__thread`” | 无 `__thread` 拼写，但有 4 处等价的 C11 `static _Thread_local`（:276、:284、:1631、:6077），是 emutls 的唯一来源 |
+| D6 | §7.1 | “把 `ALooper_*` / `AInputQueue_*` 声明为 `__attribute__((weak))`，以容忍旧 API 级缺失” | 弱声明被 :57–60 的 NDK 头文件强声明覆盖，产物中 22 个符号为强 UND；旧 API 级容忍在构建产物层面不存在（但 22 个符号自 API 21 起即存在，无实际缺口） |
+| D7 | §5.4 / §2.2 E-6 | “实测 99 条 ABS64 即此类（GLOB_DAT）在 `.rela.dyn` 内的形态” | 99 条 ABS64 已逐条核对：无一指向未定义符号，全部指向已定义全局（见 C.1 第 1 条 E-6）；GLOB_DAT 另有 31 条（`__td_*` 数据符号） |
+
+### C.5 由 L-0 定下的实施决策（S4-L-9 等）
+
+- **S4-L-9（note / VERNEED）**：首轮不发 note、不发 VERNEED/VERSYM/
+VERNEEDNUM（T2 真机验证；若真机不接受则回退到复刻）。
+- **页对齐**：首轮 16KB（T3 真机验证）。
+- **`libdl.so`**：引用驱动，默认不记（T4 真机验证）。
+- **init/fini**：首轮缺省 crtbegin 与 `aarch64.c.o` 的 init/fini（T1 真机验证）。
+- **emutls**：自写链接器须处理——推荐随 runtime 附带 `emutls.c.o` 及
+`outline_atomic_ldadd_*.S.o`、`aarch64.c.o` 等被引用拉入的 compiler-rt 成员，
+当作链接输入，与 `td_runtime.o` 同等对待（归档按需拉成员，与 §3.3 预编
+`.a` 的规则相同）；链接器合成 `__emutls_get_address` 是备选（b），不首选。
+- **S4-L-4（API 级矩阵）**：一份 `td_runtime.o` 覆盖全部 API 级，无需分档。
+- **S4-L-8（`.symtab` 旗标）**：只由 `--strip` / `--no-strip` 决定；
+`--release` 对 `.so` 无影响，debug/release 不必分流。
