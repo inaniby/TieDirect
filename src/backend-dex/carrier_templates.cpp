@@ -2018,22 +2018,33 @@ CarrierMethod build_debug_draw_panel(const std::string& activity_desc,
       e.const_string(21, "--");
       e.const_string(22, "Draw calls");
     }
-    // ---- 卡底 rect（card_detail 画笔先置底色）----
+    // ---- 卡底：圆角卡片（2026-12-10 用户定：四张小卡也圆角）----
+    // drawRoundRect 须 8 参连续：v1=canvas、v2=左、v3=上、v4=右、
+    // v5=下、v6=rx、v7=ry、v8=Paint。半径 12dp = pad（与外框一致；
+    // 用户只说“也圆角”未指定半径，取与外框相同）。v7=pad、v8=
+    // scaledDensity 是持久值，先溢到 v25/v26（头部已画完，v25=
+    // headerCenterY、v26=dot 皆死；draw_card 内不用 v25/v26），
+    // 画完恢复（v7 脚注还要用）。卡高 60dp = 5*pad。
     e.field_get(kOpIgetObject, 6, 0, ad, "__td_dbg_paint_card_detail",
                 "Landroid/graphics/Paint;");
     e.const_int(2, static_cast<int32_t>(0xF721262Eu));
     e.invoke(kOpInvokeVirtual, "Landroid/graphics/Paint;", "setColor",
              "(I)V", {6, 2});
-    // drawRect 须 6 参连续：v1=canvas、v2=左、v3=上、v4=右、v5=下、
-    // v6=Paint。卡高 60dp = 5*pad。
     e.move_reg(2, x_reg, false);
     e.move_reg(3, y_reg, false);
     e.binop(kOpAddFloat, 4, x_reg, 10);  // v4 = 右 = x + card_w
     e.const_float(5, 5.0f);
-    e.binop(kOpMulFloat, 5, 7, 5);       // v5 = 5 * pad（卡高）
+    e.binop(kOpMulFloat, 5, 7, 5);       // v5 = 5 * pad（卡高；用 v7 须在溢出前）
     e.binop(kOpAddFloat, 5, y_reg, 5);   // v5 = 下 = y + 卡高
+    e.move_reg(25, 7, false);   // 溢出 pad
+    e.move_reg(26, 8, false);   // 溢出 scaledDensity
+    e.move_reg(8, 6, true);     // v8 = 卡底画笔
+    e.move_reg(6, 25, false);   // v6 = rx = pad（12dp）
+    e.move_reg(7, 6, false);    // v7 = ry = rx
     e.invoke_range(kOpInvokeVirtualRange, "Landroid/graphics/Canvas;",
-                   "drawRect", "(FFFFLandroid/graphics/Paint;)V", 1, 6);
+                   "drawRoundRect", "(FFFFFFLandroid/graphics/Paint;)V", 1, 8);
+    e.move_reg(7, 25, false);   // 恢复 pad
+    e.move_reg(8, 26, false);   // 恢复 scaledDensity
     // ---- 标签行 ----
     e.field_get(kOpIgetObject, 2, 0, ad, "__td_dbg_paint_card_label",
                 "Landroid/graphics/Paint;");
