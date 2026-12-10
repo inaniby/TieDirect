@@ -36,7 +36,7 @@ inline constexpr uint32_t kRelocAddAbsLo12Nc = 277;
 inline constexpr uint32_t kRelocJump26 = 282;  // B to a named symbol
 inline constexpr uint32_t kRelocCall26 = 283;
 // L-5: ADRP-pair lower halves (NDK td_runtime.o, design App. C.6).
-inline constexpr uint32_t kRelocLdst8AbsLo12Nc = 284;   // LDRB/STRB
+inline constexpr uint32_t kRelocLdst8AbsLo12Nc = 278;   // LDRB/STRB
 inline constexpr uint32_t kRelocLdst32AbsLo12Nc = 285;  // LDR/STR W
 inline constexpr uint32_t kRelocLdst64AbsLo12Nc = 286;  // LDR/STR X
 inline constexpr uint32_t kRelocLdst128AbsLo12Nc = 299;  // LDR/STR Q

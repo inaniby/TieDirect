@@ -550,7 +550,7 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
         bool is_abs64 = p.type == kRelocAbs64;
         bool is_prel = p.type == kRelocPrel64 || p.type == kRelocPrel32;
         // L-5: GOT pair (311/312) and ADRP-pair load/store lower halves
-        // (284/285/286/299). 311/312 always resolve through a GOT slot;
+        // (278/285/286/299). 311/312 always resolve through a GOT slot;
         // LDST patches the target address directly (see below).
         bool is_adr_got = p.type == kRelocAdrGotPage ||
                           p.type == kRelocLd64GotLo12Nc;

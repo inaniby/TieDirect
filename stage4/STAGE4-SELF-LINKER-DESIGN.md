@@ -856,11 +856,11 @@ NDK 件七种之外的 6 种（即 S4-L-3 须扩展的范围）：
 | 312 | `R_AARCH64_LD64_GOT_LO12_NC` | 63 | 与 311 成对（`ADR` + `LDR` 取 GOT 槽） |
 | 286 | `R_AARCH64_LDST64_ABS_LO12_NC` | 182 | `ADRP` 后 `LDR`/`STR` 64 位（目标多为 `.bss` 节符号） |
 | 285 | `R_AARCH64_LDST32_ABS_LO12_NC` | 69 | 同上，32 位 |
-| 284 | `R_AARCH64_LDST8_ABS_LO12_NC` | 42 | 同上，8 位 |
+| 278 | `R_AARCH64_LDST8_ABS_LO12_NC` | 42 | 同上，8 位 |
 | 299 | `R_AARCH64_LDST128_ABS_LO12_NC` | 1 | 同上，128 位 |
 
 六种全是“地址计算”类重定位（`ADRP` 的配对下半段：GOT 对 311/312、
-LD/ST 对 284/285/286/299），均为 L-3 已有 GOT 槽机制的直接延伸，
+LD/ST 对 278/285/286/299），均为 L-3 已有 GOT 槽机制的直接延伸，
 打补丁编码不同而已；**不引入新动态重定位种类，不设 TLS 段**。
 TLSDESC 族（562–569）**不在扩展范围**：无发货输入使用它（NDK 件
 0 条）；测试线 gcc 件是测试产物——后端套件用宿主 gcc 直接链接它，
@@ -868,7 +868,7 @@ TLSDESC 族（562–569）**不在扩展范围**：无发货输入使用它（ND
 链接器仍报 PKG-436。
 
 compiler-rt 随附成员（L-0 ⑧ 定的按需拉取）同样落在六种之内，无
-新增类型：`emutls.c.o`（53 条：284/285/286 各 2–4 条，其余为七种；
+新增类型：`emutls.c.o`（53 条：278/285/286 各 2–4 条，其余为七种；
 定义 `__emutls_get_address` WEAK FUNC 492 字节；UND 为 libc 的
 `pthread_getspecific`/`realloc`/`memset`/`pthread_once`/
 `pthread_mutex_lock`）与 `aarch64.c.o`（139 条：286 占 104 条、
@@ -878,7 +878,15 @@ NDK `libclang_rt.builtins-aarch64-android.a`（clang 18）。
 （其余 4 个变体各自定义 `acq`/`rel`/`acq_rel`/`sync`），按需拉取
 无歧义。NDK 件的 compiler-rt UND 恰为上述两符号，与 L-0 ⑦ 一致。
 
-**待用户定**：S4-L-3 从 7 种扩到 13 种（新增 284/285/286/299/
+**待用户定**：S4-L-3 从 7 种扩到 13 种（新增 278/285/286/299/
 311/312 六种），TLSDESC 族不进。推荐批——六种是 L-3 已有机制的
 延伸，NDK 件 + 随附成员全覆盖后即可链真实 runtime；不批则 L-5/L-7
 无法链真实的 `td_runtime.o`（PKG-436）。
+
+> 订正（L-5 实施，2026-12-10）：上表 LDST8 的编号原写 284 是错的——
+> 284 是 `R_AARCH64_LDST16_ABS_LO12_NC`（16 位，无输入用它，不进
+> 范围）；LDST8 是 **278**（`/usr/include/elf.h` 核实；NDK 件 42 条、
+> emutls.c.o 2 条、aarch64.c.o 3 条、ldadd4_1.S.o 1 条全为 278）。
+> 错号是探针时把 LDST16 的号安到了 LDST8 头上，真实链接测试以
+> PKG-436（type 278）当场抓出。六种的范围不变（仍是 LDST8/32/64/
+> 128 + GOT 对），只改编号。

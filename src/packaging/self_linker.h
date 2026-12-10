@@ -24,7 +24,7 @@
 // - Archive members are pulled on demand only (standard rule: only a
 //   member defining a currently-undefined STRONG symbol), to a fixpoint.
 // - Relocation types outside the thirteen (283/282/275/277/257/260/261
-//   + L-5's 284/285/286/299/311/312) -> PKG-436. CALL26/JUMP26 to a
+//   + L-5's 278/285/286/299/311/312) -> PKG-436. CALL26/JUMP26 to a
 //   non-function, PREL64/PREL32 to an import, or a branch to a non-code
 //   section -> PKG-437. ADR_GOT_PAGE / LD64_GOT_LO12_NC always resolve
 //   through a GOT slot (named target only; a section-symbol target is
