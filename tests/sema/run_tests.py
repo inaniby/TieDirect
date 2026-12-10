@@ -29,6 +29,8 @@ SEMA_SRCS = [
     "binding/r_table.cpp",
     "binding/resource_pool.cpp",
     "manifest/axml.cpp",
+    # axml.cpp 调用 EncodeUtf8String（清单串池 UTF-8），须链 arsc_writer。
+    "packaging/arsc_writer.cpp",
     "binding/dt_parser.cpp",
     "binding/dt_validator.cpp",
     "binding/dependency.cpp",

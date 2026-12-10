@@ -38,13 +38,15 @@ BINDING = [
 
 
 def build_and_run(name, test_src, extra_binding, extra_manifest=None,
-                  fixture_dir=None):
+                  fixture_dir=None, extra_packaging=None):
     binary = BUILD / name
     sources = [str(HERE / test_src)]
     sources += [str(SRC / "common" / f) for f in COMMON]
     sources += [str(SRC / "binding" / f) for f in BINDING + extra_binding]
     if extra_manifest:
         sources += [str(SRC / "manifest" / f) for f in extra_manifest]
+    if extra_packaging:
+        sources += [str(SRC / "packaging" / f) for f in extra_packaging]
     cmd = [
         "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
         f"-I{SRC}", *sources, "-o", str(binary),
@@ -69,7 +71,8 @@ def main() -> int:
     if rc != 0:
         return rc
     return build_and_run("test_resources", "test_resources.cpp",
-                         ["resource_pool.cpp"], ["axml.cpp"], CORPUS)
+                         ["resource_pool.cpp"], ["axml.cpp"], CORPUS,
+                         ["arsc_writer.cpp"])
 
 
 if __name__ == "__main__":

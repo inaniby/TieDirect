@@ -26,6 +26,8 @@ BINDING = ["binding_table.cpp", "class_file.cpp", "descriptor.cpp",
            "hash_util.cpp",
            "dt_parser.cpp", "dt_validator.cpp", "dependency.cpp"]
 MANIFEST = ["axml.cpp"]
+# axml.cpp 调用 EncodeUtf8String（清单串池 UTF-8），须链 arsc_writer。
+PACKAGING = ["arsc_writer.cpp"]
 IR = ["ir.cpp"]
 
 TESTS = ["test_carrier_templates", "test_dex_emit", "test_dex_verify",
@@ -39,6 +41,7 @@ def build_one(name: str) -> Path:
     sources += [str(SRC / "backend-dex" / f) for f in BACKEND_DEX]
     sources += [str(SRC / "binding" / f) for f in BINDING]
     sources += [str(SRC / "manifest" / f) for f in MANIFEST]
+    sources += [str(SRC / "packaging" / f) for f in PACKAGING]
     sources += [str(SRC / "ir" / f) for f in IR]
     cmd = [
         "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",

@@ -121,7 +121,8 @@ def _png_pixels(data):
 def _axml_icon_ref(apk_bytes):
     # 最小 AXML 读数（D-INT-121，I-6 合并接线对照）：从 APK 的
     # AndroidManifest.xml 读 application 的 icon 属性，返回
-    # (is_reference, ref_id)。只认本编译器写出的形态（UTF-16 串池）。
+    # (is_reference, ref_id)。串池按 flags 分支：UTF-8（0x100，
+    # aapt2 同款双长度前缀）与旧 UTF-16 都认。
     import zipfile as _zf
     with _zf.ZipFile(io.BytesIO(apk_bytes)) as z:
         axml = z.read("AndroidManifest.xml")
@@ -135,10 +136,28 @@ def _axml_icon_ref(apk_bytes):
         chunk = axml[pos:pos + size]
         if typ == 0x0001:
             count, _, flags, sstart = struct.unpack_from("<IIII", chunk, 8)
-            assert flags & 0x100 == 0  # UTF-16
+            utf8 = bool(flags & 0x100)
             for i in range(count):
                 off = struct.unpack_from("<I", chunk, 28 + 4 * i)[0]
                 sp = sstart + off
+                if utf8:
+                    # UTF-8 串：[UTF-16 长度][UTF-8 长度] + 字节 + NUL；
+                    # 每个长度 <0x80 时 1 字节，否则 2 字节（首字节高位置位）。
+                    p = sp
+                    u8len = 0
+                    for which in range(2):
+                        b0 = chunk[p]
+                        if b0 & 0x80:
+                            ln = ((b0 & 0x7F) << 8) | chunk[p + 1]
+                            p += 2
+                        else:
+                            ln = b0
+                            p += 1
+                        if which == 1:
+                            u8len = ln
+                    strings.append(chunk[p:p + u8len].decode(
+                        "utf-8", errors="replace"))
+                    continue
                 ln = struct.unpack_from("<H", chunk, sp)[0]
                 p = sp + 2
                 if ln & 0x8000:
@@ -398,15 +417,18 @@ def main():
                           rc == 0 and "verify-apk: PASS" in out,
                           f"rc={rc} out={out!r} err={err!r}")
                     # D-INT-72: tts-demo 清单须含 TTS <queries>（Android
-                    # 11+ 包可见性）。AXML 字符串池是 UTF-16LE，直接
-                    # 搜字节。覆盖源码 @附加能力 -> driver 合并 -> 清单
-                    # 生成全链路（driver 曾用 CLI --capability 覆盖掉
-                    # 源码能力，清单缺 queries、onInit 回 -1）。
+                    # 11+ 包可见性）。AXML 字符串池现为 UTF-8，直接搜
+                    # 字节（旧 UTF-16LE 形态也认）。覆盖源码 @附加能力
+                    # -> driver 合并 -> 清单生成全链路（driver 曾用 CLI
+                    # --capability 覆盖掉源码能力，清单缺 queries、onInit
+                    # 回 -1）。
                     if dname == "tts-demo":
                         try:
                             zf = zipfile.ZipFile(demo_apk)
                             mdata = zf.read("AndroidManifest.xml")
-                            has_q = ("android.intent.action.TTS_SERVICE"
+                            has_q = (b"android.intent.action.TTS_SERVICE"
+                                     in mdata
+                                     or "android.intent.action.TTS_SERVICE"
                                      .encode("utf-16-le") in mdata)
                         except Exception as e:
                             has_q = False
@@ -1064,7 +1086,9 @@ def main():
                 # （权限回调与 TTS 双监听器的通用转发调用）。
                 has_task_event = b"nativeOnTaskEvent" in dex
                 mdata = zf.read("AndroidManifest.xml")
-                has_q = ("android.intent.action.TTS_SERVICE"
+                # 清单串池现为 UTF-8（旧 UTF-16LE 形态也认）。
+                has_q = (b"android.intent.action.TTS_SERVICE" in mdata
+                         or "android.intent.action.TTS_SERVICE"
                          .encode("utf-16-le") in mdata)
             except Exception as e:
                 has_tts = False

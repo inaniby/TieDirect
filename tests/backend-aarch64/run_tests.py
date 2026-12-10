@@ -187,6 +187,8 @@ def main():
         # (IsResourceType lives in resource_pool.cpp; it reads AXML).
         os.path.join(REPO, "src", "binding", "resource_pool.cpp"),
         os.path.join(REPO, "src", "manifest", "axml.cpp"),
+        # axml.cpp 调用 EncodeUtf8String（清单串池 UTF-8），须链 arsc_writer。
+        os.path.join(REPO, "src", "packaging", "arsc_writer.cpp"),
         os.path.join(REPO, "src", "binding", "zip_reader.cpp"),
         os.path.join(REPO, "src", "binding", "hash_util.cpp"),
         os.path.join(REPO, "src", "binding", "dt_parser.cpp"),
