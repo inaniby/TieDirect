@@ -1049,7 +1049,7 @@
 3. log 里找 `你好 TieDirect`。
 
 过：有 `你好 TieDirect`、无崩溃。
-（另：V8 的 `资源 app_name 2130771968` 已在 webview log 里出现过。）
+（另：V8 的 `资源 app_name 已决议` 已在 webview log 里出现过；旧 `2130771968` 行是钉死编号的写法，图标修法后已改成只验非零。）
 
 ### V14 — 静态 receiver（`recvapp.apk`）【已过】
 

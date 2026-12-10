@@ -3,7 +3,8 @@
 # 与 tests/cli/run_tests.py 的 _make_test_aar 同形：classes.jar 内一
 # 个手写最小类文件（BND-106 要求至少一个类；无泛型签名，避开
 # BND-118）+ 文本 AndroidManifest + R.txt（8 行）+ res/（2 文件）。
-# R.txt 首个 string 重编号后恒为 0x7f010000 = 2130771968，见
+# R.txt 的 string 由资源池重编号决议（具体值不钉死；图标占首位后
+# 首个 string 不再是 0x7f010000），见
 # examples/webview-demo/src/main.t 的资源取值行。
 # 用法：python3 make_demo_res_aar.py（在 deps/ 目录旁生成 demo-res.aar）
 import io
