@@ -7,7 +7,7 @@
 # 文件（与 tests/cli/run_tests.py 同款环境变量）。
 # 断言（设计 §8.2，4 例）：
 #   1. test-perm-build-apk：演示程序 build-apk 退出码 0，APK 存在且非空；
-#   2. test-perm-verify-apk-11：verify-apk 11 项全 ok，总体 PASS；
+#   2. test-perm-verify-apk-13：verify-apk 13 项全 ok，总体 PASS；
 #   3. test-perm-dex-present：APK 含 classes.dex（STORED + 数据 4 字节
 #      对齐），verify-apk 的 dex 与 hasCode 项 ok；
 #   4. test-perm-carrier-classes：自家 DEX 读者（解析 string 表）核对
@@ -127,9 +127,9 @@ def main():
         timeout=120, env=env, cwd=REPO)
     ok_rows = [ln for ln in p2.stdout.splitlines()
                if ln.startswith("[verify] ") and "：ok" in ln]
-    check("test-perm-verify-apk-11",
+    check("test-perm-verify-apk-13",
           p2.returncode == 0 and "verify-apk: PASS" in p2.stdout
-          and len(ok_rows) == 11,
+          and len(ok_rows) == 13,
           f"rc={p2.returncode} ok_rows={len(ok_rows)} out={p2.stdout!r}")
 
     z = zipfile.ZipFile(apk)

@@ -936,9 +936,18 @@
 
 ## 第 4 阶段启动器图标真机验证 V-I-1–V-I-5（待测，D-INT-121）
 
-包在 `~/workspace/icon-fix/`（I-7 交付时填包名与 SHA）：两载体
-（原生 / 安卓窗口）× debug/release 各一包。图标是显示问题，
-log 行证明不了，截图为准。
+包在 `~/workspace/icon-fix/`（webview-demo，两载体 × debug/release）：
+- 原生 debug：`out-native-debug/网页演示.apk`，197,561 字节，
+  SHA-256 `072b3407441b435b5dc6bdcbe66b5b5c45514149d6d74321c1fe986c2206ecaf`
+- 安卓窗口 debug：`out-activity-debug/网页演示.apk`，190,265 字节，
+  SHA-256 `034ba8c2a630ab39147d6965a9850d1360c41e0e7ca075ed576dc01c2b7bc68f`
+- 原生 release：`out-native-release/网页演示.apk`，190,157 字节，
+  SHA-256 `7e20852f73a735b1abfb3156d7fe88b2947a017fd7f0ab796cb84cb505de2f6a`
+- 安卓窗口 release：`out-activity-release/网页演示.apk`，182,797 字节，
+  SHA-256 `8e713d815f4fb1d6cad9d7180e55ffac24c11deb6536dab4f103096bba18dc5f`
+- main 基线（V-I-5 对照）：`main-baseline/网页演示.apk`，181,229 字节，
+  SHA-256 `b1776c48484fd4e6f8a473fc205387a728fae897335dde3db5d7f1959669f18d`
+图标是显示问题，log 行证明不了，截图为准。
 
 ### V-I-1 — 引用与包结构（主机，I-7 已验，写在这里备查）
 
