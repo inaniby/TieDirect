@@ -2105,15 +2105,16 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
 
   // ---- V-S10: .so 强未定义符号必须可解析 (D-INT-58) ----
   // 每个 .so 条目的强未定义符号（DYNSYM、SHN_UNDEF、非弱）必须能在
-  // 本 .so、APK 内同名 DT_NEEDED .so 或 NDK sysroot 的 DT_NEEDED
+  // 本 .so、APK 内同名 DT_NEEDED .so 或随编译器附带的系统库符号清单
+  // （src/runtime/system_symbols.txt，L-6，S4-L-5 (a)）里的 DT_NEEDED
   // 库里解析到；否则真机 dlopen 失败（D-INT-58 的光秃秃 "td_" 即
   // 此类：虚表槽位目标无原生定义，后端曾照发未定义重定位）。弱未
   // 定义（STB_WEAK，如 __td_js_method_count）在加载时解为 0，
-  // 不拦 dlopen。NDK 未找到时跳过（不记失败，V-S9 同款）；某
-  // DT_NEEDED 库在 sysroot 与 APK 内都找不到时，该 .so 跳过并注明。
+  // 不拦 dlopen。清单缺失/损坏/哈希不符时本项直接失败（PKG-438），
+  // 不再像旧 NDK sysroot 那样跳过；某 DT_NEEDED 库在清单与 APK 内
+  // 都找不到时，该 .so 跳过并注明。
   {
     bool pass = true;
-    bool skip = false;
     std::string detail;
     std::string checked;
     std::string skipped_note;
@@ -2129,60 +2130,27 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
         apk_sos[base] = &entry;
       }
     }
-    std::string ndk = FindAndroidNdk();
-    if (ndk.empty()) {
-      skip = true;
-      detail = "未找到 NDK，跳过未定义符号解析检查";
+    // L-6: the shipped system library symbol list (shared with the
+    // self-linker, §5.2 step 3) replaces the NDK sysroot. A
+    // missing/unreadable/mismatched list is a hard failure, not a
+    // skip: the list ships with tiecc, so its absence means a broken
+    // installation.
+    self_linker::SystemSymbolList sys_list;
+    bool list_ok = false;
+    std::string list_error;
+    {
+      Diagnostics dl;
+      list_ok = LoadSystemSymbolList(&sys_list, dl);
+      if (!list_ok && !dl.items().empty()) list_error = dl.items()[0].message;
     }
-    // NDK sysroot 库符号：按需懒加载（库名 -> 已定义符号集；同一库
-    // 名取全部 API 级别 stub 的并集——API 级别差异是另一类检查，
-    // 此处只断言符号存在）。
-    std::map<std::string, std::unordered_set<std::string>> ndk_lib_syms;
-    std::map<std::string, bool> ndk_lib_found;
-    auto read_file_bytes = [](const std::string& path,
-                              std::vector<uint8_t>* out) {
-      FILE* f = fopen(path.c_str(), "rb");
-      if (f == nullptr) return false;
-      uint8_t buf[65536];
-      size_t n;
-      while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
-        out->insert(out->end(), buf, buf + n);
-      fclose(f);
-      return true;
-    };
-    auto ndk_symbols_for = [&](const std::string& lib)
+    // Per-library symbol sets from the shipped list (V-S10 checks
+    // membership per DT_NEEDED library).
+    auto sys_symbols_for = [&](const std::string& lib)
         -> const std::unordered_set<std::string>* {
-      auto it = ndk_lib_syms.find(lib);
-      if (it != ndk_lib_syms.end()) return &it->second;
-      std::unordered_set<std::string> syms;
-      bool found = false;
-      std::string lib_dir =
-          ndk + "/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/"
-                "aarch64-linux-android";
-      std::error_code ec;
-      for (const auto& de :
-           std::filesystem::directory_iterator(lib_dir, ec)) {
-        if (ec) break;
-        std::string cand;
-        if (de.is_directory()) {
-          cand = de.path().string() + "/" + lib;
-        } else if (de.path().filename().string() == lib) {
-          cand = de.path().string();
-        } else {
-          continue;
-        }
-        std::vector<uint8_t> lib_bytes;
-        if (!read_file_bytes(cand, &lib_bytes)) continue;
-        if (elf_machine(lib_bytes) != 183) continue;
-        found = true;
-        for (const auto& s : elf_defined_symbols(lib_bytes))
-          syms.insert(s);
-      }
-      ndk_lib_found[lib] = found;
-      auto inserted = ndk_lib_syms.emplace(lib, std::move(syms));
-      return &inserted.first->second;
+      auto it = sys_list.by_library.find(lib);
+      return it == sys_list.by_library.end() ? nullptr : &it->second;
     };
-    if (!skip) {
+    if (list_ok) {
       for (const auto& entry : cd.entries) {
         if (entry.name.size() < 3 ||
             entry.name.compare(entry.name.size() - 3, 3, ".so") != 0)
@@ -2208,16 +2176,11 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
         bool lib_missing = false;
         for (const std::string& lib : needed) {
           if (apk_sos.count(lib) != 0) continue;
-          const std::unordered_set<std::string>* lib_syms =
-              ndk_symbols_for(lib);
-          if (lib_syms == nullptr || lib_syms->empty()) {
-            if (ndk_lib_found.count(lib) == 0 || !ndk_lib_found[lib])
-              lib_missing = true;
-          }
+          if (sys_symbols_for(lib) == nullptr) lib_missing = true;
         }
         if (lib_missing) {
           if (!skipped_note.empty()) skipped_note += "、";
-          skipped_note += entry.name + "（DT_NEEDED 库未在 NDK sysroot "
+          skipped_note += entry.name + "（DT_NEEDED 库未在系统库符号清单"
                                        "中找到，跳过）";
           continue;
         }
@@ -2239,7 +2202,7 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
               continue;
             }
             const std::unordered_set<std::string>* lib_syms =
-                ndk_symbols_for(lib);
+                sys_symbols_for(lib);
             if (lib_syms != nullptr && lib_syms->count(sym) != 0) {
               resolved = true;
               break;
@@ -2262,7 +2225,7 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
         checked += entry.name + "（" +
                    std::to_string(undef.size()) + " 个强未定义符号均可解析）";
       }
-      if (pass && !skip) {
+      if (pass) {
         detail = checked.empty()
                      ? "无 .so 需要检查"
                      : checked + (skipped_note.empty()
@@ -2272,14 +2235,25 @@ VerifyResult verify_apk_bytes(const std::vector<uint8_t>& apk,
     }
     VerifyItem item;
     item.id = "V-S10";
-    item.passed = pass;
-    item.first_passed = pass;
-    item.skipped = skip;
-    item.detail = detail;
-    item.fail_detail = detail;
-    item.fail_code = "PKG-454";  // D-INT-58：新码，PKG-453 已被占用
+    if (!list_ok) {
+      // The shipped list itself could not be loaded: the check cannot
+      // run, and this is a tiecc installation defect, not an APK one.
+      item.passed = false;
+      item.first_passed = false;
+      item.skipped = false;
+      item.detail = list_error;
+      item.fail_detail = list_error;
+      item.fail_code = "PKG-438";
+    } else {
+      item.passed = pass;
+      item.first_passed = pass;
+      item.skipped = false;
+      item.detail = detail;
+      item.fail_detail = detail;
+      item.fail_code = "PKG-454";  // D-INT-58：新码，PKG-453 已被占用
+    }
     result.items.push_back(std::move(item));
-    if (!pass) result.ok = false;
+    if (!item.passed) result.ok = false;
   }
 
   // Diagnostics: one error per failed item (first-error priority is

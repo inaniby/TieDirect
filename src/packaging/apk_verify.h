@@ -17,7 +17,9 @@
 // (D-INT-40) requires .so entry names and lib_name to be ASCII.
 // V-S10 (D-INT-58) requires every strong undefined symbol of each
 // .so to resolve in the .so itself, an APK-bundled DT_NEEDED .so,
-// or an NDK sysroot DT_NEEDED library.
+// or a DT_NEEDED library in the shipped system symbol list
+// (src/runtime/system_symbols.txt, L-6); a missing list fails V-S10
+// with PKG-438 instead of skipping.
 #pragma once
 
 #include <cstdint>
