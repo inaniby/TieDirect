@@ -139,6 +139,8 @@ struct DynEntry {
   bool defined = false;      // false = dynamic import
   uint8_t type = 0;          // STT_FUNC / STT_OBJECT / STT_NOTYPE
   uint8_t bind = 1;          // 1 GLOBAL / 2 WEAK
+  uint8_t visibility = 0;    // STV_* (L-8): written to st_other in
+                             // .dynsym and .symtab; 0 for imports
   uint64_t value = 0;        // defined: final address; import: 0
   uint64_t size = 0;
   uint32_t name_off = 0;     // .dynstr offset
@@ -178,7 +180,14 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
 
   // ---- 1. Dynamic symbols: null, defined (GNU-hash bucket order),
   // then imports (functions then objects, deduped by name). ----
+  // L-8: only PREEMPTIBLE definitions enter .dynsym. A non-preemptible
+  // (HIDDEN/INTERNAL/PROTECTED) definition binds locally: it is kept
+  // for .symtab (as LOCAL, lld ground truth) but never enters .dynsym
+  // and gets no GOT/PLT slot. The bind is the resolved one — a WEAK
+  // definition stays WEAK (the old code promoted every defined symbol
+  // to GLOBAL, e.g. __emutls_get_address).
   std::vector<DynEntry> defined;
+  std::vector<DynEntry> hidden_defined;  // .symtab only, as LOCAL
   for (const auto& kv : link.symbols) {
     const ResolvedSymbol& s = kv.second;
     if (s.kind != ResolvedSymbol::Kind::Defined &&
@@ -188,10 +197,18 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     e.name = kv.first;
     e.defined = true;
     e.type = s.type;
-    e.bind = 1;  // defined globals are GLOBAL in .dynsym
+    e.bind = s.bind;
+    e.visibility = s.visibility;
     e.size = s.size;
     e.hash = GnuHashName(kv.first);
-    defined.push_back(std::move(e));
+    if (s.preemptible()) {
+      defined.push_back(std::move(e));
+    } else {
+      // .symtab shows a hidden definition as LOCAL (bind 0) with its
+      // visibility kept (STV_HIDDEN = 2) — lld's exact form.
+      e.bind = 0;
+      hidden_defined.push_back(std::move(e));
+    }
   }
   // Bucket count / bloom count, Aster's parameters.
   const uint32_t n_def = static_cast<uint32_t>(defined.size());
@@ -261,6 +278,10 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     if (it == link.symbols.end() ||
         it->second.kind != ResolvedSymbol::Kind::Defined)
       continue;
+    // L-8: a non-preemptible defined function binds locally — the call
+    // resolves directly, no PLT stub and no JUMP_SLOT. (It also has no
+    // .dynsym entry, so dyn_index[name] below would invent index 0.)
+    if (!it->second.preemptible()) continue;
     if (it->second.type != 2 && it->second.type != 0) continue;  // FUNC/NOTYPE
     if (!stub_seen.insert(p.symbol_name).second) continue;
     PltStub s;
@@ -637,7 +658,8 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
   // .symtab size is exact now: null + one section symbol per emitted
   // section + defined globals.
   if (keep_symtab) {
-    symtab_count = 1 + order.size() + defined.size();
+    symtab_count =
+        1 + order.size() + defined.size() + hidden_defined.size();
     secs[kSymtabSec].size = 24 * symtab_count;
     secs[kSymtabSec].bytes.assign(secs[kSymtabSec].size, 0);
     secs[kStrtabSec].size = strtab.size();
@@ -904,7 +926,7 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
       Put32(ds, o + 0, e.name_off);
       uint8_t info = static_cast<uint8_t>((e.bind << 4) | (e.type & 0xf));
       ds[o + 4] = info;
-      ds[o + 5] = 0;
+      ds[o + 5] = e.visibility;
       uint16_t shndx = 0;
       uint64_t value = 0;
       if (e.defined) {
@@ -1465,9 +1487,16 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     size_t idx = 1;  // entry 0 is null
     std::map<std::string, uint32_t> str_off;
     uint32_t str_pos = 1;
-    for (const DynEntry& e : defined) {
-      str_off[e.name] = str_pos;
-      str_pos += static_cast<uint32_t>(e.name.size()) + 1;
+    // .symtab holds every defined symbol: hidden (LOCAL) definitions
+    // first — locals precede globals, so sh_info below points at the
+    // first global — then the preemptible (.dynsym) ones. L-8: lld
+    // writes a HIDDEN definition as LOCAL with STV_HIDDEN kept.
+    std::vector<const DynEntry*> symtab_entries;
+    for (const DynEntry& e : hidden_defined) symtab_entries.push_back(&e);
+    for (const DynEntry& e : defined) symtab_entries.push_back(&e);
+    for (const DynEntry* e : symtab_entries) {
+      str_off[e->name] = str_pos;
+      str_pos += static_cast<uint32_t>(e->name.size()) + 1;
     }
     for (size_t oi = 0; oi < order.size(); ++oi) {
       size_t o = idx * 24;
@@ -1479,11 +1508,12 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
       Put64(st, o + 16, 0);
       ++idx;
     }
-    for (const DynEntry& e : defined) {
+    for (const DynEntry* ep : symtab_entries) {
+      const DynEntry& e = *ep;
       size_t o = idx * 24;
       Put32(st, o + 0, str_off[e.name]);
-      st[o + 4] = static_cast<uint8_t>((1 << 4) | (e.type & 0xf));
-      st[o + 5] = 0;
+      st[o + 4] = static_cast<uint8_t>((e.bind << 4) | (e.type & 0xf));
+      st[o + 5] = e.visibility;
       auto it = link.symbols.find(e.name);
       uint16_t shndx = 0;
       uint64_t value = 0;
@@ -1542,11 +1572,13 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
       Put64(file, o + 48, s.align);
       Put64(file, o + 56, s.entsize);
     }
-    // .symtab sh_info = index of the first global symbol.
+    // .symtab sh_info = index of the first global symbol: null +
+    // section symbols (locals) + hidden definitions (locals).
     if (keep_symtab) {
       size_t o = shoff + sh_index[kSymtabSec] * 64;
       Put32(file, o + 44,
-            static_cast<uint32_t>(1 + order.size()));
+            static_cast<uint32_t>(1 + order.size() +
+                                  hidden_defined.size()));
     }
   }
   // .shstrtab content was sized before layout; copy it now.
