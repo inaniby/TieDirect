@@ -8309,12 +8309,15 @@ int main(int argc, char** argv) {
               "arsc: zip order manifest, arsc, res/ in path order");
         bool methods_ok = true;
         for (const auto& e : cd.entries) {
+          if (e.name == "AndroidManifest.xml" && e.method != 0)
+            methods_ok = false;
           if (e.name == "resources.arsc" && e.method != 0)
             methods_ok = false;
           if (e.name.rfind("res/mipmap-", 0) == 0 && e.method != 0)
             methods_ok = false;
         }
-        Check(methods_ok, "arsc: arsc + icon PNGs are STORED");
+        Check(methods_ok,
+              "arsc: manifest + arsc + icon PNGs are STORED");
         Diagnostics dv;
         VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
         const VerifyItem* vs9 = nullptr;

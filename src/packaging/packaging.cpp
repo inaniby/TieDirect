@@ -67,12 +67,16 @@ ApkFile Packaging::build_apk() {
   // ---- ZIP assembly ----
   std::string so_name = decl_.effective_so_name();
   std::vector<ZipEntrySpec> entries;
-  entries.push_back(ZipEntrySpec{"AndroidManifest.xml", manifest_axml_, 8, 1});
+  // D-INT-122（图标修法后续，2026-12-10）：清单改 STORED + 4 字节对
+  // 齐——与 aapt2 + zipalign 的输出形态一致（此前 DEFLATED 且未对
+  // 齐；真机 label/icon 回退的交付层嫌疑之一，见诊断）。
+  entries.push_back(ZipEntrySpec{"AndroidManifest.xml", manifest_axml_, 0, 4});
   // D-INT-121（设计 §5.3）：resources.arsc（STORED；ZIP 顺序
   // Manifest 之后、res/ 之前）。未设置时不写（旧行为）。
+  // D-INT-122：4 字节对齐（此前 alignment 1，数据偏移 %4=2）。
   if (!resources_arsc_.empty())
     entries.push_back(
-        ZipEntrySpec{"resources.arsc", resources_arsc_, 0, 1});
+        ZipEntrySpec{"resources.arsc", resources_arsc_, 0, 4});
   // W8（设计 §6.3）：res/ 条目（仅已打包库，按 res/ 内路径字典序，
   // DEFLATED——PNG 除外，见下；zip_writer 的 DOS 时间恒为 1980-01-01；
   // 条目名须 ASCII、XML 形态须为二进制 AXML 或源码文本 XML，
@@ -120,12 +124,15 @@ ApkFile Packaging::build_apk() {
       }
       // D-INT-121（设计 §5.3）：PNG 用 STORED（已是熵编码，再
       // DEFLATE 无收益；与 aapt 对照包一致）；其余 res/ 条目沿用
-      // DEFLATED 口径，不动。
+      // DEFLATED 口径，不动。D-INT-122：STORED 条目 4 字节对齐
+      // （此前 alignment 1，3 个 PNG 数据偏移 %4=1/2/3）；DEFLATED
+      // 条目不对齐（zipalign 免检压缩条目）。
       uint16_t method = 8;
       if (f.path.size() > 4 &&
           f.path.compare(f.path.size() - 4, 4, ".png") == 0)
         method = 0;
-      entries.push_back(ZipEntrySpec{entry_name, f.bytes, method, 1});
+      size_t align = (method == 0) ? 4 : 1;
+      entries.push_back(ZipEntrySpec{entry_name, f.bytes, method, align});
     }
   }
   entries.push_back(ZipEntrySpec{"lib/" + abi_ + "/lib" + so_name + ".so",
