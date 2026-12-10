@@ -1054,12 +1054,16 @@
   用户 2026-12-09 19:39/19:42 定，只改面板外观）：面板底由
   `drawColor` 整块填色改 `drawRoundRect`（半径 12dp = 内边距
   12dp，内容起于距边 12dp 内，圆角曲线永不裁文字；依据为 AsterUI
-  `dbg_paint_panel` 用 `AUI_SHAPE_MEDIUM` = 12dp，内侧四卡
-  AsterUI 用 SMALL 8dp，本轮按任务要求不动、只圆外框）；须先
-  `drawColor(0, PorterDuff.Mode.CLEAR)` 整画布清透明（TRANSLUCENT
-  surface，四角须透出下层内容；不清则旧帧直角底残留在四角），再
-  画圆角；调用窗口 v1..v8（`outs_size` 6 → 8），v7=pad、v8=
-  scaledDensity 溢到 v21/v22、画完恢复，画笔复用 card_detail
+  `dbg_paint_panel` 用 `AUI_SHAPE_MEDIUM` = 12dp）；2026-12-10
+  用户定“里面四张小卡片也圆角”：四卡亦改 `drawRoundRect`，半径
+  取与外框一致 12dp（用户未指定半径；AsterUI 四卡用 SMALL 8dp，
+  本轮取 12dp，用户看后要改再调），半径即 pad；卡底处 v7=pad、
+  v8=scaledDensity 溢到 v25/v26（头部已画完，headerCenterY/dot
+  皆死；draw_card 内不用 v25/v26）、画完恢复（v7 脚注还要用）。
+  须先 `drawColor(0, PorterDuff.Mode.CLEAR)` 整画布清透明
+  （TRANSLUCENT surface，四角须透出下层内容；不清则旧帧直角底
+  残留在四角），再画圆角；调用窗口 v1..v8（`outs_size` 6 → 8），
+  面板底处 v7/v8 溢到 v21/v22、画完恢复，画笔复用 card_detail
   （8 支 Paint 不变）；尺寸 288×208dp、标题/LIVE、四卡、脚注、
   颜色、字体一律不动，不加阴影/描边，缎带不动。摆放由贴右、下边
   缘改为右、下各留 16dp 边距（尺寸不变）：面板
@@ -1067,9 +1071,10 @@
   `rightMargin`/`bottomMargin` = 16dp；设计稿 §1.1 几何表本就写
   “右下 16dp 边距”（面板 y = H-16-208），实装漏置 margin（全 0）
   致贴边，本轮是按设计稿补齐（AsterUI `dbg_panel_geo` 同款）。
-  主机断言为设计稿 §8.2 的 H-9（`drawRoundRect` 恰 1 次 + proto
-  + 清在圆角之前 + `CLEAR` 引用 + `drawColor` 只剩 2 参清透明；
-  margin 字段引用在 `addView` 之前；旧直角/贴边版失败）。
+  主机断言为设计稿 §8.2 的 H-9（`drawRoundRect` 恰 5 次：面板底
+  1 + 四卡 4 + proto + 清在圆角之前 + `CLEAR` 引用 + `drawColor`
+  只剩 2 参清透明；`drawRect` 仅剩绿点 1 次；margin 字段引用在
+  `addView` 之前；旧直角/贴边版失败）。
 - **CF-2（SurfaceView）本轮不做**（设计稿 §3.5–§3.6、决策
   S4-CF-2 推荐 (a)）：现有演示无原生绘制——greeting 只有 `文本框`
   字段声明 + 创建完毕打 log，keytouch 同款 + 两事件，全仓无生产

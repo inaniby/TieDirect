@@ -414,7 +414,7 @@
 | H-5 | 诊断日志格式串逐字在 DEX 里（5 行的格式串常量）；`String.format` 调用存在 | 模板测试：字符串常量表扫描 |
 | H-6 | 正式版（`debug_build` 关）无 debug 方法/字段、无 `"debug"` / `"DEBUG"` 串（V-DBG-8 的主机部分，口径不变） | 既有正式版断言（沿用） |
 | H-7 | **负面对照**：dint115 的旧 DEX（位图字体版）跑新检查失败（无 draw 方法、有 7 个旧 native 方法）；新 DEX 通过 | D-INT-105 同款规则：新增检查须旧工件失败、新工件通过 |
-| H-9 | 面板外观（圆角卡片 + 16dp 边距，2026-12-09 用户定）：面板底是 `Canvas.drawRoundRect`（半径 12dp = 内边距；AsterUI `dbg_paint_panel` 用 `AUI_SHAPE_MEDIUM` = 12dp，内侧四卡仍直角）而非 `drawRect`；先 `drawColor(0, PorterDuff.Mode.CLEAR)` 清透明、再画圆角；面板 `LayoutParams` 右/下 margin 各 16dp（AsterUI `dbg_panel_geo` 同款，设计稿 §1.1 原有口径，实装补齐） | 模板测试：`drawRoundRect` 恰 1 次 + proto + 清在圆角之前 + `CLEAR` 字段引用 + `drawColor` 只剩 2 参清透明；`rightMargin`/`bottomMargin` 字段引用在 `addView` 之前；旧直角/贴边版失败（H-8 仍留给 §8.4 的 (b) 路线桩 metrics 单测） |
+| H-9 | 面板外观（圆角卡片 + 16dp 边距，2026-12-09 用户定；四卡亦圆角，2026-12-10 用户定）：面板底与内侧四卡皆为 `Canvas.drawRoundRect`（半径 12dp = 内边距；AsterUI `dbg_paint_panel` 用 `AUI_SHAPE_MEDIUM` = 12dp，四卡 AsterUI 用 SMALL 8dp，本轮用户只说“也圆角”未指定半径，取与外框一致 12dp）而非 `drawRect`；先 `drawColor(0, PorterDuff.Mode.CLEAR)` 清透明、再画圆角；面板 `LayoutParams` 右/下 margin 各 16dp（AsterUI `dbg_panel_geo` 同款，设计稿 §1.1 原有口径，实装补齐） | 模板测试：`drawRoundRect` 恰 5 次（面板底 1 + 四卡 4）+ proto + 清在圆角之前 + `CLEAR` 字段引用 + `drawColor` 只剩 2 参清透明；`drawRect` 仅剩绿点 1 次；`rightMargin`/`bottomMargin` 字段引用在 `addView` 之前；旧直角/贴边版失败（H-8 仍留给 §8.4 的 (b) 路线桩 metrics 单测） |
 
 ### §8.3 退役清单（明确写出，不留尾巴）
 
