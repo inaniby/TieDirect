@@ -137,16 +137,17 @@ ApkFile Packaging::build_apk() {
   }
   entries.push_back(ZipEntrySpec{"lib/" + abi_ + "/lib" + so_name + ".so",
                                  so_.bytes, 0, page_size_});
-  // Stage 2: classes.dex (STORED, 4-byte aligned; zip_writer aligns
-  // by name too). Empty dex_files_ means no entry at all.
+  // Stage 2: classes.dex (STORED, page-aligned like the .so —
+  // D-INT-122: dex 也按 page_size_ 对齐，此前硬编码 4；zip_writer
+  // aligns by name too). Empty dex_files_ means no entry at all.
   // W7: multidex — classes.dex, classes2.dex, ... in order, each
-  // STORED + 4-byte aligned, immediately after the .so (design §5.4
+  // STORED + page-aligned, immediately after the .so (design §5.4
   // order; res/ entries added by W8 sit before the .so).
   for (size_t i = 0; i < dex_files_.size(); ++i) {
     if (dex_files_[i].empty()) continue;
     std::string name =
         i == 0 ? "classes.dex" : "classes" + std::to_string(i + 1) + ".dex";
-    entries.push_back(ZipEntrySpec{name, dex_files_[i], 0, 4});
+    entries.push_back(ZipEntrySpec{name, dex_files_[i], 0, page_size_});
   }
   std::vector<uint8_t> unsigned_zip;
   if (!assemble_zip(entries, &unsigned_zip, diags_)) return empty;

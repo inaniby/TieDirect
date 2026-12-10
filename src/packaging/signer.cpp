@@ -1277,9 +1277,14 @@ std::vector<uint8_t> sign_apk(const std::vector<uint8_t>& unsigned_zip,
     // the spec). The old code only restored 4096 for lib/ entries, so
     // the first APK with a classes.dex (W0) lost its 4-byte alignment
     // (PKG-446). Infer from the payload offset: a 4096-aligned offset
-    // is also 4-aligned, so check 4096 first.
+    // is also 4-aligned, so check 4096 first. D-INT-122: 16K first —
+    // entries built with page_size 16384 (.so/dex) must keep
+    // %16384==0 after signing; a 16K-aligned offset is also
+    // 4096-aligned, so check 16384 first.
     if (e.method == 0) {
-      if (e.data_offset % 4096 == 0) {
+      if (e.data_offset % 16384 == 0) {
+        spec.alignment = 16384;
+      } else if (e.data_offset % 4096 == 0) {
         spec.alignment = 4096;
       } else if (e.data_offset % 4 == 0) {
         spec.alignment = 4;

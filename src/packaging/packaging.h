@@ -117,7 +117,9 @@ class Packaging {
   Diagnostics& diags_;
   SigningConfig signing_;
   std::string abi_ = "arm64-v8a";
-  size_t page_size_ = 4096;
+  // D-INT-122（2026-12-10）：默认 16384，.so/dex 的 ZIP 内偏移做
+  // 16K 对齐（zipalign -f 16384 口径）。--page-size 可显式选 4096。
+  size_t page_size_ = 16384;
   // W7: dex files in ZIP order (dex_files_[0] = classes.dex).
   std::vector<std::vector<uint8_t>> dex_files_;
   // D-INT-121: resources.arsc bytes (empty = no entry, legacy).
