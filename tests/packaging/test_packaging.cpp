@@ -8528,6 +8528,114 @@ int main(int argc, char** argv) {
     }
   }
 
+  // 30. ZIP 交付层对齐 + arsc string/app_name（D-INT-122，图标修法
+  // 后续）：清单 STORED + 4 字节对齐；arsc/PNG STORED + 4 字节对齐；
+  // .so/dex STORED + 16K 对齐（默认 page_size 16384，zipalign -f
+  // 16384 口径；v1 签名重组后仍保持）。真包 + 自验。
+  {
+    ManifestDecl decl;
+    decl.package_name = "com.example.test";
+    decl.label = "测试";
+    decl.min_sdk = 26;
+    decl.target_sdk = 35;
+    decl.capabilities = {"notify"};
+    decl.so_name = "app";
+    decl.has_code = true;  // C9（MFT-342）：给 dex 时须 hasCode。
+    Diagnostics db;
+    std::vector<uint8_t> axml =
+        generate_manifest_axml(decl, IconBindings(), db);
+    Check(!axml.empty() && !db.has_errors(), "d122: manifest generates");
+    std::vector<uint8_t> dex =
+        MakeTestDex("com/example/test/TieDirectActivity", "");
+    Check(!dex.empty(), "d122: test dex emits");
+    SharedLibrary so;
+    so.bytes = seam_so;
+    Diagnostics dp;
+    Packaging packaging(so, decl, axml, dp);
+    SigningConfig signing;
+    signing.project_dir = tmp.string();
+    signing.key_bits = 1024;
+    packaging.set_signing_config(signing);
+    packaging.set_dex_bytes(dex);
+    packaging.set_resources_arsc(IconArsc());
+    packaging.set_resource_pool(IconPool());
+    ApkFile apk = packaging.build_apk();
+    Check(!apk.bytes.empty() && !dp.has_errors(),
+          "d122: build_apk with arsc + dex succeeds");
+    if (!apk.bytes.empty()) {
+      Diagnostics dg;
+      ZipCentralDirectory cd;
+      Check(parse_zip_central(apk.bytes, &cd, dg), "d122: apk parses");
+      auto find = [&](const std::string& n) -> const ZipCentralEntry* {
+        for (const auto& e : cd.entries)
+          if (e.name == n) return &e;
+        return nullptr;
+      };
+      const ZipCentralEntry* mf = find("AndroidManifest.xml");
+      const ZipCentralEntry* ar = find("resources.arsc");
+      const ZipCentralEntry* so_e = find("lib/arm64-v8a/libapp.so");
+      const ZipCentralEntry* dx = find("classes.dex");
+      Check(mf != nullptr && mf->method == 0 && mf->data_offset % 4 == 0,
+            "d122: manifest STORED, data offset %4==0");
+      Check(ar != nullptr && ar->method == 0 && ar->data_offset % 4 == 0,
+            "d122: arsc STORED, data offset %4==0");
+      bool png_ok = true;
+      for (const auto& e : cd.entries)
+        if (e.name.rfind("res/mipmap-", 0) == 0 &&
+            (e.method != 0 || e.data_offset % 4 != 0))
+          png_ok = false;
+      Check(png_ok, "d122: icon PNGs STORED, data offsets %4==0");
+      Check(so_e != nullptr && so_e->method == 0 &&
+                so_e->data_offset % 16384 == 0,
+            "d122: .so STORED, data offset %16384==0 (signed APK)");
+      Check(dx != nullptr && dx->method == 0 &&
+                dx->data_offset % 16384 == 0,
+            "d122: dex STORED, data offset %16384==0 (signed APK)");
+      // 签名后包内 arsc 仍含 string/app_name 行（值即 label）。
+      size_t arsc_off = FindStoredEntryData(apk.bytes, "resources.arsc");
+      bool arsc_ok = false;
+      if (arsc_off != SIZE_MAX && ar != nullptr) {
+        std::vector<uint8_t> arsc_bytes(
+            apk.bytes.begin() + arsc_off,
+            apk.bytes.begin() + arsc_off + ar->uncompressed_size);
+        std::string pkg;
+        std::vector<ArscEntry> rows;
+        if (ParseResourcesArsc(arsc_bytes, &pkg, &rows) &&
+            pkg == "com.example.test" && rows.size() == 6) {
+          const ArscEntry& s = rows[5];
+          arsc_ok = s.id == 0x7f020000u && s.type == "string" &&
+                    s.name == "app_name" && s.density == 0 &&
+                    s.file == "测试" && s.spec_flags == 0x0;
+        }
+      }
+      Check(arsc_ok, "d122: signed APK arsc has string/app_name row");
+      Diagnostics dv;
+      VerifyResult vr = verify_apk_bytes(apk.bytes, dv);
+      Check(vr.ok && vr.items.size() == 11,
+            "d122: self-verify V-S1..V-S11 pass");
+    }
+    // 清单往返：activity 补 label，值与应用 label 相同。
+    {
+      AxmlElement root;
+      Diagnostics dr;
+      Check(read_axml(axml, &root, dr), "d122: manifest parses back");
+      // 根元素子节点含 uses-permission 与 application，用名字找
+      // application，不钉死下标。
+      const AxmlElement* app_p = nullptr;
+      for (const auto& c : root.children)
+        if (c.name == "application") app_p = &c;
+      bool act_label_ok = false;
+      if (app_p != nullptr && !app_p->children.empty()) {
+        const AxmlElement& act = app_p->children[0];
+        act_label_ok =
+            act.name == "activity" &&
+            act.attr_value(kAndroidNamespace, "label") == "测试" &&
+            app_p->attr_value(kAndroidNamespace, "label") == "测试";
+      }
+      Check(act_label_ok, "d122: activity label == app label (round-trip)");
+    }
+  }
+
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }
