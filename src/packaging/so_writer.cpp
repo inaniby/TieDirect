@@ -646,6 +646,12 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     // Stripping drops debug info too (S4-L-8; the real stripped .so
     // keeps .comment but has no .debug_*).
     if (opts.strip && StartsWith(s.name, ".debug")) return true;
+    // L-8 (V-L-1 (c)): .note.GNU-stack is the empty marker the
+    // compiler emits in every .o (executable-stack note); lld drops
+    // it. The merge layer already skips it (self_linker.cpp) — the
+    // writer drops it too so it can never leak into a product
+    // through any path.
+    if (s.name == ".note.GNU-stack") return true;
     if (s.name == ".relro_padding") return false;  // sized in layout
     // Empty merged groups are dropped.
     if ((s.name == ".rodata" || s.name == ".text" ||
