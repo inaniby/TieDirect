@@ -458,7 +458,26 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
   std::vector<std::string> got_relative_names;
   for (const GotSlot& slot : got_slots)
     if (!slot.is_import) got_relative_names.push_back(slot.name);
-  const size_t rela_dyn_count = rela_dyn.size() + got_relative_names.size();
+  // L-5: .got GLOB_DAT slots (imports taken via ADRP+ADD or the GOT
+  // pair 311/312) each need a GLOB_DAT entry — otherwise the loader
+  // never fills the slot the code reads. Only slots actually read by a
+  // Got-kind pending get one: a slot created as a side effect (e.g. an
+  // ABS64 import also lands in import_objects) is dead and needs no
+  // entry, which keeps the L-3 counts unchanged for those inputs.
+  std::vector<std::string> got_import_names;
+  {
+    std::set<std::string> got_read;
+    for (const PendingReloc& p : link.pending)
+      if (p.address_kind == PendingReloc::AddressKind::Got &&
+          !p.symbol_name.empty())
+        got_read.insert(p.symbol_name);
+    for (const GotSlot& slot : got_slots)
+      if (slot.is_import && got_read.count(slot.name) != 0)
+        got_import_names.push_back(slot.name);
+  }
+  const size_t rela_dyn_count = rela_dyn.size() +
+                                got_relative_names.size() +
+                                got_import_names.size();
   size_t relacount = 0;
   for (const PendingRela& pr : rela_dyn)
     if (pr.relative) ++relacount;
@@ -1131,11 +1150,19 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
         Put32(file, patch_off, patched);
         break;
       }
-      case kRelocAdrPrelPgHi21: {
+      case kRelocAdrPrelPgHi21:
+      case kRelocAdrGotPage: {
+        // L-5: ADR_GOT_PAGE (311) is the same ADRP encoding as
+        // ADR_PREL_PG_HI21 (275) — verified against the NDK object
+        // (sites are 0x90000000 ADRP); only the target differs (the
+        // GOT slot's page, via address_kind Got, vs the symbol's page).
         if (!need(4)) return fail("relocation patch out of bounds");
         uint32_t insn = Get32(file, patch_off);
         if ((insn & 0x9f000000u) != 0x90000000u)
-          return fail("ADR_PREL_PG_HI21 relocation does not point at "
+          return fail(std::string(p.type == kRelocAdrGotPage
+                                      ? "ADR_GOT_PAGE"
+                                      : "ADR_PREL_PG_HI21") +
+                      " relocation does not point at "
                       "an ADRP instruction");
         int64_t page_delta =
             (static_cast<int64_t>(target & ~0xfffULL) -
@@ -1158,6 +1185,66 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
           return fail("ADD_ABS_LO12_NC relocation does not point at "
                       "an ADD immediate instruction");
         uint32_t imm12 = static_cast<uint32_t>(target) & 0xfff;
+        uint32_t patched = (insn & 0xffc003ffu) | (imm12 << 10);
+        Put32(file, patch_off, patched);
+        break;
+      }
+      // L-5: ADRP-pair load/store lower halves + the GOT pair's LDR.
+      // All are unsigned-offset LDR/STR: the immediate is bits
+      // [21:10], scaled by the access size (8/32/64/128 bit). The
+      // instruction class is bits [29:27] == 111 with bit [24] == 1;
+      // size is bits [31:30] (00=8, 10=32, 11=64) with V (bit 26)
+      // distinguishing the 128-bit SIMD form (size 00, V=1) from the
+      // 8-bit GPR form (size 00, V=0). Masks verified against the NDK
+      // object (LDRB 0x39400000 / STRB 0x39000000, LDR W 0xB9400000,
+      // LDR X 0xF9400000 / STR X 0xF9000000, LDR Q 0x3DC00100).
+      case kRelocLdst8AbsLo12Nc:
+      case kRelocLdst32AbsLo12Nc:
+      case kRelocLdst64AbsLo12Nc:
+      case kRelocLdst128AbsLo12Nc:
+      case kRelocLd64GotLo12Nc: {
+        if (!need(4)) return fail("relocation patch out of bounds");
+        uint32_t insn = Get32(file, patch_off);
+        uint32_t expect = 0;
+        uint32_t shift = 0;
+        const char* rel_name = "";
+        switch (p.type) {
+          case kRelocLdst8AbsLo12Nc:
+            expect = 0x39000000u;
+            shift = 0;
+            rel_name = "LDST8_ABS_LO12_NC";
+            break;
+          case kRelocLdst32AbsLo12Nc:
+            expect = 0xb9000000u;
+            shift = 2;
+            rel_name = "LDST32_ABS_LO12_NC";
+            break;
+          case kRelocLdst64AbsLo12Nc:
+            expect = 0xf9000000u;
+            shift = 3;
+            rel_name = "LDST64_ABS_LO12_NC";
+            break;
+          case kRelocLdst128AbsLo12Nc:
+            expect = 0x3d000000u;
+            shift = 4;
+            rel_name = "LDST128_ABS_LO12_NC";
+            break;
+          default:  // kRelocLd64GotLo12Nc
+            expect = 0xf9000000u;
+            shift = 3;
+            rel_name = "LD64_GOT_LO12_NC";
+            break;
+        }
+        if ((insn & 0xfd000000u) != expect)
+          return fail(std::string(rel_name) +
+                      " relocation does not point at a load/store "
+                      "unsigned-offset instruction");
+        uint32_t lo12 = static_cast<uint32_t>(target) & 0xfff;
+        if ((lo12 & ((1u << shift) - 1u)) != 0)
+          return fail(std::string(rel_name) +
+                      " relocation target is not aligned for its access "
+                      "size");
+        uint32_t imm12 = lo12 >> shift;
         uint32_t patched = (insn & 0xffc003ffu) | (imm12 << 10);
         Put32(file, patch_off, patched);
         break;
@@ -1197,6 +1284,22 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     fr.rela.offset = got_addr_by_name[name];
     fr.rela.info = kRelaRelative;
     fr.rela.addend = static_cast<int64_t>(sym_addr);
+    filled_dyn.push_back(fr);
+  }
+  // L-5: GOT-slot GLOB_DAT entries (imports taken via ADRP+ADD or the
+  // GOT pair 311/312). The loader writes the import's address into the
+  // slot; without this entry the slot stays 0 and the load reads 0.
+  for (const std::string& name : got_import_names) {
+    auto dit = dyn_index.find(name);
+    if (dit == dyn_index.end())
+      return fail("internal error: GOT import '" + name +
+                  "' has no dynamic symbol");
+    FilledRela fr;
+    fr.relative = false;
+    fr.rela.offset = got_addr_by_name[name];
+    fr.rela.info =
+        (static_cast<uint64_t>(dit->second) << 32) | kRelaGlobDat;
+    fr.rela.addend = 0;
     filled_dyn.push_back(fr);
   }
   // .rela.dyn: RELATIVE first (sorted by offset), then the rest in

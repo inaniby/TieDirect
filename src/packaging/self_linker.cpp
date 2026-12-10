@@ -50,6 +50,14 @@ bool IsSupportedReloc(uint32_t type) {  switch (type) {
     case kRelocAddAbsLo12Nc:
     case kRelocJump26:
     case kRelocCall26:
+    // L-5 (S4-L-3 扩展)：ADRP 配对下半段，NDK td_runtime.o 用。
+    // TLSDESC 族（562–569）有意不在此列，仍报 PKG-436。
+    case kRelocLdst8AbsLo12Nc:
+    case kRelocLdst32AbsLo12Nc:
+    case kRelocLdst64AbsLo12Nc:
+    case kRelocLdst128AbsLo12Nc:
+    case kRelocAdrGotPage:
+    case kRelocLd64GotLo12Nc:
       return true;
     default:
       return false;
@@ -541,6 +549,15 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
                        p.type == kRelocAddAbsLo12Nc;
         bool is_abs64 = p.type == kRelocAbs64;
         bool is_prel = p.type == kRelocPrel64 || p.type == kRelocPrel32;
+        // L-5: GOT pair (311/312) and ADRP-pair load/store lower halves
+        // (284/285/286/299). 311/312 always resolve through a GOT slot;
+        // LDST patches the target address directly (see below).
+        bool is_adr_got = p.type == kRelocAdrGotPage ||
+                          p.type == kRelocLd64GotLo12Nc;
+        bool is_ldst = p.type == kRelocLdst8AbsLo12Nc ||
+                       p.type == kRelocLdst32AbsLo12Nc ||
+                       p.type == kRelocLdst64AbsLo12Nc ||
+                       p.type == kRelocLdst128AbsLo12Nc;
         if (target == Target::Import || target == Target::WeakImport) {
           std::string library;
           if (target == Target::Import) {
@@ -554,14 +571,15 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
           }
           // Weak imports keep library "" (no provider needed; resolves
           // to 0 at load when unprovided).
-          if (!patch_alloc && (is_abs64 || is_adrp || is_prel)) {
+          if (!patch_alloc &&
+              (is_abs64 || is_adrp || is_prel || is_adr_got || is_ldst)) {
             p.address_kind = PendingReloc::AddressKind::Zero;
             p.symbol_name = tgt_name;
           } else if (is_call) {
             p.address_kind = PendingReloc::AddressKind::Plt;
             p.symbol_name = tgt_name;
             note_import_fn(tgt_name);
-          } else if (is_adrp) {
+          } else if (is_adrp || is_adr_got) {
             p.address_kind = PendingReloc::AddressKind::Got;
             p.symbol_name = tgt_name;
             note_import_obj(tgt_name);
@@ -570,6 +588,17 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
             p.dynamic_kind = PendingReloc::DynamicKind::GlobDat;
             p.symbol_name = tgt_name;
             note_import_obj(tgt_name);
+          } else if (is_ldst) {
+            // A load/store against an import cannot patch directly: the
+            // storage lives in another .so, and the compiler reaches it
+            // through the GOT pair (311/312). Fail closed, do not
+            // silently write a wrong immediate.
+            packaging_detail::ReportError(
+                *diags, kErrBadReloc,
+                "load/store relocation against imported symbol '" +
+                    tgt_name + "' can not be used when making a shared "
+                               "object");
+            return false;
           } else if (is_prel) {
             if (!patch_alloc) {
               p.address_kind = PendingReloc::AddressKind::Zero;
@@ -639,6 +668,24 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
               p.target_section = tgt_section;
               p.target_offset = tgt_offset;
             }
+          } else if (is_adr_got) {
+            // L-5: the GOT pair always resolves through a GOT slot —
+            // the paired LD64 reads the slot, so patching the page
+            // delta to the symbol itself would corrupt the load.
+            // The GOT map is keyed by name, so a section-symbol target
+            // has no slot to use: fail closed (the NDK input only ever
+            // uses named targets here, App. C.6).
+            if (tgt_name.empty()) {
+              packaging_detail::ReportError(
+                  *diags, kErrBadReloc,
+                  "GOT relocation against a section symbol can not be "
+                  "used when making a shared object");
+              return false;
+            }
+            p.address_kind = PendingReloc::AddressKind::Got;
+            p.target_section = tgt_section;
+            p.target_offset = tgt_offset;
+            p.symbol_name = tgt_name;
           } else if (is_abs64) {
             if (!patch_alloc) {
               // Debug sections resolve statically (no dynamic reloc).
@@ -673,7 +720,10 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
               p.target_section = tgt_section;
               p.target_offset = tgt_offset;
             }
-          } else if (is_prel) {
+          } else if (is_prel || is_ldst) {
+            // L-5: LDST*_ABS_LO12_NC patches the target address
+            // directly (section or named defined target — the storage
+            // lives in this .so; the import case is PKG-437 above).
             p.address_kind = PendingReloc::AddressKind::Defined;
             p.target_section = tgt_section;
             p.target_offset = tgt_offset;

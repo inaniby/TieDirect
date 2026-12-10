@@ -23,9 +23,14 @@
 //   weak `__td_js_*` data symbols, see L-0 ① E-6).
 // - Archive members are pulled on demand only (standard rule: only a
 //   member defining a currently-undefined STRONG symbol), to a fixpoint.
-// - Relocation types outside the seven (283/282/275/277/257/260/261)
-//   -> PKG-436. CALL26/JUMP26 to a non-function, PREL64/PREL32 to an
-//   import, or a branch to a non-code section -> PKG-437.
+// - Relocation types outside the thirteen (283/282/275/277/257/260/261
+//   + L-5's 284/285/286/299/311/312) -> PKG-436. CALL26/JUMP26 to a
+//   non-function, PREL64/PREL32 to an import, or a branch to a non-code
+//   section -> PKG-437. ADR_GOT_PAGE / LD64_GOT_LO12_NC always resolve
+//   through a GOT slot (named target only; a section-symbol target is
+//   PKG-437 — the GOT map is keyed by name). LDST*_ABS_LO12_NC patches
+//   directly against a defined target (section or named); against an
+//   import it is PKG-437 (the compiler uses the GOT pair there).
 // - ADRP+ADD against a named defined global goes through a GOT slot
 //   (design §4.3; lld rejects the shape outright per D-BE-6, the
 //   self-linker routes it instead — the shape never occurs in current

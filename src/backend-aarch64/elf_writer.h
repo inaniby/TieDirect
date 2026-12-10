@@ -23,6 +23,11 @@ namespace tiedirect {
 // ADR_PREL_PG_HI21 and ADD_ABS_LO12_NC per the task; ABS64 (vtable
 // entries, DW_AT_low_pc, .debug_line set_address) and PREL64 (.eh_frame
 // FDE initial_location) are emitted too.
+//
+// L-5 (S4-L-3 扩展，13 种)：预编 td_runtime.o（NDK clang）另用六种
+// ADRP 配对下半段（附录 C.6）：LDST8/32/64/128_ABS_LO12_NC（ADRP 后
+// LDR/STR 的低 12 位）与 ADR_GOT_PAGE / LD64_GOT_LO12_NC（取 GOT 槽
+// 地址的 ADR + LDR 对）。TLSDESC 族（562–569）不在范围，仍报 PKG-436。
 inline constexpr uint32_t kRelocAbs64 = 257;
 inline constexpr uint32_t kRelocPrel64 = 260;
 inline constexpr uint32_t kRelocPrel32 = 261;
@@ -30,6 +35,13 @@ inline constexpr uint32_t kRelocAdrPrelPgHi21 = 275;
 inline constexpr uint32_t kRelocAddAbsLo12Nc = 277;
 inline constexpr uint32_t kRelocJump26 = 282;  // B to a named symbol
 inline constexpr uint32_t kRelocCall26 = 283;
+// L-5: ADRP-pair lower halves (NDK td_runtime.o, design App. C.6).
+inline constexpr uint32_t kRelocLdst8AbsLo12Nc = 284;   // LDRB/STRB
+inline constexpr uint32_t kRelocLdst32AbsLo12Nc = 285;  // LDR/STR W
+inline constexpr uint32_t kRelocLdst64AbsLo12Nc = 286;  // LDR/STR X
+inline constexpr uint32_t kRelocLdst128AbsLo12Nc = 299;  // LDR/STR Q
+inline constexpr uint32_t kRelocAdrGotPage = 311;  // ADRP to a GOT slot
+inline constexpr uint32_t kRelocLd64GotLo12Nc = 312;  // LDR X from GOT
 
 // One RELA relocation entry applying to a section's bytes.
 struct Reloc {
