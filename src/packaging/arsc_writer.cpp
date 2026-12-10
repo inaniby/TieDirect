@@ -303,10 +303,25 @@ bool ParseResourcesArsc(const std::vector<uint8_t>& bytes,
     if (!parse_pool(pos + key_strings_off, &key_strings)) return false;
     size_t p = pos + hsize;
     size_t end = pos + size;
+    // TypeSpec flags（按 type_id + entry 索引，0x0202 chunk 里读；
+    // Type chunk 在其后，供解析结果带上 spec_flags）。
+    std::map<uint8_t, std::vector<uint32_t>> spec_flags_by_type;
     while (p + 8 <= end) {
       uint16_t ctype = Rd16(bytes.data() + p);
       uint32_t csize = Rd32(bytes.data() + p + 4);
       if (csize < 8 || p + csize > end) return false;
+      if (ctype == 0x0202) {
+        uint8_t spec_type_id = bytes[p + 8];
+        uint32_t spec_count = Rd32(bytes.data() + p + 12);
+        std::vector<uint32_t> flags;
+        for (uint32_t i = 0; i < spec_count; ++i) {
+          if (p + 16 + 4 * (i + 1) > p + csize) break;
+          flags.push_back(Rd32(bytes.data() + p + 16 + 4 * i));
+        }
+        spec_flags_by_type[spec_type_id] = flags;
+        p += csize;
+        continue;
+      }
       if (ctype == 0x0201) {
         if (entries == nullptr) {
           p += csize;
@@ -338,6 +353,9 @@ bool ParseResourcesArsc(const std::vector<uint8_t>& bytes,
           e.type = type_name;
           e.name = key_idx < key_strings.size() ? key_strings[key_idx] : "";
           e.density = density;
+          auto sf = spec_flags_by_type.find(type_id);
+          if (sf != spec_flags_by_type.end() && ei < sf->second.size())
+            e.spec_flags = sf->second[ei];
           if (vtype == 0x03 && vdata < global.size()) e.file = global[vdata];
           entries->push_back(e);
         }
@@ -351,6 +369,7 @@ bool ParseResourcesArsc(const std::vector<uint8_t>& bytes,
 
 std::vector<uint8_t> BuildResourcesArsc(const std::string& package_name,
                                         const ResourcePool& pool,
+                                        const std::string& app_label,
                                         Diagnostics& diags) {
   std::vector<uint8_t> empty;
   auto fail = [&](const std::string& msg) {
@@ -388,6 +407,17 @@ std::vector<uint8_t> BuildResourcesArsc(const std::string& package_name,
     finals.push_back(std::move(info));
   }
   if (finals.empty()) return fail("池中无 mipmap 条目，无图标可写");
+  // D-INT-122：string/app_name 条目（id 0x7f020000，值即应用 label
+  // 文本；aapt2 与 Aster 的 arsc 都有该类型，我方此前缺失）。label
+  // 为空时跳过 string 条目不报错（清单 label 仍保持字面量不变）。
+  if (!app_label.empty()) {
+    FinalInfo app_name;
+    app_name.id = 0x7f020000;
+    app_name.type = "string";
+    app_name.name = "app_name";
+    app_name.by_density[0] = app_label;
+    finals.push_back(std::move(app_name));
+  }
   std::sort(finals.begin(), finals.end(),
             [](const FinalInfo& a, const FinalInfo& b) { return a.id < b.id; });
 
@@ -456,7 +486,9 @@ std::vector<uint8_t> BuildResourcesArsc(const std::string& package_name,
     uint32_t type_id = tp.first;
     const std::vector<const FinalInfo*>& entries = tp.second;
     uint32_t entry_count = static_cast<uint32_t>(entries.size());
-    // TypeSpec：flags 每项 0x100（aapt2 同款）。
+    // TypeSpec：flags 按条目定（aapt2 同款）：有非零密度 config 的
+    // 条目 0x100（如 mipmap），只有默认 config 的条目 0x0（如
+    // string；真 aapt2 2.19 实测）。
     AppendU16(&out, 0x0202);
     AppendU16(&out, 16);
     AppendU32(&out, 16 + 4 * entry_count);
@@ -464,7 +496,12 @@ std::vector<uint8_t> BuildResourcesArsc(const std::string& package_name,
     out.push_back(0);
     AppendU16(&out, 0);
     AppendU32(&out, entry_count);
-    for (uint32_t i = 0; i < entry_count; ++i) AppendU32(&out, 0x100);
+    for (const FinalInfo* f : entries) {
+      bool has_density = false;
+      for (const auto& kv : f->by_density)
+        if (kv.first != 0) has_density = true;
+      AppendU32(&out, has_density ? 0x100 : 0x0);
+    }
     // 各 density（升序）的 Type chunk。
     std::set<uint16_t> densities;
     for (const FinalInfo* f : entries)
@@ -518,7 +555,8 @@ std::vector<uint8_t> BuildResourcesArsc(const std::string& package_name,
               static_cast<uint32_t>(out.size() - pkg_start));
   AppendU32At(&out, 4, static_cast<uint32_t>(out.size()));
 
-  // ---- 自读校验：entry 数 = 池 mipmap 行数，ID 与文件逐项相等 ----
+  // ---- 自读校验：entry 数 = 池 mipmap 行数 + string 行，ID 与
+  // (density → 文件/值) 逐项相等 ----
   std::string parsed_pkg;
   std::vector<ArscEntry> parsed;
   if (!ParseResourcesArsc(out, &parsed_pkg, &parsed))

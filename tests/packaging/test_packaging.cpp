@@ -86,7 +86,7 @@ static std::shared_ptr<ResourcePool> IconPool() {
 static const std::vector<uint8_t>& IconArsc() {
   static std::vector<uint8_t> arsc = [] {
     Diagnostics d;
-    return BuildResourcesArsc("com.example.test", *IconPool(), d);
+    return BuildResourcesArsc("com.example.test", *IconPool(), "测试", d);
   }();
   return arsc;
 }
@@ -2011,7 +2011,8 @@ int main(int argc, char** argv) {
       if (bindings.resource_pool() != nullptr) {
         Diagnostics ad;
         std::vector<uint8_t> arsc = BuildResourcesArsc(
-            decl.package_name, *bindings.resource_pool(), ad);
+            decl.package_name, *bindings.resource_pool(),
+            decl.effective_label(), ad);
         if (!arsc.empty()) packaging.set_resources_arsc(std::move(arsc));
       }
       return packaging.build_apk();
@@ -8231,12 +8232,13 @@ int main(int argc, char** argv) {
         icon_pool->FilesForResource("mipmap", "ic_launcher");
     Check(back.size() == 5,
           "arsc: FilesForResource returns the 5 icon files");
-    // writer + 自读：1 entry id × 5 densities。
+    // writer + 自读：1 entry id × 5 densities + string/app_name。
     Diagnostics wd;
     std::vector<uint8_t> arsc =
-        BuildResourcesArsc("com.example.test", *icon_pool, wd);
+        BuildResourcesArsc("com.example.test", *icon_pool, "测试", wd);
     Check(!arsc.empty() && !wd.has_errors(), "arsc: writer succeeds");
-    Check(arsc.size() == 1160, "arsc: total size 1160 bytes (5 densities)");
+    Check(arsc.size() == 1336,
+          "arsc: total size 1336 bytes (5 densities + string/app_name)");
     std::string parsed_pkg;
     std::vector<ArscEntry> parsed;
     Check(ParseResourcesArsc(arsc, &parsed_pkg, &parsed) &&
@@ -8248,17 +8250,28 @@ int main(int argc, char** argv) {
                              "res/mipmap-xhdpi/ic_launcher.png",
                              "res/mipmap-xxhdpi/ic_launcher.png",
                              "res/mipmap-xxxhdpi/ic_launcher.png"};
-    bool rows_ok = parsed.size() == 5;
-    for (size_t i = 0; rows_ok && i < parsed.size(); ++i)
+    // D-INT-122：+ string/app_name 行（id 0x7f020000，值即 label
+    // 文本，默认 config，spec_flags 0x0）；mipmap 行 spec_flags 0x100。
+    bool rows_ok = parsed.size() == 6;
+    for (size_t i = 0; rows_ok && i < 5; ++i)
       rows_ok = parsed[i].id == 0x7f010000u && parsed[i].type == "mipmap" &&
                 parsed[i].name == "ic_launcher" &&
-                parsed[i].density == kDens[i] && parsed[i].file == kFiles[i];
-    Check(rows_ok, "arsc: 1 entry id x 5 densities, files match");
+                parsed[i].density == kDens[i] && parsed[i].file == kFiles[i] &&
+                parsed[i].spec_flags == 0x100;
+    if (rows_ok) {
+      const ArscEntry& s = parsed[5];
+      rows_ok = s.id == 0x7f020000u && s.type == "string" &&
+                s.name == "app_name" && s.density == 0 &&
+                s.file == "测试" && s.spec_flags == 0x0;
+    }
+    Check(rows_ok,
+          "arsc: 1 entry id x 5 densities + string/app_name, files match");
     // 负向：空池 → MFT-353，不出 arsc。
     {
       ResourcePool empty_pool;
       Diagnostics ed;
-      Check(BuildResourcesArsc("com.example.test", empty_pool, ed).empty() &&
+      Check(BuildResourcesArsc("com.example.test", empty_pool, "", ed)
+                    .empty() &&
                 HasCode(ed, "MFT-353"),
             "arsc: empty pool -> MFT-353, no bytes");
     }
