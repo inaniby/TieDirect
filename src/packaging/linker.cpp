@@ -1,4 +1,10 @@
-// Subprocess linking via the aarch64 cross gcc driver (design §4.7).
+// Linking .o -> .so/.exe. Two drivers share this file (L-7):
+// the self-linker (LinkWithSelfLinker: L-2 resolve + L-4 GC + L-3
+// write-out, in memory, no subprocess, no NDK) for the APK .so
+// default path, and the subprocess driver (link_objects below) for
+// console executables (S4-L-N1) and for an explicitly given runtime
+// .c (TIEDIRECT_RUNTIME_C escape hatch: the self-linker cannot
+// compile C).
 #include "packaging/linker.h"
 
 #include <sys/stat.h>
@@ -17,6 +23,8 @@
 #include "common/crypto.h"  // L-5: sha256_hex (prebuilt runtime check)
 #include "packaging/diag_util.h"
 #include "packaging/elf_reader.h"
+#include "packaging/gc.h"         // L-7: GarbageCollectSections
+#include "packaging/so_writer.h"  // L-7: WriteSharedObject
 
 namespace tiedirect {
 namespace {
@@ -129,10 +137,103 @@ bool HasLibAndroid(const std::string& cc, const fs::path& dir) {
 // triple 与默认链接参数，是官方支持的 bionic 链接形态；宿主
 // aarch64-linux-gnu-gcc 链出 libc.so.6 + GLIBC_* 符号，真机无法
 // 加载（见 Aster 的 VERNEED 教训 A-16 与 rseq SIGSYS 教训）。
+// L-7：只在显式给运行时 .c 的逃生口上用（APK 默认路径走自写
+// 链接器，不再发现 NDK）。
 bool IsValidNdk(const fs::path& dir) {
   return fs::is_directory(dir) &&
          fs::exists(dir / "toolchains/llvm/prebuilt/linux-x86_64/bin" /
                     "aarch64-linux-android26-clang");
+}
+
+// L-7: APK .so via the self-linker (L-2 resolve + L-4 GC + L-3
+// write-out). No subprocess, no NDK, no temp files. `config`
+// carries the prebuilt td_runtime.o path (empty when no runtime
+// object is needed — config.runtime_c_path is "__none__" then);
+// the compiler-rt archive comes from FindPrebuiltBuiltins.
+std::vector<uint8_t> LinkWithSelfLinker(
+    const std::vector<std::vector<uint8_t>>& objects,
+    const LinkerConfig& config, const LinkOptions& opts,
+    Diagnostics& diags) {
+  self_linker::LinkInput in;
+  in.objects = objects;
+  if (!config.runtime_o_path.empty()) {
+    std::vector<uint8_t> rt_bytes;
+    if (!ReadFile(config.runtime_o_path, &rt_bytes)) {
+      ReportError(diags, "PKG-431",
+                  "预编运行时目标文件读取失败: " + config.runtime_o_path);
+      return {};
+    }
+    in.objects.push_back(std::move(rt_bytes));
+    // The runtime needs compiler-rt archive members (emutls, outline
+    // atomics); without the archive its CALL26s stay undefined, so a
+    // missing archive is a hard error here, not a silent omission.
+    std::string builtins = FindPrebuiltBuiltins(diags);
+    if (diags.has_errors()) return {};  // PKG-433
+    if (builtins.empty()) {
+      ReportError(diags, "PKG-433",
+                  "预编 compiler-rt 归档缺失：未找到 libtd_rt_builtins.a "
+                  "（或设置 TIEDIRECT_RT_BUILTINS_A / "
+                  "TIEDIRECT_RUNTIME_DIR）");
+      return {};
+    }
+    std::vector<uint8_t> archive_bytes;
+    if (!ReadFile(builtins, &archive_bytes)) {
+      ReportError(diags, "PKG-431",
+                  "预编 compiler-rt 归档读取失败: " + builtins);
+      return {};
+    }
+    in.archives.push_back(std::move(archive_bytes));
+  } else {
+    // No runtime object: the archive is optional (only the runtime
+    // references its members); include it when it is findable.
+    std::string builtins = FindPrebuiltBuiltins(diags);
+    if (diags.has_errors()) return {};  // PKG-433 (tampered file)
+    if (!builtins.empty()) {
+      std::vector<uint8_t> archive_bytes;
+      if (ReadFile(builtins, &archive_bytes))
+        in.archives.push_back(std::move(archive_bytes));
+    }
+  }
+  // System symbols: the shipped list, shared with verify-apk V-S10
+  // (L-6). A problem here is PKG-438.
+  self_linker::SystemSymbolList sys_list;
+  if (!LoadSystemSymbolList(&sys_list, diags)) return {};
+  in.sys_syms = sys_list.provider;
+
+  self_linker::LinkResult resolved;
+  if (!self_linker::LinkObjects(in, &resolved, &diags)) return {};
+
+  // L-4 GC (S4-L-6 (a)). With gc_sections=false this still validates
+  // the roots and returns a copy — the same post-check the old driver
+  // ran (PKG-432) without dropping anything.
+  self_linker::GcOptions gc_opts;
+  gc_opts.entry_symbol =
+      opts.entry_symbol.empty() ? "ANativeActivity_onCreate"
+                                : opts.entry_symbol;
+  gc_opts.gc_keep = opts.gc_keep;
+  gc_opts.gc_sections = opts.gc_sections;
+  self_linker::LinkResult kept;
+  if (!self_linker::GarbageCollectSections(resolved, gc_opts, &kept,
+                                          &diags))
+    return {};
+
+  self_linker::SoWriterOptions so_opts;
+  so_opts.strip = opts.strip;
+  self_linker::WrittenSo so;
+  if (!self_linker::WriteSharedObject(kept, so_opts, &so, &diags))
+    return {};
+
+  // Post-checks, same as the old driver below: the root symbol must
+  // be present (PKG-432) and the product must be an AArch64 ELF
+  // (PKG-431).
+  if (!self_linker::CheckRootSymbolPresent(so.bytes, gc_opts.entry_symbol,
+                                          &diags))
+    return {};
+  if (elf_machine(so.bytes) != 183) {
+    ReportError(diags, "PKG-431", "链接产物不是 AArch64 ELF");
+    return {};
+  }
+  return so.bytes;
 }
 
 
@@ -459,6 +560,18 @@ std::vector<uint8_t> link_objects(
                 "运行时源文件缺失：未传入 src/runtime/td_runtime.c 路径");
     return {};
   }
+  // L-7: the APK .so path goes through the self-linker (no
+  // subprocess, no NDK). The subprocess driver below stays for
+  // console executables (S4-L-N1) and for an explicitly given
+  // runtime .c (the TIEDIRECT_RUNTIME_C escape hatch: the
+  // self-linker cannot compile C). "__none__" means no runtime
+  // object at all (no td_* symbol used); the self-linker simply
+  // links without one.
+  if (opts.shared_library &&
+      (!config.runtime_o_path.empty() ||
+       config.runtime_c_path == "__none__")) {
+    return LinkWithSelfLinker(objects, config, opts, diags);
+  }
   if (!config.runtime_o_path.empty()) {
     if (!fs::exists(config.runtime_o_path)) {
       ReportError(diags, "PKG-433",
@@ -687,6 +800,60 @@ std::string FindPrebuiltRuntime(Diagnostics& diags) {
   return cand;
 }
 
+const char kPrebuiltBuiltinsSha256[] =
+    "b84550f269b6da3298ba549c823941c13c4faf713741b8bc4a9b761bf1b92963";
+
+std::string FindPrebuiltBuiltins(Diagnostics& diags) {
+  std::string cand;
+  const char* env_a = std::getenv("TIEDIRECT_RT_BUILTINS_A");
+  if (env_a != nullptr && env_a[0] != '\0') {
+    cand = env_a;
+  } else {
+    const char* env_dir = std::getenv("TIEDIRECT_RUNTIME_DIR");
+    if (env_dir != nullptr && env_dir[0] != '\0')
+      cand = (fs::path(env_dir) / "libtd_rt_builtins.a").string();
+  }
+  if (cand.empty()) {
+    // Exe-adjacent (mirrors FindPrebuiltRuntime): the shipped
+    // archive travels with the tiecc binary, either beside it or
+    // under src/runtime/ next to it.
+    std::error_code ec;
+    fs::path exe = fs::canonical("/proc/self/exe", ec);
+    if (!ec) {
+      fs::path p = exe.parent_path() / "libtd_rt_builtins.a";
+      if (fs::exists(p)) {
+        cand = p.string();
+      } else {
+        p = exe.parent_path() / "src" / "runtime" /
+            "libtd_rt_builtins.a";
+        if (fs::exists(p)) cand = p.string();
+      }
+    }
+  }
+  if (cand.empty() && fs::exists("src/runtime/libtd_rt_builtins.a"))
+    cand = "src/runtime/libtd_rt_builtins.a";
+  if (cand.empty()) return "";
+  // Version binding, same as the prebuilt .o: a stale or tampered
+  // file is PKG-433, never a silent fallback.
+  std::vector<uint8_t> bytes;
+  if (!ReadFile(cand, &bytes)) {
+    ReportError(diags, "PKG-433",
+                "预编 compiler-rt 归档无法读取: " + cand);
+    return "";
+  }
+  std::string got = sha256_hex(bytes.data(), bytes.size());
+  if (got != kPrebuiltBuiltinsSha256) {
+    ReportError(diags, "PKG-433",
+                "预编 compiler-rt 归档 SHA-256 不匹配: " + cand +
+                    "（期望 " +
+                    std::string(kPrebuiltBuiltinsSha256).substr(0, 16) +
+                    "…，实际 " + got.substr(0, 16) +
+                    "…；见 src/runtime/PREBUILT.md）");
+    return "";
+  }
+  return cand;
+}
+
 const char kSystemSymbolsSha256[] =
     "d69645cec1bcec37757f6cbf36d4244ff8b3ca96d628ff44f547ffb4eb2fc02b";
 
@@ -824,51 +991,55 @@ std::vector<uint8_t> linkObjectsToSharedLibrary(
     const std::vector<std::vector<uint8_t>>& objects,
     const LinkOptions& opts, Diagnostics& diags) {
   LinkerConfig config;
-  // D-INT-24：APK .so 必须走 NDK clang（bionic）。宿主交叉 gcc 链
-  // 出的是 libc.so.6 + GLIBC_* 符号，真机 dlopen 失败闪退；第 1
-  // 阶段静默用宿主 gcc 正是埋下该问题的根因，此处找不到 NDK 即
-  // 硬失败，绝不回落。控制台可执行文件（shared_library=false）
-  // 仍走宿主 gcc，供主机/qmu 侧运行。
-  if (opts.shared_library) {
-    std::string ndk = FindAndroidNdk();
-    if (ndk.empty()) {
-      ReportError(diags, "PKG-433",
-                  "未找到 Android NDK：APK .so 必须用 NDK clang 链接"
-                  "（bionic），宿主 gcc 链出的 libc.so.6 产物真机无法"
-                  "加载。请设 ANDROID_NDK_HOME 或安装 NDK r27");
-      return {};
-    }
-    // wrapper 的 API 级别取 minSdk；r27c 的 wrapper 只到 35（无 36），
-    // 最低 21。minSdk 超出范围时夹到 [21, 35]（与插件编 bionic
-    // aster 时“r27c 无 36、用 35”的处理一致）。
-    int api = opts.min_sdk;
-    if (api < 21) api = 21;
-    if (api > 35) api = 35;
-    fs::path bin = fs::path(ndk) / "toolchains/llvm/prebuilt" /
-                   "linux-x86_64/bin";
-    std::string clang =
-        (bin / ("aarch64-linux-android" + std::to_string(api) +
-                "-clang"))
-            .string();
-    if (!fs::exists(clang)) {
-      ReportError(diags, "PKG-433",
-                  "NDK 缺少链接驱动: " + clang);
-      return {};
-    }
-    config.ndk_path = ndk;
-    config.cc = clang;
-    config.strip_cmd = (bin / "llvm-strip").string();
-  }
-  // L-5: APK path — the prebuilt .o replaces the .c. An explicit
-  // TIEDIRECT_RUNTIME_C still compiles the .c (seam tests + escape
-  // hatch); otherwise the prebuilt .o is looked up, and a missing one
-  // is PKG-433 (no fallback to compiling the .c on this path). The
-  // console path (shared_library=false, host gcc) keeps the old .c
-  // lookup: the prebuilt .o is Android/bionic-only.
+  // L-7: the APK .so default path is the self-linker — no NDK, no
+  // subprocess. NDK discovery below runs only for the explicit .c
+  // escape hatch (TIEDIRECT_RUNTIME_C), which still needs a C
+  // compiler + link driver because the self-linker cannot compile C.
+  // Console executables (shared_library=false) still use the host
+  // gcc, for host/qemu-side runs.
   const char* env = std::getenv("TIEDIRECT_RUNTIME_C");
   if (env != nullptr && env[0] != '\0') {
+    if (opts.shared_library) {
+      // D-INT-24：the hatch links a bionic .so. Host gcc would emit
+      // libc.so.6 + GLIBC_* symbols the device cannot load; the
+      // stage-1 silent host-gcc fallback was the root cause of that
+      // bug, so a missing NDK is a hard failure here, never a
+      // fallback.
+      std::string ndk = FindAndroidNdk();
+      if (ndk.empty()) {
+        ReportError(diags, "PKG-433",
+                    "未找到 Android NDK：APK .so 必须用 NDK clang 链接"
+                    "（bionic），宿主 gcc 链出的 libc.so.6 产物真机无法"
+                    "加载。请设 ANDROID_NDK_HOME 或安装 NDK r27");
+        return {};
+      }
+      // wrapper 的 API 级别取 minSdk；r27c 的 wrapper 只到 35（无 36），
+      // 最低 21。minSdk 超出范围时夹到 [21, 35]（与插件编 bionic
+      // aster 时“r27c 无 36、用 35”的处理一致）。
+      int api = opts.min_sdk;
+      if (api < 21) api = 21;
+      if (api > 35) api = 35;
+      fs::path bin = fs::path(ndk) / "toolchains/llvm/prebuilt" /
+                     "linux-x86_64/bin";
+      std::string clang =
+          (bin / ("aarch64-linux-android" + std::to_string(api) +
+                  "-clang"))
+              .string();
+      if (!fs::exists(clang)) {
+        ReportError(diags, "PKG-433",
+                    "NDK 缺少链接驱动: " + clang);
+        return {};
+      }
+      config.ndk_path = ndk;
+      config.cc = clang;
+      config.strip_cmd = (bin / "llvm-strip").string();
+    }
     config.runtime_c_path = env;
   } else if (opts.shared_library) {
+    // L-5: APK path — the prebuilt .o replaces the .c. Otherwise the
+    // prebuilt .o is looked up, and a missing one is PKG-433 (no
+    // fallback to compiling the .c on this path). L-7: the .o then
+    // goes to the self-linker inside link_objects.
     std::string rt_o = FindPrebuiltRuntime(diags);
     if (diags.has_errors()) return {};  // hash mismatch -> PKG-433
     if (!rt_o.empty()) {
@@ -896,6 +1067,8 @@ std::vector<uint8_t> linkObjectsToSharedLibrary(
       config.runtime_c_path = "__none__";
     }
   } else if (fs::exists("src/runtime/td_runtime.c")) {
+    // The console path (shared_library=false, host gcc) keeps the
+    // old .c lookup: the prebuilt .o is Android/bionic-only.
     config.runtime_c_path = "src/runtime/td_runtime.c";
   } else {
     // No runtime file: error only if an object actually needs a td_*
@@ -919,15 +1092,12 @@ std::vector<uint8_t> linkObjectsToSharedLibrary(
     config.runtime_c_path = "__none__";
   }
   fs::path empty_c;
-  if (config.runtime_c_path == "__none__") {
-    // Link without a runtime object: same flow, runtime step skipped.
-    // Reuse link_objects by pointing at an empty runtime file is not
-    // possible (it errors), so inline a minimal variant here via a
-    // sentinel: create an empty .c in the temp dir.
-    // (Kept simple: compile an empty translation unit.)
-    // Fall through to link_objects with a synthetic empty runtime.
-    // To avoid a second code path, write the empty file next to the
-    // temp dir through the config below.
+  if (config.runtime_c_path == "__none__" && !opts.shared_library) {
+    // Console without a runtime object: the subprocess driver still
+    // needs a (possibly empty) translation unit to compile. The APK
+    // path keeps the "__none__" sentinel: link_objects routes it to
+    // the self-linker, which simply links without a runtime object
+    // (no temp file, no compile).
     // NOTE: this branch is reached only when no td_* symbol is used.
     empty_c = fs::temp_directory_path() / "tiedirect-empty-rt.c";
     if (!WriteFileText(empty_c, "/* no runtime needed */\n")) {

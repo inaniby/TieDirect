@@ -1,12 +1,15 @@
-// .o -> .so/.exe linking (design §4.7, §6.5): stage 1 drives a
-// SUBPROCESS linker (see DEVIATIONS.md D-C5). APK .so uses the NDK
-// clang driver (aarch64-linux-android<minSdk>-clang, D-INT-24:
+// .o -> .so/.exe linking.
+//
+// L-7: the APK .so path goes through the self-linker
+// (src/packaging/self_linker.cpp + so_writer.cpp + gc.cpp): no
+// subprocess, no NDK. Console executables still use the aarch64
+// cross gcc driver (S4-L-N1), and an explicitly given runtime .c
+// (TIEDIRECT_RUNTIME_C escape hatch) still goes through the NDK
+// clang driver, because the self-linker cannot compile C (D-INT-24:
 // host gcc emits libc.so.6 + GLIBC_* symbols the device cannot
-// load); console executables and explicit link_objects() unit tests
-// still use the aarch64-linux-gnu-gcc cross driver. Inputs are
-// backend .o bytes written to temp files, linked, and deleted
-// afterwards. Root symbol: ANativeActivity_onCreate (shared
-// library) or main (executable).
+// load). Inputs are backend .o bytes; on the self-link path they are
+// linked in memory, never written to temp files. Root symbol:
+// ANativeActivity_onCreate (shared library) or main (executable).
 //
 // LinkOptions is the frozen declaration the driver (src/cli/driver.h)
 // carries an ODR-identical copy of under TIECC_HAVE_PIPELINE; at
@@ -39,9 +42,12 @@ struct LinkOptions {
   // force an undefined symbol that does not exist in the object and
   // trip V-S10 (PKG-454). Empty means the default.
   std::string entry_symbol = "ANativeActivity_onCreate";
-  // D-INT-24：APK .so 链接用的 minSdk，同时决定 NDK clang wrapper
-  // 的 API 级别（aarch64-linux-android<min_sdk>-clang）。控制台
-  // 可执行文件不走 NDK，此值只在 shared_library 时生效。
+  // D-INT-24：APK .so 链接用的 minSdk。L-7 之前它决定 NDK clang
+  // wrapper 的 API 级别（aarch64-linux-android<min_sdk>-clang）；
+  // L-7 之后自写链接器不挑 wrapper，一份预编 td_runtime.o 覆盖
+  // API 21–35（L-0 ⑦），本字段只保留在冻结的 LinkOptions 里、
+  // 链接时不再使用。控制台可执行文件不走 NDK，此值只在
+  // shared_library 时生效。
   int min_sdk = 26;
 };
 
@@ -56,6 +62,11 @@ struct LinkOptions {
 // td_runtime.o is used (FindPrebuiltRuntime below) and the .c is
 // never compiled. The console path (host gcc) still compiles the .c:
 // the prebuilt .o is Android/bionic-only.
+//
+// L-7: the APK default path (prebuilt .o, no TIEDIRECT_RUNTIME_C)
+// goes through the self-linker (link_objects routes it there):
+// zero subprocess, zero NDK. TIEDIRECT_RUNTIME_C still takes the
+// old NDK subprocess driver — the self-linker cannot compile C.
 std::vector<uint8_t> linkObjectsToSharedLibrary(
     const std::vector<std::vector<uint8_t>>& objects,
     const LinkOptions& opts, Diagnostics& diags);
@@ -74,6 +85,23 @@ extern const char kPrebuiltRuntimeSha256[];
 // diagnostics). When found, the SHA-256 is verified against
 // kPrebuiltRuntimeSha256; a mismatch sets PKG-433 and returns "".
 std::string FindPrebuiltRuntime(Diagnostics& diags);
+
+// L-7 (S4-L-4 (b)): expected SHA-256 of the shipped compiler-rt
+// archive (src/runtime/libtd_rt_builtins.a). Must match
+// src/runtime/PREBUILT.md; update both when the archive is rebuilt.
+// Same version binding as the prebuilt .o: a hash mismatch is
+// PKG-433 (stale or tampered file), never a silent fallback.
+extern const char kPrebuiltBuiltinsSha256[];
+
+// L-7: find the shipped compiler-rt archive. Order mirrors
+// FindPrebuiltRuntime: TIEDIRECT_RT_BUILTINS_A (explicit .a path)
+// -> TIEDIRECT_RUNTIME_DIR (explicit dir) -> <exe dir>/
+// libtd_rt_builtins.a -> <exe dir>/src/runtime/
+// libtd_rt_builtins.a -> src/runtime/libtd_rt_builtins.a (CWD).
+// Returns "" when not found (no diagnostics). When found, the
+// SHA-256 is verified against kPrebuiltBuiltinsSha256; a mismatch
+// sets PKG-433 and returns "".
+std::string FindPrebuiltBuiltins(Diagnostics& diags);
 
 // L-6 (S4-L-5 (a)): diagnostic code for the shipped system library
 // symbol list: missing / unreadable / SHA-256 mismatch / malformed.
@@ -117,9 +145,12 @@ struct LinkerConfig {
   std::string gcc_prefix = "aarch64-linux-gnu-";
   std::string temp_dir;        // empty = system temp dir
   // D-INT-24：NDK 形态的链接驱动。cc 为空时用 gcc_prefix + "gcc"；
-  // strip_cmd 为空时用 gcc_prefix + "strip"。APK .so 必须走 NDK
-  // clang（bionic），宿主 gcc 链出的是 libc.so.6 + GLIBC_* 符号，
-  // 真机 dlopen 失败闪退；ndk_path 为空时自动发现。
+  // strip_cmd 为空时用 gcc_prefix + "strip"。L-7 之后 NDK clang 只
+  // 在显式给运行时 .c 的逃生口（TIEDIRECT_RUNTIME_C）上用；APK
+  // 默认路径（预编 .o）走自写链接器，不用 cc / strip_cmd /
+  // ndk_path。APK .so 必须走 NDK clang（bionic），宿主 gcc 链出的
+  // 是 libc.so.6 + GLIBC_* 符号，真机 dlopen 失败闪退；ndk_path
+  // 为空时自动发现。
   std::string ndk_path;
   std::string cc;
   std::string strip_cmd;

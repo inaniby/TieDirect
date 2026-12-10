@@ -543,7 +543,10 @@ int Compilation::runPipeline(bool apk) {
   if (carrier_kind == CarrierKind::kActivity)
     link_opts.entry_symbol = activity_carrier_entry_symbol(cfg.package);
   link_opts.abi = bo.abi;
-  // D-INT-24：minSdk 决定 NDK clang wrapper 的 API 级别。
+  // L-7: minSdk stays in the frozen LinkOptions, but the link no
+  // longer picks an NDK clang wrapper by it — the self-linker links
+  // the APK .so, and one prebuilt td_runtime.o covers API 21–35
+  // (L-0 ⑦). minSdk still reaches the manifest from manifest_decl.
   link_opts.min_sdk = manifest_decl.min_sdk;
   std::vector<uint8_t> linked =
       linkObjectsToSharedLibrary(objects, link_opts, diags_);
