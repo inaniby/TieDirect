@@ -3957,6 +3957,625 @@ int main(int argc, char** argv) {
     }
   }
 
+  // §29. L-5: the six new relocation types + prebuilt td_runtime.o.
+  {
+    using namespace self_linker;
+    auto make_obj = [](std::vector<ElfSection> secs,
+                       std::vector<ElfSymbol> syms) {
+      return write_elf_object(secs, syms);
+    };
+    auto func_sym = [](const std::string& name, const std::string& sec,
+                       uint8_t bind = kStbGlobal) {
+      return ElfSymbol{name, bind, kSttFunc, sec, 0, 8};
+    };
+    auto obj_sym = [](const std::string& name, const std::string& sec,
+                      uint64_t off = 0, uint8_t bind = kStbGlobal) {
+      return ElfSymbol{name, bind, kSttObject, sec, off, 8};
+    };
+    auto diag_has = [](const Diagnostics& d, const std::string& code,
+                       const std::string& fragment) {
+      for (const auto& item : d.items())
+        if (item.code == code &&
+            item.message.find(fragment) != std::string::npos)
+          return true;
+      return false;
+    };
+    auto readelf_text = [&](const std::string& path,
+                            const std::string& args) {
+      std::string out_path = (tmp / "l5-readelf.txt").string();
+      SystemOk("aarch64-linux-gnu-readelf " + args + " \"" + path +
+               "\" > \"" + out_path + "\" 2>&1");
+      std::vector<uint8_t> bytes;
+      if (!ReadFileBytes(out_path, &bytes)) return std::string();
+      return std::string(bytes.begin(), bytes.end());
+    };
+    auto readelf_has = [&](const std::string& path,
+                           const std::string& args,
+                           const std::string& needle) {
+      return readelf_text(path, args).find(needle) != std::string::npos;
+    };
+    // Find a section's (address, file offset, size) in a written .so
+    // by name (manual section-header walk; elf_reader::ParseObject
+    // only takes ET_REL inputs).
+    auto so_section = [&](const std::vector<uint8_t>& so_bytes,
+                          const std::string& name, uint64_t* addr,
+                          uint64_t* offset, uint64_t* size) {
+      if (so_bytes.size() < 64) return false;
+      const uint8_t* b = so_bytes.data();
+      auto rd16 = [&](size_t o) {
+        return static_cast<uint16_t>(b[o] | (b[o + 1] << 8));
+      };
+      auto rd32 = [&](size_t o) {
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i)
+          v |= static_cast<uint32_t>(b[o + i]) << (i * 8);
+        return v;
+      };
+      auto rd64 = [&](size_t o) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i)
+          v |= static_cast<uint64_t>(b[o + i]) << (i * 8);
+        return v;
+      };
+      if (rd16(16) != 3) return false;  // ET_DYN
+      uint64_t shoff = rd64(40);
+      uint16_t shentsize = rd16(58);
+      uint16_t shnum = rd16(60);
+      uint16_t shstrndx = rd16(62);
+      if (shentsize < 64 || shnum == 0 || shoff == 0 ||
+          shoff + static_cast<uint64_t>(shentsize) * shnum >
+              so_bytes.size())
+        return false;
+      uint64_t strtab = shoff + static_cast<uint64_t>(shstrndx) * shentsize;
+      uint64_t str_off = rd64(strtab + 24);
+      for (uint16_t i = 0; i < shnum; ++i) {
+        size_t o = static_cast<size_t>(shoff) + i * shentsize;
+        uint32_t name_off = rd32(o);
+        const char* sname =
+            reinterpret_cast<const char*>(b + str_off + name_off);
+        if (name != sname) continue;
+        *addr = rd64(o + 16);
+        *offset = rd64(o + 24);
+        *size = rd64(o + 32);
+        return true;
+      }
+      return false;
+    };
+    // .rela.dyn entries of a written .so, parsed directly: (offset,
+    // type). R_AARCH64_GLOB_DAT = 1025, R_AARCH64_RELATIVE = 1027
+    // (so_writer.cpp's kRelaGlobDat/kRelaRelative; readelf below
+    // cross-checks the names independently).
+    auto rela_dyn = [&](const std::vector<uint8_t>& so_bytes) {
+      std::vector<std::pair<uint64_t, uint32_t>> out;
+      uint64_t addr = 0, off = 0, size = 0;
+      if (!so_section(so_bytes, ".rela.dyn", &addr, &off, &size))
+        return out;
+      auto rd64 = [&](size_t o) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i)
+          v |= static_cast<uint64_t>(so_bytes[o + i]) << (i * 8);
+        return v;
+      };
+      for (size_t i = 0; i + 24 <= size; i += 24)
+        out.emplace_back(rd64(off + i),
+                         static_cast<uint32_t>(rd64(off + i + 8) &
+                                               0xffffffffu));
+      return out;
+    };
+    auto insn32 = [&](const std::vector<uint8_t>& so_bytes, size_t off) {
+      uint32_t v = 0;
+      for (int i = 0; i < 4; ++i)
+        v |= static_cast<uint32_t>(so_bytes[off + i]) << (i * 8);
+      return v;
+    };
+    // (a) GOT pair (311/312) against a defined global -> Got, one GOT
+    // slot, one RELATIVE; the ADRP page and LDR immediate point at the
+    // slot (decoded from the written .so, not from the resolver).
+    {
+      ElfSection text;
+      text.name = ".text.main";
+      text.type = kShtProgbits;
+      text.flags = kShfAlloc | kShfExecinstr;
+      text.align = 4;
+      text.data = {0x00, 0x00, 0x00, 0x90,  // ADRP x0
+                   0x00, 0x00, 0x00, 0xF9,  // LDR x0, [x0]
+                   0xC0, 0x03, 0x5F, 0xD6};  // ret
+      text.relocs = {{0, kRelocAdrGotPage, "gvar", "", 0},
+                     {4, kRelocLd64GotLo12Nc, "gvar", "", 0}};
+      ElfSection data;
+      data.name = ".data.gvar";
+      data.type = kShtProgbits;
+      data.flags = kShfAlloc | kShfWrite;
+      data.align = 8;
+      data.data = std::vector<uint8_t>(8, 0);
+      LinkInput in;
+      in.objects = {make_obj({text},
+                             {func_sym("main", ".text.main"),
+                              ElfSymbol{"gvar", kStbGlobal, kSttObject, "",
+                                       0, 0}}),
+                    make_obj({data}, {obj_sym("gvar", ".data.gvar")})};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "l5: GOT pair to defined global links");
+      bool got311 = false, got312 = false;
+      for (const PendingReloc& p : out.pending) {
+        if (p.type == kRelocAdrGotPage &&
+            p.address_kind == PendingReloc::AddressKind::Got &&
+            p.symbol_name == "gvar")
+          got311 = true;
+        if (p.type == kRelocLd64GotLo12Nc &&
+            p.address_kind == PendingReloc::AddressKind::Got &&
+            p.symbol_name == "gvar")
+          got312 = true;
+      }
+      Check(got311, "l5: ADR_GOT_PAGE to defined resolves to GOT");
+      Check(got312, "l5: LD64_GOT_LO12_NC to defined resolves to GOT");
+      Check(out.import_objects.empty(),
+            "l5: GOT pair to defined adds no import object");
+      WrittenSo so;
+      Diagnostics sd;
+      SoWriterOptions opts;
+      Check(WriteSharedObject(out, opts, &so, &sd) && !sd.has_errors(),
+            "l5: GOT pair .so writes out");
+      Check(so.got_slots == 1 && so.rela_dyn_count == 1 &&
+                so.relacount == 1,
+            "l5: GOT pair .so has 1 GOT slot, 1 RELATIVE (relacount 1)");
+      std::string so_path = (tmp / "l5-got.so").string();
+      Check(WriteFileBytes(so_path, so.bytes), "l5: write l5-got.so");
+      Check(readelf_has(so_path, "-r -W", "R_AARCH64_RELATIVE"),
+            "l5: readelf sees RELATIVE for the GOT slot");
+      uint64_t text_addr = 0, text_off = 0, text_size = 0;
+      uint64_t got_addr = 0, got_off = 0, got_size = 0;
+      Check(so_section(so.bytes, ".text", &text_addr, &text_off,
+                       &text_size) &&
+                so_section(so.bytes, ".got", &got_addr, &got_off,
+                           &got_size),
+            "l5: .text + .got found in l5-got.so");
+      bool pair_ok = false;
+      if (text_size >= 8 && got_size == 8) {
+        uint32_t adrp = insn32(so.bytes, text_off);
+        uint32_t ldr = insn32(so.bytes, text_off + 4);
+        int64_t imm = static_cast<int64_t>(
+            (((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 0x3));
+        if (imm & (1LL << 20)) imm -= (1LL << 21);
+        uint64_t page = (text_addr & ~0xfffULL) +
+                        static_cast<uint64_t>(imm << 12);
+        pair_ok = (adrp & 0x9f000000u) == 0x90000000u &&
+                  (ldr & 0xfd000000u) == 0xf9000000u &&
+                  (adrp & 0x1f) == ((ldr >> 5) & 0x1f) &&
+                  page == (got_addr & ~0xfffULL) &&
+                  (((ldr >> 10) & 0xfff) * 8) == (got_addr & 0xfff);
+      }
+      Check(pair_ok,
+            "l5: ADRP page + LDR imm point at the GOT slot (same reg)");
+      auto rd = rela_dyn(so.bytes);
+      Check(rd.size() == 1 && rd[0].first == got_addr &&
+                rd[0].second == 1027,
+            "l5: .rela.dyn RELATIVE offset is the GOT slot address");
+    }
+    // (b) GOT pair against an import -> Got + GLOB_DAT at the GOT slot
+    // (the L-3 gap: without it the loader never fills the slot).
+    {
+      ElfSection text;
+      text.name = ".text.main";
+      text.type = kShtProgbits;
+      text.flags = kShfAlloc | kShfExecinstr;
+      text.align = 4;
+      text.data = {0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0xF9,
+                   0xC0, 0x03, 0x5F, 0xD6};
+      text.relocs = {{0, kRelocAdrGotPage, "imp_obj", "", 0},
+                     {4, kRelocLd64GotLo12Nc, "imp_obj", "", 0}};
+      LinkInput in;
+      in.objects = {make_obj({text},
+                             {func_sym("main", ".text.main"),
+                              ElfSymbol{"imp_obj", kStbGlobal, kSttObject,
+                                       "", 0, 0}})};
+      in.sys_syms.symbols = {{"imp_obj", "libandroid.so"}};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "l5: GOT pair to import links");
+      Check(out.import_objects == std::vector<std::string>{"imp_obj"} &&
+                out.needed == std::vector<std::string>{"libandroid.so"},
+            "l5: GOT pair to import -> GOT set + NEEDED libandroid.so");
+      WrittenSo so;
+      Diagnostics sd;
+      SoWriterOptions opts;
+      Check(WriteSharedObject(out, opts, &so, &sd) && !sd.has_errors(),
+            "l5: GOT-pair import .so writes out");
+      Check(so.got_slots == 1 && so.rela_dyn_count == 1 &&
+                so.relacount == 0,
+            "l5: GOT-pair import .so has 1 GOT slot, 1 GLOB_DAT "
+            "(relacount 0)");
+      std::string so_path = (tmp / "l5-got-imp.so").string();
+      Check(WriteFileBytes(so_path, so.bytes),
+            "l5: write l5-got-imp.so");
+      Check(readelf_has(so_path, "-r -W", "R_AARCH64_GLOB_DAT"),
+            "l5: readelf sees GLOB_DAT for the import GOT slot");
+      uint64_t got_addr = 0, got_off = 0, got_size = 0;
+      Check(so_section(so.bytes, ".got", &got_addr, &got_off, &got_size),
+            "l5: .got found in l5-got-imp.so");
+      auto rd = rela_dyn(so.bytes);
+      Check(rd.size() == 1 && rd[0].first == got_addr &&
+                rd[0].second == 1025,
+            "l5: .rela.dyn GLOB_DAT offset is the GOT slot address");
+    }
+    // (c) LDST (284/285/286/299) against a section symbol -> Defined,
+    // immediates are the target's low 12 bits scaled by access size.
+    {
+      ElfSection text;
+      text.name = ".text.main";
+      text.type = kShtProgbits;
+      text.flags = kShfAlloc | kShfExecinstr;
+      text.align = 4;
+      text.data = {0x00, 0x00, 0x00, 0x90,  // ADRP x0
+                   0x01, 0x00, 0x40, 0x39,  // LDRB w1, [x0]
+                   0x01, 0x00, 0x40, 0xB9,  // LDR w1, [x0]
+                   0x01, 0x00, 0x40, 0xF9,  // LDR x1, [x0]
+                   0x00, 0x01, 0xC0, 0x3D,  // LDR q0, [x0]
+                   0xC0, 0x03, 0x5F, 0xD6};  // ret
+      text.relocs = {{0, kRelocAdrPrelPgHi21, "", ".rodata.str", 0},
+                     {4, kRelocLdst8AbsLo12Nc, "", ".rodata.str", 0},
+                     {8, kRelocLdst32AbsLo12Nc, "", ".rodata.str", 0},
+                     {12, kRelocLdst64AbsLo12Nc, "", ".rodata.str", 0},
+                     {16, kRelocLdst128AbsLo12Nc, "", ".rodata.str", 0}};
+      ElfSection ro;
+      ro.name = ".rodata.str";
+      ro.type = kShtProgbits;
+      ro.flags = kShfAlloc;
+      ro.align = 16;  // LDST128 needs a 16-aligned target
+      ro.data = {'h', 'e', 'l', 'l', 'o', '\0'};
+      LinkInput in;
+      in.objects = {make_obj({text, ro}, {func_sym("main", ".text.main")})};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "l5: LDST quartet to section symbol links");
+      bool all_defined = true;
+      for (uint32_t t : {kRelocLdst8AbsLo12Nc, kRelocLdst32AbsLo12Nc,
+                         kRelocLdst64AbsLo12Nc, kRelocLdst128AbsLo12Nc}) {
+        bool found = false;
+        for (const PendingReloc& p : out.pending)
+          if (p.type == t &&
+              p.address_kind == PendingReloc::AddressKind::Defined &&
+              out.sections[p.target_section].name == ".rodata.str")
+            found = true;
+        if (!found) all_defined = false;
+      }
+      Check(all_defined, "l5: all four LDST resolve direct to .rodata");
+      WrittenSo so;
+      Diagnostics sd;
+      SoWriterOptions opts;
+      Check(WriteSharedObject(out, opts, &so, &sd) && !sd.has_errors(),
+            "l5: LDST quartet .so writes out");
+      uint64_t text_addr = 0, text_off = 0, text_size = 0;
+      uint64_t ro_addr = 0, ro_off = 0, ro_size = 0;
+      Check(so_section(so.bytes, ".text", &text_addr, &text_off,
+                       &text_size) &&
+                so_section(so.bytes, ".rodata", &ro_addr, &ro_off,
+                           &ro_size),
+            "l5: .text + .rodata found in LDST .so");
+      bool imm_ok = false;
+      if (text_size >= 20 && (ro_addr & 0xf) == 0) {
+        uint32_t lo12 = static_cast<uint32_t>(ro_addr) & 0xfff;
+        imm_ok = ((insn32(so.bytes, text_off + 4) >> 10) & 0xfff) ==
+                     (lo12 >> 0) &&
+                 ((insn32(so.bytes, text_off + 8) >> 10) & 0xfff) ==
+                     (lo12 >> 2) &&
+                 ((insn32(so.bytes, text_off + 12) >> 10) & 0xfff) ==
+                     (lo12 >> 3) &&
+                 ((insn32(so.bytes, text_off + 16) >> 10) & 0xfff) ==
+                     (lo12 >> 4);
+      }
+      Check(imm_ok,
+            "l5: LDST immediates are the target low-12 scaled "
+            "(0/2/3/4)");
+    }
+    // (d) LDST against an import -> PKG-437 (the storage lives in
+    // another .so; the compiler reaches it through the GOT pair).
+    {
+      ElfSection text;
+      text.name = ".text.main";
+      text.type = kShtProgbits;
+      text.flags = kShfAlloc | kShfExecinstr;
+      text.align = 4;
+      text.data = {0x00, 0x00, 0x00, 0x90, 0x01, 0x00, 0x40, 0x39,
+                   0xC0, 0x03, 0x5F, 0xD6};
+      text.relocs = {{0, kRelocAdrPrelPgHi21, "", ".rodata.str", 0},
+                     {4, kRelocLdst8AbsLo12Nc, "imp", "", 0}};
+      ElfSection ro;
+      ro.name = ".rodata.str";
+      ro.type = kShtProgbits;
+      ro.flags = kShfAlloc;
+      ro.align = 1;
+      ro.data = {'h', '\0'};
+      LinkInput in;
+      in.objects = {make_obj({text, ro},
+                             {func_sym("main", ".text.main"),
+                              ElfSymbol{"imp", kStbGlobal, kSttObject, "",
+                                       0, 0}})};
+      in.sys_syms.symbols = {{"imp", "libc.so"}};
+      LinkResult out;
+      Diagnostics d;
+      Check(!LinkObjects(in, &out, &d) &&
+                diag_has(d, "PKG-437",
+                         "load/store relocation against imported symbol "
+                         "'imp'"),
+            "l5: LDST to import -> PKG-437");
+    }
+    // (e) GOT pair against a section symbol -> PKG-437 (the GOT map is
+    // keyed by name; a section symbol has no slot).
+    {
+      ElfSection text;
+      text.name = ".text.main";
+      text.type = kShtProgbits;
+      text.flags = kShfAlloc | kShfExecinstr;
+      text.align = 4;
+      text.data = {0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0xF9,
+                   0xC0, 0x03, 0x5F, 0xD6};
+      text.relocs = {{0, kRelocAdrGotPage, "", ".rodata.str", 0}};
+      ElfSection ro;
+      ro.name = ".rodata.str";
+      ro.type = kShtProgbits;
+      ro.flags = kShfAlloc;
+      ro.align = 1;
+      ro.data = {'h', '\0'};
+      LinkInput in;
+      in.objects = {make_obj({text, ro}, {func_sym("main", ".text.main")})};
+      LinkResult out;
+      Diagnostics d;
+      Check(!LinkObjects(in, &out, &d) &&
+                diag_has(d, "PKG-437",
+                         "GOT relocation against a section symbol"),
+            "l5: GOT pair to section symbol -> PKG-437");
+    }
+    // (f) TLSDESC (562) is out of scope -> PKG-436 (the host-gcc
+    // runtime build is caught here, never shipped).
+    {
+      ElfSection text;
+      text.name = ".text.main";
+      text.type = kShtProgbits;
+      text.flags = kShfAlloc | kShfExecinstr;
+      text.align = 4;
+      text.data = {0x00, 0x00, 0x00, 0x90, 0xC0, 0x03, 0x5F, 0xD6};
+      text.relocs = {{0, 562, "tls_var", "", 0}};  // R_AARCH64_TLSDESC
+      LinkInput in;
+      in.objects = {make_obj({text},
+                             {func_sym("main", ".text.main"),
+                              ElfSymbol{"tls_var", kStbGlobal, kSttObject,
+                                       "", 0, 0}})};
+      LinkResult out;
+      Diagnostics d;
+      Check(!LinkObjects(in, &out, &d) && HasCode(d, "PKG-436"),
+            "l5: TLSDESC (562) -> PKG-436");
+    }
+    // (g) Real link: backend-shaped object + the shipped prebuilt
+    // td_runtime.o + the shipped compiler-rt archive, through
+    // LinkObjects + WriteSharedObject. Proves the 6 new types link a
+    // real NDK object (420 of its 4319 relocs are the new types).
+    {
+      fs::path repo = fixtures.parent_path().parent_path().parent_path();
+      std::vector<uint8_t> rt_o, rt_a;
+      Check(ReadFileBytes((repo / "src/runtime/td_runtime.o").string(),
+                          &rt_o),
+            "l5: read shipped td_runtime.o");
+      Check(ReadFileBytes(
+                (repo / "src/runtime/libtd_rt_builtins.a").string(),
+                &rt_a),
+            "l5: read shipped libtd_rt_builtins.a");
+      // Backend-shaped object: ANativeActivity_onCreate calls td_print
+      // and defines the 30 __td_* data symbols td_runtime.o needs
+      // (26 strong __td_jni_*, 4 weak __td_js_*/__td_string_*).
+      ElfSection text_main;
+      text_main.name = ".text.main";
+      text_main.type = kShtProgbits;
+      text_main.flags = kShfAlloc | kShfExecinstr;
+      text_main.align = 4;
+      text_main.data = {0x00, 0x00, 0x00, 0x94,  // BL td_print
+                        0xC0, 0x03, 0x5F, 0xD6};  // ret
+      text_main.relocs = {{0, kRelocCall26, "td_print", "", 0}};
+      ElfSection data_td;
+      data_td.name = ".data.td";
+      data_td.type = kShtProgbits;
+      data_td.flags = kShfAlloc | kShfWrite;
+      data_td.align = 8;
+      data_td.data = std::vector<uint8_t>(30 * 8, 0);
+      std::vector<std::string> td_names;
+      for (int i = 0; i < 13; ++i)
+        td_names.push_back("__td_jni_class_" + std::to_string(i));
+      for (int i = 0; i < 13; ++i)
+        td_names.push_back("__td_jni_method_" + std::to_string(i));
+      td_names.push_back("__td_js_method_count");
+      td_names.push_back("__td_js_methods");
+      td_names.push_back("__td_string_table");
+      td_names.push_back("__td_string_table_count");
+      std::vector<ElfSymbol> syms;
+      syms.push_back(func_sym("ANativeActivity_onCreate", ".text.main"));
+      // The CALL26 above needs td_print declared (undefined here,
+      // defined in td_runtime.o); without it the writer emits sym 0.
+      syms.push_back(
+          ElfSymbol{"td_print", kStbGlobal, kSttNotype, "", 0, 0});
+      for (size_t i = 0; i < td_names.size(); ++i)
+        syms.push_back(obj_sym(td_names[i], ".data.td", i * 8));
+      LinkInput in;
+      in.objects = {make_obj({text_main, data_td}, syms), rt_o};
+      in.archives = {rt_a};
+      // The libc/libandroid/liblog symbols the link needs: the 59
+      // td_runtime.o needs directly (llvm-readelf --symbols, GLOBAL
+      // UND minus the 26 __td_jni_* and the 2 archive symbols), plus
+      // the 10 the pulled archive members need transitively (6 from
+      // emutls.c.o, getauxval/__system_property_get/strncmp/memfd_create
+      // from aarch64.c.o).
+      auto add_sys = [&](const std::vector<std::string>& names,
+                         const std::string& lib) {
+        for (const auto& n : names) in.sys_syms.symbols[n] = lib;
+      };
+      add_sys({"AInputEvent_getType", "AInputQueue_attachLooper",
+               "AInputQueue_detachLooper", "AInputQueue_finishEvent",
+               "AInputQueue_getEvent", "AInputQueue_preDispatchEvent",
+               "AKeyEvent_getAction", "AKeyEvent_getKeyCode",
+               "ALooper_addFd", "ALooper_forThread", "ALooper_prepare",
+               "ALooper_removeFd", "AMotionEvent_getAction",
+               "AMotionEvent_getX", "AMotionEvent_getY",
+               "ANativeActivity_finish", "ANativeWindow_getFormat",
+               "ANativeWindow_getHeight", "ANativeWindow_getWidth",
+               "ANativeWindow_lock", "ANativeWindow_setBuffersGeometry",
+               "ANativeWindow_unlockAndPost"},
+              "libandroid.so");
+      add_sys({"__android_log_print"}, "liblog.so");
+      add_sys({"__errno", "abort", "calloc", "clock_gettime", "eventfd",
+               "fclose", "fflush", "fopen", "fprintf", "free",
+               "getauxval", "localtime_r", "malloc", "memcmp", "memcpy",
+               "memfd_create", "memset", "pthread_cond_broadcast",
+               "pthread_cond_destroy", "pthread_cond_init",
+               "pthread_cond_signal", "pthread_cond_wait",
+               "pthread_create", "pthread_detach", "pthread_equal",
+               "pthread_getspecific", "pthread_join",
+               "pthread_key_create", "pthread_key_delete",
+               "pthread_mutex_destroy", "pthread_mutex_init",
+               "pthread_mutex_lock", "pthread_mutex_unlock",
+               "pthread_once", "pthread_self", "pthread_setspecific",
+               "read", "realloc", "snprintf", "strcmp", "strlen",
+               "strncmp", "sysconf", "vsnprintf", "write",
+               "__system_property_get"},
+              "libc.so");
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "l5: real td_runtime.o links (backend object + archive)");
+      // Exactly the three archive members the runtime needs are pulled:
+      // emutls for __emutls_get_address, the ldadd4 relax variant, and
+      // aarch64.c.o (pulled transitively: ldadd4_1 needs
+      // __aarch64_have_lse_atomics, which only aarch64.c.o defines).
+      // The other ldadd4 variants stay out.
+      {
+        std::vector<std::string> pulled = out.pulled_archive_members;
+        std::sort(pulled.begin(), pulled.end());
+        Check(pulled == std::vector<std::string>{
+                            "aarch64.c.o", "emutls.c.o",
+                            "outline_atomic_ldadd4_1.S.o"},
+              "l5: archive pull is exactly aarch64 + emutls + ldadd4_1");
+      }
+      // New-type pendings: 420 (td_runtime.o) + 8 (emutls.c.o) + 1
+      // (outline_atomic_ldadd4_1.S.o) + 109 (aarch64.c.o) = 538.
+      size_t new_type = 0;
+      for (const PendingReloc& p : out.pending)
+        if (p.type == kRelocLdst8AbsLo12Nc ||
+            p.type == kRelocLdst32AbsLo12Nc ||
+            p.type == kRelocLdst64AbsLo12Nc ||
+            p.type == kRelocLdst128AbsLo12Nc ||
+            p.type == kRelocAdrGotPage || p.type == kRelocLd64GotLo12Nc)
+          ++new_type;
+      Check(new_type == 538,
+            "l5: 538 new-type pendings in the real link "
+            "(420 + 8 + 1 + 109)");
+      WrittenSo so;
+      Diagnostics sd;
+      SoWriterOptions opts;
+      Check(WriteSharedObject(out, opts, &so, &sd) && !sd.has_errors(),
+            "l5: real td_runtime.o writes out");
+      // 34 distinct GOT slots: 33 defined targets + 1 import.
+      // Defined: 30 __td_* from the backend object + td_on_input from
+      // td_runtime.o itself (all via the 311/312 GOT pair) + 2 from
+      // aarch64.c.o — __aarch64_cpu_features and
+      // __aarch64_have_lse_atomics, reached by ADRP to a named defined
+      // global (design §4.3: named ADRP targets go through a GOT
+      // slot, not only the 311/312 pair). Import: memfd_create (via
+      // aarch64.c.o's GOT pair), the only entry of import_objects.
+      Check(so.got_slots == 34,
+            "l5: real .so has 34 GOT slots (33 defined + memfd_create)");
+      std::string so_path = (tmp / "l5-real.so").string();
+      Check(WriteFileBytes(so_path, so.bytes), "l5: write l5-real.so");
+      Check(readelf_has(so_path, "-h", "Type:") &&
+                readelf_has(so_path, "-h", "DYN"),
+            "l5: real .so is ET_DYN");
+      Check(!readelf_has(so_path, "-r -W", "TLSDESC"),
+            "l5: real .so has no TLSDESC dynamic reloc (readelf)");
+      Check(readelf_has(so_path, "-r -W", "R_AARCH64_RELATIVE") &&
+                readelf_has(so_path, "-d", "libc.so") &&
+                readelf_has(so_path, "-d", "libandroid.so") &&
+                readelf_has(so_path, "-d", "liblog.so"),
+            "l5: real .so has RELATIVE + NEEDED libc/libandroid/liblog");
+      Diagnostics rd;
+      Check(CheckRootSymbolPresent(so.bytes, "ANativeActivity_onCreate",
+                                   &rd),
+            "l5: real .so PKG-432 post-check passes for the entry root");
+    }
+    // (h) FindPrebuiltRuntime: lookup order + SHA-256 binding.
+    {
+      fs::path repo = fixtures.parent_path().parent_path().parent_path();
+      std::string shipped =
+          (repo / "src/runtime/td_runtime.o").string();
+      std::vector<uint8_t> rt_bytes;
+      Check(ReadFileBytes(shipped, &rt_bytes),
+            "l5: read shipped td_runtime.o (lookup)");
+      // The shipped object's hash is the code constant and the
+      // manifest's first 64-hex token (PREBUILT.md).
+      std::string manifest;
+      {
+        std::vector<uint8_t> mb;
+        Check(ReadFileBytes(
+                  (repo / "src/runtime/PREBUILT.md").string(), &mb),
+              "l5: read PREBUILT.md");
+        manifest.assign(mb.begin(), mb.end());
+      }
+      std::string manifest_hash;
+      for (size_t i = 0; i + 64 <= manifest.size(); ++i) {
+        bool hex = true;
+        for (size_t j = 0; j < 64; ++j) {
+          char c = manifest[i + j];
+          bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+          if (!ok) { hex = false; break; }
+        }
+        if (hex) { manifest_hash = manifest.substr(i, 64); break; }
+      }
+      Check(!manifest_hash.empty() &&
+                manifest_hash == kPrebuiltRuntimeSha256,
+            "l5: PREBUILT.md hash matches the code constant");
+      Check(sha256_hex(rt_bytes.data(), rt_bytes.size()) ==
+                kPrebuiltRuntimeSha256,
+            "l5: shipped td_runtime.o hash matches the constant");
+      // Explicit .o path finds it.
+      setenv("TIEDIRECT_RUNTIME_O", shipped.c_str(), 1);
+      unsetenv("TIEDIRECT_RUNTIME_DIR");
+      {
+        Diagnostics d;
+        Check(FindPrebuiltRuntime(d) == shipped && !d.has_errors(),
+              "l5: TIEDIRECT_RUNTIME_O finds the shipped object");
+      }
+      // Explicit dir finds it.
+      unsetenv("TIEDIRECT_RUNTIME_O");
+      setenv("TIEDIRECT_RUNTIME_DIR",
+             (repo / "src/runtime").string().c_str(), 1);
+      {
+        Diagnostics d;
+        Check(FindPrebuiltRuntime(d) == shipped && !d.has_errors(),
+              "l5: TIEDIRECT_RUNTIME_DIR finds the shipped object");
+      }
+      // A tampered copy is PKG-433, never silently used.
+      std::string tampered = (tmp / "l5-tampered.o").string();
+      std::vector<uint8_t> bad = rt_bytes;
+      bad[bad.size() / 2] ^= 0xff;
+      Check(WriteFileBytes(tampered, bad), "l5: write tampered .o");
+      unsetenv("TIEDIRECT_RUNTIME_DIR");
+      setenv("TIEDIRECT_RUNTIME_O", tampered.c_str(), 1);
+      {
+        Diagnostics d;
+        Check(FindPrebuiltRuntime(d).empty() && HasCode(d, "PKG-433"),
+              "l5: tampered prebuilt .o -> PKG-433");
+      }
+      // Nothing set and nothing findable from this cwd -> "".
+      unsetenv("TIEDIRECT_RUNTIME_O");
+      unsetenv("TIEDIRECT_RUNTIME_DIR");
+      {
+        Diagnostics d;
+        Check(FindPrebuiltRuntime(d).empty() && !d.has_errors(),
+              "l5: no runtime env and no CWD copy -> not found");
+      }
+    }
+  }
+
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }
