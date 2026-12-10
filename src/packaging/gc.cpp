@@ -139,6 +139,17 @@ bool GarbageCollectSections(const LinkResult& in, const GcOptions& opts,
     size_t t = DefinedTargetSection(in, p);
     if (t != SIZE_MAX) mark(t);
   }
+  // Exported globals are roots (design §6.3, lld --gc-sections rule):
+  // every preemptible defined symbol (GLOBAL/WEAK with DEFAULT
+  // visibility — i.e. every definition that enters .dynsym) keeps its
+  // section alive whether or not anything references it. HIDDEN /
+  // INTERNAL / PROTECTED definitions and locals are not roots: they
+  // bind locally and die with their section, FDE included.
+  for (const auto& kv : in.symbols) {
+    const ResolvedSymbol& sym = kv.second;
+    if (sym.kind == ResolvedSymbol::Kind::Defined && sym.preemptible())
+      mark(sym.section);
+  }
   // .comment and non-alloc sections with no relocations (pure metadata).
   for (size_t s = 0; s < n_sec; ++s) {
     if (in.sections[s].name == ".comment") mark(s);
@@ -162,7 +173,9 @@ bool GarbageCollectSections(const LinkResult& in, const GcOptions& opts,
   // ---- 3. Companion rules (one-way: liveness derives from targets,
   // never the reverse, so dead code is not resurrected).
   // (a) .eh_frame: kept iff at least one FDE covers a live function.
-  // FDEs of dead functions are rewritten out (see §4).
+  // FDEs of dead functions are rewritten out (see §4). The edge runs
+  // one way only — a live function keeps its FDE; an FDE never keeps
+  // its function — so .eh_frame is not a root source (see §6.3).
   std::set<size_t> eh_sections;
   for (size_t s = 0; s < n_sec; ++s)
     if (in.sections[s].name == ".eh_frame") eh_sections.insert(s);

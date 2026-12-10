@@ -1,11 +1,16 @@
 // L-4: section GC (mark/sweep, design §6, S4-L-6 option (a)).
 // Runs on a LinkResult from L-2, before L-3 writes it out.
 //
-// Roots (§6.3): the entry symbol, every gc_keep symbol (the driver
-// collects obj.exported_symbols into gc_keep, incl. all Java_*
-// forwarders), the targets of .init_array/.fini_array entries, and
-// the .eh_frame-covered functions (companion rule, see below). A root
-// whose definition does not exist is a build error (PKG-432, same
+// Roots (§6.3, lld --gc-sections rule): the entry symbol, every
+// gc_keep symbol (the driver collects obj.exported_symbols into
+// gc_keep, incl. all Java_* forwarders), the targets of
+// .init_array/.fini_array entries, and every preemptible defined
+// symbol (GLOBAL/WEAK with DEFAULT visibility — the definitions that
+// enter .dynsym). .eh_frame never roots anything: an FDE follows its
+// function, not the other way round. (The old wording here —
+// ".eh_frame-covered functions are roots" — was wrong, refuted by a
+// controlled NDK ld.lld experiment, 2026-12-10; see design §6.3.) A
+// root whose definition does not exist is a build error (PKG-432, same
 // message as the existing post-link check in linker.cpp:601:
 // "链接产物缺少根符号: <name>"), matching today's `-u` semantics.
 //
