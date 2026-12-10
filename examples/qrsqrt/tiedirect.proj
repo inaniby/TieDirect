@@ -1,0 +1,11 @@
+[project]
+name = qrsqrt
+language = zh
+version = 1.0
+version_code = 1
+
+[files]
+src/main.t = zh
+
+[language]
+default = zh
