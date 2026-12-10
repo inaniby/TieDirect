@@ -5878,18 +5878,19 @@ int main(int argc, char** argv) {
         decl.capabilities = {"notify"};
         decl.so_name = "app";
         Diagnostics db;
-        BindingTable empty_bindings;
-        {
-          Diagnostics dummy;
-          empty_bindings = BindingTable::load({}, dummy);
-        }
+        // D-INT-129：清单 icon 须解析为引用（fail-closed），须挂
+        // IconBindings/池，否则默认 @mipmap/ic_launcher 查不到、
+        // 清单生成直接失败（与 vs10 节的 helper 一致）。
+        BindingTable icon_bindings = IconBindings();
         std::vector<uint8_t> axml =
-            generate_manifest_axml(decl, empty_bindings, db);
+            generate_manifest_axml(decl, icon_bindings, db);
         if (axml.empty() || db.has_errors()) return false;
         SharedLibrary so;
         so.bytes = so_bytes;
         Diagnostics dp;
         Packaging packaging(so, decl, axml, dp);
+        packaging.set_resources_arsc(IconArsc());  // D-INT-129
+        packaging.set_resource_pool(IconPool());  // D-INT-129
         SigningConfig signing;
         signing.project_dir = tmp.string();
         signing.key_bits = 1024;
@@ -6048,18 +6049,19 @@ int main(int argc, char** argv) {
       decl.capabilities = {"notify"};
       decl.so_name = "app";
       Diagnostics db;
-      BindingTable empty_bindings;
-      {
-        Diagnostics dummy;
-        empty_bindings = BindingTable::load({}, dummy);
-      }
+      // D-INT-129：清单 icon 须解析为引用（fail-closed），须挂
+      // IconBindings/池，否则默认 @mipmap/ic_launcher 查不到、
+      // 清单生成直接失败（与 vs10 节的 helper 一致）。
+      BindingTable icon_bindings = IconBindings();
       std::vector<uint8_t> axml =
-          generate_manifest_axml(decl, empty_bindings, db);
+          generate_manifest_axml(decl, icon_bindings, db);
       if (axml.empty() || db.has_errors()) return false;
       SharedLibrary so;
       so.bytes = so_bytes;
       Diagnostics dp;
       Packaging packaging(so, decl, axml, dp);
+      packaging.set_resources_arsc(IconArsc());  // D-INT-129
+      packaging.set_resource_pool(IconPool());  // D-INT-129
       SigningConfig signing;
       signing.project_dir = tmp.string();
       signing.key_bits = 1024;
