@@ -277,13 +277,17 @@ bool GarbageCollectSections(const LinkResult& in, const GcOptions& opts,
       size_t at = rebuilt.size();
       rebuilt.insert(rebuilt.end(), bytes.begin() + (long)r.offset,
                      bytes.begin() + (long)(r.offset + r.size));
-      // CIE_pointer is relative: recompute against the new layout.
+      // CIE_pointer is relative to the field itself (the word 4 bytes
+      // after the record start): CIE address = field address - value.
+      // The old code used the record start (off by 4), so the CIE was
+      // never found in real inputs and the pointer was left stale —
+      // readelf reported cie=invalid on the surviving FDEs.
       if (r.is_fde) {
-        uint64_t old_cie = r.offset - r.cie_pointer;
+        uint64_t old_cie = r.offset + 4 - r.cie_pointer;
         auto it = new_offset.find(old_cie);
         if (it != new_offset.end()) {
           uint32_t new_ptr =
-              static_cast<uint32_t>((at - it->second));
+              static_cast<uint32_t>((at + 4 - it->second));
           Put32(&rebuilt, at + 4, new_ptr);
         }
       }
