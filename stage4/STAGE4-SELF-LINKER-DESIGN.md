@@ -1,0 +1,668 @@
+# TieDirect 自写链接器设计
+
+> **状态**：设计稿，待用户拍板。**实现未开始。**
+> 分支 `self-linker`（从 main `6c35370` 建；worktree `~/workspace/linker-wt`）。
+> 总纲已定、本文不重议：用户 2026-12-10 08:46 点“做自写链接器设计”，设计先行，
+> 等设计稿批了再实施。
+
+---
+
+## §0 背景与范围
+
+### §0.1 问题（用户所问，已核实）
+
+用户问：tiecc 编译还要 NDK 吗？核实结论是：APK 构建今天还要 NDK（r27c，随工具走，
+用户不用另装）。NDK 用在三处（全是构建时）：
+
+1. 编 `td_runtime.c` → `td_runtime.o`；
+2. 最后链 `.so`：NDK clang 作链接驱动（lld），因为要链 bionic、走 Android 链接语义（D-INT-24）；
+3. `verify-apk` 验包时用 NDK sysroot 解析未定义符号（找不到 NDK 时这项检查跳过，不记失败）。
+
+不用 NDK 的部分：`.t` → 机器码（tiecc 自己的 AArch64 后端）、DEX 发射（自己的 DEX 后端）、
+清单/资源/打包/签名（自己的代码）、控制台构建（宿主交叉 gcc）。aapt2 / apksigner / D8
+tiecc 都不调（只在注释里拿 aapt2 输出做交叉核对）。
+
+用户 2026-12-10 08:46 点做自写链接器设计：像 Aster 的 `link-obj` 那样直接写 ELF `.so`，
+把链接驱动那一步也收进来，编译器掌控全流程。
+
+### §0.2 目标（一句话）
+
+tiecc 自己写 ELF `.so`，替代 `link_objects()` 里 `cc -shared` 那一步；构建时不再为链接
+调 NDK clang。最终链接点是唯一的 `driver.cpp:549`（`linkObjectsToSharedLibrary`）。
+
+### §0.3 范围：替代什么、不替代什么
+
+替代：
+
+- `link_objects()` 内的链接命令（`linker.cpp:580-630` 的 `cc -shared -fPIC … -o libapp.so`），
+以及随之而来的临时写盘（`obj<N>.o` 落盘再调链接器）——自写链接器直接读内存态目标文件，
+像今天 `driver.cpp:518-519` 传 `objects` 那样，不再经磁盘中转。
+- 链接驱动带来的隐式行为：`-llog` / `-landroid` 的探针（`HasLibLog` / `HasLibAndroid`）、
+`-Wl,--gc-sections` + `-Wl,-u,<根符号>` 的保根方式、llvm-strip 的剥离——全部由自写链接器
+显式实现（见 §6、§7）。
+
+不替代（各有归属，见对应节）：
+
+- `td_runtime.c` 的编译（§7，单独给选项）。
+- `verify-apk` 的 NDK sysroot 用法（§8，单独给选项）。
+- DEX 发射、清单、资源、打包、签名（不动）。
+- 控制台可执行文件构建（宿主交叉 gcc，主机测试用，首轮不动——见 S4-L-N1）。
+- D8（迁移设计范围；本稿只动原生链接）。
+
+### §0.4 Aster 的机制（已读回原文，不是凭印象）
+
+Aster 的自写链接器（`~/workspace/projects/Aster/src/aster.cpp`，单文件 44980 行）：
+
+- **命令**：`link-obj`（约 `:44859`，`linkObjects(sources, output, 0x400000, 2, …)`）。
+- **合并**：`linkObjects`（约 `:15269`）读每个输入 `.o` 的标准 ELF（`parseObject`，
+只认 283/275/277 与 TLS 重定位），合并 `.text` / `.data` / `.rodata` / `.bss` / `.tls`；
+`-g` 时 DWARF 各单元拼接、地址重写；`.eh_frame` 的 FDE 逐个重建（CIE 只走一次）。
+- **决议**：符号按名进 `definitions` 表；重复定义报错
+`duplicate global symbol 'X' across input objects`；未解析的在 `resolveRelocations`
+（约 `:13673`）里报错 `undefined function symbol 'X'` / `undefined global variable symbol 'X'`。
+- **重定位应用**：`resolveRelocations` 只处理 CALL26（283）、ADR_PREL_PG_HI21（275）、
+ADD_ABS_LO12_NC（277），逐条打补丁，带越界与指令形态检查（CALL26 须指着 `BL`、
+ADRP 须指着 `ADRP`、delta 须在 ±128MiB 内）。
+- **`.so` 形态**：`writeSharedObject`（约 `:13791`）与 `writeSharedObjectDyn`（约 `:14391`）；
+每个未定义*函数*得一个 `.plt` stub + `.got.plt` 槽（`R_AARCH64_JUMP_SLOT`，`DT_JMPREL` /
+`DT_PLTRELSZ` / `DT_PLTREL` / `DT_PLTGOT`）；每个未定义*对象*得一个 `.got` 槽
+（`R_AARCH64_GLOB_DAT`，在 `DT_RELA` 范围内）；每个已定义全局的地址取法得一个 GOT 槽，
+由 `R_AARCH64_RELATIVE` 填充（计入 `DT_RELACOUNT`）；SysV `DT_HASH` 与 GNU `DT_GNU_HASH`
+两者都发；页大小是参数（默认 4096，`writeElfBytes` 里有 Android 16KB 的论证）。
+- **初始化串联**：每个 `.o` 的 `__aster_init` 经 `__aster_init_next` 按命令行链接顺序串联。
+- **签名核对**：链接器只按名匹配；防漂移靠 `include`（规范 §1016-1073），与本稿无关。
+
+TieDirect 取的是“Aster 直接写 ELF”这个模型，不是照搬 Aster 的代码：输入是 TieDirect
+后端的目标文件（§3），输出是 Android `.so`（§4），决议规则按 TieDirect 的现状（§5）。
+
+---
+
+## §1 现状（已核实）
+
+### §1.1 今天的链接流程（`src/packaging/linker.cpp` 全文已读）
+
+```
+driver.cpp:516 AArch64Backend backend(*ir_module, &bindings, diags_);
+driver.cpp:517 ObjectFile obj = backend.emit_object(); // 内存态 ELF.o
+driver.cpp:518 objects = [obj.bytes] // 唯一输入
+driver.cpp:527 link_opts: shared_library=apk, strip, gc_sections,
+gc_keep(+ Java_* 转发器), entry_symbol, abi, min_sdk
+driver.cpp:549 linkObjectsToSharedLibrary(objects, link_opts, diags_)
+linker.cpp:664 shared_library 时必须找到 NDK，否则 PKG-433 硬失败；
+API 级 = min_sdk 夹到 [21, 35]；cc = aarch64-linux-android<api>-clang；
+strip = llvm-strip
+linker.cpp:490 link_objects(objects, config, opts, diags):
+- 验机器码：每个输入 elf_machine == 183（AArch64），否则 PKG-431
+- 临时目录 tiedirect-link-XXXXXX；写 obj<N>.o 落盘
+- 编 runtime：cc -c -fPIC -O2 td_runtime.c -o td_runtime.o（失败 PKG-431）
+- 链接：cc [-shared] -fPIC [-Wl,--gc-sections] [-Wl,-u,<根>…]
+obj0.o … td_runtime.o [-llog] [-landroid] -o libapp.so / app（失败 PKG-431）
+- strip（opts.strip 时）：llvm-strip --strip-unneeded（失败 PKG-431）
+- 事后检查：根符号在（缺失 PKG-432）、机器码 183
+```
+
+要点：
+
+- 输入只有一个：后端出的内存态目标文件（`driver.cpp:518-519`）。`td_runtime.o`
+是链接函数内部现编现加的，不是驱动层传进来的。
+- `-llog` / `-landroid` 是探针式附加：`HasLibLog` / `HasLibAndroid` 用
+`cc -print-file-name=liblog.so` 问工具链，找得到才加（D-INT-26）。
+- GC 根：`-Wl,-u,<sym>`（GNU ld 没有 `--gc-keep`，`-u` 强迫符号为未定义从而保根；
+NDK clang 的 lld 同样接受）。根 = `gc_keep` + 入口符号（共享库默认
+`ANativeActivity_onCreate`，活动载体为 `Java_<包>_TieDirectActivity_nativeOnActivityCreate`，
+控制台为 `main`）；活动载体模式硬编码 `ANativeActivity_onCreate` 会强迫出一个不存在的
+未定义符号、触发 V-S10（PKG-454），故入口符号由驱动层按载体给定（D-INT-80）。
+- 事后检查（`linker.cpp:640-660`）：链接产物须含根符号（PKG-432）、须为 AArch64 ELF
+（PKG-431）。这两项与链接器无关，是产物自检，保留。
+- `runtime_c_path` 的发现顺序（LNK-1 选项 (a)，`linker.h`）：环境变量
+`TIEDIRECT_RUNTIME_C` → 工作目录下 `src/runtime/td_runtime.c` → 若没有任何 `td_*`
+未定义符号则链一个合成空 `.c`；否则 PKG-433。
+
+### §1.2 接线缝 LNK-1（已冻结）
+
+`src/packaging/linker.h` 是权威声明（`src/cli/driver.h` 的旧副本已删，只引用此处）：
+`LinkOptions` 字段冻结（`shared_library` / `strip` / `gc_sections` / `gc_keep` /
+`abi` / `entry_symbol` / `min_sdk`），`linkObjectsToSharedLibrary(objects, opts, diags)`
+是唯一入口。本稿不改接线缝的签名与语义，只换 `link_objects` 的内部实现——驱动层
+（`driver.cpp:527-551`）与调用方（测试、e2e）不用改。
+
+### §1.3 已有的 ELF 读码（复用，不是从零开始）
+
+`linker.cpp` 已有一套 ELF64 检查工具（`ParseElfHeader` / `ForEachSection` /
+`elf_machine` / `elf_has_symbol` / `elf_undefined_symbols` /
+`elf_undefined_strong_symbols` / `elf_defined_symbols` / `elf_needed_libraries` /
+`elf_verneed_names`），今天供事后检查与 `verify-apk` 用。自写链接器的输入解析
+复用这一套（补 `.rela.*` 读取与符号表全量读取），不另写一套 ELF 解析。
+
+### §1.4 引用但无 DEVIATIONS 条目的两项（见附录 B）
+
+- D-C5（子进程链接器的设计决定，`linker.h:2` 引用“见 DEVIATIONS.md D-C5”）——
+`src/sema/DEVIATIONS.md` 全文 grep 为 0 条，不存在。
+- D-INT-24（NDK 链接，`driver.cpp:546` / `linker.cpp:554` / `linker.h` 多处引用）——
+同样 0 条。实施时补登记（自写链接器即 D-INT-24 的终结，见 §11）。
+
+---
+
+## §2 目标与等价口径
+
+### §2.1 等价口径（待 S4-L-1 拍板，推荐 (a)）
+
+- (a) **行为等价**：新链接器出的 `.so` 在真机上与 NDK 链出的 `.so`
+行为一致（加载成功、入口可调、事件分发、DEX 桥接、演示全过），且
+`readelf` 对照符合 §2.2 的等价清单。逐字节不等价是可以的。
+- (b) **逐字节等价**：与 NDK 链出的 `.so` 逐字节相同。不推荐：build-id、
+`.note.android.ident` 的内容、hash 排布都与链接器实现细节绑定，追逐逐字节
+等价是把 lld 的内部选择也抄过来，成本高、无真机收益。
+
+### §2.2 等价清单（V-L-2 的判定表，主机对照用）
+
+以 2026-12-10 实测的 NDK 链出 `.so`（bridge2-demo 原生包，
+`lib/arm64-v8a/libbridge2demo.so`，188,408 字节）为基准，逐项对照：
+
+| # | 项 | NDK 链出（实测） | 自写链接器须做到 |
+|---|---|---|---|
+| E-1 | 文件类型 | ELF64 LE，ET_DYN，AArch64，入口 0 | 同 |
+| E-2 | 程序头 | 10 个：PHDR、LOAD R、LOAD R E、LOAD RW、LOAD RW、DYNAMIC、GNU_RELRO、GNU_EH_FRAME、GNU_STACK（RW，size 0）、NOTE | 同（数量与类型同；偏移/大小可不同） |
+| E-3 | 段到节映射 | LOAD R：`.note.android.ident.dynsym.gnu.version.gnu.version_r.gnu.hash.dynstr.rela.dyn.rela.plt.rodata.eh_frame_hdr.eh_frame`；LOAD R E：`.text.plt`；LOAD RW：`.data.rel.ro.fini_array.init_array.dynamic.got.got.plt.relro_padding`；LOAD RW：`.data.bss` | 同（节分组同；`.relro_padding` 与 `.data` 的归属同） |
+| E-4 | 动态段 | 27 条：NEEDED ×4、FLAGS BIND_NOW、FLAGS_1 NOW、RELA/RELASZ/RELAENT/RELACOUNT、JMPREL/PLTRELSZ/PLTGOT/PLTREL、SYMTAB/SYMENT/STRTAB/STRSZ、GNU_HASH、INIT_ARRAY/INIT_ARRAYSZ、FINI_ARRAY/FINI_ARRAYSZ、VERSYM/VERNEED/VERNEEDNUM | 条目种类同；值按新布局算；**无 DT_SONAME**（实测无，见附录 B） |
+| E-5 | NEEDED | `liblog.so`、`libandroid.so`、`libdl.so`、`libc.so`（此顺序） | 同（顺序同；各条目的依据见 §5.4） |
+| E-6 | 重定位 | 209 × RELATIVE、160 × JUMP_SLOT、99 × ABS64、31 × GLOB_DAT（合计 499；`.rela.dyn` 339 条、`.rela.plt` 160 条） | 类型集合同；条数随内容变，但每类须可逐条解释（无一类是“不知道哪来的”） |
+| E-7 | 未定义符号 | libandroid 系（`ALooper_*`、`AInputQueue_*`、`AKeyEvent_*`、`AMotionEvent_*`、`ANativeActivity_finish`、`ANativeWindow_*`）、`__android_log_print`（liblog）、libc 系（带 `@LIBC` 版本后缀，如 `__cxa_atexit@LIBC`、`calloc@LIBC`），以及弱未定义 `__td_js_method_count` / `__td_js_methods`（加载时解为 0） | 同（符号集合同；弱未定义保留弱绑定） |
+| E-8 | 导出符号 | 入口符号（`ANativeActivity_onCreate` 或活动载体 JNI 入口）+ `Java_*` 转发器 + 全部 `.t` 函数（全局符号） | 同（导出集合须一致；`--gc-sections` 保根后的集合，见 §6） |
+| E-9 | `.note.android.ident` | NT_VERSION，内容含 `r27c` 与 build-id | 探针定（L-0 ④：能省则省，省不了就复刻——见 §4.4） |
+| E-10 | 页对齐 | LOAD 段 `Align 0x1000`（4KB） | 同（实测 4KB；16KB 问题见 §4.5 探针） |
+| E-11 | `.init_array` / `.fini_array` | 各 16 字节（1 条目）；文件内全零，靠 `R_AARCH64_RELATIVE` 重定位填充（addend 分别为 `0x2c110` / `0x148a8`） | 条目数同；来源须可追踪（L-0 ③） |
+| E-12 | `.eh_frame` / `.eh_frame_hdr` | 有；`GNU_EH_FRAME` 程序头指向 `.eh_frame_hdr` | 同（后端 `.eh_frame` 原样搬运 + 重建 `_hdr`） |
+| E-13 | `.comment` | 有（合并自输入 `.o`） | 同（原样合并） |
+| E-14 | 调试信息 | 实测包无 `.symtab`（已 strip；构建旗标与 `.symtab` 有无的关系见 L-0 ⑥） | 按 S4-L-8（debug 保留 / 正式版不发） |
+
+---
+
+## §3 输入目标文件
+
+### §3.1 后端 `emit_object()` 到底产出什么（已读代码核实）
+
+`src/backend-aarch64/aarch64_backend.cpp:136` `emit_object()` → `ObjectFile{bytes, exported_symbols}`，
+经 `ElfWriter`（`src/backend-aarch64/elf_writer.h` / `elf_writer.cpp`，自研、无 libelf 依赖）
+写成完整 ET_REL AArch64 `.o`。其形态是自写链接器的输入契约：
+
+**节**（按 `emit_object()` 装配顺序）：
+
+| 节 | 内容 | 备注 |
+|---|---|---|
+| `.text.<符号>` | 每个 IR 函数一个节 | `--gc-sections` 用（见 §6）；入口包装器也在此（`.text.ANativeActivity_onCreate` 或 `.text.<JNI 入口>`） |
+| `.data.rel.ro.<类>.vtable` | 类虚表（槽位为函数地址） | 含 ABS64 重定位（见下） |
+| `.data.rel.ro.tdinputcbs` | `ANativeActivity` 回调表（`td_on_input_queue_created/destroyed`） | ABS64 重定位 |
+| `.rodata.str` | 模块字符串表（UTF-8 + NUL 逐条） | 无重定位 |
+| `.data.rel.ro.tdstrtab` | `__td_string_table`（`{data ptr, len}` 数组）+ `__td_string_table_count` | ABS64 重定位指 `.rodata.str` |
+| `.data.rel.ro.tdjsmethods` | `__td_js_methods`（32 字节/条）+ `__td_js_method_count` | 只在有 JS 跳板方法时；ABS64 重定位 |
+| `.bss.<名>` | 全局变量（SHT_NOBITS，零初始化） | 阶段 1 无 `.data` 全局（IR 表达不了非零常量初值）；静态类字段同此，名 `<类>.<字段>` |
+| `.debug_line` / `.debug_info` | DWARF（行号 + 类型） | 含 ABS64 / PREL32 重定位 |
+| `.eh_frame` | 展开帧（FDE `initial_location` 为 PREL64） | 链接时须重建 `_hdr`（见 §4.3） |
+| `.comment` | 编译器标识 | 原样合并 |
+
+**符号**：每个 IR 函数是全局 FUNC 符号；每个全局是全局 OBJECT 符号；`Java_*`
+转发器是全局 FUNC 符号（定义在后端对象内）；`__td_string_table` /
+`__td_string_table_count` / `__td_js_methods` / `__td_js_method_count`
+是全局 OBJECT 符号（定义在后端对象内）。未定义符号（`section` 为空 →
+SHN_UNDEF）：`td_*` runtime 函数（由 `td_runtime.o` 提供，见 §7）、
+以及 IR 调用中出现的外部函数名。符号表顺序遵循 ELF 规则（局部在前、
+全局在后；`sh_info` 为首个全局的下标；节符号由 `ElfWriter` 自动生成）。
+
+**重定位类型**（`elf_writer.h:26-32`，isel 与后端实际发出的）：
+
+| 编号 | 名称 | 用处 |
+|---|---|---|
+| 283 | `R_AARCH64_CALL26` | `BL` 调用（isel `:352`） |
+| 282 | `R_AARCH64_JUMP26` | `B` 跳转（isel `:362`） |
+| 275 + 277 | `R_AARCH64_ADR_PREL_PG_HI21` + `R_AARCH64_ADD_ABS_LO12_NC` | `ADRP` + `ADD` 取地址对（isel `:388-400`，符号或节符号 + addend） |
+| 257 | `R_AARCH64_ABS64` | 虚表槽位、DWARF `low_pc`、`.debug_line`、`tdstrtab` / `tdjsmethods` / `tdinputcbs` 表项 |
+| 260 | `R_AARCH64_PREL64` | `.eh_frame` FDE `initial_location` |
+| 261 | `R_AARCH64_PREL32` | DWARF `.debug_info` 内偏移 |
+
+重定位可指名符号（定义或未定义）或空符号 + 节名（此时目标是该节的节符号，
+带 addend）。自写链接器必须全部支持——没有“后端不发的类型可以不管”的余地，
+因为 §3.3 的未来输入（预编 `.o` / `.a` 成员）可能用到同一集合之外的类型
+（届时报不支持的类型错，不静默）。
+
+### §3.2 链接器解析输入的要求
+
+- 读标准 ELF ET_REL：ELF 头、节头表、`.symtab` + `.strtab`、`.rela.*`、
+`.shstrtab`。复用 `linker.cpp` 的 `ParseElfHeader` / `ForEachSection`
+与符号读取（需补 `.rela.*` 的全量读取——今天只有检查用的符号读取）。
+- 校验：`elf_machine == 183`（AArch64），否则 PKG-431（复用今天 `link_objects`
+的检查口径）；节头表、符号表、重定位表越界即 PKG-431，不静默。
+- 同一个输入内重名节的处理：后端每个函数自带 `.text.<符号>`，节名唯一；
+但预编 `.o` 可能有多个同名节（如两个 `.text`）——按“节名 + 输入序号”
+区分，不合并同名节（合并会破坏 `--gc-sections` 的节粒度，见 §6）。
+
+### §3.3 未来输入（与 cxx 引入的交汇点）
+
+cxx 引入设计（修订稿，分支 `cxx-interop`，§6）定：符号来自三类——libc（隐式）、
+预编 `.so`（按 S4-X-2 声明）、预编 `.a`/`.o`（仅手头已有时才接，经
+`[native] objects` 读入）。自写链接器是承接后两类的部件：
+
+- 预编 `.o`：与后端 `.o` 同一通道（§3.2），直接进链接。
+- 预编 `.a`：ar 归档，按需拉成员（成员逐个验机器码，非 arm64 成员即 PKG-431）；
+拉成员的规则是标准链接器规则：只拉提供当前未解析符号的成员（与 lld 一致）。
+- 预编 `.so`：不参与符号决议与重定位（它是独立的共享库）；链接器只记
+`DT_NEEDED`（名取 SONAME、有则用之、无则用文件名；打包文件名须与之一致——
+cxx S4-X-2 已定口径），并把它的导出符号当作“已定义”供决议（读它的
+`.dynsym`；读不到符号表时该 `.so` 的符号一律视为外部动态导入，不报错——
+见 §5.3）。
+- 两份设计的交汇点只有一个：`driver.cpp:549` 的 `objects` 向量 +
+`LinkOptions` + `DT_NEEDED` 记录。cxx 的实现（I-3/I-4）须以此为准写，
+不得另开链接接缝；自写链接器的实现须把 cxx 的输入当作必备输入（§10 的
+验证须含 cxx-demo 的三腿——若 cxx 先合入）。
+
+---
+
+## §4 `.so` 写出
+
+### §4.1 布局（按 lld 实测复刻，见 §2.2）
+
+段（按文件顺序）：ELF 头 → 程序头表 → LOAD R（只读数据：`.note.android.ident`
+`.dynsym` `.gnu.version` `.gnu.version_r` `.gnu.hash` `.dynstr` `.rela.dyn`
+`.rela.plt` `.rodata` `.eh_frame_hdr` `.eh_frame`）→ LOAD R E（`.text` `.plt`）→
+LOAD RW（`.data.rel.ro` `.fini_array` `.init_array` `.dynamic` `.got` `.got.plt`
+`.relro_padding`）→ LOAD RW（`.data` `.bss`，`.bss` 只占内存）→ 节头表。
+
+程序头：PHDR、LOAD ×4（R / R E / RW / RW）、DYNAMIC、GNU_RELRO（覆盖
+`.data.rel.ro` … `.got.plt`）、GNU_EH_FRAME（指向 `.eh_frame_hdr`）、GNU_STACK
+（RW，size 0）、NOTE（指向 `.note.android.ident`）。入口地址 0（ET_DYN 无入口）。
+
+节头表保留（调试与 `readelf` 对照用；strip 时按 S4-L-8 处理）。
+
+### §4.2 动态段（27 条，种类与实测一致）
+
+按实测顺序发：NEEDED ×4 → FLAGS BIND_NOW → FLAGS_1 NOW → RELA / RELASZ /
+RELAENT / RELACOUNT → JMPREL / PLTRELSZ / PLTGOT / PLTREL → SYMTAB / SYMENT /
+STRTAB / STRSZ → GNU_HASH → INIT_ARRAY / INIT_ARRAYSZ → FINI_ARRAY / FINI_ARRAYSZ →
+VERSYM / VERNEED / VERNEEDNUM → NULL。**无 DT_SONAME**（实测无；不自造——
+APK 内的 `.so` 文件名即加载名，`DT_NEEDED` 指向它时用文件名）。
+
+### §4.3 PLT / GOT / RELA（与 Aster 的 `.so` 写法同源，但按 TieDirect 的输入）
+
+- 每个未定义**函数**：一个 `.plt` stub（`ADRP` + `ADD` + `BR`，典型 16 字节）+
+一个 `.got.plt` 槽（`R_AARCH64_JUMP_SLOT`，在 `.rela.plt` 内，`DT_JMPREL` /
+`DT_PLTRELSZ` / `DT_PLTREL` / `DT_PLTGOT` 描述）。调用点的 CALL26 重定位
+改指 PLT stub（Aster `writeSharedObjectDyn` `:14440` 的做法：`r.symbol =
+pltSymbol(r.symbol)`）。
+- 每个未定义**对象**（全局/数组）：一个 `.got` 槽（`R_AARCH64_GLOB_DAT`，
+在 `.rela.dyn` 内）。
+- 每个已定义全局的**地址取法**（ADRP + ADD 指着它）：一个 `.got` 槽，由
+`R_AARCH64_RELATIVE` 填充（计入 `DT_RELACOUNT`；RELATIVE 条目排在
+`.rela.dyn` 前部——与实测 `RELACOUNT 209` 一致）。
+- `.data.rel.ro` 内的 ABS64 重定位（虚表槽位、`tdstrtab` / `tdjsmethods` /
+`tdinputcbs` 表项）：目标在 `.so` 内 → `R_AARCH64_RELATIVE`；目标是未定义
+符号 → `R_AARCH64_GLOB_DAT`（实测 99 条 ABS64 即此类在 `.rela.dyn` 内的形态——
+须在 L-0 探针里逐条核对，不可想当然）。
+- `.eh_frame`：FDE 的 `initial_location`（PREL64）按新布局重算；`.eh_frame_hdr`
+按 `.eh_frame` 重建（二进制搜索表）；`GNU_EH_FRAME` 指向它。
+- `.init_array` / `.fini_array`：条目来源见 L-0 ③；文件内写 0，靠
+`R_AARCH64_RELATIVE` 填充（与实测一致）。
+
+### §4.4 `.note.android.ident`（探针定，S4-L-9）
+
+实测 `.note.android.ident` 是 `NT_VERSION` 类型，内容含 NDK 版本（`r27c`）
+与 build-id。Android 加载器用它判断 `.so` 的目标 API（影响兼容行为）。
+自写链接器有两个选择：(a) 不发（加载器回落到应用的 targetSdk——须在真机上
+证明行为一致）；(b) 发一个内容等价的 note（API 级取 minSdk，build-id 取
+链接产物 hash 的前 N 字节——须证明加载器接受）。首轮不预设立场，L-0 ④
+探针定（见 §10.1）。
+
+### §4.5 页对齐与 16KB（探针定）
+
+实测 NDK 链出的 `.so` 的 LOAD 段 `Align 0x1000`（4KB），且在用户的 NX789J
+（Android 16、SDK 36）上加载正常。Aster 的 `linkObjects` 把页大小当参数
+（默认 4096，`writeElfBytes` 里有 Android 16KB 的论证）。自写链接器首轮
+按实测取 4KB 对齐（与 lld 的行为一致）；16KB 页设备的加载要求（段偏移与
+`p_align` 的关系）列为 L-0 ⑤ 探针：同一份 `.so` 在 16KB 页设备上的加载
+行为须有结论，不能只凭“4KB 能跑”就定。
+
+### §4.6 GNU hash（只发 GNU，不发 SysV）
+
+实测动态段只有 `GNU_HASH`，无 `DT_HASH`。Aster 发两者。自写链接器与 lld
+一致：只发 GNU hash（布隆过滤器 + 桶 + 链，标准算法）。不发 `DT_HASH`
+（多余，且与“按 lld 实测复刻”的口径一致）。
+
+### §4.7 VERNEED（探针定，S4-L-9）
+
+实测 `.gnu.version` / `.gnu.version_r` 存在，`VERNEEDNUM 1`（libc.so，
+版本名 `LIBC`；未定义符号带 `@LIBC` 后缀）。bionic 没有 glibc 的符号版本
+机制（`apk_verify.cpp:1504` 的注释），但 lld 仍为 NDK 的版本化 libc 符号
+发 VERNEED。自写链接器是否发 VERNEED、发哪些版本名，列为 L-0 ④ 探针
+（与 note 同一探针：加载器是否接受无 VERNEED 的 `.so`；若不接受，
+则按 NDK stub 的版本信息复刻）。
+
+---
+
+## §5 符号决议
+
+### §5.1 决议表（与 Aster 同规则，按 TieDirect 的输入）
+
+- 全局定义表：`符号名 → (输入序号，节，节内偏移，大小，类型）`。
+同一符号两个强定义即报错（`duplicate global symbol 'X' across input objects`——
+与 Aster 同文；TieDirect 诊断码按 PKG-43x 号段顺延，实施时定号，不复用
+Aster 的文案以外的东西）。
+- 弱定义 vs 强定义：弱定义不覆盖强定义；两个弱定义取第一个（与 lld 一致）。
+- 未定义符号的三种去向（见 §5.2 / §5.3）。
+
+### §5.2 未解析符号 → 动态导入（`.so` 形态的默认去向）
+
+`.so` 形态下，未解析的强未定义符号不报错，改走动态导入（§4.3 的 PLT/GOT），
+并记入提供它的 `DT_NEEDED` 库。决议顺序：
+
+1. 本 `.so` 内的定义；
+2. 预编 `.so`（cxx）的 `.dynsym`（若该 `.so` 有符号表）；
+3. 系统库符号清单（§8 的清单；命中哪个库就记哪个库的 `DT_NEEDED`）；
+4. 以上皆无 → 构建错，点名缺失符号（与今天 lld 报错的形态一致：
+`undefined reference to 'X'` 风格，诊断码 PKG-43x）。
+
+弱未定义符号（`STB_WEAK`，如 `__td_js_method_count` / `__td_js_methods`）
+加载时解为 0，不报错、不记 `DT_NEEDED`（与 `apk_verify.cpp` 的 V-S10
+口径一致：弱未定义不拦 dlopen）。
+
+### §5.3 预编 `.so` 的符号（cxx 的交汇）
+
+预编 `.so` 的导出符号（`.dynsym`）参与决议；若该 `.so` 被 strip 到无
+`.dynsym`（只有 `.symtab` 或两者皆无），则它的符号一律视为“外部动态导入”，
+不参与决议、不报错——调用它的符号走 §5.2 的动态导入，`DT_NEEDED` 照记。
+（strip 掉的 `.so` 的符号是读不出来的，猜不得。）
+
+### §5.4 `DT_NEEDED` 集的决定规则（实测四条，各有依据）
+
+| 库 | 依据（须在 L-0 探针里逐条证实） |
+|---|---|
+| `libc.so` | runtime 与后端对象引用的 libc 函数（`calloc` / `free` / `fopen` / `pthread_*` / `clock_gettime` / `eventfd` / `__cxa_atexit` 等）；恒记 |
+| `liblog.so` | `__android_log_print`（`td_runtime.c` 调日志）；`td_*` 未定义符号里出现即记，否则不记（今天 lld 的 `-llog` 是探针式附加，见 §1.1） |
+| `libandroid.so` | `ALooper_*` / `AInputQueue_*` / `ANativeWindow_*` / `ANativeActivity_finish`（runtime 的输入泵与窗口操作）；出现即记（D-INT-26 的 `-landroid` 同款） |
+| `libdl.so` | 实测有，但 `td_runtime.c` 与后端对象里没有任何 `dlopen` / `dlsym` 引用——它是 NDK 链接驱动默认带的（Android 共享库的默认依赖）。自写链接器恒记（与实测一致），并在 L-0 ② 探针里证实“去掉它是否仍能加载”——若能，则改为“引用驱动”（有 `dlopen` 系引用才记） |
+
+### §5.5 入口符号与事后检查（保留）
+
+入口符号（`ANativeActivity_onCreate` 或活动载体 JNI 入口）须在链接产物中
+存在，否则 PKG-432（保留今天 `linker.cpp:640-660` 的事后检查）。`Java_*`
+转发器由 `gc_keep` 保根（见 §6），不另设入口。
+
+---
+
+## §6 GC 与保根
+
+### §6.1 为什么需要 GC（现状）
+
+今天的链接行带 `-Wl,--gc-sections`：后端把每个 IR 函数发到独立的
+`.text.<符号>` 节（`aarch64_backend.h:1-3` 的第 3 条），链接器据此丢掉
+未被引用的节（死代码、未用到的虚表、未用到的字符串）。没有 GC，
+`.so` 会变大（全部 `.t` 函数与全部虚表都进包），且 `--gc-sections`
+关掉后 `Java_*` 转发器与入口符号的保根逻辑（`-u`）也失去意义。
+
+### §6.2 等价实现（待 S4-L-6 拍板，推荐 (a)）
+
+- (a) **实现段 GC（mark/sweep）**：以根集合为起点（入口符号 +
+`gc_keep` 的全部符号 + `.init_array` / `.fini_array` 指向的符号 +
+导出符号），沿重定位边遍历可达节；不可达的节不写入产物。输入节粒度
+已经是现成的（每个函数一节、每个虚表一节、每个全局一节），mark/sweep
+是标准算法，工作量在“遍历”不在“发明”。
+- (b) **不做 GC**：全部节都进包。正确性不受影响（多余代码只是占体积），
+但 `.so` 体积回升、且与今天的产物行为在“包大小”上不等价；`--gc-sections`
+的用户选项变成空操作，须在文档里明说。
+- (c) **只保根、不 GC**：根符号强制保留，其余节全留。等价于 (b) 加一个
+“根一定在”的保证，没有中间收益，不推荐。
+
+### §6.3 保根规则（与今天的 `-u` 等价）
+
+根集合 = 入口符号 + `gc_keep`（含全部 `Java_*` 转发器，驱动层已按
+`obj.exported_symbols` 收集，`driver.cpp:534-538`）+ `.init_array` /
+`.fini_array` 的目标 + `.eh_frame` 覆盖的函数（展开信息须与函数同生死，
+否则加载器回溯会读到不存在的 FDE）。根符号缺失（定义不存在）即构建错
+（与今天 `-u` 强迫未定义符号的语义一致：根必须存在，缺了就是错，不静默）。
+
+---
+
+## §7 `td_runtime.c` 的去处
+
+### §7.1 现状（已核实）
+
+`src/runtime/td_runtime.c`，7941 行，`td_` 出现 2521 次。头文件：
+`errno.h`、`pthread.h`、`stdarg.h`、`stdio.h`、`stdlib.h`、`string.h`、
+`sys/eventfd.h`、`time.h`、`unistd.h`、`android/log.h`。它用
+`ALooper` / `AInputQueue` / `ANativeWindow`（libandroid）、
+`__android_log_print`（liblog）、libc（`calloc` / `free` / `fopen` /
+`pthread_*` / `clock_gettime` / `eventfd` / `__errno` / `__cxa_atexit` 等）。
+它把 `ALooper_*` / `AInputQueue_*` 声明为 `__attribute__((weak))`
+（`:96-119`），以容忍旧 API 级缺失这些符号。无 `__thread`、无
+`constructor` 属性、无 `.init_array` / `.fini_array` 引用。
+
+### §7.2 选项（待 S4-L-4 拍板，推荐 (b) 首轮 + (a) 远期）
+
+- (a) **改写成 `.t`**：runtime 逻辑用 TieDirect 语言重写，走后端出目标文件。
+利：全流程零 clang、零预编二进制件；弊：7941 行 C，含 JNI、ALooper 回调、
+pthread、eventfd、弱符号声明、可变参数（`stdarg.h`）等，`.t` 今天未必有
+等价表达（弱符号、回调指针、系统调用、宏）；是四个选项里工作量最大的，
+且改写期间 runtime 行为须逐项回归。列为远期方向，首轮不做。
+- (b) **随编译器附预编好的 `td_runtime.o`**：tiecc 发布时带一份
+预编的 `td_runtime.o`（arm64-v8a；API 级矩阵见下），构建时直接链，不编。
+利：构建时零 clang、零 NDK；runtime 机器码与今天完全一致（同一份源码、
+同一套编译参数，只是在 tiecc 发布时编一次，不是在用户构建时编）；改动面
+最小（`link_objects` 里“编 runtime”那一步换成“取预编文件”）。
+弊：tiecc 发布件里多一个二进制件；runtime 改动时须在 tiecc 自己的构建
+流程里重编（用户侧不编）；API 级矩阵须定（见 §7.3）。
+- (c) **首轮仍调 clang 只编这一个文件**：链接驱动换成自写，`td_runtime.c`
+仍用 NDK clang 编。利：零 runtime 改动；弊：NDK 仍是构建依赖，“编译器
+掌控全流程”的目的打对折——用户构建仍要 NDK 在场。只能当过渡，须明说代价，
+不能当作终态。
+- (d) **tiecc 自己出 runtime 的目标文件**：runtime 实现为 tiecc 内嵌的
+IR 构造代码（C++ 里直接构造 IR / 机器码），不经过 `.t` 源码也不经过 clang。
+利：零外部件、零预编二进制；弊：7941 行 C 用手写 IR 构造重写，作者体验
+比 (a) 更差（没有源码形态、没有类型检查、没有调试信息），本质上是 (a)
+的劣化版；除非 (a) 被证明不可行（某些构造 `.t` 表达不了），否则不选。
+
+### §7.3 选项 (b) 的细节（选 (b) 时才需定）
+
+- **API 级矩阵**：`td_runtime.o` 编译时用的 API 级只影响它引用的符号。
+runtime 引用的 libc / libandroid / liblog 符号须在目标 API 级存在；
+弱声明的 `ALooper_*` / `AInputQueue_*` 本来就是为旧 API 级容忍缺失而设。
+L-0 ⑦ 探针：列出 `td_runtime.o` 的全部 UND 符号，逐个查 NDK 各 API 级
+stub，定“一份 `.o` 覆盖全部 API 级”还是“按 API 级分档”。默认假设是一份
+就够（runtime 只用基础符号），探针证伪时再分档。
+- **存放与查找**：预编 `.o` 随 tiecc 发布（与 tiecc 二进制同目录或
+`tools/` 下）；查找顺序：显式路径（环境变量或配置）→ tiecc 安装目录 →
+找不到即 PKG-433（与今天 `runtime_c_path` 找不到的口径一致）。
+- **版本管理**：`td_runtime.o` 与 tiecc 版本绑定（同一次发布）；`tiecc --version`
+的 hash 须覆盖它（或另记 hash，实施时定）；runtime 源码改动 → tiecc
+构建流程重编 → 随新版发布。用户侧永远不编它。
+- **回退**：(b) 被探针证伪时（例如 API 级矩阵分档太多），回退到 (c) 过渡，
+不阻塞自写链接器本身（链接器与 runtime 来源解耦——见 §11 的 L-5）。
+
+---
+
+## §8 `verify-apk` 的 NDK sysroot 依赖
+
+### §8.1 现状（已核实，`src/packaging/apk_verify.cpp:2108-2141`）
+
+V-S10（D-INT-58）：每个 `.so` 的强未定义符号须能在本 `.so`、APK 内同名
+`DT_NEEDED` `.so`、或 NDK sysroot 的 `DT_NEEDED` 库里解析到；否则真机
+dlopen 失败。NDK sysroot 的库符号按需懒加载（同一库名取全部 API 级别
+stub 的并集——API 级别差异是另一类检查，此处只断言符号存在）。NDK 未找到时
+跳过（不记失败）；某 `DT_NEEDED` 库在 sysroot 与 APK 内都找不到时，该
+`.so` 跳过并注明。
+
+### §8.2 选项（待 S4-L-5 拍板，推荐 (a)）
+
+- (a) **随编译器附一份 libc 符号清单**：tiecc 构建时从 NDK stub
+`.so` 读出各系统库（`libc.so` / `liblog.so` / `libandroid.so` /
+`libdl.so`）的导出符号，存成数据文件随 tiecc 发布；`verify-apk` 与自写
+链接器共用同一份清单（链接器用它定 §5.2 的决议去向，验包用它断言符号存在）。
+利：构建与验包都不用 NDK；清单与 tiecc 版本绑定（与 §7.3 的 `.o` 同款管理）；
+弊：多一个随发布的数据文件；NDK 升级时须重生成（tiecc 构建流程的事）。
+- (b) **继续用 NDK sysroot，但降级为可选**：即现状（找不到就跳过）。利：零改动；
+弊：自写链接器省了链接驱动，验包却仍要 NDK 才完整——“编译器掌控全流程”
+在验包环节打对折；且用户侧无 NDK 时 V-S10 永远跳过，等于没验。
+- (c) **取消 sysroot 检查，靠链接器自证**：链接器在链接时已逐个决议每个未定义
+符号的去向（§5.2），验包只须核对“`.so` 的未定义符号集合 ⊆ 链接器记录的
+已决议集合”（链接时把决议记录写进构建产物元数据，或验包时重算决议）。
+利：彻底不要 sysroot；弊：验包与链接的耦合变紧（验一个别人给的 APK 时
+没有链接记录可查——须保留“无记录时跳过”的分支，与 (b) 的跳过同款）。
+
+---
+
+## §9 与 cxx 引入、图标修法的关系与合入顺序
+
+### §9.1 交汇点（只有一个）
+
+三份设计在 `driver.cpp:549` 交汇：`linkObjectsToSharedLibrary(objects, opts, diags)`。
+
+- **图标修法**（分支 `fix-launcher-icon`，实施中）：改 `packaging.cpp`（res/ 与
+`resources.arsc` 条目）与清单发射；不碰 `linker.cpp` / `linker.h` /
+`driver.cpp` 的链接段。唯一共用文件是 `packaging.cpp`（图标加资源条目，
+自写链接器不碰打包段——除非 cxx 的第二 lib 条目也在 `packaging.cpp`，
+见下）。rebase 成本小。
+- **cxx 引入**（分支 `cxx-interop`，设计已修订，待批）：改 `driver.cpp:549`
+的收集点（`objects` 向量多进预编 `.o` / `.a` 成员）与 `packaging.cpp`
+（预编 `.so` 的第二 lib 条目 + `DT_NEEDED` 记录）。自写链接器是 cxx
+的承接部件（§3.3）：cxx 的 I-3（链接 `.a` / `.o`）与 I-4（`DT_NEEDED`）
+须以自写链接器的接口为准写，不得另开链接接缝。
+- **自写链接器**：只换 `link_objects` 的内部实现（`linker.cpp`）与
+`td_runtime.c` 的来源（§7）、`verify-apk` 的符号清单（§8）；接线缝
+`LinkOptions` 与 `driver.cpp:549` 不动。
+
+### §9.2 合入顺序（待 S4-L-11 拍板，推荐 (a)）
+
+- (a) **图标 → cxx → 自写链接器**：按“已设计好的先走、最大的最后走”。
+cxx 已设计完（待批），自写链接器最大；自写链接器的规约（本稿 §3.3 / §5）
+已把 cxx 的输入当作必备输入，cxx 先合入不产生返工——自写链接器实现时
+以 cxx 合入后的 `objects` 向量与 `DT_NEEDED` 记录为输入契约。
+- (b) **图标 → 自写链接器 → cxx**：cxx 的实现直接以自写链接器为目标，
+不用先按子进程链接器写一遍、再随自写链接器重验；代价是 cxx 的实施要等
+自写链接器做完（最大的件先走，cxx 延后）。
+- (c) **自写链接器与 cxx 并行**：两分支并行实施，在 `driver.cpp:549` 会合；
+合入时逐批、逐批跑全量。代价是会合时要同时处理两份改动（`linker.cpp` 与
+`driver.cpp` 的收集点），rebase 成本最大。
+
+---
+
+## §10 验证口径
+
+### §10.1 L-0 探针先行（实施前必须先跑，结论进设计稿附录）
+
+| # | 探针 | 方法 | 要回答的问题 |
+|---|---|---|---|
+| ① | 地面实况 `.so` 全量 dump | 对 bridge2-demo 两载体包与 webview-demo 两包：`readelf -h -l -d -s -r -n` + `objdump -d` 抽查 | 等价清单 §2.2 的每一项是否都有实测依据；有无本稿未列的段/条目 |
+| ② | `DT_NEEDED` 逐条溯源 | `readelf --dyn-syms` 列全部 UND 符号，按符号归属到 `libc.so` / `liblog.so` / `libandroid.so` / `libdl.so`；`libdl.so` 须有结论（无引用则确认为驱动默认） | §5.4 的四条依据是否成立；`libdl.so` 去留 |
+| ③ | `.init_array` / `.fini_array` 溯源 | 链接时加 `-Wl,-y,<符号>` / `--trace-symbol` 追踪两条目的来源输入；或逐个去掉输入（`td_runtime.o` / 后端 `.o`）重链，看条目是否消失 | 两条目来自哪个输入；自写链接器缺省时真机是否仍正常（`__cxa_atexit` 的注册谁做） |
+| ④ | note 与 VERNEED 可省性 | 手工改一个 NDK 链出的 `.so`：抹掉 `.note.android.ident` / `.gnu.version_r`（或用 `ld -shared` 不带 note 的形态重链），真机加载并跑演示 | 加载器是否接受无 note / 无 VERNEED 的 `.so`；S4-L-9 的答案 |
+| ⑤ | 页对齐 | 同一份 `.so`（4KB 对齐）与一份 16KB 对齐的重链版，在 NX789J（Android 16）上加载对比；并查 Android 16KB 页规则的适用口径 | §4.5 的答案：首轮取 4KB 还是 16KB |
+| ⑥ | `.symtab` 有无与构建旗标 | 同一演示分别以 debug / `--release` / `--strip` 构建，`readelf -S` 查 `.symtab` 有无 | S4-L-8 的事实依据：strip 是构建旗标控制还是链接器默认行为 |
+| ⑦ | `td_runtime.o` 的 UND × API 级 | 编一份 `td_runtime.o`（现行流程），`readelf --dyn-syms` 列 UND，逐个查 NDK 各 API 级 stub（21…35） | §7.3 的答案：一份 `.o` 覆盖全部 API 级，还是按 API 级分档 |
+| ⑧ | `__emutls_get_address` 的来源 | `td_runtime.o` 与后端 `.o` 分别查 UND / 引用：谁引用了 `__emutls_get_address`（或谁拉进了 compiler-rt emutls） | 自写链接器是否须处理 emutls；若须，处理方式（随 runtime 附带 / 链接器合成） |
+
+### §10.2 验证项 V-L-1–V-L-5（待 S4-L-10 拍板，推荐 (a)）
+
+- **V-L-1 主机对照**：同一演示分别用 NDK 链接与自写链接器构建，`readelf -a`
+对照 §2.2 等价清单逐项过；差异项须逐条解释（归入“等价清单允许的差异”
+或“须修的偏差”）。负对照：输入 `.o` 损坏 / 非 AArch64 / 缺符号 /
+重复定义时，自写链接器须报 PKG-431 / 缺符号错 / 重复定义错（各至少一组）。
+- **V-L-2 主机负对照**：旧的子进程链接产物（NDK 链出的 `.so`）在新检查下
+须仍通过等价清单（新检查不得把旧产物判为不合格——除非该项本就是新口径，
+此时须明说）；新链接器对 §2.2 的每一项都有断言覆盖。
+- **V-L-3 双链对照**：全部现有演示（webview / bridge / bridge2 / taskgroup /
+coro / d75 / notify / ttsstop / code-a / greeting / overlay / permission / tts）
+各打两份（NDK 链 + 自写链），`readelf` 对照过后逐个上真机跑原验证项，
+行为一致（同一份测试说明、同一判据）。
+- **V-L-4 真机回归**：V-L-3 的自写链包在真机上跑过各演示的原验证项
+（缎带点按、桥等待、任务组、TTS、通知等），屏幕与 log 均与 NDK 链包一致。
+- **V-L-5 回归抽查**：全量套件（`tests/run_all.py`）在新链接器下全绿；
+`tiecc verify-apk` 对新链接器出的包 PASS；`apksigner verify` v2/v3 为 true。
+
+判定标准：V-L-1–V-L-5 全过才算验证过；其中 V-L-3 / V-L-4 是真机门禁，
+主机对照不能替代。
+
+---
+
+## §11 工作分解
+
+| # | 项 | 内容 | 依赖 |
+|---|---|---|---|
+| L-0 | 探针 | §10.1 的 ①–⑧，结论写进本稿附录（实施前必须先跑） | 无 |
+| L-1 | ELF 输入解析 | 复用 `linker.cpp` 的 ELF 读码，补 `.rela.*` 全量读取与符号表全量读取；输入校验（机器码 183、越界 fail-closed）+ 正负对照 | L-0 |
+| L-2 | 符号决议与重定位 | 定义表、重复定义报错、弱符号规则；七种重定位应用（CALL26/JUMP26/ADRP+ADD/ABS64/PREL64/PREL32 + 节符号）；未解析符号的动态导入决议（§5.2）+ 缺符号报错 | L-1 |
+| L-3 | `.so` 写出 | 段布局、程序头、动态段（27 条）、PLT/GOT、RELA、GNU hash、RELRO、`.eh_frame_hdr`、note/VERNEED（按 S4-L-9）、INIT/FINI_ARRAY（按 L-0 ③） | L-2 |
+| L-4 | GC 与保根 | mark/sweep（按 S4-L-6）、根集合（§6.3）、PKG-432 事后检查保留 | L-2 |
+| L-5 | `td_runtime.c` 去处 | 按 S4-L-4：(b) 预编 `.o` 的存放/查找/版本管理 + API 级矩阵（L-0 ⑦）；(a) 改写成 `.t` 列为后续，不进首轮分解 | L-0 |
+| L-6 | `verify-apk` 符号清单 | 按 S4-L-5：(a) 清单生成（tiecc 构建时从 NDK stub 读）+ 链接器与验包共用；(c) 的自证分支（若选） | L-2 |
+| L-7 | 驱动接缝切换 | `link_objects` 内部换成自写链接器；`LinkOptions` 与 `driver.cpp:549` 不动；控制台构建仍走老路（S4-L-N1）；诊断码 PKG-43x 顺延 | L-3、L-4、L-5 |
+| L-8 | 测试、文档、收尾 | 主机测试（V-L-1/V-L-2 的正负对照）+ e2e 双链对照（V-L-3）+ 测试说明（V-L-4/V-L-5）+ DEVIATIONS 新条目（D-INT-12x，实施时取号；并补 D-C5 / D-INT-24 的登记）+ 本稿附录 B 的推翻项落袋 | L-7 |
+
+---
+
+## 附录 A 证据清单（命令与关键输出）
+
+- 地面实况 `.so`：`~/workspace/bridge2/bridge2-demo-native-a414b74c.apk` 内
+`lib/arm64-v8a/libbridge2demo.so`，188,408 字节。命令：
+`unzip -p <apk> lib/arm64-v8a/libbridge2demo.so > lib.so` 后
+`aarch64-linux-gnu-readelf -h -l -d -s -r -n lib.so`。
+关键输出：ET_DYN、10 程序头、27 条动态段、NEEDED 为
+`liblog.so` / `libandroid.so` / `libdl.so` / `libc.so`、无 DT_SONAME、
+209 RELATIVE / 160 JUMP_SLOT / 99 ABS64 / 31 GLOB_DAT、
+`.init_array` 0x2ef80 / `.fini_array` 0x2ef70 各 16 字节（文件内全零，
+靠 RELATIVE 重定位填充，addend 0x2c110 / 0x148a8）、
+`.note.android.ident` NT_VERSION 含 `r27c`、LOAD Align 0x1000。
+- 今天的链接流程：`src/packaging/linker.cpp:490-755`（`link_objects`）、
+`:664-755`（`linkObjectsToSharedLibrary`）、`src/cli/driver.cpp:516-551`、
+`src/packaging/linker.h`（`LinkOptions` 冻结声明）。
+- 后端目标文件形态：`src/backend-aarch64/aarch64_backend.cpp:136`
+（`emit_object()`）、`:341`（`.text.<符号>`）、`:565`（虚表节）、
+`:840-952`（`tdinputcbs` / `tdstrtab` / `tdjsmethods`）、
+`src/backend-aarch64/elf_writer.h:26-32`（七种重定位编号）、
+`src/backend-aarch64/isel.cpp:352-400`（CALL26/JUMP26/ADRP+ADD 的发射点）。
+- Aster 自写链接器：`~/workspace/projects/Aster/src/aster.cpp` —
+`linkObjects` 约 `:15269`、`resolveRelocations` 约 `:13673`、
+`writeSharedObject` 约 `:13791`、`writeSharedObjectDyn` 约 `:14391`、
+`link-obj` 命令约 `:44859`；`docs/language-spec.md` §1016-1073（`include` 与链接）。
+- `td_runtime.c`：`src/runtime/td_runtime.c`，7941 行；弱声明 `:96-119`；
+无 `__thread`、无 constructor 属性。
+- `verify-apk` V-S10：`src/packaging/apk_verify.cpp:2108-2141`（NDK sysroot
+懒加载、找不到跳过）。
+- cxx 引入设计：分支 `cxx-interop`，
+`stage4/STAGE4-CXX-INTEROP-DESIGN.md` §6（构建输入三类）、§7（链接步，
+预编 `.so` 记 `DT_NEEDED`）、附录 C 第 7 条（自写链接器不在 cxx 本稿范围，
+链接点 `driver.cpp:549` 是唯一接入点）。
+
+---
+
+## 附录 B 与假设不符的点（派单时假设 vs 实测）
+
+1. **D-C5 与 D-INT-24 在 `DEVIATIONS.md` 里不存在**：`linker.h:2` 引用
+“见 DEVIATIONS.md D-C5”，但 `src/sema/DEVIATIONS.md` 全文 grep
+D-C5 为 0 条；D-INT-24 同样 0 条。子进程链接器与 NDK 链接这两个设计决定
+从未登记——实施时补登记（见 L-8）。
+2. **NDK 链出的 `.so` 没有 `DT_SONAME`**：动态段 27 条里无 SONAME。
+自写链接器不自造 SONAME（APK 内的 `.so` 文件名即加载名）。
+3. **`.init_array` / `.fini_array` 各 16 字节，文件内全零**，靠
+`R_AARCH64_RELATIVE` 重定位填充（addend `0x2c110` / `0x148a8`）。
+两条目的来源输入不明（`td_runtime.c` 无 constructor、无 `.init_array`
+引用；后端不发 init/fini 节）——列为 L-0 ③ 探针，不得想当然地照抄或省掉。
+4. **`__emutls_get_address`（compiler-rt 仿真 TLS）出现在成品 `.so` 里**，
+但 `td_runtime.c` 无 `__thread`、后端不发 TLS 节。谁拉进 emutls 不明——
+列为 L-0 ⑧ 探针。
+5. **`DT_NEEDED` 里有 `libdl.so`，但没有任何 `dlopen` / `dlsym` 引用**：
+`td_runtime.c` 与后端代码里只在注释中提到 `android_dlopen_ext`（加载机制，
+不是调用）。`libdl.so` 是 NDK 链接驱动默认带的——列为 L-0 ② 探针。
+6. **LOAD 段对齐是 4KB（`Align 0x1000`）**，且该包在 Android 16 真机上加载正常。
+16KB 页设备的加载要求不能只凭“4KB 能跑”就定——列为 L-0 ⑤ 探针。
+7. **lld 只发 GNU hash，不发 SysV `DT_HASH`**（动态段有 `GNU_HASH`，无 `HASH`）。
+Aster 发两者。自写链接器与 lld 一致：只发 GNU hash。
+8. **`.note.android.ident` 是 lld 生成的**（NT_VERSION，含 NDK 版本 `r27c`
+与 build-id），不是输入带来的。自写链接器发不发、发什么内容，须由
+L-0 ④ 探针定，不能默认“照抄”。
+9. **`linker.cpp` 已有一套 ELF 检查工具**（`ParseElfHeader` / `ForEachSection` /
+符号与 NEEDED 读取），自写链接器复用它，不是从零写 ELF 解析。
+但今天的读码只有检查用的符号读取，没有 `.rela.*` 全量读取——L-1 须补。
+10. **后端对象大量使用节符号 + ABS64 重定位**（虚表、`tdstrtab` /
+`tdjsmethods` / `tdinputcbs` 的表项、DWARF），不是只有函数调用重定位。
+自写链接器的重定位应用必须覆盖 ABS64 / PREL64 / PREL32 与节符号目标，
+不能只做 Aster `resolveRelocations` 的三种（283/275/277）。
+11. **成品 `.so` 无 `.symtab`**（25 个节，无 `.symtab` / `.strtab`），但 CLI
+默认是 debug 构建。`.symtab` 有无与构建旗标的关系不明——列为 L-0 ⑥ 探针，
+不能默认“debug 就有符号表”。
