@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <sys/stat.h>
 #include <cstring>
 #include <filesystem>
@@ -7542,6 +7543,105 @@ int main(int argc, char** argv) {
     restore_var("TIEDIRECT_RUNTIME_O", save_rt_o);
     restore_var("TIEDIRECT_RT_BUILTINS_A", save_rt_a);
     restore_var("TIEDIRECT_RUNTIME_C", save_rt_c);
+  }
+
+  // §33. D-INT-125 (d2): `.eh_frame_hdr` fde_count equals the real FDE
+  // count when the merged `.eh_frame` holds interior zero words.
+  // Two inputs, each with CIE + one FDE + a 4-byte zero terminator:
+  // the merge concatenates them (second input 8-aligned, so its CIE
+  // lands at merged offset 56 with zero padding between). The old §8
+  // walk over the merged bytes stopped at the first zero word and
+  // counted 1 FDE; the per-contributor walk counts both, and the hdr
+  // table carries both entries.
+  {
+    using namespace self_linker;
+    auto u32 = [](const std::vector<uint8_t>& b, size_t off) {
+      uint32_t v = 0;
+      for (int i = 0; i < 4; ++i)
+        v |= static_cast<uint32_t>(b[off + i]) << (i * 8);
+      return v;
+    };
+    auto make_text = [](const std::string& name) {
+      ElfSection t;
+      t.name = name;
+      t.type = kShtProgbits;
+      t.flags = kShfAlloc | kShfExecinstr;
+      t.align = 4;
+      t.data = {0xC0, 0x03, 0x5F, 0xD6,  // ret
+                0x1F, 0x20, 0x03, 0xD5};  // nop
+      return t;
+    };
+    auto make_eh = [](const std::string& text_sec) {
+      ElfSection eh;
+      eh.name = ".eh_frame";
+      eh.type = kShtProgbits;
+      eh.flags = kShfAlloc;
+      eh.align = 8;
+      eh.data = {
+          0x10, 0x00, 0x00, 0x00,  // CIE length 16
+          0x00, 0x00, 0x00, 0x00,  // CIE_id 0
+          0x01,                    // version 1
+          0x7a, 0x52, 0x00,        // augmentation "zR\0"
+          0x01,                    // code_align 1
+          0x78,                    // data_align -8
+          0x1e,                    // return_address_register 30
+          0x01,                    // augmentation length 1
+          0x1c,                    // FDE encoding: pcrel + sdata8
+          0x0c, 0x1f, 0x00,        // DW_CFA_def_cfa r31, 0
+          0x15, 0x00, 0x00, 0x00,  // FDE length 21
+          0x14, 0x00, 0x00, 0x00,  // CIE_pointer 20
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // initial_location
+          0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // address_range 16
+          0x00,                    // DW_CFA_nop
+          0x00, 0x00, 0x00, 0x00};  // zero terminator: every input ends in one
+      eh.relocs = {{28, kRelocPrel64, "", text_sec, 0}};
+      return eh;
+    };
+    LinkInput in;
+    in.objects = {
+        write_elf_object(
+            {make_text(".text.fn_a"), make_eh(".text.fn_a")},
+            {ElfSymbol{"fn_a", kStbGlobal, kSttFunc, ".text.fn_a", 0, 8}}),
+        write_elf_object(
+            {make_text(".text.fn_b"), make_eh(".text.fn_b")},
+            {ElfSymbol{"fn_b", kStbGlobal, kSttFunc, ".text.fn_b", 0, 8}})};
+    LinkResult lr;
+    Diagnostics ld;
+    Check(LinkObjects(in, &lr, &ld) && !ld.has_errors(),
+          "d2: link inputs (two .eh_frame contributors)");
+    WrittenSo so;
+    Diagnostics d;
+    SoWriterOptions opts;
+    Check(WriteSharedObject(lr, opts, &so, &d) && !d.has_errors(),
+          "d2: WriteSharedObject succeeds");
+    // Merged .eh_frame is 49 + 7 pad + 49 = 105 bytes; the two FDEs
+    // sit at merged offsets 20 and 76.
+    Check(so.fde_count == 2,
+          "d2: fde_count == 2 across the interior zero word");
+    uint64_t hdr_off = so.section_offsets[".eh_frame_hdr"];
+    uint64_t hdr_addr = so.section_addrs[".eh_frame_hdr"];
+    uint64_t eh_addr = so.section_addrs[".eh_frame"];
+    uint64_t text_addr = so.section_addrs[".text"];
+    Check(u32(so.bytes, hdr_off + 8) == 2,
+          "d2: .eh_frame_hdr count field == 2");
+    {
+      std::set<uint64_t> locs;
+      bool fdes_inside = true;
+      for (int i = 0; i < 2; ++i) {
+        int32_t loc = static_cast<int32_t>(u32(so.bytes, hdr_off + 12 + 8 * i));
+        int32_t fde =
+            static_cast<int32_t>(u32(so.bytes, hdr_off + 16 + 8 * i));
+        uint64_t loc_addr = hdr_addr + static_cast<uint64_t>(loc);
+        uint64_t fde_addr = hdr_addr + static_cast<uint64_t>(fde);
+        locs.insert(loc_addr);
+        if (fde_addr < eh_addr || fde_addr >= eh_addr + 105)
+          fdes_inside = false;
+      }
+      Check(locs.size() == 2 && locs.count(text_addr) != 0 &&
+                locs.count(text_addr + 8) != 0 && fdes_inside,
+            "d2: .eh_frame_hdr entries cover fn_a + fn_b, FDEs inside "
+            ".eh_frame");
+    }
   }
 
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);

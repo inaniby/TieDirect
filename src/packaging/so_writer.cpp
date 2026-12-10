@@ -558,18 +558,36 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
   // ---- 8. .eh_frame_hdr sizing: count FDEs in the merged .eh_frame
   // (walk length-prefixed CIE/FDE records; the initial_location values
   // are read back after patching, see §12).
+  // D-INT-125: the walk runs per contributing input section, not over
+  // the merged bytes. The merged .eh_frame concatenates its inputs
+  // with alignment padding between them, and each input ends in a
+  // 4-byte zero terminator (GC-rebuilt inputs have none) — so the
+  // merged bytes hold zero words mid-section (greeting: offset
+  // 11500, the FDE before it ends exactly there and the next input
+  // starts 8-aligned at 11504). The old walk over the merged bytes
+  // stopped (`len == 0 -> break`) at the first such word, so the
+  // trailing FDEs (the builtins tail cluster, incl.
+  // __init_cpu_features*) never reached .eh_frame_hdr: the hdr
+  // fde_count came out 4 short of the real FDE count. Walking each
+  // contributor's own bytes needs no guessing at the gaps: a zero
+  // word ends that contributor's records, and the next contributor
+  // starts at its recorded placed offset.
   std::vector<uint64_t> fde_offsets;  // offsets within .eh_frame
   const int eh_frame_idx = find_sec(".eh_frame");
   if (eh_frame_idx >= 0) {
-    const std::vector<uint8_t>& eh = secs[eh_frame_idx].bytes;
-    size_t o = 0;
-    while (o + 8 <= eh.size()) {
-      uint32_t len = Get32(eh, o);
-      if (len == 0 || len == 0xffffffffu) break;
-      if (o + 4 + len > eh.size()) break;  // malformed: stop, don't crash
-      uint32_t cie_id = Get32(eh, o + 4);
-      if (cie_id != 0) fde_offsets.push_back(o);
-      o += 4 + len;
+    for (size_t i = 0; i < link.sections.size(); ++i) {
+      if (placed[i].out != static_cast<size_t>(eh_frame_idx)) continue;
+      const std::vector<uint8_t>& eh = link.sections[i].bytes;
+      const uint64_t base = placed[i].offset;
+      size_t o = 0;
+      while (o + 8 <= eh.size()) {
+        uint32_t len = Get32(eh, o);
+        if (len == 0 || len == 0xffffffffu) break;
+        if (o + 4 + len > eh.size()) break;  // malformed: stop, don't crash
+        uint32_t cie_id = Get32(eh, o + 4);
+        if (cie_id != 0) fde_offsets.push_back(base + o);
+        o += 4 + len;
+      }
     }
   }
   const size_t fde_count = fde_offsets.size();
