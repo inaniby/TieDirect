@@ -30,6 +30,9 @@ TIECC = sys.argv[1] if len(sys.argv) > 1 else "tiecc"
 GREETING = os.path.join(REPO, "examples", "greeting")
 CODE_A_DEMO = os.path.join(REPO, "examples", "code-a-demo")
 BRIDGE_DEMO = os.path.join(REPO, "examples", "bridge-demo")
+BRIDGE2_DEMO = os.path.join(REPO, "examples", "bridge2-demo")
+TTS_DEMO = os.path.join(REPO, "examples", "tts-demo")
+OVERLAY_DEMO = os.path.join(REPO, "examples", "overlay-demo")
 D75_DEMO = os.path.join(REPO, "examples", "d75-demo")
 TASKGROUP_DEMO = os.path.join(REPO, "examples", "taskgroup-demo")
 NOTIFY_DEMO = os.path.join(REPO, "examples", "notify-demo")
@@ -610,7 +613,8 @@ def check_webview_demo(work):
 
 def check_carrier_templates_only_d75_diff():
     # E8 + D-75 H4 + S4-CF-N2/N3 + S4-CF-N4 + S4-DBG + D-INT-113 +
-    # D-INT-114 + D-INT-115 + D-INT-116 + D-INT-117 + S4-B2-4：载体模板
+    # D-INT-114 + D-INT-115 + D-INT-116 + D-INT-117 + S4-B2-4 +
+    # S4-E10：载体模板
     # 相对桥设计基线 a8203f8 的改动只允许 H4 的 D-75 唤醒接线与 CF-1
     # 的原生 onCreate 包装 + 改名扩展与 CF-4 的 (b) takeInputQueue +
     # dispatch 覆写与 S4-DBG 的统一 SurfaceView 缎带与 D-INT-113 的
@@ -618,7 +622,7 @@ def check_carrier_templates_only_d75_diff():
     # D-INT-114 补轮的 dispatch 极性注释订正（只改注释、不改码元）与
     # D-INT-115 的 dispatch 改 if-eqz + 缎带 translation/_sv +
     # dispatch 探针 + 探针 debug_build 门控补（正式版不调探针）
-    # ——carrier_templates.cpp 净增 1468 行、删 662 行（190/4 是 D-75
+    # ——carrier_templates.cpp 净增 1473 行、删 662 行（190/4 是 D-75
     # + CF-1 + CF-4，余 515/660 是 S4-DBG 的 Dialog 版改 SurfaceView
     # 版 443/648 + D-INT-113 4/1 + D-INT-114 43/2 + D-INT-114 补轮
     # 注释订正 7/3 + D-INT-115 18/6，另 S4-SF 的系统字体轮 731/-4
@@ -641,7 +645,8 @@ def check_carrier_templates_only_d75_diff():
     # nativeOnUiResume / __td_ui_handler / build_d75_run）与两处
     # CF-1 标识（takeSurface / build_native_on_create）与两处
     # S4-DBG 标识（setupDebugSurface / SurfaceHolder$Callback）与一处
-    # S4-B2-4 标识（B2-4）。
+    # S4-B2-4 标识（B2-4）与一处 S4-E10 标识
+    # （bridge_next_activity_result）。
     # 桥本身仍是 DEX 零改动（其 native 方法集对照见 check_bridge_demo
     # 的基线比较）；模板再有任何改动都须先有意识地更新本 pin
     # （只读 git diff，不改工作树）。
@@ -652,7 +657,7 @@ def check_carrier_templates_only_d75_diff():
         timeout=60)
     if p.returncode != 0:
         return fail(f"载体模板基线 diff 执行失败：{p.stderr.strip()}")
-    want = ("1468\t662\tsrc/backend-dex/carrier_templates.cpp\n"
+    want = ("1473\t662\tsrc/backend-dex/carrier_templates.cpp\n"
             "1\t1\tsrc/backend-dex/carrier_templates.h\n"
             "1\t1\tsrc/backend-dex/dex_backend.h\n"
             "1\t1\tsrc/backend-dex/dex_emit.cpp\n"
@@ -671,8 +676,9 @@ def check_carrier_templates_only_d75_diff():
                     f" debug_build 门控补 + D-INT-116 的 drawDebugPanel"
                     f" 标题段 float 临时值改走 v4 + 校验项 145 + D-INT-117"
                     f" 的 drawDebugPanel 5 处截断修法 + 校验项 146 + S4-B2-4"
-                    f" 的 $code/合成类纯原生字段 fail-closed"
-                    f"（应为 1468 增 662 删 carrier_templates.cpp、"
+                    f" 的 $code/合成类纯原生字段 fail-closed + S4-E10"
+                    f" 的组合发起触发"
+                    f"（应为 1473 增 662 删 carrier_templates.cpp、"
                     f"各 1 增 1 删 carrier_templates.h/dex_backend.h/"
                     f"dex_emit.cpp、1651 增 3 删 dex_verify.cpp、9 增 0 删 "
                     f"ir_to_dalvik.cpp、21 增 3 删 synth_classes.cpp）：\n{p.stdout}")
@@ -708,6 +714,10 @@ def check_carrier_templates_only_d75_diff():
         if marker not in p.stdout:
             return fail(f"载体模板 diff 缺 S4-B2-4 标识 {marker}：不是 "
                         f"S4-B2-4 $code/合成类纯原生字段 fail-closed 改动")
+    for marker in ("bridge_next_activity_result",):
+        if marker not in p.stdout:
+            return fail(f"载体模板 diff 缺 S4-E10 标识 {marker}：不是 "
+                        f"S4-E10 组合发起触发改动")
     print(f"载体模板：相对桥设计基线 {BRIDGE_BASELINE_REF} 仅 H4 的 "
           f"D-75 接线（53 增 0 删）+ CF-1 的原生 onCreate 包装与改名"
           f"扩展（carrier_templates.cpp 81 增 2 删、synth_classes.cpp "
@@ -904,6 +914,209 @@ def check_bridge_demo(work):
           f"（含 nativeOnTaskEvent，无 td_bridge/nativeOnBridge，相对 "
           f"webview-demo + permission-demo 并集基线无新增 native 方法）;"
           f"apksigner v2/v3 true；.so：{so}")
+    return 0
+
+
+def check_bridge2_demo(work):
+    # 桥第二批 B2-E8（设计 §15 E8 行）：DEX 侧零改动验证——第二批的
+    # 4 个新方法 + 10 个超时重载 + 3 个新结果类全是原生侧 / stdlib
+    # 声明，不新增 DEX 方法、不改载体模板（B2-E2 的 needs_activity
+    # 触发改动只改何时建 Activity 载体，不改模板本身；模板 pin 见
+    # check_carrier_templates_only_d75_diff，B2-E8 不动它）。
+    # 断言与 check_bridge_demo 同款：build-apk --carrier activity
+    # 退出 0；APK 存在且 verify-apk 通过；apksigner v2/v3 均为 true；
+    # DEX 字符串表与方法表不含任何桥相关名（BRIDGE_FORBIDDEN 反向
+    # 断言）；DEX 的 native 方法集相对四演示并集基线无新增；
+    # nativeOnTaskEvent（C13 既有入口）须在场。
+    # 基线四演示（E8-FIX 同款推理再推一格）：bridge2-demo 为覆盖
+    # V-E10/V-E13 在创建完毕建 TextToSpeech + TieDirectTtsInitListener，
+    # 该引用触发第 3 段 W6 的 TTS 监听器转发方法 nativeOnTtsInit
+    # (JI)V——任一建 TTS 监听器的演示都会相对“webview + permission”
+    # 基线多出这一个 W6 转发方法，不是桥新增的入口。B2-E10 接线后
+    # bridge2-demo 又在第 2 步懒建悬浮窗（TieDirectOverlayListener），
+    # 同理触发 W6 的悬浮窗监听器转发方法 nativeOnOverlayTouch
+    # (JLandroid/view/View;Landroid/view/MotionEvent;)Z——任一建悬
+    # 浮窗监听器的演示都会多出这一个 W6 转发方法，也不是桥新增的入
+    # 口。故基线取 webview-demo（Activity/WebView 路径）与
+    # permission-demo（广播接收器路径）与 tts-demo（TTS 监听器路径）
+    # 与 overlay-demo（悬浮窗监听器路径）四演示 native 方法集的并
+    # 集：桥真正新增的 native 方法不会在任一不含桥的演示里出现，仍
+    # 会被本断言捕获。比较键取 (方法名, 原型)，不取声明类。
+    # tts-demo 按默认载体构建（与 permission-demo 基线同款）：基线只
+    # 取其 DEX 的 native 方法集，载体差异不影响 (方法名, 原型) 键。
+    # overlay-demo 同款（默认载体）。
+    print("=== 桥接演示二工程（DEX 零改动验证，B2-E8）===")
+    jar = find_android_jar()
+    if not jar:
+        print("E2E BLOCKED：找不到平台 android.jar（TIECC_ANDROID_JAR / "
+              "ANDROID_HOME / 内置回退均无），bridge2-demo 未执行。")
+        return 2
+    signer = find_apksigner()
+    if not signer:
+        print("E2E BLOCKED：找不到 apksigner（TIECC_APKSIGNER / 内置回退"
+              "均无），bridge2-demo 的签名验证未执行。")
+        return 2
+    out_dir = os.path.join(work, "bridge2-out")
+    env = dict(os.environ)
+    env.setdefault("TIECC_STDLIB", os.path.join(REPO, "stdlib"))
+    env.setdefault("TIEDIRECT_RUNTIME_C",
+                  os.path.join(REPO, "src", "runtime", "td_runtime.c"))
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", BRIDGE2_DEMO, "--out", out_dir,
+         "--android-jar", jar, "--carrier", "activity"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300, env=env)
+    print("--- bridge2-demo build-apk stdout ---")
+    print(p.stdout, end="")
+    print("--- bridge2-demo build-apk stderr ---")
+    print(p.stderr, end="")
+    if p.returncode != 0:
+        return fail(f"bridge2-demo build-apk 退出码 {p.returncode}")
+    apk = os.path.join(out_dir, "桥接演示二.apk")
+    if not os.path.isfile(apk):
+        return fail(f"bridge2-demo APK 不存在：{apk}")
+    size = os.path.getsize(apk)
+    sha = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+    print(f"bridge2-demo APK：{apk}（{size} 字节，SHA-256 {sha}）")
+    p = subprocess.run([TIECC, "verify-apk", apk],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    print("--- bridge2-demo verify-apk ---")
+    print(p.stdout, end="")
+    if p.returncode != 0:
+        return fail(f"bridge2-demo verify-apk 退出码 {p.returncode}")
+    p = subprocess.run([signer, "verify", "--verbose",
+                        "--min-sdk-version", "26", apk],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=120)
+    print("--- bridge2-demo apksigner verify ---")
+    print(p.stdout, end="")
+    print(p.stderr, end="")
+    if p.returncode != 0:
+        return fail(f"bridge2-demo apksigner 退出码 {p.returncode}")
+    if "Verifies" not in p.stdout:
+        return fail("bridge2-demo apksigner 未报 Verifies：\n" + p.stdout)
+    for scheme in ("Verified using v2 scheme (APK Signature Scheme v2): "
+                   "true",
+                   "Verified using v3 scheme (APK Signature Scheme v3): "
+                   "true"):
+        if scheme not in p.stdout:
+            return fail(f"bridge2-demo apksigner {scheme} 未满足：\n"
+                        f"{p.stdout}")
+    try:
+        z = zipfile.ZipFile(apk)
+        names = z.namelist()
+        dex_bytes = z.read("classes.dex")
+    except Exception as e:
+        return fail(f"bridge2-demo APK 读失败：{e}")
+    if "classes.dex" not in names:
+        return fail(f"bridge2-demo APK 缺 classes.dex：{names}")
+    so = [n for n in names if n.startswith("lib/arm64-v8a/") and
+          n.endswith(".so")]
+    if not so:
+        return fail(f"bridge2-demo APK 缺 .so：{names}")
+    if "AndroidManifest.xml" not in names:
+        return fail(f"bridge2-demo APK 缺 AndroidManifest.xml：{names}")
+    strs = dex_strings(dex_bytes)
+    for bad in BRIDGE_FORBIDDEN:
+        if any(bad in s for s in strs):
+            return fail(f"bridge2-demo DEX 字符串表含 {bad}：桥不得新增 "
+                        f"DEX 标识")
+    table = dex_method_table(dex_bytes)
+    if not table:
+        return fail("bridge2-demo DEX 方法表为空：方法表解析异常")
+    method_names = [n for (_c, n, _p, _f) in table]
+    neg = find_forbidden_methods(method_names,
+                                 BRIDGE_FORBIDDEN + ("onCreate",))
+    if "onCreate" not in neg:
+        return fail("负面对照未触发：方法表扫描未发现 onCreate，B2-E8 检查"
+                    "不敏感")
+    print(f"负面对照：forbidden+onCreate 命中 {neg}（预期命中，检查敏感）")
+    hits = find_forbidden_methods(method_names, BRIDGE_FORBIDDEN)
+    if hits:
+        return fail(f"bridge2-demo DEX 方法表含桥相关方法：{hits}")
+    native = {(n, pr) for (_c, n, pr, fl) in table if fl & ACC_NATIVE}
+    if "nativeOnTaskEvent" not in {n for (n, _p) in native}:
+        return fail("bridge2-demo DEX 未找到 nativeOnTaskEvent：native 方法"
+                    "解析异常或载体缺 C13 入口")
+    webview_apk = os.path.join(work, "webview-out", "网页演示.apk")
+    if not os.path.isfile(webview_apk):
+        return fail(f"基线 webview-demo APK 不存在：{webview_apk}")
+    try:
+        wdex = zipfile.ZipFile(webview_apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"基线 webview-demo APK 读失败：{e}")
+    wnative = {(n, pr) for (_c, n, pr, fl) in dex_method_table(wdex)
+               if fl & ACC_NATIVE}
+    perm_out = os.path.join(work, "permission-out")
+    perm_apk = os.path.join(perm_out, "权限演示.apk")
+    if not os.path.isfile(perm_apk):
+        p = subprocess.run(
+            [TIECC, "build-apk", "--project", PERMISSION_DEMO, "--out",
+             perm_out, "--android-jar", jar],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=300, env=env)
+        if p.returncode != 0:
+            return fail(f"基线 permission-demo build-apk 退出码 "
+                        f"{p.returncode}")
+        if not os.path.isfile(perm_apk):
+            return fail(f"基线 permission-demo APK 不存在：{perm_apk}")
+    try:
+        pdex = zipfile.ZipFile(perm_apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"基线 permission-demo APK 读失败：{e}")
+    pnative = {(n, pr) for (_c, n, pr, fl) in dex_method_table(pdex)
+               if fl & ACC_NATIVE}
+    tts_out = os.path.join(work, "tts-out")
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", TTS_DEMO, "--out",
+         tts_out, "--android-jar", jar],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300, env=env)
+    if p.returncode != 0:
+        return fail(f"基线 tts-demo build-apk 退出码 {p.returncode}")
+    tts_apk = os.path.join(tts_out, "语音演示.apk")
+    if not os.path.isfile(tts_apk):
+        return fail(f"基线 tts-demo APK 不存在：{tts_apk}")
+    try:
+        tdex = zipfile.ZipFile(tts_apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"基线 tts-demo APK 读失败：{e}")
+    tnative = {(n, pr) for (_c, n, pr, fl) in dex_method_table(tdex)
+               if fl & ACC_NATIVE}
+    overlay_out = os.path.join(work, "overlay-out")
+    p = subprocess.run(
+        [TIECC, "build-apk", "--project", OVERLAY_DEMO, "--out",
+         overlay_out, "--android-jar", jar],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=300, env=env)
+    if p.returncode != 0:
+        return fail(f"基线 overlay-demo build-apk 退出码 {p.returncode}")
+    overlay_apk = os.path.join(overlay_out, "悬浮演示.apk")
+    if not os.path.isfile(overlay_apk):
+        return fail(f"基线 overlay-demo APK 不存在：{overlay_apk}")
+    try:
+        odex = zipfile.ZipFile(overlay_apk).read("classes.dex")
+    except Exception as e:
+        return fail(f"基线 overlay-demo APK 读失败：{e}")
+    onative = {(n, pr) for (_c, n, pr, fl) in dex_method_table(odex)
+               if fl & ACC_NATIVE}
+    baseline = wnative | pnative | tnative | onative
+    extra = sorted(native - baseline)
+    if extra:
+        return fail("bridge2-demo DEX 相对 webview-demo + permission-demo "
+                    f"+ tts-demo + overlay-demo 并集基线新增 native 方法：{extra}")
+    control = sorted((native | {("nativeOnBridgeFake", "(J)V")})
+                     - baseline)
+    if ("nativeOnBridgeFake", "(J)V") not in control:
+        return fail("负面对照未触发：并集基线比较未发现注入的假 native "
+                    "方法，B2-E8 后的检查不敏感")
+    print(f"负面对照：注入 nativeOnBridgeFake 后基线比较命中 {control}"
+          f"（预期命中，检查敏感）")
+    print(f"bridge2-demo DEX：{len(table)} 个方法，native {len(native)} 个"
+          f"（含 nativeOnTaskEvent，无 td_bridge/nativeOnBridge，相对 "
+          f"webview-demo + permission-demo + tts-demo + overlay-demo 并集基线无新增 "
+          f"native 方法）;apksigner v2/v3 true；.so：{so}")
     return 0
 
 
@@ -1996,6 +2209,9 @@ def main():
     if rc != 0:
         return rc
     rc = check_bridge_demo(work)
+    if rc != 0:
+        return rc
+    rc = check_bridge2_demo(work)
     if rc != 0:
         return rc
     rc = check_d75_ui_resume_wiring(work)

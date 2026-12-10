@@ -4457,6 +4457,27 @@ const Type* Sema::check_field_access(FieldAccessExpr& e, Ctx& ctx) {
   return expr_type(&e);
 }
 
+// B2-E10：从表达式读整数字面量值——声明里的默认 -1 解析为
+// UnaryExpr("-", IntLiteral(1))，不是 IntLiteral(-1)；请求码
+// 校验（TD-F-516）只认 IntLiteral 时，省略请求码的调用（默认 -1）
+// 会误报。显式 -1 与变量/表达式仍按原规则处理：只有字面量 -1
+// 或 0–65535 的字面量才通过。
+static std::optional<long long> int_literal_value(const AstExpr* e) {
+  if (e == nullptr) return std::nullopt;
+  if (const auto* lit = dynamic_cast<const IntLiteral*>(e)) {
+    return lit->value;
+  }
+  if (const auto* un = dynamic_cast<const UnaryExpr*>(e)) {
+    if (!un->is_postfix && un->op == "-") {
+      if (const auto* inner =
+              dynamic_cast<const IntLiteral*>(un->operand)) {
+        return -inner->value;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
   if (e.callee == nullptr) return nullptr;
   // 第 4 阶段 C9 (D-68)：取走外层期望类型（供本次重载决议用）并清掉——
@@ -4749,6 +4770,14 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
           // 第 4 阶段 B1-3：语音朗读停止的桥方法（设计稿 §4；D-83）
           // → td_bridge_next_tts_stop（事件 19 号，结果即话语编号文本）。
           {"下一次语音朗读停止", "td_bridge_next_tts_stop"},
+          // 桥第二批（设计稿 stage4/STAGE4-BRIDGE-BATCH2-DESIGN.md
+          // §3.1；S4-E10/E12/E13/E14）：4 个新桥方法。超时重载与无超时
+          // 形态同名同入口，IR 段按签名里的“超时”形参拆 deadline
+          // （见 src/ir/ir_builder.cpp 的桥分支）。
+          {"下一次获得返回数据", "td_bridge_next_activity_result"},
+          {"下一次悬浮窗触摸", "td_bridge_next_overlay_touch"},
+          {"下一次语音合成就绪", "td_bridge_next_tts_ready"},
+          {"下一次网页加载进度", "td_bridge_next_page_progress"},
       };
       for (const auto& kv : kBridgeBuiltins)
         if (method_name == kv.first) builtin = kv.second;
@@ -4791,15 +4820,18 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
           int code = -1;
           bool code_ok = false;
           if (e.filled_args.size() > 1 && e.filled_args[1] != nullptr) {
-            if (const auto* lit =
-                    dynamic_cast<const IntLiteral*>(e.filled_args[1])) {
-              if (lit->value == -1) {
+            // B2-E10：默认 -1 是 UnaryExpr("-", 1)，须经
+            // int_literal_value 读值（只认 IntLiteral 时省略调用误报）。
+            std::optional<long long> v =
+                int_literal_value(e.filled_args[1]);
+            if (v.has_value()) {
+              if (*v == -1) {
                 code = next_activity_request_code_++;
                 if (next_activity_request_code_ > 65535)
                   next_activity_request_code_ = 1;
                 code_ok = true;
-              } else if (lit->value >= 0 && lit->value <= 65535) {
-                code = static_cast<int>(lit->value);
+              } else if (*v >= 0 && *v <= 65535) {
+                code = static_cast<int>(*v);
                 code_ok = true;
               }
             }
@@ -4817,6 +4849,62 @@ const Type* Sema::check_call(CallExpr& e, Ctx& ctx) {
           // [接收者, 显式实参..., 事件号, 请求码] 拼操作数，filled_args
           // 里的用户实参须去掉，否则 IR 会把它当成第二个显式实参。
           e.filled_args.pop_back();
+        } else if (method_name == "下一次获得返回数据") {
+          e.builtin_event_no =
+              table_.event_number_in_chain(recv_cls, "获得返回数据");
+          // 请求码规则与 启动活动并等待返回 相同（桥第二批设计 §5；
+          // TD-F-516）：filled_args[1]（省略时已填默认 -1）须为 -1 或
+          // 0–65535 的整数字面量。不同点：不 pop——IR 的桥分支按
+          // [接收者, 显式实参..., deadline_ms] 拼操作数，请求码须留在
+          // filled_args 里作显式实参（C 签名
+          // td_bridge_next_activity_result(handle, intent, request_code,
+          // deadline_ms)，事件号不传、入口即知事件 3 号）；-1 分配出的
+          // 确定码写回一个合成 IntLiteral（仿默认填充的写法：建字面量
+          // → check_expr → check_assignable）。
+          int code = -1;
+          bool code_ok = false;
+          if (e.filled_args.size() > 1 && e.filled_args[1] != nullptr) {
+            // B2-E10：默认 -1 是 UnaryExpr("-", 1)，须经
+            // int_literal_value 读值（只认 IntLiteral 时省略调用误报）。
+            std::optional<long long> v =
+                int_literal_value(e.filled_args[1]);
+            if (v.has_value()) {
+              if (*v == -1) {
+                code = next_activity_request_code_++;
+                if (next_activity_request_code_ > 65535)
+                  next_activity_request_code_ = 1;
+                code_ok = true;
+              } else if (*v >= 0 && *v <= 65535) {
+                code = static_cast<int>(*v);
+                code_ok = true;
+              }
+            }
+          }
+          if (!code_ok) {
+            diags_.error(
+                "TD-F-516",
+                "下一次获得返回数据的请求码须为 0–65535 的整数字面量"
+                "（-1 表示由编译器分配）",
+                e.range, ctx.file_path);
+            return nullptr;
+          }
+          e.builtin_request_code = code;
+          auto* code_lit = arena_.make<IntLiteral>();
+          code_lit->text = std::to_string(code);
+          code_lit->value = code;
+          code_lit->is_long = false;
+          code_lit->range = e.range;
+          const Type* code_type = check_expr(code_lit, ctx);
+          if (code_type != nullptr) {
+            std::optional<Conversion> conv = checker_.check_assignable(
+                code_type, callee->signature.params[1].type, e.range,
+                ctx.file_path);
+            if (conv.has_value()) {
+              code_lit->conversion_step = static_cast<int>(conv->step);
+              set_expr_converter(code_lit, conv->converter);
+            }
+          }
+          e.filled_args[1] = code_lit;
         }
         // 注销广播接收器与发送广播不带事件号/请求码：前者运行时按
         // 动作名查表，后者无事件可等、动作随显式实参走。

@@ -95,6 +95,12 @@ ALLOWED_UNDEFINED = {
     "__errno_location", "__getauxval",
     "pthread_cond_broadcast", "pthread_cond_destroy",
     "pthread_cond_init", "pthread_cond_signal", "pthread_cond_wait",
+    # 桥第二批 B2-E6：超时计时器（条件变量 + CLOCK_MONOTONIC；
+    # pthread_condattr_setclock 设单调钟、pthread_cond_timedwait
+    # 等最早 deadline；与上列同款——pthread 在 glibc >= 2.34 与
+    # bionic 里均在 libc 内，无须 -lpthread）。
+    "pthread_cond_timedwait", "pthread_condattr_destroy",
+    "pthread_condattr_init", "pthread_condattr_setclock",
     "pthread_create", "pthread_detach", "pthread_join",
     "pthread_mutex_destroy", "pthread_mutex_init", "pthread_mutex_lock",
     "pthread_mutex_unlock", "pthread_self",

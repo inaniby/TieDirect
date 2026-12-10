@@ -4683,6 +4683,56 @@ void test_bridge_next_lowering_passes_receiver() {
   add_bridge("下一次网页加载完毕", {}, coro_task_tref(b, "文本"));
   // 第 4 阶段 B1-3：语音朗读停止的桥方法（结果即话语编号文本）。
   add_bridge("下一次语音朗读停止", {}, coro_task_tref(b, "文本"));
+  // 桥第二批（设计 §3.1/§3.3）：4 个新桥方法 + 超时重载（超时形参恒
+  // 为最后形参、无默认值；组合方法的请求码默认 -1）。
+  add_bridge("下一次获得返回数据",
+             std::vector<Param>{
+                 b.param("意图", b.tref("Intent")),
+                 b.param("请求码", b.tref("整数"), b.lit(-1))},
+             coro_task_tref(b, "返回数据结果"));
+  add_bridge("下一次获得返回数据",
+             std::vector<Param>{
+                 b.param("意图", b.tref("Intent")),
+                 b.param("请求码", b.tref("整数"), b.lit(-1)),
+                 b.param("超时", b.tref("整数"))},
+             coro_task_tref(b, "返回数据结果"));
+  add_bridge("下一次悬浮窗触摸", {}, coro_task_tref(b, "悬浮窗触摸结果"));
+  add_bridge("下一次悬浮窗触摸",
+             std::vector<Param>{b.param("超时", b.tref("整数"))},
+             coro_task_tref(b, "悬浮窗触摸结果"));
+  add_bridge("下一次语音合成就绪", {}, coro_task_tref(b, "整数"));
+  add_bridge("下一次语音合成就绪",
+             std::vector<Param>{b.param("超时", b.tref("整数"))},
+             coro_task_tref(b, "整数"));
+  add_bridge("下一次网页加载进度",
+             std::vector<Param>{b.param("目标进度", b.tref("整数"))},
+             coro_task_tref(b, "网页加载进度"));
+  add_bridge("下一次网页加载进度",
+             std::vector<Param>{
+                 b.param("目标进度", b.tref("整数")),
+                 b.param("超时", b.tref("整数"))},
+             coro_task_tref(b, "网页加载进度"));
+  // 旧桥方法的超时重载（同名；IR 段按签名里的“超时”形参拆 deadline）。
+  add_bridge("下一次按键按下",
+             std::vector<Param>{b.param("超时", b.tref("整数"))},
+             coro_task_tref(b, "整数"));
+  add_bridge("下一次按键抬起",
+             std::vector<Param>{b.param("超时", b.tref("整数"))},
+             coro_task_tref(b, "整数"));
+  add_bridge("下一次触摸按下",
+             std::vector<Param>{b.param("超时", b.tref("整数"))},
+             coro_task_tref(b, "触摸结果"));
+  add_bridge("下一次触摸抬起",
+             std::vector<Param>{b.param("超时", b.tref("整数"))},
+             coro_task_tref(b, "触摸结果"));
+  add_bridge("下一次广播",
+             std::vector<Param>{
+                 b.param("动作", b.tref("文本")),
+                 b.param("超时", b.tref("整数"))},
+             coro_task_tref(b, "广播结果"));
+  add_bridge("下一次网页加载完毕",
+             std::vector<Param>{b.param("超时", b.tref("整数"))},
+             coro_task_tref(b, "文本"));
   cu_lib->classes.push_back(act);
   ClassDecl* touch = b.klass("触摸结果");
   touch->members.push_back(b.var_decl("x", b.tref("整数")));
@@ -4692,6 +4742,21 @@ void test_bridge_next_lowering_passes_receiver() {
   bc->members.push_back(b.var_decl("动作", b.tref("文本")));
   bc->members.push_back(b.var_decl("意图", b.tref("Intent")));
   cu_lib->classes.push_back(bc);
+  ClassDecl* ar = b.klass("返回数据结果");
+  ar->members.push_back(b.var_decl("请求码", b.tref("整数")));
+  ar->members.push_back(b.var_decl("结果码", b.tref("整数")));
+  ar->members.push_back(b.var_decl("数据", b.tref("文本")));
+  ar->members.push_back(b.var_decl("意图", b.tref("Intent")));
+  cu_lib->classes.push_back(ar);
+  ClassDecl* ov = b.klass("悬浮窗触摸结果");
+  ov->members.push_back(b.var_decl("动作", b.tref("整数")));
+  ov->members.push_back(b.var_decl("x", b.tref("整数")));
+  ov->members.push_back(b.var_decl("y", b.tref("整数")));
+  cu_lib->classes.push_back(ov);
+  ClassDecl* pr = b.klass("网页加载进度");
+  pr->members.push_back(b.var_decl("网址", b.tref("文本")));
+  pr->members.push_back(b.var_decl("进度", b.tref("整数")));
+  cu_lib->classes.push_back(pr);
   cu_lib->classes.push_back(coro_task_class_decl(b));
 
   AstCompilationUnit* cu = b.unit("示例.演示");
@@ -4718,6 +4783,35 @@ void test_bridge_next_lowering_passes_receiver() {
                              b.call(nullptr, "下一次网页加载完毕", {})));
   fbody.push_back(b.var_decl("t7", coro_task_tref(b, "文本"),
                              b.call(nullptr, "下一次语音朗读停止", {})));
+  // 桥第二批：4 个新桥方法各两种形态（无超时 / 超时重载）+ 组合方法的
+  // 三种请求码形态（省略分配、显式、显式 + 超时）。新调用只存任务变量、
+  // 不等待，故不改变状态机段数（仍 2 段、1 次挂起）。
+  fbody.push_back(b.var_decl("意", b.tref("Intent")));
+  fbody.push_back(b.var_decl("u0", coro_task_tref(b, "返回数据结果"),
+                             b.call(nullptr, "下一次获得返回数据",
+                                    {b.ident("意")})));
+  fbody.push_back(b.var_decl("u1", coro_task_tref(b, "返回数据结果"),
+                             b.call(nullptr, "下一次获得返回数据",
+                                    {b.ident("意"), b.lit(7)})));
+  fbody.push_back(b.var_decl("u2", coro_task_tref(b, "返回数据结果"),
+                             b.call(nullptr, "下一次获得返回数据",
+                                    {b.ident("意"), b.lit(7), b.lit(5000)})));
+  fbody.push_back(b.var_decl("v0", coro_task_tref(b, "悬浮窗触摸结果"),
+                             b.call(nullptr, "下一次悬浮窗触摸", {})));
+  fbody.push_back(b.var_decl("v1", coro_task_tref(b, "悬浮窗触摸结果"),
+                             b.call(nullptr, "下一次悬浮窗触摸",
+                                    {b.lit(5000)})));
+  fbody.push_back(b.var_decl("w0", coro_task_tref(b, "整数"),
+                             b.call(nullptr, "下一次语音合成就绪", {})));
+  fbody.push_back(b.var_decl("w1", coro_task_tref(b, "整数"),
+                             b.call(nullptr, "下一次语音合成就绪",
+                                    {b.lit(5000)})));
+  fbody.push_back(b.var_decl("x0", coro_task_tref(b, "网页加载进度"),
+                             b.call(nullptr, "下一次网页加载进度",
+                                    {b.lit(50)})));
+  fbody.push_back(b.var_decl("x1", coro_task_tref(b, "网页加载进度"),
+                             b.call(nullptr, "下一次网页加载进度",
+                                    {b.lit(50), b.lit(5000)})));
   fbody.push_back(b.var_decl("码", b.tref("整数"),
                              coro_await(b, b.ident("t1"))));
   fbody.push_back(b.ret());
@@ -4730,18 +4824,20 @@ void test_bridge_next_lowering_passes_receiver() {
                                  bindings);
   check(r.ok && r.verified, "bridge_next_receiver_pipeline", r.detail);
   if (!r.ok) return;
-  // 7 个 CallBuiltin td_bridge_next_*：无参桥操作数恰为 [接收者]，
-  // 广播为 [接收者, 动作]（动作仍按文本传，sema 已做类型检查）；
-  // 首个实参须为接收者句柄（类类型值，非整型常量/空/字面量），且
-  // 不带事件号/请求码隐藏实参（入口即知事件号，设计稿 §3.3）。
+  // 7 个 CallBuiltin td_bridge_next_*：无参桥操作数恰为 [接收者,
+  // deadline_ms]，广播为 [接收者, 动作, deadline_ms]（动作仍按文本传，
+  // sema 已做类型检查）；末尾的 deadline_ms 是桥第二批 E2 加的操作数
+  // （无超时形态为 const 0，超时重载为超时实参值；入口即知事件号，
+  // 设计稿 §3.3）；首个实参须为接收者句柄（类类型值，非整型常量/
+  // 空/字面量），且不带事件号/请求码隐藏实参。
   static const std::pair<const char*, size_t> kExpected[] = {
-      {"td_bridge_next_key_down", 1},
-      {"td_bridge_next_key_up", 1},
-      {"td_bridge_next_touch_down", 1},
-      {"td_bridge_next_touch_up", 1},
-      {"td_bridge_next_broadcast", 2},
-      {"td_bridge_next_page_finished", 1},
-      {"td_bridge_next_tts_stop", 1},
+      {"td_bridge_next_key_down", 2},
+      {"td_bridge_next_key_up", 2},
+      {"td_bridge_next_touch_down", 2},
+      {"td_bridge_next_touch_up", 2},
+      {"td_bridge_next_broadcast", 3},
+      {"td_bridge_next_page_finished", 2},
+      {"td_bridge_next_tts_stop", 2},
   };
   int seen[7] = {0, 0, 0, 0, 0, 0, 0};
   for (const IrFunction& fn : r.module->functions) {
@@ -4774,10 +4870,14 @@ void test_bridge_next_lowering_passes_receiver() {
                 std::string("bridge_next_") + kExpected[i].first +
                     "_result_is_task");
           if (in.symbol == "td_bridge_next_broadcast" &&
-              in.operands.size() == 2) {
+              in.operands.size() == 3) {
             // 动作参数仍按文本透传（td_string_from_utf8 产出的文本值）。
             check(in.operands[1].type.kind == IrTypeKind::Text,
                   "bridge_next_broadcast_action_is_text");
+            // 末尾 deadline_ms：无超时形态为 const 0。
+            check(in.operands[2].kind == IrValue::Kind::ConstInt &&
+                      in.operands[2].int_value == 0,
+                  "bridge_next_broadcast_deadline_zero");
           }
         }
       }
@@ -4788,6 +4888,91 @@ void test_bridge_next_lowering_passes_receiver() {
           std::string("bridge_next_") + kExpected[i].first + "_seen",
           "got " + std::to_string(seen[i]));
   }
+  // 桥第二批：4 个新桥入口的操作数与末尾 deadline_ms 值。
+  // 组合方法：[接收者, 意图, 请求码, deadline_ms]（4 个）；悬浮窗触摸
+  // 与语音合成就绪：[接收者, deadline_ms]（2 个）；网页加载进度：
+  // [接收者, 目标进度, deadline_ms]（3 个）。无超时形态 deadline 为
+  // const 0，超时重载为超时实参值；组合的请求码：省略时按调用点分配
+  // 为 1（本管线内首个组合调用），显式码原样采用。
+  struct Batch2Seen {
+    int count = 0;
+    std::vector<int64_t> codes;      // 组合方法的请求码（其余为空）
+    std::vector<int64_t> deadlines;  // 末尾 deadline_ms
+    std::vector<size_t> op_counts;
+  };
+  std::map<std::string, Batch2Seen> b2;
+  auto const_int_at = [](const IrInstruction& in, size_t i,
+                         int64_t* out) {
+    if (i >= in.operands.size()) return false;
+    if (in.operands[i].kind != IrValue::Kind::ConstInt) return false;
+    *out = in.operands[i].int_value;
+    return true;
+  };
+  for (const IrFunction& fn : r.module->functions) {
+    for (const IrBasicBlock& bb : fn.blocks) {
+      for (const IrInstruction& in : bb.instructions) {
+        if (in.op != IrOp::CallBuiltin) continue;
+        if (in.symbol == "td_bridge_next_activity_result" ||
+            in.symbol == "td_bridge_next_overlay_touch" ||
+            in.symbol == "td_bridge_next_tts_ready" ||
+            in.symbol == "td_bridge_next_page_progress") {
+          Batch2Seen& s = b2[in.symbol];
+          ++s.count;
+          s.op_counts.push_back(in.operands.size());
+          int64_t v = -1;
+          if (in.symbol == "td_bridge_next_activity_result" &&
+              const_int_at(in, 2, &v))
+            s.codes.push_back(v);
+          if (!in.operands.empty() &&
+              const_int_at(in, in.operands.size() - 1, &v))
+            s.deadlines.push_back(v);
+          check(in.result.type.kind == IrTypeKind::Task,
+                std::string("bridge_batch2_") + in.symbol +
+                    "_result_is_task");
+        }
+      }
+    }
+  }
+  const Batch2Seen& ar_seen = b2["td_bridge_next_activity_result"];
+  check(ar_seen.count == 3, "bridge_batch2_activity_result_seen",
+        "got " + std::to_string(ar_seen.count));
+  check(ar_seen.op_counts ==
+            std::vector<size_t>({4, 4, 4}),
+        "bridge_batch2_activity_result_operands",
+        "combo operands are not [recv, intent, code, deadline]");
+  check(ar_seen.codes == std::vector<int64_t>({1, 7, 7}),
+        "bridge_batch2_activity_result_codes",
+        "request codes are not [1, 7, 7]");
+  check(ar_seen.deadlines == std::vector<int64_t>({0, 0, 5000}),
+        "bridge_batch2_activity_result_deadlines",
+        "deadlines are not [0, 0, 5000]");
+  const Batch2Seen& ov_seen = b2["td_bridge_next_overlay_touch"];
+  check(ov_seen.count == 2, "bridge_batch2_overlay_touch_seen",
+        "got " + std::to_string(ov_seen.count));
+  check(ov_seen.op_counts == std::vector<size_t>({2, 2}),
+        "bridge_batch2_overlay_touch_operands",
+        "overlay operands are not [recv, deadline]");
+  check(ov_seen.deadlines == std::vector<int64_t>({0, 5000}),
+        "bridge_batch2_overlay_touch_deadlines",
+        "deadlines are not [0, 5000]");
+  const Batch2Seen& tt_seen = b2["td_bridge_next_tts_ready"];
+  check(tt_seen.count == 2, "bridge_batch2_tts_ready_seen",
+        "got " + std::to_string(tt_seen.count));
+  check(tt_seen.op_counts == std::vector<size_t>({2, 2}),
+        "bridge_batch2_tts_ready_operands",
+        "tts_ready operands are not [recv, deadline]");
+  check(tt_seen.deadlines == std::vector<int64_t>({0, 5000}),
+        "bridge_batch2_tts_ready_deadlines",
+        "deadlines are not [0, 5000]");
+  const Batch2Seen& pr_seen = b2["td_bridge_next_page_progress"];
+  check(pr_seen.count == 2, "bridge_batch2_page_progress_seen",
+        "got " + std::to_string(pr_seen.count));
+  check(pr_seen.op_counts == std::vector<size_t>({3, 3}),
+        "bridge_batch2_page_progress_operands",
+        "progress operands are not [recv, target, deadline]");
+  check(pr_seen.deadlines == std::vector<int64_t>({0, 5000}),
+        "bridge_batch2_page_progress_deadlines",
+        "deadlines are not [0, 5000]");
   // 动作字符串确已进字符串表（透传的文本值有据可查）。
   bool has_action = false;
   for (const std::string& s : r.module->string_table)

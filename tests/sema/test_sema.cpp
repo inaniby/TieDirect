@@ -2066,6 +2066,24 @@ AstCompilationUnit* bridge_lib_unit(Builder& b) {
   bc->members.push_back(b.var_decl("动作", b.tref("文本")));
   bc->members.push_back(b.var_decl("意图", b.tref("Intent")));
   cu_lib->classes.push_back(bc);
+  // 桥第二批（设计稿 stage4/STAGE4-BRIDGE-BATCH2-DESIGN.md §3.2）：
+  // 3 个新结果类（stdlib/桥接.t 同形：只含字段、无方法；字段顺序即
+  // 布局顺序）。
+  ClassDecl* ar = b.klass("返回数据结果");
+  ar->members.push_back(b.var_decl("请求码", b.tref("整数")));
+  ar->members.push_back(b.var_decl("结果码", b.tref("整数")));
+  ar->members.push_back(b.var_decl("数据", b.tref("文本")));
+  ar->members.push_back(b.var_decl("意图", b.tref("Intent")));
+  cu_lib->classes.push_back(ar);
+  ClassDecl* ov = b.klass("悬浮窗触摸结果");
+  ov->members.push_back(b.var_decl("动作", b.tref("整数")));
+  ov->members.push_back(b.var_decl("x", b.tref("整数")));
+  ov->members.push_back(b.var_decl("y", b.tref("整数")));
+  cu_lib->classes.push_back(ov);
+  ClassDecl* pr = b.klass("网页加载进度");
+  pr->members.push_back(b.var_decl("网址", b.tref("文本")));
+  pr->members.push_back(b.var_decl("进度", b.tref("整数")));
+  cu_lib->classes.push_back(pr);
   for (ClassDecl* cls : cu_lib->classes) {
     if (cls->name != "活动") continue;
     auto add = [&](const std::string& name, std::vector<Param> params,
@@ -2085,6 +2103,51 @@ AstCompilationUnit* bridge_lib_unit(Builder& b) {
     // 第 4 阶段 B1-3：语音朗读停止的桥方法（stdlib/活动.t 同形；
     // 单字段事件直接返话语编号文本）。
     add("下一次语音朗读停止", {}, task_tref(b, "文本"));
+    // 桥第二批：4 个新桥方法（stdlib/活动.t 同形）+ 10 个超时重载
+    // （4 新 + 第一批 6 个；超时形参恒为最后形参、无默认值）。
+    add("下一次获得返回数据",
+        params_of(b.param("意图", b.tref("Intent")),
+                  b.param("请求码", b.tref("整数"), b.lit(-1))),
+        task_tref(b, "返回数据结果"));
+    add("下一次获得返回数据",
+        params_of(b.param("意图", b.tref("Intent")),
+                  b.param("请求码", b.tref("整数"), b.lit(-1)),
+                  b.param("超时", b.tref("整数"))),
+        task_tref(b, "返回数据结果"));
+    add("下一次悬浮窗触摸", {}, task_tref(b, "悬浮窗触摸结果"));
+    add("下一次悬浮窗触摸",
+        params_of(b.param("超时", b.tref("整数"))),
+        task_tref(b, "悬浮窗触摸结果"));
+    add("下一次语音合成就绪", {}, task_tref(b, "整数"));
+    add("下一次语音合成就绪",
+        params_of(b.param("超时", b.tref("整数"))),
+        task_tref(b, "整数"));
+    add("下一次网页加载进度",
+        params_of(b.param("目标进度", b.tref("整数"))),
+        task_tref(b, "网页加载进度"));
+    add("下一次网页加载进度",
+        params_of(b.param("目标进度", b.tref("整数")),
+                  b.param("超时", b.tref("整数"))),
+        task_tref(b, "网页加载进度"));
+    add("下一次按键按下",
+        params_of(b.param("超时", b.tref("整数"))),
+        task_tref(b, "整数"));
+    add("下一次按键抬起",
+        params_of(b.param("超时", b.tref("整数"))),
+        task_tref(b, "整数"));
+    add("下一次触摸按下",
+        params_of(b.param("超时", b.tref("整数"))),
+        task_tref(b, "触摸结果"));
+    add("下一次触摸抬起",
+        params_of(b.param("超时", b.tref("整数"))),
+        task_tref(b, "触摸结果"));
+    add("下一次广播",
+        params_of(b.param("动作", b.tref("文本")),
+                  b.param("超时", b.tref("整数"))),
+        task_tref(b, "广播结果"));
+    add("下一次网页加载完毕",
+        params_of(b.param("超时", b.tref("整数"))),
+        task_tref(b, "文本"));
   }
   return cu_lib;
 }
@@ -2389,6 +2452,275 @@ void test_bridge_next_builtin_names() {
   check(tts_stop->is_builtin_call &&
             tts_stop->builtin_name == "td_bridge_next_tts_stop",
         "bridge_next_tts_stop_builtin", "not td_bridge_next_tts_stop");
+}
+
+// --- 桥第二批 E2：4 个新桥方法 + 10 个超时重载决议为 CallBuiltin
+// td_bridge_next_*（设计稿 stage4/STAGE4-BRIDGE-BATCH2-DESIGN.md
+// §3.1/§3.3；sema.cpp kBridgeBuiltins 表）。---
+
+void test_bridge_batch2_builtin_names() {
+  // E2 正向：4 个新桥方法与 10 个超时重载调用决议为 CallBuiltin，
+  // is_builtin_call 为真且 builtin_name 各为 td_bridge_next_*；调用
+  // 类型仍为 任务<T>。组合方法 下一次获得返回数据 的请求码：省略
+  // （默认 -1）按调用点分配 1，显式码原样采用；请求码不 pop，
+  // filled_args 仍为 [意图, 请求码字面量]（IR 段作显式实参传）。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("意图", b.tref("Intent")));
+  auto* ar0 = b.call(nullptr, "下一次获得返回数据", {b.ident("意图")});
+  body.push_back(b.var_decl("r0", task_tref(b, "返回数据结果"), ar0));
+  auto* ar1 = b.call(nullptr, "下一次获得返回数据",
+                     {b.ident("意图"), b.lit(7)});
+  body.push_back(b.var_decl("r1", task_tref(b, "返回数据结果"), ar1));
+  auto* ar2 = b.call(nullptr, "下一次获得返回数据",
+                     {b.ident("意图"), b.lit(7), b.lit(5000)});
+  body.push_back(b.var_decl("r2", task_tref(b, "返回数据结果"), ar2));
+  auto* ov0 = b.call(nullptr, "下一次悬浮窗触摸", {});
+  body.push_back(b.var_decl("o0", task_tref(b, "悬浮窗触摸结果"), ov0));
+  auto* ov1 = b.call(nullptr, "下一次悬浮窗触摸", {b.lit(5000)});
+  body.push_back(b.var_decl("o1", task_tref(b, "悬浮窗触摸结果"), ov1));
+  auto* tt0 = b.call(nullptr, "下一次语音合成就绪", {});
+  body.push_back(b.var_decl("s0", task_tref(b, "整数"), tt0));
+  auto* tt1 = b.call(nullptr, "下一次语音合成就绪", {b.lit(5000)});
+  body.push_back(b.var_decl("s1", task_tref(b, "整数"), tt1));
+  auto* pr0 = b.call(nullptr, "下一次网页加载进度", {b.lit(50)});
+  body.push_back(b.var_decl("p0", task_tref(b, "网页加载进度"), pr0));
+  auto* pr1 = b.call(nullptr, "下一次网页加载进度",
+                     {b.lit(50), b.lit(5000)});
+  body.push_back(b.var_decl("p1", task_tref(b, "网页加载进度"), pr1));
+  auto* kd = b.call(nullptr, "下一次按键按下", {b.lit(5000)});
+  body.push_back(b.var_decl("k1", task_tref(b, "整数"), kd));
+  auto* ku = b.call(nullptr, "下一次按键抬起", {b.lit(5000)});
+  body.push_back(b.var_decl("k2", task_tref(b, "整数"), ku));
+  auto* td = b.call(nullptr, "下一次触摸按下", {b.lit(5000)});
+  body.push_back(b.var_decl("t3", task_tref(b, "触摸结果"), td));
+  auto* tu = b.call(nullptr, "下一次触摸抬起", {b.lit(5000)});
+  body.push_back(b.var_decl("t4", task_tref(b, "触摸结果"), tu));
+  auto* bc = b.call(nullptr, "下一次广播",
+                    {b.lit_str("com.example.bridge.PING"), b.lit(5000)});
+  body.push_back(b.var_decl("t5", task_tref(b, "广播结果"), bc));
+  auto* pg = b.call(nullptr, "下一次网页加载完毕", {b.lit(5000)});
+  body.push_back(b.var_decl("t6", task_tref(b, "文本"), pg));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_batch2_builtin_names_setup",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  auto is_builtin = [](const CallExpr* e, const char* name) {
+    return e != nullptr && e->is_builtin_call &&
+           e->builtin_name == name;
+  };
+  check(is_builtin(ar0, "td_bridge_next_activity_result"),
+        "bridge_batch2_activity_result_builtin",
+        "not td_bridge_next_activity_result");
+  check(is_builtin(ar1, "td_bridge_next_activity_result"),
+        "bridge_batch2_activity_result_explicit_builtin",
+        "not td_bridge_next_activity_result");
+  check(is_builtin(ar2, "td_bridge_next_activity_result"),
+        "bridge_batch2_activity_result_timeout_builtin",
+        "not td_bridge_next_activity_result");
+  check(ar0->builtin_event_no == 3, "bridge_batch2_activity_event_no",
+        "event no is not 3");
+  check(ar0->builtin_request_code == 1,
+        "bridge_batch2_activity_code_alloc",
+        "default request code not allocated as 1");
+  check(ar0->filled_args.size() == 2,
+        "bridge_batch2_activity_filled_args",
+        "request code was popped from filled_args");
+  const auto* ar0_code =
+      dynamic_cast<const IntLiteral*>(ar0->filled_args[1]);
+  check(ar0_code != nullptr && ar0_code->value == 1,
+        "bridge_batch2_activity_code_literal",
+        "filled_args[1] is not the allocated code literal 1");
+  check(ar1->builtin_request_code == 7,
+        "bridge_batch2_activity_code_explicit",
+        "explicit request code not kept as 7");
+  const auto* ar1_code =
+      dynamic_cast<const IntLiteral*>(ar1->filled_args[1]);
+  check(ar1_code != nullptr && ar1_code->value == 7,
+        "bridge_batch2_activity_code_literal_explicit",
+        "filled_args[1] is not the explicit code literal 7");
+  check(ar2->builtin_request_code == 7 &&
+            ar2->filled_args.size() == 3,
+        "bridge_batch2_activity_timeout_filled_args",
+        "timeout form filled_args is not [intent, code, timeout]");
+  check(is_builtin(ov0, "td_bridge_next_overlay_touch"),
+        "bridge_batch2_overlay_touch_builtin",
+        "not td_bridge_next_overlay_touch");
+  check(is_builtin(ov1, "td_bridge_next_overlay_touch"),
+        "bridge_batch2_overlay_touch_timeout_builtin",
+        "not td_bridge_next_overlay_touch");
+  check(is_builtin(tt0, "td_bridge_next_tts_ready"),
+        "bridge_batch2_tts_ready_builtin", "not td_bridge_next_tts_ready");
+  check(is_builtin(tt1, "td_bridge_next_tts_ready"),
+        "bridge_batch2_tts_ready_timeout_builtin",
+        "not td_bridge_next_tts_ready");
+  check(is_builtin(pr0, "td_bridge_next_page_progress"),
+        "bridge_batch2_page_progress_builtin",
+        "not td_bridge_next_page_progress");
+  check(is_builtin(pr1, "td_bridge_next_page_progress"),
+        "bridge_batch2_page_progress_timeout_builtin",
+        "not td_bridge_next_page_progress");
+  check(is_builtin(kd, "td_bridge_next_key_down"),
+        "bridge_batch2_key_down_timeout_builtin",
+        "not td_bridge_next_key_down");
+  check(is_builtin(ku, "td_bridge_next_key_up"),
+        "bridge_batch2_key_up_timeout_builtin",
+        "not td_bridge_next_key_up");
+  check(is_builtin(td, "td_bridge_next_touch_down"),
+        "bridge_batch2_touch_down_timeout_builtin",
+        "not td_bridge_next_touch_down");
+  check(is_builtin(tu, "td_bridge_next_touch_up"),
+        "bridge_batch2_touch_up_timeout_builtin",
+        "not td_bridge_next_touch_up");
+  check(is_builtin(bc, "td_bridge_next_broadcast"),
+        "bridge_batch2_broadcast_timeout_builtin",
+        "not td_bridge_next_broadcast");
+  check(is_builtin(pg, "td_bridge_next_page_finished"),
+        "bridge_batch2_page_finished_timeout_builtin",
+        "not td_bridge_next_page_finished");
+  check(expr_type(ar0) != nullptr &&
+            expr_type(ar0)->to_string() == "任务<结绳.安卓.返回数据结果>",
+        "bridge_batch2_activity_result_type",
+        "下一次获得返回数据 not 任务<返回数据结果>");
+  check(expr_type(ov0) != nullptr &&
+            expr_type(ov0)->to_string() == "任务<结绳.安卓.悬浮窗触摸结果>",
+        "bridge_batch2_overlay_touch_type",
+        "下一次悬浮窗触摸 not 任务<悬浮窗触摸结果>");
+  check(expr_type(tt0) != nullptr &&
+            expr_type(tt0)->to_string() == "任务<整数>",
+        "bridge_batch2_tts_ready_type",
+        "下一次语音合成就绪 not 任务<整数>");
+  check(expr_type(pr0) != nullptr &&
+            expr_type(pr0)->to_string() == "任务<结绳.安卓.网页加载进度>",
+        "bridge_batch2_page_progress_type",
+        "下一次网页加载进度 not 任务<网页加载进度>");
+}
+
+void test_bridge_batch2_bad_codes() {
+  // E2 负向：组合方法的请求码越界/非字面量报 TD-F-516（与
+  // 启动活动并等待返回 同款规则，设计 §5）。
+  auto run_case = [](const std::string& name, AstExpr* code_arg,
+                     const std::string& tag) {
+    Builder b;
+    AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+    ClassDecl* c = permission_task_demo_class(b);
+    std::vector<AstStmt*> body;
+    body.push_back(b.expr_stmt(b.call(nullptr, "下一次获得返回数据",
+                                      {b.ident("意图"), code_arg})));
+    std::vector<Param> params;
+    params.push_back(b.param("意图", b.tref("Intent")));
+    if (name == "变量")
+      params.push_back(b.param("码", b.tref("整数")));
+    c->members.push_back(
+        b.method("执行", std::move(params), nullptr,
+                 b.block(std::move(body))));
+    AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+    SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+    check(!r.ok && has_code(r.diags, "TD-F-516"),
+          "bridge_batch2_bad_code_" + tag,
+          r.ok ? "no error" : dump_diags(r.diags));
+  };
+  {
+    Builder b;
+    run_case("越界", b.lit(70000), "overflow");
+  }
+  {
+    Builder b;
+    run_case("负越界", b.lit(-2), "negative");
+  }
+  {
+    Builder b;
+    run_case("变量", b.ident("码"), "variable");
+  }
+}
+
+void test_bridge_batch2_default_code_unary_minus() {
+  // B2-E10 回归：声明里的默认 -1 解析为 UnaryExpr("-", 1)，不是
+  // IntLiteral(-1)——请求码校验（TD-F-516）只认 IntLiteral 时，
+  // 省略请求码的调用（默认 -1）会误报。修法：sema 以
+  // int_literal_value 读值（字面量 -1 或 UnaryExpr("-", 1) 均认
+  // 作 -1）。本测试把库声明的默认改写为解析器的真实形态（一元减
+  // 号），再以省略形态调两方法：组合方法与第 2 段的
+  // 启动活动并等待返回 都须按调用点分配请求码 1。
+  // 负面对照：把 int_literal_value 临时改回只认 IntLiteral，本测
+  // 试的 setup 断言即失败（两路省略调用均报 TD-F-516）。
+  Builder b;
+  AstCompilationUnit* cu_lib = bridge_lib_unit(b);
+  auto* neg_one = b.mk<UnaryExpr>();
+  neg_one->op = "-";
+  neg_one->operand = b.lit(1);
+  neg_one->is_postfix = false;
+  for (ClassDecl* cls : cu_lib->classes) {
+    if (cls->name != "活动") continue;
+    for (AstNode* m : cls->members) {
+      auto* md = dynamic_cast<MethodDecl*>(m);
+      if (md == nullptr) continue;
+      if (md->name != "启动活动并等待返回" &&
+          md->name != "下一次获得返回数据")
+        continue;
+      // 两方法各有重载（组合方法另有 3 参超时形态）：只改第 2 形参
+      // 名为“请求码”的那一项（默认 -1 的位置）。
+      if (md->params.size() < 2 || md->params[1].name != "请求码")
+        continue;
+      md->params[1].default_expr = neg_one;
+    }
+  }
+  ClassDecl* c = permission_task_demo_class(b);
+  std::vector<AstStmt*> body;
+  body.push_back(b.var_decl("意图", b.tref("Intent")));
+  auto* start = b.call(nullptr, "启动活动并等待返回", {b.ident("意图")});
+  body.push_back(b.expr_stmt(start));
+  auto* ar0 = b.call(nullptr, "下一次获得返回数据", {b.ident("意图")});
+  body.push_back(b.var_decl("r0", task_tref(b, "返回数据结果"), ar0));
+  body.push_back(b.ret());
+  c->members.push_back(
+      async_method(b, "流程", b.tref("空"), b.block(std::move(body))));
+  AstCompilationUnit* cu = permission_task_demo_unit(b, c);
+  SemaResult r = run_sema(b, {{cu_lib, "活动.t"}, {cu, "主.t"}});
+  check(r.ok, "bridge_batch2_unary_default_setup",
+        r.ok ? "" : dump_diags(r.diags));
+  if (!r.ok) return;
+  // 两路省略调用按调用点顺序分配：启动方法先调取 1，组合方法取 2
+  //（next_activity_request_code_ 为两方法共用计数器）。
+  check(start->is_builtin_call &&
+            start->builtin_name == "td_start_activity_for_result" &&
+            start->builtin_request_code == 1 &&
+            start->filled_args.size() == 1,
+        "bridge_batch2_unary_default_start",
+        "start_activity default -1 not allocated as 1");
+  check(ar0->is_builtin_call &&
+            ar0->builtin_name == "td_bridge_next_activity_result" &&
+            ar0->builtin_request_code == 2 && ar0->filled_args.size() == 2,
+        "bridge_batch2_unary_default_combo",
+        "combo default -1 not allocated as 2");
+  const auto* ar0_code =
+      dynamic_cast<const IntLiteral*>(ar0->filled_args[1]);
+  check(ar0_code != nullptr && ar0_code->value == 2,
+        "bridge_batch2_unary_default_code_literal",
+        "filled_args[1] is not the allocated code literal 2");
+}
+
+void test_bridge_batch2_non_activity_301() {
+  // E2 负向：新桥方法只在活动子类上可用；非活动对象上调报 TD-F-301
+  //（方法未找到；设计稿 §3.1，不新增诊断码）。
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例.演示");
+  ClassDecl* c = b.klass("工具");
+  std::vector<AstStmt*> body;
+  body.push_back(b.expr_stmt(b.call(nullptr, "下一次悬浮窗触摸", {})));
+  c->members.push_back(
+      b.method("执行", {}, nullptr, b.block(std::move(body))));
+  cu->classes.push_back(c);
+  SemaResult r = run_sema1(b, cu);
+  check(!r.ok && has_code(r.diags, "TD-F-301"),
+        "bridge_batch2_non_activity_301",
+        r.ok ? "no error" : dump_diags(r.diags));
 }
 
 void test_bridge_next_broadcast_non_text_arg_302() {
@@ -5658,6 +5990,10 @@ int main() {
   test_bridge_result_field_shape();
   test_bridge_next_non_activity_301();
   test_bridge_next_builtin_names();
+  test_bridge_batch2_builtin_names();  // 桥第二批 E2：4 新方法 + 10 超时重载
+  test_bridge_batch2_bad_codes();      // 桥第二批 E2：组合请求码 TD-F-516
+  test_bridge_batch2_default_code_unary_minus();  // B2-E10：默认 -1 一元减号形态
+  test_bridge_batch2_non_activity_301();  // 桥第二批 E2：非活动对象 TD-F-301
   test_bridge_next_broadcast_non_text_arg_302();
   test_bridge_await_outside_async_304();  // 第 4 阶段 E9：桥误用报 TD-F-304
   test_bridge_await_non_task_518();  // 第 4 阶段 E9：非任务操作数仍报 TD-F-518

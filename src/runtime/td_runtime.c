@@ -35,6 +35,10 @@
 // modelled as a pointer to the table pointer and the fake JNIEnv*
 // modelled as a fake JNIEnvExt object whose first field is the table,
 // exactly like the real ABI.
+// B2-E6：pthread_condattr_setclock 须 __USE_XOPEN2K（glibc 以
+// _POSIX_C_SOURCE >= 200112L 开启）；-std=c17 下无该宏时声明不可
+// 见（-Werror 即错），故在此定义。bionic 侧忽略该宏，无影响。
+#define _POSIX_C_SOURCE 200809L
 #include "td_runtime.h"
 #include "td_jni_cache.h"
 
@@ -6727,10 +6731,17 @@ typedef struct {
   void* handle;
   int32_t event_no;
   const TdString* filter;  // 广播动作（借用指针，不持有）；其余事件 NULL
+  // 桥第二批（设计稿 §3.5/§7）：int32 过滤值 filter_int——事件 3
+  // （获得返回数据）取请求码、事件 12（网页加载进度）取目标进度阈
+  // 值；其余事件不用（0）。第二成功事件 alt_success_event——进度配
+  // 对：完毕 10（到达即以 100 完成）；其余事件为 0，只响应
+  // success_event。
+  int32_t filter_int;
   TdTask* task;
   int32_t result_kind;  // TdBridgeResultKind：决定 E4 完成时调 E5 的
                         // 哪个结果构造器（本项只留字段，不构造结果）
   int32_t success_event;  // 监视的成功事件号（本项 = event_no）
+  int32_t alt_success_event;  // 监视的第二成功事件号（本项 = 0）
   int32_t fail_event;     // 监视的失败事件号（成对事件，E7 填；本项 = 0）
   int in_use;
 } TdBridgeEntry;
@@ -6778,7 +6789,8 @@ static void td_bridge_remove_task_locked(TdTask* t) {
 
 int td_bridge_register(void* handle, int32_t event_no,
                        const TdString* filter, void* task,
-                       int32_t result_kind, int32_t fail_event_no) {
+                       int32_t result_kind, int32_t fail_event_no,
+                       int32_t filter_int, int32_t alt_success_event) {
   if (task == NULL) return 0;
   TdTask* t = (TdTask*)task;
   pthread_mutex_lock(&g_td_task_lock);
@@ -6791,9 +6803,11 @@ int td_bridge_register(void* handle, int32_t event_no,
       g_td_bridge_table[i].handle = handle;
       g_td_bridge_table[i].event_no = event_no;
       g_td_bridge_table[i].filter = filter;
+      g_td_bridge_table[i].filter_int = filter_int;
       g_td_bridge_table[i].task = t;
       g_td_bridge_table[i].result_kind = result_kind;
       g_td_bridge_table[i].success_event = event_no;
+      g_td_bridge_table[i].alt_success_event = alt_success_event;
       g_td_bridge_table[i].fail_event = fail_event_no;
       t->bridge_registered = 1;
       pthread_mutex_unlock(&g_td_task_lock);
@@ -6890,6 +6904,9 @@ typedef struct {
   int32_t result_kind;
   int table_index;
   int is_fail;  // E7：本次到达的是该条目的失败事件（fail_event）
+  // 桥第二批：本次到达的是该条目的第二成功事件（alt_success_event，
+  // 如进度配对的完毕 10）——结果构造按配对规则（进度以 100 完成）。
+  int is_alt_success;
 } TdBridgeSnapshot;
 
 // 摘除快照指向的条目（调用方持 g_td_task_lock）：下标处须仍是同一
@@ -6969,21 +6986,45 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
     TdBridgeEntry* e = &g_td_bridge_table[i];
     if (!e->in_use) continue;
     if (e->handle != handle) continue;
-    // E7 成对事件：成功事件号或失败事件号任一匹配即快照；成功与
-    // 失败同号时成功优先（本批无此情形）。
+    // E7 成对事件 + 桥第二批第二成功事件：成功事件号、第二成功事件
+    // 号或失败事件号任一匹配即快照；成功与失败同号时成功优先（本批
+    // 无此情形）；第二成功事件只在 success_event 不匹配时才认（与
+    // success_event 同号的情形不存在，顺序不影响结果）。
     int is_fail = 0;
+    int is_alt_success = 0;
     if (e->success_event == event_no) {
       is_fail = 0;
+    } else if (e->alt_success_event != 0 &&
+               e->alt_success_event == event_no) {
+      is_fail = 0;
+      is_alt_success = 1;
     } else if (e->fail_event != 0 && e->fail_event == event_no) {
       is_fail = 1;
     } else {
       continue;
     }
-    if (!td_bridge_filter_matches(e->filter, query)) continue;
+    // 桥第二批 §7 三类匹配（失败事件不做过滤匹配——失败到达即失败，
+    // 与第一批 E7 同款；第二成功事件也不做阈值过滤——完毕到达即以
+    // 100 完成，与设计 §8 配对规则同款）：
+    //   广播：filter 字符串内容比对（E3 已定规则）；
+    //   获得返回数据（事件 3）：filter_int 须与到来的请求码
+    //     （pack[0]）相等，否则条目保留；
+    //   网页加载进度（事件 12）：到来的进度（pack[1]）须 ≥ filter_int，
+    //     未达则条目保留、不完成（阈值等一次 ≥ N）。
+    if (!is_fail && !is_alt_success) {
+      if (e->event_no == TD_EVENT_ACTIVITY_RESULT) {
+        if (n < 1 || slots[0] != e->filter_int) continue;
+      } else if (e->event_no == TD_EVENT_PAGE_PROGRESS) {
+        if (n < 2 || slots[1] < e->filter_int) continue;
+      } else if (!td_bridge_filter_matches(e->filter, query)) {
+        continue;
+      }
+    }
     snap[snap_count].task = e->task;
     snap[snap_count].result_kind = e->result_kind;
     snap[snap_count].table_index = i;
     snap[snap_count].is_fail = is_fail;
+    snap[snap_count].is_alt_success = is_alt_success;
     ++snap_count;
   }
   pthread_mutex_unlock(&g_td_task_lock);
@@ -7034,6 +7075,36 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
         result_bits = td_bridge_result_page(
             (const TdString*)(intptr_t)slots[0]);
         break;
+      case TD_BRIDGE_RESULT_ACTIVITY_RESULT: {
+        // 获得返回数据（事件 3）：pack = {请求码, 结果码, 数据文本,
+        // 意图}（td_on_activity_result）；请求码是过滤回显（与
+        // filter_int 相等，B2-E3 已验匹配）。
+        void* obj = td_bridge_result_activity_result(
+            (int32_t)slots[0], (int32_t)slots[1],
+            (const TdString*)(intptr_t)slots[2], (void*)(intptr_t)slots[3]);
+        result_bits = (int64_t)(intptr_t)obj;
+        break;
+      }
+      case TD_BRIDGE_RESULT_OVERLAY_TOUCH: {
+        // 悬浮窗触摸（事件 18）：pack = {动作, x, y}
+        // （td_on_overlay_touch，int 截断）。
+        void* obj = td_bridge_result_overlay_touch(
+            (int32_t)slots[0], (int32_t)slots[1], (int32_t)slots[2]);
+        result_bits = (int64_t)(intptr_t)obj;
+        break;
+      }
+      case TD_BRIDGE_RESULT_PROGRESS: {
+        // 网页加载进度（事件 12）：pack = {网址, 进度}
+        // （td_on_progress_changed）；完毕配对（alt_success）时进度填
+        // 100（网址取完毕事件 pack[0]），否则取进度事件 pack[1] 的
+        // 真实进度。
+        int32_t progress =
+            snap[i].is_alt_success ? 100 : (int32_t)slots[1];
+        void* obj = td_bridge_result_progress(
+            (const TdString*)(intptr_t)slots[0], progress);
+        result_bits = (int64_t)(intptr_t)obj;
+        break;
+      }
       default:
         break;
     }
@@ -7046,52 +7117,208 @@ int td_bridge_complete(void* handle, int32_t event_no, void* args) {
   return completed;
 }
 
+// ---------------------------------------------------------------------------
+// 桥第二批 B2-E6：超时计时器（设计稿 §9；S4-E16）。原生单计时器线程，
+// 懒建（首个超时等待时建，进程永生、不 join——与工作池线程同款生命
+// 周期）；CLOCK_MONOTONIC（:306 的 CLOCK_REALTIME 是日志时间戳用，
+// 不可作超时钟——条件变量须以 CLOCK_MONOTONIC 属性创建，否则
+// pthread_cond_timedwait 按 REALTIME 解释绝对时间）；条件变量到最
+// 早 deadline，新登记的更早 deadline 唤醒重算；条目数 ≤ 桥表容量
+// 32，线性扫即够；到时懒性跳过——查任务仍 PENDING 才以
+// TD_TASK_TIMEOUT 失败（td_task_fail 的终态转移摘除桥条目）；已终
+// 态则跳过；取消与销毁不主动删计时器条目（条目到时即摘，不积压）。
+// 超时是下限保证，不早于 deadline 触发，测试不断言精确毫秒。
+// 锁序：计时器锁与任务锁永不嵌套持有——线程内先在计时器锁下收集
+// 到期条目并摘除、解锁后再调 td_task_fail（只取任务锁）；登记路
+// 径先放开任务锁（td_bridge_register 内已释放）再取计时器锁。
+// ---------------------------------------------------------------------------
+
+typedef struct {
+  int in_use;
+  void* task;             // TdTask*（任务对象永生，不回收，裸指针安全）
+  struct timespec deadline;  // CLOCK_MONOTONIC 绝对时间
+} TdTimerEntry;
+
+static TdTimerEntry g_td_timer_entries[TD_BRIDGE_TABLE_MAX];
+static pthread_mutex_t g_td_timer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_td_timer_cond;
+static int g_td_timer_cond_ready = 0;
+static int g_td_timer_started = 0;
+
+static int td_timespec_cmp(struct timespec a, struct timespec b) {
+  if (a.tv_sec != b.tv_sec) return a.tv_sec < b.tv_sec ? -1 : 1;
+  if (a.tv_nsec != b.tv_nsec) return a.tv_nsec < b.tv_nsec ? -1 : 1;
+  return 0;
+}
+
+static void* td_timer_thread_fn(void* arg) {
+  (void)arg;
+  for (;;) {
+    pthread_mutex_lock(&g_td_timer_lock);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    // 到期条目先收集并摘除（锁内只做表操作，不调 td_task_fail）。
+    void* expired[TD_BRIDGE_TABLE_MAX];
+    int n_expired = 0;
+    for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+      if (g_td_timer_entries[i].in_use &&
+          td_timespec_cmp(g_td_timer_entries[i].deadline, now) <= 0) {
+        expired[n_expired++] = g_td_timer_entries[i].task;
+        g_td_timer_entries[i].in_use = 0;
+        g_td_timer_entries[i].task = NULL;
+      }
+    }
+    if (n_expired > 0) {
+      pthread_mutex_unlock(&g_td_timer_lock);
+      for (int i = 0; i < n_expired; ++i) {
+        // 懒性跳过：任务已终态（事件先到 / 已取消 / 已销毁）即跳过，
+        // 不以 -3 失败；仍 PENDING 才以 TD_TASK_TIMEOUT 失败。
+        if (td_task_state(expired[i]) == TD_TASK_STATE_PENDING)
+          td_task_fail(expired[i], TD_TASK_TIMEOUT, NULL);
+      }
+      continue;
+    }
+    // 无到期条目：等最早 deadline（无条目时无限等；新登记的更早
+    // deadline 由 td_timer_register 的 signal 唤醒重算）。
+    struct timespec* earliest = NULL;
+    for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+      if (g_td_timer_entries[i].in_use &&
+          (earliest == NULL ||
+           td_timespec_cmp(g_td_timer_entries[i].deadline, *earliest) < 0))
+        earliest = &g_td_timer_entries[i].deadline;
+    }
+    if (earliest == NULL) {
+      pthread_cond_wait(&g_td_timer_cond, &g_td_timer_lock);
+    } else {
+      pthread_cond_timedwait(&g_td_timer_cond, &g_td_timer_lock, earliest);
+    }
+    pthread_mutex_unlock(&g_td_timer_lock);
+  }
+  return NULL;
+}
+
+// 懒建计时器线程（首个超时等待时建；条件变量须以 CLOCK_MONOTONIC
+// 属性创建——默认属性按 REALTIME 解释绝对时间，会与 deadline 的
+// MONOTONIC 基准错位）。须持 g_td_timer_lock 调用。
+static void td_timer_ensure_started_locked(void) {
+  if (g_td_timer_started) return;
+  if (!g_td_timer_cond_ready) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_td_timer_cond, &attr);
+    pthread_condattr_destroy(&attr);
+    g_td_timer_cond_ready = 1;
+  }
+  pthread_t th;
+  if (pthread_create(&th, NULL, td_timer_thread_fn, NULL) == 0) {
+    pthread_detach(th);  // 进程永生、不 join（工作池线程同款）
+    g_td_timer_started = 1;
+  } else {
+    td_log(1, "timer thread create failed, timeout disabled");
+  }
+}
+
+// deadline_ms > 0 时才登记（≤ 0 = 无超时）。条目满时打日志并丢弃
+// （超时不触发、等待继续至事件到达；桥表容量即计时器容量，正常
+// 路径下登记成功必有空槽——每桥条目至多一个计时器条目）。
+static void td_timer_register(void* task, int32_t deadline_ms) {
+  if (task == NULL || deadline_ms <= 0) return;
+  struct timespec deadline;
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  deadline.tv_sec += deadline_ms / 1000;
+  deadline.tv_nsec += (long)(deadline_ms % 1000) * 1000000L;
+  if (deadline.tv_nsec >= 1000000000L) {
+    deadline.tv_sec += 1;
+    deadline.tv_nsec -= 1000000000L;
+  }
+  pthread_mutex_lock(&g_td_timer_lock);
+  td_timer_ensure_started_locked();
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    if (!g_td_timer_entries[i].in_use) {
+      g_td_timer_entries[i].in_use = 1;
+      g_td_timer_entries[i].task = task;
+      g_td_timer_entries[i].deadline = deadline;
+      pthread_cond_signal(&g_td_timer_cond);
+      pthread_mutex_unlock(&g_td_timer_lock);
+      return;
+    }
+  }
+  pthread_mutex_unlock(&g_td_timer_lock);
+  td_log(1, "timer table full, timeout not armed");
+}
+
+int td_test_timer_started(void) { return g_td_timer_started; }
+
+void td_test_reset_timer(void) {
+  pthread_mutex_lock(&g_td_timer_lock);
+  for (int i = 0; i < TD_BRIDGE_TABLE_MAX; ++i) {
+    g_td_timer_entries[i].in_use = 0;
+    g_td_timer_entries[i].task = NULL;
+  }
+  pthread_mutex_unlock(&g_td_timer_lock);
+}
+
 // 7 个桥入口的公共登记段（设计稿 §5.2 步骤 1–2，与
 // td_request_permission_task 同款顺序）：建占位任务（归属按 S4-C3
 // (a1) 以调用点当前线程为准，td_task_new_platform 同款）→ 登记进
 // 桥表。满表时任务立即以通用码 1 失败（C9 先例：登记失败 → 任务失
 // 败，永不静默挂起），返回任务。完成路径是 E4 的事：此处不写完成逻辑。
 // fail_event_no：E7 成对事件的失败事件号（本批只有网页加载一对，
-// 其余入口传 0）。
+// 其余入口传 0）。filter_int / alt_success_event：桥第二批 §3.5
+// （见 td_bridge_register）。deadline_ms：桥第二批 §9 超时（0 = 无
+// 超时）；计时器接线是 B2-E6 的事，本项只收参、不登记——调用点须
+// 保证语义不变（deadline_ms > 0 的等待在 B2-E6 前与无超时等价）。
 static void* td_bridge_next_register(void* handle, int32_t event_no,
                                      const TdString* filter,
                                      int32_t result_kind,
-                                     int32_t fail_event_no) {
+                                     int32_t fail_event_no,
+                                     int32_t filter_int,
+                                     int32_t alt_success_event,
+                                     int32_t deadline_ms) {
   if (handle == NULL) return NULL;
   void* task = td_task_new_platform();
   if (task == NULL) return NULL;
   if (!td_bridge_register(handle, event_no, filter, task, result_kind,
-                          fail_event_no)) {
+                          fail_event_no, filter_int, alt_success_event)) {
     td_task_fail(task, 1, NULL);
     return task;
   }
+  // B2-E6 接计时器：deadline_ms > 0 时登记超时（到时以 TD_TASK_TIMEOUT
+  // 失败）；≤ 0 = 无超时。
+  td_timer_register(task, deadline_ms);
   return task;
 }
 
-void* td_bridge_next_key_down(void* handle) {
+void* td_bridge_next_key_down(void* handle, int32_t deadline_ms) {
   return td_bridge_next_register(handle, TD_EVENT_KEY_DOWN, NULL,
-                                 TD_BRIDGE_RESULT_INT, 0);
+                                 TD_BRIDGE_RESULT_INT, 0, 0, 0,
+                                 deadline_ms);
 }
 
-void* td_bridge_next_key_up(void* handle) {
+void* td_bridge_next_key_up(void* handle, int32_t deadline_ms) {
   return td_bridge_next_register(handle, TD_EVENT_KEY_UP, NULL,
-                                 TD_BRIDGE_RESULT_INT, 0);
+                                 TD_BRIDGE_RESULT_INT, 0, 0, 0,
+                                 deadline_ms);
 }
 
-void* td_bridge_next_touch_down(void* handle) {
+void* td_bridge_next_touch_down(void* handle, int32_t deadline_ms) {
   return td_bridge_next_register(handle, TD_EVENT_TOUCH_DOWN, NULL,
-                                 TD_BRIDGE_RESULT_TOUCH, 0);
+                                 TD_BRIDGE_RESULT_TOUCH, 0, 0, 0,
+                                 deadline_ms);
 }
 
-void* td_bridge_next_touch_up(void* handle) {
+void* td_bridge_next_touch_up(void* handle, int32_t deadline_ms) {
   return td_bridge_next_register(handle, TD_EVENT_TOUCH_UP, NULL,
-                                 TD_BRIDGE_RESULT_TOUCH, 0);
+                                 TD_BRIDGE_RESULT_TOUCH, 0, 0, 0,
+                                 deadline_ms);
 }
 
-void* td_bridge_next_broadcast(void* handle, const TdString* action) {
+void* td_bridge_next_broadcast(void* handle, const TdString* action,
+                               int32_t deadline_ms) {
   void* task = td_bridge_next_register(handle, TD_EVENT_BROADCAST,
                                        action, TD_BRIDGE_RESULT_BROADCAST,
-                                       0);
+                                       0, 0, 0, deadline_ms);
   if (task == NULL) return NULL;
   if (td_task_state(task) != TD_TASK_STATE_PENDING) return task;
   // 设计稿 §5.2 步骤 3：查动作是否已注册接收器（td_receiver_lookup）
@@ -7107,15 +7334,15 @@ void* td_bridge_next_broadcast(void* handle, const TdString* action) {
   return task;
 }
 
-void* td_bridge_next_page_finished(void* handle) {
+void* td_bridge_next_page_finished(void* handle, int32_t deadline_ms) {
   // E7 成对事件：本条目同时监视网页加载失败（11）——失败到达时
   // 任务以事件自带的错误码/描述失败（R-E7，原样透传）。
   return td_bridge_next_register(handle, TD_EVENT_PAGE_FINISHED, NULL,
                                  TD_BRIDGE_RESULT_TEXT,
-                                 TD_EVENT_PAGE_ERROR);
+                                 TD_EVENT_PAGE_ERROR, 0, 0, deadline_ms);
 }
 
-void* td_bridge_next_tts_stop(void* handle) {
+void* td_bridge_next_tts_stop(void* handle, int32_t deadline_ms) {
   // 第 4 阶段 B1-3（S4-B1-2 (c)）：语音朗读停止的桥入口——以
   // (handle, 19, filter=NULL) 登记，单字段事件直接返话语编号文本
   // （TD_BRIDGE_RESULT_TEXT，复用 td_bridge_result_page 的位模式
@@ -7123,7 +7350,110 @@ void* td_bridge_next_tts_stop(void* handle) {
   // 路径是 E4 的事：本函数内不写完成逻辑（完成由 td_on_tts_stop
   // 经 td_event_fire → td_bridge_complete 触发）。
   return td_bridge_next_register(handle, TD_EVENT_TTS_STOPPED, NULL,
-                                 TD_BRIDGE_RESULT_TEXT, 0);
+                                 TD_BRIDGE_RESULT_TEXT, 0, 0, 0,
+                                 deadline_ms);
+}
+
+// ---------------------------------------------------------------------------
+// 桥第二批 B2-E4：4 个新桥入口（设计稿 §5）。组合形态（获得返回数据）
+// 须先登记桥表、再查占用守卫、最后发起：登记在先保证守卫/发起失败
+// 时总有条目可摘（终态转移亦摘）；占用查 + 登记只在 UI 线程发生，
+// 同一调用内连续发生，无交错（R-BB2-2）。
+// ---------------------------------------------------------------------------
+
+// 组合发起 + 等待（S4-E10）：建占位任务 → 登记桥表（事件 3，
+// filter_int = 请求码）→ 占用守卫 → 发起。占用守卫：
+// td_request_register 对重复 (kind, code) 是静默覆盖（后到者会
+// 偷走先到者的结果），故发起前先查 td_request_lookup，查到占用
+// 即摘除桥条目 + 任务立即通用码 1 失败（不发起）。发起失败
+// （td_start_activity_for_result 返 0：无 JNIEnv/无活动/请求表满/
+// JNI 抛异常）同样摘除桥条目 + 任务通用码 1 失败。事件 3 单消费者，
+// 不适用广播语义；取消只取消等待任务，不取消已发起的活动（结果
+// 到达时请求表条目仍在，fire 照常、桥完成时任务已终态即跳过并摘除）。
+void* td_bridge_next_activity_result(void* handle, void* intent,
+                                     int32_t request_code,
+                                     int32_t deadline_ms) {
+  if (handle == NULL) return NULL;
+  void* task = td_bridge_next_register(handle, TD_EVENT_ACTIVITY_RESULT,
+                                       NULL,
+                                       TD_BRIDGE_RESULT_ACTIVITY_RESULT, 0,
+                                       request_code, 0, deadline_ms);
+  if (task == NULL) return NULL;
+  if (td_task_state(task) != TD_TASK_STATE_PENDING) {
+    // 桥表满：登记段已使任务通用码 1 失败；不发起。
+    return task;
+  }
+  if (td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, request_code, NULL,
+                        NULL)) {
+    // 占用守卫：已有等待者在等同一请求码——后到者不得偷走其结果。
+    td_log(1, "activity result request code %d busy", (int)request_code);
+    td_bridge_remove_task(task);
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  if (!td_start_activity_for_result(handle, intent,
+                                    TD_EVENT_ACTIVITY_RESULT, request_code)) {
+    td_bridge_remove_task(task);
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  return task;
+}
+
+// 悬浮窗触摸（S4-E12）：无过滤的直通登记（一次点按 = 两次顺序等待，
+// 各自取动作/x/y）。完成路径是 E4 的事：本函数内不写完成逻辑（完成
+// 由 td_on_overlay_touch 经 td_event_fire → td_bridge_complete 触发）。
+void* td_bridge_next_overlay_touch(void* handle, int32_t deadline_ms) {
+  return td_bridge_next_register(handle, TD_EVENT_OVERLAY_TOUCH, NULL,
+                                 TD_BRIDGE_RESULT_OVERLAY_TOUCH, 0, 0, 0,
+                                 deadline_ms);
+}
+
+// 语音合成就绪（S4-E13）：粘性——登记后复查。三种竞态交错都不丢：
+// (a) onInit 在登记前到达：复查 catches（g_td_tts_init_seen 已置）；
+// (b) onInit 在登记与复查之间到达：分发路径已完成任务，复查前查
+//     任务状态、已终态即不再完成；
+// (c) onInit 在复查之后到达：分发路径照常完成。
+// 复查读法沿用 td_tts_speak_task 的无锁读先例（先读 seen、再读
+// status）。状态非 0 也完成（状态即结果）；完成值是状态的位模式
+// （TD_BRIDGE_RESULT_INT，td_bridge_result_key 直返）。等待已完成
+// 的任务时调用方走 S4-C10 快速路径（直接回值、不登记），故此处不排
+// 空恢复队列（与权限已授予同步完成同款）。
+void* td_bridge_next_tts_ready(void* handle, int32_t deadline_ms) {
+  void* task = td_bridge_next_register(handle, TD_EVENT_TTS_READY, NULL,
+                                       TD_BRIDGE_RESULT_INT, 0, 0, 0,
+                                       deadline_ms);
+  if (task == NULL) return NULL;
+  if (td_task_state(task) != TD_TASK_STATE_PENDING) {
+    // 桥表满：登记段已使任务通用码 1 失败；不复查。
+    return task;
+  }
+  if (g_td_tts_init_seen) {
+    td_task_complete_with_result(
+        task, td_bridge_result_key(g_td_tts_init_status));
+  }
+  return task;
+}
+
+// 网页加载进度（S4-E14/E15）：阈值登记 + 越界即失败。目标进度越界
+// （<0 或 >100）时建任务后立即通用码 1 失败（不登记）；登记时
+// filter_int = 目标进度、fail_event = 11（失败配对）、
+// alt_success_event = 10（完毕配对：以 100 完成）。完成路径是
+// E4/E5 的事：本函数内不写完成逻辑。
+void* td_bridge_next_page_progress(void* handle, int32_t target,
+                                   int32_t deadline_ms) {
+  if (handle == NULL) return NULL;
+  if (target < 0 || target > 100) {
+    // 越界即失败：建任务后立即通用码 1 失败（不登记）。
+    void* task = td_task_new_platform();
+    if (task == NULL) return NULL;
+    td_task_fail(task, 1, NULL);
+    return task;
+  }
+  return td_bridge_next_register(handle, TD_EVENT_PAGE_PROGRESS, NULL,
+                                 TD_BRIDGE_RESULT_PROGRESS,
+                                 TD_EVENT_PAGE_ERROR, target,
+                                 TD_EVENT_PAGE_FINISHED, deadline_ms);
 }
 
 // ---------------------------------------------------------------------------
@@ -7171,6 +7501,51 @@ void* td_bridge_result_broadcast(const TdString* action, void* intent) {
 // 网页加载完毕：单字段事件，不构造对象——结果位模式即网址（文本）指针。
 int64_t td_bridge_result_page(const TdString* url) {
   return (int64_t)(intptr_t)url;
+}
+
+// 桥第二批 B2-E5：3 个新结果构造器（设计稿 §3.2 冻结布局；照
+// td_bridge_result_touch 先例：td_alloc + 按布局常量填字段，对象永生、
+// 虚表 NULL——结果类无方法，字段访问不读虚表；整数 是 I32，按 int32 写）。
+void* td_bridge_result_activity_result(int32_t request_code,
+                                       int32_t result_code,
+                                       const TdString* data, void* intent) {
+  // 数据：td_on_activity_result 在分发调用内经 td_text_from_jstr eager
+  // 拷成 TdString（与第一批广播结果同款），此处只存指针；意图：分发时
+  // JNI 局部引用原样进槽（帧内有效，R-E4；池归属等待者不得读意图，
+  // 见 DEVIATIONS 桥第二批条目）。
+  char* obj = (char*)td_alloc(TD_ACTIVITY_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_ACTIVITY_RESULT_SIZE);
+  memcpy(obj + TD_ACTIVITY_RESULT_REQUEST_CODE_OFF, &request_code,
+         sizeof(request_code));
+  memcpy(obj + TD_ACTIVITY_RESULT_RESULT_CODE_OFF, &result_code,
+         sizeof(result_code));
+  memcpy(obj + TD_ACTIVITY_RESULT_DATA_OFF, &data, sizeof(data));
+  memcpy(obj + TD_ACTIVITY_RESULT_INTENT_OFF, &intent, sizeof(intent));
+  return obj;
+}
+
+void* td_bridge_result_overlay_touch(int32_t action, int32_t x, int32_t y) {
+  char* obj = (char*)td_alloc(TD_OVERLAY_TOUCH_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_OVERLAY_TOUCH_RESULT_SIZE);
+  memcpy(obj + TD_OVERLAY_TOUCH_RESULT_ACTION_OFF, &action, sizeof(action));
+  memcpy(obj + TD_OVERLAY_TOUCH_RESULT_X_OFF, &x, sizeof(x));
+  memcpy(obj + TD_OVERLAY_TOUCH_RESULT_Y_OFF, &y, sizeof(y));
+  // V-E9 精确坐标的判定依据：等待者将收到的坐标（与 overlay touch 行
+  // 交叉核对，±20px 内算一致；与 td_bridge_result_touch 同款）。
+  td_log(0, "bridge overlay touch result action=%d x=%d y=%d", (int)action,
+         (int)x, (int)y);
+  return obj;
+}
+
+void* td_bridge_result_progress(const TdString* url, int32_t progress) {
+  char* obj = (char*)td_alloc(TD_PROGRESS_RESULT_SIZE);
+  if (obj == NULL) td_panic_alloc(0, 0);
+  memset(obj, 0, TD_PROGRESS_RESULT_SIZE);
+  memcpy(obj + TD_PROGRESS_RESULT_URL_OFF, &url, sizeof(url));
+  memcpy(obj + TD_PROGRESS_RESULT_PROGRESS_OFF, &progress, sizeof(progress));
+  return obj;
 }
 
 // ---------------------------------------------------------------------------

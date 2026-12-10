@@ -2829,6 +2829,11 @@ bool needs_activity(const IrModule& ir) {
     if (b.find("request_permission") != std::string::npos ||
         b.find("check_permission") != std::string::npos ||
         b.find("should_show_rationale") != std::string::npos ||
+        // 桥第二批 E10（S4-E10）：组合发起 + 等待同样走 Activity 载体
+        // （只调组合方法、不订阅事件的程序，事件表里没有 获得返回数据，
+        // 全靠这条通道出 onActivityResult 转发；与
+        // td_start_activity_for_result 同款）。
+        b.find("bridge_next_activity_result") != std::string::npos ||
         // 第 3 段 W6：启动活动并等待返回同样走 Activity 载体。
         b.find("start_activity_for_result") != std::string::npos) {
       return true;

@@ -104,7 +104,11 @@ bool is_carrier_trigger_builtin(const std::string& name) {
          name == "td_register_receiver" ||
          // 第 3 段 W6：启动活动并等待返回也需要 Activity 载体（即使
          // 用户未订阅 获得返回数据，运行时仍须 Activity 实例发请求）。
-         name == "td_start_activity_for_result";
+         name == "td_start_activity_for_result" ||
+         // 桥第二批 E10（S4-E10）：组合发起 + 等待同样需要 Activity
+         // 载体（只调组合方法、不订阅事件的程序，事件表里没有
+         // 获得返回数据，全靠这条通道出 onActivityResult 转发）。
+         name == "td_bridge_next_activity_result";
 }
 
 }  // namespace
@@ -3909,7 +3913,12 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
       e.builtin_name == "td_bridge_next_broadcast" ||
       e.builtin_name == "td_bridge_next_page_finished" ||
       // 第 4 阶段 B1-3（D-83）：语音朗读停止的桥入口，同款进本分支。
-      e.builtin_name == "td_bridge_next_tts_stop";
+      e.builtin_name == "td_bridge_next_tts_stop" ||
+      // 桥第二批（设计 §3.1/§3.3）：4 个新桥入口，同款进本分支。
+      e.builtin_name == "td_bridge_next_activity_result" ||
+      e.builtin_name == "td_bridge_next_overlay_touch" ||
+      e.builtin_name == "td_bridge_next_tts_ready" ||
+      e.builtin_name == "td_bridge_next_page_progress";
   if (e.is_builtin &&
       (e.builtin_name == "td_request_permission" ||
        // 第 4 阶段 C9：任务形态同款操作数 [接收者, 权限名, 事件号,
@@ -3940,7 +3949,8 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     call.symbol = e.builtin_name;
     // D-INT-31：载体触发内置名记进 binding_refs_（build_carriers 的
     // 第二触发通道；是否触发由 is_carrier_trigger_builtin 按名判定，
-    // 本分支内只有权限/广播四名触发，td_tts_speak_task 不触发——TTS
+    // 本分支内权限/广播四名与桥第二批的组合发起一名触发，
+    // td_tts_speak_task 不触发——TTS
     // 载体由 @code 的 new TextToSpeech / setOnUtteranceProgressListener
     // 绑定引用触发，见 D-72）。
     if (is_carrier_trigger_builtin(e.builtin_name) &&
@@ -3952,12 +3962,31 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
     if (failed_) return IrValue{};
     check_null(st, receiver, e.range);
     call.operands.push_back(receiver);
-    for (const auto& arg : e.args) {
-      IrValue v = lower_expr(*arg, st);
+    // 桥第二批（设计 §3.3 / §9）：每桥方法一个 C 入口，末尾加
+    // deadline_ms（int32，0 = 无超时）。超时重载的 超时 形参恒为最后
+    // 形参：在签名里找名为“超时”的形参；有则跳过该下标的显式实参、
+    // 最后把它作为 deadline 操作数；无则末尾追加 const_int(0)。
+    // （超时恒为最后形参，故“跳过 + 末尾追加”与原地直传等价；这里按
+    // 跳过写，使 deadline 的含义在 IR 里显式。）
+    int timeout_idx = -1;
+    if (is_bridge_builtin) {
+      for (size_t i = 0; i < e.signature.params.size(); ++i)
+        if (e.signature.params[i].name == "超时")
+          timeout_idx = static_cast<int>(i);
+    }
+    IrValue timeout_value{};
+    for (size_t i = 0; i < e.args.size(); ++i) {
+      if (is_bridge_builtin && timeout_idx >= 0 &&
+          static_cast<int>(i) == timeout_idx) {
+        timeout_value = lower_expr(*e.args[i], st);
+        if (failed_) return IrValue{};
+        continue;
+      }
+      IrValue v = lower_expr(*e.args[i], st);
       if (failed_) return IrValue{};
       call.operands.push_back(v);
     }
-    // td_tts_speak_task、7 个桥方法、td_broadcast_send 与
+    // td_tts_speak_task、11 个桥方法、td_broadcast_send 与
     // td_notify_post_task 不带事件号/请求码（TTS 见上；桥方法入口即知
     // 事件号，见设计稿 §3.3；发送广播无事件可等；通知无事件可等、
     // 固定渠道与固定通知 id，见 D-81）；其余四名带事件号，其中三名
@@ -3972,6 +4001,14 @@ IrValue IrBuilder::lower_call_expr(const HirExpr& e, FuncState& st) {
         e.builtin_name == "td_start_activity_for_result")
       call.operands.push_back(
           const_int(e.builtin_request_code, i32_type(), e.range));
+    // 桥第二批（设计 §3.3 / §9）：桥入口末尾的 deadline_ms。超时重载
+    // 走 timeout_value（已 lower 的实参值）；无超时形态追加 0。
+    if (is_bridge_builtin) {
+      if (timeout_idx >= 0)
+        call.operands.push_back(timeout_value);
+      else
+        call.operands.push_back(const_int(0, i32_type(), e.range));
+    }
     IrSignature sig;
     sig.return_type = return_type;
     for (const IrValue& op : call.operands)
