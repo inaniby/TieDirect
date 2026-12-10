@@ -1,0 +1,176 @@
+// Self-linker core, L-2: symbol resolution + relocation resolution
+// (STAGE4-SELF-LINKER-DESIGN.md §3.3, §5).
+//
+// The split with L-3 follows Aster's `linkObjects` /
+// `writeSharedObjectDyn`: this module resolves every input relocation
+// to its link-time target and records it as a `PendingReloc`
+// (Aster's `LinkPending`); L-3 assigns final addresses, creates
+// PLT/GOT, applies the patches and writes the `.so`. So "resolution"
+// here means: which definition, which import, which dynamic relocation
+// — the byte patching itself is L-3.
+//
+// Rules (design §5.1/§5.2, Aster `linkObjects`):
+// - Definition table keyed by name; two strong definitions of one
+//   symbol -> PKG-434 (`duplicate global symbol 'X' across input
+//   objects`, Aster's wording verbatim). Weak loses to strong; two
+//   weaks take the first. SHN_COMMON merges (strong > weak > common;
+//   common + common takes the larger size / max alignment).
+// - Undefined strong symbol with no provider -> PKG-435
+//   (`undefined reference to 'X'`, lld-style). Resolution order:
+//   this `.so` -> prebuilt `.so` `.dynsym` -> system-symbol list.
+//   Weak undefined -> dynamic import with no provider library
+//   (resolves to 0 at load; the real `.so` carries GLOB_DAT for the
+//   weak `__td_js_*` data symbols, see L-0 ① E-6).
+// - Archive members are pulled on demand only (standard rule: only a
+//   member defining a currently-undefined STRONG symbol), to a fixpoint.
+// - Relocation types outside the seven (283/282/275/277/257/260/261)
+//   -> PKG-436. CALL26/JUMP26 to a non-function, PREL64/PREL32 to an
+//   import, or a branch to a non-code section -> PKG-437.
+// - ADRP+ADD against a named defined global goes through a GOT slot
+//   (design §4.3; lld rejects the shape outright per D-BE-6, the
+//   self-linker routes it instead — the shape never occurs in current
+//   inputs, the backend uses section symbols). ADRP+ADD against a
+//   section symbol patches directly.
+// - Relocations in non-alloc (debug) sections resolve statically:
+//   an undefined target there is 0 (debug info is not loaded).
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "backend-aarch64/elf_writer.h"  // kReloc* numbers (shared with L-1)
+#include "common/diagnostics.h"
+#include "packaging/elf_reader.h"
+
+namespace tiedirect {
+namespace self_linker {
+
+// Diagnostic codes owned by the self-linker (PKG-43x, all free at L-2).
+inline constexpr char kErrDuplicateSymbol[] = "PKG-434";
+inline constexpr char kErrUndefinedSymbol[] = "PKG-435";
+inline constexpr char kErrUnsupportedReloc[] = "PKG-436";
+inline constexpr char kErrBadReloc[] = "PKG-437";
+
+// Relocation numbers live in elf_writer.h (shared with the backend);
+// this header does not duplicate them, so `using namespace self_linker`
+// never makes them ambiguous.
+
+
+// A system library's exported symbols (L-6's shipped list; L-2's tests
+// build it by hand). Maps a symbol name to its providing library.
+struct SystemSymbolProvider {
+  std::map<std::string, std::string> symbols;  // name -> "libc.so" etc.
+  const std::string* Lookup(const std::string& name) const {
+    auto it = symbols.find(name);
+    return it == symbols.end() ? nullptr : &it->second;
+  }
+};
+
+// A prebuilt `.so` (cxx §5.3): its DT_NEEDED name + its `.dynsym`
+// exports. Empty `exports` means stripped/unknown: its symbols are
+// treated as plain dynamic imports, never resolved from it.
+struct PrebuiltSharedLib {
+  std::string needed_name;           // SONAME, or the file name
+  std::vector<std::string> exports;  // `.dynsym` defined symbols
+};
+
+// One `ar` archive member (see ParseArchive).
+struct ArchiveMember {
+  std::string name;
+  std::vector<uint8_t> bytes;  // ET_REL object bytes
+};
+
+// Split a Unix `ar` archive into members. The global header must be
+// `!<arch>\n`; members named `/` (symbol table) and `//` (string table)
+// are kept as members — the caller skips them. BSD `#1/` long names
+// are rejected (PKG-431). On failure returns false and sets `*error`
+// to "PKG-431: <detail>".
+bool ParseArchive(const std::vector<uint8_t>& bytes,
+                  std::vector<ArchiveMember>* members, std::string* error);
+
+struct LinkInput {
+  std::vector<std::vector<uint8_t>> objects;   // ET_REL inputs
+  std::vector<std::vector<uint8_t>> archives;  // `ar` archives
+  std::vector<PrebuiltSharedLib> prebuilt_sos;
+  SystemSymbolProvider sys_syms;
+};
+
+// One merged output section: one input section, kept 1:1 (GC
+// granularity, design §6). `bytes` are the input bytes (relocations
+// NOT yet applied — see PendingReloc). The merged order is the link
+// order: read-only alloc, exec alloc, writable alloc (NOBITS last),
+// then non-alloc (debug/comment), input order inside each group.
+struct MergedSection {
+  size_t input_index = 0;  // index into the (possibly archive-extended)
+                           // object list
+  uint16_t section_index = 0;  // index inside that object
+  std::string name;
+  uint32_t type = 0;
+  uint64_t flags = 0;
+  uint64_t align = 0;
+  std::vector<uint8_t> bytes;  // file bytes (empty for NOBITS)
+  uint64_t size = 0;           // virtual size
+  bool synthetic = false;      // true for the `.bss.common` section
+};
+
+// A resolved symbol (design §5.1/§5.2).
+struct ResolvedSymbol {
+  enum class Kind { Defined, Absolute, DynamicImport };
+  Kind kind = Kind::Defined;
+  std::string name;
+  uint8_t type = 0;  // STT_FUNC / STT_OBJECT / STT_NOTYPE
+  uint64_t size = 0;
+  size_t section = 0;    // Defined: index into LinkResult::sections
+  uint64_t offset = 0;   // Defined: offset inside that section
+  uint64_t value = 0;    // Absolute: the link-time constant
+  std::string library;   // DynamicImport: provider ("" = weak, no lib)
+};
+
+// One input relocation, resolved to its link-time target (Aster's
+// `LinkPending`). L-3 applies it once addresses are assigned.
+struct PendingReloc {
+  size_t section = 0;  // section to patch (index into LinkResult::sections)
+  uint64_t offset = 0;  // byte offset inside that section
+  uint32_t type = 0;    // R_AARCH64_* number
+  int64_t addend = 0;   // input RELA addend
+
+  // How L-3 obtains the target address for a direct patch
+  // (CALL26/JUMP26/ADRP/ADD/PREL).
+  enum class AddressKind { Defined, Absolute, Plt, Got, Zero };
+  AddressKind address_kind = AddressKind::Defined;
+  size_t target_section = 0;   // Defined: index into LinkResult::sections
+  uint64_t target_offset = 0;  // Defined: offset inside that section
+  uint64_t absolute_value = 0;  // Absolute
+  std::string symbol_name;      // defined/imported symbol name (empty
+                                // for section-symbol targets)
+
+  // What dynamic relocation L-3 emits for this slot (ABS64 in an
+  // alloc section only; everything else is None).
+  enum class DynamicKind { None, Abs64, Relative, GlobDat };
+  DynamicKind dynamic_kind = DynamicKind::None;
+};
+
+struct LinkResult {
+  std::vector<MergedSection> sections;  // merged, in link order
+  std::map<std::string, ResolvedSymbol> symbols;  // every global name seen
+  std::vector<PendingReloc> pending;     // all relocations, resolved
+  std::vector<std::string> import_functions;  // dynamic-import functions
+                                              // (PLT order, first use)
+  std::vector<std::string> import_objects;    // dynamic-import objects
+                                              // (GOT order, first use)
+  std::vector<std::string> needed;  // DT_NEEDED names, in order
+  std::vector<std::string> pulled_archive_members;  // names, for logs
+};
+
+// Resolve + merge. Returns false with a Diagnostics error on:
+//   PKG-431 bad input (via elf_reader / ParseArchive),
+//   PKG-434 duplicate strong definition,
+//   PKG-435 undefined strong symbol with no provider,
+//   PKG-436 unsupported relocation type,
+//   PKG-437 relocation that cannot be applied (wrong target kind).
+bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags);
+
+}  // namespace self_linker
+}  // namespace tiedirect

@@ -826,3 +826,42 @@ VERNEEDNUM（T2 真机验证；若真机不接受则回退到复刻）。
 - **S4-L-4（API 级矩阵）**：一份 `td_runtime.o` 覆盖全部 API 级，无需分档。
 - **S4-L-8（`.symtab` 旗标）**：只由 `--strip` / `--no-strip` 决定；
 `--release` 对 `.so` 无影响，debug/release 不必分流。
+
+### C.6 L-2 实施时发现的重定位类型缺口（2026-12-10，须用户定夺）
+
+§3.1 的七种（257/260/261/275/277/282/283）只覆盖 tiecc 后端自己的
+`.o`（实测 `greeting.o` / `coro.o` / `jni_null_mid.o` 仅用其中五种，
+无一越界）。但 L-5 首轮要链的预编 `td_runtime.o`（NDK gcc 编译的 C，
+`tests/backend-aarch64/.build/td_runtime.o`）另有 **9 种、449 条（占其
+3,429 条重定位的 13.1%）**，七种之外：
+
+| 编号 | 名称 | 条数 | 用处 / 目标 |
+|---|---|---|---|
+| 311 | `R_AARCH64_ADR_GOT_PAGE` | 181 | 取可抢占全局地址（`stderr` 等 libc 对象、`ALooper_*` 等函数） |
+| 312 | `R_AARCH64_LD64_GOT_LO12_NC` | 181 | 与 311 成对（`ADR` + `LDR` 取 GOT 槽） |
+| 286 | `R_AARCH64_LDST64_ABS_LO12_NC` | 33 | `ADRP` 后 `LDR`/`STR` 64 位（目标多为 `.bss` 节符号） |
+| 285 | `R_AARCH64_LDST32_ABS_LO12_NC` | 13 | 同上，32 位 |
+| 299 | `R_AARCH64_LDST128_ABS_LO12_NC` | 1 | 同上，128 位 |
+| 562 | `R_AARCH64_TLSDESC_ADR_PAGE21` | 10 | TLS 描述符取址（4 个 `static _Thread_local` 变量，目标 `.LANCHOR3`） |
+| 563 | `R_AARCH64_TLSDESC_LD64_LO12` | 10 | 同上 |
+| 564 | `R_AARCH64_TLSDESC_ADD_LO12` | 10 | 同上 |
+| 569 | `R_AARCH64_TLSDESC_CALL` | 10 | 同上（`BLR` 描述符解析函数） |
+
+**后果**：L-2 按 S4-L-3 的七种实施，对这 9 种报 PKG-436（§3.1 原文
+本就预见预编件“可能用到同一集合之外的类型（届时报不支持的类型错，
+不静默）”——但实测证明这不是未来输入的问题，首轮输入 `td_runtime.o`
+本身就越界）。L-5/L-7 若要链真实的 `td_runtime.o`，S4-L-3 须扩展，
+至少覆盖 311/312/285/286/299（GOT 对 + LDST，均为 L-3 已有 GOT 槽
+机制的直接延伸，打补丁编码不同而已）；562–569 的 TLSDESC 族则须另
+做 TLS 段 + GOT 描述符槽 + `R_AARCH64_TLSDESC` 动态重定位的新机制，
+属设计级扩展，不宜在 L-2 里悄悄加。**待用户定**：是否在 L-3 之前先
+扩展 S4-L-3（推荐：先扩 311/312/285/286/299 五种，TLSDESC 族另立
+决策）。
+
+**附带发现（L-0 ⑧ 的变体问题）**：本份 `td_runtime.o`（测试线编译）
+**无** `__emutls_get_address` 引用（grep 为空），4 个 `_Thread_local`
+变量走真实 TLSDESC（`.tbss` 节 + 上述 40 条 TLSDESC 重定位），与
+L-0 ⑧ 探针的 APK 构建件（120 次 `CALL26` 引用 `__emutls_get_address`）
+不一致——两份 `td_runtime.o` 的 TLS 降级方式不同，编译旗标不同所致。
+L-5 附预编 `.o` 时须先钉死以哪一份为准（测试线件还是 APK 构建件），
+再定 emutls 成员是否还需附带。记为未决 **U4**。

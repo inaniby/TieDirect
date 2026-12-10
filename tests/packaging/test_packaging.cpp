@@ -30,6 +30,7 @@
 #include "packaging/bignum.h"
 #include "packaging/elf_reader.h"
 #include "packaging/hash_util.h"
+#include "packaging/self_linker.h"
 #include "packaging/linker.h"
 #include "packaging/packaging.h"
 #include "packaging/signer.h"
@@ -108,9 +109,10 @@ static bool SystemOk(const std::string& cmd) {
 
 // Compile a .c fixture to a relocatable AArch64 .o with the cross gcc.
 static bool CompileFixture(const std::string& c_path,
-                           const std::string& o_path) {
-  std::string cmd = "aarch64-linux-gnu-gcc -c -fPIC -O2 \"" + c_path +
-                    "\" -o \"" + o_path + "\" 2>/dev/null";
+                           const std::string& o_path,
+                           const std::string& extra_flags = "") {
+  std::string cmd = "aarch64-linux-gnu-gcc -c -fPIC -O2 " + extra_flags +
+                    " \"" + c_path + "\" -o \"" + o_path + "\" 2>/dev/null";
   return SystemOk(cmd);
 }
 
@@ -2750,6 +2752,548 @@ int main(int argc, char** argv) {
         Check(patched && expect_pkg431(bad),
               "elf-reader: section data OOB -> PKG-431");
       }
+    }
+  }
+
+  // §26. L-2: self-linker symbol resolution + relocation resolution.
+  {
+    using namespace self_linker;
+    // Helpers: build a synthetic ET_REL with the backend's writer; link it.
+    auto make_obj = [](std::vector<ElfSection> secs,
+                       std::vector<ElfSymbol> syms) {
+      return write_elf_object(secs, syms);
+    };
+    auto text_sec = [](const std::string& name) {
+      ElfSection s;
+      s.name = name;
+      s.type = kShtProgbits;
+      s.flags = kShfAlloc | kShfExecinstr;
+      s.align = 4;
+      s.data = {0xC0, 0x03, 0x5F, 0xD6, 0x00, 0x00, 0x00, 0x94};
+      return s;
+    };
+    auto func_sym = [](const std::string& name, const std::string& sec,
+                       uint8_t bind = kStbGlobal) {
+      return ElfSymbol{name, bind, kSttFunc, sec, 0, 8};
+    };
+    auto diag_has = [](const Diagnostics& d, const std::string& code,
+                       const std::string& fragment) {
+      for (const auto& item : d.items())
+        if (item.code == code &&
+            item.message.find(fragment) != std::string::npos)
+          return true;
+      return false;
+    };
+    // (a) Duplicate strong definition -> PKG-434, Aster's wording.
+    {
+      ElfSection ta = text_sec(".text.a");
+      ElfSection tb = text_sec(".text.b");
+      LinkInput in;
+      in.objects = {make_obj({ta}, {func_sym("dup_fn", ".text.a")}),
+                    make_obj({tb}, {func_sym("dup_fn", ".text.b")})};
+      LinkResult out;
+      Diagnostics d;
+      Check(!LinkObjects(in, &out, &d) &&
+                diag_has(d, "PKG-434",
+                         "duplicate global symbol 'dup_fn' across input "
+                         "objects"),
+            "self-link: duplicate strong definition -> PKG-434");
+    }
+    // (b) Strong + weak definition -> strong wins, no error.
+    // (c) Weak + weak definition -> first wins.
+    {
+      LinkInput in;
+      in.objects = {
+          make_obj({text_sec(".text.a")}, {func_sym("w_fn", ".text.a")}),
+          make_obj({text_sec(".text.b")},
+                   {func_sym("w_fn", ".text.b", 2)})};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: strong + weak definition -> strong wins");
+      auto it = out.symbols.find("w_fn");
+      Check(it != out.symbols.end() &&
+                it->second.kind == ResolvedSymbol::Kind::Defined &&
+                out.sections[it->second.section].name == ".text.a",
+            "self-link: strong + weak resolves to the strong section");
+    }
+    {
+      LinkInput in;
+      in.objects = {
+          make_obj({text_sec(".text.a")},
+                   {func_sym("w_fn", ".text.a", 2)}),
+          make_obj({text_sec(".text.b")},
+                   {func_sym("w_fn", ".text.b", 2)})};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: weak + weak definition -> first wins");
+      auto it = out.symbols.find("w_fn");
+      Check(it != out.symbols.end() &&
+                out.sections[it->second.section].name == ".text.a",
+            "self-link: weak + weak resolves to the first section");
+    }
+    // (d) Undefined function with a provider -> PLT import + NEEDED.
+    // (e) Undefined object with a provider -> GOT import + NEEDED.
+    // (f) Undefined strong, no provider -> PKG-435 naming the symbol.
+    {
+      ElfSection caller = text_sec(".text.main");
+      caller.relocs = {{4, kRelocCall26, "td_print", "", 0}};
+      LinkInput in;
+      in.objects = {make_obj(
+          {caller},
+          {func_sym("main", ".text.main"),
+           ElfSymbol{"td_print", kStbGlobal, kSttNotype, "", 0, 0}})};
+      in.sys_syms.symbols = {{"td_print", "libc.so"}};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: undefined function with provider links");
+      Check(out.import_functions ==
+                std::vector<std::string>{"td_print"} &&
+                out.needed == std::vector<std::string>{"libc.so"},
+            "self-link: function import -> PLT set + NEEDED libc.so");
+      bool plt = false;
+      for (const PendingReloc& p : out.pending)
+        if (p.type == kRelocCall26 &&
+            p.address_kind == PendingReloc::AddressKind::Plt &&
+            p.symbol_name == "td_print")
+          plt = true;
+      Check(plt, "self-link: CALL26 to import resolves to PLT");
+    }
+    {
+      ElfSection tab;
+      tab.name = ".data.rel.ro.tab";
+      tab.type = kShtProgbits;
+      tab.flags = kShfAlloc | kShfWrite;
+      tab.align = 8;
+      tab.data = std::vector<uint8_t>(8, 0);
+      tab.relocs = {{0, kRelocAbs64, "g_obj", "", 0}};
+      LinkInput in;
+      in.objects = {make_obj(
+          {tab},
+          {ElfSymbol{"g_obj", kStbGlobal, kSttObject, "", 0, 0}})};
+      in.sys_syms.symbols = {{"g_obj", "libandroid.so"}};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: undefined object with provider links");
+      Check(out.import_objects == std::vector<std::string>{"g_obj"} &&
+                out.needed == std::vector<std::string>{"libandroid.so"},
+            "self-link: object import -> GOT set + NEEDED libandroid.so");
+      bool globdat = false;
+      for (const PendingReloc& p : out.pending)
+        if (p.type == kRelocAbs64 &&
+            p.dynamic_kind == PendingReloc::DynamicKind::GlobDat &&
+            p.symbol_name == "g_obj")
+          globdat = true;
+      Check(globdat, "self-link: ABS64 to import resolves to GLOB_DAT");
+    }
+    {
+      ElfSection caller = text_sec(".text.main");
+      caller.relocs = {{4, kRelocCall26, "nope", "", 0}};
+      LinkInput in;
+      in.objects = {make_obj(
+          {caller},
+          {func_sym("main", ".text.main"),
+           ElfSymbol{"nope", kStbGlobal, kSttNotype, "", 0, 0}})};
+      LinkResult out;
+      Diagnostics d;
+      Check(!LinkObjects(in, &out, &d) &&
+                diag_has(d, "PKG-435", "undefined reference to 'nope'"),
+            "self-link: undefined strong, no provider -> PKG-435");
+    }
+    // (g) Weak undefined function, no provider -> PLT import, no NEEDED.
+    // (h) Weak undefined object, no provider -> GOT import, no NEEDED.
+    {
+      ElfSection caller = text_sec(".text.main");
+      caller.relocs = {{4, kRelocCall26, "wcall", "", 0}};
+      LinkInput in;
+      in.objects = {make_obj(
+          {caller},
+          {func_sym("main", ".text.main"),
+           ElfSymbol{"wcall", 2, kSttNotype, "", 0, 0}})};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: weak undefined function links (no provider)");
+      Check(out.import_functions == std::vector<std::string>{"wcall"} &&
+                out.needed.empty(),
+            "self-link: weak function import has no NEEDED");
+    }
+    {
+      ElfSection tab;
+      tab.name = ".data.rel.ro.tab";
+      tab.type = kShtProgbits;
+      tab.flags = kShfAlloc | kShfWrite;
+      tab.align = 8;
+      tab.data = std::vector<uint8_t>(8, 0);
+      tab.relocs = {{0, kRelocAbs64, "wdata", "", 0}};
+      LinkInput in;
+      in.objects = {make_obj(
+          {tab}, {ElfSymbol{"wdata", 2, kSttObject, "", 0, 0}})};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: weak undefined object links (no provider)");
+      Check(out.import_objects == std::vector<std::string>{"wdata"} &&
+                out.needed.empty(),
+            "self-link: weak object import has no NEEDED");
+    }
+    // (i) Relocation resolution details (all seven types + section targets).
+    {
+      ElfSection text = text_sec(".text.main");
+      text.relocs = {
+          {4, kRelocCall26, "helper", "", 0},
+          {0, kRelocJump26, "helper", "", 0},
+      };
+      ElfSection ro;
+      ro.name = ".rodata.str";
+      ro.type = kShtProgbits;
+      ro.flags = kShfAlloc;
+      ro.align = 1;
+      ro.data = {'a', 'b', '\0', '\0'};
+      ElfSection vtab;
+      vtab.name = ".data.rel.ro.vtab";
+      vtab.type = kShtProgbits;
+      vtab.flags = kShfAlloc | kShfWrite;
+      vtab.align = 8;
+      vtab.data = std::vector<uint8_t>(16, 0);
+      vtab.relocs = {{0, kRelocAbs64, "helper", "", 0},
+                     {8, kRelocAbs64, "", ".rodata.str", 0}};
+      ElfSection code2 = text_sec(".text.addr");
+      code2.relocs = {{0, kRelocAdrPrelPgHi21, "", ".rodata.str", 0},
+                      {4, kRelocAddAbsLo12Nc, "", ".rodata.str", 0},
+                      {0, kRelocAdrPrelPgHi21, "helper", "", 0},
+                      {4, kRelocAddAbsLo12Nc, "helper", "", 0}};
+      ElfSection eh;
+      eh.name = ".eh_frame";
+      eh.type = kShtProgbits;
+      eh.flags = kShfAlloc;
+      eh.align = 8;
+      eh.data = std::vector<uint8_t>(16, 0);
+      eh.relocs = {{8, kRelocPrel64, "", ".text.main", 0}};
+      ElfSection dbg;
+      dbg.name = ".debug_info";
+      dbg.type = kShtProgbits;
+      dbg.flags = 0;
+      dbg.align = 1;
+      dbg.data = std::vector<uint8_t>(8, 0);
+      dbg.relocs = {{0, kRelocPrel32, "helper", "", 0}};
+      ElfSection helper = text_sec(".text.helper");
+      LinkInput in;
+      in.objects = {make_obj({text, ro, vtab, code2, eh, dbg, helper},
+                             {func_sym("main", ".text.main"),
+                              func_sym("addr", ".text.addr"),
+                              func_sym("helper", ".text.helper")})};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: seven-type object links");
+      auto find_pending = [&](uint32_t type, const std::string& sec) {
+        for (const PendingReloc& p : out.pending)
+          if (p.type == type &&
+              out.sections[p.section].name == sec)
+            return &p;
+        return static_cast<const PendingReloc*>(nullptr);
+      };
+      auto helper_sec = [&] {
+        for (size_t i = 0; i < out.sections.size(); ++i)
+          if (out.sections[i].name == ".text.helper") return i;
+        return SIZE_MAX;
+      }();
+      const PendingReloc* call26 = find_pending(kRelocCall26, ".text.main");
+      const PendingReloc* jump26 = find_pending(kRelocJump26, ".text.main");
+      Check(call26 != nullptr &&
+                call26->address_kind ==
+                    PendingReloc::AddressKind::Defined &&
+                call26->target_section == helper_sec &&
+                call26->target_offset == 0,
+            "self-link: CALL26 to defined resolves direct");
+      Check(jump26 != nullptr &&
+                jump26->address_kind ==
+                    PendingReloc::AddressKind::Defined &&
+                jump26->target_section == helper_sec,
+            "self-link: JUMP26 to defined resolves direct");
+      const PendingReloc* adrp_sec =
+          find_pending(kRelocAdrPrelPgHi21, ".text.addr");
+      Check(adrp_sec != nullptr &&
+                adrp_sec->address_kind ==
+                    PendingReloc::AddressKind::Defined &&
+                out.sections[adrp_sec->target_section].name ==
+                    ".rodata.str",
+            "self-link: ADRP to section symbol resolves direct");
+      // The second ADRP in .text.addr targets the named global -> GOT.
+      bool adrp_got = false;
+      for (const PendingReloc& p : out.pending)
+        if (p.type == kRelocAdrPrelPgHi21 &&
+            out.sections[p.section].name == ".text.addr" &&
+            p.address_kind == PendingReloc::AddressKind::Got &&
+            p.symbol_name == "helper")
+          adrp_got = true;
+      Check(adrp_got,
+            "self-link: ADRP to named defined global resolves to GOT");
+      bool abs64_dyn = false, abs64_rel = false;
+      for (const PendingReloc& p : out.pending)
+        if (p.type == kRelocAbs64 &&
+            out.sections[p.section].name == ".data.rel.ro.vtab") {
+          if (p.dynamic_kind == PendingReloc::DynamicKind::Abs64 &&
+              p.symbol_name == "helper")
+            abs64_dyn = true;
+          if (p.dynamic_kind == PendingReloc::DynamicKind::Relative)
+            abs64_rel = true;
+        }
+      Check(abs64_dyn,
+            "self-link: ABS64 to defined named resolves to dynamic ABS64");
+      Check(abs64_rel,
+            "self-link: ABS64 to section symbol resolves to RELATIVE");
+      const PendingReloc* prel64 = find_pending(kRelocPrel64, ".eh_frame");
+      const PendingReloc* prel32 = find_pending(kRelocPrel32, ".debug_info");
+      Check(prel64 != nullptr &&
+                prel64->address_kind ==
+                    PendingReloc::AddressKind::Defined,
+            "self-link: PREL64 to defined resolves direct");
+      Check(prel32 != nullptr &&
+                prel32->address_kind ==
+                    PendingReloc::AddressKind::Defined,
+            "self-link: PREL32 to defined resolves direct");
+    }
+    // (i2) Negative relocation cases.
+    {
+      // CALL26 to a defined OBJECT -> PKG-437.
+      ElfSection caller = text_sec(".text.main");
+      caller.relocs = {{4, kRelocCall26, "gvar", "", 0}};
+      ElfSection data;
+      data.name = ".data.rel.ro.g";
+      data.type = kShtProgbits;
+      data.flags = kShfAlloc | kShfWrite;
+      data.align = 8;
+      data.data = std::vector<uint8_t>(8, 0);
+      LinkInput in;
+      in.objects = {make_obj(
+          {caller, data},
+          {func_sym("main", ".text.main"),
+           ElfSymbol{"gvar", kStbGlobal, kSttObject, ".data.rel.ro.g", 0,
+                     8}})};
+      LinkResult out;
+      Diagnostics d;
+      Check(!LinkObjects(in, &out, &d) && HasCode(d, "PKG-437"),
+            "self-link: CALL26 to defined object -> PKG-437");
+    }
+    {
+      // PREL64 to an import -> PKG-437.
+      ElfSection eh;
+      eh.name = ".eh_frame";
+      eh.type = kShtProgbits;
+      eh.flags = kShfAlloc;
+      eh.align = 8;
+      eh.data = std::vector<uint8_t>(16, 0);
+      eh.relocs = {{8, kRelocPrel64, "ext_fn", "", 0}};
+      LinkInput in;
+      in.objects = {make_obj(
+          {eh},
+          {ElfSymbol{"ext_fn", kStbGlobal, kSttNotype, "", 0, 0}})};
+      in.sys_syms.symbols = {{"ext_fn", "libc.so"}};
+      LinkResult out;
+      Diagnostics d;
+      Check(!LinkObjects(in, &out, &d) && HasCode(d, "PKG-437"),
+            "self-link: PREL64 to import -> PKG-437");
+    }
+    {
+      // Unknown relocation type -> PKG-436.
+      ElfSection text = text_sec(".text.main");
+      text.relocs = {{0, 1027, "helper", "", 0}};  // R_AARCH64_RELATIVE
+      LinkInput in;
+      in.objects = {make_obj(
+          {text},
+          {func_sym("main", ".text.main"),
+           func_sym("helper", ".text.main")})};
+      LinkResult out;
+      Diagnostics d;
+      Check(!LinkObjects(in, &out, &d) && HasCode(d, "PKG-436"),
+            "self-link: unknown relocation type -> PKG-436");
+    }
+    // (j) Archive: only the member providing a needed symbol is pulled.
+    {
+      auto make_archive = [](const std::vector<std::pair<std::string,
+                                                          std::vector<uint8_t>>>&
+                                  members) {
+        std::vector<uint8_t> ar = {'!', '<', 'a', 'r', 'c', 'h', '>', '\n'};
+        auto append = [&](const std::string& name,
+                          const std::vector<uint8_t>& bytes) {
+          std::string header = name + "/";
+          header.resize(16, ' ');
+          std::string h = header + "0           " + "0     " + "0     " +
+                          "100644  " + std::to_string(bytes.size());
+          h.resize(58, ' ');
+          h += "`\n";
+          ar.insert(ar.end(), h.begin(), h.end());
+          ar.insert(ar.end(), bytes.begin(), bytes.end());
+          if (bytes.size() % 2 == 1) ar.push_back('\n');
+        };
+        for (const auto& m : members) append(m.first, m.second);
+        return ar;
+      };
+      ElfSection helper = text_sec(".text.helper");
+      ElfSection unused = text_sec(".text.unused");
+      std::vector<uint8_t> helper_o =
+          make_obj({helper}, {func_sym("helper_func", ".text.helper")});
+      std::vector<uint8_t> unused_o =
+          make_obj({unused}, {func_sym("unused_func", ".text.unused")});
+      ElfSection caller = text_sec(".text.main");
+      caller.relocs = {{4, kRelocCall26, "helper_func", "", 0}};
+      LinkInput in;
+      in.objects = {make_obj(
+          {caller},
+          {func_sym("main", ".text.main"),
+           ElfSymbol{"helper_func", kStbGlobal, kSttNotype, "", 0, 0}})};
+      in.archives = {make_archive(
+          {{"helper.o", helper_o}, {"unused.o", unused_o}})};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: archive pull links");
+      Check(out.pulled_archive_members ==
+                std::vector<std::string>{"helper.o"},
+            "self-link: only the needed archive member is pulled");
+      bool has_helper = false, has_unused = false;
+      for (const MergedSection& s : out.sections) {
+        if (s.name == ".text.helper") has_helper = true;
+        if (s.name == ".text.unused") has_unused = true;
+      }
+      Check(has_helper && !has_unused,
+            "self-link: pulled member's sections merged, other member's not");
+    }
+    // (k) Archive member with the wrong machine -> PKG-431.
+    {
+      ElfSection helper = text_sec(".text.helper");
+      std::vector<uint8_t> helper_o =
+          make_obj({helper}, {func_sym("helper_func", ".text.helper")});
+      helper_o[0x12] = 62;  // e_machine = x86-64
+      helper_o[0x13] = 0;
+      std::vector<uint8_t> ar = {'!', '<', 'a', 'r', 'c', 'h', '>', '\n'};
+      std::string header = "helper.o/";
+      header.resize(16, ' ');
+      std::string h = header + "0           " + "0     " + "0     " +
+                      "100644  " + std::to_string(helper_o.size());
+      h.resize(58, ' ');
+      h += "`\n";
+      ar.insert(ar.end(), h.begin(), h.end());
+      ar.insert(ar.end(), helper_o.begin(), helper_o.end());
+      LinkInput in;
+      in.objects = {make_obj({text_sec(".text.main")},
+                             {func_sym("main", ".text.main")})};
+      in.archives = {ar};
+      LinkResult out;
+      Diagnostics d;
+      Check(!LinkObjects(in, &out, &d) && HasCode(d, "PKG-431"),
+            "self-link: archive member with wrong machine -> PKG-431");
+    }
+    // (l) COMMON symbol: allocated in the synthetic `.bss.common`.
+    {
+      std::string common_o = (tmp / "common.o").string();
+      Check(CompileFixture((fixtures / "common.c").string(), common_o,
+                           "-fcommon"),
+            "self-link: compile common fixture");
+      std::vector<uint8_t> common_bytes;
+      Check(ReadFileBytes(common_o, &common_bytes),
+            "self-link: read common .o");
+      LinkInput in;
+      in.objects = {common_bytes};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: COMMON object links");
+      auto it = out.symbols.find("shared_counter");
+      bool in_common = false;
+      if (it != out.symbols.end() &&
+          it->second.kind == ResolvedSymbol::Kind::Defined)
+        in_common =
+            out.sections[it->second.section].name == ".bss.common";
+      Check(in_common,
+            "self-link: COMMON symbol allocated in .bss.common");
+    }
+    // (m) Merge order: R, RE, RW (NOBITS last), non-alloc.
+    {
+      ElfSection t = text_sec(".text.a");
+      ElfSection bss;
+      bss.name = ".bss.y";
+      bss.type = kShtNobits;
+      bss.flags = kShfAlloc | kShfWrite;
+      bss.align = 8;
+      bss.is_nobits = true;
+      bss.nobits_size = 8;
+      ElfSection ro;
+      ro.name = ".rodata.str";
+      ro.type = kShtProgbits;
+      ro.flags = kShfAlloc;
+      ro.align = 1;
+      ro.data = {'x', '\0'};
+      ElfSection rw;
+      rw.name = ".data.rel.ro.x";
+      rw.type = kShtProgbits;
+      rw.flags = kShfAlloc | kShfWrite;
+      rw.align = 8;
+      rw.data = std::vector<uint8_t>(8, 0);
+      ElfSection dbg;
+      dbg.name = ".debug_line";
+      dbg.type = kShtProgbits;
+      dbg.flags = 0;
+      dbg.align = 1;
+      dbg.data = std::vector<uint8_t>(4, 0);
+      ElfSection comment;
+      comment.name = ".comment";
+      comment.type = kShtProgbits;
+      comment.flags = 0;
+      comment.align = 1;
+      comment.data = {'T', 'D'};
+      LinkInput in;
+      in.objects = {make_obj({t, bss, ro, rw, dbg, comment},
+                             {func_sym("a", ".text.a")})};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: merge-order object links");
+      std::vector<std::string> names;
+      for (const MergedSection& s : out.sections) names.push_back(s.name);
+      Check(names == std::vector<std::string>{".rodata.str", ".text.a",
+                                              ".data.rel.ro.x", ".bss.y",
+                                              ".debug_line", ".comment"},
+            "self-link: merged sections in R/RE/RW/non-alloc order");
+    }
+    // (n) Prebuilt `.so`: exports resolve; stripped (empty) does not.
+    {
+      ElfSection caller = text_sec(".text.main");
+      caller.relocs = {{4, kRelocCall26, "ext_fn", "", 0}};
+      LinkInput in;
+      in.objects = {make_obj(
+          {caller},
+          {func_sym("main", ".text.main"),
+           ElfSymbol{"ext_fn", kStbGlobal, kSttNotype, "", 0, 0}})};
+      in.prebuilt_sos = {PrebuiltSharedLib{"libfoo.so", {"ext_fn"}}};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: prebuilt .so export resolves");
+      Check(out.needed == std::vector<std::string>{"libfoo.so"},
+            "self-link: prebuilt .so contributes DT_NEEDED");
+    }
+    {
+      ElfSection caller = text_sec(".text.main");
+      caller.relocs = {{4, kRelocCall26, "ext_fn", "", 0}};
+      LinkInput in;
+      in.objects = {make_obj(
+          {caller},
+          {func_sym("main", ".text.main"),
+           ElfSymbol{"ext_fn", kStbGlobal, kSttNotype, "", 0, 0}})};
+      in.prebuilt_sos = {PrebuiltSharedLib{"libfoo.so", {}}};
+      in.sys_syms.symbols = {{"ext_fn", "libc.so"}};
+      LinkResult out;
+      Diagnostics d;
+      Check(LinkObjects(in, &out, &d) && !d.has_errors(),
+            "self-link: stripped prebuilt .so falls through to sys list");
+      Check(out.needed == std::vector<std::string>{"libc.so"},
+            "self-link: stripped prebuilt .so does not shadow sys lookup");
     }
   }
 
