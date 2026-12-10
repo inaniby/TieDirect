@@ -399,6 +399,83 @@ void test_verify_accepts_valid() {
   check(verifies(m), "verify_accepts_valid");
 }
 
+// 移位 lowering（第 4 阶段 Q_rsqrt）：HIR 二元名 "<<" / ">>" 落为
+// IrOp::Shl / Shr；全管线 Sema -> HIR -> IR 打印含 shl / shr 且校验通过。
+void test_shift_pipeline() {
+  Builder b;
+  AstCompilationUnit* cu = b.unit("示例");
+  ClassDecl* c = b.klass("主窗口");
+  auto bin = [&](BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+    auto* e = b.mk<BinaryExpr>();
+    e->op = op;
+    e->lhs = lhs;
+    e->rhs = rhs;
+    return e;
+  };
+  c->members.push_back(b.method(
+      "创建完毕", {}, nullptr,
+      b.block({b.var_decl("a", b.tref("整数"),
+                          bin(BinaryOp::Shl, b.lit(8), b.lit(1))),
+               b.var_decl("c", b.tref("整数"),
+                          bin(BinaryOp::Shr, b.ident("a"), b.lit(1)))})));
+  cu->classes.push_back(c);
+  Diagnostics diags;
+  BindingTable bindings;
+  std::vector<SemaFile> files{{cu, "主.t"}};
+  Sema sema(files, b.arena, bindings, diags);
+  if (!sema.run()) {
+    check(false, "shift_pipeline_sema", diags.first_error().message);
+    return;
+  }
+  HirBuilder hb(files, sema.symbol_table_mut(),
+                sema.generic_instantiations(), bindings, diags, "测试");
+  std::unique_ptr<HirModule> hir = hb.build();
+  if (hir == nullptr) {
+    check(false, "shift_pipeline_hir", diags.first_error().message);
+    return;
+  }
+  IrBuilder ib(hir.get(), diags);
+  std::unique_ptr<IrModule> ir = ib.build();
+  if (ir == nullptr) {
+    check(false, "shift_pipeline_ir", diags.first_error().message);
+    return;
+  }
+  check(verifies(*ir), "shift_pipeline_verify");
+  std::string text = print_ir(*ir);
+  check(text.find("shl") != std::string::npos, "shift_pipeline_has_shl",
+        text);
+  check(text.find("shr") != std::string::npos, "shift_pipeline_has_shr",
+        text);
+}
+
+void test_verify_shift_result_type() {
+  // 移位结果须为左操作数类型：i32 << i32 得 i64 即拒。
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  bb.instructions.push_back(instr(IrOp::Shl, temp(0, i64_type()),
+                                  {const_int(1), const_int(2)}));
+  bb.instructions.push_back(instr(IrOp::Return));
+  check(!verifies(m), "verify_rejects_shift_result_not_lhs_type");
+}
+
+void test_verify_shift_float_operand() {
+  // 移位操作数须为整数：f32 >> i32 即拒。
+  IrModule m = make_valid_module();
+  IrBasicBlock& bb = m.functions[0].blocks[0];
+  bb.instructions.clear();
+  IrType f32;
+  f32.kind = IrTypeKind::F32;
+  IrValue fconst;
+  fconst.kind = IrValue::Kind::ConstFloat;
+  fconst.type = f32;
+  fconst.float_value = 1.5;
+  bb.instructions.push_back(instr(IrOp::Shr, temp(0, i32_type()),
+                                  {fconst, const_int(1)}));
+  bb.instructions.push_back(instr(IrOp::Return));
+  check(!verifies(m), "verify_rejects_shift_float_operand");
+}
+
 // D-INT-31：只调权限/广播内置、不写任何处理块的程序，IR 的
 // binding_refs 必须含四个载体触发内置名（build_carriers 的第二触发
 // 通道；事件表里没有对应事件时全靠它出 DEX）。非载体内置 td_print
@@ -5059,6 +5136,9 @@ int main() {
   test_verify_try_missing_handler_block();
   test_verify_try_throw_needs_ref();
   test_verify_accepts_valid();
+  test_shift_pipeline();
+  test_verify_shift_result_type();
+  test_verify_shift_float_operand();
   test_verify_temp_used_before_def();
   test_verify_temp_defined_twice();
   test_verify_block_without_terminator();

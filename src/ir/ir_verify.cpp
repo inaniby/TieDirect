@@ -784,12 +784,23 @@ struct Checker {
         }
         break;
       case IrOp::Xor:
-      case IrOp::Shl:
-      case IrOp::Shr:
         if (instr.operands.size() == 2) {
           if (!is_integer(instr.operands[0].type) ||
               !is_integer(instr.operands[1].type))
             error(instr.range, kTypeCode, "位运算的操作数须为整数类型");
+        }
+        break;
+      case IrOp::Shl:
+      case IrOp::Shr:
+        // 移位（第 4 阶段 Q_rsqrt）：两侧整数，结果须为整数且等于
+        // 左操作数类型（sema 规则：结果 = 左操作数类型）。
+        if (instr.operands.size() == 2) {
+          if (!is_integer(instr.operands[0].type) ||
+              !is_integer(instr.operands[1].type))
+            error(instr.range, kTypeCode, "位运算的操作数须为整数类型");
+          if (instr.result.has_value() &&
+              !(instr.result.type == instr.operands[0].type))
+            error(instr.range, kTypeCode, "移位运算结果须为左操作数类型");
         }
         break;
       case IrOp::BitAnd:

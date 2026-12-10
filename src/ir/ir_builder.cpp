@@ -3469,6 +3469,10 @@ IrValue IrBuilder::lower_expr(const HirExpr& e, FuncState& st) {
       else if (e.name == "|") op = IrOp::BitOr;
       else if (e.name == "&") op = IrOp::BitAnd;
       else if (e.name == "^") op = IrOp::Xor;
+      // 移位（第 4 阶段 Q_rsqrt）：sema 已保证两侧整数、结果 = 左操作数
+      // 类型；`>>` 的算术/逻辑之分在后端按左操作数类型定。
+      else if (e.name == "<<") op = IrOp::Shl;
+      else if (e.name == ">>") op = IrOp::Shr;
       else {
         error(e.range, "内部错误：不支持的二元运算符 '" + e.name + "'");
         return IrValue{};
