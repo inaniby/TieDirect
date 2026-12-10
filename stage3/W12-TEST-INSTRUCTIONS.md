@@ -1070,23 +1070,25 @@
 
 ### 包（以此为准）
 
-13 个自写链包在 `~/workspace/vl3-dual/postfix-rebased/apks/`（尖 **`d3edac3`**，d1/d2/d5/d4 修法后重打，2026-12-10；**bridge2 这次是当前版**，不再是骨架版）。verify-apk 13/13 PASS；apksigner 13/13 均为 v1 false、v2 true、v3 true。上一轮包（尖 `294b238`，bridge2 为骨架版）仍在同一目录，未覆盖，SHA 见 `SHA256SUMS.txt`。
+13 个自写链包在 `~/workspace/vl3-dual/postfix-rebased/apks/`（尖 **`ac9c55e`**，RELATIVE 加数重复修法后重打，2026-12-10；**bridge2 这次是当前版**，不再是骨架版）。verify-apk 13/13 PASS；apksigner 13/13 均为 v1 false、v2 true、v3 true。上一轮包（尖 `294b238`，bridge2 为骨架版）仍在同一目录，未覆盖，SHA 见 `SHA256SUMS.txt`。
+
+**本次重打原因（RELATIVE 修法）**：上一轮 d3edac3 包的 webview 在真机启动 1 秒崩（SIGSEGV，`td_jni_init_cache`，故障地址含 ASCII "10"）；NDK 链同源码包正常，已定性为自写链回归。根因：`self_linker.cpp` 解析时已把加数折进 `target_offset`，`so_writer.cpp:1248` 发 RELATIVE 时又加了一次 `p.addend`，所有由输入 ABS64（加数非零）派生的 RELATIVE 都偏高，`.data.rel.ro` 130 个串指针错位。本轮只改这一行。**判据**：webview 包 TLS 崩溃应消失（能进 JS 桥页面）；log 与 JS 桥字符串应恢复正常（`你好 世界`、`静态对照` 等字面量不再错位）。
 
 | 包 | 字节数 | SHA-256 | Android 包名 |
 |---|---|---|---|
-| `webview-self-d3edac3.apk` | 186289 | `66ef7c1ef8b213d715c1ca6b9adddf95dbbe5671d22db43d159b1a457e06eee0` | `com.example.webviewdemo` |
-| `bridge-self-d3edac3.apk` | 209969 | `b6208a7a68948b6a2eabf4f40a81afa495f627069f91d2856a316249814ab48e` | `com.example.bridgedemo` |
-| `bridge2-self-d3edac3.apk` | 225795 | `d538604e2a53815c6c53a0a36bdbd3d952b0808e15f9537ecc665cd62022b217` | `com.example.bridge2demo` |
-| `taskgroup-self-d3edac3.apk` | 198893 | `e54dd4c3e7d073174f510991196c54d110e0e8eef8af1013962a9a87582515cd` | `com.example.taskgroupdemo` |
-| `coro-self-d3edac3.apk` | 184912 | `32b7db9e892044753b566da48890d7b83cf8b2da2024df4f558d4bd0e43be673` | `com.example.corodemo` |
-| `d75-self-d3edac3.apk` | 185382 | `ba1d7a0ad70368b216238b8cd16ff3b45be2f4c823cea2a96603d5f51c70e1aa` | `com.example.d75demo` |
-| `notify-self-d3edac3.apk` | 180306 | `5eb0d7c79c749f6482aa65f262be57e5b647525d94c83d60a129dab0e4c01fc8` | `com.example.notifydemo` |
-| `ttsstop-self-d3edac3.apk` | 186863 | `d4db92dc3377ee646b46f9a68b591d8b577652585f6db77881dfb9aeefa0c554` | `com.example.ttsstopdemo` |
-| `code-a-self-d3edac3.apk` | 170372 | `ad07b648bafd8d5cd5e84a680de71367e174891b070aef9172ffc8caff31781e` | `com.example.codeademo` |
-| `greeting-self-d3edac3.apk` | 155465 | `39d59cd181d9f920ebded5d1deb476ccb6d8f51082210e95189f40a4e0494e71` | `com.example.greeting` |
-| `overlay-self-d3edac3.apk` | 168407 | `f05f958981df0e87ccd933692b1f7d9824e9cb4787a007eea55e976bdab630bb` | `com.example.overlaydemo` |
-| `permission-self-d3edac3.apk` | 167977 | `59e7942cf44e3d4bd4976142dc48ae5771135ac8a7ed514d6b1ed21b7ff6b3e2` | `com.example.permissiondemo` |
-| `tts-self-d3edac3.apk` | 170870 | `d5d0efa6f965447ce55604d7e50c3176758f2f7b9d5aa27fa9a6b43855e630c4` | `com.example.ttsdemo` |
+| `webview-self-d3edac3.apk` | 186289 | `3799c13c8c6393f17e0ac9a599f4991e7b42f1f349594080b004bb3b9a9c72e5` | `com.example.webviewdemo` |
+| `bridge-self-d3edac3.apk` | 209969 | `2fd39fc0d1cb65dc9b2062e80e087b53581e7c4f977a7fd964c95d20d324c6e1` | `com.example.bridgedemo` |
+| `bridge2-self-d3edac3.apk` | 225795 | `4821d9afa784b996d1b99d5d5ccb4fa19bea186f6e31dcffbb769d586fb94461` | `com.example.bridge2demo` |
+| `taskgroup-self-d3edac3.apk` | 198893 | `fb606bec57d3a599a05241a0f7e094bd6865ac867625a8e2c77515d3d8a2d7a9` | `com.example.taskgroupdemo` |
+| `coro-self-d3edac3.apk` | 184912 | `036e0bbebbef12d10ea21a86067d5a3142986762a45695ecafc31e93510ee636` | `com.example.corodemo` |
+| `d75-self-d3edac3.apk` | 185382 | `68eef2fcd07d7dbc4b8360f3d8fab066f2b4f3df175b416acb8716350ae95e96` | `com.example.d75demo` |
+| `notify-self-d3edac3.apk` | 180306 | `d17b2790f04e1adac0230d996b70d6c5fb4a57e12c9469e00811bfeb87172a96` | `com.example.notifydemo` |
+| `ttsstop-self-d3edac3.apk` | 186863 | `5b69eb984df997673d4cd644dd9b66fe25bdff6703427165f0b6dfab6c9797e0` | `com.example.ttsstopdemo` |
+| `code-a-self-d3edac3.apk` | 170372 | `10d398b3204d7200a5aecb5d261aa09cf6f538b015259a063a23c1ca7653567b` | `com.example.codeademo` |
+| `greeting-self-d3edac3.apk` | 155465 | `6489675d3e74bbb01a02b93c7b0f713e8562682a3bd84507e3b70fa16555932a` | `com.example.greeting` |
+| `overlay-self-d3edac3.apk` | 168407 | `f2a28015e7241acb60af2571e9ca5db3e8a50ffba79ac28975753a5095a8da25` | `com.example.overlaydemo` |
+| `permission-self-d3edac3.apk` | 167977 | `ca1aca20bc878e9d41abb79852da6f9f7bbcc4973d544e0cb671473539b27a6d` | `com.example.permissiondemo` |
+| `tts-self-d3edac3.apk` | 170870 | `1ca663daef3226664b51be75a1fff5564ec524e7dabd321a0ccd5746fb7ea0e0` | `com.example.ttsdemo` |
 
 ### 通用做法（V-L-4 每次测试都一样）
 
@@ -1120,7 +1122,7 @@
 - `tiecc verify-apk`：13 个自写链包 13/13 PASS（已做；V-L-3 双链 postfix2 26/26 PASS，见 `~/workspace/vl3-dual/VL3-COMPARISON-POSTFIX.md` 附录 C）。
 - `apksigner verify`：13/13 均为 v1 false、v2 true、v3 true（已做，与 NDK 链包一致）。
 - 全量套件（`tests/run_all.py`）：**待 01:00 门禁跑**（L-8 白天不跑全量；跑后在此补结果）。
-- packaging 套件：682/682（d1/d2/d5/d4 修法后树上已跑，见 L-8 后续）。
+- packaging 套件：682/682（RELATIVE 修法后树上重跑，日志 `~/workspace/linker-rerun-relafix.log`）。
 
 ### V-L-4/V-L-5 回传给我什么
 
