@@ -799,7 +799,7 @@ int Compilation::runPipeline(bool apk) {
   so.bytes = linked;
   Packaging packaging(so, manifest_decl, manifest_axml, diags_);
   // D-INT-121：resources.arsc 与清单引用的 icon 同源（同一池），
-  // 缺 arsc 时 V-S11 会在 build_apk 内自验失败。D-INT-122：arsc
+  // 缺 arsc 时 V-S11 会在 build_apk 内自验失败。D-INT-128：arsc
   // 另含 string/app_name 条目（值即应用 label，与 aapt2/Aster
   // 一致；清单 label 仍保持字面量不变）。
   if (bindings.resource_pool() != nullptr) {

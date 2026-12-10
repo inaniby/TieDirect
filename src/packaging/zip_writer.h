@@ -1,5 +1,5 @@
 // ZIP assembly for APKs (design §6.5): fixed entry order, fixed
-// 1980-01-01 timestamps, manifest STORED + 4-byte aligned (D-INT-122,
+// 1980-01-01 timestamps, manifest STORED + 4-byte aligned (D-INT-128,
 // aapt2 + zipalign 口径）, .so STORED + page-aligned, arsc + PNG
 // STORED + 4-byte aligned, dex STORED + page-aligned, everything else
 // DEFLATED. The DEFLATE encoder emits stored blocks (valid DEFLATE,

@@ -8250,7 +8250,7 @@ int main(int argc, char** argv) {
                              "res/mipmap-xhdpi/ic_launcher.png",
                              "res/mipmap-xxhdpi/ic_launcher.png",
                              "res/mipmap-xxxhdpi/ic_launcher.png"};
-    // D-INT-122：+ string/app_name 行（id 0x7f020000，值即 label
+    // D-INT-128：+ string/app_name 行（id 0x7f020000，值即 label
     // 文本，默认 config，spec_flags 0x0）；mipmap 行 spec_flags 0x100。
     bool rows_ok = parsed.size() == 6;
     for (size_t i = 0; rows_ok && i < 5; ++i)
@@ -8528,7 +8528,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  // 30. ZIP 交付层对齐 + arsc string/app_name（D-INT-122，图标修法
+  // 30. ZIP 交付层对齐 + arsc string/app_name（D-INT-128，图标修法
   // 后续）：清单 STORED + 4 字节对齐；arsc/PNG STORED + 4 字节对齐；
   // .so/dex STORED + 16K 对齐（默认 page_size 16384，zipalign -f
   // 16384 口径；v1 签名重组后仍保持）。真包 + 自验。

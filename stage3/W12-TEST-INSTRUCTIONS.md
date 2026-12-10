@@ -961,7 +961,7 @@
   （5 个）+ `resources.arsc`（1 个）；`res/` 总数不再是 0。
 - `tiecc verify-apk` PASS（含第 13 行“启动器图标”，V-S11）；
   `apksigner verify` v2/v3 均为 true；同输入重打逐字节同 SHA。
-- D-INT-122 第二轮（2026-12-10，主机已验）：清单 STORED、未压缩条目
+- D-INT-128 第二轮（2026-12-10，主机已验）：清单 STORED、未压缩条目
   4 字节对齐、.so/dex ZIP 内 16K 对齐、arsc 增 string/app_name
   （0x7f020000，值“网页演示”）、activity 补 label（值与应用 label
   同）；`aapt2 dump resources` 见 string/app_name 行；`zipalign -c 4`
@@ -969,7 +969,7 @@
   不是正确检查——它要求每个未压缩条目都 16K 对齐，见图标设计稿
   §5.3 附注）。main 基线仍 FAIL V-S11（既有：main 无图标实现，
   icon 仍是字符串“@mipmap/ic_launcher”且无 arsc）。
-- D-INT-122 第三轮（2026-12-10，主机已验）：串池属性名在前（14 条
+- D-INT-128 第三轮（2026-12-10，主机已验）：串池属性名在前（14 条
   属性名在池首，其余串仍按 UTF-16 码点序在后）+ 资源映射改短映射
   （只覆盖 14 条属性名，与 aapt2/Aster 同构；清单 1884→1800 字节）；
   其余主机核验与第二轮同。

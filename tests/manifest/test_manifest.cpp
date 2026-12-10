@@ -57,7 +57,7 @@ static void WriteTextFile(const std::string& path, const std::string& text) {
 // The map is indexed by pool index; framework IDs come from AOSP
 // public.xml (name 0x01010003, hasCode 0x0101000c, configChanges
 // 0x0101001f); non-attribute strings map to 0.
-// D-INT-122 第 3 项：映射是短映射，只覆盖池首的属性名；
+// D-INT-128 第 3 项：映射是短映射，只覆盖池首的属性名；
 // TestResMapEntry 按 Android 语义，超出映射的池下标也返回 0。
 // Pool encoding follows the flags (writer emits UTF-8, flags 0x100,
 // since the icon-fix follow-up; old UTF-16 pools still decode):
@@ -142,7 +142,7 @@ static bool TestResMapEntry(const std::vector<uint8_t>& b, int idx,
     if (sz < 8 || pos + sz > b.size()) return false;
     if (type == 0x0180) {
       uint32_t n = (sz - hdr) / 4;
-      // D-INT-122 第 3 项：短映射只覆盖属性名；Android 的
+      // D-INT-128 第 3 项：短映射只覆盖属性名；Android 的
       // ResXMLTree::getResourceID 对超出映射的池下标返回 0，
       // 故非属性串的映射值就是 0（不再有全长映射里的显式 0 条目）。
       if (idx < 0) return false;
@@ -158,7 +158,7 @@ static bool TestResMapEntry(const std::vector<uint8_t>& b, int idx,
   return false;
 }
 
-// D-INT-122 第 3 项：0x0180 资源映射的条目数（短映射只覆盖属性名）。
+// D-INT-128 第 3 项：0x0180 资源映射的条目数（短映射只覆盖属性名）。
 static int TestResMapCount(const std::vector<uint8_t>& b) {
   size_t pos = 8;
   while (pos + 8 <= b.size()) {
@@ -401,7 +401,7 @@ int main(int argc, char** argv) {
     Check(TestRd32(bytes, 16) ==
               sizeof(pool_strings) / sizeof(pool_strings[0]),
           "axml-utf8: pool string count matches");
-    // D-INT-122 第 3 项：串池属性名在前 + 资源映射短映射（与
+    // D-INT-128 第 3 项：串池属性名在前 + 资源映射短映射（与
     // aapt2/Aster 同构）。本清单 17 串中属性名 7 条（versionName、
     // hasCode、label、icon、theme、name、exported），映射恰 7 条；
     // 全部属性名的池下标都小于全部非属性串的池下标；映射条目按池
@@ -478,7 +478,7 @@ int main(int argc, char** argv) {
           "axml-utf8: icon reference round-trip");
   }
 
-  // 2d. D-INT-122 第 4 轮：元素内属性按资源 id 升序写出（aapt2
+  // 2d. D-INT-128 第 4 轮：元素内属性按资源 id 升序写出（aapt2
   // 同款）。发射器输入是声明顺序（manifest_gen 的顺序：manifest
   // [package, versionCode, versionName]、application [hasCode,
   // label, icon, theme]、activity [name, label, exported,
@@ -732,7 +732,7 @@ int main(int argc, char** argv) {
     Check(orientation == -1,
           "gen: screenOrientation is int -1 (unspecified)");
     Check(exported, "gen: exported is true");
-    // D-INT-122：activity 补 label，值与应用 label 相同（BasicDecl
+    // D-INT-128：activity 补 label，值与应用 label 相同（BasicDecl
     // label 为“测试”）。
     Check(act_label == "测试", "gen: activity label == app label");
   }

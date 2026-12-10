@@ -78,7 +78,7 @@ struct BuildOptions {
                             // 平台 jar（W9 集成，选项 B：问候程序不受影响）
   bool no_multidex = false;  // --no-multidex（W7）：超限仍报 TD-D-102/103
   std::string multidex_keep;  // --multidex-keep <文件>（W7）；空 = 无 keep 文件
-  // D-INT-122（图标修法后续，2026-12-10）：默认 16384——.so/dex 的
+  // D-INT-128（图标修法后续，2026-12-10）：默认 16384——.so/dex 的
   // ZIP 内偏移做 16K 对齐（zipalign -f 16384 口径；Android 15+
   // 要求 16K 页对齐的 APK。仍可用 --page-size 4096 显式降回）。
   int page_size = 16384;

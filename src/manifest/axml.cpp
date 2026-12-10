@@ -520,7 +520,7 @@ bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
   CollectStrings(root, &all);
   std::sort(all.begin(), all.end(), Utf16Less);
   all.erase(std::unique(all.begin(), all.end()), all.end());
-  // D-INT-122 第 3 项：串池属性名在前（与 aapt2/Aster 同构）。
+  // D-INT-128 第 3 项：串池属性名在前（与 aapt2/Aster 同构）。
   // 资源映射（0x0180）只覆盖池的前 K 条，Android 的
   // ResXMLTree::getResourceID 按池下标查映射，超出映射长度即 0；
   // 若属性名散落在池中，短映射就够不到它们。故把有框架资源 ID 的
@@ -580,7 +580,7 @@ bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
   Put32At(&buf, pool_start + 4,
           static_cast<uint32_t>(buf.size() - pool_start));
   // Resource map (type 0x0180): one u32 per attribute-name pool
-  // entry, indexed by pool index (D-INT-21; D-INT-122 第 3 项改短
+  // entry, indexed by pool index (D-INT-21; D-INT-128 第 3 项改短
   // 映射，与 aapt2/Aster 同构）。串池已把属性名排在前面（共
   // attr_count 条），映射只覆盖它们；Android 的
   // ResXMLTree::getResourceID 按池下标查映射，超出映射长度即 0
@@ -634,7 +634,7 @@ bool write_axml(const AxmlElement& root, std::vector<uint8_t>* out,
         Put16(&buf, 0);  // idIndex
         Put16(&buf, 0);  // classIndex
         Put16(&buf, 0);  // styleIndex
-        // D-INT-122 第 4 轮（图标修法，2026-12-10）：元素内属性按
+        // D-INT-128 第 4 轮（图标修法，2026-12-10）：元素内属性按
         // 资源 id 升序写出。设备解析器按资源 id 查属性（疑似二分
         // 查找），属性未按 id 升序时 label/icon（有时还有
         // versionCode/versionName）查不到、回退包名与默认图标；

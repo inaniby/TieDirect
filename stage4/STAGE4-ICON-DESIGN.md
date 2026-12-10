@@ -341,7 +341,7 @@ D-INT-93 的“resources.arsc 不需要”只对**框架**主题成立（框架�
   PNG 已是熵编码，再 DEFLATE 无收益；arsc 仅 1–2KB，差异可忽略）。
   其余 res/ 条目沿用 W8 的 DEFLATED 口径，不动。
 - 时间戳仍 1980-01-01，条目名 ASCII，构建确定性不变。
-- D-INT-122 后续修法（2026-12-10，用户批“把这些一起做了”，分支
+- D-INT-128 后续修法（2026-12-10，用户批“把这些一起做了”，分支
   `fix-launcher-icon`，提交 8c8f6c9/949d5aa/e880bf4/dd9843c/a105979，
   未合入未推送；全量 9833/9833，0 失败，e2e PASS）：
   - 清单改 STORED + 4 字节对齐；arsc 与 PNG（STORED）4 字节对齐
@@ -589,10 +589,10 @@ AAR 的 icon 引用在池里查不到 → 编译期报错（§3.3 同款）。�
 - **PNG 压缩细节待实施定**：fixed-Huffman 是推荐，filter 策略（None vs Sub）与
   alpha 预乘（§7.2）按实施时核对结果写进提交，不在本稿定死。
 - **.so 的 ELF 侧 p_align 0x4000 待 L-7 合入**：ZIP 侧 16K 对齐已做
-  （D-INT-122，§5.3 附注）；真 16K 页同余还需链接器产 .so 的 p_align
+  （D-INT-128，§5.3 附注）；真 16K 页同余还需链接器产 .so 的 p_align
   为 0x4000，属 L-7（self-linker 分支已完成并核实，LOAD 全部 16KB
   对齐，待合入；本分支 NDK 产物仍为 0x1000）。
-- **清单串池属性名在前 + 资源映射短映射（D-INT-122 第 3 项）**：
+- **清单串池属性名在前 + 资源映射短映射（D-INT-128 第 3 项）**：
   串池把有框架资源 ID 的串（属性名）排在前面，其余串仍按 UTF-16
   码点序排在后面；资源映射只覆盖池首的属性名，与 aapt2/Aster
   同构。TypeSpec flags、lastPublicType/Key、类型池 UTF-16 三项不

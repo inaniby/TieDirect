@@ -1,7 +1,7 @@
 // 最小 resources.arsc writer（第 4 阶段图标修法 D-INT-121）。
 //
 // 序列化池中的 mipmap 条目，外加 1 个 string/app_name 条目
-// （D-INT-122：id 0x7f020000、值即应用 label 文本；aapt2 与 Aster
+// （D-INT-128：id 0x7f020000、值即应用 label 文本；aapt2 与 Aster
 // 的 arsc 都有该类型，我方此前缺失）：1 package / 每类型 1 个
 // TypeSpec / 每条目每密度 1 个 Type chunk（aapt2 同款形态：1 个
 // entry id × N 个 density config，不是 N 个 entry id——清单引用的

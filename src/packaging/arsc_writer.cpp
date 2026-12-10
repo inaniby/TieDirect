@@ -407,7 +407,7 @@ std::vector<uint8_t> BuildResourcesArsc(const std::string& package_name,
     finals.push_back(std::move(info));
   }
   if (finals.empty()) return fail("池中无 mipmap 条目，无图标可写");
-  // D-INT-122：string/app_name 条目（id 0x7f020000，值即应用 label
+  // D-INT-128：string/app_name 条目（id 0x7f020000，值即应用 label
   // 文本；aapt2 与 Aster 的 arsc 都有该类型，我方此前缺失）。label
   // 为空时跳过 string 条目不报错（清单 label 仍保持字面量不变）。
   if (!app_label.empty()) {

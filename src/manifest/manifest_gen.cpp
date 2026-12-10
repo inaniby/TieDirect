@@ -1085,7 +1085,7 @@ std::vector<uint8_t> generate_manifest_axml(
   activity.name = "activity";
   activity.attrs.push_back(AxmlAttribute::String(kAndroidNamespace, "name",
                                                  main_activity));
-  // D-INT-122（图标修法后续，2026-12-10）：activity 补 label，值与
+  // D-INT-128（图标修法后续，2026-12-10）：activity 补 label，值与
   // 应用 label 相同（与 Aster 的 activity 一致；aapt2 对照包的
   // activity 无 label——本项是与 Aster 对齐，不是 aapt2 口径）。
   activity.attrs.push_back(AxmlAttribute::String(
