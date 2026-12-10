@@ -527,6 +527,7 @@ int main(int argc, char** argv) {
     // D-INT-23: 主 Activity 必须显式声明 exported=true。
     int config_changes = -999, launch_mode = -999, orientation = -999;
     bool exported = false;
+    std::string act_label;
     std::function<void(const AxmlElement&)> find_act =
         [&](const AxmlElement& e) {
           if (e.name == "activity") {
@@ -537,6 +538,7 @@ int main(int argc, char** argv) {
               if (a.name == "exported")
                 exported = a.kind == AxmlAttribute::Kind::Bool &&
                            a.int_value == 1;
+              if (a.name == "label") act_label = a.value;
             }
           }
           for (const auto& c : e.children) find_act(c);
@@ -548,6 +550,9 @@ int main(int argc, char** argv) {
     Check(orientation == -1,
           "gen: screenOrientation is int -1 (unspecified)");
     Check(exported, "gen: exported is true");
+    // D-INT-122：activity 补 label，值与应用 label 相同（BasicDecl
+    // label 为“测试”）。
+    Check(act_label == "测试", "gen: activity label == app label");
   }
 
   // 3b. Main activity name follows has_code (W5, P2-3): without a DEX

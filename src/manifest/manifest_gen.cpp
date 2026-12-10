@@ -1085,6 +1085,11 @@ std::vector<uint8_t> generate_manifest_axml(
   activity.name = "activity";
   activity.attrs.push_back(AxmlAttribute::String(kAndroidNamespace, "name",
                                                  main_activity));
+  // D-INT-122（图标修法后续，2026-12-10）：activity 补 label，值与
+  // 应用 label 相同（与 Aster 的 activity 一致；aapt2 对照包的
+  // activity 无 label——本项是与 Aster 对齐，不是 aapt2 口径）。
+  activity.attrs.push_back(AxmlAttribute::String(
+      kAndroidNamespace, "label", decl.effective_label()));
   // D-INT-23：targetSdk 31+（S）起，带 intent-filter 的 activity 必须
   // 显式声明 android:exported，否则安装报 INSTALL_PARSE_FAILED_
   // MANIFEST_MALFORMED。主 Activity 是启动入口，exported=true。
