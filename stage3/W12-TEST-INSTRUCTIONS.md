@@ -938,13 +938,13 @@
 
 包在 `~/workspace/icon-fix/`（webview-demo，两载体 × debug/release）：
 - 原生 debug：`out-native-debug/网页演示.apk`，197,561 字节，
-  SHA-256 `072b3407441b435b5dc6bdcbe66b5b5c45514149d6d74321c1fe986c2206ecaf`
+  SHA-256 `a9adde26ea3df2f3db84c9f6bef246faa59d1c892eedccab0f64ee8a353a668b`
 - 安卓窗口 debug：`out-activity-debug/网页演示.apk`，190,265 字节，
-  SHA-256 `034ba8c2a630ab39147d6965a9850d1360c41e0e7ca075ed576dc01c2b7bc68f`
+  SHA-256 `69fd1f30c0f1e24acb8fda0ba4329ccc06c09ac6a8480fe307c60760c1372c08`
 - 原生 release：`out-native-release/网页演示.apk`，190,157 字节，
-  SHA-256 `7e20852f73a735b1abfb3156d7fe88b2947a017fd7f0ab796cb84cb505de2f6a`
+  SHA-256 `f07cace9c6c66eb8acca29c64b36fe9f9b80e670f5b34d1a5fd6a12400bacce4`
 - 安卓窗口 release：`out-activity-release/网页演示.apk`，182,797 字节，
-  SHA-256 `8e713d815f4fb1d6cad9d7180e55ffac24c11deb6536dab4f103096bba18dc5f`
+  SHA-256 `798c6f10c47a9905385d05d6c01f65cb11f70491db4b4ffda454ba2c08612f9c`
 - main 基线（V-I-5 对照）：`main-baseline/网页演示.apk`，181,229 字节，
   SHA-256 `b1776c48484fd4e6f8a473fc205387a728fae897335dde3db5d7f1959669f18d`
 图标是显示问题，log 行证明不了，截图为准。
@@ -992,9 +992,9 @@
   红/绿/蓝/粉绿渐变四格，与默认深红 “TD” 图一眼可辨；xxxhdpi 像素与
   母版逐像素一致，`verify-apk` PASS，apksigner v2/v3 true）：
   - 原生：`~/workspace/icon-fix/out-native-custom/网页演示.apk`，235,592 字节，
-    SHA-256 `ccfb5c5288f539c651ed96b7f0041fc168c9341779bf90b192da854390ac0871`
+    SHA-256 `31f383e3cda455dc872ee8a7bb422492d46b5b26bcb2b80766519375a7a43906`
   - 安卓窗口：`~/workspace/icon-fix/out-activity-custom/网页演示.apk`，236,488 字节，
-    SHA-256 `ec71e5ce7517a1e05bfa3ea4feb3e912e350905edb5be16ead0031dfe4a71704`
+    SHA-256 `086668ef34d91dc5308940139ded680b0fb864f220c40b89d40b606175c2c82d`
 
 过：卸载重装后启动器见新图（截图为准）。
 
