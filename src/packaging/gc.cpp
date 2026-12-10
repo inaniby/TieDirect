@@ -333,6 +333,15 @@ bool GarbageCollectSections(const LinkResult& in, const GcOptions& opts,
       out->symbols[kv.first] = sym;  // Absolute / DynamicImport kept
     }
   }
+  // LOCAL defined functions (D-INT-126): same rule as defined globals
+  // — remap the section, drop the ones whose section was swept (a
+  // dead static function dies with its section, FDE included).
+  for (const LocalFuncSymbol& lf : in.local_funcs) {
+    if (lf.section >= n_sec || remap[lf.section] == SIZE_MAX) continue;
+    LocalFuncSymbol r = lf;
+    r.section = remap[lf.section];
+    out->local_funcs.push_back(std::move(r));
+  }
   // Pendings: keep those whose patch section survived and whose
   // defined target survived (or has no section target). A pending
   // from a kept debug section to a swept section is dropped (its

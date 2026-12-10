@@ -7644,6 +7644,174 @@ int main(int argc, char** argv) {
     }
   }
 
+  // §34. D-INT-126 (d1): `--no-strip` `.symtab` carries the LOCAL
+  // defined function names. Two inputs: main (GLOBAL) + static_helper
+  // (LOCAL) + common_static (LOCAL, same name in both objects — two
+  // statics of one name are two entries with different addresses).
+  // GC must drop the dead locals with their sections (§34b).
+  {
+    using namespace self_linker;
+    auto u16 = [](const std::vector<uint8_t>& b, size_t off) {
+      return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
+    };
+    auto u32 = [](const std::vector<uint8_t>& b, size_t off) {
+      uint32_t v = 0;
+      for (int i = 0; i < 4; ++i)
+        v |= static_cast<uint32_t>(b[off + i]) << (i * 8);
+      return v;
+    };
+    auto u64 = [](const std::vector<uint8_t>& b, size_t off) {
+      uint64_t v = 0;
+      for (int i = 0; i < 8; ++i)
+        v |= static_cast<uint64_t>(b[off + i]) << (i * 8);
+      return v;
+    };
+    auto readelf_text = [&](const std::string& path,
+                            const std::string& args) {
+      std::string out_path = (tmp / "l34-readelf.txt").string();
+      SystemOk("aarch64-linux-gnu-readelf " + args + " \"" + path +
+               "\" > \"" + out_path + "\" 2>&1");
+      std::vector<uint8_t> bytes;
+      if (!ReadFileBytes(out_path, &bytes)) return std::string();
+      return std::string(bytes.begin(), bytes.end());
+    };
+    // (name -> value) for every LOCAL FUNC in .symtab, via readelf.
+    auto local_funcs = [&](const std::string& path) {
+      std::vector<std::pair<std::string, uint64_t>> out;
+      std::string text = readelf_text(path, "-sW");
+      std::string cur;
+      auto flush = [&]() {
+        if (cur.empty()) return;
+        std::vector<std::string> t;
+        std::string w;
+        for (char c : cur) {
+          if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!w.empty()) { t.push_back(w); w.clear(); }
+          } else {
+            w += c;
+          }
+        }
+        if (!w.empty()) t.push_back(w);
+        // "N: value size FUNC LOCAL vis ndx name"
+        if (t.size() >= 8 && t[3] == "FUNC" && t[4] == "LOCAL")
+          out.push_back({t.back(),
+                         std::stoull(t[1], nullptr, 16)});
+        cur.clear();
+      };
+      for (char c : text) {
+        if (c == '\n') flush();
+        else cur += c;
+      }
+      flush();
+      return out;
+    };
+    auto make_text = [](const std::string& name) {
+      ElfSection t;
+      t.name = name;
+      t.type = kShtProgbits;
+      t.flags = kShfAlloc | kShfExecinstr;
+      t.align = 4;
+      t.data = {0xC0, 0x03, 0x5F, 0xD6,  // ret
+                0x1F, 0x20, 0x03, 0xD5};  // nop
+      return t;
+    };
+    LinkInput in;
+    in.objects = {
+        write_elf_object(
+            {make_text(".text.main"), make_text(".text.helper"),
+             make_text(".text.common_a")},
+            {ElfSymbol{"main", kStbGlobal, kSttFunc, ".text.main", 0, 8},
+             ElfSymbol{"static_helper", kStbLocal, kSttFunc,
+                       ".text.helper", 0, 8},
+             ElfSymbol{"common_static", kStbLocal, kSttFunc,
+                       ".text.common_a", 0, 8}}),
+        write_elf_object(
+            {make_text(".text.common_b")},
+            {ElfSymbol{"common_static", kStbLocal, kSttFunc,
+                       ".text.common_b", 0, 8}})};
+    LinkResult lr;
+    Diagnostics ld;
+    Check(LinkObjects(in, &lr, &ld) && !ld.has_errors(),
+          "d1: link inputs (LOCAL FUNCs, duplicate name)");
+    Check(lr.local_funcs.size() == 3,
+          "d1: LinkObjects carries 3 LOCAL defined functions");
+    WrittenSo so;
+    Diagnostics d;
+    SoWriterOptions opts;
+    Check(WriteSharedObject(lr, opts, &so, &d) && !d.has_errors(),
+          "d1: WriteSharedObject succeeds");
+    std::string so_path = (tmp / "l34.so").string();
+    Check(WriteFileBytes(so_path, so.bytes), "d1: write l34.so");
+    uint64_t text_addr = so.section_addrs[".text"];
+    {
+      auto lf = local_funcs(so_path);
+      std::vector<uint64_t> commons;
+      bool helper_ok = false;
+      for (const auto& e : lf) {
+        if (e.first == "static_helper" && e.second == text_addr + 8)
+          helper_ok = true;
+        if (e.first == "common_static") commons.push_back(e.second);
+      }
+      std::sort(commons.begin(), commons.end());
+      Check(lf.size() == 3 && helper_ok && commons.size() == 2 &&
+                commons[0] == text_addr + 16 &&
+                commons[1] == text_addr + 24,
+            "d1: .symtab holds all 3 LOCAL FUNCs (duplicate name kept "
+            "twice, values = .text+8/+16/+24)");
+    }
+    {
+      // .symtab sh_info = first global = null + section syms +
+      // hidden (0) + locals (3); entry count adds the 1 global (main).
+      uint64_t shoff = u64(so.bytes, 40);
+      uint16_t shnum = u16(so.bytes, 60);
+      uint16_t shstrndx = u16(so.bytes, 62);
+      uint64_t shstr_off = u64(so.bytes, shoff + shstrndx * 64 + 24);
+      auto sec_name = [&](size_t i) {
+        uint32_t n = u32(so.bytes, shoff + i * 64 + 0);
+        std::string s;
+        size_t p = static_cast<size_t>(shstr_off + n);
+        while (p < so.bytes.size() && so.bytes[p] != 0) {
+          s += static_cast<char>(so.bytes[p]);
+          ++p;
+        }
+        return s;
+      };
+      uint32_t sym_info = 0;
+      uint64_t sym_count = 0;
+      for (size_t i = 1; i < shnum; ++i) {
+        if (sec_name(i) == ".symtab") {
+          sym_info = u32(so.bytes, shoff + i * 64 + 44);
+          sym_count = u64(so.bytes, shoff + i * 64 + 32) / 24;
+        }
+      }
+      Check(sym_info == static_cast<uint32_t>(shnum) + 3 &&
+                sym_count == static_cast<uint64_t>(shnum) + 4,
+            "d1: .symtab sh_info/count account for the 3 locals");
+    }
+    {
+      // §34b: GC sweeps the unreferenced locals with their sections.
+      GcOptions gc_opts;
+      gc_opts.entry_symbol = "main";
+      gc_opts.gc_sections = true;
+      LinkResult kept;
+      Diagnostics gd;
+      Check(GarbageCollectSections(lr, gc_opts, &kept, &gd) &&
+                !gd.has_errors(),
+            "d1: GC succeeds");
+      Check(kept.local_funcs.empty(),
+            "d1: GC drops the dead LOCAL functions");
+      WrittenSo so_gc;
+      Diagnostics d2;
+      Check(WriteSharedObject(kept, opts, &so_gc, &d2) &&
+                !d2.has_errors(),
+            "d1: WriteSharedObject after GC succeeds");
+      std::string gc_path = (tmp / "l34-gc.so").string();
+      Check(WriteFileBytes(gc_path, so_gc.bytes), "d1: write l34-gc.so");
+      Check(local_funcs(gc_path).empty(),
+            "d1: .symtab after GC holds no LOCAL FUNCs");
+    }
+  }
+
   printf("packaging: %d/%d passed\n", g_checks - g_failures, g_checks);
   return g_failures == 0 ? 0 : 1;
 }

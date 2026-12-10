@@ -406,6 +406,30 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
     }
   }
 
+  // ---- 4b. LOCAL defined functions for .symtab (D-INT-126). ----
+  // Only STT_FUNC, defined in a kept (non-metadata) section; OBJECT /
+  // NOTYPE / FILE locals stay unwritten (see DEVIATIONS D-INT-126).
+  // Collected after the merge so each local records its merged
+  // section index; GC remaps/drops them with their section (gc.cpp §5).
+  for (size_t oi = 0; oi < objects.size(); ++oi) {
+    const ParsedObject& obj = objects[oi];
+    for (const ObjSymbol& s : obj.symbols) {
+      if (s.bind != 0 || s.type != 2) continue;  // LOCAL FUNC only
+      if (s.name.empty() || s.shndx == 0) continue;  // undefined
+      if (s.shndx == 0xfff1 || s.shndx == 0xfff2) continue;  // ABS/COMMON
+      auto it = merged_index.find({oi, s.shndx});
+      if (it == merged_index.end()) continue;  // section skipped
+      LocalFuncSymbol lf;
+      lf.name = s.name;
+      lf.type = s.type;
+      lf.visibility = static_cast<uint8_t>(s.other & 0x3);
+      lf.size = s.size;
+      lf.section = it->second;
+      lf.offset = s.value;
+      out->local_funcs.push_back(std::move(lf));
+    }
+  }
+
   // Resolved symbol table (every global name seen).
   for (const auto& kv : defs) {
     const Definition& d = kv.second;

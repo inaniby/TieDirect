@@ -198,9 +198,25 @@ struct PendingReloc {
   DynamicKind dynamic_kind = DynamicKind::None;
 };
 
+// A LOCAL defined function carried for .symtab (D-INT-126): the
+// self-linker keeps globals in `symbols`; locals never enter that
+// map, so they are listed separately. Only STT_FUNC definitions in
+// kept sections (GC drops the rest, see gc.cpp §5). Same-named
+// statics from different objects are separate entries — .symtab
+// holds duplicates with different addresses, so no dedup by name.
+struct LocalFuncSymbol {
+  std::string name;
+  uint8_t type = 2;       // STT_FUNC
+  uint8_t visibility = 0; // STV_* of the definition
+  uint64_t size = 0;
+  size_t section = 0;     // index into LinkResult::sections
+  uint64_t offset = 0;    // offset inside that section
+};
+
 struct LinkResult {
   std::vector<MergedSection> sections;  // merged, in link order
   std::map<std::string, ResolvedSymbol> symbols;  // every global name seen
+  std::vector<LocalFuncSymbol> local_funcs;  // LOCAL defined FUNCs (.symtab)
   std::vector<PendingReloc> pending;     // all relocations, resolved
   std::vector<std::string> import_functions;  // dynamic-import functions
                                               // (PLT order, first use)

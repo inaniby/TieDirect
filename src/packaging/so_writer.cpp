@@ -210,6 +210,33 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
       hidden_defined.push_back(std::move(e));
     }
   }
+  // D-INT-126: LOCAL defined functions for .symtab (L-2's
+  // local_funcs; GC already dropped the swept ones). Written as
+  // LOCAL (bind 0) with their own visibility kept; duplicates by
+  // name are kept — two statics of one name are two .symtab entries.
+  struct LocalFuncEntry {
+    std::string name;
+    uint8_t type = 2;       // STT_FUNC
+    uint8_t visibility = 0;
+    uint64_t size = 0;
+    size_t section = 0;     // merged-section index
+    uint64_t offset = 0;    // offset inside that section
+  };
+  std::vector<LocalFuncEntry> local_funcs;
+  for (const LocalFuncSymbol& lf : link.local_funcs) {
+    LocalFuncEntry e;
+    e.name = lf.name;
+    e.type = lf.type;
+    e.visibility = lf.visibility;
+    e.size = lf.size;
+    e.section = lf.section;
+    e.offset = lf.offset;
+    local_funcs.push_back(std::move(e));
+  }
+  // The locals actually written to .symtab: filtered in §9 to those
+  // whose output section is emitted (a FUNC in a stripped .debug_*
+  // section has no section-header index).
+  std::vector<LocalFuncEntry> symtab_locals;
   // Bucket count / bloom count, Aster's parameters.
   const uint32_t n_def = static_cast<uint32_t>(defined.size());
   const uint32_t n_buckets =
@@ -599,14 +626,17 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
 
   // ---- 9. .symtab/.strtab/.shstrtab sizing (contents after layout).
   // .symtab: null + one section symbol per output section + defined
-  // globals (name order). .strtab: their names. .shstrtab: section names.
+  // globals + LOCAL defined functions (D-INT-126). .strtab: their
+  // names. .shstrtab: section names.
   const bool keep_symtab = !opts.strip;
   size_t symtab_count = 0;
   std::string strtab(1, '\0');
   if (keep_symtab) {
-    // Same order as §15's symtab entries: hidden (LOCAL) definitions
-    // first, then the preemptible ones — str_off in §15 is computed
-    // over this exact sequence, so the two must agree.
+    // Same order as §15's str_off walk: hidden (LOCAL) definitions
+    // first, then the preemptible ones, then the LOCAL defined
+    // functions (appended after `order` is built, below) — str_off
+    // in §15 is computed over this exact sequence, so the two must
+    // agree.
     for (const DynEntry& e : hidden_defined) {
       strtab += e.name;
       strtab.push_back('\0');
@@ -687,10 +717,22 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     return rank_of(secs[a]) < rank_of(secs[b]);
   });
   // .symtab size is exact now: null + one section symbol per emitted
-  // section + defined globals.
+  // section + defined globals + LOCAL defined functions (D-INT-126).
   if (keep_symtab) {
-    symtab_count =
-        1 + order.size() + defined.size() + hidden_defined.size();
+    // Keep only locals whose output section is emitted (see §1).
+    std::set<size_t> emitted(order.begin(), order.end());
+    for (const LocalFuncEntry& e : local_funcs) {
+      if (emitted.count(placed[e.section].out) != 0)
+        symtab_locals.push_back(e);
+    }
+    // Their names join .strtab in §15's write order (hidden, defined,
+    // locals) — appended here, after the hidden/defined names above.
+    for (const LocalFuncEntry& e : symtab_locals) {
+      strtab += e.name;
+      strtab.push_back('\0');
+    }
+    symtab_count = 1 + order.size() + defined.size() +
+                   hidden_defined.size() + symtab_locals.size();
     secs[kSymtabSec].size = 24 * symtab_count;
     secs[kSymtabSec].bytes.assign(secs[kSymtabSec].size, 0);
     secs[kStrtabSec].size = strtab.size();
@@ -1514,7 +1556,10 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
   // ---- 15. .symtab/.strtab (kept unless stripped).
   if (keep_symtab) {
     std::vector<uint8_t>& st = secs[kSymtabSec].bytes;
-    // Section symbols first (locals), then defined globals.
+    // Section symbols first (locals), then defined globals, with the
+    // LOCAL defined functions (D-INT-126) between the hidden
+    // definitions and the globals — all locals precede globals, so
+    // sh_info below points at the first global.
     size_t idx = 1;  // entry 0 is null
     std::map<std::string, uint32_t> str_off;
     uint32_t str_pos = 1;
@@ -1525,10 +1570,15 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
     std::vector<const DynEntry*> symtab_entries;
     for (const DynEntry& e : hidden_defined) symtab_entries.push_back(&e);
     for (const DynEntry& e : defined) symtab_entries.push_back(&e);
-    for (const DynEntry* e : symtab_entries) {
-      str_off[e->name] = str_pos;
-      str_pos += static_cast<uint32_t>(e->name.size()) + 1;
-    }
+    // Walk the exact §9 strtab order (hidden, defined, locals): a
+    // repeated name reuses its first offset, but the position still
+    // advances past every appended copy, or later names land wrong.
+    auto note_name = [&](const std::string& name) {
+      if (str_off.count(name) == 0) str_off[name] = str_pos;
+      str_pos += static_cast<uint32_t>(name.size()) + 1;
+    };
+    for (const DynEntry* e : symtab_entries) note_name(e->name);
+    for (const LocalFuncEntry& e : symtab_locals) note_name(e.name);
     for (size_t oi = 0; oi < order.size(); ++oi) {
       size_t o = idx * 24;
       Put32(st, o + 0, 0);
@@ -1539,8 +1589,11 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
       Put64(st, o + 16, 0);
       ++idx;
     }
-    for (const DynEntry* ep : symtab_entries) {
-      const DynEntry& e = *ep;
+    // Write order: section symbols, hidden definitions (LOCAL), LOCAL
+    // defined functions (D-INT-126), then the preemptible globals —
+    // all locals precede globals, so sh_info (§16) points at the
+    // first global.
+    auto write_dyn = [&](const DynEntry& e) {
       size_t o = idx * 24;
       Put32(st, o + 0, str_off[e.name]);
       st[o + 4] = static_cast<uint8_t>((e.bind << 4) | (e.type & 0xf));
@@ -1562,7 +1615,23 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
       Put64(st, o + 8, value);
       Put64(st, o + 16, e.size);
       ++idx;
+    };
+    for (const DynEntry& e : hidden_defined) write_dyn(e);
+    for (const LocalFuncEntry& e : symtab_locals) {
+      size_t o = idx * 24;
+      Put32(st, o + 0, str_off[e.name]);
+      st[o + 4] = static_cast<uint8_t>((0 << 4) | (e.type & 0xf));  // LOCAL
+      st[o + 5] = e.visibility;
+      const Placed& pl = placed[e.section];
+      auto shit = sh_index.find(pl.out);
+      if (shit == sh_index.end())
+        return fail("internal error: local function has no section");
+      Put16(st, o + 6, static_cast<uint16_t>(shit->second));
+      Put64(st, o + 8, secs[pl.out].addr + pl.offset + e.offset);
+      Put64(st, o + 16, e.size);
+      ++idx;
     }
+    for (const DynEntry& e : defined) write_dyn(e);
     if (idx != symtab_count)
       return fail("internal error: .symtab count mismatch");
     std::memcpy(file.data() + secs[kSymtabSec].offset, st.data(),
@@ -1604,12 +1673,14 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
       Put64(file, o + 56, s.entsize);
     }
     // .symtab sh_info = index of the first global symbol: null +
-    // section symbols (locals) + hidden definitions (locals).
+    // section symbols (locals) + hidden definitions (locals) +
+    // LOCAL defined functions (locals, D-INT-126).
     if (keep_symtab) {
       size_t o = shoff + sh_index[kSymtabSec] * 64;
       Put32(file, o + 44,
             static_cast<uint32_t>(1 + order.size() +
-                                  hidden_defined.size()));
+                                  hidden_defined.size() +
+                                  symtab_locals.size()));
     }
   }
   // .shstrtab content was sized before layout; copy it now.
