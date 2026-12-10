@@ -341,6 +341,31 @@ D-INT-93 的“resources.arsc 不需要”只对**框架**主题成立（框架�
   PNG 已是熵编码，再 DEFLATE 无收益；arsc 仅 1–2KB，差异可忽略）。
   其余 res/ 条目沿用 W8 的 DEFLATED 口径，不动。
 - 时间戳仍 1980-01-01，条目名 ASCII，构建确定性不变。
+- D-INT-122 后续修法（2026-12-10，用户批“把这些一起做了”，分支
+  `fix-launcher-icon`，提交 8c8f6c9/949d5aa/e880bf4/dd9843c/a105979，
+  未合入未推送；全量 9833/9833，0 失败，e2e PASS）：
+  - 清单改 STORED + 4 字节对齐；arsc 与 PNG（STORED）4 字节对齐
+    （此前 arsc 数据偏移 %4=2、3 个 PNG %4=1/2/3）；DEFLATED 条目
+    不对齐（zipalign 免检压缩条目）。
+  - .so/dex 的 ZIP 内偏移做 16K 对齐：默认 page_size 4096→16384，
+    dex 由硬编码 4 改为 page_size_；v1 签名重组装对齐推断链加
+    16384 优先（16384→4096→4）。主机核验：6 包 .so/dex 数据偏移
+    %16384==0、`zipalign -c 4` 全过。注意：`zipalign -c 16384`
+    不是 16K 页对齐的正确检查——它要求每个未压缩条目都 16K 对齐
+    （含清单/arsc/PNG，aapt2 自产包也不过）；16K 页对齐只约束
+    可加载代码（.so/dex），以直接读数据偏移为准（packaging 第
+    30 节测试 + 主机逐包偏移表）。
+  - arsc 增 string/app_name 类型（0x7f020000，值即 label 文本，
+    与 aapt2/Aster 一致）；TypeSpec flags 按条目定（有非零密度
+    config 0x100、只有默认 config 0x0；真 aapt2 2.19 实测）。
+    清单 label 仍保持字面量不变。不改的三项（真 aapt2 同款）：
+    TypeSpec flags 0x100 本身不是 bug、lastPublicType/Key 0/0、
+    类型池 UTF-16。
+  - activity 补 label（值与应用 label 相同，与 Aster 一致）。
+  - 真 16K 页同余还需链接器侧 .so 的 p_align 0x4000——那是 L-7
+    自写链接器的事：self-linker 分支 L-7 已完成并核实（e45cb67，
+    LOAD 全部 16KB 对齐），待合入；本分支仍用 NDK 驱动链 .so，
+    其 p_align 为 0x1000。
 
 ---
 
@@ -563,6 +588,10 @@ AAR 的 icon 引用在池里查不到 → 编译期报错（§3.3 同款）。�
   则该形态报“无法还原”错，不猜。
 - **PNG 压缩细节待实施定**：fixed-Huffman 是推荐，filter 策略（None vs Sub）与
   alpha 预乘（§7.2）按实施时核对结果写进提交，不在本稿定死。
+- **.so 的 ELF 侧 p_align 0x4000 待 L-7 合入**：ZIP 侧 16K 对齐已做
+  （D-INT-122，§5.3 附注）；真 16K 页同余还需链接器产 .so 的 p_align
+  为 0x4000，属 L-7（self-linker 分支已完成并核实，LOAD 全部 16KB
+  对齐，待合入；本分支 NDK 产物仍为 0x1000）。
 
 ---
 

@@ -937,16 +937,16 @@
 ## 第 4 阶段启动器图标真机验证 V-I-1–V-I-5（待测，D-INT-121）
 
 包在 `~/workspace/icon-fix/`（webview-demo，两载体 × debug/release）：
-- 原生 debug：`out-native-debug/网页演示.apk`，189,853 字节，
-  SHA-256 `caa7758f9b169d644766f5946f84890b5564e31110cb804783ed96ef6737ebff`
-- 安卓窗口 debug：`out-activity-debug/网页演示.apk`，190,701 字节，
-  SHA-256 `40bfb84118399af27194cc5f9607252f4fbfc28cc239109519c7f47a395837e1`
-- 原生 release：`out-native-release/网页演示.apk`，182,449 字节，
-  SHA-256 `7009e467f818078b04408976f43daf0abb6d42cf5a935e1b7b917b7879d1f32b`
-- 安卓窗口 release：`out-activity-release/网页演示.apk`，183,233 字节，
-  SHA-256 `2bfda0b14896ac5f5d47d9177e14b12cec4ce96152b171873d378f48fa65e0dc`
-- main 基线（V-I-5 对照）：`main-baseline/网页演示.apk`，186,405 字节，
-  SHA-256 `843aeb872b325d4b4f01aa1d52acdf806f9ad357b1770ac73c3c1e343207190a`
+- 原生 debug：`out-native-debug/网页演示.apk`，220,538 字节，
+  SHA-256 `bb952e345ad12d3ed315f7fbd0f58361cea333917816c6feb4e44914c2911343`
+- 安卓窗口 debug：`out-activity-debug/网页演示.apk`，220,570 字节，
+  SHA-256 `daf3469da67b106d4fc175bde304b92782b814f117e712a30751467c1602f7d3`
+- 原生 release：`out-native-release/网页演示.apk`，213,134 字节，
+  SHA-256 `f25e96a938c3776d8034278a872b22d92f56e080349667390ce412a7f9b60435`
+- 安卓窗口 release：`out-activity-release/网页演示.apk`，213,102 字节，
+  SHA-256 `aa788d62ba787ed91d8df6ea6f2047771d15cbbf61e7d8432f7f7688af535628`
+- main 基线（V-I-5 对照）：`main-baseline/网页演示.apk`，186,865 字节，
+  SHA-256 `67d4e0c7c5d78b98a9a9d3d85ec8f40848c4503cacd66a22f575fc60be953c84`
 图标是显示问题，log 行证明不了，截图为准。
 
 ### V-I-1 — 引用与包结构（主机，I-7 已验，写在这里备查）
@@ -959,6 +959,14 @@
   （5 个）+ `resources.arsc`（1 个）；`res/` 总数不再是 0。
 - `tiecc verify-apk` PASS（含第 13 行“启动器图标”，V-S11）；
   `apksigner verify` v2/v3 均为 true；同输入重打逐字节同 SHA。
+- D-INT-122 第二轮（2026-12-10，主机已验）：清单 STORED、未压缩条目
+  4 字节对齐、.so/dex ZIP 内 16K 对齐、arsc 增 string/app_name
+  （0x7f020000，值“网页演示”）、activity 补 label（值与应用 label
+  同）；`aapt2 dump resources` 见 string/app_name 行；`zipalign -c 4`
+  全过；.so/dex 数据偏移 %16384==0（直接读偏移表；`zipalign -c 16384`
+  不是正确检查——它要求每个未压缩条目都 16K 对齐，见图标设计稿
+  §5.3 附注）。main 基线仍 FAIL V-S11（既有：main 无图标实现，
+  icon 仍是字符串“@mipmap/ic_launcher”且无 arsc）。
 
 ### V-I-2 — 负对照（主机，I-7 已验）
 
@@ -991,10 +999,10 @@
   补打，母版为测试夹具 `tests/packaging/fixtures/icon/master192.png`：
   红/绿/蓝/粉绿渐变四格，与默认深红 “TD” 图一眼可辨；xxxhdpi 像素与
   母版逐像素一致，`verify-apk` PASS，apksigner v2/v3 true）：
-  - 原生：`~/workspace/icon-fix/out-native-custom/网页演示.apk`，236,076 字节，
-    SHA-256 `d0ae96ca616f85873761686ff51d41f86b7078dbfe06725c00d15b7aa3208da1`
-  - 安卓窗口：`~/workspace/icon-fix/out-activity-custom/网页演示.apk`，236,924 字节，
-    SHA-256 `13ae6df38843a0fbae6b0ee76d8e853986b028c9b6d3cebb0a4ca7f19e4581ac`
+  - 原生：`~/workspace/icon-fix/out-native-custom/网页演示.apk`，274,953 字节，
+    SHA-256 `acc92708f20a60b168b521fd39ea3b8b924ea4bb725cd3dfd822484a0f4206f0`
+  - 安卓窗口：`~/workspace/icon-fix/out-activity-custom/网页演示.apk`，274,985 字节，
+    SHA-256 `ef39c837fd38a724b6a1dc66aad674eb955002f62275f4d3b6d7de61666cc647`
 
 过：卸载重装后启动器见新图（截图为准）。
 
