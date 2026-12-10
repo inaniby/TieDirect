@@ -49,12 +49,38 @@ struct LinkOptions {
 // current working directory, then (if no undefined td_* symbol needs
 // it) link without a runtime; when a td_* undefined symbol exists and
 // no runtime file is found, PKG-433.
+//
+// L-5: on the APK path (.so), TIEDIRECT_RUNTIME_C still compiles the
+// .c (seam tests + escape hatch); otherwise the prebuilt
+// td_runtime.o is used (FindPrebuiltRuntime below) and the .c is
+// never compiled. The console path (host gcc) still compiles the .c:
+// the prebuilt .o is Android/bionic-only.
 std::vector<uint8_t> linkObjectsToSharedLibrary(
     const std::vector<std::vector<uint8_t>>& objects,
     const LinkOptions& opts, Diagnostics& diags);
 
+// L-5 (S4-L-4 (b)): expected SHA-256 of the shipped prebuilt
+// td_runtime.o (src/runtime/td_runtime.o). Must match
+// src/runtime/PREBUILT.md; update both when the runtime is rebuilt.
+// The shipped .o is version-bound to tiecc: a hash mismatch is
+// PKG-433 (stale or tampered object), never a silent fallback.
+extern const char kPrebuiltRuntimeSha256[];
+
+// L-5: find the prebuilt td_runtime.o. Order: TIEDIRECT_RUNTIME_O
+// (explicit .o path) -> TIEDIRECT_RUNTIME_DIR (explicit dir) ->
+// <exe dir>/td_runtime.o -> <exe dir>/src/runtime/td_runtime.o ->
+// src/runtime/td_runtime.o (CWD). Returns "" when not found (no
+// diagnostics). When found, the SHA-256 is verified against
+// kPrebuiltRuntimeSha256; a mismatch sets PKG-433 and returns "".
+std::string FindPrebuiltRuntime(Diagnostics& diags);
+
 struct LinkerConfig {
   std::string runtime_c_path;  // empty = no runtime object linked
+  // L-5: explicit prebuilt .o path. When set, the .o is copied into
+  // the temp dir as td_runtime.o and runtime_c_path is ignored (no
+  // .c is compiled). Set by linkObjectsToSharedLibrary on the APK
+  // path from FindPrebuiltRuntime.
+  std::string runtime_o_path;
   std::string gcc_prefix = "aarch64-linux-gnu-";
   std::string temp_dir;        // empty = system temp dir
   // D-INT-24：NDK 形态的链接驱动。cc 为空时用 gcc_prefix + "gcc"；

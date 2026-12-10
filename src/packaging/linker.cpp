@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 
+#include "common/crypto.h"  // L-5: sha256_hex (prebuilt runtime check)
 #include "packaging/diag_util.h"
 #include "packaging/elf_reader.h"
 
@@ -450,12 +451,21 @@ std::vector<uint8_t> link_objects(
     ReportError(diags, "PKG-430", "链接输入为空（无目标文件）");
     return {};
   }
-  if (config.runtime_c_path.empty()) {
+  // L-5: the runtime comes from either a prebuilt .o (runtime_o_path,
+  // copied in as-is) or a .c (runtime_c_path, compiled). One of them
+  // must be given.
+  if (config.runtime_o_path.empty() && config.runtime_c_path.empty()) {
     ReportError(diags, "PKG-433",
                 "运行时源文件缺失：未传入 src/runtime/td_runtime.c 路径");
     return {};
   }
-  if (!fs::exists(config.runtime_c_path)) {
+  if (!config.runtime_o_path.empty()) {
+    if (!fs::exists(config.runtime_o_path)) {
+      ReportError(diags, "PKG-433",
+                  "运行时目标文件不存在: " + config.runtime_o_path);
+      return {};
+    }
+  } else if (!fs::exists(config.runtime_c_path)) {
     ReportError(diags, "PKG-433",
                 "运行时源文件不存在: " + config.runtime_c_path);
     return {};
@@ -507,7 +517,20 @@ std::vector<uint8_t> link_objects(
   std::string strip_cmd = config.strip_cmd.empty()
                               ? config.gcc_prefix + "strip"
                               : config.strip_cmd;
-  {
+  // L-5: prebuilt .o — copy it in, do not compile. (The .c path
+  // below is unchanged: console builds and the explicit
+  // TIEDIRECT_RUNTIME_C escape hatch still compile the .c.)
+  if (!config.runtime_o_path.empty()) {
+    std::vector<uint8_t> rt_bytes;
+    if (!ReadFile(config.runtime_o_path, &rt_bytes) ||
+        !WriteFile(runtime_obj, rt_bytes)) {
+      ReportError(diags, "PKG-431",
+                  "预编运行时目标文件读取/写盘失败: " +
+                      config.runtime_o_path);
+      cleanup();
+      return {};
+    }
+  } else {
     std::vector<std::string> args = {cc, "-c",
                                      "-fPIC", "-O2",
                                      config.runtime_c_path, "-o",
@@ -609,6 +632,61 @@ std::vector<uint8_t> link_objects(
   return result;
 }
 
+const char kPrebuiltRuntimeSha256[] =
+    "c6d280cdc2ce0e12b7300e760c69afa9adeaae42995c94cfa1419cb1274011d8";
+
+std::string FindPrebuiltRuntime(Diagnostics& diags) {
+  std::string cand;
+  const char* env_o = std::getenv("TIEDIRECT_RUNTIME_O");
+  if (env_o != nullptr && env_o[0] != '\0') {
+    cand = env_o;
+  } else {
+    const char* env_dir = std::getenv("TIEDIRECT_RUNTIME_DIR");
+    if (env_dir != nullptr && env_dir[0] != '\0')
+      cand = (fs::path(env_dir) / "td_runtime.o").string();
+  }
+  if (cand.empty()) {
+    // Exe-adjacent (mirrors driver.cpp findStdlibDir): the shipped
+    // .o travels with the tiecc binary, either beside it or under
+    // src/runtime/ next to it.
+    std::error_code ec;
+    fs::path exe = fs::canonical("/proc/self/exe", ec);
+    if (!ec) {
+      fs::path p = exe.parent_path() / "td_runtime.o";
+      if (fs::exists(p)) {
+        cand = p.string();
+      } else {
+        p = exe.parent_path() / "src" / "runtime" / "td_runtime.o";
+        if (fs::exists(p)) cand = p.string();
+      }
+    }
+  }
+  if (cand.empty() && fs::exists("src/runtime/td_runtime.o"))
+    cand = "src/runtime/td_runtime.o";
+  if (cand.empty()) return "";
+  // Version binding: the shipped .o must be exactly the one this
+  // tiecc expects. A stale or tampered file is PKG-433, never a
+  // silent fallback (a host-gcc build is also caught here, and again
+  // by the self-linker's PKG-436 on its TLSDESC relocs).
+  std::vector<uint8_t> bytes;
+  if (!ReadFile(cand, &bytes)) {
+    ReportError(diags, "PKG-433",
+                "预编运行时目标文件无法读取: " + cand);
+    return "";
+  }
+  std::string got = sha256_hex(bytes.data(), bytes.size());
+  if (got != kPrebuiltRuntimeSha256) {
+    ReportError(diags, "PKG-433",
+                "预编运行时目标文件 SHA-256 不匹配: " + cand +
+                    "（期望 " +
+                    std::string(kPrebuiltRuntimeSha256).substr(0, 16) +
+                    "…，实际 " + got.substr(0, 16) +
+                    "…；见 src/runtime/PREBUILT.md）");
+    return "";
+  }
+  return cand;
+}
+
 std::vector<uint8_t> linkObjectsToSharedLibrary(
     const std::vector<std::vector<uint8_t>>& objects,
     const LinkOptions& opts, Diagnostics& diags) {
@@ -648,9 +726,42 @@ std::vector<uint8_t> linkObjectsToSharedLibrary(
     config.cc = clang;
     config.strip_cmd = (bin / "llvm-strip").string();
   }
+  // L-5: APK path — the prebuilt .o replaces the .c. An explicit
+  // TIEDIRECT_RUNTIME_C still compiles the .c (seam tests + escape
+  // hatch); otherwise the prebuilt .o is looked up, and a missing one
+  // is PKG-433 (no fallback to compiling the .c on this path). The
+  // console path (shared_library=false, host gcc) keeps the old .c
+  // lookup: the prebuilt .o is Android/bionic-only.
   const char* env = std::getenv("TIEDIRECT_RUNTIME_C");
   if (env != nullptr && env[0] != '\0') {
     config.runtime_c_path = env;
+  } else if (opts.shared_library) {
+    std::string rt_o = FindPrebuiltRuntime(diags);
+    if (diags.has_errors()) return {};  // hash mismatch -> PKG-433
+    if (!rt_o.empty()) {
+      config.runtime_o_path = rt_o;
+    } else {
+      // No prebuilt .o: error only if an object actually needs a td_*
+      // symbol; otherwise link without a runtime.
+      bool needs_runtime = false;
+      for (const auto& obj : objects) {
+        for (const auto& sym : elf_undefined_symbols(obj)) {
+          if (sym.rfind("td_", 0) == 0) {
+            needs_runtime = true;
+            break;
+          }
+        }
+        if (needs_runtime) break;
+      }
+      if (needs_runtime) {
+        ReportError(diags, "PKG-433",
+                    "预编运行时目标文件缺失：未找到 td_runtime.o "
+                    "（或设置 TIEDIRECT_RUNTIME_O / "
+                    "TIEDIRECT_RUNTIME_DIR）");
+        return {};
+      }
+      config.runtime_c_path = "__none__";
+    }
   } else if (fs::exists("src/runtime/td_runtime.c")) {
     config.runtime_c_path = "src/runtime/td_runtime.c";
   } else {
