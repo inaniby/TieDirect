@@ -37,3 +37,12 @@
   `llvm-ar rcs libtd_rt_builtins.a <7 个成员>`。
 - SHA-256：
   `b84550f269b6da3298ba549c823941c13c4faf713741b8bc4a9b761bf1b92963`
+
+## system_symbols.txt
+
+- 来源：NDK r27c stub `.so`（`toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/`），API 21–35 并集（与 V-S10 旧 sysroot 走法的并集口径一致）。
+- 生成命令：`python3 tools/gen_system_symbols.py`（只读 stub 的 `.dynsym` 导出符号；交叉核对：与 `aarch64-linux-gnu-readelf --dyn-syms` 逐库一致，API 26：libc 1224 / liblog 8 / libandroid 209 / libdl 9）。
+- 内容：1803 行，`libc.so` 1434 / `liblog.so` 18 / `libandroid.so` 339 / `libdl.so` 12；无跨库重叠符号（故链接器决议无需跨库优先级）。
+- 用途：自写链接器（§5.2 第 3 步）与 `verify-apk` V-S10 共用；NDK 升级时重生成并随新版 tiecc 发布（与 `.o` 同款版本绑定，加载时验 SHA-256，不符报 PKG-438）。
+- SHA-256：
+  `d69645cec1bcec37757f6cbf36d4244ff8b3ca96d628ff44f547ffb4eb2fc02b`
