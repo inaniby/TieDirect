@@ -746,7 +746,7 @@ std::vector<uint8_t> link_objects(
 }
 
 const char kPrebuiltRuntimeSha256[] =
-    "c6d280cdc2ce0e12b7300e760c69afa9adeaae42995c94cfa1419cb1274011d8";
+    "24e5ef3b463de9fca54de29851e68f93be494e4b178403accdce58b0b2708553";
 
 std::string FindPrebuiltRuntime(Diagnostics& diags) {
   std::string cand;

@@ -12,14 +12,17 @@
   `aarch64-linux-android26-clang -c -fPIC -O2 src/runtime/td_runtime.c -o src/runtime/td_runtime.o`
 - API 级：编译用 API 26；一份 `.o` 覆盖 API 21–35（L-0 ⑦ 结论：
   63 个外部 UND 符号在每一级 stub 中全部可归属，无需按 API 级分档）。
-- 必须是 NDK clang 件（仿真 TLS）：重定位总数 4319 条；6 种新增类型
-  共 420 条（ADR_GOT_PAGE 63、LD64_GOT_LO12_NC 63、LDST64 182、
-  LDST32 69、LDST8 42、LDST128 1）；TLSDESC 0 条；CALL26 →
-  `__emutls_get_address` 恰 120 次。
+- 必须是 NDK clang 件（仿真 TLS）：重定位总数 4523 条；6 种新增类型
+  共 436 条（ADR_GOT_PAGE 63、LD64_GOT_LO12_NC 63、LDST64 185、
+  LDST32 76、LDST8 48、LDST128 1）；TLSDESC 0 条；CALL26 →
+  `__emutls_get_address` 恰 120 次；GLOBAL FUNC 160 个（含桥第二批
+  B2-E4/E5/E6 的 10 个：`td_bridge_next_*` 4、`td_bridge_result_*` 3、
+  `td_event_has_handler`、`td_test_reset_timer`、`td_test_timer_started`）。
+  旧值（4319/420/150）为 B2-E6 之前的 `.o`，2026-12-10 随本轮重编更新。
 - **测试线宿主 gcc 件不发货**：宿主 gcc 编的是真实 TLS（40 条
   TLSDESC），误喂时链接器报 PKG-436。
 - SHA-256：
-  `c6d280cdc2ce0e12b7300e760c69afa9adeaae42995c94cfa1419cb1274011d8`
+  `24e5ef3b463de9fca54de29851e68f93be494e4b178403accdce58b0b2708553`
 
 ## libtd_rt_builtins.a
 
