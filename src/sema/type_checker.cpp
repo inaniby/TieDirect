@@ -574,6 +574,17 @@ const Type* TypeChecker::binary_result(const std::string& op,
                  range, file_path);
     return nullptr;
   }
+  if (op == "<<" || op == ">>") {
+    // 移位（第 4 阶段 Q_rsqrt，S4-Q-1/Q-2）：两侧须为整数型；
+    // 结果 = 左操作数类型（与位运算取较宽不同）；`>>` 跟左操作数符号
+    // （有符号算术右移、无符号逻辑右移，符号在后端按左操作数类型定）。
+    if (l->is_integral() && r->is_integral()) return l;
+    diags_.error("TD-F-302",
+                 "移位运算“" + op + "”两侧须为整数型（" + lhs->to_string() + " 与 " +
+                     rhs->to_string() + "）",
+                 range, file_path);
+    return nullptr;
+  }
   if (op == "?" ) {
     // `?` is a binary operator (contains-key), overloadable; result bool.
     return interner_.bool_type();

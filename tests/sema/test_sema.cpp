@@ -470,6 +470,113 @@ void test_conv_failure() {
   check(!r.ok && has_code(r.diags, "TD-F-302"), "conv_failure_text_to_int");
 }
 
+void test_shift_types() {
+  // 移位类型规则（第 4 阶段 Q_rsqrt，S4-Q-1/Q-2）：
+  // 两侧须为整数型，结果 = 左操作数类型（与位运算取较宽不同）。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> body;
+    auto bin = [&](BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+      auto* e = b.mk<BinaryExpr>();
+      e->op = op;
+      e->lhs = lhs;
+      e->rhs = rhs;
+      return e;
+    };
+    auto* shl = bin(BinaryOp::Shl, b.lit(8), b.lit(1));
+    auto* long_lit = b.mk<IntLiteral>();
+    long_lit->value = 8;
+    long_lit->is_long = true;
+    auto* shr_long = bin(BinaryOp::Shr, long_lit, b.lit(1));
+    auto* shl_mixed = bin(BinaryOp::Shl, b.lit(8), long_lit);
+    body.push_back(b.var_decl("a", b.tref("整数"), shl));
+    body.push_back(b.var_decl("b", b.tref("长整数"), shr_long));
+    body.push_back(b.var_decl("c", b.tref("整数"), shl_mixed));
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(r.ok, "shift_types_ok", r.ok ? "" : dump_diags(r.diags));
+    check(expr_type(shl) != nullptr &&
+              expr_type(shl)->to_string() == "整数",
+          "shift_types_shl_int");
+    check(expr_type(shr_long) != nullptr &&
+              expr_type(shr_long)->to_string() == "长整数",
+          "shift_types_shr_long_is_left_type");
+    check(expr_type(shl_mixed) != nullptr &&
+              expr_type(shl_mixed)->to_string() == "整数",
+          "shift_types_shl_mixed_is_left_type");
+  }
+  // 非整数操作数报 TD-F-302：浮点左操作数、文本左/右操作数。
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> body;
+    auto bin = [&](BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+      auto* e = b.mk<BinaryExpr>();
+      e->op = op;
+      e->lhs = lhs;
+      e->rhs = rhs;
+      return e;
+    };
+    auto* f = b.mk<FloatLiteral>();
+    f->value = 1.5;
+    f->is_float = true;
+    body.push_back(b.var_decl(
+        "a", b.tref("整数"), bin(BinaryOp::Shl, f, b.lit(1))));
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(!r.ok && has_code(r.diags, "TD-F-302"), "shift_types_float_lhs");
+  }
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> body;
+    auto bin = [&](BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+      auto* e = b.mk<BinaryExpr>();
+      e->op = op;
+      e->lhs = lhs;
+      e->rhs = rhs;
+      return e;
+    };
+    body.push_back(b.var_decl(
+        "a", b.tref("整数"),
+        bin(BinaryOp::Shl, b.lit_str("文本"), b.lit(1))));
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(!r.ok && has_code(r.diags, "TD-F-302"), "shift_types_text_lhs");
+  }
+  {
+    Builder b;
+    AstCompilationUnit* cu = b.unit("示例");
+    ClassDecl* c = b.klass("主窗口");
+    std::vector<AstStmt*> body;
+    auto bin = [&](BinaryOp op, AstExpr* lhs, AstExpr* rhs) {
+      auto* e = b.mk<BinaryExpr>();
+      e->op = op;
+      e->lhs = lhs;
+      e->rhs = rhs;
+      return e;
+    };
+    body.push_back(b.var_decl(
+        "a", b.tref("整数"),
+        bin(BinaryOp::Shr, b.lit(1), b.lit_str("文本"))));
+    c->members.push_back(
+        b.method("创建完毕", {}, nullptr, b.block(std::move(body))));
+    cu->classes.push_back(c);
+    SemaResult r = run_sema1(b, cu);
+    check(!r.ok && has_code(r.diags, "TD-F-302"), "shift_types_text_rhs");
+  }
+}
+
 void test_conv_null_to_nullable() {
   Builder b;
   AstCompilationUnit* cu = b.unit("示例");
@@ -5919,6 +6026,7 @@ int main() {
   test_name_ambiguity_import_vs_package();
   test_conv_numeric();
   test_conv_failure();
+  test_shift_types();
   test_conv_null_to_nullable();
   test_overload_pick();
   test_overload_ambiguity();
