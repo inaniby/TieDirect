@@ -1245,7 +1245,7 @@ bool WriteSharedObject(const LinkResult& link, const SoWriterOptions& opts,
         // the (Zero) address kind.
         uint64_t rel_target =
             merged_addr(p.target_section, p.target_offset);
-        fr.rela.addend = static_cast<int64_t>(rel_target) + p.addend;
+        fr.rela.addend = static_cast<int64_t>(rel_target);
       } else {  // GlobDat
         fr.rela.info =
             (static_cast<uint64_t>(dyn_index[p.symbol_name]) << 32) |
