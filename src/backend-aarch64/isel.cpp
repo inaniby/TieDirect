@@ -248,6 +248,24 @@ void CodeBuffer::udiv(unsigned rd, unsigned rn, unsigned rm, bool is64) {
          ((rn & 0x1F) << 5) | (rd & 0x1F));
 }
 
+// LSLV / LSRV / ASR V (register shift)：编码经 aarch64-linux-gnu-as 核实
+// （0x1AC02000 / 0x9AC02000、0x1AC02400 / 0x9AC02400、
+// 0x1AC02800 / 0x9AC02800；字段 rm<<16 | rn<<5 | rd）。
+void CodeBuffer::lslv(unsigned rd, unsigned rn, unsigned rm, bool is64) {
+  emit32((is64 ? 0x9AC02000 : 0x1AC02000) | ((rm & 0x1F) << 16) |
+         ((rn & 0x1F) << 5) | (rd & 0x1F));
+}
+
+void CodeBuffer::lsrv(unsigned rd, unsigned rn, unsigned rm, bool is64) {
+  emit32((is64 ? 0x9AC02400 : 0x1AC02400) | ((rm & 0x1F) << 16) |
+         ((rn & 0x1F) << 5) | (rd & 0x1F));
+}
+
+void CodeBuffer::asrv(unsigned rd, unsigned rn, unsigned rm, bool is64) {
+  emit32((is64 ? 0x9AC02800 : 0x1AC02800) | ((rm & 0x1F) << 16) |
+         ((rn & 0x1F) << 5) | (rd & 0x1F));
+}
+
 void CodeBuffer::msub(unsigned rd, unsigned rn, unsigned rm, unsigned ra,
                       bool is64) {
   emit32((is64 ? 0x9B008000 : 0x1B008000) | ((rm & 0x1F) << 16) |
@@ -1467,6 +1485,8 @@ class FunctionEmitter {
       case IrOp::Or:
       case IrOp::BitAnd:
       case IrOp::BitOr:
+      case IrOp::Shl:
+      case IrOp::Shr:
         emit_arith(inst);
         return;
       case IrOp::Neg:
@@ -1622,8 +1642,6 @@ class FunctionEmitter {
         buf().udf();
         return;
       case IrOp::Xor:
-      case IrOp::Shl:
-      case IrOp::Shr:
       case IrOp::Box:
       case IrOp::Unbox:
         report(kErrUnsupported, "不支持的 IR 指令", inst.range);
@@ -1712,6 +1730,22 @@ class FunctionEmitter {
         buf().and_reg(dest, rn, rm, is64);
       } else {
         buf().orr_reg(dest, rn, rm, is64);
+      }
+      finish_result(inst, dest, false);
+      return;
+    }
+    // 移位（第 4 阶段 Q_rsqrt，S4-Q-2/Q-6）：<< 用 LSLV；>> 按左操作数
+    // 符号用 ASRV（有符号）/ LSRV（无符号）；i32 用 w 形态、i64 用 x
+    // 形态；移位量取 rhs 寄存器，硬件取低 6 位掩码（不检查、不 trap）。
+    if (inst.op == IrOp::Shl || inst.op == IrOp::Shr) {
+      const unsigned rn = operand_reg(lhs, kScratchReg0);
+      const unsigned rm = operand_reg(rhs, kScratchReg1);
+      if (inst.op == IrOp::Shl) {
+        buf().lslv(dest, rn, rm, is64);
+      } else if (is_signed_integer_type(lhs.type)) {
+        buf().asrv(dest, rn, rm, is64);
+      } else {
+        buf().lsrv(dest, rn, rm, is64);
       }
       finish_result(inst, dest, false);
       return;

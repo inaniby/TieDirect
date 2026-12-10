@@ -94,6 +94,11 @@ class CodeBuffer {
   void msub(unsigned rd, unsigned rn, unsigned rm, unsigned ra, bool is64);
   void sdiv(unsigned rd, unsigned rn, unsigned rm, bool is64);
   void udiv(unsigned rd, unsigned rn, unsigned rm, bool is64);
+  // Shift by register (第 4 阶段 Q_rsqrt)：LSLV / LSRV / ASRV；
+  // 移位量取 rm 的低 6 位（硬件掩码，i32 取低 5 位语义由编码保证）。
+  void lslv(unsigned rd, unsigned rn, unsigned rm, bool is64);
+  void lsrv(unsigned rd, unsigned rn, unsigned rm, bool is64);
+  void asrv(unsigned rd, unsigned rn, unsigned rm, bool is64);
   void and_reg(unsigned rd, unsigned rn, unsigned rm, bool is64);
   void orr_reg(unsigned rd, unsigned rn, unsigned rm, bool is64);
   void eor_reg(unsigned rd, unsigned rn, unsigned rm, bool is64);

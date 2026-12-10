@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -924,6 +925,14 @@ void test_encoders() {
   buf.fneg(0, 1, false);
   buf.add_reg_lsl(0, 1, 2, 2, true);
   buf.add_reg_lsl(0, 1, 2, 3, true);
+  // 移位（第 4 阶段 Q_rsqrt）：LSLV / LSRV / ASRV，w/x 形态；
+  // 编码字经 aarch64-linux-gnu-as 核实（见 shift_enc.s 对照）。
+  buf.lslv(0, 1, 2, true);
+  buf.lslv(0, 1, 2, false);
+  buf.lsrv(0, 1, 2, true);
+  buf.lsrv(0, 1, 2, false);
+  buf.asrv(0, 1, 2, true);
+  buf.asrv(0, 1, 2, false);
   // Moves to/from SP are ADD #0, not ORR (D-BE-7): ORR with register
   // 31 reads XZR, so `mov x29, sp` via ORR silently zeroes FP.
   buf.mov_reg(29, 31, true);   // mov x29, sp
@@ -936,6 +945,7 @@ void test_encoders() {
       0x0A020020, 0xAA020020, 0x2A020020, 0xCA020020, 0x4A020020, 0x9E620020,
       0x1E220020, 0x9E630020, 0x9E780020, 0x1E380020, 0x9E790020, 0x1E624020,
       0x1E22C020, 0x1E614020, 0x1E214020, 0x8B020820, 0x8B020C20,
+      0x9AC22020, 0x1AC22020, 0x9AC22420, 0x1AC22420, 0x9AC22820, 0x1AC22820,
       0x910003FD, 0x910003BF, 0x110003E0, 0x910003BF,
   };
   CHECK(buf.words().size() == expected.size());
@@ -989,6 +999,95 @@ void test_const_int_large() {
     CHECK(saw_movz);
     CHECK(saw_movk48);
   }
+}
+
+void test_shift_emit() {
+  // 移位 isel（第 4 阶段 Q_rsqrt，S4-Q-2/Q-6）：<< → LSLV；
+  // >> 按左操作数符号 → ASRV（有符号）/ LSRV（无符号）；
+  // i32 用 w 形态、i64 用 x 形态。按掩码识别指令族（忽略 rd/rn/rm
+  // 的寄存器分配），编码字已在 test_encoders 里逐字核实。
+  auto shift_kind = [](uint32_t w) -> int {
+    switch (w & 0xFFE0FC00u) {
+      case 0x1AC02000u: return 1;  // lslv w
+      case 0x9AC02000u: return 2;  // lslv x
+      case 0x1AC02400u: return 3;  // lsrv w
+      case 0x9AC02400u: return 4;  // lsrv x
+      case 0x1AC02800u: return 5;  // asrv w
+      case 0x9AC02800u: return 6;  // asrv x
+      default: return 0;
+    }
+  };
+  auto make_shift_fn = [&](const std::string& name, IrTypeKind kind) {
+    IrType t = ty(kind);
+    IrFunction fn;
+    fn.qualified_name = name;
+    fn.signature = sig(t, {t, t});
+    fn.range = range(0, 1);
+    IrParam pa;
+    pa.name = "甲";
+    pa.type = t;
+    pa.slot = 0;
+    IrParam pb;
+    pb.name = "乙";
+    pb.type = t;
+    pb.slot = 1;
+    fn.params = {pa, pb};
+    std::vector<IrInstruction> insts = entry_stores(fn);
+    IrInstruction l0 = with_result(instr(IrOp::LoadLocal), 0, t);
+    l0.slot = 0;
+    IrInstruction l1 = with_result(instr(IrOp::LoadLocal), 1, t);
+    l1.slot = 1;
+    IrInstruction shl = with_result(instr(IrOp::Shl), 2, t);
+    shl.operands = {temp(0, t), temp(1, t)};
+    IrInstruction shr = with_result(instr(IrOp::Shr), 3, t);
+    shr.operands = {temp(0, t), temp(1, t)};
+    IrInstruction sum = with_result(instr(IrOp::Add), 4, t);
+    sum.operands = {temp(2, t), temp(3, t)};
+    IrInstruction ret = instr(IrOp::Return);
+    ret.operands = {temp(4, t)};
+    append(insts, {l0, l1, shl, shr, sum, ret});
+    fn.blocks = {block(0, insts)};
+    return fn;
+  };
+  IrModule mod = make_greeting_module();
+  IrFunction f32 = make_shift_fn("示例.应用.移位32", IrTypeKind::I32);
+  IrFunction fu32 = make_shift_fn("示例.应用.移位无符号32", IrTypeKind::U32);
+  IrFunction f64 = make_shift_fn("示例.应用.移位64", IrTypeKind::I64);
+  mod.functions.push_back(f32);
+  mod.functions.push_back(fu32);
+  mod.functions.push_back(f64);
+  Diagnostics diags;
+  AArch64Backend backend(mod, nullptr, diags);
+  ObjectFile obj = backend.emit_object();
+  CHECK(!diags.has_errors());
+  CHECK(!obj.bytes.empty());
+  ElfFile elf;
+  CHECK(elf.parse(obj.bytes));
+  auto kinds_in = [&](const IrFunction& fn) {
+    std::set<int> kinds;
+    const ElfSectionInfo* text =
+        elf.find(".text." + mangle_name(fn.qualified_name));
+    CHECK(text != nullptr);
+    if (text == nullptr) return kinds;
+    std::vector<uint8_t> code = elf.section_bytes(*text);
+    for (size_t i = 0; i + 4 <= code.size(); i += 4) {
+      int k = shift_kind(read_u32(code, i));
+      if (k != 0) kinds.insert(k);
+    }
+    return kinds;
+  };
+  std::set<int> k32 = kinds_in(f32);
+  CHECK(k32.count(1) == 1);  // lslv w
+  CHECK(k32.count(5) == 1);  // asrv w（有符号 >>）
+  CHECK(k32.count(3) == 0);  // 无 lsrv
+  std::set<int> ku32 = kinds_in(fu32);
+  CHECK(ku32.count(1) == 1);  // lslv w
+  CHECK(ku32.count(3) == 1);  // lsrv w（无符号 >>）
+  CHECK(ku32.count(5) == 0);  // 无 asrv
+  std::set<int> k64 = kinds_in(f64);
+  CHECK(k64.count(2) == 1);  // lslv x
+  CHECK(k64.count(6) == 1);  // asrv x（有符号 >>）
+  CHECK(k64.count(4) == 0);  // 无 lsrv
 }
 
 // 第 3 段 W11：W10 `emit_check_cast` 先物化结果再检查。函数 强转
@@ -3173,6 +3272,7 @@ int main(int argc, char** argv) {
   test_regalloc();
   test_encoders();
   test_const_int_large();
+  test_shift_emit();  // 第 4 阶段 Q_rsqrt：移位 isel
   test_check_cast_materialize_first();  // 第 3 段 W11
   test_call_binding_td_n_201();  // 第 3 段 W11：P5
   test_entry_found(out_dir);
