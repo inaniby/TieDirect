@@ -57,6 +57,8 @@ static void WriteTextFile(const std::string& path, const std::string& text) {
 // The map is indexed by pool index; framework IDs come from AOSP
 // public.xml (name 0x01010003, hasCode 0x0101000c, configChanges
 // 0x0101001f); non-attribute strings map to 0.
+// D-INT-122 第 3 项：映射是短映射，只覆盖池首的属性名；
+// TestResMapEntry 按 Android 语义，超出映射的池下标也返回 0。
 // Pool encoding follows the flags (writer emits UTF-8, flags 0x100,
 // since the icon-fix follow-up; old UTF-16 pools still decode):
 // UTF-8 strings are [UTF-16 length][UTF-8 length] + bytes + NUL;
@@ -140,13 +142,34 @@ static bool TestResMapEntry(const std::vector<uint8_t>& b, int idx,
     if (sz < 8 || pos + sz > b.size()) return false;
     if (type == 0x0180) {
       uint32_t n = (sz - hdr) / 4;
-      if (idx < 0 || static_cast<uint32_t>(idx) >= n) return false;
+      // D-INT-122 第 3 项：短映射只覆盖属性名；Android 的
+      // ResXMLTree::getResourceID 对超出映射的池下标返回 0，
+      // 故非属性串的映射值就是 0（不再有全长映射里的显式 0 条目）。
+      if (idx < 0) return false;
+      if (static_cast<uint32_t>(idx) >= n) {
+        *entry = 0;
+        return true;
+      }
       *entry = TestRd32(b, pos + hdr + 4 * idx);
       return true;
     }
     pos += sz;
   }
   return false;
+}
+
+// D-INT-122 第 3 项：0x0180 资源映射的条目数（短映射只覆盖属性名）。
+static int TestResMapCount(const std::vector<uint8_t>& b) {
+  size_t pos = 8;
+  while (pos + 8 <= b.size()) {
+    uint16_t type = TestRd16(b, pos);
+    uint16_t hdr = TestRd16(b, pos + 2);
+    uint32_t sz = TestRd32(b, pos + 4);
+    if (sz < 8 || pos + sz > b.size()) return -1;
+    if (type == 0x0180) return static_cast<int>((sz - hdr) / 4);
+    pos += sz;
+  }
+  return -1;
 }
 
 // Recursive tree dump for the golden comparison.
@@ -378,6 +401,65 @@ int main(int argc, char** argv) {
     Check(TestRd32(bytes, 16) ==
               sizeof(pool_strings) / sizeof(pool_strings[0]),
           "axml-utf8: pool string count matches");
+    // D-INT-122 第 3 项：串池属性名在前 + 资源映射短映射（与
+    // aapt2/Aster 同构）。本清单 17 串中属性名 7 条（versionName、
+    // hasCode、label、icon、theme、name、exported），映射恰 7 条；
+    // 全部属性名的池下标都小于全部非属性串的池下标；映射条目按池
+    // 序等于各属性名的框架资源 ID；非属性串查映射得 0（超映射长）。
+    Check(TestResMapCount(bytes) == 7,
+          "axml-122: resource map is short (7 attribute names)");
+    const char* attr_names[] = {"versionName", "hasCode", "label",
+                                "icon",    "theme",     "name",
+                                "exported"};
+    const uint32_t attr_ids[] = {0x0101021c, 0x0101000c, 0x01010001,
+                                 0x01010002, 0x01010000, 0x01010003,
+                                 0x01010010};
+    int max_attr_idx = -1;
+    bool map_ok = true;
+    for (size_t i = 0; i < sizeof(attr_names) / sizeof(attr_names[0]);
+         ++i) {
+      int pi = TestPoolIndex(bytes, attr_names[i]);
+      if (pi < 0) {
+        map_ok = false;
+        break;
+      }
+      if (pi > max_attr_idx) max_attr_idx = pi;
+      uint32_t e = 0xFFFFFFFFu;
+      if (!TestResMapEntry(bytes, pi, &e) || e != attr_ids[i]) {
+        map_ok = false;
+        break;
+      }
+    }
+    Check(map_ok, "axml-122: map entries match attribute resource ids");
+    const char* non_attr[] = {
+        "http://schemas.android.com/apk/res/android",
+        "android",
+        "manifest",
+        "package",
+        "com.example.webviewdemo",
+        "1.0",
+        "application",
+        "网页演示",
+        "activity",
+        "com.example.webviewdemo.TieDirectActivity",
+    };
+    int min_non_attr_idx = 1 << 30;
+    bool order_ok = true;
+    for (const char* s : non_attr) {
+      int pi = TestPoolIndex(bytes, s);
+      if (pi < 0) {
+        order_ok = false;
+        break;
+      }
+      if (pi < min_non_attr_idx) min_non_attr_idx = pi;
+    }
+    Check(order_ok && max_attr_idx >= 0 &&
+              max_attr_idx < min_non_attr_idx,
+          "axml-122: attribute names precede other strings in pool");
+    uint32_t e0 = 0xFFFFFFFFu;
+    Check(TestResMapEntry(bytes, TestPoolIndex(bytes, "网页演示"), &e0) &&
+              e0 == 0,
+          "axml-122: non-attribute string maps to 0 (past map end)");
     AxmlElement back;
     Diagnostics d2;
     Check(read_axml(bytes, &back, d2), "axml-utf8: read back");
