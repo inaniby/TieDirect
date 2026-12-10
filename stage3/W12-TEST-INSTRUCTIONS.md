@@ -1070,23 +1070,23 @@
 
 ### 包（以此为准）
 
-13 个自写链包在 `~/workspace/vl3-dual/postfix-rebased/apks/`（尖 `294b238`，基底 main `e10f89c` + L-8 全部提交；与 V-L-3 修法后重打的 `~/workspace/vl3-dual/postfix/apks/` 尖 `efaa675` 13 个包**逐字节相同**，SHA 逐包核对 13/13 一致——Q_rsqrt 合入未改变任何演示产物）。verify-apk 13/13 PASS；apksigner 13/13 均为 v1 false、v2 true、v3 true。
+13 个自写链包在 `~/workspace/vl3-dual/postfix-rebased/apks/`（尖 **`d3edac3`**，d1/d2/d5/d4 修法后重打，2026-12-10；**bridge2 这次是当前版**，不再是骨架版）。verify-apk 13/13 PASS；apksigner 13/13 均为 v1 false、v2 true、v3 true。上一轮包（尖 `294b238`，bridge2 为骨架版）仍在同一目录，未覆盖，SHA 见 `SHA256SUMS.txt`。
 
 | 包 | 字节数 | SHA-256 | Android 包名 |
 |---|---|---|---|
-| `webview-self-294b238.apk` | 181089 | `8f7459def6d741a0b8b862ed7a9c2934a53ec65f5e8ef158900d764fabd47d9a` | `com.example.webviewdemo` |
-| `bridge-self-294b238.apk` | 204529 | `78a8db0d15425065e9de3f2fe452686b75958e7fad978bece867fcb1dd99609d` | `com.example.bridgedemo` |
-| `bridge2-self-294b238.apk` | 195278 | `dca327d91f57d13fe0212440f83432dc7124401732ed23fa12a183cc007e5f13` | `com.example.bridge2demo` |
-| `taskgroup-self-294b238.apk` | 193709 | `53e4e03679721387e8e5c1bf01579d4fc812350f8d7f7176b3c37be5ee31d7bf` | `com.example.taskgroupdemo` |
-| `coro-self-294b238.apk` | 179728 | `a8be43c9a17e9136a41707a5f2ca29be665b1bc122b3d1ed111f7287f8cab951` | `com.example.corodemo` |
-| `d75-self-294b238.apk` | 179910 | `733a12bd13193f2352fcf0e91b285c15486e75ecc37b3f2a1ced34e6ddc8431f` | `com.example.d75demo` |
-| `notify-self-294b238.apk` | 175106 | `777db6ce8214f12bfa12b27abad5d5d8ca66b8fd514c11c57c64338d44acfd13` | `com.example.notifydemo` |
-| `ttsstop-self-294b238.apk` | 181663 | `6b810f410b6938e0791e28b4496a3fa493b0ada7a28bc2b8715c82163d02577a` | `com.example.ttsstopdemo` |
-| `code-a-self-294b238.apk` | 165156 | `aaf9b6c9297813c30ca155db164238e332bbb40216d1d8622ed464230e30c206` | `com.example.codeademo` |
-| `greeting-self-294b238.apk` | 150265 | `6550a213b951b03cd86ca8ace4fd213aa87c4e04c831ca570c12227285ad646c` | `com.example.greeting` |
-| `overlay-self-294b238.apk` | 163223 | `334581cc2f3b33d9e301e099c969fabf940135f730fe1a7e0391a1fd2429ae15` | `com.example.overlaydemo` |
-| `permission-self-294b238.apk` | 162777 | `12fe594b6107e898796642261303295dd9e20e2265a3f174c8a55ffe0ecf749f` | `com.example.permissiondemo` |
-| `tts-self-294b238.apk` | 165670 | `348345ff0e812cb16d5fe07012b7ccd7887674876b11390426361f1330c05959` | `com.example.ttsdemo` |
+| `webview-self-d3edac3.apk` | 186289 | `66ef7c1ef8b213d715c1ca6b9adddf95dbbe5671d22db43d159b1a457e06eee0` | `com.example.webviewdemo` |
+| `bridge-self-d3edac3.apk` | 209969 | `b6208a7a68948b6a2eabf4f40a81afa495f627069f91d2856a316249814ab48e` | `com.example.bridgedemo` |
+| `bridge2-self-d3edac3.apk` | 225795 | `d538604e2a53815c6c53a0a36bdbd3d952b0808e15f9537ecc665cd62022b217` | `com.example.bridge2demo` |
+| `taskgroup-self-d3edac3.apk` | 198893 | `e54dd4c3e7d073174f510991196c54d110e0e8eef8af1013962a9a87582515cd` | `com.example.taskgroupdemo` |
+| `coro-self-d3edac3.apk` | 184912 | `32b7db9e892044753b566da48890d7b83cf8b2da2024df4f558d4bd0e43be673` | `com.example.corodemo` |
+| `d75-self-d3edac3.apk` | 185382 | `ba1d7a0ad70368b216238b8cd16ff3b45be2f4c823cea2a96603d5f51c70e1aa` | `com.example.d75demo` |
+| `notify-self-d3edac3.apk` | 180306 | `5eb0d7c79c749f6482aa65f262be57e5b647525d94c83d60a129dab0e4c01fc8` | `com.example.notifydemo` |
+| `ttsstop-self-d3edac3.apk` | 186863 | `d4db92dc3377ee646b46f9a68b591d8b577652585f6db77881dfb9aeefa0c554` | `com.example.ttsstopdemo` |
+| `code-a-self-d3edac3.apk` | 170372 | `ad07b648bafd8d5cd5e84a680de71367e174891b070aef9172ffc8caff31781e` | `com.example.codeademo` |
+| `greeting-self-d3edac3.apk` | 155465 | `39d59cd181d9f920ebded5d1deb476ccb6d8f51082210e95189f40a4e0494e71` | `com.example.greeting` |
+| `overlay-self-d3edac3.apk` | 168407 | `f05f958981df0e87ccd933692b1f7d9824e9cb4787a007eea55e976bdab630bb` | `com.example.overlaydemo` |
+| `permission-self-d3edac3.apk` | 167977 | `59e7942cf44e3d4bd4976142dc48ae5771135ac8a7ed514d6b1ed21b7ff6b3e2` | `com.example.permissiondemo` |
+| `tts-self-d3edac3.apk` | 170870 | `d5d0efa6f965447ce55604d7e50c3176758f2f7b9d5aa27fa9a6b43855e630c4` | `com.example.ttsdemo` |
 
 ### 通用做法（V-L-4 每次测试都一样）
 
@@ -1095,7 +1095,7 @@
 3. **过：各演示既定验证项的行为与 NDK 链包一致**（同一屏幕、同一 log 行）。任何差异（崩溃、步骤卡住、log 缺行/多行、屏幕不对）都算没过，贴关键 log 行与截图。
 4. **链接器专盯项（13 个包全适用）**：能装、能启动、无崩溃（B-1 回归主 gate——修法前旧 `.so` 在 qemu 下 dlopen 即 SIGSEGV）；log 里无 `dlopen failed` / SIGSEGV / `cannot locate symbol`；步骤正常步进、`test-log.txt` 有记录。
 5. **T1 专盯（init/fini 缺省）**：自写链包 `.init_array`/`.fini_array` 各 0 条目（NDK 链 2 条目）——应用仍须正常加载运行（LSE 检测走 LL/SC 回退，无可观测差异为过；若加载慢、启动崩或功能异常即没过，贴 log）。
-6. 注意：bridge2 包是 **B2-E0 骨架版**（200 行），不是当前版 bridge2——当前版因随附 `td_runtime.o` 过期仍编不过（待重编 + 更新 pinned SHA 后重打），骨架版按骨架版功能验收。启动器图标/标题问题是另一条线（fix-launcher-icon），不在 V-L-4 判据内。
+6. 注意：bridge2 包这次是**当前版**（594 行，含 B2-E4/E5/E6 的 10 个函数；d4 重编 `td_runtime.o` 后自写链可编），按桥第二批真机验证 V-E8–V-E14（本文件 §“第 4 阶段桥第二批真机验证 V-E8–V-E14”）验收，不再按骨架版。启动器图标/标题问题是另一条线（fix-launcher-icon），不在 V-L-4 判据内。
 
 ### V-L-4 — 逐演示【待测】
 
@@ -1103,7 +1103,7 @@
 |---|---|---|
 | webview | V8/V9（WebView + JS 桥）+ V-D118-3（缎带点按与滑动回归） | 屏幕出现两行字（JS 页 `你好 世界\|普通方法不可达` + 静态页 `静态对照` + `static`）；JS 桥已调通；缎带点按出面板 |
 | bridge | V-E1（等下一次按键）、V-E2（等下一次触摸按下）、V-E4（等网页加载完毕 + 失败配对）、V-E5（取消）+ V-D118-1（缎带点按出面板） | 四项行为与 NDK 链包一致；缎带点按出面板 |
-| bridge2（骨架版） | 骨架版既定步骤 | 步骤走完，log 与 NDK 链骨架包一致 |
+| bridge2（当前版） | V-E8（等获得返回数据，两腿）、V-E9（等悬浮窗触摸）、V-E10（等语音合成就绪）、V-E11（等网页加载进度，三腿）、V-E12（超时，两腿）、V-E13（粘性）、V-E14（超时等待的取消） | 七项行为与 NDK 链包一致；V-E8 失败腿判据见 §V-E8（注意 D-INT-120：失败腿目前以结果码 0 完成、未以通用码 1 失败，属已知未修偏差，测时照实记录） |
 | taskgroup | V-G1（全部完成）、V-G2（首个失败）、V-G3（取消全部）、V-G4（组离开作用域任务继续运行）+ V-D118-2（缎带点按出面板） | 四项行为与 NDK 链包一致；缎带点按出面板 |
 | coro | 点按屏幕 6 次一轮：1 权限 V-C1、2 朗读 V-C6、3 循环 V-C2、4 长任务 V-C3、5 失败 V-C4、6 UI 恢复 V-C5 + V-D119B-1（缎带点按出面板） | 6 步全与 NDK 链包一致；缎带点按出面板 |
 | d75 | 点按屏幕 2 次一轮：1 池恢复 V-D75-2、2 TTS 到达 V-D75-3 + V-D119B-2（缎带点按出面板） | 两项与 NDK 链包一致；缎带点按出面板 |
@@ -1117,10 +1117,10 @@
 
 ### V-L-5 — 回归抽查（主机侧）
 
-- `tiecc verify-apk`：13 个自写链包 13/13 PASS（已做；V-L-3 双链 26/26 PASS，对照组 3/3 PASS）。
+- `tiecc verify-apk`：13 个自写链包 13/13 PASS（已做；V-L-3 双链 postfix2 26/26 PASS，见 `~/workspace/vl3-dual/VL3-COMPARISON-POSTFIX.md` 附录 C）。
 - `apksigner verify`：13/13 均为 v1 false、v2 true、v3 true（已做，与 NDK 链包一致）。
 - 全量套件（`tests/run_all.py`）：**待 01:00 门禁跑**（L-8 白天不跑全量；跑后在此补结果）。
-- packaging 套件：650/650（rebase 到 `e10f89c` 后树上已跑，见 L-8）。
+- packaging 套件：682/682（d1/d2/d5/d4 修法后树上已跑，见 L-8 后续）。
 
 ### V-L-4/V-L-5 回传给我什么
 
