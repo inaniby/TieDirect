@@ -112,6 +112,9 @@ struct Definition {
   uint64_t size = 0;
   uint8_t type = 0;  // STT_FUNC / STT_OBJECT / STT_NOTYPE
   uint8_t bind = 0;  // 1 GLOBAL (or GNU_UNIQUE) / 2 WEAK
+  uint8_t visibility = 0;  // STV_* (st_other & 0x3): 0 DEFAULT / 1 INTERNAL /
+                           // 2 HIDDEN / 3 PROTECTED; L-8: read from the
+                           // defining symbol, never assumed DEFAULT.
 };
 
 }  // namespace
@@ -288,6 +291,7 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
       Definition d;
       d.type = s.type;
       d.bind = s.bind;
+      d.visibility = static_cast<uint8_t>(s.other & 0x3);
       d.size = s.size;
       if (s.shndx == 0xfff1) {  // SHN_ABS
         d.kind = Definition::Kind::Absolute;
@@ -408,6 +412,8 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
     ResolvedSymbol r;
     r.name = kv.first;
     r.type = d.type;
+    r.bind = d.bind;
+    r.visibility = d.visibility;
     r.size = d.size;
     if (d.kind == Definition::Kind::Section) {
       auto it = merged_index.find({d.obj, d.sec_idx});
@@ -455,6 +461,23 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
 
   for (size_t oi = 0; oi < objects.size(); ++oi) {
     const ParsedObject& obj = objects[oi];
+    // L-8: ADRP+LDST pairing. An ADRP (275) against a preemptible named
+    // symbol is only routable when its lower half is an ADD (277, the
+    // GOT route of design §4.3); when the lower half is an LDST*
+    // against the same symbol the pair cannot be linked at all
+    // (PKG-437, like GNU ld / lld). A pair lives in one section, so
+    // key by (target section, symbol index).
+    std::set<std::pair<uint16_t, uint32_t>> ldst_pairs;
+    for (const auto& kv : obj.relas) {
+      for (const elf_reader::ObjReloc& rel : kv.second) {
+        if (rel.type == kRelocLdst8AbsLo12Nc ||
+            rel.type == kRelocLdst32AbsLo12Nc ||
+            rel.type == kRelocLdst64AbsLo12Nc ||
+            rel.type == kRelocLdst128AbsLo12Nc)
+          ldst_pairs.insert(
+              {static_cast<uint16_t>(kv.first), rel.sym});
+      }
+    }
     for (const auto& kv : obj.relas) {
       uint16_t target_sec = static_cast<uint16_t>(kv.first);
       size_t patch_section = merged_of(oi, target_sec);
@@ -618,6 +641,9 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
           r.name = tgt_name;
           r.kind = ResolvedSymbol::Kind::DynamicImport;
           r.type = 0;
+          // Imports are preemptible by nature (defined elsewhere);
+          // the bind records weak vs strong for the .dynsym entry.
+          r.bind = target == Target::WeakImport ? 2 : 1;
           r.library = library;
           // A strong provider, once recorded, is not overwritten by a
           // later weak reference to the same name (L-3 marks weak imports
@@ -658,11 +684,45 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
             p.symbol_name = tgt_name;
           } else if (is_adrp) {
             if (!tgt_name.empty()) {
-              // Named defined global: through a GOT slot (design §4.3).
-              p.address_kind = PendingReloc::AddressKind::Got;
-              p.target_section = tgt_section;
-              p.target_offset = tgt_offset;
-              p.symbol_name = tgt_name;
+              auto dit = defs.find(tgt_name);
+              bool non_preempt =
+                  dit != defs.end() &&
+                  !IsPreemptible(dit->second.bind, dit->second.visibility);
+              if (non_preempt) {
+                // L-8: a non-preemptible (HIDDEN/INTERNAL/PROTECTED)
+                // named target resolves directly — both halves of the
+                // pair (275 + 277/278/285/286/299) must agree on the
+                // final address, so routing the ADRP through a GOT
+                // slot while the LDST patches the symbol address
+                // directly would compute a garbage address (the
+                // __init_cpu_features failure: GOT-slot page +
+                // symbol lo12).
+                p.address_kind = PendingReloc::AddressKind::Defined;
+                p.target_section = tgt_section;
+                p.target_offset = tgt_offset;
+                p.symbol_name = tgt_name;
+              } else if (p.type == kRelocAdrPrelPgHi21 &&
+                         ldst_pairs.count({target_sec, rel.sym}) != 0) {
+                // ADRP whose paired lower half is an LDST against a
+                // preemptible symbol: un-linkable (the load would read
+                // the GOT slot's address, not the symbol's). GNU ld
+                // and lld both reject this; fail closed (PKG-437)
+                // instead of emitting a wrong address.
+                packaging_detail::ReportError(
+                    *diags, kErrBadReloc,
+                    "ADRP+LDST relocation against preemptible symbol '" +
+                        tgt_name +
+                        "' can not be used when making a shared object");
+                return false;
+              } else {
+                // Named defined global: through a GOT slot
+                // (design §4.3). Unchanged for preemptible targets;
+                // the 277-vs-DEFAULT shape stays on this route.
+                p.address_kind = PendingReloc::AddressKind::Got;
+                p.target_section = tgt_section;
+                p.target_offset = tgt_offset;
+                p.symbol_name = tgt_name;
+              }
             } else {
               p.address_kind = PendingReloc::AddressKind::Defined;
               p.target_section = tgt_section;
@@ -706,7 +766,21 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
                   StartsWith(patch_name, ".init_array.") ||
                   StartsWith(patch_name, ".fini_array.");
               p.address_kind = PendingReloc::AddressKind::Zero;
-              if (is_init_fini) {
+              auto dit = defs.find(tgt_name);
+              bool non_preempt =
+                  dit != defs.end() &&
+                  !IsPreemptible(dit->second.bind, dit->second.visibility);
+              if (non_preempt) {
+                // L-8: a non-preemptible definition has no .dynsym
+                // entry, so no symbolic ABS64 can name it — same
+                // R_AARCH64_RELATIVE form as a section-symbol target
+                // (this is the .init_array -> __init_cpu_features
+                // slot: it must resolve to the local address, not to
+                // a dynamic symbol index that no longer exists).
+                p.dynamic_kind = PendingReloc::DynamicKind::Relative;
+                p.target_section = tgt_section;
+                p.target_offset = tgt_offset;
+              } else if (is_init_fini) {
                 p.dynamic_kind = PendingReloc::DynamicKind::Relative;
                 p.target_section = tgt_section;
                 p.target_offset = tgt_offset;
@@ -724,6 +798,24 @@ bool LinkObjects(const LinkInput& in, LinkResult* out, Diagnostics* diags) {
             // L-5: LDST*_ABS_LO12_NC patches the target address
             // directly (section or named defined target — the storage
             // lives in this .so; the import case is PKG-437 above).
+            // L-8: but only for a non-preemptible named target. An
+            // LDST against a PREEMPTIBLE defined global cannot patch
+            // directly: the definition may be interposed at load time,
+            // so the compiler must reach it through the GOT pair
+            // (311/312) — a bare LDST has no such indirection, and
+            // GNU ld / lld reject it. Fail closed (PKG-437).
+            if (is_ldst && !tgt_name.empty()) {
+              auto dit = defs.find(tgt_name);
+              if (dit != defs.end() &&
+                  IsPreemptible(dit->second.bind, dit->second.visibility)) {
+                packaging_detail::ReportError(
+                    *diags, kErrBadReloc,
+                    "load/store relocation against preemptible symbol '" +
+                        tgt_name +
+                        "' can not be used when making a shared object");
+                return false;
+              }
+            }
             p.address_kind = PendingReloc::AddressKind::Defined;
             p.target_section = tgt_section;
             p.target_offset = tgt_offset;

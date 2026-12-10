@@ -34,8 +34,20 @@
 // - ADRP+ADD against a named defined global goes through a GOT slot
 //   (design §4.3; lld rejects the shape outright per D-BE-6, the
 //   self-linker routes it instead — the shape never occurs in current
-//   inputs, the backend uses section symbols). ADRP+ADD against a
-//   section symbol patches directly.
+//   inputs, the backend uses section symbols). Exception (L-8): a
+//   NON-preemptible named target (HIDDEN/INTERNAL/PROTECTED) resolves
+//   directly for both halves of the pair, so the ADRP page and the
+//   ADD/LDST immediate agree on the final address; routing only one
+//   half through GOT would corrupt the pair. ADRP+ADD against a
+//   preemptible named target still goes through GOT (unverified shape,
+//   left alone).
+// - ADRP+LDST or LDST against a named PREEMPTIBLE defined global is
+//   PKG-437 (fail-closed; GNU ld and lld both reject it — the load
+//   would read the GOT slot's address, not the symbol's). The same
+//   shape against a non-preemptible target resolves directly.
+// - CALL26/JUMP26 to a non-preemptible defined function resolves
+//   directly (no PLT stub); ABS64 against one becomes R_AARCH64_RELATIVE
+//   (it has no .dynsym entry for a symbolic ABS64).
 // - Relocations in non-alloc (debug) sections resolve statically:
 //   an undefined target there is 0 (debug info is not loaded).
 #pragma once
@@ -134,12 +146,27 @@ struct MergedSection {
   bool synthetic = false;      // true for the `.bss.common` section
 };
 
+// Symbol visibility (STV_* = low 2 bits of st_other) and preemptibility.
+// A defined symbol is preemptible when another definition (e.g. from the
+// main executable or a LD_PRELOAD) may interpose at load time: GLOBAL or
+// WEAK or GNU_UNIQUE (bind != LOCAL) with DEFAULT visibility. HIDDEN,
+// INTERNAL and PROTECTED definitions bind locally (L-8, standard ELF
+// semantics, GNU ld / NDK ld.lld ground truth): they resolve directly,
+// never go through GOT/PLT, and never enter .dynsym.
+inline bool IsPreemptible(uint8_t bind, uint8_t visibility) {
+  return bind != 0 && visibility == 0;  // STB_LOCAL = 0, STV_DEFAULT = 0
+}
+
 // A resolved symbol (design §5.1/§5.2).
 struct ResolvedSymbol {
   enum class Kind { Defined, Absolute, DynamicImport };
   Kind kind = Kind::Defined;
   std::string name;
   uint8_t type = 0;  // STT_FUNC / STT_OBJECT / STT_NOTYPE
+  uint8_t bind = 0;  // STB_LOCAL / STB_GLOBAL / STB_WEAK / STB_GNU_UNIQUE
+  uint8_t visibility = 0;  // STV_DEFAULT / STV_INTERNAL / STV_HIDDEN /
+                           // STV_PROTECTED (st_other & 0x3 of the definition)
+  bool preemptible() const { return IsPreemptible(bind, visibility); }
   uint64_t size = 0;
   size_t section = 0;    // Defined: index into LinkResult::sections
   uint64_t offset = 0;   // Defined: offset inside that section
